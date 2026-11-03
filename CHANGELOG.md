@@ -2,6 +2,7 @@
 
 ## [Unreleased]
 ### Changes
+- Optional `spaces.registry_v2` enables independently verified owner-signed per-space hosting and read/write modes. Listed session grants activate replicas without an extra per-node hosting signature; mixed data/encryption grants retain their original proof and activate only locally served spaces. Unconfigured onboarding is unchanged. Details: TC-2481
 - Deploys: the workflow supports an explicit, reason-recorded rollback to an earlier released dstack image on the unchanged N0 compose. It checks image labels, release tag, ancestry, and identical migration sources while preserving the normal forward-release guard.
 
 ## [1.25.17] - 2026-11-03
