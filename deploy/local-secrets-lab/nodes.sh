@@ -33,6 +33,59 @@ ensure_layout() {
     [[ "$(stat -c '%u' "$path")" == "$(id -u)" ]] || fail "Wrong owner on private state directory: $path"
   done
 }
+assert_private_dir() {
+  local path="$1" resolved
+  [[ -d "$path" && ! -L "$path" ]] ||
+    fail "Missing or symlink private state directory: $path"
+  resolved="$(realpath -e -- "$path")" || fail "Cannot resolve private state directory: $path"
+  [[ "$resolved" == "$path" ]] ||
+    fail "Non-canonical private state directory: $path"
+  [[ "$(stat -c '%u:%a' -- "$path")" == "$(id -u):700" ]] ||
+    fail "Unexpected owner or mode on private state directory: $path"
+}
+
+assert_start_state() {
+  local dir="$1" config="$2" path
+  for path in "$state_dir" "$state_dir/nodes" "$dir" "$dir/data" "$dir/config" "$dir/run" "$dir/logs"; do
+    assert_private_dir "$path"
+  done
+  [[ -f "$config" && ! -L "$config" ]] ||
+    fail "Node config must be a non-symlink regular file: $config"
+  [[ "$(realpath -e -- "$config")" == "$config" &&
+    "$(stat -c '%u:%a' -- "$config")" == "$(id -u):600" ]] ||
+    fail "Unexpected owner, mode, or path on private node config: $config"
+}
+
+assert_start_bind() {
+  local name="$1" dir="$2" config="$3" port="$4" runtime_dir override
+  local -a lines
+  mapfile -t lines < "$config"
+  [[ "${#lines[@]}" -eq 16 &&
+    "${lines[0]}" == '[global]' &&
+    "${lines[1]}" == 'address = "127.0.0.1"' &&
+    "${lines[2]}" == "port = $port" &&
+    -z "${lines[3]}" &&
+    "${lines[4]}" == '[global.storage]' &&
+    "${lines[5]}" == "datadir = \"$dir/data\"" &&
+    -z "${lines[6]}" &&
+    "${lines[7]}" == '[global.storage.blocks]' &&
+    "${lines[8]}" == 'type = "Local"' &&
+    -z "${lines[9]}" &&
+    "${lines[10]}" == '[global.keys]' &&
+    "${lines[11]}" == 'type = "Static"' &&
+    "${lines[12]}" =~ ^secret\ =\ \"[A-Za-z0-9_-]{64}\"$ &&
+    -z "${lines[13]}" &&
+    "${lines[14]}" == '[global.spaces]' &&
+    "${lines[15]}" == "registry_v2 = \"$registry_origin\"" ]] ||
+    fail "Node config does not match the private loopback template for $name"
+
+  runtime_dir="$dir/data/runtime"
+  override="$runtime_dir/config.override.toml"
+  [[ ! -L "$runtime_dir" && ( ! -e "$runtime_dir" || -d "$runtime_dir" ) ]] ||
+    fail "Unsafe runtime config directory for $name"
+  [[ ! -e "$override" && ! -L "$override" ]] ||
+    fail "Runtime config override is unsupported for lab node $name"
+}
 
 init_node() {
   local name="$1" port dir config secret
@@ -119,14 +172,16 @@ identity_did() {
 }
 
 start_node() {
-  local name="$1" dir port origin binary hash pid did attempt process_rc
+  local name="$1" dir port origin config binary hash pid did attempt process_rc
   dir="$(node_dir "$name")"
   port="$(node_port "$name")"
   origin="$(node_origin "$name")"
+  config="$dir/config/tinycloud.toml"
+  assert_start_state "$dir" "$config"
+  assert_start_bind "$name" "$dir" "$config" "$port"
   [[ -n "${TINYCLOUD_BIN:-}" ]] || fail 'Set TINYCLOUD_BIN to the candidate tinycloud executable'
   binary="$(realpath -e "$TINYCLOUD_BIN")"
   [[ -x "$binary" ]] || fail "Candidate is not executable: $binary"
-  [[ -f "$dir/config/tinycloud.toml" ]] || fail "Run init before starting $name"
   hash="$(sha256sum "$binary" | cut -d ' ' -f 1)"
   if pid="$(process_pid "$name")"; then
     [[ "$(<"$dir/run/binary.sha256")" == "$hash" ]] || fail "$name is running an older candidate binary; stop it before restart"
@@ -149,7 +204,7 @@ start_node() {
   chmod 600 "$dir/run/binary" "$dir/run/binary.sha256"
   (
     cd "$dir/config"
-    exec nohup "$binary" serve --config "$dir/config/tinycloud.toml"
+    exec /usr/bin/nohup /usr/bin/env -i "HOME=${HOME:-}" PATH=/usr/bin:/bin "$binary" serve --config "$config"
   ) >> "$dir/logs/node.log" 2>&1 < /dev/null &
   pid=$!
   printf '%s\n' "$pid" > "$dir/run/node.pid"
