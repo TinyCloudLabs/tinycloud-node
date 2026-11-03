@@ -31,7 +31,7 @@ use tinycloud_core::{
     events::Invocation,
     hash::Blake3Hasher,
     hash::Hash,
-    models::{delegation, hook_subscription},
+    models::{delegation, hook_subscription, invocation},
     sea_orm::{ColumnTrait, EntityTrait, QueryFilter},
     types::Resource,
     util::InvocationInfo,
@@ -137,7 +137,13 @@ async fn authorize_admitted(
         .await
         .map_err(|error| match error.revocation_code() {
             Some(code) => InvokeError::Revoked(code, error.to_string()),
-            None => (Status::Unauthorized, error.to_string()).into(),
+            None => match &error {
+                invocation::Error::InvalidInvocation(invocation::InvocationError::Registry(
+                    error,
+                )) => super::registry_failure(*error),
+                _ => (Status::Unauthorized, error.to_string()),
+            }
+            .into(),
         })?;
     Ok(admitted)
 }

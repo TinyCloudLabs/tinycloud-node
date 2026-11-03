@@ -1939,7 +1939,12 @@ async fn invoke_impl(
             tinycloud
                 .authorize_invocation(&admitted.invocation().0, now)
                 .await
-                .map_err(|error| (Status::Forbidden, error.to_string()))?;
+                .map_err(|error| match error {
+                    invocation_model::Error::InvalidInvocation(
+                        invocation_model::InvocationError::Registry(error),
+                    ) => registry_failure(error),
+                    error => (Status::Forbidden, error.to_string()),
+                })?;
             encryption
                 .validate_authorized_decrypt_request(&target, &admitted.invocation().0, &body)
                 .await
@@ -2272,7 +2277,12 @@ async fn invoke_impl(
             tinycloud
                 .authorize_admitted(&admitted, OffsetDateTime::now_utc())
                 .await
-                .map_err(|error| (Status::Forbidden, error.to_string()))?;
+                .map_err(|error| match error {
+                    invocation_model::Error::InvalidInvocation(
+                        invocation_model::InvocationError::Registry(error),
+                    ) => registry_failure(error),
+                    error => (Status::Forbidden, error.to_string()),
+                })?;
         }
         let inputs = inputs_result?;
         // TC-2375: a KV write spends its replay row in its own transaction,
@@ -2495,6 +2505,9 @@ async fn invoke_impl(
                 }
                 if let TxStoreError::Tx(TxError::ReadAudit(error)) = &e {
                     return Err(read_audit_failure(Service::Kv, error).into());
+                }
+                if let TxStoreError::Tx(TxError::Registry(error)) = &e {
+                    return Err(registry_failure(*error).into());
                 }
                 if let TxStoreError::Tx(TxError::Db(error) | TxError::EpochInsert(error)) = &e {
                     return Err(
