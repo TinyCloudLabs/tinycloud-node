@@ -8,13 +8,34 @@ use hmac::{Hmac, Mac};
 use sha2::Sha256;
 use std::{collections::HashMap, sync::Arc, time::Duration};
 use time::{Duration as TimeDuration, OffsetDateTime};
-use tinycloud_core::ColumnEncryption;
+use tinycloud_core::{
+    db_retry::{retry_owner, Replay},
+    encryption::RowBinding,
+    sea_orm::DbErr,
+    ColumnEncryption,
+};
 
 type WebhookMac = Hmac<Sha256>;
 
 const PRIMARY_SECRET_KEY_ID: &str = "primary";
 const POLL_INTERVAL: Duration = Duration::from_secs(1);
 const DISPATCH_BATCH_SIZE: u64 = 32;
+/// Added to the callback timeout to size a delivery lease.
+const LEASE_MARGIN: Duration = Duration::from_secs(60);
+
+/// A claimed delivery: its id and the lease token every mark must carry.
+struct Claim {
+    id: String,
+    token: String,
+}
+
+/// A mark that finds its lease gone (expired and re-claimed, or already
+/// settled) is refused by the database; nothing about the request is logged.
+fn log_if_stale(applied: bool) {
+    if !applied {
+        tracing::warn!("webhook delivery mark refused: lease no longer held");
+    }
+}
 
 #[derive(Clone)]
 pub struct WebhookDispatcher {
@@ -43,37 +64,88 @@ impl WebhookDispatcher {
     }
 
     pub async fn dispatch_due_once(&self) -> Result<()> {
-        let deliveries = self
-            .tinycloud
-            .list_due_webhook_deliveries(DISPATCH_BATCH_SIZE)
-            .await
-            .context("loading due webhook deliveries")?;
-
         // TC-991: re-derived once per subscription per pass and never carried across passes,
         // so a revocation or expiry applies by the next pass.
         let mut authority = HashMap::<String, bool>::new();
-        for delivery in deliveries {
+        // Claim one delivery at a time so each lease starts when its send
+        // starts and only has to cover that one send.
+        let lease = self.timeout + LEASE_MARGIN;
+        let mut unsent = Vec::<Claim>::new();
+        let mut claim_error = None;
+        for _ in 0..DISPATCH_BATCH_SIZE {
+            // The claim is a SELECT, a conditional UPDATE and a read-back. A
+            // second run takes a fresh token and only happens when the tracker
+            // shows the UPDATE cannot have committed (TC-2610).
+            let (claimed, _) = retry_owner(
+                "webhook_claim_delivery",
+                self.tinycloud.connection().retry_policy(),
+                Replay::Never,
+                || self.tinycloud.claim_due_webhook_deliveries(1, lease),
+                |error: &DbErr| Some(error),
+            )
+            .await;
+            let delivery = match claimed.context("claiming due webhook deliveries") {
+                Ok(claimed) => match claimed.into_iter().next() {
+                    Some(delivery) => delivery,
+                    None => break,
+                },
+                Err(error) => {
+                    claim_error = Some(error);
+                    break;
+                }
+            };
+            let claim = Claim {
+                id: delivery.id.clone(),
+                token: delivery.lease_token.clone(),
+            };
+            let mut sent = false;
             if self
-                .dispatch_delivery(delivery, &mut authority)
+                .dispatch_delivery(delivery, &mut authority, &mut sent)
                 .await
                 .is_err()
             {
                 tracing::warn!("webhook delivery attempt failed");
+                if !sent {
+                    unsent.push(claim);
+                }
             }
         }
 
-        Ok(())
+        // An attempt that failed before any send did not deliver: give its
+        // delivery back so the next pass retries it without waiting for the
+        // lease to expire. Held until here so this pass does not reclaim it.
+        for claim in unsent {
+            if self
+                .tinycloud
+                .release_webhook_delivery_lease(&claim.id, &claim.token)
+                .await
+                .is_err()
+            {
+                tracing::warn!("webhook delivery lease release failed");
+            }
+        }
+
+        match claim_error {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
     }
 
+    /// `sent` is set once the callback request is about to go out.
     async fn dispatch_delivery(
         &self,
         delivery: tinycloud_core::db::PendingWebhookDelivery,
         authority: &mut HashMap<String, bool>,
+        sent: &mut bool,
     ) -> Result<()> {
         let current_attempt = delivery.attempts + 1;
+        let claim = Claim {
+            id: delivery.id.clone(),
+            token: delivery.lease_token.clone(),
+        };
 
         if !delivery.subscription_active {
-            self.record_terminal_failure(delivery.id, current_attempt, "subscription inactive")
+            self.record_terminal_failure(&claim, current_attempt, "subscription inactive")
                 .await?;
             return Ok(());
         }
@@ -81,19 +153,26 @@ impl WebhookDispatcher {
         let authorized = match authority.get(&delivery.subscription_id) {
             Some(authorized) => *authorized,
             None => {
-                let authorized = self
-                    .tinycloud
-                    .hook_register_authority_holds(
-                        &delivery.subscriber_did,
-                        &delivery.space_id,
-                        &crate::hooks::hook_scope_path(
-                            &delivery.target_service,
-                            delivery.path_prefix.as_deref(),
-                        ),
-                        OffsetDateTime::now_utc(),
-                    )
-                    .await
-                    .context("checking webhook subscription authority")?;
+                let scope_path = crate::hooks::hook_scope_path(
+                    &delivery.target_service,
+                    delivery.path_prefix.as_deref(),
+                );
+                let (authorized, _) = retry_owner(
+                    "webhook_authority",
+                    self.tinycloud.connection().retry_policy(),
+                    Replay::Never,
+                    || {
+                        self.tinycloud.hook_register_authority_holds(
+                            &delivery.subscriber_did,
+                            &delivery.space_id,
+                            &scope_path,
+                            OffsetDateTime::now_utc(),
+                        )
+                    },
+                    |error: &DbErr| Some(error),
+                )
+                .await;
+                let authorized = authorized.context("checking webhook subscription authority")?;
                 if !authorized {
                     self.tinycloud
                         .deactivate_hook_subscription(&delivery.subscription_id)
@@ -105,18 +184,14 @@ impl WebhookDispatcher {
             }
         };
         if !authorized {
-            self.record_terminal_failure(
-                delivery.id,
-                current_attempt,
-                "subscription authority lapsed",
-            )
-            .await?;
+            self.record_terminal_failure(&claim, current_attempt, "subscription authority lapsed")
+                .await?;
             return Ok(());
         }
 
         if delivery.secret_key_id != PRIMARY_SECRET_KEY_ID {
             self.record_terminal_failure(
-                delivery.id,
+                &claim,
                 current_attempt,
                 &format!(
                     "unsupported webhook secret key id {}",
@@ -127,11 +202,19 @@ impl WebhookDispatcher {
             return Ok(());
         }
 
-        let secret = match self.encryption.decrypt(&delivery.encrypted_secret) {
+        let secret = match self.encryption.decrypt_recorded(
+            &delivery.encrypted_secret,
+            RowBinding::new(
+                "hook_subscription",
+                "encrypted_secret",
+                &[delivery.subscription_id.as_bytes()],
+            ),
+            delivery.encrypted_secret_format,
+        ) {
             Ok(secret) => secret,
             Err(error) => {
                 self.record_terminal_failure(
-                    delivery.id,
+                    &claim,
                     current_attempt,
                     &format!("secret decryption failed: {error}"),
                 )
@@ -140,6 +223,38 @@ impl WebhookDispatcher {
             }
         };
         let signature = sign_payload(&secret, delivery.payload_json.as_bytes())?;
+        let custom_headers = match &delivery.encrypted_headers {
+            None => reqwest::header::HeaderMap::new(),
+            Some(sealed) => {
+                // Never record the opened bytes or the decryption detail.
+                let opened = (delivery.encrypted_headers_format == 2)
+                    .then(|| {
+                        self.encryption.decrypt_recorded(
+                            sealed,
+                            crate::webhook_headers::binding(&[delivery.subscription_id.as_bytes()]),
+                            2,
+                        )
+                    })
+                    .and_then(Result::ok);
+                let Some(opened) = opened else {
+                    self.record_terminal_failure(
+                        &claim,
+                        current_attempt,
+                        "custom header decryption failed",
+                    )
+                    .await?;
+                    return Ok(());
+                };
+                match crate::webhook_headers::delivery_header_map(&opened) {
+                    Ok(headers) => headers,
+                    Err(reason) => {
+                        self.record_terminal_failure(&claim, current_attempt, reason)
+                            .await?;
+                        return Ok(());
+                    }
+                }
+            }
+        };
 
         let destination = match crate::routes::hooks::validate_webhook_callback_url(
             &delivery.callback_url,
@@ -150,11 +265,11 @@ impl WebhookDispatcher {
             Ok((_, destination)) => destination,
             Err(error) => {
                 if error.is_retryable() {
-                    self.record_retryable_failure(delivery.id, current_attempt, error.to_string())
+                    self.record_retryable_failure(&claim, current_attempt, error.to_string())
                         .await?;
                 } else {
                     self.record_terminal_failure(
-                        delivery.id,
+                        &claim,
                         current_attempt,
                         &format!("callback URL rejected: {error}"),
                     )
@@ -164,7 +279,24 @@ impl WebhookDispatcher {
             }
         };
 
+        // Send boundary: confirm this worker still holds a live lease and
+        // restart it for the send. Fails closed: a lease that expired (and
+        // possibly went to another dispatcher) during the preparation above
+        // means no send and no mark; the row is left to whoever holds it.
+        let renewed = self
+            .tinycloud
+            .renew_webhook_delivery_lease(&claim.id, &claim.token, self.timeout + LEASE_MARGIN)
+            .await
+            .context("renewing webhook delivery lease")?;
+        if !renewed {
+            tracing::warn!("webhook delivery send skipped: lease no longer held");
+            return Ok(());
+        }
+        // Past this point the callback may have been sent, so the lease stays
+        // held until a mark or its expiry.
+        *sent = true;
         match egress::post(self.egress.clone(), destination, self.timeout)
+            .headers(custom_headers)
             .header("Content-Type", "application/json")
             .header("X-TinyCloud-Delivery-Id", &delivery.id)
             .header("X-TinyCloud-Event-Id", &delivery.event_id)
@@ -175,14 +307,16 @@ impl WebhookDispatcher {
             .await
         {
             Ok(response) if response.status().is_success() => {
-                self.tinycloud
-                    .mark_webhook_delivery_delivered(&delivery.id, current_attempt)
+                let applied = self
+                    .tinycloud
+                    .mark_webhook_delivery_delivered(&claim.id, &claim.token, current_attempt)
                     .await
                     .context("marking webhook delivery delivered")?;
+                log_if_stale(applied);
             }
             Ok(response) => {
                 self.record_retryable_failure(
-                    delivery.id,
+                    &claim,
                     current_attempt,
                     format!("callback returned {}", response.status()),
                 )
@@ -190,11 +324,11 @@ impl WebhookDispatcher {
             }
             Err(error) => {
                 if error.is_retryable() {
-                    self.record_retryable_failure(delivery.id, current_attempt, error.to_string())
+                    self.record_retryable_failure(&claim, current_attempt, error.to_string())
                         .await?;
                 } else {
                     self.record_terminal_failure(
-                        delivery.id,
+                        &claim,
                         current_attempt,
                         &format!("callback URL rejected: {error}"),
                     )
@@ -208,37 +342,50 @@ impl WebhookDispatcher {
 
     async fn record_terminal_failure(
         &self,
-        delivery_id: String,
+        claim: &Claim,
         attempts: i64,
         error: &str,
     ) -> Result<()> {
-        self.tinycloud
-            .mark_webhook_delivery_failed(&delivery_id, attempts, None, error.to_string(), true)
+        let applied = self
+            .tinycloud
+            .mark_webhook_delivery_failed(
+                &claim.id,
+                &claim.token,
+                attempts,
+                None,
+                error.to_string(),
+                true,
+            )
             .await
             .context("marking webhook delivery dead-letter")?;
+        log_if_stale(applied);
         Ok(())
     }
 
     async fn record_retryable_failure(
         &self,
-        delivery_id: String,
+        claim: &Claim,
         attempts: i64,
         error: String,
     ) -> Result<()> {
         let next_attempt_number = attempts + 1;
         if next_attempt_number > self.max_attempts {
-            self.tinycloud
-                .mark_webhook_delivery_failed(&delivery_id, attempts, None, error, true)
+            let applied = self
+                .tinycloud
+                .mark_webhook_delivery_failed(&claim.id, &claim.token, attempts, None, error, true)
                 .await
                 .context("marking exhausted webhook delivery dead-letter")?;
+            log_if_stale(applied);
             return Ok(());
         }
 
         let next_attempt_at =
             OffsetDateTime::now_utc() + retry_delay_for_attempt(next_attempt_number);
-        self.tinycloud
+        let applied = self
+            .tinycloud
             .mark_webhook_delivery_failed(
-                &delivery_id,
+                &claim.id,
+                &claim.token,
                 attempts,
                 Some(next_attempt_at),
                 error,
@@ -246,6 +393,7 @@ impl WebhookDispatcher {
             )
             .await
             .context("marking webhook delivery for retry")?;
+        log_if_stale(applied);
         Ok(())
     }
 }
@@ -399,6 +547,10 @@ mod tests {
     ) -> Result<()> {
         hook_subscription::Entity::insert(hook_subscription::ActiveModel::from(
             hook_subscription::Model {
+                encrypted_secret_format: 2,
+                header_names_json: None,
+                encrypted_headers: None,
+                encrypted_headers_format: 0,
                 id: subscription_id.to_string(),
                 subscriber_did: subscriber_did.to_string(),
                 space_id: SPACE_ID.to_string(),
@@ -408,7 +560,14 @@ mod tests {
                     serde_json::to_string(&vec!["tinycloud.kv/put".to_string()]).unwrap(),
                 ),
                 callback_url: callback_url.to_string(),
-                encrypted_secret: encryption.encrypt(b"hook-secret"),
+                encrypted_secret: encryption.encrypt(
+                    b"hook-secret",
+                    RowBinding::new(
+                        "hook_subscription",
+                        "encrypted_secret",
+                        &[subscription_id.as_bytes()],
+                    ),
+                ),
                 secret_key_id: PRIMARY_SECRET_KEY_ID.to_string(),
                 active: true,
                 created_at: "2026-04-09T00:00:00Z".to_string(),
@@ -542,6 +701,129 @@ mod tests {
         Ok(())
     }
 
+    /// TC-3123: sealed headers moved from another row (or recorded with any
+    /// format but 2) never reach the callback, and `last_error` stays fixed.
+    #[tokio::test]
+    async fn tc3123_foreign_or_unsealed_headers_dead_letter_without_sending() -> Result<()> {
+        let plaintext = serde_json::to_vec(&[("Authorization", "Bearer tc3123-marker")])?;
+        for (bound_to, format) in [("sub_other", 2), ("sub_01", 0)] {
+            let (_tempdir, tinycloud, db, encryption) = test_tinycloud().await?;
+            let (callback_url, mut receiver) = spawn_callback_server(StatusCode::OK).await?;
+            let delivery_id = insert_pending_delivery(&db, &encryption, &callback_url, 0).await?;
+            let mut subscription = hook_subscription::Entity::find_by_id("sub_01")
+                .one(&db)
+                .await?
+                .unwrap()
+                .into_active_model();
+            subscription.header_names_json =
+                ActiveValue::Set(Some(r#"["Authorization"]"#.to_string()));
+            subscription.encrypted_headers = ActiveValue::Set(Some(encryption.encrypt(
+                &plaintext,
+                crate::webhook_headers::binding(&[bound_to.as_bytes()]),
+            )));
+            subscription.encrypted_headers_format = ActiveValue::Set(format);
+            subscription.update(&db).await?;
+
+            WebhookDispatcher::new(
+                tinycloud,
+                HooksConfig::default(),
+                encryption,
+                EgressPolicy::test_loopback(),
+            )?
+            .dispatch_due_once()
+            .await?;
+
+            assert!(
+                tokio::time::timeout(Duration::from_millis(200), receiver.recv())
+                    .await
+                    .is_err(),
+                "{bound_to}/{format}"
+            );
+            let delivery = hook_delivery::Entity::find_by_id(delivery_id)
+                .one(&db)
+                .await?
+                .unwrap();
+            assert_eq!(
+                delivery.status,
+                tinycloud_core::db::HOOK_DELIVERY_STATUS_DEAD_LETTER
+            );
+            assert_eq!(
+                delivery.last_error.as_deref(),
+                Some("custom header decryption failed")
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn dispatcher_preserves_legacy_secret_reads() -> Result<()> {
+        let (_tempdir, tinycloud, db, encryption) = test_tinycloud().await?;
+        let (callback_url, mut receiver) = spawn_callback_server(StatusCode::OK).await?;
+        let delivery_id = insert_pending_delivery(&db, &encryption, &callback_url, 0).await?;
+        let mut subscription = hook_subscription::Entity::find_by_id("sub_01")
+            .one(&db)
+            .await?
+            .unwrap()
+            .into_active_model();
+        subscription.encrypted_secret =
+            ActiveValue::Set(encryption.encrypt_legacy(b"legacy-secret"));
+        subscription.encrypted_secret_format = ActiveValue::Set(0);
+        subscription.update(&db).await?;
+        WebhookDispatcher::new(
+            tinycloud,
+            HooksConfig::default(),
+            encryption,
+            EgressPolicy::test_loopback(),
+        )?
+        .dispatch_due_once()
+        .await?;
+        let (body, signature, _) = tokio::time::timeout(Duration::from_secs(2), receiver.recv())
+            .await?
+            .expect("legacy callback request");
+        assert_eq!(signature, sign_payload(b"legacy-secret", body.as_bytes())?);
+        let row = hook_delivery::Entity::find_by_id(delivery_id)
+            .one(&db)
+            .await?
+            .unwrap();
+        assert_eq!(
+            row.status,
+            tinycloud_core::db::HOOK_DELIVERY_STATUS_DELIVERED
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn dispatcher_requires_v2_for_recorded_v2_secret() -> Result<()> {
+        let (_tempdir, tinycloud, db, encryption) = test_tinycloud().await?;
+        let (callback_url, mut receiver) = spawn_callback_server(StatusCode::OK).await?;
+        let delivery_id = insert_pending_delivery(&db, &encryption, &callback_url, 0).await?;
+        let mut subscription = hook_subscription::Entity::find_by_id("sub_01")
+            .one(&db)
+            .await?
+            .unwrap()
+            .into_active_model();
+        subscription.encrypted_secret = ActiveValue::Set(b"unsealed-secret".to_vec());
+        subscription.update(&db).await?;
+        WebhookDispatcher::new(
+            tinycloud,
+            HooksConfig::default(),
+            encryption,
+            EgressPolicy::test_loopback(),
+        )?
+        .dispatch_due_once()
+        .await?;
+        let row = hook_delivery::Entity::find_by_id(delivery_id)
+            .one(&db)
+            .await?
+            .unwrap();
+        assert_eq!(
+            row.status,
+            tinycloud_core::db::HOOK_DELIVERY_STATUS_DEAD_LETTER
+        );
+        assert!(receiver.try_recv().is_err(), "no callback was sent");
+        Ok(())
+    }
+
     #[tokio::test]
     async fn retries_then_dead_letters_failed_delivery() -> Result<()> {
         let (_tempdir, tinycloud, db, encryption) = test_tinycloud().await?;
@@ -607,7 +889,19 @@ mod tests {
         Migrator::up(&db, Some(before_deactivation)).await?;
         let encryption = ColumnEncryption::new([9u8; 32]);
         let (callback_url, mut receiver) = spawn_callback_server(StatusCode::OK).await?;
-        let delivery_id = insert_pending_delivery(&db, &encryption, &callback_url, 0).await?;
+        // This fixture predates the recorded-format columns.
+        use tinycloud_core::sea_orm::{ConnectionTrait, Statement};
+        db.execute(Statement::from_sql_and_values(
+            db.get_database_backend(),
+            "INSERT INTO hook_subscription (id,subscriber_did,space_id,target_service,callback_url,encrypted_secret,secret_key_id,active,created_at) VALUES (?,?,?,?,?,?,?,?,?)",
+            [
+                "sub_01".into(), OWNER_DID.into(), SPACE_ID.into(), "kv".into(),
+                callback_url.clone().into(), encryption.encrypt_legacy(b"hook-secret").into(),
+                PRIMARY_SECRET_KEY_ID.into(), true.into(), "2026-04-09T00:00:00Z".into(),
+            ],
+        )).await?;
+        let delivery_id = "delivery_01".to_string();
+        insert_delivery(&db, "sub_01", &delivery_id, 0).await?;
 
         // Booting the upgraded node applies the remaining migration.
         let tempdir = TempDir::new()?;
@@ -663,6 +957,7 @@ mod tests {
         };
         use tinycloud_core::{
             db_pool::PoolRecoveryStats,
+            db_retry::isolate_overload,
             hash::hash,
             models::{abilities, actor, delegation},
             sea_orm::{ConnectionTrait, DbBackend, Statement},
@@ -1025,8 +1320,6 @@ mod tests {
         fn delta(before: PoolRecoveryStats, after: PoolRecoveryStats) -> PoolRecoveryStats {
             PoolRecoveryStats {
                 losses: after.losses - before.losses,
-                retries: after.retries - before.retries,
-                idempotent_retries: after.idempotent_retries - before.idempotent_retries,
                 revalidations: after.revalidations - before.revalidations,
                 revalidation_failures: after.revalidation_failures - before.revalidation_failures,
             }
@@ -1056,6 +1349,7 @@ mod tests {
                 not_before: ActiveValue::Set(None),
                 facts: ActiveValue::Set(None),
                 serialization: ActiveValue::Set(vec![]),
+                serialization_format: tinycloud_core::sea_orm::ActiveValue::Set(0),
             }
             .insert(db)
             .await
@@ -1098,11 +1392,13 @@ mod tests {
             let idle = fixture.fill_pool().await;
             let before = fixture.stats();
             fixture.terminate(&idle).await;
-            dispatcher.dispatch_due_once().await.expect("the pass runs");
+            isolate_overload(dispatcher.dispatch_due_once())
+                .await
+                .expect("the pass runs");
             let mass = delta(before, fixture.stats());
             fixture.assert_delivered(&delivery).await;
             assert!(fixture.subscription_active(&subscription).await);
-            assert_eq!((mass.losses, mass.retries), (1, 1), "{mass:?}");
+            assert_eq!(mass.losses, 1, "{mass:?}");
             assert!(mass.revalidation_failures >= 1, "{mass:?}");
 
             // (a') the authority check's statement is reset once.
@@ -1110,12 +1406,14 @@ mod tests {
             fixture.fill_pool().await;
             let before = fixture.stats();
             fixture.proxy.cuts.store(1, Ordering::SeqCst);
-            dispatcher.dispatch_due_once().await.expect("the pass runs");
+            isolate_overload(dispatcher.dispatch_due_once())
+                .await
+                .expect("the pass runs");
             let reauth = delta(before, fixture.stats());
             assert_eq!(fixture.proxy.reset.load(Ordering::SeqCst), 1);
             fixture.assert_delivered(&delivery).await;
             assert!(fixture.subscription_active(&subscription).await);
-            assert_eq!((reauth.losses, reauth.retries), (1, 1), "{reauth:?}");
+            assert_eq!(reauth.losses, 1, "{reauth:?}");
             eprintln!("dispatch after mass termination {mass:?}; after one reset authority check {reauth:?}");
             fixture.drop_schema().await;
         }
@@ -1139,7 +1437,9 @@ mod tests {
 
             let before = fixture.stats();
             fixture.proxy.cuts.store(-1, Ordering::SeqCst);
-            dispatcher.dispatch_due_once().await.expect("the pass runs");
+            isolate_overload(dispatcher.dispatch_due_once())
+                .await
+                .expect("the pass runs");
             fixture.proxy.cuts.store(0, Ordering::SeqCst);
             let failed = delta(before, fixture.stats());
             assert_eq!(
@@ -1147,7 +1447,7 @@ mod tests {
                 2,
                 "the authority check ran, and was retried once"
             );
-            assert_eq!((failed.losses, failed.retries), (2, 1), "{failed:?}");
+            assert_eq!(failed.losses, 2, "{failed:?}");
             assert!(
                 fixture.subscription_active(&subscription).await,
                 "a connection error must not deactivate the subscription"
@@ -1164,7 +1464,9 @@ mod tests {
                 "no callback was sent"
             );
 
-            dispatcher.dispatch_due_once().await.expect("the pass runs");
+            isolate_overload(dispatcher.dispatch_due_once())
+                .await
+                .expect("the pass runs");
             fixture.assert_delivered(&delivery).await;
             assert!(fixture.subscription_active(&subscription).await);
             eprintln!("authority check unreachable for one pass: {failed:?}");
@@ -1172,3 +1474,6 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod lease_tests;

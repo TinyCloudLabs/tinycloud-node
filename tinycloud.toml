@@ -26,6 +26,13 @@ cors = true
     # hydration_wait_timeout_ms = 30000
     # artifact_transfer_timeout_ms = 45000
     # hydration_max_ms = 600000          # a hydration keeps warming after its callers give up
+    ## Local commit durability and the checks before COMMIT (TC-1491).
+    ## synchronous: "full" fsyncs the WAL on every COMMIT; "normal" is the rollback flag.
+    ## The two limits are off by default (0 = off): they are Sam's decision (card
+    ## sql-storage-report-read); set them here once he answers.
+    # synchronous = "full"
+    # max_database_bytes = 0             # per database; over it: 507 sql_database_size_limit
+    # min_free_bytes = 0                 # disk kept free; short of it: 507 sql_disk_headroom
     ## Schema-changing SQL (CREATE/ALTER/DROP of tables, views and indexes) needs
     ## tinycloud.sql/schema (TC-1581); tinycloud.sql/write covers data statements.
     ## "enforce" (default) refuses the statement, "log" runs it and records it
@@ -53,7 +60,6 @@ cors = true
     # tcp_user_timeout_ms = 30000
     # statement_timeout_mode = "session"   # session | local | off
     # statement_timeout_ms = 30000
-    # bulk_statement_timeout_ms = 120000
     # retry_window_ms = 10000
     ## How long an authorized read waits for its audit record before 503
     ## read_audit_busy (TC-1317). Its data is never returned without the record.
@@ -86,13 +92,31 @@ cors = true
     ## Issuer queries remain refused. Opt-in uses the unhardened SSI client (TC-1080).
     # network_methods = false
 
+[global.column_encryption]
+    ## Require encrypted values on recorded column reads. Off preserves legacy plaintext.
+    ## Env: TINYCLOUD_COLUMN_ENCRYPTION__STRICT
+    strict = false
+
 [global.encryption_network]
+    ## Emit TCW2 response wraps independently of incoming-wrap policy.
+    ## Env: TINYCLOUD_ENCRYPTION_NETWORK__KEY_WRAP_V2
+    key_wrap_v2 = false
+    ## Require TCW2 incoming network-key wraps; receiver responses are independent.
+    ## Env: TINYCLOUD_ENCRYPTION_NETWORK__KEY_WRAP_REQUIRE_V2
+    key_wrap_require_v2 = false
     ## Serve named keys and advertise the `encryption-named-keys-v1` feature in
     ## GET /info. Only while on are the key routes mounted, key and key-prefix
     ## resources accepted in delegations and named-key decrypt served on
     ## POST /invoke. Keep off until named keys are live on OpenKey.
     ## Env: TINYCLOUD_ENCRYPTION_NETWORK__NAMED_KEYS_V1
     # named_keys_v1 = false
+    ## Append-only file, outside the database, that records every deleted key
+    ## (one JSON line: networkId, keyPath, keyVersion, deletedAt). Required
+    ## while `named_keys_v1` is on; an absolute path on durable storage that is
+    ## backed up separately from the database. A restore re-applies it with
+    ## `tinycloud node deletion-ledger replay`.
+    ## Env: TINYCLOUD_ENCRYPTION_NETWORK__DELETION_LEDGER_PATH
+    # deletion_ledger_path = "/var/lib/tinycloud/deletion-ledger.jsonl"
 
 [global.sql]
     ## Accept the `tables` / `columns` / `readOnly` caveat form on

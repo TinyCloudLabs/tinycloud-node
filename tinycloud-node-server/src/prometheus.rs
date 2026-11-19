@@ -2,8 +2,8 @@ use hyper::{header::CONTENT_TYPE, Body, Request, Response};
 use lazy_static::lazy_static;
 use prometheus::{
     register_histogram, register_histogram_vec, register_int_counter, register_int_counter_vec,
-    register_int_gauge, Encoder, Histogram, HistogramVec, IntCounter, IntCounterVec, IntGauge,
-    TextEncoder,
+    register_int_gauge, register_int_gauge_vec, Encoder, Histogram, HistogramVec, IntCounter,
+    IntCounterVec, IntGauge, IntGaugeVec, TextEncoder,
 };
 
 pub use tinycloud_core::telemetry::{
@@ -32,11 +32,37 @@ pub fn observe_did_resolution_refused(method: &str, reason: &str) {
         .inc();
 }
 
+/// Count one delivery authorization refused by the rate limit. `scope` is
+/// `invoker` or `global`.
+pub fn observe_delivery_rate_limited(scope: &str) {
+    DELIVERY_RATE_LIMITED.with_label_values(&[scope]).inc();
+}
+
+/// Count one links API response whose `Date` is more than 60 seconds from the
+/// node clock.
+pub fn observe_links_read_clock_skew() {
+    LINKS_READ_CLOCK_SKEW.inc();
+}
+
 lazy_static! {
     pub static ref DID_RESOLUTION_REFUSED: IntCounterVec = register_int_counter_vec!(
         "tinycloud_did_resolution_refused_total",
         "UCAN issuer resolution refusals by method and reason.",
         &["method", "reason"]
+    ).unwrap();
+    /// Links API responses whose `Date` differs from the node clock by more
+    /// than 60 seconds. No label.
+    pub static ref LINKS_READ_CLOCK_SKEW: IntCounter = register_int_counter!(
+        "tinycloud_links_read_clock_skew_total",
+        "Links API responses whose Date header differs from the node clock by more than 60 seconds."
+    ).unwrap();
+    /// Delivery authorizations refused by the links-fetch rate limit. The one
+    /// label is the limit that held (`invoker` or `global`): never an invoker,
+    /// a link or a space.
+    pub static ref DELIVERY_RATE_LIMITED: IntCounterVec = register_int_counter_vec!(
+        "tinycloud_delivery_rate_limited_total",
+        "Delivery authorizations refused by the links-fetch rate limit, by scope.",
+        &["scope"]
     ).unwrap();
     pub static ref REQUEST_HISTOGRAM: HistogramVec = register_histogram_vec!(
         "tinycloud_http_request_duration_seconds",
@@ -93,6 +119,28 @@ lazy_static! {
         "Current number of idle connections in the database pool."
     )
     .unwrap();
+    /// The PostgreSQL `idle_in_transaction_session_timeout` the node's pool
+    /// sets on each connection, in milliseconds; 0 when it sets none (TC-3178).
+    pub static ref DB_IDLE_IN_TRANSACTION_TIMEOUT_MS: IntGauge = register_int_gauge!(
+        "tinycloud_db_idle_in_transaction_timeout_ms",
+        "Idle-in-transaction timeout the node's PostgreSQL pool sets, in milliseconds (0: none)."
+    )
+    .unwrap();
+    /// The PostgreSQL `statement_timeout` of the node's pool, in
+    /// milliseconds; 0 when off (TC-3178).
+    pub static ref DB_STATEMENT_TIMEOUT_MS: IntGauge = register_int_gauge!(
+        "tinycloud_db_statement_timeout_ms",
+        "Statement timeout of the node's PostgreSQL pool, in milliseconds (0: off)."
+    )
+    .unwrap();
+    /// How the node's pool applies its statement timeout: 1 on the mode in
+    /// effect (`session`, `local` or `off`), 0 on the others (TC-3178).
+    pub static ref DB_STATEMENT_TIMEOUT_MODE: IntGaugeVec = register_int_gauge_vec!(
+        "tinycloud_db_statement_timeout_mode",
+        "Statement timeout mode of the node's PostgreSQL pool: 1 on the mode in effect.",
+        &["mode"]
+    )
+    .unwrap();
     /// Cumulative durable read-audit records committed.
     pub static ref READ_AUDIT_RECORDS: IntCounter = register_int_counter!(
         "tinycloud_read_audit_records_total",
@@ -121,6 +169,12 @@ lazy_static! {
     pub static ref READ_AUDIT_BUSY: IntCounter = register_int_counter!(
         "tinycloud_read_audit_busy_total",
         "Reads answered read_audit_busy because their audit record was not committed in time."
+    )
+    .unwrap();
+    /// Read-audit batches abandoned at the commit bound (TC-2035).
+    pub static ref READ_AUDIT_BATCH_TIMEOUTS: IntCounter = register_int_counter!(
+        "tinycloud_read_audit_batch_timeout_total",
+        "Read-audit commit batches abandoned because their commit did not finish within its bound."
     )
     .unwrap();
     /// Reads answered as stopped because the read-audit drain was gone.
@@ -164,6 +218,23 @@ lazy_static! {
     pub static ref DATABASE_MULTI_PROOF_REFUSED: IntCounter = register_int_counter!(
         "tinycloud_database_multi_proof_refused_total",
         "SQL and DuckDB invocations refused because they cited more than one SQL or DuckDB proof."
+    )
+    .unwrap();
+    /// Free bytes an unprivileged process can still allocate on the filesystem
+    /// behind each local store. The label is the store (`sql`, `duckdb`).
+    pub static ref STORAGE_FREE_BYTES: IntGaugeVec = register_int_gauge_vec!(
+        "tinycloud_storage_free_bytes",
+        "Free bytes on the filesystem behind each local store, by store.",
+        &["store"]
+    )
+    .unwrap();
+    /// Requests answered `507 sql_disk_headroom` (any SQL request whose error
+    /// maps to it: writes, and exports or queries that hit a full disk). The
+    /// label is the engine (`sql`).
+    pub static ref DISK_HEADROOM_REFUSALS: IntCounterVec = register_int_counter_vec!(
+        "tinycloud_disk_headroom_refusals_total",
+        "Requests refused for disk headroom, by engine.",
+        &["engine"]
     )
     .unwrap();
 }
@@ -236,6 +307,50 @@ pub fn set_db_pool_gauges(size: i64, idle: i64) {
     }
 }
 
+/// Record the timeouts the PostgreSQL pool was built with, so an operator can
+/// read back what is in effect without the startup log (TC-3178).
+/// `idle_in_transaction_timeout_ms` is the value actually set: 0 when off or
+/// in `local` mode. Configuration facts set once at startup, so not gated on
+/// [`enabled`]: they are only served where the metrics endpoint is.
+pub fn set_db_pool_timeouts(
+    statement: tinycloud_core::db_pool::StatementTimeouts,
+    idle_in_transaction_timeout_ms: u64,
+) {
+    use tinycloud_core::db_pool::StatementTimeoutMode;
+    let statement_timeout_ms = match statement.mode {
+        StatementTimeoutMode::Off => 0,
+        StatementTimeoutMode::Session | StatementTimeoutMode::Local => statement.base.as_millis(),
+    };
+    DB_STATEMENT_TIMEOUT_MS.set(i64::try_from(statement_timeout_ms).unwrap_or(i64::MAX));
+    DB_IDLE_IN_TRANSACTION_TIMEOUT_MS
+        .set(i64::try_from(idle_in_transaction_timeout_ms).unwrap_or(i64::MAX));
+    for (mode, label) in [
+        (StatementTimeoutMode::Session, "session"),
+        (StatementTimeoutMode::Local, "local"),
+        (StatementTimeoutMode::Off, "off"),
+    ] {
+        DB_STATEMENT_TIMEOUT_MODE
+            .with_label_values(&[label])
+            .set(i64::from(statement.mode == mode));
+    }
+}
+
+/// Record the free bytes behind a local store from a sampler tick.
+pub fn set_storage_free_bytes(store: &str, free_bytes: u64) {
+    if enabled() {
+        STORAGE_FREE_BYTES
+            .with_label_values(&[store])
+            .set(i64::try_from(free_bytes).unwrap_or(i64::MAX));
+    }
+}
+
+/// Count one write refused for disk headroom.
+pub fn observe_disk_headroom_refusal(engine: &str) {
+    if enabled() {
+        DISK_HEADROOM_REFUSALS.with_label_values(&[engine]).inc();
+    }
+}
+
 /// Advance the cumulative read-audit counters by the deltas since the
 /// previous sampler tick, and set the read-audit gauges. The pipeline's
 /// counts are process-cumulative and monotonic, so the counters advance by
@@ -251,6 +366,10 @@ pub fn observe_read_audit(
             .inc_by(now.failed_batches.saturating_sub(previous.failed_batches));
         READ_AUDIT_ABANDONED.inc_by(now.abandoned.saturating_sub(previous.abandoned));
         READ_AUDIT_BUSY.inc_by(now.busy.saturating_sub(previous.busy));
+        READ_AUDIT_BATCH_TIMEOUTS.inc_by(
+            now.timed_out_batches
+                .saturating_sub(previous.timed_out_batches),
+        );
         READ_AUDIT_STOPPED.inc_by(now.stopped.saturating_sub(previous.stopped));
         READ_AUDIT_QUEUE_DEPTH.set(now.queue_depth as i64);
         READ_AUDIT_IN_FLIGHT_MS.set(now.in_flight_batch_age_ms as i64);
@@ -434,5 +553,45 @@ mod tests {
         // The label set is fixed and bounded.
         assert_eq!(TimeRejection::Expired.as_str(), "expired");
         assert_eq!(TimeRejection::NotYetValid.as_str(), "not_yet_valid");
+    }
+
+    #[test]
+    fn pool_timeout_gauges_report_the_settings_in_effect() {
+        use tinycloud_core::db_pool::{StatementTimeoutMode, StatementTimeouts};
+        let mode = |label: &str| DB_STATEMENT_TIMEOUT_MODE.with_label_values(&[label]).get();
+
+        set_db_pool_timeouts(
+            StatementTimeouts {
+                mode: StatementTimeoutMode::Session,
+                base: Duration::from_secs(30),
+            },
+            300_000,
+        );
+        assert_eq!(DB_STATEMENT_TIMEOUT_MS.get(), 30_000);
+        assert_eq!(DB_IDLE_IN_TRANSACTION_TIMEOUT_MS.get(), 300_000);
+        assert_eq!((mode("session"), mode("local"), mode("off")), (1, 0, 0));
+
+        // A later pool replaces every value; exactly one mode stays set.
+        set_db_pool_timeouts(
+            StatementTimeouts {
+                mode: StatementTimeoutMode::Local,
+                base: Duration::from_millis(300),
+            },
+            0,
+        );
+        assert_eq!(DB_STATEMENT_TIMEOUT_MS.get(), 300);
+        assert_eq!(DB_IDLE_IN_TRANSACTION_TIMEOUT_MS.get(), 0);
+        assert_eq!((mode("session"), mode("local"), mode("off")), (0, 1, 0));
+
+        // `off` reports no statement timeout whatever base remains configured.
+        set_db_pool_timeouts(
+            StatementTimeouts {
+                mode: StatementTimeoutMode::Off,
+                base: Duration::from_secs(30),
+            },
+            0,
+        );
+        assert_eq!(DB_STATEMENT_TIMEOUT_MS.get(), 0);
+        assert_eq!((mode("session"), mode("local"), mode("off")), (0, 0, 1));
     }
 }
