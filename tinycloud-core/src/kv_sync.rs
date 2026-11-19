@@ -3531,6 +3531,68 @@ pub(crate) mod tests {
         exercise.expect("TC-732 PostgreSQL collation resilience");
     }
 
+    #[tokio::test]
+    async fn postgres_quiet_prefix_sync_works_without_the_optional_index() {
+        let Some(fixture) = PostgresFixture::new(
+            "postgres_quiet_prefix_sync_works_without_the_optional_index",
+            1,
+        )
+        .await
+        else {
+            return;
+        };
+        let db = fixture.dbs[0].clone();
+        let owner = Owner::generate();
+        host(&db, &owner).await;
+        db.connection()
+            .execute_unprepared("DROP INDEX idx_current_kv_space_key_c")
+            .await
+            .unwrap();
+        run(&db, &owner, &[Op::Put("quiet/only", b"first")]).await;
+        let prefix = "quiet/".parse().unwrap();
+        let mut request = KvSyncRequest {
+            limit: 10,
+            cursor: None,
+            cursor_key: [7; 32],
+            retention_grant: None,
+        };
+        let (changes, more, cursor) =
+            kv_sync_read(db.connection(), &owner.space, &prefix, &request)
+                .await
+                .unwrap();
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].key.as_str(), "quiet/only");
+        assert!(!more);
+        request.cursor = Some(cursor.clone());
+
+        // Exhaust the 64-row probe so the poll needs the unindexed key fallback.
+        let busy_keys = (0..65).map(|n| format!("busy/{n}")).collect::<Vec<_>>();
+        let outside = busy_keys
+            .iter()
+            .map(|key| Op::Put(key, b"outside"))
+            .collect::<Vec<_>>();
+        run(&db, &owner, &outside).await;
+        let (changes, more, after_busy) =
+            kv_sync_read(db.connection(), &owner.space, &prefix, &request)
+                .await
+                .unwrap();
+        assert!(changes.is_empty());
+        assert!(!more);
+        assert_eq!(after_busy, cursor);
+
+        run(&db, &owner, &[Op::Put("quiet/new", b"inside")]).await;
+        let (changes, more, advanced) =
+            kv_sync_read(db.connection(), &owner.space, &prefix, &request)
+                .await
+                .unwrap();
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].key.as_str(), "quiet/new");
+        assert!(!more);
+        assert_ne!(advanced, cursor);
+        drop(db);
+        drop(fixture);
+    }
+
     async fn sequence_lock_is_free(conn: &DatabaseConnection, space: &SpaceId) -> bool {
         conn.query_one(Statement::from_sql_and_values(
             DbBackend::Postgres,
@@ -3617,8 +3679,6 @@ pub(crate) mod tests {
             }),
             None,
         );
-        use sea_orm_migration::{MigrationTrait, SchemaManager};
-
         let explain_sql = format!("EXPLAIN (ANALYZE, BUFFERS) {}", statement.sql);
         let values = statement.values.map(|values| values.0).unwrap_or_default();
         db.execute_unprepared("DROP INDEX CONCURRENTLY idx_current_kv_space_key_c")
@@ -3640,8 +3700,11 @@ pub(crate) mod tests {
         let build_db = db.clone();
         let build = tokio::spawn(async move {
             let started = std::time::Instant::now();
-            crate::migrations::m20261023_000000_current_kv_prefix_index::Migration
-                .up(&SchemaManager::new(&build_db))
+            build_db
+                .execute_unprepared(
+                    "CREATE INDEX CONCURRENTLY idx_current_kv_space_key_c \
+                     ON current_kv (space, key COLLATE \"C\")",
+                )
                 .await
                 .unwrap();
             started.elapsed()

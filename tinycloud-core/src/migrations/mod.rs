@@ -1,9 +1,4 @@
-use sea_orm::{
-    ConnectionTrait, DatabaseConnection, DatabaseTransaction, DbBackend, Statement,
-    TransactionTrait,
-};
 use sea_orm_migration::prelude::*;
-use sea_orm_migration::{IntoSchemaManagerConnection, SchemaManagerConnection};
 pub mod m20230510_101010_init_tables;
 pub mod m20260218_sql_database;
 pub mod m20260409_000000_hook_tables;
@@ -49,146 +44,9 @@ pub mod m20261117_000000_hook_subscription_headers;
 
 pub mod m20261109_000000_hook_delivery_lease;
 pub mod m20261117_000000_renewal_switch;
-pub mod m20261023_000000_current_kv_prefix_index;
+pub mod m20261119_000000_current_kv_prefix_index;
 
 pub struct Migrator;
-
-/// One PostgreSQL migration batch: a transaction that lifts the pool's
-/// `statement_timeout` (TC-1054) and bounds every lock wait (TC-1176). Both are
-/// `SET LOCAL`, so they end with the transaction.
-async fn begin_postgres_batch(db: &DatabaseConnection) -> Result<DatabaseTransaction, DbErr> {
-    let open = db.begin().await?;
-    open.execute_unprepared(crate::db_pool::EXEMPT_STATEMENT_TIMEOUT)
-        .await?;
-    open.execute_unprepared(&format!(
-        "SET LOCAL lock_timeout = '{}'",
-        crate::db::MIGRATION_LOCK_TIMEOUT
-    ))
-    .await?;
-    Ok(open)
-}
-
-/// SeaORM wraps every PostgreSQL migration batch in a transaction. The
-/// byte-ordered index cannot be built or dropped there: CONCURRENTLY must run
-/// between committed batches. Keep ordinary migrations atomic on either side.
-async fn postgres_migrate(
-    db: &DatabaseConnection,
-    steps: Option<u32>,
-    rollback: bool,
-) -> Result<(), DbErr> {
-    let initial = begin_postgres_batch(db).await?;
-    Migrator::install(&initial).await?;
-    let mut selected = if rollback {
-        Migrator::get_applied_migrations(&initial).await?
-    } else {
-        Migrator::get_pending_migrations(&initial).await?
-    };
-    if rollback {
-        selected.reverse();
-    }
-    let selected = selected
-        .into_iter()
-        .take(steps.map(|steps| steps as usize).unwrap_or(usize::MAX))
-        .map(|migration| migration.name().to_owned())
-        .collect::<Vec<_>>();
-    let mut migrations = Migrator::migrations();
-    if rollback {
-        migrations.reverse();
-    }
-    let mut transaction = Some(initial);
-    for migration in migrations {
-        if !selected.iter().any(|name| name == migration.name()) {
-            continue;
-        }
-        let concurrent = migration.name() == m20261023_000000_current_kv_prefix_index::NAME;
-        if concurrent {
-            if let Some(open) = transaction.take() {
-                open.commit().await?;
-            }
-            let manager = SchemaManager::new(db);
-            if rollback {
-                migration.down(&manager).await?;
-            } else {
-                migration.up(&manager).await?;
-            }
-        } else {
-            if transaction.is_none() {
-                transaction = Some(begin_postgres_batch(db).await?);
-            }
-            let open = transaction.as_ref().expect("transaction opened above");
-            let manager = SchemaManager::new(open);
-            if rollback {
-                migration.down(&manager).await?;
-            } else {
-                migration.up(&manager).await?;
-            }
-        }
-        if transaction.is_none() {
-            transaction = Some(begin_postgres_batch(db).await?);
-        }
-        let connection: &dyn ConnectionTrait =
-            transaction.as_ref().expect("transaction opened above");
-        if rollback {
-            connection
-                .execute(Statement::from_sql_and_values(
-                    DbBackend::Postgres,
-                    "DELETE FROM seaql_migrations WHERE version = $1",
-                    [migration.name().to_owned().into()],
-                ))
-                .await?;
-        } else {
-            // Another node can finish the same concurrent build between the
-            // pending-migration read and this write.
-            let sql = if concurrent {
-                "INSERT INTO seaql_migrations (version, applied_at) VALUES ($1, $2) \
-                 ON CONFLICT (version) DO NOTHING"
-            } else {
-                "INSERT INTO seaql_migrations (version, applied_at) VALUES ($1, $2)"
-            };
-            connection
-                .execute(Statement::from_sql_and_values(
-                    DbBackend::Postgres,
-                    sql,
-                    [
-                        migration.name().to_owned().into(),
-                        time::OffsetDateTime::now_utc().unix_timestamp().into(),
-                    ],
-                ))
-                .await?;
-        }
-    }
-    if let Some(open) = transaction {
-        open.commit().await?;
-    }
-    Ok(())
-}
-
-/// Use SeaORM's standard runner on SQLite/MySQL; only PostgreSQL needs a
-/// nontransactional break around the concurrent index.
-struct StandardMigrator;
-
-#[async_trait::async_trait]
-impl MigratorTrait for StandardMigrator {
-    fn migrations() -> Vec<Box<dyn MigrationTrait>> {
-        Migrator::migrations()
-    }
-}
-
-/// SeaORM's default maintenance methods bypass `up`/`down` and wrap their
-/// PostgreSQL work in one transaction. Reject them before touching schema or
-/// history rather than entering the nontransactional index migration.
-fn standard_maintenance_only<'c>(
-    db: SchemaManagerConnection<'c>,
-    operation: &str,
-) -> Result<SchemaManagerConnection<'c>, DbErr> {
-    if db.get_database_backend() == DbBackend::Postgres {
-        Err(DbErr::Custom(format!(
-            "PostgreSQL migrations support up/down only; {operation} is unsupported"
-        )))
-    } else {
-        Ok(db)
-    }
-}
 
 #[async_trait::async_trait]
 impl MigratorTrait for Migrator {
@@ -236,83 +94,8 @@ impl MigratorTrait for Migrator {
             Box::new(m20261117_000000_hook_subscription_headers::Migration),
             Box::new(m20261117_000000_renewal_switch::Migration),
             Box::new(m20261109_000000_hook_delivery_lease::Migration),
-            Box::new(m20261023_000000_current_kv_prefix_index::Migration),
+            Box::new(m20261119_000000_current_kv_prefix_index::Migration),
         ]
-    }
-
-    async fn fresh<'c, C>(db: C) -> Result<(), DbErr>
-    where
-        C: IntoSchemaManagerConnection<'c>,
-    {
-        StandardMigrator::fresh(standard_maintenance_only(
-            db.into_schema_manager_connection(),
-            "fresh",
-        )?)
-        .await
-    }
-
-    async fn refresh<'c, C>(db: C) -> Result<(), DbErr>
-    where
-        C: IntoSchemaManagerConnection<'c>,
-    {
-        StandardMigrator::refresh(standard_maintenance_only(
-            db.into_schema_manager_connection(),
-            "refresh",
-        )?)
-        .await
-    }
-
-    async fn reset<'c, C>(db: C) -> Result<(), DbErr>
-    where
-        C: IntoSchemaManagerConnection<'c>,
-    {
-        StandardMigrator::reset(standard_maintenance_only(
-            db.into_schema_manager_connection(),
-            "reset",
-        )?)
-        .await
-    }
-
-    async fn up<'c, C>(db: C, steps: Option<u32>) -> Result<(), DbErr>
-    where
-        C: IntoSchemaManagerConnection<'c>,
-    {
-        match db.into_schema_manager_connection() {
-            SchemaManagerConnection::Connection(conn)
-                if conn.get_database_backend() == DbBackend::Postgres =>
-            {
-                postgres_migrate(conn, steps, false).await
-            }
-            SchemaManagerConnection::Transaction(conn)
-                if conn.get_database_backend() == DbBackend::Postgres =>
-            {
-                Err(DbErr::Custom(
-                    "PostgreSQL migrations require a connection outside a transaction".into(),
-                ))
-            }
-            other => StandardMigrator::up(other, steps).await,
-        }
-    }
-
-    async fn down<'c, C>(db: C, steps: Option<u32>) -> Result<(), DbErr>
-    where
-        C: IntoSchemaManagerConnection<'c>,
-    {
-        match db.into_schema_manager_connection() {
-            SchemaManagerConnection::Connection(conn)
-                if conn.get_database_backend() == DbBackend::Postgres =>
-            {
-                postgres_migrate(conn, steps, true).await
-            }
-            SchemaManagerConnection::Transaction(conn)
-                if conn.get_database_backend() == DbBackend::Postgres =>
-            {
-                Err(DbErr::Custom(
-                    "PostgreSQL migrations require a connection outside a transaction".into(),
-                ))
-            }
-            other => StandardMigrator::down(other, steps).await,
-        }
     }
 }
 
@@ -452,58 +235,6 @@ mod release_line_tests {
     }
 
     #[tokio::test]
-    async fn postgres_maintenance_methods_reject_without_mutation() {
-        let Some(schema) = crate::test_support::PostgresTestSchema::new(
-            "postgres_maintenance_methods_reject_without_mutation",
-        )
-        .await
-        else {
-            return;
-        };
-        let db = &schema.conn;
-        db.execute_unprepared("CREATE TABLE tc737_stray (id integer)")
-            .await
-            .unwrap();
-        let before: i64 = db
-            .query_one(Statement::from_string(
-                DbBackend::Postgres,
-                "SELECT count(*) AS count FROM seaql_migrations",
-            ))
-            .await
-            .unwrap()
-            .unwrap()
-            .try_get("", "count")
-            .unwrap();
-        for (name, result) in [
-            ("fresh", Migrator::fresh(db).await),
-            ("refresh", Migrator::refresh(db).await),
-            ("reset", Migrator::reset(db).await),
-        ] {
-            assert!(
-                result
-                    .unwrap_err()
-                    .to_string()
-                    .contains(&format!("{name} is unsupported")),
-                "{name} must reject before DDL"
-            );
-        }
-        let row = db
-            .query_one(Statement::from_string(
-                DbBackend::Postgres,
-                "SELECT (SELECT count(*) FROM seaql_migrations) AS count, \
-                 to_regclass('tc737_stray') IS NOT NULL AS stray, \
-                 EXISTS(SELECT 1 FROM pg_index WHERE \
-                 indexrelid = to_regclass('idx_current_kv_space_key_c') AND indisvalid) AS valid",
-            ))
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(row.try_get::<i64>("", "count").unwrap(), before);
-        assert!(row.try_get::<bool>("", "stray").unwrap());
-        assert!(row.try_get::<bool>("", "valid").unwrap());
-    }
-
-    #[tokio::test]
     async fn postgres_tc1195_and_tc737_fresh_and_from_1206() {
         let Some(url) =
             crate::test_support::postgres_test_url("postgres_tc1195_and_tc737_fresh_and_from_1206")
@@ -519,19 +250,15 @@ mod release_line_tests {
         // Migrations main added after TC-1195 sit between it and TC-737's.
         let after_737 = migrations
             .iter()
-            .position(|migration| migration.name() == "m20261023_000000_current_kv_prefix_index")
+            .position(|migration| migration.name() == "m20261119_000000_current_kv_prefix_index")
             .unwrap() as u32
             + 1;
-        // Older same-timestamp migrations have historical registration order;
-        // the new release-line tail must never precede an already applied one.
-        for pair in migrations[before_1195 as usize..].windows(2) {
-            assert!(
-                pair[0].name() < pair[1].name(),
-                "new migration must follow its predecessor: {} before {}",
-                pair[0].name(),
-                pair[1].name()
-            );
-        }
+        // Preserve main's historical order; append TC-737 after its final migration.
+        assert_eq!(after_737 as usize, migrations.len());
+        assert_eq!(
+            migrations[migrations.len() - 2].name(),
+            "m20261109_000000_hook_delivery_lease"
+        );
         // v1.20.6 ends immediately before TC-1195 in the migration list.
         for (prior, with_737) in [
             ("fresh", false),

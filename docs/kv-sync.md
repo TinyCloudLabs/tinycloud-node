@@ -137,11 +137,12 @@ cursor.
 Read audit records every poll. Poll on demand, or no more often than every
 60 seconds.
 
-On PostgreSQL, a `(space, key COLLATE "C")` index bounds a quiet-prefix poll
-to keys inside that prefix even when other keys in the space keep changing.
-The byte collation matches the prefix range predicate; the older feed-order
-index still serves broad or active feeds. SQLite uses its existing
-`(space, key)` primary key. This does not advance the cursor on an empty poll.
+PostgreSQL prefix polls inspect at most 64 sequence candidates before falling
+back to byte-ordered key ranges when no match is found. Empty polls preserve
+the supplied cursor bytes. The optional `(space, key COLLATE "C")` index
+accelerates that fallback; sync remains correct without it. Boot only builds
+the index on an empty table with a bounded lock wait; populated tables require
+an operator's concurrent build described in [releasing.md](releasing.md).
 
 MySQL does not get this index: its prefix predicate casts `key` to binary,
 which does not seek the normal `(space, key)` index. MySQL's `kv/sync`
