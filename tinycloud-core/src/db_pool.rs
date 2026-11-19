@@ -6,13 +6,12 @@
 //! the network dropped while it sat idle therefore fails on its first use
 //! instead of being replaced at acquire. Two mechanisms make that safe:
 //!
-//! - [`RecoveringConnection`] retries a statement exactly once when it fails
-//!   with a connection-class error, but only when a second execution cannot
-//!   change the outcome: `BEGIN` (it failed, so no statement of the
-//!   transaction ran) and read-only statements. Everything else, including
-//!   every write and `COMMIT`, returns the error unchanged. Statements inside
-//!   a transaction are never retried: they run on the
-//!   [`DatabaseTransaction`]'s own connection, which this type never wraps.
+//! - [`RecoveringConnection`] never retries a statement, a `BEGIN` or a
+//!   `COMMIT` itself. It records a connection loss ([`PoolRecovery`]),
+//!   tracks writes ([`track_writes`]) and reports timeouts to the overload
+//!   signal. A lost connection is retried only by the one owner of the whole
+//!   operation ([`crate::db_retry::retry_owner`], TC-2610), and only when
+//!   nothing can have committed.
 //! - [`PoolRecovery`] remembers when a connection loss was last observed.
 //!   The pool's `before_acquire` hook pings an idle connection only if it
 //!   was released at or before that instant, or has sat idle for at least
@@ -23,11 +22,10 @@
 //!
 //! What this does not cover: statements that had already acquired a dead
 //! connection when the first loss was observed (a concurrent wave right
-//! after a failover) each meet that connection. The reads and `BEGIN`s
-//! among them are retried once on a checked connection; each write among
-//! them fails. A reaper faster than [`IDLE_REVALIDATE_AFTER`] is covered
-//! only by the loss rule: the first statement on each reaped connection
-//! fails, and is retried if it is a read or `BEGIN`.
+//! after a failover) each meet that connection. Their operation's owner
+//! retries it once on a checked connection if nothing committed. A reaper
+//! faster than [`IDLE_REVALIDATE_AFTER`] is covered only by the loss rule:
+//! the first statement on each reaped connection fails.
 //!
 //! sqlx pings a connection when it is released to the pool and closes it if
 //! that ping fails, so a connection is known to be live when it enters the
@@ -43,7 +41,7 @@ use std::{
     future::Future,
     pin::Pin,
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc,
     },
     time::{Duration, Instant},
@@ -55,7 +53,10 @@ use sea_orm::{
     ExecResult, IsolationLevel, QueryResult, Statement, TransactionError, TransactionTrait,
 };
 
-use crate::telemetry::{observe_db_connection_event, DbConnectionEvent};
+use crate::{
+    db_retry::RetryPolicy,
+    telemetry::{observe_db_connection_event, DbConnectionEvent},
+};
 
 /// The node's pooled database connection.
 ///
@@ -98,29 +99,25 @@ impl RecoveringConnection {
     }
 
     /// Record the `statement_timeout` policy the pool was built with, so
-    /// [`Self::begin`] (in [`StatementTimeoutMode::Local`]) and
-    /// [`Self::begin_bulk`] can scope it. PostgreSQL only; other backends ignore it.
+    /// [`Self::begin`] can scope it in [`StatementTimeoutMode::Local`].
+    /// PostgreSQL only; other backends ignore it.
     pub fn with_statement_timeouts(mut self, statement_timeouts: StatementTimeouts) -> Self {
         self.statement_timeouts = Some(statement_timeouts);
         self
     }
 
-    /// Retry a statement after a lost connection only if its first attempt
-    /// failed within `window` (TC-1054). A connection found dead at once (reaped
-    /// while idle) is still retried; one that took a keepalive or
-    /// `TCP_USER_TIMEOUT` expiry to detect is not, so one statement's
-    /// connection-loss detection costs at most one detection plus `window`,
-    /// not two. This bounds the retry only, not the request.
+    /// The operation budget (TC-2610, `database.retry_window_ms`): the
+    /// longest an operation, its backoff and its one retry may take. A pool
+    /// without it never retries.
     pub fn with_retry_window(mut self, window: Duration) -> Self {
         self.retry_window = Some(window);
         self
     }
 
-    /// Whether an attempt that started at `started` and lost its connection
-    /// may be retried.
-    fn within_retry_window(&self, started: Instant) -> bool {
-        self.retry_window
-            .is_none_or(|window| started.elapsed() <= window)
+    /// The [`RetryPolicy`] for [`crate::db_retry::retry_owner`], if a budget
+    /// was set with [`Self::with_retry_window`].
+    pub fn retry_policy(&self) -> Option<RetryPolicy> {
+        self.retry_window.map(RetryPolicy::new)
     }
 
     /// The `statement_timeout` policy, when one was recorded.
@@ -145,55 +142,52 @@ impl RecoveringConnection {
     }
 
     /// Record an observed connection loss.
-    fn lost(&self, operation: &'static str, error: &DbErr, retrying: bool) {
+    fn lost(&self, operation: &'static str, error: &DbErr) {
         if let Some(recovery) = &self.recovery {
             recovery.mark_lost();
-            if retrying {
-                recovery.retries.fetch_add(1, Ordering::Relaxed);
-            }
         }
         observe_db_connection_event(DbConnectionEvent::Lost);
-        if retrying {
-            observe_db_connection_event(DbConnectionEvent::Retried);
-        }
         // Never the statement text or its values (TC-961).
         tracing::warn!(
             operation,
             error_class = connection_error_class(error).unwrap_or("other"),
-            retrying,
             "database connection lost"
         );
     }
 
-    /// Run `attempt` and, if it fails with a connection-class error, run it
-    /// once more when `retryable`.
+    /// Record a failed statement: a lost connection, or a timeout that
+    /// suppresses retries ([`crate::db_retry::OverloadSignal`]).
+    fn observe_failure(&self, operation: &'static str, error: &DbErr) {
+        if is_connection_error(error) {
+            self.lost(operation, error);
+        }
+        crate::db_retry::note_failure(error);
+    }
+
+    /// Run `attempt` once. `faultable` marks a read or `BEGIN`, the
+    /// statements a test fault plan may fail.
     async fn run<T, F, Fut>(
         &self,
         operation: &'static str,
-        retryable: bool,
+        faultable: bool,
         attempt: F,
     ) -> Result<T, DbErr>
     where
-        F: Fn() -> Fut,
+        F: FnOnce() -> Fut,
         Fut: Future<Output = Result<T, DbErr>>,
     {
-        let started = Instant::now();
-        match attempt().await {
-            Err(error) if is_connection_error(&error) => {
-                let retrying = retryable && self.within_retry_window(started);
-                self.lost(operation, &error, retrying);
-                if retrying {
-                    self.retried(operation, attempt().await)
-                } else {
-                    Err(error)
-                }
-            }
-            result => result,
+        let result = match fault::take(faultable) {
+            Some(error) => Err(error),
+            None => attempt().await,
+        };
+        if let Err(error) = &result {
+            self.observe_failure(operation, error);
         }
+        result
     }
 
-    /// [`Self::run`] for a statement that each attempt consumes. Only a
-    /// read-only statement is retryable, and only it is cloned, once.
+    /// [`Self::run`] for a statement that the attempt consumes; a write is
+    /// tracked for [`track_writes`].
     async fn run_statement<T, F, Fut>(
         &self,
         operation: &'static str,
@@ -201,119 +195,45 @@ impl RecoveringConnection {
         attempt: F,
     ) -> Result<T, DbErr>
     where
-        F: Fn(Statement) -> Fut,
+        F: FnOnce(Statement) -> Fut,
         Fut: Future<Output = Result<T, DbErr>>,
     {
-        let retry = is_read_only_statement(&stmt.sql).then(|| stmt.clone());
-        let write = retry.is_none();
-        let in_flight = InFlightWrite::arm(write);
-        let started = Instant::now();
-        let result = match attempt(stmt).await {
-            Err(error) if is_connection_error(&error) => {
-                let retry = retry.filter(|_| self.within_retry_window(started));
-                self.lost(operation, &error, retry.is_some());
-                match retry {
-                    Some(stmt) => self.retried(operation, attempt(stmt).await),
-                    None => Err(error),
-                }
-            }
-            result => result,
+        let read_only = is_read_only_statement(&stmt.sql);
+        let in_flight = InFlightWrite::arm(!read_only);
+        let result = match fault::take(read_only) {
+            Some(error) => Err(error),
+            None => attempt(stmt).await,
         };
+        if let Err(error) = &result {
+            self.observe_failure(operation, error);
+        }
         in_flight.disarm();
-        if write {
+        if !read_only {
             note_write_outcome(&result);
         }
         result
     }
 
-    /// Execute a write the caller asserts is idempotent, retrying it once
-    /// on a connection-class error like a read-only statement.
-    ///
-    /// The caller asserts that running `stmt` a second time is a no-op even
-    /// if the first run committed before its connection was lost (for
-    /// example: every row it writes is an `INSERT ... ON CONFLICT DO NOTHING`
-    /// on a key fixed by the statement, so a second run finds the rows and
-    /// writes nothing). The read-only classifier cannot see that, so without
-    /// this assertion such a statement is never retried. Do not use it for a
-    /// statement whose effect or result depends on whether it already ran:
-    /// the replay guard's `INSERT ... ON CONFLICT DO NOTHING` reports a
-    /// conflict as a replay, so it must not be retried.
-    pub async fn execute_idempotent(&self, stmt: Statement) -> Result<ExecResult, DbErr> {
-        let started = Instant::now();
-        let in_flight = InFlightWrite::arm(true);
-        let result = match self.conn.execute(stmt.clone()).await {
-            Err(error) if is_connection_error(&error) && !self.within_retry_window(started) => {
-                self.lost("execute_idempotent", &error, false);
-                Err(error)
-            }
-            Err(error) if is_connection_error(&error) => {
-                self.lost("execute_idempotent", &error, true);
-                if let Some(recovery) = &self.recovery {
-                    recovery.idempotent_retries.fetch_add(1, Ordering::Relaxed);
-                }
-                self.retried("execute_idempotent", self.conn.execute(stmt).await)
-            }
-            result => result,
-        };
-        in_flight.disarm();
-        note_write_outcome(&result);
-        result
-    }
-
-    /// The outcome of the one retry. It is never retried again, but a
-    /// connection lost again is still recorded.
-    fn retried<T>(&self, operation: &'static str, result: Result<T, DbErr>) -> Result<T, DbErr> {
-        if let Err(error) = &result {
-            if is_connection_error(error) {
-                self.lost(operation, error, false);
-            }
-        }
-        result
+    /// Pre-upload authorization and orphan registration share one connection.
+    /// Reserve SQLite's database writer before authorization reads, just like
+    /// the other write paths: a separate collector connection must not commit
+    /// after our snapshot and turn registration into SQLITE_BUSY_SNAPSHOT.
+    /// This transaction changes only retryable candidate metadata and commits
+    /// before blob persistence, so its uncertain outcome cannot mean a
+    /// user-visible KV write committed.
+    pub(crate) async fn begin_preparatory(&self) -> Result<DatabaseTransaction, DbErr> {
+        let transaction = self
+            .run("begin_preparatory", true, || {
+                crate::db::begin_write_transaction(&self.conn, None)
+            })
+            .await?;
+        // A read-write transaction: a loss after this point is uncertain.
+        note_transaction_began();
+        self.scope_local_timeout(transaction).await
     }
 }
 
 impl RecoveringConnection {
-    /// Open a scope whose statements are allowed the bulk `statement_timeout`
-    /// ([`StatementTimeouts::bulk`]), for statements that legitimately move a
-    /// whole database artifact (TC-1054). Finish it with
-    /// [`BulkScope::commit`]; dropping it rolls back.
-    ///
-    /// On PostgreSQL with a statement timeout configured, the scope is a
-    /// transaction opened with `SET LOCAL statement_timeout`: three more
-    /// round trips (`BEGIN`, `SET LOCAL`, `COMMIT`), so use it only on
-    /// infrequent paths. Statements in it are not retried after a lost
-    /// connection; a read-only scope is not retried either. Everywhere
-    /// else the scope is the pool itself, statement by statement, under the
-    /// usual retry policy.
-    pub async fn begin_bulk(&self) -> Result<BulkScope, DbErr> {
-        let scope = self.begin_bulk_read().await?;
-        if matches!(scope, BulkScope::Transaction(_)) {
-            note_write_may_have_applied();
-        }
-        Ok(scope)
-    }
-
-    /// [`Self::begin_bulk`] for a scope that only reads: it does not count as
-    /// a write that may have taken effect ([`track_writes`]).
-    pub async fn begin_bulk_read(&self) -> Result<BulkScope, DbErr> {
-        let Some(timeout) = self.bulk_statement_timeout() else {
-            return Ok(BulkScope::Pool(self.clone()));
-        };
-        let transaction = self.run("begin", true, || self.conn.begin()).await?;
-        transaction
-            .execute_unprepared(&set_local_statement_timeout(timeout))
-            .await?;
-        Ok(BulkScope::Transaction(transaction))
-    }
-
-    /// The `statement_timeout` a [`Self::begin_bulk`] transaction runs with, or
-    /// `None` when no statement timeout applies to this pool.
-    fn bulk_statement_timeout(&self) -> Option<Duration> {
-        let timeouts = self.statement_timeouts?;
-        (self.conn.get_database_backend() == DatabaseBackend::Postgres && timeouts.is_enabled())
-            .then_some(timeouts.bulk)
-    }
-
     /// Apply [`StatementTimeoutMode::Local`] to a transaction just begun.
     async fn scope_local_timeout(
         &self,
@@ -333,75 +253,6 @@ impl RecoveringConnection {
     }
 }
 
-/// A [`RecoveringConnection::begin_bulk`] scope: the pool itself, or the
-/// transaction that raised the statement timeout.
-pub enum BulkScope {
-    Pool(RecoveringConnection),
-    Transaction(DatabaseTransaction),
-}
-
-impl BulkScope {
-    /// Commit the scope's transaction, if it has one.
-    pub async fn commit(self) -> Result<(), DbErr> {
-        match self {
-            Self::Pool(_) => Ok(()),
-            Self::Transaction(transaction) => transaction.commit().await,
-        }
-    }
-}
-
-#[async_trait::async_trait]
-impl ConnectionTrait for BulkScope {
-    fn get_database_backend(&self) -> DatabaseBackend {
-        match self {
-            Self::Pool(conn) => conn.get_database_backend(),
-            Self::Transaction(transaction) => transaction.get_database_backend(),
-        }
-    }
-
-    async fn execute(&self, stmt: Statement) -> Result<ExecResult, DbErr> {
-        match self {
-            Self::Pool(conn) => conn.execute(stmt).await,
-            Self::Transaction(transaction) => transaction.execute(stmt).await,
-        }
-    }
-
-    async fn execute_unprepared(&self, sql: &str) -> Result<ExecResult, DbErr> {
-        match self {
-            Self::Pool(conn) => conn.execute_unprepared(sql).await,
-            Self::Transaction(transaction) => transaction.execute_unprepared(sql).await,
-        }
-    }
-
-    async fn query_one(&self, stmt: Statement) -> Result<Option<QueryResult>, DbErr> {
-        match self {
-            Self::Pool(conn) => conn.query_one(stmt).await,
-            Self::Transaction(transaction) => transaction.query_one(stmt).await,
-        }
-    }
-
-    async fn query_all(&self, stmt: Statement) -> Result<Vec<QueryResult>, DbErr> {
-        match self {
-            Self::Pool(conn) => conn.query_all(stmt).await,
-            Self::Transaction(transaction) => transaction.query_all(stmt).await,
-        }
-    }
-
-    fn support_returning(&self) -> bool {
-        match self {
-            Self::Pool(conn) => conn.support_returning(),
-            Self::Transaction(transaction) => transaction.support_returning(),
-        }
-    }
-
-    fn is_mock_connection(&self) -> bool {
-        match self {
-            Self::Pool(conn) => conn.is_mock_connection(),
-            Self::Transaction(transaction) => transaction.is_mock_connection(),
-        }
-    }
-}
-
 /// How the node's PostgreSQL pool applies `statement_timeout` (TC-1054).
 #[derive(
     Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
@@ -413,9 +264,9 @@ pub enum StatementTimeoutMode {
     /// autocommit ones included. Behind a transaction-pooling proxy
     /// (PgBouncer, PlanetScale PSBouncer) the `SET` lands on whichever server
     /// connection served it, so coverage is best-effort there and the setting
-    /// can reach other clients of the proxy. The scoped limits
-    /// ([`EXEMPT_STATEMENT_TIMEOUT`], [`RecoveringConnection::begin_bulk`])
-    /// use `SET LOCAL` and stay inside their transaction.
+    /// can reach other clients of the proxy. The migrations' exemption
+    /// ([`EXEMPT_STATEMENT_TIMEOUT`]) uses `SET LOCAL` and stays inside its
+    /// transaction.
     #[default]
     Session,
     /// `SET LOCAL statement_timeout` at the start of every explicit
@@ -433,9 +284,6 @@ pub struct StatementTimeouts {
     /// The timeout of every statement. Zero disables it, like
     /// [`StatementTimeoutMode::Off`].
     pub base: Duration,
-    /// The timeout of a [`RecoveringConnection::begin_bulk`] scope's
-    /// statements: whole-artifact loads and full checkpoint saves.
-    pub bulk: Duration,
 }
 
 impl StatementTimeouts {
@@ -548,15 +396,15 @@ impl ConnectionTrait for RecoveringConnection {
 
 #[async_trait::async_trait]
 impl TransactionTrait for RecoveringConnection {
-    /// `BEGIN` is retried once on a connection-class error: it failed, so no
-    /// statement of the transaction ran. In [`StatementTimeoutMode::Local`]
-    /// the transaction then sets its `statement_timeout` (one more round
-    /// trip).
+    /// `BEGIN` runs once; a lost connection is retried by the operation's
+    /// owner ([`crate::db_retry::retry_owner`]), which knows nothing
+    /// committed. In [`StatementTimeoutMode::Local`] the transaction then
+    /// sets its `statement_timeout` (one more round trip).
     async fn begin(&self) -> Result<DatabaseTransaction, DbErr> {
         let transaction = self.run("begin", true, || self.conn.begin()).await?;
         // Its statements and COMMIT bypass this type: from here on, a write
         // may take effect.
-        note_write_may_have_applied();
+        note_transaction_began();
         self.scope_local_timeout(transaction).await
     }
 
@@ -571,12 +419,15 @@ impl TransactionTrait for RecoveringConnection {
             })
             .await?;
         if access_mode != Some(AccessMode::ReadOnly) {
-            note_write_may_have_applied();
+            note_transaction_began();
+            if let Some(error) = fault::take_after_begin() {
+                return Err(error);
+            }
         }
         self.scope_local_timeout(transaction).await
     }
 
-    /// sea-orm's `transaction`, on top of the retried [`Self::begin`]. The
+    /// sea-orm's `transaction`, on top of [`Self::begin`]. The
     /// callback runs exactly once.
     async fn transaction<F, T, E>(&self, callback: F) -> Result<T, TransactionError<E>>
     where
@@ -670,8 +521,6 @@ pub struct PoolRecovery {
     /// means no loss has been observed.
     lost_at: AtomicU64,
     losses: AtomicU64,
-    retries: AtomicU64,
-    idempotent_retries: AtomicU64,
     revalidations: AtomicU64,
     revalidation_failures: AtomicU64,
 }
@@ -681,11 +530,6 @@ pub struct PoolRecovery {
 pub struct PoolRecoveryStats {
     /// Statements or `BEGIN`s that failed with a connection-class error.
     pub losses: u64,
-    /// Of those, the ones that were retried.
-    pub retries: u64,
-    /// Of the retries, those of a write the caller asserted is idempotent
-    /// (`RecoveringConnection::execute_idempotent`).
-    pub idempotent_retries: u64,
     /// Idle connections pinged by the acquire hook.
     pub revalidations: u64,
     /// Of those, the ones whose ping failed and that were closed.
@@ -699,8 +543,6 @@ impl Default for PoolRecovery {
             idle_revalidate_after: IDLE_REVALIDATE_AFTER,
             lost_at: AtomicU64::new(0),
             losses: AtomicU64::new(0),
-            retries: AtomicU64::new(0),
-            idempotent_retries: AtomicU64::new(0),
             revalidations: AtomicU64::new(0),
             revalidation_failures: AtomicU64::new(0),
         }
@@ -752,8 +594,6 @@ impl PoolRecovery {
     pub fn stats(&self) -> PoolRecoveryStats {
         PoolRecoveryStats {
             losses: self.losses.load(Ordering::Relaxed),
-            retries: self.retries.load(Ordering::Relaxed),
-            idempotent_retries: self.idempotent_retries.load(Ordering::Relaxed),
             revalidations: self.revalidations.load(Ordering::Relaxed),
             revalidation_failures: self.revalidation_failures.load(Ordering::Relaxed),
         }
@@ -819,7 +659,7 @@ pub fn is_connection_error(error: &DbErr) -> bool {
     connection_error_class(error).is_some()
 }
 
-fn connection_error_class(error: &DbErr) -> Option<&'static str> {
+pub(crate) fn connection_error_class(error: &DbErr) -> Option<&'static str> {
     let (DbErr::Conn(RuntimeErr::SqlxError(error))
     | DbErr::Exec(RuntimeErr::SqlxError(error))
     | DbErr::Query(RuntimeErr::SqlxError(error))) = error
@@ -852,9 +692,28 @@ fn connection_error_class(error: &DbErr) -> Option<&'static str> {
     }
 }
 
+/// What one [`track_writes`] scope has seen.
+#[derive(Debug, Default)]
+pub(crate) struct WriteState {
+    applied: AtomicBool,
+    explicit_transaction: AtomicBool,
+}
+
+impl WriteState {
+    /// A write may have taken effect.
+    pub(crate) fn applied(&self) -> bool {
+        self.applied.load(Ordering::SeqCst)
+    }
+
+    /// An explicit transaction began, so a `COMMIT` may be on the wire.
+    pub(crate) fn explicit_transaction(&self) -> bool {
+        self.explicit_transaction.load(Ordering::SeqCst)
+    }
+}
+
 tokio::task_local! {
     /// Set within [`track_writes`] once a write may have taken effect.
-    static WRITE_MAY_HAVE_APPLIED: std::cell::Cell<bool>;
+    pub(crate) static WRITE_MAY_HAVE_APPLIED: Arc<WriteState>;
 }
 
 /// Run `operation` and report whether any write it issued through a
@@ -871,14 +730,33 @@ pub fn track_writes<F: Future>(operation: F) -> impl Future<Output = (F::Output,
     // whole request handlers, and holding one inline in every caller's
     // state overflows the test threads' stacks in debug builds.
     let operation = Box::pin(operation);
-    WRITE_MAY_HAVE_APPLIED.scope(std::cell::Cell::new(false), async move {
+    WRITE_MAY_HAVE_APPLIED.scope(Arc::new(WriteState::default()), async move {
         let output = operation.await;
-        (output, WRITE_MAY_HAVE_APPLIED.with(std::cell::Cell::get))
+        (output, WRITE_MAY_HAVE_APPLIED.with(|state| state.applied()))
     })
 }
 
 fn note_write_may_have_applied() {
-    let _ = WRITE_MAY_HAVE_APPLIED.try_with(|flag| flag.set(true));
+    let _ = WRITE_MAY_HAVE_APPLIED.try_with(|state| state.applied.store(true, Ordering::SeqCst));
+}
+
+/// An explicit read-write transaction began: its statements and `COMMIT`
+/// bypass this type, so from here on a write may take effect.
+pub(crate) fn note_transaction_began() {
+    let _ = WRITE_MAY_HAVE_APPLIED.try_with(|state| {
+        state.applied.store(true, Ordering::SeqCst);
+        state.explicit_transaction.store(true, Ordering::SeqCst);
+    });
+}
+
+#[cfg(test)]
+pub(crate) fn note_write_outcome_for_tests<T>(result: &Result<T, DbErr>) {
+    note_write_outcome(result);
+}
+
+#[cfg(test)]
+pub(crate) fn arm_in_flight_write() -> InFlightWrite {
+    InFlightWrite::arm(true)
 }
 
 /// Record a write statement's result for [`track_writes`].
@@ -898,7 +776,7 @@ fn note_write_outcome<T>(result: &Result<T, DbErr>) {
 /// the future is dropped before its result arrives, the guard notes the write
 /// as possibly applied, so [`track_writes`] reports an unknown outcome
 /// instead of a safe retry.
-struct InFlightWrite {
+pub(crate) struct InFlightWrite {
     armed: bool,
 }
 
@@ -918,6 +796,121 @@ impl Drop for InFlightWrite {
         if self.armed {
             note_write_may_have_applied();
         }
+    }
+}
+
+/// Fault injection for the tests of what an operation does when its
+/// connection is lost (TC-2346). SQLite has no connection to lose, so a
+/// test scopes a [`fault::Plan`] around a request: while the request runs
+/// inside [`track_writes`], its next read-only statements and `BEGIN`s fail
+/// with the plan's error, as they would on a dead connection, and pass
+/// through the pool wrapper's own retry policy and the write tracker like
+/// any real loss. Never part of a production build (`test-util`).
+#[cfg(feature = "test-util")]
+pub mod fault {
+    use std::future::Future;
+    use std::sync::{
+        atomic::{AtomicU32, Ordering},
+        Arc,
+    };
+
+    use sea_orm::DbErr;
+
+    tokio::task_local! {
+        static PLAN: Plan;
+    }
+
+    /// Fails the next `count` read-only statements or `BEGIN`s, then passes
+    /// everything through. Two failures defeat the pool wrapper's one
+    /// statement retry, so the operation itself fails.
+    #[derive(Clone)]
+    pub struct Plan {
+        remaining: Arc<AtomicU32>,
+        after_begin: Arc<AtomicU32>,
+        injected: Arc<AtomicU32>,
+        error: fn() -> DbErr,
+    }
+
+    impl Plan {
+        pub fn new(count: u32, error: fn() -> DbErr) -> Self {
+            Self {
+                remaining: Arc::new(AtomicU32::new(count)),
+                after_begin: Arc::default(),
+                injected: Arc::default(),
+                error,
+            }
+        }
+
+        /// Also fail the next `count` read-write transactions right after
+        /// their `BEGIN` succeeded: the transaction began on the server and
+        /// the connection is then lost, so a write may have applied.
+        pub fn after_begin(self, count: u32) -> Self {
+            self.after_begin.store(count, Ordering::SeqCst);
+            self
+        }
+
+        /// How many failures have been injected so far.
+        pub fn injected(&self) -> u32 {
+            self.injected.load(Ordering::SeqCst)
+        }
+
+        /// Run `future` with this plan in force.
+        pub async fn scope<F: Future>(&self, future: F) -> F::Output {
+            PLAN.scope(self.clone(), future).await
+        }
+    }
+
+    /// The next injected failure, if a plan is in force, the caller is inside
+    /// [`super::track_writes`] and `retryable` (a read or a `BEGIN`).
+    pub(super) fn take(retryable: bool) -> Option<DbErr> {
+        if !retryable || super::WRITE_MAY_HAVE_APPLIED.try_with(|_| ()).is_err() {
+            return None;
+        }
+        PLAN.try_with(|plan| {
+            plan.remaining
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                .ok()
+                .map(|_| {
+                    plan.injected.fetch_add(1, Ordering::SeqCst);
+                    (plan.error)()
+                })
+        })
+        .ok()
+        .flatten()
+    }
+
+    /// The failure to inject right after a read-write `BEGIN` succeeded, if
+    /// a plan asks for one ([`Plan::after_begin`]).
+    pub(super) fn take_after_begin() -> Option<DbErr> {
+        if super::WRITE_MAY_HAVE_APPLIED.try_with(|_| ()).is_err() {
+            return None;
+        }
+        PLAN.try_with(|plan| {
+            plan.after_begin
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                .ok()
+                .map(|_| {
+                    plan.injected.fetch_add(1, Ordering::SeqCst);
+                    (plan.error)()
+                })
+        })
+        .ok()
+        .flatten()
+    }
+}
+
+#[cfg(not(feature = "test-util"))]
+mod fault {
+    use sea_orm::DbErr;
+
+    #[inline(always)]
+    pub(super) fn take(_retryable: bool) -> Option<DbErr> {
+        None
+    }
+
+    #[inline(always)]
+    pub(super) fn take_after_begin() -> Option<DbErr> {
+        None
     }
 }
 
@@ -1498,7 +1491,6 @@ mod tests {
         let timeouts = |mode, base_ms| StatementTimeouts {
             mode,
             base: Duration::from_millis(base_ms),
-            bulk: Duration::from_secs(120),
         };
         assert_eq!(
             timeouts(StatementTimeoutMode::Session, 30_000)
@@ -1549,12 +1541,6 @@ mod tests {
                 .rollback()
                 .await
                 .unwrap();
-            conn.begin_bulk_read()
-                .await
-                .unwrap()
-                .commit()
-                .await
-                .unwrap();
         })
         .await;
         assert!(!applied, "reads only");
@@ -1597,64 +1583,12 @@ mod tests {
         );
     }
 
-    /// A read whose connection is lost is retried only if that attempt
-    /// failed within the retry window: a connection found dead at once is
-    /// retried, one whose loss took a keepalive expiry to detect is not.
+    /// `local` mode issues nothing off PostgreSQL.
     #[tokio::test]
-    async fn lost_connections_are_retried_only_within_the_window() {
-        let lost = || {
-            DbErr::Query(RuntimeErr::SqlxError(SqlxError::Io(io::Error::from(
-                io::ErrorKind::TimedOut,
-            ))))
-        };
-        let conn = sqlite().await.with_retry_window(Duration::from_millis(100));
-        for (delay, expected_attempts) in [(Duration::ZERO, 2), (Duration::from_millis(300), 1)] {
-            let attempts = std::sync::atomic::AtomicUsize::new(0);
-            let result: Result<(), DbErr> = conn
-                .run("query", true, || async {
-                    attempts.fetch_add(1, Ordering::SeqCst);
-                    tokio::time::sleep(delay).await;
-                    Err(lost())
-                })
-                .await;
-            assert!(result.is_err());
-            assert_eq!(
-                attempts.load(Ordering::SeqCst),
-                expected_attempts,
-                "{delay:?}"
-            );
-        }
-        // Without a window (SQLite, tests), the one retry is unconditional.
-        let unbounded = sqlite().await;
-        let attempts = std::sync::atomic::AtomicUsize::new(0);
-        let _: Result<(), DbErr> = unbounded
-            .run("query", true, || async {
-                attempts.fetch_add(1, Ordering::SeqCst);
-                tokio::time::sleep(Duration::from_millis(300)).await;
-                Err(lost())
-            })
-            .await;
-        assert_eq!(attempts.load(Ordering::SeqCst), 2);
-    }
-
-    /// Off PostgreSQL, a bulk scope is the pool itself: no transaction, and
-    /// statements keep their retry policy.
-    #[tokio::test]
-    async fn bulk_scope_is_the_pool_off_postgres() {
-        let conn = sqlite().await.with_statement_timeouts(StatementTimeouts {
-            mode: StatementTimeoutMode::Session,
-            base: Duration::from_millis(1),
-            bulk: Duration::from_millis(1),
-        });
-        let scope = conn.begin_bulk().await.unwrap();
-        assert!(matches!(scope, BulkScope::Pool(_)));
-        assert_eq!(actor::Entity::find().count(&scope).await.unwrap(), 0);
-        scope.commit().await.unwrap();
-        // `local` mode issues nothing on SQLite either.
+    async fn local_mode_issues_nothing_off_postgres() {
         let local = sqlite().await.with_statement_timeouts(StatementTimeouts {
             mode: StatementTimeoutMode::Local,
             base: Duration::from_millis(1),
-            bulk: Duration::from_millis(1),
         });
         local.begin().await.unwrap().commit().await.unwrap();
     }
@@ -1708,3 +1642,7 @@ mod tests {
         assert_eq!(actor::Entity::find().count(&conn).await.unwrap(), 1);
     }
 }
+
+#[cfg(test)]
+#[path = "db_pool/release_tests.rs"]
+mod release_tests;
