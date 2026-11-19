@@ -14606,6 +14606,10 @@ mod test {
             return;
         };
         let conn = &fixture.conn;
+        // Isolate TC-1274's negative control from TC-737's second C-order index.
+        conn.execute_unprepared("DROP INDEX idx_current_kv_space_key_c")
+            .await
+            .unwrap();
         conn.execute(Statement::from_string(
             DbBackend::Postgres,
             "CREATE COLLATION tc1274_linguistic (provider = icu, locale = 'en')".to_string(),
@@ -14680,9 +14684,55 @@ mod test {
             assert!(!after.contains("Seq Scan"), "{prefix:?}: {after}");
         }
 
+        // A fresh fixture retains both migrated C-order indexes throughout.
+        let both_fixture = crate::test_support::PostgresTestSchema::new(
+            "postgres_kv_list_range_seeks_with_both_c_collation_indexes",
+        )
+        .await
+        .unwrap();
+        let both_conn = &both_fixture.conn;
+        both_conn
+            .execute_unprepared(
+                "CREATE COLLATION tc1274_linguistic (provider = icu, locale = 'en')",
+            )
+            .await
+            .unwrap();
+        both_conn
+            .execute_unprepared(
+                "ALTER TABLE current_kv ALTER COLUMN key TYPE character varying \
+                 COLLATE tc1274_linguistic",
+            )
+            .await
+            .unwrap();
+        let both_space = seed_kv_keys(both_conn, "pg-range-both-indexes", &keys).await;
+        both_conn
+            .execute_unprepared("ANALYZE current_kv")
+            .await
+            .unwrap();
+
         // Same answers either way.
         let listed = kv_list_pages(conn, &space, "docs", 100).await;
         assert_eq!(listed, vec![wanted]);
+
+        for prefix in ["docs/", "docs"] {
+            let tx = both_conn.begin().await.unwrap();
+            tx.execute_unprepared("SET LOCAL enable_seqscan = off")
+                .await
+                .unwrap();
+            let both = explain_kv_list(&tx, &both_space, prefix).await;
+            tx.rollback().await.unwrap();
+            assert!(
+                both.contains("idx_current_kv_space_deleted_key_c")
+                    || both.contains("idx_current_kv_space_key_c"),
+                "{prefix:?}: a C-collation index must serve the range: {both}"
+            );
+            assert!(!both.contains("Seq Scan"), "{prefix:?}: {both}");
+            let with_both = kv_list_pages(both_conn, &both_space, prefix, 100).await;
+            assert_eq!(
+                with_both, listed,
+                "{prefix:?}: both indexes keep the exact keys"
+            );
+        }
     }
 
     /// TC-3211: the batch lookup seeks each key even in PostgreSQL's generic
