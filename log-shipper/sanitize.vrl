@@ -65,6 +65,21 @@ if label == "tinycloud-node" {
       chain_event = {"event": "node_warning", "svc": "api", "level": "warn", "event_code": "chain_guard_slow_wait", "kind": chain_kind, "elapsed_ms": chain_elapsed, "guards": chain_guards, "suppressed": chain_suppressed}
     }
   }
+  # TC-2917: the node's periodic disk headroom line (one per local store) ships as an individual
+  # info event. Exactly the message plus `store` (a declared store) and `free_bytes` (a bounded
+  # integer in whole 64 MiB steps, as the node rounds it); anything else leaves headroom null, and
+  # the info line is then dropped below.
+  headroom = null
+  if target == "tinycloud::disk_headroom" && level == "info" && msg == "storage headroom" && length(f) == 3 {
+    h_store = string(f.store) ?? ""
+    h_free = f.free_bytes
+    if includes(__STORAGE_STORES__, h_store) && is_integer(h_free) {
+      h_free = int!(h_free)
+      if h_free >= 0 && h_free <= 9007199254740991 && mod(h_free, 67108864) == 0 {
+        headroom = {"event": "node_storage_headroom", "svc": "api", "level": "info", "store": h_store, "free_bytes": h_free}
+      }
+    }
+  }
   if target == "tinycloud::request" && level == "info" && msg == "request" {
     method = string!(f.method)
     if includes(["TRACE", "CONNECT"], method) { method = "<other>" }
@@ -93,6 +108,8 @@ if label == "tinycloud-node" {
     out = db_event
   } else if is_object(chain_event) {
     out = chain_event
+  } else if is_object(headroom) {
+    out = headroom
   } else {
     if !includes(["warn", "error"], level) { abort }
     code = "unclassified"
