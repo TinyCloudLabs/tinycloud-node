@@ -137,6 +137,13 @@ cursor.
 Read audit records every poll. Poll on demand, or no more often than every
 60 seconds.
 
+PostgreSQL prefix polls inspect at most 64 sequence candidates before falling
+back to byte-ordered key ranges when no match is found. Empty polls preserve
+the supplied cursor bytes. The optional `(space, key COLLATE "C")` index
+accelerates that fallback; sync remains correct without it. Boot only builds
+the index on an empty table with a bounded lock wait; populated tables require
+an operator's concurrent build described in [releasing.md](releasing.md).
+
 ## Write ordering and blob recovery
 
 KV puts stage and authorize content before upload. A short preparatory

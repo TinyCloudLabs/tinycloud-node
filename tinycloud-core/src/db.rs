@@ -680,19 +680,33 @@ pub(crate) const MIGRATION_LOCK_TIMEOUT: &str = "30s";
 
 /// Apply the schema migrations on `pool`.
 ///
-/// On PostgreSQL the migrator in [`crate::migrations`] runs ordinary
-/// migrations inside transactions that first lift the pool's
-/// `statement_timeout` (TC-1054), since a migration or its backfill may
-/// legitimately run for minutes, and bound every lock wait with
-/// `lock_timeout` ([`MIGRATION_LOCK_TIMEOUT`]). Both are `SET LOCAL`, so they
-/// end with the transaction and never reach the pooled session. It commits
-/// before the concurrent `current_kv` index build (TC-737) and resumes
-/// afterward. A lock-wait failure rolls back the batch it was in, records
-/// none of it, and is reported as a [`DbErr::Migration`].
+/// On PostgreSQL sea-orm-migration runs them in one transaction; it runs
+/// here inside an outer one that first lifts the pool's `statement_timeout`
+/// (TC-1054), since a migration or its backfill may legitimately run for
+/// minutes, and bounds every lock wait with `lock_timeout`
+/// ([`MIGRATION_LOCK_TIMEOUT`]). Both are `SET LOCAL`, so they end with the
+/// transaction and never reach the pooled session. The nested `BEGIN`
+/// becomes a savepoint, so the migrations stay atomic as before: a lock-wait
+/// failure rolls them all back, records none, and is reported as a
+/// [`DbErr::Migration`].
 pub async fn migrate(pool: &RecoveringConnection) -> Result<(), DbErr> {
-    Migrator::up(pool.sea_orm_connection(), None)
+    let conn = pool.sea_orm_connection();
+    if conn.get_database_backend() != sea_orm::DatabaseBackend::Postgres {
+        return Migrator::up(conn, None).await;
+    }
+    let transaction = conn.begin().await?;
+    transaction
+        .execute_unprepared(crate::db_pool::EXEMPT_STATEMENT_TIMEOUT)
+        .await?;
+    transaction
+        .execute_unprepared(&format!(
+            "SET LOCAL lock_timeout = '{MIGRATION_LOCK_TIMEOUT}'"
+        ))
+        .await?;
+    Migrator::up(&transaction, None)
         .await
-        .map_err(migration_lock_wait_error)
+        .map_err(migration_lock_wait_error)?;
+    transaction.commit().await
 }
 
 /// Name a migration's lock-wait failure (SQLSTATE 55P03, which
@@ -14592,6 +14606,10 @@ mod test {
             return;
         };
         let conn = &fixture.conn;
+        // Isolate TC-1274's index: TC-737 now supplies another byte-order index.
+        conn.execute_unprepared("DROP INDEX idx_current_kv_space_key_c")
+            .await
+            .unwrap();
         conn.execute(Statement::from_string(
             DbBackend::Postgres,
             "CREATE COLLATION tc1274_linguistic (provider = icu, locale = 'en')".to_string(),

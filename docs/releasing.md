@@ -882,12 +882,14 @@ for these digest commands. `allow_non_descendant` is not normally needed;
 all recorded revisions must remain in main history. Binary rollback across
 a database schema migration still needs a separate DB-safety decision.
 
-TC-737's `m20261023_000000_current_kv_prefix_index` builds
-`idx_current_kv_space_key_c ON current_kv (space, key COLLATE "C")` with
-`CREATE INDEX CONCURRENTLY`, so the PostgreSQL migrator commits before it and
-resumes afterward. Ordinary batches keep the TC-1176 `lock_timeout` and the
-exempt `statement_timeout`. The concurrent build runs outside a transaction
-with no `lock_timeout`.
+TC-737's `m20261119_000000_current_kv_prefix_index` records the optional
+`idx_current_kv_space_key_c ON current_kv (space, key COLLATE "C")` index.
+Boot builds it only on an empty table, with TC-1274's bounded create lock
+timeout; otherwise it warns and records the migration. The standard migration
+transaction retains TC-1054's statement-timeout exemption and TC-1176's
+`lock_timeout`. Missing or invalid indexes are not rebuilt on later boots.
+
+On a populated table, run outside any transaction: `CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_current_kv_space_key_c ON current_kv (space, key COLLATE "C");`. An invalid or wrong-shaped index needs operator inspection and removal before this command; do not drop an index whose build is still running. Sync remains correct, but potentially slower, without this index.
 
 - After that migration is recorded, an older node binary cannot restart
   against that database: SeaORM rejects unknown applied migration versions.
@@ -906,11 +908,6 @@ with no `lock_timeout`.
   while a full window without a match falls back to the C-ordered key index.
   Empty polls preserve the supplied cursor bytes. The root feed and
   SQLite/MySQL behavior are unchanged.
-- The PostgreSQL migrator supports `up` and `down` across the concurrent index.
-  `fresh`, `refresh`, and `reset` reject before changing schema or migration
-  history; SeaORM's inherited implementations require one transaction and
-  cannot execute `CREATE/DROP INDEX CONCURRENTLY`. SQLite and MySQL keep their
-  standard migrator operations.
 
 ## Why the version bump is manual
 
