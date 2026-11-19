@@ -1968,6 +1968,8 @@ pub async fn register_policy(
             "policy-root-outlives-owner-authority".into(),
         ));
     }
+    // Checked only after the owner's authority is proven, before any stored row is read.
+    validate_registration_credential_issuer(&request.policy, &runtime.credential_issuers)?;
     for root in [&policy_root, &enforcement_root] {
         for space in root.0.spaces() {
             tinycloud_core::request_telemetry::observe_space(space);
@@ -4447,6 +4449,45 @@ fn validate_policy_credential_requirement(
         return Err((Status::BadRequest, "credential-requirement-invalid".into()));
     }
     Ok(object)
+}
+
+/// Registration-time issuer check. A requirement whose issuer, pinned `issuerKid`,
+/// `credentialType` or `profile` is not admitted by the configured issuer set is
+/// refused. Inert when no issuer set is configured. Only registration is checked;
+/// policies already stored keep their existing behaviour.
+fn validate_registration_credential_issuer(
+    policy: &Value,
+    issuers: &IssuerSet,
+) -> Result<(), (Status, String)> {
+    if issuers.is_empty() {
+        return Ok(());
+    }
+    let Some(requirement) = policy.get("credentialRequirement") else {
+        return Ok(());
+    };
+    let projection = validate_policy_credential_requirement(requirement)?;
+    let id_of = |field: &str| {
+        projection
+            .get(field)
+            .and_then(Value::as_object)
+            .and_then(|identifier| identifier.get("id"))
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+    };
+    let issuer_did = projection
+        .get("issuerDid")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if issuers.permits_requirement(
+        issuer_did,
+        projection.get("issuerKid").and_then(Value::as_str),
+        id_of("credentialType"),
+        id_of("profile"),
+    ) {
+        Ok(())
+    } else {
+        Err((Status::Forbidden, "credential-issuer-untrusted".into()))
+    }
 }
 
 fn versioned_identifier(value: Option<&Value>) -> bool {
@@ -7577,6 +7618,80 @@ mod tests {
         Some((Status::Forbidden, code.into()))
     }
 
+    fn registration_policy(
+        issuer_did: &str,
+        issuer_kid: Option<&str>,
+        vct: &str,
+        profile: &str,
+    ) -> Value {
+        let mut fixture = SetFixture::new(issuer_did, issuer_kid, profile);
+        fixture.projection_value["credentialType"]["id"] = json!(vct);
+        json!({ "credentialRequirement": fixture.projection_value })
+    }
+
+    #[test]
+    fn registration_accepts_only_a_configured_issuer_kid_vct_and_profile() {
+        let key = keypair();
+        let kid = format!("{ORG_A}#issuing-1");
+        let set = IssuerSet::load(&[issuer_config(ORG_A, "issuing-1", &key)]).unwrap();
+        let vct = "opencredentials.email/v1";
+        let check = |policy: &Value| validate_registration_credential_issuer(policy, &set).err();
+        assert_eq!(
+            check(&registration_policy(ORG_A, Some(&kid), vct, DOMAIN_PROFILE)),
+            None
+        );
+        assert_eq!(
+            check(&registration_policy(ORG_A, None, vct, DOMAIN_PROFILE)),
+            None
+        );
+        assert_eq!(
+            check(&registration_policy(ORG_B, None, vct, DOMAIN_PROFILE)),
+            forbidden("credential-issuer-untrusted")
+        );
+        assert_eq!(
+            check(&registration_policy(
+                ORG_A,
+                Some(&format!("{ORG_A}#other")),
+                vct,
+                DOMAIN_PROFILE
+            )),
+            forbidden("credential-issuer-untrusted")
+        );
+        assert_eq!(
+            check(&registration_policy(
+                ORG_A,
+                None,
+                vct,
+                "tinycloud.email-proof/v1"
+            )),
+            forbidden("credential-issuer-untrusted")
+        );
+        assert_eq!(
+            check(&registration_policy(
+                ORG_A,
+                None,
+                "opencredentials.org-membership/v1",
+                DOMAIN_PROFILE
+            )),
+            forbidden("credential-issuer-untrusted")
+        );
+    }
+
+    #[test]
+    fn registration_is_inert_without_a_configured_issuer_set() {
+        let policy = registration_policy(ORG_B, None, "opencredentials.email/v1", DOMAIN_PROFILE);
+        assert_eq!(
+            validate_registration_credential_issuer(&policy, &IssuerSet::default()).err(),
+            None
+        );
+        let key = keypair();
+        let set = IssuerSet::load(&[issuer_config(ORG_A, "issuing-1", &key)]).unwrap();
+        assert_eq!(
+            validate_registration_credential_issuer(&json!({}), &set).err(),
+            None
+        );
+    }
+
     #[test]
     fn issuer_set_requires_typ_for_configured_entries_only() {
         let key = keypair();
@@ -8803,7 +8918,7 @@ mod tests {
     #[tokio::test]
     async fn policy_v2_admits_v3_account_and_v4_accountless_receivers() -> anyhow::Result<()> {
         // Boxed: the flow's future is too large for a test thread's stack.
-        Box::pin(run_policy_v2_flow(PolicyOwner::SpaceOwner)).await
+        Box::pin(run_policy_v2_flow(PolicyOwner::SpaceOwner, true)).await
     }
 
     /// The real Share and CLI shape: the policy owner is a session key the
@@ -8812,7 +8927,7 @@ mod tests {
     #[tokio::test]
     async fn policy_owner_may_be_a_session_the_space_owner_delegated_to() -> anyhow::Result<()> {
         // Boxed: the flow's future is too large for a test thread's stack.
-        Box::pin(run_policy_v2_flow(PolicyOwner::DelegatedSession)).await
+        Box::pin(run_policy_v2_flow(PolicyOwner::DelegatedSession, true)).await
     }
 
     /// The policy owner signs a valid, self-consistent policy over content in
@@ -8821,7 +8936,22 @@ mod tests {
     #[tokio::test]
     async fn policy_registration_requires_the_owner_to_hold_what_it_grants() -> anyhow::Result<()> {
         // Boxed: the flow's future is too large for a test thread's stack.
-        Box::pin(run_policy_v2_flow(PolicyOwner::Unauthorized)).await
+        Box::pin(run_policy_v2_flow(PolicyOwner::Unauthorized, true)).await
+    }
+
+    /// The node has an issuer set configured, but the policy names an issuer
+    /// outside it. Registration refuses before any row is written.
+    #[tokio::test]
+    async fn policy_registration_refuses_an_issuer_outside_the_configured_set() -> anyhow::Result<()>
+    {
+        Box::pin(run_policy_v2_flow(PolicyOwner::SpaceOwner, false)).await
+    }
+
+    /// An unauthorised owner naming an issuer outside the configured set gets the owner
+    /// refusal. The issuer check runs only after the owner's authority is proven.
+    #[tokio::test]
+    async fn owner_authority_is_checked_before_the_issuer_set() -> anyhow::Result<()> {
+        Box::pin(run_policy_v2_flow(PolicyOwner::Unauthorized, false)).await
     }
 
     /// TC-1423: a policy owner that holds only `kv/get` and
@@ -8831,7 +8961,11 @@ mod tests {
     /// source network must exist and belong to the content space's owner.
     #[tokio::test]
     async fn policy_source_network_must_belong_to_the_content_owner() -> anyhow::Result<()> {
-        Box::pin(run_policy_v2_flow(PolicyOwner::KvOnlySelfNamedNetwork)).await
+        Box::pin(run_policy_v2_flow(
+            PolicyOwner::KvOnlySelfNamedNetwork,
+            true,
+        ))
+        .await
     }
 
     /// TC-1423: the same kv-only policy owner moves the content source
@@ -8840,7 +8974,7 @@ mod tests {
     /// a space of the content source's owner, so registration refuses it.
     #[tokio::test]
     async fn policy_kv_entries_must_belong_to_the_content_owner() -> anyhow::Result<()> {
-        Box::pin(run_policy_v2_flow(PolicyOwner::KvOnlyOwnSpaceSource)).await
+        Box::pin(run_policy_v2_flow(PolicyOwner::KvOnlyOwnSpaceSource, true)).await
     }
 
     #[derive(Clone, Copy, PartialEq, Eq)]
@@ -8861,7 +8995,10 @@ mod tests {
         KvOnlyOwnSpaceSource,
     }
 
-    async fn run_policy_v2_flow(policy_owner: PolicyOwner) -> anyhow::Result<()> {
+    async fn run_policy_v2_flow(
+        policy_owner: PolicyOwner,
+        issuer_trusted: bool,
+    ) -> anyhow::Result<()> {
         use k256::ecdsa::SigningKey;
         use sha3::Keccak256;
         use tinycloud_auth::cacaos::siwe::encode_eip55;
@@ -9160,7 +9297,7 @@ mod tests {
             ..ShareEmailConfig::default()
         };
         let runtime = PolicyV3Runtime::new(db.clone(), node_did.clone(), node_secret)
-            .with_credential_issuer(issuer)
+            .with_credential_issuer(issuer.clone())
             .with_delivery(&delivery_config)?;
         let admission = validate_credential_admission_v3(
             &requirement,
@@ -9180,6 +9317,19 @@ mod tests {
             presentation["requestedCapabilities"].as_array().unwrap(),
         )
         .map_err(|(_, error)| anyhow::anyhow!(error))?;
+        // Admission above ran against the trusted issuer. Registration runs on a node whose
+        // configured set omits that issuer; the gate must refuse it there.
+        let runtime = if issuer_trusted {
+            runtime
+        } else {
+            runtime.with_credential_issuer(IssuerKey::new(
+                "did:web:untrusted.example",
+                "opencredentials.email/v1",
+                1,
+                "did:web:untrusted.example#controller",
+                issuer_key.public().to_bytes(),
+            ))
+        };
         assert_eq!(admission.claim_jti, "credential-tc-470");
         assert_eq!(
             admission.credential_space_owner_did.as_deref(),
@@ -9673,6 +9823,24 @@ mod tests {
         .await;
         let register_status = register_response.status();
         let register_body = register_response.into_string().await.unwrap_or_default();
+        // An unauthorised owner gets the owner refusal: the issuer check runs only after authority is proven.
+        if !issuer_trusted && policy_owner != PolicyOwner::Unauthorized {
+            assert_eq!(
+                register_status,
+                Status::Forbidden,
+                "register: {register_body}"
+            );
+            assert_eq!(register_body, "credential-issuer-untrusted");
+            let conn = &client.rocket().state::<PolicyV3Runtime>().unwrap().conn;
+            assert!(
+                policy_v3_registration::Entity::find_by_id(policy_cid.clone())
+                    .one(conn)
+                    .await?
+                    .is_none()
+            );
+            assert!(policy_v3_root::Entity::find().one(conn).await?.is_none());
+            return Ok(());
+        }
         if policy_owner == PolicyOwner::Unauthorized {
             assert_eq!(
                 register_status,
