@@ -756,31 +756,93 @@ async fn write_tombstones(
     .await
 }
 
+/// `ids` and every stored id or canonical hash that shares a canonical hash
+/// with one of them. `Graph::aliases` only knows the records a purge reached,
+/// so a kept ancestor needs this read.
+async fn with_aliases(tx: &DatabaseTransaction, ids: &[Hash]) -> Result<HashSet<Hash>, DbErr> {
+    let mut all: HashSet<Hash> = ids.iter().copied().collect();
+    for page in ids.chunks(PAGE) {
+        let canonical: Vec<Hash> = delegation_cid_alias::Entity::find()
+            .filter(
+                Condition::any()
+                    .add(delegation_cid_alias::Column::Id.is_in(page.iter().copied()))
+                    .add(delegation_cid_alias::Column::Canonical.is_in(page.iter().copied())),
+            )
+            .all(tx)
+            .await?
+            .into_iter()
+            .map(|row| row.canonical)
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
+        for chunk in canonical.chunks(PAGE) {
+            for row in delegation_cid_alias::Entity::find()
+                .filter(delegation_cid_alias::Column::Canonical.is_in(chunk.iter().copied()))
+                .all(tx)
+                .await?
+            {
+                all.extend([row.id, row.canonical]);
+            }
+        }
+    }
+    Ok(all)
+}
+
 /// TC-4391: remember the delegations below a revoked delegation that this
 /// purge deletes. A descendant is refused while the revoked ancestor's
 /// `revocation` row and the `parent_delegation` edges exist; the purge deletes
-/// both, so without a tombstone of its own a signed-URL or hook ticket citing
-/// the descendant would work again. Each gets a tombstone inheriting the
-/// revocation time of the nearest revoked ancestor the walk reached it from.
-/// Must run while the edges, alias rows and revocation rows still exist.
+/// the edges of what it deletes (and the revocation row of a revoked ancestor
+/// it deletes), so without a tombstone of its own a signed-URL or hook ticket
+/// citing the descendant would work again. The revoked ancestor need not be
+/// deleted: a delegation naming several spaces stays while one of them is
+/// still live, and its revocation row stays with it, but a descendant naming
+/// only the purged space goes. So the seeds are the revoked delegations among
+/// `deleted` AND among all their ancestors, kept or not. Each deleted
+/// descendant gets a tombstone inheriting the revocation time of the seed it
+/// was reached from. Must run while the edges, alias rows and revocation rows
+/// still exist.
 async fn write_descendant_tombstones(
     tx: &DatabaseTransaction,
-    graph: &Graph,
     deleted: &HashSet<Hash>,
     lease: &mut Lease<'_>,
 ) -> Result<(), DbErr> {
     let ids: Vec<_> = deleted.iter().copied().collect();
+    // Up: every ancestor of a deleted record, with aliases, kept or not.
+    let mut up = with_aliases(tx, &ids).await?;
+    let mut pending: Vec<_> = up.iter().copied().collect();
+    while !pending.is_empty() {
+        let mut next = Vec::new();
+        for page in pending.chunks(PAGE) {
+            lease.keep(tx).await?;
+            let parents: Vec<_> = parent_delegations::Entity::find()
+                .filter(parent_delegations::Column::Child.is_in(page.iter().copied()))
+                .all(tx)
+                .await?
+                .into_iter()
+                .map(|link| link.parent)
+                .collect();
+            for id in with_aliases(tx, &parents).await? {
+                if up.insert(id) {
+                    next.push(id);
+                }
+            }
+        }
+        pending = next;
+    }
+    // The revoked ones among them. `up` holds every alias of a record, so a
+    // revocation of either encoding names each of them.
+    let all: Vec<_> = up.iter().copied().collect();
     let mut seen = HashSet::new();
     let mut frontier = Vec::new();
-    for page in ids.chunks(PAGE) {
+    for page in all.chunks(PAGE) {
         lease.keep(tx).await?;
-        let refs: Vec<_> = alias_family(graph, page).into_iter().collect();
-        for (subject, row) in revocation::effective_rows(tx, &refs).await? {
+        for (subject, row) in revocation::effective_rows(tx, page).await? {
             if seen.insert(subject) {
                 frontier.push((subject, row.revoked_at));
             }
         }
     }
+    // Down: what the seeds' edges still reach; tombstone what is deleted.
     let mut descendants = Vec::new();
     while !frontier.is_empty() {
         let mut next = Vec::new();
@@ -792,12 +854,14 @@ async fn write_descendant_tombstones(
                 .all(tx)
                 .await?
             {
-                if seen.insert(link.child) {
-                    let at = revoked_at[&link.parent];
-                    if deleted.contains(&link.child) {
-                        descendants.push((link.child, at));
+                let at = revoked_at[&link.parent];
+                for child in with_aliases(tx, &[link.child]).await? {
+                    if seen.insert(child) {
+                        if deleted.contains(&child) {
+                            descendants.push((child, at));
+                        }
+                        next.push((child, at));
                     }
-                    next.push((link.child, at));
                 }
             }
         }
@@ -966,7 +1030,7 @@ async fn remove_records(
     // (`policy_v3_root.revoked_at`), which `policy::remove` deletes: tombstone
     // those too.
     policy::tombstone_revoked(tx, deleted, lease).await?;
-    write_descendant_tombstones(tx, graph, deleted, lease).await?;
+    write_descendant_tombstones(tx, deleted, lease).await?;
     for page in ids.chunks(PAGE) {
         lease.keep(tx).await?;
         let refs = alias_family(graph, page);
