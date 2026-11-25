@@ -2381,10 +2381,8 @@ async fn postgres_purge_of_one_space_keeps_the_child_of_a_kept_revoked_parent_re
     );
 }
 
-/// A deleted descendant below two revoked ancestors takes the earliest
-/// revocation time of them, whatever order the purge reads them in.
-#[tokio::test]
-async fn descendant_below_two_revoked_ancestors_takes_the_earliest_revoked_at() {
+/// One round of the case below, on a fresh database.
+async fn earliest_revoked_at_round(round: usize) {
     let directory = tempfile::tempdir().unwrap();
     let url = format!(
         "sqlite://{}?mode=rwc",
@@ -2408,14 +2406,14 @@ async fn descendant_below_two_revoked_ancestors_takes_the_earliest_revoked_at() 
         now + 3600,
     );
     let kv = format!("{space}/kv/docs");
-    let roots = ["root-a", "root-b"].map(|nonce| {
+    let roots = [0, 1, 2].map(|index| {
         token(
             0x11,
             &holder1,
             &kv,
             "tinycloud.kv/get",
             &[],
-            nonce,
+            &format!("root-{round}-{index}"),
             now + 3600,
         )
     });
@@ -2428,35 +2426,33 @@ async fn descendant_below_two_revoked_ancestors_takes_the_earliest_revoked_at() 
         "child",
         now + 3000,
     );
-    for t in [&host_token, &roots[0], &roots[1], &child] {
+    for t in [&host_token, &roots[0], &roots[1], &roots[2], &child] {
         db.delegate(deleg(t))
             .await
             .map_err(|error| error.to_string())
             .unwrap();
     }
-    for (root, nonce) in roots.iter().zip(["revoke-a", "revoke-b"]) {
+    // The middle root is revoked first.
+    let times = [now - 3600, now - 10800, now - 7200]
+        .map(|at| OffsetDateTime::from_unix_timestamp(at).unwrap());
+    for (index, root) in roots.iter().enumerate() {
         let revocation = token(
             0x11,
             &owner_did,
             &format!("urn:cid:{}", cid_of(root).to_cid(0x55)),
             "tinycloud.delegation/revoke",
             &[],
-            nonce,
+            &format!("revoke-{round}-{index}"),
             now + 600,
         );
         db.revoke(Revocation::from_header_ser::<TinyCloudRevocation>(&revocation).unwrap())
             .await
             .map_err(|error| error.to_string())
             .unwrap();
-    }
-    // Root B is revoked first, root A later.
-    let early = OffsetDateTime::from_unix_timestamp(now - 7200).unwrap();
-    let late = OffsetDateTime::from_unix_timestamp(now - 3600).unwrap();
-    for (root, at) in [(&roots[0], late), (&roots[1], early)] {
         crate::models::revocation::Entity::update_many()
             .col_expr(
                 crate::models::revocation::Column::RevokedAt,
-                sea_orm::sea_query::Expr::value(at),
+                sea_orm::sea_query::Expr::value(times[index]),
             )
             .filter(crate::models::revocation::Column::Revoked.eq(cid_of(root)))
             .exec(&conn)
@@ -2465,7 +2461,7 @@ async fn descendant_below_two_revoked_ancestors_takes_the_earliest_revoked_at() 
     }
     purge(
         &conn,
-        [&host_token, &roots[0], &roots[1], &child].map(|t| cid_of(t)),
+        [&host_token, &roots[0], &roots[1], &roots[2], &child].map(|t| cid_of(t)),
     )
     .await;
     let tombstone = crate::models::revocation_tombstone::Entity::find_by_id(cid_of(&child))
@@ -2473,5 +2469,16 @@ async fn descendant_below_two_revoked_ancestors_takes_the_earliest_revoked_at() 
         .await
         .unwrap()
         .expect("the child has a tombstone");
-    assert_eq!(tombstone.revoked_at, Some(early));
+    assert_eq!(tombstone.revoked_at, Some(times[1]), "round {round}");
+}
+
+/// A deleted descendant below several revoked ancestors takes the earliest
+/// revocation time of them, whatever order the purge reads them in. The old
+/// code took the first one it read, which hash order made a coin flip per
+/// round, so many rounds make a regression fail every run.
+#[tokio::test]
+async fn descendant_below_revoked_ancestors_takes_the_earliest_revoked_at() {
+    for round in 0..12 {
+        earliest_revoked_at_round(round).await;
+    }
 }
