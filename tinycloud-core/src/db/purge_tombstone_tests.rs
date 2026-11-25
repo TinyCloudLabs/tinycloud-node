@@ -2016,3 +2016,105 @@ async fn postgres_older_tombstone_of_one_encoding_refuses_the_other() {
     };
     older_tombstone_of_one_encoding_refuses_the_other(fixture.conn.clone()).await;
 }
+
+/// A delegation that was never revoked itself, under a revoked parent: the
+/// parent is revoked, then the whole chain is purged. A ticket citing the
+/// child, or a delegation below it, stays refused, and a delegation of the
+/// same chain that is not below the revoked one is not tombstoned.
+async fn purge_of_the_descendants_of_a_revoked_delegation(conn: sea_orm::DatabaseConnection) {
+    let db = open(conn.clone()).await;
+    let now = OffsetDateTime::now_utc().unix_timestamp();
+    let (owner_did, [host_token, root], child, _) = twin_fixture(&db, now + 3000).await;
+    db.delegate(deleg(&child))
+        .await
+        .map_err(|error| error.to_string())
+        .unwrap();
+    let (_, holder3, _) = key(0x33);
+    let kv = format!(
+        "tinycloud:{}:default/kv/docs",
+        owner_did.strip_prefix("did:").unwrap()
+    );
+    let grandchild = token(
+        0x22,
+        &holder3,
+        &kv,
+        "tinycloud.kv/get",
+        &[cid_of(&child)],
+        "grandchild",
+        now + 2000,
+    );
+    db.delegate(deleg(&grandchild))
+        .await
+        .map_err(|error| error.to_string())
+        .unwrap();
+    let revocation = token(
+        0x11,
+        &owner_did,
+        &format!("urn:cid:{}", cid_of(&root).to_cid(0x55)),
+        "tinycloud.delegation/revoke",
+        &[],
+        "revoke-parent",
+        now + 600,
+    );
+    db.revoke(Revocation::from_header_ser::<TinyCloudRevocation>(&revocation).unwrap())
+        .await
+        .map_err(|error| error.to_string())
+        .unwrap();
+    let child_cid = [cid_of(&child).to_cid(0x55)];
+    let grandchild_cid = [cid_of(&grandchild).to_cid(0x55)];
+    assert_eq!(
+        db.delegation_chains_revocation(&child_cid).await.unwrap(),
+        Some(RevocationCode::ParentRevoked),
+        "before the purge"
+    );
+    purge(
+        &conn,
+        [&host_token, &root, &child, &grandchild].map(|t| cid_of(t)),
+    )
+    .await;
+    assert_eq!(count(&conn, "delegation").await, 0);
+    let mut failures = Vec::new();
+    for (what, cited) in [("child", &child_cid), ("grandchild", &grandchild_cid)] {
+        if db.delegation_chains_revocation(cited).await.unwrap()
+            != Some(RevocationCode::DelegationRevoked)
+        {
+            failures.push(format!("a ticket citing the {what} works again"));
+        }
+    }
+    // The host delegation is above the revoked one, not below it.
+    if db
+        .delegation_chains_revocation(&[cid_of(&host_token).to_cid(0x55)])
+        .await
+        .unwrap()
+        .is_some()
+    {
+        failures.push("the unrevoked host delegation was refused".into());
+    }
+    assert!(failures.is_empty(), "{failures:?}");
+}
+
+#[tokio::test]
+async fn purge_of_the_descendants_of_a_revoked_delegation_keeps_them_refused_on_sqlite() {
+    let directory = tempfile::tempdir().unwrap();
+    let url = format!(
+        "sqlite://{}?mode=rwc",
+        directory.path().join("descendants.sqlite").display()
+    );
+    purge_of_the_descendants_of_a_revoked_delegation(
+        sea_orm::Database::connect(url).await.unwrap(),
+    )
+    .await;
+}
+
+/// CI-only: needs `TINYCLOUD_TEST_POSTGRES_URL`.
+#[tokio::test]
+async fn postgres_purge_of_the_descendants_of_a_revoked_delegation_keeps_them_refused() {
+    let Some(fixture) = crate::test_support::PostgresTestSchema::new(
+        "postgres_purge_of_the_descendants_of_a_revoked_delegation_keeps_them_refused",
+    )
+    .await
+    else {
+        return;
+    };
+    purge_of_the_descendants_of_a_revoked_delegation(fixture.conn.clone()).await;
+}
