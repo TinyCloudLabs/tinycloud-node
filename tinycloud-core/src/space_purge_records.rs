@@ -819,18 +819,21 @@ async fn write_descendant_tombstones(
     let ids: Vec<_> = deleted.iter().copied().collect();
     // Up: every ancestor of a deleted record, with aliases, kept or not.
     let mut up = with_aliases(tx, &ids, lease).await?;
+    // `children` keeps the edges read, parent to child, for the walk down.
+    let mut children: HashMap<Hash, Vec<Hash>> = HashMap::new();
     let mut pending: Vec<_> = up.iter().copied().collect();
     while !pending.is_empty() {
         let mut next = Vec::new();
         for page in pending.chunks(PAGE) {
             lease.keep(tx).await?;
-            let parents: Vec<_> = parent_delegations::Entity::find()
+            let links = parent_delegations::Entity::find()
                 .filter(parent_delegations::Column::Child.is_in(page.iter().copied()))
                 .all(tx)
-                .await?
-                .into_iter()
-                .map(|link| link.parent)
-                .collect();
+                .await?;
+            let parents: Vec<_> = links.iter().map(|link| link.parent).collect();
+            for link in links {
+                children.entry(link.parent).or_default().push(link.child);
+            }
             for id in with_aliases(tx, &parents, lease).await? {
                 if up.insert(id) {
                     next.push(id);
@@ -846,16 +849,26 @@ async fn write_descendant_tombstones(
     for page in all.chunks(PAGE) {
         lease.keep(tx).await?;
         for (subject, row) in revocation::effective_rows(tx, page).await? {
-            seeds.insert(subject, row.revoked_at);
+            // Several rows may name one record: keep the earliest time.
+            seeds
+                .entry(subject)
+                .and_modify(|at| {
+                    *at = match (*at, row.revoked_at) {
+                        (Some(a), Some(b)) => Some(a.min(b)),
+                        (a, b) => a.or(b),
+                    }
+                })
+                .or_insert(row.revoked_at);
         }
     }
     // Down, earliest revocation first, so a record below several revoked
     // ancestors takes the earliest `revoked_at` whatever the read order
-    // (`None`, an unknown time, sorts last). Only records in `up` are
-    // followed: a deleted descendant's ancestors are all in it, so nothing
-    // below a seed that matters is missed, and a wide tree beside the purged
-    // records costs no read. A seed is never tombstoned here: its own
-    // revocation row gives it its own tombstone.
+    // (`None`, an unknown time, sorts last). The walk runs over the edges the
+    // up-walk read, in memory: it adds no query and cannot outlast the lease.
+    // Only records in `up` are followed, and a deleted descendant's ancestors
+    // are all in it, so nothing below a seed that matters is missed. A seed
+    // is never tombstoned here: its own revocation row gives it its own
+    // tombstone.
     let mut order: Vec<_> = seeds
         .iter()
         .map(|(id, at)| (at.is_none(), *at, *id))
@@ -868,24 +881,15 @@ async fn write_descendant_tombstones(
             continue;
         }
         let mut frontier = vec![seed];
-        while !frontier.is_empty() {
-            let mut next = Vec::new();
-            for page in frontier.chunks(PAGE) {
-                for link in parent_delegations::Entity::find()
-                    .filter(parent_delegations::Column::Parent.is_in(page.iter().copied()))
-                    .all(tx)
-                    .await?
-                {
-                    lease.keep(tx).await?;
-                    if up.contains(&link.child) && claimed.insert(link.child) {
-                        if deleted.contains(&link.child) && !seeds.contains_key(&link.child) {
-                            descendants.push((link.child, at));
-                        }
-                        next.push(link.child);
+        while let Some(parent) = frontier.pop() {
+            for child in children.get(&parent).into_iter().flatten() {
+                if claimed.insert(*child) {
+                    if deleted.contains(child) && !seeds.contains_key(child) {
+                        descendants.push((*child, at));
                     }
+                    frontier.push(*child);
                 }
             }
-            frontier = next;
         }
     }
     for page in descendants.chunks(PAGE) {
