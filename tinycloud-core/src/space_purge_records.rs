@@ -761,6 +761,60 @@ async fn write_tombstones(
     .await
 }
 
+/// TC-4391: remember the delegations below a revoked delegation that this
+/// purge deletes. A descendant is refused while the revoked ancestor's
+/// `revocation` row and the `parent_delegation` edges exist; the purge deletes
+/// both, so without a tombstone of its own a signed-URL or hook ticket citing
+/// the descendant would work again. Each gets a tombstone inheriting the
+/// revocation time of the nearest revoked ancestor the walk reached it from.
+/// Must run while the edges, alias rows and revocation rows still exist.
+async fn write_descendant_tombstones(
+    tx: &DatabaseTransaction,
+    graph: &Graph,
+    deleted: &HashSet<Hash>,
+    lease: &mut Lease<'_>,
+) -> Result<(), DbErr> {
+    let ids: Vec<_> = deleted.iter().copied().collect();
+    let mut seen = HashSet::new();
+    let mut frontier = Vec::new();
+    for page in ids.chunks(PAGE) {
+        lease.keep(tx).await?;
+        let refs: Vec<_> = alias_family(graph, page).into_iter().collect();
+        for (subject, row) in revocation::effective_rows(tx, &refs).await? {
+            if seen.insert(subject) {
+                frontier.push((subject, row.revoked_at));
+            }
+        }
+    }
+    let mut descendants = Vec::new();
+    while !frontier.is_empty() {
+        let mut next = Vec::new();
+        for page in frontier.chunks(PAGE) {
+            lease.keep(tx).await?;
+            let revoked_at: HashMap<_, _> = page.iter().copied().collect();
+            for link in parent_delegations::Entity::find()
+                .filter(parent_delegations::Column::Parent.is_in(revoked_at.keys().copied()))
+                .all(tx)
+                .await?
+            {
+                if seen.insert(link.child) {
+                    let at = revoked_at[&link.parent];
+                    if deleted.contains(&link.child) {
+                        descendants.push((link.child, at));
+                    }
+                    next.push((link.child, at));
+                }
+            }
+        }
+        frontier = next;
+    }
+    for page in descendants.chunks(PAGE) {
+        lease.keep(tx).await?;
+        insert_tombstones(tx, page.to_vec()).await?;
+    }
+    Ok(())
+}
+
 /// Tombstones for each revoked delegation, keyed by its canonical hash, by
 /// the revoked id, and by the stored id of every encoding with that canonical
 /// hash (a high-S or low-S ECDSA UCAN twin, a historical CACAO encoding).
@@ -917,6 +971,7 @@ async fn remove_records(
     // (`policy_v3_root.revoked_at`), which `policy::remove` deletes: tombstone
     // those too.
     policy::tombstone_revoked(tx, deleted, lease).await?;
+    write_descendant_tombstones(tx, graph, deleted, lease).await?;
     for page in ids.chunks(PAGE) {
         lease.keep(tx).await?;
         let refs = alias_family(graph, page);
