@@ -2380,3 +2380,98 @@ async fn postgres_purge_of_one_space_keeps_the_child_of_a_kept_revoked_parent_re
         "C2 stays refused through its live edge"
     );
 }
+
+/// A deleted descendant below two revoked ancestors takes the earliest
+/// revocation time of them, whatever order the purge reads them in.
+#[tokio::test]
+async fn descendant_below_two_revoked_ancestors_takes_the_earliest_revoked_at() {
+    let directory = tempfile::tempdir().unwrap();
+    let url = format!(
+        "sqlite://{}?mode=rwc",
+        directory.path().join("earliest.sqlite").display()
+    );
+    let conn = sea_orm::Database::connect(url).await.unwrap();
+    let db = open(conn.clone()).await;
+    let now = OffsetDateTime::now_utc().unix_timestamp();
+    let (_, owner_did, _) = key(0x11);
+    let (_, holder1, _) = key(0x21);
+    let (_, holder2, _) = key(0x22);
+    let bare = owner_did.strip_prefix("did:").unwrap();
+    let space = format!("tinycloud:{bare}:default");
+    let host_token = token(
+        0x11,
+        &owner_did,
+        &format!("{space}/space"),
+        "tinycloud.space/host",
+        &[],
+        "host",
+        now + 3600,
+    );
+    let kv = format!("{space}/kv/docs");
+    let roots = ["root-a", "root-b"].map(|nonce| {
+        token(
+            0x11,
+            &holder1,
+            &kv,
+            "tinycloud.kv/get",
+            &[],
+            nonce,
+            now + 3600,
+        )
+    });
+    let child = token(
+        0x21,
+        &holder2,
+        &kv,
+        "tinycloud.kv/get",
+        &roots.clone().map(|root| cid_of(&root)),
+        "child",
+        now + 3000,
+    );
+    for t in [&host_token, &roots[0], &roots[1], &child] {
+        db.delegate(deleg(t))
+            .await
+            .map_err(|error| error.to_string())
+            .unwrap();
+    }
+    for (root, nonce) in roots.iter().zip(["revoke-a", "revoke-b"]) {
+        let revocation = token(
+            0x11,
+            &owner_did,
+            &format!("urn:cid:{}", cid_of(root).to_cid(0x55)),
+            "tinycloud.delegation/revoke",
+            &[],
+            nonce,
+            now + 600,
+        );
+        db.revoke(Revocation::from_header_ser::<TinyCloudRevocation>(&revocation).unwrap())
+            .await
+            .map_err(|error| error.to_string())
+            .unwrap();
+    }
+    // Root B is revoked first, root A later.
+    let early = OffsetDateTime::from_unix_timestamp(now - 7200).unwrap();
+    let late = OffsetDateTime::from_unix_timestamp(now - 3600).unwrap();
+    for (root, at) in [(&roots[0], late), (&roots[1], early)] {
+        crate::models::revocation::Entity::update_many()
+            .col_expr(
+                crate::models::revocation::Column::RevokedAt,
+                sea_orm::sea_query::Expr::value(at),
+            )
+            .filter(crate::models::revocation::Column::Revoked.eq(cid_of(root)))
+            .exec(&conn)
+            .await
+            .unwrap();
+    }
+    purge(
+        &conn,
+        [&host_token, &roots[0], &roots[1], &child].map(|t| cid_of(t)),
+    )
+    .await;
+    let tombstone = crate::models::revocation_tombstone::Entity::find_by_id(cid_of(&child))
+        .one(&conn)
+        .await
+        .unwrap()
+        .expect("the child has a tombstone");
+    assert_eq!(tombstone.revoked_at, Some(early));
+}
