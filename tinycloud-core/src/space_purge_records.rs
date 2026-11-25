@@ -759,9 +759,14 @@ async fn write_tombstones(
 /// `ids` and every stored id or canonical hash that shares a canonical hash
 /// with one of them. `Graph::aliases` only knows the records a purge reached,
 /// so a kept ancestor needs this read.
-async fn with_aliases(tx: &DatabaseTransaction, ids: &[Hash]) -> Result<HashSet<Hash>, DbErr> {
+async fn with_aliases(
+    tx: &DatabaseTransaction,
+    ids: &[Hash],
+    lease: &mut Lease<'_>,
+) -> Result<HashSet<Hash>, DbErr> {
     let mut all: HashSet<Hash> = ids.iter().copied().collect();
     for page in ids.chunks(PAGE) {
+        lease.keep(tx).await?;
         let canonical: Vec<Hash> = delegation_cid_alias::Entity::find()
             .filter(
                 Condition::any()
@@ -808,7 +813,7 @@ async fn write_descendant_tombstones(
 ) -> Result<(), DbErr> {
     let ids: Vec<_> = deleted.iter().copied().collect();
     // Up: every ancestor of a deleted record, with aliases, kept or not.
-    let mut up = with_aliases(tx, &ids).await?;
+    let mut up = with_aliases(tx, &ids, lease).await?;
     let mut pending: Vec<_> = up.iter().copied().collect();
     while !pending.is_empty() {
         let mut next = Vec::new();
@@ -821,7 +826,7 @@ async fn write_descendant_tombstones(
                 .into_iter()
                 .map(|link| link.parent)
                 .collect();
-            for id in with_aliases(tx, &parents).await? {
+            for id in with_aliases(tx, &parents, lease).await? {
                 if up.insert(id) {
                     next.push(id);
                 }
@@ -832,40 +837,51 @@ async fn write_descendant_tombstones(
     // The revoked ones among them. `up` holds every alias of a record, so a
     // revocation of either encoding names each of them.
     let all: Vec<_> = up.iter().copied().collect();
-    let mut seen = HashSet::new();
-    let mut frontier = Vec::new();
+    let mut seeds: HashMap<Hash, Option<OffsetDateTime>> = HashMap::new();
     for page in all.chunks(PAGE) {
         lease.keep(tx).await?;
         for (subject, row) in revocation::effective_rows(tx, page).await? {
-            if seen.insert(subject) {
-                frontier.push((subject, row.revoked_at));
-            }
+            seeds.insert(subject, row.revoked_at);
         }
     }
-    // Down: what the seeds' edges still reach; tombstone what is deleted.
+    // Down, earliest revocation first, so a record below several revoked
+    // ancestors takes the earliest `revoked_at` whatever the read order
+    // (`None`, an unknown time, sorts last). Only records in `up` are
+    // followed: a deleted descendant's ancestors are all in it, so nothing
+    // below a seed that matters is missed, and a wide tree beside the purged
+    // records costs no read. A seed is never tombstoned here: its own
+    // revocation row gives it its own tombstone.
+    let mut order: Vec<_> = seeds
+        .iter()
+        .map(|(id, at)| (at.is_none(), *at, *id))
+        .collect();
+    order.sort_unstable();
+    let mut claimed = HashSet::new();
     let mut descendants = Vec::new();
-    while !frontier.is_empty() {
-        let mut next = Vec::new();
-        for page in frontier.chunks(PAGE) {
-            lease.keep(tx).await?;
-            let revoked_at: HashMap<_, _> = page.iter().copied().collect();
-            for link in parent_delegations::Entity::find()
-                .filter(parent_delegations::Column::Parent.is_in(revoked_at.keys().copied()))
-                .all(tx)
-                .await?
-            {
-                let at = revoked_at[&link.parent];
-                for child in with_aliases(tx, &[link.child]).await? {
-                    if seen.insert(child) {
-                        if deleted.contains(&child) {
-                            descendants.push((child, at));
+    for (_, at, seed) in order {
+        if !claimed.insert(seed) {
+            continue;
+        }
+        let mut frontier = vec![seed];
+        while !frontier.is_empty() {
+            let mut next = Vec::new();
+            for page in frontier.chunks(PAGE) {
+                for link in parent_delegations::Entity::find()
+                    .filter(parent_delegations::Column::Parent.is_in(page.iter().copied()))
+                    .all(tx)
+                    .await?
+                {
+                    lease.keep(tx).await?;
+                    if up.contains(&link.child) && claimed.insert(link.child) {
+                        if deleted.contains(&link.child) && !seeds.contains_key(&link.child) {
+                            descendants.push((link.child, at));
                         }
-                        next.push((child, at));
+                        next.push(link.child);
                     }
                 }
             }
+            frontier = next;
         }
-        frontier = next;
     }
     for page in descendants.chunks(PAGE) {
         lease.keep(tx).await?;
