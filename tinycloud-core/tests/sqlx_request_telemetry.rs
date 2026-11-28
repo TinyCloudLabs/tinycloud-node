@@ -317,6 +317,57 @@ fn cancelled_and_failed_acquisitions_record_wait_without_queries() {
     });
 }
 
+/// TC-4464: the pool's own acquisition counters see every outcome, the
+/// waiters in progress and the longest wait, whatever the request scope.
+#[test]
+fn pool_acquire_stats_count_each_outcome_and_the_waiters() {
+    run(async {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .acquire_timeout(Duration::from_millis(40))
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        let start = pool.acquire_stats();
+        let held = pool.acquire().await.unwrap();
+
+        let mut acquire = Box::pin(pool.acquire());
+        poll_fn(|cx| {
+            assert!(acquire.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        assert_eq!(pool.acquire_stats().waiting, 1);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        drop(acquire);
+        assert_eq!(pool.acquire_stats().waiting, 0);
+
+        assert!(matches!(
+            pool.acquire().await,
+            Err(sqlx::Error::PoolTimedOut)
+        ));
+        drop(held);
+        drop(pool.acquire().await.unwrap());
+        pool.close().await;
+        assert!(pool.acquire().await.is_err());
+
+        let end = pool.acquire_stats();
+        assert_eq!(end.acquired - start.acquired, 2);
+        assert_eq!(end.cancelled - start.cancelled, 1);
+        assert_eq!(end.timed_out - start.timed_out, 1);
+        assert_eq!(end.failed - start.failed, 1);
+        assert_eq!(end.waiting, 0);
+        assert!(end.wait - start.wait >= Duration::from_millis(60));
+        let longest = pool.take_acquire_wait_max();
+        assert!(longest >= Duration::from_millis(40), "{longest:?}");
+        assert_eq!(
+            pool.take_acquire_wait_max(),
+            Duration::ZERO,
+            "taking it resets it"
+        );
+    });
+}
+
 #[test]
 fn timed_out_acquisition_and_no_database_request_have_no_query_count() {
     run(async {

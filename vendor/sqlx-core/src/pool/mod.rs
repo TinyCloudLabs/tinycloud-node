@@ -71,6 +71,7 @@ use crate::database::Database;
 use crate::error::Error;
 use crate::transaction::Transaction;
 
+pub use self::acquire_stats::PoolAcquireStats;
 pub use self::connection::PoolConnection;
 use self::inner::PoolInner;
 #[doc(hidden)]
@@ -83,6 +84,7 @@ mod executor;
 #[macro_use]
 pub mod maybe;
 
+mod acquire_stats;
 mod connection;
 mod inner;
 mod options;
@@ -539,6 +541,17 @@ impl<DB: Database> Pool<DB> {
     /// Returns the number of connections active and idle (not in use).
     pub fn num_idle(&self) -> usize {
         self.0.num_idle()
+    }
+
+    /// TinyCloud patch (TC-4464): this pool's cumulative acquisition counts.
+    pub fn acquire_stats(&self) -> PoolAcquireStats {
+        self.0.acquire_counters.snapshot()
+    }
+
+    /// TinyCloud patch (TC-4464): the longest acquisition that ended since the
+    /// previous call, which resets it. Meant for one periodic reader.
+    pub fn take_acquire_wait_max(&self) -> Duration {
+        self.0.acquire_counters.take_wait_max()
     }
 
     /// Gets a clone of the connection options for this pool

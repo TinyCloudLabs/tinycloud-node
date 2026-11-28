@@ -1,6 +1,8 @@
 // Synthetic inputs only. Native Vector evaluates every assertion after the full boundary.
+import { readFileSync } from 'node:fs';
 import { CAPPED_CLASSES } from './budget.mjs';
 import { LEDGER_EVENTS, LEDGER_ERROR_KINDS, LEDGER_TARGETS, LEDGER_START_EVENT, LEDGER_START_TARGET, LEDGER_START_MESSAGE, LEDGER_START_FAILED_MESSAGE, LEDGER_START_FILES } from './ledger.mjs';
+import { NODE_HEALTH_TARGET, NODE_HEALTH_EVENT, NODE_HEALTH_MESSAGE, NODE_HEALTH_COUNTERS, NODE_JOB_EVENT, NODE_JOB_MESSAGE, NODE_JOB_COUNTERS } from './health.mjs';
 export const canary = 'TC959_SYNTHETIC_Bearer_eyJhbGciOiJub25lIn0.email@example.test.did:pkh:0xdeadbeef';
 export const timestamp = '2026-10-16T12:00:00.000Z';
 export const nodeRequest = (fields = {}) => ({ timestamp, level: 'INFO', target: 'tinycloud::request', fields: { message: 'request', method: 'POST', route: '/invoke', status: 200, latency_us: 1234, ...fields } });
@@ -68,6 +70,16 @@ export const ledgerStart = (fields = {}, extra = {}) => ({ timestamp, level: 'IN
 export const ledgerStartFailed = (fields = {}, extra = {}) => ({ timestamp, level: 'INFO', target: LEDGER_START_TARGET, ...extra, fields: { message: LEDGER_START_FAILED_MESSAGE, event: LEDGER_START_EVENT, error_kind: 'io', ...fields } });
 const ledgerStartShipped = ['aborted', 'bytes', 'committed', 'event', 'key_entries', 'ledger_file', 'level', 'newest_deleted_at', 'operations', 'svc', 'ts'];
 const ledgerStartFailedShipped = ['error_kind', 'event', 'level', 'svc', 'ts'];
+// TC-4464: the node's health lines as `Sampler::report` emits them (tinycloud-node-server/src/node_health.rs): integer
+// counters only, and a job name from the schema's closed `job` set.
+const NODE_JOBS = JSON.parse(readFileSync(new URL('./fields.json', import.meta.url), 'utf8')).services['tinycloud-node'].fields.job.values;
+const healthCounts = Object.fromEntries(NODE_HEALTH_COUNTERS.map((name, index) => [name, 1000 * index + 7]));
+export const nodeHealth = (fields = {}, extra = {}) => ({ timestamp, level: 'INFO', target: NODE_HEALTH_TARGET, ...extra, fields: { message: NODE_HEALTH_MESSAGE, ...healthCounts, ...fields } });
+const jobCounts = { runs: 1, failures: 1, last_ms: 840, max_ms: 1200, running_ms: 0 };
+export const nodeJobHealth = (fields = {}, extra = {}) => ({ timestamp, level: 'INFO', target: NODE_HEALTH_TARGET, ...extra, fields: { message: NODE_JOB_MESSAGE, job: 'kv_orphans', ...jobCounts, ...fields } });
+const healthShipped = ['event', 'level', 'svc', 'ts', ...NODE_HEALTH_COUNTERS].sort();
+const jobShipped = ['event', 'job', 'level', 'svc', 'ts', ...NODE_JOB_COUNTERS].sort();
+const healthValues = counts => Object.entries(counts).map(([key, value]) => `.${key} == ${value}`).join(' && ');
 // TC-1843: per-window caps. Each capped class has its own route and `lua` cap transform. Events are injected at
 // event_route (the post-sanitize shape) so the route and the cap both run. A Vector test condition is met by any one
 // event, so exact membership is pinned by expected_event_count plus one condition per sequence number.
@@ -288,6 +300,38 @@ export const vectorTests = [
   check(`${LEDGER_START_EVENT} at warn level is a plain unclassified warning`, envelope(ledgerStart({}, { level: 'WARN' })), `.event == "node_warning" && .event_code == "unclassified" && .event_count == 1 && !exists(.bytes) && !exists(.ledger_file) && ${keysAre(unclassifiedKeys)}`),
   check(`${LEDGER_START_EVENT} at error level is a plain unclassified error`, envelope(ledgerStart({}, { level: 'ERROR' })), `.event == "node_error" && .event_code == "unclassified" && .event_count == 1 && !exists(.bytes) && ${keysAre(unclassifiedKeys)}`),
   check(`a dependency cannot borrow the ${LEDGER_START_EVENT} event`, envelope(ledgerStart({}, { target: 'dependency', level: 'WARN' })), `.event == "node_warning" && .event_code == "unclassified" && .event_count == 1 && ${keysAre(unclassifiedKeys)}`),
+  // TC-4464: the node health lines.
+  check(`${NODE_HEALTH_EVENT} ships exactly its integer counters as an individual info event`, envelope(nodeHealth()), `.event == "${NODE_HEALTH_EVENT}" && .svc == "api" && .level == "info" && ${healthValues(healthCounts)} && ${keysAre(healthShipped)}`),
+  check(`${NODE_HEALTH_EVENT} ships zero and the largest count the schema allows`, envelope(nodeHealth({ in_flight: 0, rss_bytes: 9007199254740991 })), `.event == "${NODE_HEALTH_EVENT}" && .in_flight == 0 && .rss_bytes == 9007199254740991 && ${keysAre(healthShipped)}`),
+  check(`${NODE_HEALTH_EVENT} discards span, spans and envelope extras`, envelope({ ...nodeHealth(), span: { path: canary }, spans: [{ request_id: canary }], filename: canary, thread_id: canary }), `.event == "${NODE_HEALTH_EVENT}" && ${keysAre(healthShipped)}`),
+  ...NODE_JOBS.map(job => check(`${NODE_JOB_EVENT} ships job ${job} with exactly its integer counters`, envelope(nodeJobHealth({ job })), `.event == "${NODE_JOB_EVENT}" && .svc == "api" && .level == "info" && .job == "${job}" && ${healthValues(jobCounts)} && ${keysAre(jobShipped)}`)),
+  ...[
+    ['a negative counter', { pool_waiting: -1 }], ['a string counter', { pool_size: '32' }], ['a fractional counter', { cpu_user_ms: 0.5 }],
+    ['an oversized counter', { pool_wait_total_ms: 9007199254740992 }], ['a null counter', { in_flight: null }], ['a missing counter', { tokio_tasks: undefined }],
+    ['an extra path field', { path: '/proc/self/status' }], ['an extra free-text field', { error: canary }], ['an extra DID field', { did: canary }],
+    ['an unlisted message', { message: canary }], ['a missing message', { message: undefined }], ['the job message with the node counters', { message: NODE_JOB_MESSAGE }],
+  ].map(([label, fields]) => rejectFor(`${NODE_HEALTH_EVENT} with ${label} is dropped`, envelope(nodeHealth(fields)), 'invalid_fields')),
+  ...[
+    ['an unlisted job', { job: 'purge' }], ['a free-text job', { job: canary }], ['an upper-case job', { job: 'KV_ORPHANS' }], ['a numeric job', { job: 3 }], ['a missing job', { job: undefined }],
+    ['a negative counter', { runs: -1 }], ['a string counter', { failures: '0' }], ['a fractional counter', { last_ms: 1.5 }], ['an oversized counter', { max_ms: 9007199254740992 }], ['a missing counter', { running_ms: undefined }],
+    ['an extra field', { error: canary }], ['an unlisted message', { message: canary }], ['the node message with the job counters', { message: NODE_HEALTH_MESSAGE }],
+  ].map(([label, fields]) => rejectFor(`${NODE_JOB_EVENT} with ${label} is dropped`, envelope(nodeJobHealth(fields)), 'invalid_fields')),
+  ...[
+    ['tinycloud::request', 'invalid_fields'], ['tinycloud::disk_headroom', 'invalid_fields'], ['tinycloud::node_health_x', 'filtered_level'], ['tinycloud::node_health::sub', 'filtered_level'],
+    ['tinycloud', 'filtered_level'], ['tinycloud_core::db_pool', 'filtered_level'], ['dependency', 'unknown_target'],
+  ].map(([target, reason]) => rejectFor(`${NODE_HEALTH_EVENT} from target ${target} is never shipped as a health event`, envelope(nodeHealth({}, { target })), reason)),
+  ...['DEBUG', 'TRACE'].map(level => rejectFor(`${NODE_HEALTH_EVENT} at ${level} level is dropped at the gate`, envelope(nodeHealth({}, { level })), 'filtered_level')),
+  check(`${NODE_HEALTH_EVENT} at warn level is a plain unclassified warning`, envelope(nodeHealth({}, { level: 'WARN' })), `.event == "node_warning" && .event_code == "unclassified" && .event_count == 1 && !exists(.pool_size) && ${keysAre(unclassifiedKeys)}`),
+  check(`${NODE_JOB_EVENT} at error level is a plain unclassified error`, envelope(nodeJobHealth({}, { level: 'ERROR' })), `.event == "node_error" && .event_code == "unclassified" && .event_count == 1 && !exists(.job) && ${keysAre(unclassifiedKeys)}`),
+  // TC-4464: the vendored sqlx pool's two data-free warnings, logged on the node's pool target. Only that target names them.
+  ...[
+    ['closing a pooled connection released inside a transaction', 'db_pool_closed_in_transaction', {}],
+    ['acquired connection, but time to acquire exceeded slow threshold', 'db_pool_acquire_slow', { aquired_after_secs: 2.5, slow_acquire_threshold_secs: 2.0 }],
+  ].flatMap(([message, code, fields]) => [
+    check(`the pool warning "${message}" maps to ${code} with its count only`, envelope({ timestamp, level: 'WARN', target: 'tinycloud_core::db_pool', fields: { message, ...fields } }), `.event == "node_warning" && .event_code == "${code}" && .event_count == 1 && ${keysAre(unclassifiedKeys)}`),
+    ...['sqlx_core::pool::connection', 'sqlx::pool::acquire', 'tinycloud_core::db'].map(target => check(`the pool warning "${message}" from ${target} stays unclassified`, envelope({ timestamp, level: 'WARN', target, fields: { message, ...fields } }), `.event == "node_warning" && .event_code == "unclassified" && .event_count == 1 && ${keysAre(unclassifiedKeys)}`)),
+    check(`the pool warning "${message}" at error level stays unclassified`, envelope({ timestamp, level: 'ERROR', target: 'tinycloud_core::db_pool', fields: { message, ...fields } }), `.event == "node_error" && .event_code == "unclassified" && .event_count == 1 && ${keysAre(unclassifiedKeys)}`),
+  ]),
   check('dependency warning is a fixed unclassified diagnostic', envelope({ timestamp, level: 'WARN', target: 'hyper::proto', fields: { message: canary, error: canary } }), '.event == "node_warning" && .event_code == "unclassified" && .event_count == 1'),
   check('dependency error without a message still counts', envelope({ timestamp, level: 'ERROR', target: 'sqlx::pool', fields: { error: canary } }), '.event == "node_error" && .event_code == "unclassified" && .event_count == 1'),
   check('warning without a target or fields still counts', envelope({ timestamp, level: 'WARN' }), '.event == "node_warning" && .event_code == "unclassified" && .event_count == 1'),
@@ -415,6 +459,24 @@ export function requestProfileTests(profile) {
       name: `${profile}: ${LEDGER_START_EVENT} with a free-text file state never reaches the sink route`,
       inputs: [{ insert_at: 'logship_gate', type: 'log', log_fields: logFields(envelope(ledgerStart({ ledger_file: canary }))) }],
       no_outputs_from: ['event_route.deletion_ledger_start', 'event_route.deletion_ledger', 'event_route.diagnostic', 'event_route.request'],
+    },
+    // TC-4464: both health lines reach the sink through their own route, never the reducer or a cap, under either profile.
+    {
+      name: `${profile}: ${NODE_HEALTH_EVENT} reaches the sink with every counter`,
+      inputs: [{ insert_at: 'logship_gate', type: 'log', log_fields: logFields(envelope(nodeHealth())) }],
+      no_outputs_from: ['event_route.diagnostic', 'event_route.request', 'event_route.storage_headroom', 'event_route.deletion_ledger_start', ...capNames.map(name => `event_route.${name}`)],
+      outputs: [{ extract_from: 'event_route.node_health', expected_event_count: 1, conditions: [{ type: 'vrl', source: `assert!(.event == "${NODE_HEALTH_EVENT}" && .level == "info" && .svc == "api" && ${healthValues(healthCounts)})\nassert!(${keysAre(healthShipped)})\nassert!(${safe})` }] }],
+    },
+    {
+      name: `${profile}: ${NODE_JOB_EVENT} reaches the sink with its job and counters`,
+      inputs: [{ insert_at: 'logship_gate', type: 'log', log_fields: logFields(envelope(nodeJobHealth({ job: 'retention' }))) }],
+      no_outputs_from: ['event_route.diagnostic', 'event_route.request', 'event_route.storage_headroom', 'event_route.deletion_ledger_start', ...capNames.map(name => `event_route.${name}`)],
+      outputs: [{ extract_from: 'event_route.node_health', expected_event_count: 1, conditions: [{ type: 'vrl', source: `assert!(.event == "${NODE_JOB_EVENT}" && .job == "retention" && ${healthValues(jobCounts)})\nassert!(${keysAre(jobShipped)})\nassert!(${safe})` }] }],
+    },
+    {
+      name: `${profile}: ${NODE_HEALTH_EVENT} with a free-text field never reaches the sink route`,
+      inputs: [{ insert_at: 'logship_gate', type: 'log', log_fields: logFields(envelope(nodeHealth({ pool_size: canary }))) }],
+      no_outputs_from: ['event_route.node_health', 'event_route.diagnostic', 'event_route.request'],
     },
     {
       name: `${profile}: a ledger event with an unlisted error_kind is only a count, never an individual event`,

@@ -167,6 +167,8 @@ struct RequestTelemetry {
     method: Method,
     request_id_replaced: bool,
     context: Arc<RequestContext>,
+    /// TC-4464: counts the request in flight until the request drops.
+    _in_flight: crate::node_health::InFlight,
 }
 
 pub struct TracingFairing {
@@ -650,6 +652,7 @@ impl Fairing for TracingFairing {
                 method: req.method(),
                 request_id_replaced,
                 context: RequestContext::new(request_id, Arc::clone(&self.pseudonymizer)),
+                _in_flight: crate::node_health::InFlight::enter(),
             })
         });
     }

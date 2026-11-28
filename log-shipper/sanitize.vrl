@@ -105,6 +105,34 @@ if label == "tinycloud-node" {
       }
     }
   }
+  # TC-4464: the node's once-a-minute health lines (target `tinycloud::node_health`, info) ship as individual events:
+  # `node health` with exactly the message plus the declared integer counters, `node job health` with exactly the
+  # message, a declared `job` and its integer counters. Each counter is a bounded non-negative integer. The message is
+  # never copied. Anything else leaves health null and the info line is dropped below.
+  health = null
+  if target == __NODE_HEALTH_TARGET__ && level == "info" {
+    h_counters = []
+    h_base = null
+    if msg == __NODE_HEALTH_MESSAGE__ && length(f) == length(__NODE_HEALTH_COUNTERS__) + 1 {
+      h_counters = __NODE_HEALTH_COUNTERS__
+      h_base = {"event": __NODE_HEALTH_EVENT__, "svc": "api", "level": "info"}
+    } else if msg == __NODE_JOB_MESSAGE__ && length(f) == length(__NODE_JOB_COUNTERS__) + 2 && includes(__NODE_JOBS__, string(f.job) ?? "") {
+      h_counters = __NODE_JOB_COUNTERS__
+      h_base = {"event": __NODE_JOB_EVENT__, "svc": "api", "level": "info", "job": string!(f.job)}
+    }
+    if is_object(h_base) {
+      h_values = {}
+      for_each(h_counters) -> |_index, field| {
+        value = int(get(f, [field]) ?? null) ?? -1
+        if value >= 0 && value <= 9007199254740991 {
+          h_values = set!(h_values, [field], value)
+        }
+      }
+      if length(h_values) == length(h_counters) {
+        health = merge(h_values, object!(h_base))
+      }
+    }
+  }
   # TC-3284: the deletion ledger's three error events (open and replay at start from target `tinycloud`, an unrepaired
   # append from the ledger module) ship individually as their event name and `error_kind`. The input must be an error
   # from that event's own target with exactly the message, `event` and `error_kind` keys, and `error_kind` exactly one
@@ -178,6 +206,8 @@ if label == "tinycloud-node" {
     out = backfill
   } else if is_object(ledger_start) {
     out = ledger_start
+  } else if is_object(health) {
+    out = health
   } else if is_object(ledger) {
     out = ledger
   } else {

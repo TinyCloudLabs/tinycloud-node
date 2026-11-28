@@ -43,6 +43,7 @@ pub mod link;
 pub mod links_fetch;
 pub mod links_read_auth;
 pub mod node_control;
+mod node_health;
 pub mod policy_v3;
 pub mod prometheus;
 pub mod quota;
@@ -1501,7 +1502,11 @@ pub async fn app_with_control(
                         loop {
                             tokio::select! {
                                 _=interval.tick()=> {
-                                    if !matches!(tokio::time::timeout(Duration::from_secs(1), collector.reap_unused_parts(128)).await, Ok(Ok(()))) {
+                                    let pass = node_health::track(
+                                        node_health::Job::ArtifactParts,
+                                        node_health::bounded(Duration::from_secs(1), collector.reap_unused_parts(128)),
+                                    );
+                                    if !pass.await {
                                         ::tracing::warn!(event="artifact_part_collection_failed", "Artifact part collection deferred");
                                     }
                                 },
@@ -1548,7 +1553,12 @@ pub async fn app_with_control(
             Box::pin(async move {
                 tokio::spawn(async move {
                     let period = renewal::scheduler_interval();
-                    if let Err(error) = renewal::scheduler_tick(&tinycloud, &secret).await {
+                    if let Err(error) = node_health::track(
+                        node_health::Job::Renewal,
+                        renewal::scheduler_tick(&tinycloud, &secret),
+                    )
+                    .await
+                    {
                         ::tracing::warn!(
                             event = "renewal_scheduler_tick_failed",
                             code = renewal::tick_failure_code(&error),
@@ -1561,7 +1571,12 @@ pub async fn app_with_control(
                     loop {
                         tokio::select! {
                             _ = interval.tick() => {
-                                if let Err(error) = renewal::scheduler_tick(&tinycloud, &secret).await {
+                                if let Err(error) = node_health::track(
+                                    node_health::Job::Renewal,
+                                    renewal::scheduler_tick(&tinycloud, &secret),
+                                )
+                                .await
+                                {
                                     ::tracing::warn!(
                                         event = "renewal_scheduler_tick_failed",
                                         code = renewal::tick_failure_code(&error),
@@ -1583,11 +1598,8 @@ pub async fn app_with_control(
                 let shutdown = rocket.shutdown();
                 Box::pin(async move {
                     tokio::spawn(async move {
-                        let _ = replay_cleanup
-                            .cleanup(time::OffsetDateTime::now_utc(), replay_max_lifetime_secs)
+                        replay_cleanup_pass(&replay_cleanup, &retire_cleanup, replay_max_lifetime_secs)
                             .await;
-                        // TC-3443: expired session retires go on the same tick.
-                        let _ = retire_cleanup.prune_session_retires().await;
                         let period = std::time::Duration::from_secs(60);
                         let mut interval =
                             tokio::time::interval_at(tokio::time::Instant::now() + period, period);
@@ -1595,13 +1607,12 @@ pub async fn app_with_control(
                         loop {
                             tokio::select! {
                                 _ = interval.tick() => {
-                                    let _ = replay_cleanup
-                                        .cleanup(
-                                            time::OffsetDateTime::now_utc(),
-                                            replay_max_lifetime_secs,
-                                        )
-                                        .await;
-                                    let _ = retire_cleanup.prune_session_retires().await;
+                                    replay_cleanup_pass(
+                                        &replay_cleanup,
+                                        &retire_cleanup,
+                                        replay_max_lifetime_secs,
+                                    )
+                                    .await;
                                 }
                                 _ = &mut shutdown => break,
                             }
@@ -1625,7 +1636,7 @@ pub async fn app_with_control(
                         tokio::select! {
                             _ = interval.tick() => {
                                 let result = tokio::select! {
-                                    result = async {
+                                    result = node_health::track(node_health::Job::KvOrphans, async {
                                         let _collector = match &purge_fence {
                                             Some(fence) => Some(fence.collector_operation().await),
                                             None => None,
@@ -1633,7 +1644,7 @@ pub async fn app_with_control(
                                         tinycloud_core::kv_orphans::drain_candidates_for_interval(
                                             &conn, &store, tinycloud_core::kv_orphans::ORPHAN_GRACE,
                                         ).await
-                                    } => result,
+                                    }) => result,
                                     _ = &mut shutdown => break,
                                 };
                                 if let Err(error) = result {
@@ -1680,7 +1691,11 @@ pub async fn app_with_control(
             let shutdown = rocket.shutdown();
             Box::pin(async move {
                 tokio::spawn(async move {
-                    run_retention_sweep(&retention_conn, &retention_config).await;
+                    node_health::track(
+                        node_health::Job::Retention,
+                        run_retention_sweep(&retention_conn, &retention_config),
+                    )
+                    .await;
                     let period = std::time::Duration::from_secs(300);
                     let mut interval =
                         tokio::time::interval_at(tokio::time::Instant::now() + period, period);
@@ -1688,7 +1703,11 @@ pub async fn app_with_control(
                     loop {
                         tokio::select! {
                             _ = interval.tick() => {
-                                run_retention_sweep(&retention_conn, &retention_config).await;
+                                node_health::track(
+                                    node_health::Job::Retention,
+                                    run_retention_sweep(&retention_conn, &retention_config),
+                                )
+                                .await;
                             }
                             _ = &mut shutdown => break,
                         }
@@ -1818,6 +1837,33 @@ pub async fn app_with_control(
                 loop {
                     tokio::select! {
                         _ = interval.tick() => report_storage_headroom(&stores),
+                        _ = &mut shutdown => break,
+                    }
+                }
+            });
+        })
+    }));
+
+    // TC-4464: every minute, one `node health` line (CPU, memory, runtime,
+    // requests in flight, the main pool) and one line per background job,
+    // shipped by the log sidecar. Operators have no metrics port access.
+    let health_conn = seed_conn.clone();
+    let rocket = rocket.attach(AdHoc::on_liftoff("node-health", move |rocket| {
+        let conn = health_conn.clone();
+        let shutdown = rocket.shutdown();
+        Box::pin(async move {
+            tokio::spawn(async move {
+                let mut sampler = node_health::Sampler::new(&conn);
+                let period = node_health::NODE_HEALTH_PERIOD;
+                let mut interval =
+                    tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+                // A stalled runtime delays the next row instead of catching up
+                // with back-to-back rows of interval_ms near 0.
+                interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                tokio::pin!(shutdown);
+                loop {
+                    tokio::select! {
+                        _ = interval.tick() => sampler.report(&conn),
                         _ = &mut shutdown => break,
                     }
                 }
@@ -2177,13 +2223,15 @@ fn report_storage_headroom(stores: &[(&'static str, PathBuf)]) {
 
 /// Run one retention sweep: prune terminal hook deliveries and expired signed
 /// KV tickets older than the configured windows, in bounded batches. Errors are
-/// logged (not fatal) — this is a periodic background maintenance pass.
+/// logged (not fatal) — this is a periodic background maintenance pass. True
+/// when every prune succeeded.
 async fn run_retention_sweep<C: tinycloud_core::sea_orm::ConnectionTrait>(
     conn: &C,
     retention: &config::RetentionConfig,
-) {
+) -> bool {
     use time::format_description::well_known::Rfc3339;
 
+    let mut succeeded = true;
     let now = time::OffsetDateTime::now_utc();
     let cutoff = |days: u32| {
         (now - time::Duration::days(days as i64))
@@ -2204,6 +2252,7 @@ async fn run_retention_sweep<C: tinycloud_core::sea_orm::ConnectionTrait>(
         }
         Ok(_) => {}
         Err(error) => {
+            succeeded = false;
             ::tracing::warn!(
                 error_class =
                     tinycloud_core::db_pool::transient_error_class(&error).unwrap_or("database"),
@@ -2225,6 +2274,7 @@ async fn run_retention_sweep<C: tinycloud_core::sea_orm::ConnectionTrait>(
         }
         Ok(_) => {}
         Err(error) => {
+            succeeded = false;
             ::tracing::warn!(
                 error_class =
                     tinycloud_core::db_pool::transient_error_class(&error).unwrap_or("database"),
@@ -2245,12 +2295,33 @@ async fn run_retention_sweep<C: tinycloud_core::sea_orm::ConnectionTrait>(
             ::tracing::info!(deleted, "retention: pruned expired signed KV tickets")
         }
         Ok(_) => {}
-        Err(error) => ::tracing::warn!(
-            error_class =
-                tinycloud_core::db_pool::transient_error_class(&error).unwrap_or("database"),
-            "retention: signed KV ticket prune failed"
-        ),
+        Err(error) => {
+            succeeded = false;
+            ::tracing::warn!(
+                error_class =
+                    tinycloud_core::db_pool::transient_error_class(&error).unwrap_or("database"),
+                "retention: signed KV ticket prune failed"
+            )
+        }
     }
+    succeeded
+}
+
+/// One invocation-replay cleanup pass, with expired session retires on the
+/// same tick (TC-3443). Either failing fails the pass.
+async fn replay_cleanup_pass(
+    replay: &InvocationReplayCache,
+    retire: &TinyCloud,
+    max_lifetime_secs: u64,
+) {
+    node_health::track(node_health::Job::ReplayCleanup, async {
+        let replay = replay
+            .cleanup(time::OffsetDateTime::now_utc(), max_lifetime_secs)
+            .await;
+        let retire = retire.prune_session_retires().await;
+        replay.is_ok() && retire.is_ok()
+    })
+    .await;
 }
 
 /// The node key from a Static or dstack key source. `None` means the key is

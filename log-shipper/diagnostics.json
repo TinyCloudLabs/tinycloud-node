@@ -1,7 +1,9 @@
 {
   "scoped": [
     {"target": "rocket::config::config", "message": "found value for deprecated config key `log`", "code": "rocket_deprecated_log_config"},
-    {"target": "rocket::launch", "prefix": "Rocket has launched from ", "code": "rocket_launched"}
+    {"target": "rocket::launch", "prefix": "Rocket has launched from ", "code": "rocket_launched"},
+    {"target": "tinycloud_core::db_pool", "message": "closing a pooled connection released inside a transaction", "code": "db_pool_closed_in_transaction"},
+    {"target": "tinycloud_core::db_pool", "message": "acquired connection, but time to acquire exceeded slow threshold", "code": "db_pool_acquire_slow"}
   ],
   "boot_reindex": {
     "delegation mode boot reindex complete": "delegation_mode_boot_reindex_complete",
