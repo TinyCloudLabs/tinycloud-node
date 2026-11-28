@@ -80,10 +80,11 @@ on:
         type: boolean
         default: false
       sql_identity_fence:
-        description: 'Keep SQL/DuckDB fenced in the Phala deploy (true until offline verification passes)'
+        description: 'Required explicit choice on every deploy_phala=true dispatch: false (production after verification) or true (keep SQL/DuckDB and writes fenced; 503s). unset refuses the deploy before any CVM mutation. See docs/releasing.md.'
         required: true
-        type: boolean
-        default: true
+        type: choice
+        options: ['unset', 'true', 'false']
+        default: 'unset'
       named_keys_v1:
         description: 'Named keys (TC-1777): sets NAMED_KEYS_V1 in the sealed Phala env. Production runs true; false turns the routes off and breaks Share v3 decrypt (TC-3284).'
         required: false
@@ -176,6 +177,7 @@ jobs:
           INPUT_IMAGE_VERSION: ${{ inputs.image_version }}
           INPUT_DEPLOY_DIGEST: ${{ inputs.deploy_image_digest }}
           INPUT_DEPLOY_PHALA: ${{ inputs.deploy_phala }}
+          INPUT_SQL_IDENTITY_FENCE: ${{ inputs.sql_identity_fence }}
           AUTHORIZE_QUOTA_VALUES: ${{ inputs.authorize_quota_values }}
           ROLLBACK_PRE_N0: ${{ inputs.rollback_pre_n0 }}
           ROLLBACK_RELEASE: ${{ inputs.rollback_release }}
@@ -195,6 +197,13 @@ jobs:
           if [ "${INPUT_DEPLOY_PHALA}" = "true" ]; then
             if [ "${EVENT_NAME}" != "workflow_dispatch" ] || [ "${AUTHORIZE_QUOTA_VALUES:-false}" != "true" ]; then
               echo "::error::Every deployment requires explicit authorize_quota_values=true before any mutation"
+              exit 1
+            fi
+            # 2026-11-28: a deploy that left the fence at its old default (true)
+            # fenced production SQL and writes (503s). There is no default now:
+            # every deploy states true or false.
+            if [ "${INPUT_SQL_IDENTITY_FENCE:-}" != "true" ] && [ "${INPUT_SQL_IDENTITY_FENCE:-}" != "false" ]; then
+              echo "::error::deploy_phala=true requires an explicit -f sql_identity_fence=false (production) or -f sql_identity_fence=true (keeps SQL/DuckDB and writes fenced); see docs/releasing.md"
               exit 1
             fi
           fi
@@ -1231,6 +1240,11 @@ jobs:
           # so anything but a literal true/false is refused before it is written.
           if [ "${PHALA_ENV_NAMED_KEYS_V1}" != "true" ] && [ "${PHALA_ENV_NAMED_KEYS_V1}" != "false" ]; then
             echo "::error::named_keys_v1 must be exactly true or false"
+            exit 1
+          fi
+          # The SQL/write fence is sealed as-is: the same literal true/false rule.
+          if [ "${PHALA_ENV_SQL_IDENTITY_FENCE}" != "true" ] && [ "${PHALA_ENV_SQL_IDENTITY_FENCE}" != "false" ]; then
+            echo "::error::sql_identity_fence must be exactly true or false"
             exit 1
           fi
 

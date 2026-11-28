@@ -145,6 +145,7 @@ elif name=='node':
     assert 'BETTERSTACK_SOURCE_TOKEN' in names and 'QUOTA_BILLING_ADMIN_SECRET' not in names
     data=json.loads(state.read_text()); data['values']['env_names']=names; state.write_text(json.dumps(data))
     sealed=dict(row.split('=',1) for row in Path('.phala-prod.env').read_text().splitlines()); event('sealed-named-keys-v1='+sealed.get('NAMED_KEYS_V1','<absent>'))
+    data=json.loads(state.read_text()); data['values']['sealed_sql_identity_fence']=sealed.get('SQL_IDENTITY_FENCE','<absent>'); state.write_text(json.dumps(data))
     if args[-1]=='--check':
         event('whitelist-check')
         # What sync.mjs does when the CVM's allowed_envs names a variable the sealed file lacks.
@@ -333,7 +334,24 @@ class RecoveryTests(unittest.TestCase):
             self.assertFalse((root / ".phala-prod.env").exists(), "Sealed env was not cleaned")
             return {"success": context["job.success"], "events": json.loads(state.read_text())["events"],
                     "compose": compose_path.read_bytes(), "summary": report, "logs": logs,
-                    "env_names": json.loads(state.read_text())["values"].get("env_names", [])}
+                    "env_names": json.loads(state.read_text())["values"].get("env_names", []),
+                    "sealed_sql_identity_fence": json.loads(state.read_text())["values"].get("sealed_sql_identity_fence")}
+
+    def test_deploy_requires_explicit_sql_identity_fence(self):
+        # 2026-11-28: a deploy that omitted the fence got the old default (true) and fenced
+        # production SQL and writes. Without an explicit true/false nothing may run.
+        for value in ("unset", ""):
+            with self.subTest(value=value):
+                result = self.run_deploy(N0, {"sql_identity_fence": value})
+                self.assertFalse(result["success"])
+                self.assertEqual(result["events"], [])
+                self.assertIn("requires an explicit -f sql_identity_fence=false", result["logs"])
+        # An explicit choice reaches the sealed env unchanged.
+        for value in ("true", "false"):
+            with self.subTest(value=value):
+                result = self.run_deploy(N0, {"sql_identity_fence": value})
+                self.assertTrue(result["success"], result["logs"])
+                self.assertEqual(result["sealed_sql_identity_fence"], value)
 
     def test_recovery_current_pre_n0_and_reviewed_n0(self):
         for compose in (PRE_N0_TEMPLATE, PRE_N0, N0):
@@ -900,6 +918,8 @@ class RecoveryTests(unittest.TestCase):
                 self.assertEqual(tokens[:6], ["gh", "workflow", "run", "docker.yml", "-R", "TinyCloudLabs/tinycloud-node"])
                 self.assertEqual(tokens[tokens.index("--ref") + 1], "main")
                 inputs = dict(tokens[index + 1].split("=", 1) for index, value in enumerate(tokens) if value == "-f")
+                # Copy-paste commands must state the fence; run_deploy's default must not paper over an omission.
+                self.assertEqual(inputs.get("sql_identity_fence"), "false", f"{heading}: production commands state -f sql_identity_fence=false")
                 mode = inputs.get("rollback_privacy_mode", "")
                 rollback_args = {}
                 if heading == "### Audited rollback to a prior N0 release":
