@@ -63,17 +63,19 @@ services:
       # not published here, so the unauthenticated /metrics endpoint stays
       # internal to the CVM.
       TINYCLOUD_TELEMETRY__ENABLED: "true"
-      # The managed Postgres instance allows max_connections = 25 (measured
-      # 2026-07-29, with some of those reserved for superuser roles). The pool
-      # default of 100 cannot be satisfied: the node opened and held slots
-      # until the instance ran out, and further requests failed with
+      # The production database is PlanetScale Postgres
+      # tinycloud-node-production-usw, max_connections = 50 (2026-11-09
+      # record; re-verify before deploying a change here). The pool default
+      # of 100 cannot be satisfied: the node opened and held slots until the
+      # instance ran out, and further requests failed with
       # "Failed to acquire connection from pool: Connection pool timed out"
       # after the 30s sqlx default. Keep this below the instance limit with
       # headroom for admin/psql access, and raise it only alongside the
       # instance's own max_connections.
-      # TC-950: 10, so two containers that overlap during a deploy (2 x 10)
-      # fit in the instance limit with room for admin access.
-      TINYCLOUD_DATABASE__MAX_CONNECTIONS: "10"
+      # 20 (was 10 under TC-950, when the instance allowed 25): two
+      # containers that overlap during a deploy (2 x 20 = 40) fit in the
+      # limit of 50 with room for admin access.
+      TINYCLOUD_DATABASE__MAX_CONNECTIONS: "20"
       # TC-1491: load stored SQL databases up to 320 MiB again. Hydration
       # streams 4 MiB slices to the cache file, so node memory stays one
       # slice. The 64 MiB save limit (max_artifact_write_bytes) is unchanged:
