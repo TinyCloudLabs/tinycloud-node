@@ -429,7 +429,9 @@ Environment settings (Settings → Environments → `production`):
   as `PHALA_ENV_CLOUDFLARE_TUNNEL_TOKEN` and writes `CLOUDFLARE_TUNNEL_TOKEN`
   into the sealed env only when it is set and single-line. Unset, the node,
   ingress and log shipper deploy unchanged and the connector (no published
-  ports) cannot authenticate. After a deploy has sealed it, the CVM's
+  ports) cannot authenticate: it exits once at startup (exit 255, cloudflared's
+  usage error) and stays down, because its `restart` renders `unless-stopped`
+  only when the token is set (TC-4466). After a deploy has sealed it, the CVM's
   `allowed_envs` contains the name and `sync.mjs` refuses any later deploy
   that omits the secret, so the tunnel cannot be dropped by accident.
 
@@ -751,7 +753,8 @@ Before any CVM mutation the workflow requires:
   is refused by the version guard);
 - the main compose, with its one node digest replaced by 64 zeros, to hash
   to the reviewed N0 template
-  **`b7cd7a5bc8836bb083a08ccaf1735171d2c01da2376281f3106c32edf2f23050`**
+  **`0391bb7d6b9bd65ab5af5b461bdefc09b688cac397fdc83d8a91e48643ff14f4`**
+  (raw `867b6da2ba7f907c722c4d2b20ab9cb6d28e774c3a687f8040a60bbf4107cd41` normalized). Before the TC-4466 `cloudflared` restart policy (`unless-stopped` only when `CLOUDFLARE_TUNNEL_TOKEN` is set, otherwise Docker's default `no`) the template was `b7cd7a5bc8836bb083a08ccaf1735171d2c01da2376281f3106c32edf2f23050`
   (raw `cb780f0b5470a5931e00b515eced445c5a9814d51a673b31b14959d422de2007` normalized). Before the database pool of 20 (`TINYCLOUD_DATABASE__MAX_CONNECTIONS`, was 10) the template was `5323f6267154b9507b267e4ab6d8ca48a7d22b0d14197574ab73b0e4b8c70ceb`
   (raw `763caa5b744c82c9e19017a7c6b2f928a322617427c4e91e9d7f319d3caa15eb` normalized). Before the TC-4308 `node_request` DB timing fields on 5xx lines (`pool_wait_ms`, `query_time_ms`, `query_count`) and the `node_request_5xx` cap of 8 per minute in the Vector config the template was `693f06e86e0ea576a435b891214e9aaf528204c66131d85f53b4a805f8c47a60` (raw `ef81b59ff3034ff17c049ac281173c4ac69ee8036f4d6333b19ed260c60e71b9` normalized); before the TC-4177 deletion ledger start line (`deletion_ledger_start`), the TC-4190 `duckdb_cache_cleanup_failed` code and the four TC-1491 P4.2a codes (`store_master_mode_unreadable_refused`, `store_master_backstop_rotation_failed`, `shadow_local_working_copy_missing`, `shadow_local_read_failed`) in the Vector config the template was `a6902dd53525d2392146ef913f81bbdd19248116304a7f100fab206666e6b71c`
   (raw `a52a126def0557db35c46c37477646cb7c2d26490b873b72223235e15c56d69c` normalized, with the TC-4249 ingress pin); before that pin the template was `91802e6cbec5eee1473d8bb63def043cc9e676c807b87904408bf44a2bc12adb`
