@@ -629,8 +629,11 @@ its branch policy before any workflow that names it runs.
      Before #309 lands,
      the ordinary main `:dstack` compose supports forward image
      promotions without installing the sidecar.
-   - `sql_identity_fence=false` is required. The input defaults to `true`,
-     which re-fences SQL/DuckDB in production (503s).
+   - `-f sql_identity_fence=false` must be stated. The input has no usable
+     default: it defaults to `unset`, and the version guard refuses any
+     `deploy_phala=true` dispatch with `unset` before any build or CVM
+     mutation. `true` re-fences SQL/DuckDB and writes in production (503s);
+     on 2026-11-28 a deploy that omitted the flag got the old default `true`.
    - The production ancestry guard still applies: the revision prod is running
      must be an ancestor of the dispatched commit. Every production revision is
      on `main`, so a normal release passes it. Do not set
@@ -744,6 +747,8 @@ input names, they are the recorded labels of `deploy_image_digest`.
 
 Before any CVM mutation the workflow requires:
 
+- an explicit `sql_identity_fence` (`false` in production; the default `unset`
+  is refused by the version guard);
 - the main compose, with its one node digest replaced by 64 zeros, to hash
   to the reviewed N0 template
   **`b7cd7a5bc8836bb083a08ccaf1735171d2c01da2376281f3106c32edf2f23050`**
