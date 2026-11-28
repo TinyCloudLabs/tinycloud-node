@@ -145,6 +145,10 @@ released with a transaction open.
   Closing the session makes the server roll the transaction back, and a
   `warn!` ("closing a pooled connection released inside a transaction")
   records each such leak. The pool opens a replacement on the next acquire.
+  The `warn!` carries `target: "tinycloud_core::db_pool"` (TC-4464): the node
+  drops every `sqlx*` target before logging, so under the default target the
+  line was never written; the node's log shipper names it
+  `db_pool_closed_in_transaction`.
 
 ### Re-applying on a vendor bump
 
@@ -152,3 +156,41 @@ Re-apply both hunks. The regressions are `db_pool::release_tests` in
 `tinycloud-core`: `postgres_a_connection_released_inside_a_transaction_is_closed`
 for this backstop. Drop it if upstream refuses to pool a connection whose
 server status is not idle.
+
+## Pool acquisition counters (TC-4464)
+
+### Why
+
+The node ships one health line a minute to Better Stack. The pool's size and
+idle count were already readable, but not how many callers wait for a
+connection, how long they wait, or how often a wait times out or is
+cancelled by a request deadline. Those are what a saturated pool looks like.
+
+### The delta
+
+- `src/pool/acquire_stats.rs` (new): `PoolAcquireStats` (cumulative
+  `acquired`, `timed_out`, `cancelled`, `failed`, total `wait`, and the
+  `waiting` gauge) and the crate-private counters with an `AcquireAttempt`
+  drop guard. An attempt is counted as cancelled unless its result was seen;
+  its elapsed time goes to the total and to a running maximum.
+- `src/pool/inner.rs`: `PoolInner::acquire_counters`; `PoolInner::acquire`
+  arms an `AcquireAttempt` next to the request `PoolTimer` and records the
+  outcome (closed pool, timeout, other error, success) before returning.
+- `src/pool/mod.rs`: `Pool::acquire_stats()` and
+  `Pool::take_acquire_wait_max()` (the longest wait since the previous call,
+  which resets it; one periodic reader), and the `PoolAcquireStats` export.
+
+Counts and durations only: no SQL, options or error text. `try_acquire` does
+not wait and is not counted.
+
+`src/pool/inner.rs` also logs the slow-acquire warning ("acquired connection,
+but time to acquire exceeded slow threshold") under
+`target: "tinycloud_core::db_pool"` instead of `sqlx::pool::acquire`, for the
+same reason; the shipper names it `db_pool_acquire_slow`. The fast-acquire
+line keeps its sqlx target and stays dropped.
+
+### Re-applying on a vendor bump
+
+Re-apply the three hunks and the slow-acquire target. The regression is
+`pool_acquire_stats_count_each_outcome_and_the_waiters` in
+`tinycloud-core/tests/sqlx_request_telemetry.rs`.

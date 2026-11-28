@@ -1,3 +1,4 @@
+use super::acquire_stats::{AcquireAttempt, AcquireCounters};
 use super::connection::{Floating, Idle, Live};
 use crate::connection::ConnectOptions;
 use crate::connection::Connection;
@@ -34,6 +35,7 @@ pub(crate) struct PoolInner<DB: Database> {
     pub(super) options: PoolOptions<DB>,
     pub(crate) acquire_time_level: Option<Level>,
     pub(crate) acquire_slow_level: Option<Level>,
+    pub(super) acquire_counters: AcquireCounters,
 }
 
 impl<DB: Database> PoolInner<DB> {
@@ -62,6 +64,7 @@ impl<DB: Database> PoolInner<DB> {
             on_closed: event_listener::Event::new(),
             acquire_time_level: private_level_filter_to_trace_level(options.acquire_time_level),
             acquire_slow_level: private_level_filter_to_trace_level(options.acquire_slow_level),
+            acquire_counters: AcquireCounters::default(),
             options,
         };
 
@@ -242,8 +245,12 @@ impl<DB: Database> PoolInner<DB> {
 
     pub(super) async fn acquire(self: &Arc<Self>) -> Result<Floating<DB, Live<DB>>, Error> {
         let _request_wait = crate::request_telemetry::PoolTimer::new();
+        // TC-4464: counted whatever the outcome, cancellation included.
+        let mut attempt = AcquireAttempt::new(&self.acquire_counters);
         if self.is_closed() {
-            return Err(Error::PoolClosed);
+            let closed = Err(Error::PoolClosed);
+            attempt.finish(&closed);
+            return closed;
         }
 
         let acquire_started_at = Instant::now();
@@ -294,7 +301,10 @@ impl<DB: Database> PoolInner<DB> {
             }
         )
             .await
-            .map_err(|_| Error::PoolTimedOut)??;
+            .map_err(|_| Error::PoolTimedOut)
+            .and_then(|acquired| acquired);
+        attempt.finish(&acquired);
+        let acquired = acquired?;
 
         let acquired_after = acquire_started_at.elapsed();
 
@@ -303,8 +313,11 @@ impl<DB: Database> PoolInner<DB> {
             .filter(|_| acquired_after > self.options.acquire_slow_threshold);
 
         if let Some(level) = acquire_slow_level {
+            // TC-4464: the node's pool module, not `sqlx::pool::acquire`: the node drops every
+            // `sqlx*` target before logging, and its log shipper names this line
+            // `db_pool_acquire_slow`. Durations only.
             private_tracing_dynamic_event!(
-                target: "sqlx::pool::acquire",
+                target: "tinycloud_core::db_pool",
                 level,
                 aquired_after_secs = acquired_after.as_secs_f64(),
                 slow_acquire_threshold_secs = self.options.acquire_slow_threshold.as_secs_f64(),

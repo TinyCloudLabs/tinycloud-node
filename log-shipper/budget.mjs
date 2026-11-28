@@ -1,5 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
+import { NODE_HEALTH_EVENT, NODE_HEALTH_COUNTERS, NODE_JOB_EVENT, NODE_JOB_COUNTERS } from './health.mjs';
 
 const schema = JSON.parse(readFileSync(new URL('./fields.json', import.meta.url), 'utf8')).services['tinycloud-node'];
 const longest = values => values.reduce((chosen, value) => Buffer.byteLength(value) > Buffer.byteLength(chosen) ? value : chosen, '');
@@ -99,6 +100,15 @@ export const representativeEvents = Object.freeze({
     level: 'info', ts: common.ts, event: 'node_storage_headroom', svc: 'api',
     store: longest(schema.fields.store.values), free_bytes: schema.fields.free_bytes.max,
   }),
+  // TC-4464: the once-a-minute node health line and one job health line per started job, at their widest.
+  nodeHealth: Object.freeze({
+    level: 'info', ts: common.ts, event: NODE_HEALTH_EVENT, svc: 'api',
+    ...Object.fromEntries(NODE_HEALTH_COUNTERS.map(name => [name, schema.fields[name].max])),
+  }),
+  nodeJobHealth: Object.freeze({
+    level: 'info', ts: common.ts, event: NODE_JOB_EVENT, svc: 'api', job: longest(schema.fields.job.values),
+    ...Object.fromEntries(NODE_JOB_COUNTERS.map(name => [name, schema.fields[name].max])),
+  }),
   gate: Object.freeze({ level: 'warn', ts: common.ts, event: 'logship_gate_summary_total', svc: 'logship', reason: longest(schema.fields.reason.values), count: schema.fields.count.max }),
 });
 
@@ -142,6 +152,9 @@ export function calculateBudget({
   // TC-2917: a fixed rate, one event per store every 5 minutes, whatever the traffic; reported on its own.
   const headroomEventsPerMinute = schema.fields.store.values.length / 5;
   const headroomBytes30Days = headroomEventsPerMinute * eventBytes.storageHeadroom * MINUTES_30_DAYS;
+  // TC-4464: also fixed, one node health line and at most one line per background job each minute; reported on its own.
+  const healthEventsPerMinute = 1 + schema.fields.job.values.length;
+  const healthBytes30Days = (eventBytes.nodeHealth + schema.fields.job.values.length * eventBytes.nodeJobHealth) * MINUTES_30_DAYS;
   const sustainableRequestsPerMinute = allocationBytes / (requestPairBytes * MINUTES_30_DAYS);
   const cappedClasses = Object.fromEntries(Object.entries(CAPPED_CLASSES).map(([name, { capPerMinute, representative }]) => [name, {
     capPerMinute, eventBytes: eventBytes[representative], bytes30Days: capPerMinute * eventBytes[representative] * MINUTES_30_DAYS,
@@ -159,7 +172,7 @@ export function calculateBudget({
     sustainableRequestsPerMinute,
     sustainableWholeRequestsPerMinute: Math.floor(sustainableRequestsPerMinute),
     withinRequestAllocation: requestBytes30Days <= allocationBytes,
-    diagnosticEventsPerMinute, gateEventsPerMinute, headroomEventsPerMinute, headroomBytes30Days,
+    diagnosticEventsPerMinute, gateEventsPerMinute, headroomEventsPerMinute, headroomBytes30Days, healthEventsPerMinute, healthBytes30Days,
     cappedWindowSeconds: CAP_WINDOW_SECONDS, cappedClasses,
     cappedEventBytes30Days, droppedCountBytes30Days, cappedReserveBytes30Days,
     cappedAllocationBytes: CAPPED_ALLOCATION_BYTES,

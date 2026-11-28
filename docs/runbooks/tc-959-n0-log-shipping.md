@@ -61,6 +61,8 @@ Run `node log-shipper/budget.mjs <eligible-request-pairs-per-minute>`. The decim
 
 Under `errors_slow`, node and ingress eligibility are evaluated independently: a slow record on only one side is one event, not a full eligible pair. Measure eligible node and ingress event rates separately where they differ; use their measured byte rates rather than assuming every incoming request contributes a pair. Under `all_requests`, each valid through-ingress request normally contributes a pair. No error fraction, slow-request fraction, gzip discount, HTTP overhead, provider enrichment or retry duplication is assumed.
 
+**Node health (TC-4464).** `node_health` (one a minute) and `node_job_health` (one a minute per background job that has run, six jobs) ship individually at a fixed rate whatever the traffic: at most 7 events a minute, 10,080 a day. Worst valid case (every counter at its maximum, the longest job name) is 756 + 6 x 247 = 2,238 bytes a minute, 96,681,600 bytes per 30 days NDJSON (`healthBytes30Days` in `node log-shipper/budget.mjs`); with realistic counters it is about 476 + 6 x 174 = 1,520 bytes a minute (65,664,000 per 30 days). They sit outside the request allocation and the capped reserve.
+
 | Eligible request pairs/minute | Request bytes / 30 days | Requests-only allocation |
 | ---: | ---: | --- |
 | 1 | 28,598,400 | Within |
