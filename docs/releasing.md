@@ -753,7 +753,8 @@ Before any CVM mutation the workflow requires:
   is refused by the version guard);
 - the main compose, with its one node digest replaced by 64 zeros, to hash
   to the reviewed N0 template
-  **`86ffe6b3be75877b3a35dee1ab42a073860c370c09536148c0dd9b89b7859ba2`**
+  **`de893736fd0d8f6e1a0421c043e706074f5984bf3c0bfe5128badeee5ed32bbb`**
+  (raw `c0d7c759066acf435d7f01e3dcf142adb5efe8c14b96e8d88bfa7d41daf34948` normalized). Before the rollback of pool 20 (`TINYCLOUD_DATABASE__MAX_CONNECTIONS` back to 10; only that line changed) the template was `86ffe6b3be75877b3a35dee1ab42a073860c370c09536148c0dd9b89b7859ba2`
   (raw `53a78d72e291efa6f588f0e0ef308211ede3a214360671a07b405a637875e7d7` normalized). Before the TC-4464 node health and job health events (`node_health`, `node_job_health`) and the `db_pool_closed_in_transaction` / `db_pool_acquire_slow` pool warning codes in the Vector config the template was
   `0391bb7d6b9bd65ab5af5b461bdefc09b688cac397fdc83d8a91e48643ff14f4`
   (raw `867b6da2ba7f907c722c4d2b20ab9cb6d28e774c3a687f8040a60bbf4107cd41` normalized). Before the TC-4466 `cloudflared` restart policy (`unless-stopped` only when `CLOUDFLARE_TUNNEL_TOKEN` is set, otherwise Docker's default `no`) the template was `b7cd7a5bc8836bb083a08ccaf1735171d2c01da2376281f3106c32edf2f23050`

@@ -75,7 +75,7 @@ services:
       # 20 (was 10 under TC-950, when the instance allowed 25): two
       # containers that overlap during a deploy (2 x 20 = 40) fit in the
       # limit of 50 with room for admin access.
-      TINYCLOUD_DATABASE__MAX_CONNECTIONS: "20"
+      TINYCLOUD_DATABASE__MAX_CONNECTIONS: "10"
       # TC-1491: load stored SQL databases up to 320 MiB again. Hydration
       # streams 4 MiB slices to the cache file, so node memory stays one
       # slice. The 64 MiB save limit (max_artifact_write_bytes) is unchanged:
