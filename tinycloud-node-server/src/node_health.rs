@@ -71,6 +71,16 @@ impl PassOutcome for bool {
     }
 }
 
+/// A pass cut at `limit`: it succeeded only when it finished in time and its
+/// own result is `Ok`. A timed-out pass and a pass that failed inside the
+/// limit both count as failures.
+pub(crate) async fn bounded<T, E>(
+    limit: Duration,
+    pass: impl Future<Output = Result<T, E>>,
+) -> bool {
+    matches!(tokio::time::timeout(limit, pass).await, Ok(Ok(_)))
+}
+
 static EPOCH: LazyLock<Instant> = LazyLock::new(Instant::now);
 
 fn nanos(duration: Duration) -> u64 {
@@ -580,6 +590,30 @@ mod tests {
         drop(pending);
         let after = JOB.take(Instant::now()).unwrap();
         assert_eq!((after.runs, after.running_ms), (0, 0));
+    }
+
+    /// A bounded pass is a failure when it errs inside its limit as well as
+    /// when it runs past it (TC-4464 review: an inner `Err` counted as a
+    /// success when only the timeout was checked).
+    #[tokio::test]
+    async fn a_bounded_pass_fails_on_an_inner_error_and_on_its_timeout() {
+        static JOB: JobCounters = JobCounters::new();
+        let limit = Duration::from_millis(20);
+
+        assert!(JOB.track(bounded(limit, async { Ok::<_, ()>(()) })).await);
+        assert!(
+            !JOB.track(bounded(limit, async { Err::<(), _>("reap failed") }))
+                .await
+        );
+        assert!(
+            !JOB.track(bounded(limit, async {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                Ok::<_, ()>(())
+            }))
+            .await
+        );
+        let sample = JOB.take(Instant::now()).unwrap();
+        assert_eq!((sample.runs, sample.failures), (3, 2), "{sample:?}");
     }
 
     /// The in-flight maximum covers the window and restarts from the count

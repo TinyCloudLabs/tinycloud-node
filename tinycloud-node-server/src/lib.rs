@@ -1502,10 +1502,11 @@ pub async fn app_with_control(
                         loop {
                             tokio::select! {
                                 _=interval.tick()=> {
-                                    let pass = node_health::track(node_health::Job::ArtifactParts, async {
-                                        tokio::time::timeout(Duration::from_secs(1), collector.reap_unused_parts(128)).await
-                                    });
-                                    if !matches!(pass.await, Ok(Ok(()))) {
+                                    let pass = node_health::track(
+                                        node_health::Job::ArtifactParts,
+                                        node_health::bounded(Duration::from_secs(1), collector.reap_unused_parts(128)),
+                                    );
+                                    if !pass.await {
                                         ::tracing::warn!(event="artifact_part_collection_failed", "Artifact part collection deferred");
                                     }
                                 },
@@ -1856,6 +1857,9 @@ pub async fn app_with_control(
                 let period = node_health::NODE_HEALTH_PERIOD;
                 let mut interval =
                     tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+                // A stalled runtime delays the next row instead of catching up
+                // with back-to-back rows of interval_ms near 0.
+                interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                 tokio::pin!(shutdown);
                 loop {
                     tokio::select! {
