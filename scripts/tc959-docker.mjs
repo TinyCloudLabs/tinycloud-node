@@ -41,7 +41,7 @@ export function parseArgs(args) {
 }
 
 export function resourceNames(id) {
-  return Object.fromEntries(['logship', 'sink', 'vector', 'node', 'ingress', 'emitter'].map(role => [role, `${owner}-${id}-${role}`]));
+  return Object.fromEntries(['logship', 'sink', 'vector', 'node', 'ingress', 'emitter', 'cloudflared'].map(role => [role, `${owner}-${id}-${role}`]));
 }
 
 /** Strict validation applies to every captured record, including a failing proof's partial capture. */
@@ -427,6 +427,21 @@ export async function main(args = process.argv.slice(2)) {
     const networkFields = ['name', 'driver', 'internal', 'external', 'attachable', 'enable_ipv4', 'enable_ipv6', 'driver_opts', 'labels', 'ipam'];
     report.compose_network_fields = Object.keys(rendered.networks.logship).map(key => networkFields.includes(key) ? key : 'unsupported').sort();
     assertLogshipNetwork(rendered.networks.logship);
+    phase = 'cloudflared_empty_token';
+    // TC-4466: rendered without a tunnel token, as production runs until TC-4224. The real image must exit once and
+    // stay down under the rendered restart policy; `unless-stopped` restarted it about once a minute.
+    const connector = production.cloudflared;
+    assert.equal(connector.environment.TUNNEL_TOKEN, '');
+    create(names.cloudflared, ['--network', 'none', '--log-driver', 'none', '--restart', connector.restart || 'no', '--user', connector.user,
+      ...(connector.cap_drop ?? []).flatMap(cap => ['--cap-drop', cap]), ...(connector.security_opt ?? []).flatMap(option => ['--security-opt', option]),
+      '--env', 'TUNNEL_TOKEN=', connector.image, ...connector.command]);
+    docker('start', names.cloudflared);
+    // Docker's restart backoff starts at 100 ms and doubles, so a restarting policy shows several restarts by now.
+    await sleep(8000);
+    const connectorState = inspect(names.cloudflared);
+    report.cloudflared_empty_token = { status: connectorState.State.Status, exit_code: connectorState.State.ExitCode, restart_count: connectorState.RestartCount };
+    assert.equal(connectorState.State.Status, 'exited', 'cloudflared_empty_token_not_down');
+    assert.equal(connectorState.RestartCount, 0, 'cloudflared_empty_token_restarted');
     phase = 'compose_compiler';
     const compiled = buildConfig({ runtimeProfile: true });
     report.compose_compiler_matches = {

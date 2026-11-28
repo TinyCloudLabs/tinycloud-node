@@ -201,12 +201,16 @@ services:
   # Empty-secret behaviour: the token is optional (`:-`, not `:?`), so a deploy
   # that has no tunnel yet still renders and starts the rest of the stack.
   # docker.yml writes the variable only when the GitHub secret is set. With the
-  # token empty this container is expected to exit at startup (`tunnel run`
-  # has no credential) and Docker restarts it with backoff; it never takes the
-  # node, ingress or log shipper down and carries no traffic. That is
-  # deliberate: a compose profile would need COMPOSE_PROFILES delivered through
-  # the same sealed environment, and the guest's profile handling is not
-  # verified here.
+  # token empty or unset, `tunnel run` has no credential and exits once at
+  # startup (cloudflared's usage error, exit 255), and the restart policy below
+  # renders empty, i.e. Docker's default `no`, so the container stays down
+  # instead of restart-looping (TC-4466; before, `unless-stopped` restarted it
+  # about once a minute in production). With the token set the policy is
+  # `unless-stopped`, as before. It never takes the node, ingress or log
+  # shipper down and carries no traffic. A compose profile would need
+  # COMPOSE_PROFILES delivered through the same sealed environment, and the
+  # guest's profile handling is not verified here; the image is distroless (no
+  # shell), so an empty-token `exit 0` wrapper is not available either.
   #
   # Logs: `driver: none`. The log shipper only admits tinycloud-node and
   # tinycloud-ingress, so a labelled cloudflared would be counted and dropped as
@@ -237,7 +241,7 @@ services:
       - ALL
     security_opt:
       - no-new-privileges:true
-    restart: unless-stopped
+    restart: ${CLOUDFLARE_TUNNEL_TOKEN:+unless-stopped}
     logging:
       driver: none
 
