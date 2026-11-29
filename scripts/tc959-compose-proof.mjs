@@ -183,3 +183,91 @@ export function diagnosticCounts(events) {
   }
   return result;
 }
+
+/**
+ * The threshold member compose (TC-2224): `threshold-shares` mounts only in
+ * `tinycloud` at the `threshold_share_dir` path, no ssh-gateway service
+ * exists, and production declares and mounts no `threshold-shares` volume.
+ */
+export function assertThresholdMemberCompose(member, production, profilesOutput) {
+  const share = 'threshold-shares';
+  const target = '/var/lib/tinycloud/threshold';
+  const memberServices = member.services ?? {};
+  assert.equal(memberServices['ssh-gateway'], undefined, 'member_ssh_gateway_forbidden');
+  assert.equal(profilesOutput.trim(), '', 'member_profiles_forbidden');
+  assert.deepEqual(Object.keys(memberServices).sort(), ['postgres', 'tinycloud'], 'member_service_allowlist');
+  const volumeEnds = (volume) => {
+    if (typeof volume === 'string') {
+      const [source, target] = volume.split(':');
+      return { source, target };
+    }
+    return { type: volume?.type, source: volume?.source, target: volume?.target };
+  };
+  for (const service of Object.values(memberServices)) {
+    assert.equal(service.profiles, undefined, 'member_profiles_forbidden');
+  }
+  const tinycloud = (memberServices.tinycloud?.volumes ?? []).map(volumeEnds).filter(ends => ends.target === target);
+  assert.equal(tinycloud.length, 1, 'member_share_volume_mounted_once');
+  assert.equal(tinycloud[0].type, 'volume', 'member_share_mount_must_be_a_named_volume');
+  assert.equal(tinycloud[0].source, share, 'member_share_mount_source');
+  assert.ok(Object.keys(member.volumes ?? {}).includes(share), 'member_share_volume_declared');
+  // The render is --no-interpolate, so `$` survives into names and mount
+  // paths: two names that differ literally can still resolve to the same
+  // Docker volume at deploy. Refuse interpolation outright (TC-2224).
+  for (const [name, service] of Object.entries(memberServices)) {
+    const interpolated = (service.volumes ?? []).map(volumeEnds).find(ends => (ends.source ?? '').includes('$') || (ends.target ?? '').includes('$'));
+    assert.equal(interpolated, undefined, `member_mount_interpolated_${name}`);
+  }
+  for (const [name, service] of Object.entries(memberServices)) {
+    if (name === 'tinycloud') continue;
+    // A non-tinycloud service may carry only the keys the reviewed postgres
+    // render uses; every other key is refused, allowed or not (TC-2224).
+    for (const key of Object.keys(service)) {
+      assert.ok(['environment', 'healthcheck', 'image', 'networks', 'volumes'].includes(key), `member_key_not_allowed_in_${name}_${key}`);
+    }
+    const volumes = (service.volumes ?? []).map(volumeEnds);
+    assert.equal(volumes.filter(ends => ends.source === share || ends.target === target).length, 0, `member_share_volume_mounted_in_${name}`);
+    const socketMount = volumes.find(ends => ['bind', 'volume', undefined].includes(ends.type) && (ends.source === 'dstack.sock' || ends.target === 'dstack.sock' || ends.source === 'tappd.sock' || ends.target === 'tappd.sock'
+      || (ends.source ?? '').endsWith('/dstack.sock') || (ends.target ?? '').endsWith('/dstack.sock')
+      || (ends.source ?? '').endsWith('/tappd.sock') || (ends.target ?? '').endsWith('/tappd.sock')
+      || ['/', '/var', '/run', '/var/run'].includes((ends.source ?? '').replace(/\/+$/, '') || '/')));
+    assert.equal(socketMount, undefined, `member_dstack_socket_only_in_tinycloud_${name}`);
+    const hostBind = volumes.find(ends => ends.type === 'bind' || /^(\/|\.|~)/.test(ends.source ?? ''));
+    assert.equal(hostBind, undefined, `member_host_bind_mount_in_${name}`);
+  }
+  assert.deepEqual((memberServices.postgres?.volumes ?? []).map(volumeEnds), [{ type: 'volume', source: 'pgdata', target: '/var/lib/postgresql/data' }], 'member_postgres_volumes_allowlist');
+  const dockerNames = Object.entries(member.volumes ?? {}).map(([key, definition]) => definition?.name ?? key);
+  assert.equal(new Set(dockerNames).size, dockerNames.length, 'member_duplicate_volume_name');
+  for (const [name, definition] of Object.entries(member.volumes ?? {})) {
+    assert.ok(['pgdata', 'threshold-shares'].includes(name), `member_volumes_allowlist_${name}`);
+    assert.equal(definition?.driver, undefined, `member_volume_option_forbidden_${name}`);
+    assert.equal(definition?.driver_opts, undefined, `member_volume_option_forbidden_${name}`);
+    assert.equal((definition?.name ?? '').includes('$'), false, `member_volume_name_interpolated_${name}`);
+    assert.equal(definition?.external, undefined, `member_volume_option_forbidden_${name}`);
+  }
+  // Only the render's own default network may exist or be used; an external
+  // or driver-bridged network could carry member traffic off-CVM.
+  for (const [name, definition] of Object.entries(member.networks ?? {})) {
+    assert.equal(name, 'default', `member_networks_allowlist_${name}`);
+    // Compose names the default network "<project>_default" from the
+    // render's top-level `name`; pin it exactly and refuse any `$` or a
+    // missing project name, so it can't alias an operator network.
+    assert.ok(!`${member.name ?? ''}`.includes('$') && member.name && definition?.name === `${member.name}_default`, `member_network_name_forbidden_${name}`);
+    assert.equal(definition?.external, undefined, `member_external_network_${name}`);
+    assert.equal(definition?.driver, undefined, `member_network_option_forbidden_${name}`);
+    assert.equal(definition?.driver_opts, undefined, `member_network_option_forbidden_${name}`);
+  }
+  for (const [name, service] of Object.entries(memberServices)) {
+    const nets = service.networks ?? {};
+    for (const net of (Array.isArray(nets) ? nets : Object.keys(nets))) {
+      assert.equal(net, 'default', `member_network_not_allowed_in_${name}_${net}`);
+    }
+  }
+  // `host` mode would publish the unauthenticated metrics port off-CVM.
+  assert.equal(memberServices.tinycloud.network_mode, undefined, 'member_network_mode_forbidden_in_tinycloud');
+  assert.ok(!Object.keys(production.volumes ?? {}).includes(share), 'production_share_volume_forbidden');
+  for (const [name, service] of Object.entries(production.services ?? {})) {
+    assert.equal((service?.volumes ?? []).map(volumeEnds).filter(ends => ends.source === share || ends.target === target).length, 0, `production_share_volume_mounted_in_${name}`);
+  }
+  assert.equal(memberServices.tinycloud.environment?.TINYCLOUD_ENCRYPTION_NETWORK__THRESHOLD_SHARE_DIR, target, 'member_threshold_share_dir_unset');
+}
