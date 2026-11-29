@@ -1,7 +1,7 @@
 import { ed25519 } from '@noble/curves/ed25519.js';
 import { bls12_381 as bls } from '@noble/curves/bls12-381.js';
 import { Reader, ProtocolError, be, bytes, concat, hex, lp, tagged, g2, decodeRequest, decodeShare, contextDigest, requestDigest, signingPreimage, verifyShare, type Bytes, type G2, type Keyset } from './protocol.ts';
-import { isGenesisShape } from './ceremony.ts';
+import { faultBudget, isGenesisShape } from './ceremony.ts';
 
 export const CERT_TAGS = {
   activation: 'TC-THRESHOLD-V1-ACTIVATE', ceremony: 'TC-THRESHOLD-V1-CEREMONY-AUTH',
@@ -179,20 +179,29 @@ export function verifyClosedRound(ceremony: VerifiedCeremony, closure: Bytes, ow
   return { ownerPreimage, transcript, messages: authenticated };
 }
 export function verifyActivation(cert: VerifiedCertificate, receipts: Receipt[], budget: number | null, signature: Bytes, keys: SigningKeys): { preimage: Bytes; receipts: CheckedReceipt[] } {
+  // Receipts first: count, membership, signature length and duplicates, then every signature.
+  if (receipts.length > cert.body.members.length) throw new ProtocolError('InvalidReadiness');
+  const seen = new Set<number>();
+  const members = receipts.map(receipt => {
+    const member = cert.body.members.find(m => m.index === receipt.index);
+    if (!member || seen.has(receipt.index) || receipt.signature.length > 512) throw new ProtocolError('InvalidReadiness');
+    seen.add(receipt.index);
+    return member;
+  });
+  const checked = receipts.map((receipt, k) => {
+    const preimage = tagged(CERT_TAGS.readiness, concat(cert.digest, cert.body.transcript, be(BigInt(receipt.index), 2), cert.keyset.publicShares.get(receipt.index)!.toBytes()));
+    if (!signatureValid(keys, members[k]!.did, receipt.signature, preimage)) throw new ProtocolError('InvalidReadiness');
+    return { ...receipt, preimage };
+  });
+  // Then the quorum and budget, then the ready count.
   let quorum = cert.body.members.length;
   if (budget !== null) {
     quorum = cert.body.threshold + budget;
     if (!Number.isInteger(budget) || budget <= 0 || budget > 65535 || quorum > 65535 || quorum > cert.body.members.length) throw new ProtocolError('InvalidReadiness');
+    // A genesis or re-key candidate (no predecessor, or a previous master key) needs b >= f of its shape.
+    const fresh = !cert.body.previous || cert.body.previousMpk !== undefined;
+    if (fresh && budget < faultBudget(cert.body.threshold, cert.body.members.length)) throw new ProtocolError('InvalidReadiness');
   }
-  const seen = new Set<number>();
-  const checked = receipts.map(receipt => {
-    const member = cert.body.members.find(m => m.index === receipt.index);
-    if (!member || seen.has(receipt.index) || receipt.signature.length > 512) throw new ProtocolError('InvalidReadiness');
-    seen.add(receipt.index);
-    const preimage = tagged(CERT_TAGS.readiness, concat(cert.digest, cert.body.transcript, be(BigInt(receipt.index), 2), cert.keyset.publicShares.get(receipt.index)!.toBytes()));
-    if (!signatureValid(keys, member.did, receipt.signature, preimage)) throw new ProtocolError('InvalidReadiness');
-    return { ...receipt, preimage };
-  });
   if (checked.length < quorum) throw new ProtocolError('NotEnoughReady');
   const encoded = checked.map(r => {
     const encoding = concat(be(1n, 1), be(BigInt(r.index), 2), lp(r.signature));
