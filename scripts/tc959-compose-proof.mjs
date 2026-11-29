@@ -245,8 +245,8 @@ export function assertThresholdMemberCompose(member, production, profilesOutput)
     assert.equal((definition?.name ?? '').includes('$'), false, `member_volume_name_interpolated_${name}`);
     assert.equal(definition?.external, undefined, `member_volume_option_forbidden_${name}`);
   }
-  // D2-P3-1: only the render's own default network may exist or be used; an
-  // external or driver-bridged network could carry member traffic off-CVM.
+  // Only the render's own default network may exist or be used; an external
+  // or driver-bridged network could carry member traffic off-CVM.
   for (const [name, definition] of Object.entries(member.networks ?? {})) {
     assert.equal(name, 'default', `member_networks_allowlist_${name}`);
     // Compose names the default network "<project>_default" from the
