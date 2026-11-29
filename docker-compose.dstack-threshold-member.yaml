@@ -11,8 +11,9 @@ services:
     # The pinned image must be built from a Dockerfile with this change's
     # `COPY --chown --chmod=0700` of /var/lib/tinycloud/threshold, or the
     # startup guard refuses it (0700, uid 1000). The digest below is a
-    # placeholder from before this change, so the guard refuses it. Replace
-    # it with a digest built from this change before deploying.
+    # placeholder from before this change: that image has no guard and ignores
+    # threshold_share_dir, so it would run unguarded. Replace it with a digest
+    # built from this change before deploying.
     image: ghcr.io/tinycloudlabs/tinycloud-node@sha256:4bdae4fc232d886bb56bfbce4ec62ed4b8fb4e1369a01f6afb73d06dd68c188f # 1.20.6-dstack
     ports:
       # Port 8001 (Prometheus /metrics) is intentionally NOT published: the

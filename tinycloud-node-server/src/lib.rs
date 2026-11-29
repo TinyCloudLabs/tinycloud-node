@@ -988,11 +988,6 @@ pub async fn app_with_control(
         .is_some()
     {
         if let Err(error) = threshold_share::set_process_nondumpable() {
-            ::tracing::error!(
-                event = "threshold_share_dir_rejected",
-                error_kind = error.kind(),
-                "threshold share process guard failed: the node does not start"
-            );
             anyhow::bail!(
                 "threshold_share_dir_rejected: {error} (error_kind {})",
                 error.kind()
@@ -1257,17 +1252,10 @@ pub async fn app_with_control(
     {
         Some(dir) => match threshold_share::guard_threshold_share_dir(dir) {
             Ok(guard) => Some(guard),
-            Err(error) => {
-                ::tracing::error!(
-                    event = "threshold_share_dir_rejected",
-                    error_kind = error.kind(),
-                    "threshold share directory guard failed: the node does not start"
-                );
-                anyhow::bail!(
-                    "threshold_share_dir_rejected: {error} (error_kind {})",
-                    error.kind()
-                );
-            }
+            Err(error) => anyhow::bail!(
+                "threshold_share_dir_rejected: {error} (error_kind {})",
+                error.kind()
+            ),
         },
         None => None,
     };
