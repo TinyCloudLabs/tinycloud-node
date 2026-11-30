@@ -1,6 +1,16 @@
 # Changelog
 
 ## [Unreleased]
+
+## [1.26.25] - 2026-11-30
+
+Bounded `POST /delegation/query` database work (#776, TC-4491), node health telemetry and named pool warnings (#770, TC-4464), the `cloudflared` restart-loop fix (#769, TC-4466), a required `sql_identity_fence` choice on deploy dispatch (#768, TC-4465), the TC-2917 chunked SQL artifact migrations (flag off) and the threshold member key store and share volume guard (inert by default). The deploy-ready compose template hash is `86ffe6b3be75877b3a35dee1ab42a073860c370c09536148c0dd9b89b7859ba2`.
+
+### Upgrade notes
+
+- **Two Postgres migrations** run at the first boot (both from TC-2917, SQL flag off): `m20261113_020000_artifact_chunk_wal` and `m20261113_030000_artifact_part_lifecycle`. Each runs under `lock_timeout = '500ms'`; a lock timeout fails the migration and the boot. Their `down` is forward-only on PostgreSQL. The rollback posture is decided and recorded before the dispatch (TC-4495).
+- Dispatch with an explicit `-f sql_identity_fence=false` (production); `unset` is refused.
+
 ### Changes
 - `POST /delegation/query` reads account relationships as one narrow four-column list, sorts by issued time and CID string in Rust, then loads abilities and ancestor lifecycle state only for page candidates on every backend. Account-session discovery reads only delegation-list abilities. The cursor format and response fields are unchanged; sparse `status` or `space` matches require further fixed-size hydration batches. The narrow account scan still reads all relationship rows per request; no database migration. Ancestor graph errors are evaluated only for hydrated rows, so an off-page over-limit or over-depth graph no longer fails the page. Details: TC-4491.
 - The node logs a health line once a minute (target `tinycloud::node_health`, message `node health`): the minute's process CPU (user and system ms), RSS, the tokio runtime's workers, live tasks, global queue depth and busy time, the requests in flight now and the most during the minute, and the main database pool's maximum, size, idle, in-use and waiting callers with its acquisitions, timeouts, cancelled and failed acquires, total and longest acquire wait. Each background job that has run (`artifact_parts`, `renewal`, `replay_cleanup`, `kv_orphans`, `retention`, `webhook_dispatch`) adds a `node job health` line: passes and failures in the minute, last and longest pass duration and the age of a pass still running. Integer counts and durations only; RSS reads 0 outside Linux. The vendored sqlx pool counts acquisitions for it (`Pool::acquire_stats`, `vendor/sqlx-core/PATCH.md`). Details: TC-4464.
