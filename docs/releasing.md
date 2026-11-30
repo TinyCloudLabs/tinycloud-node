@@ -183,6 +183,15 @@ So, for any release whose migrations create tables:
    columns left in place. Going forward again then needs that migration's `up`
    to be idempotent (`IF NOT EXISTS`); otherwise the boot fails with "already
    exists".
+   This does **not** make the image rollback pass: `docker.yml`'s
+   `require_rollback_release` still refuses a rollback whose migration sources
+   differ from the running image, whatever the `seaql_migrations` rows say
+   (TC-4496). The deregister path is also valid only for the TC-2917 chunked
+   artifact migrations (`m20261113_020000_artifact_chunk_wal`,
+   `m20261113_030000_artifact_part_lifecycle`) while the chunked-artifacts flag
+   is off and no `artifact_part` row has `delta_part_id` set. Without deleting
+   the rows the previous binary restart-loops on the unknown `seaql_migrations`
+   rows, so the posture for a release carrying them is fix-forward only.
 
 ### Verify out-of-band indexes after every node deploy (TC-2062)
 
