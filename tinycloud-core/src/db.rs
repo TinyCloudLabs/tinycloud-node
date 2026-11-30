@@ -12866,7 +12866,9 @@ mod test {
         }
         for id in ids.iter().step_by(10) {
             revocation::ActiveModel {
-                id: Set(crate::hash::hash(format!("tc4491-filtered-{id:?}").as_bytes())),
+                id: Set(crate::hash::hash(
+                    format!("tc4491-filtered-{id:?}").as_bytes(),
+                )),
                 revoker: Set(principal.to_string()),
                 revoked: Set(*id),
                 serialization: Set(id.as_ref().to_vec()),
@@ -12894,11 +12896,10 @@ mod test {
                             cursor: cursor.clone(),
                             ..Default::default()
                         };
-                        let old = query_account_delegations_reference(
-                            db, &actors, &query, now, None,
-                        )
-                        .await
-                        .unwrap();
+                        let old =
+                            query_account_delegations_reference(db, &actors, &query, now, None)
+                                .await
+                                .unwrap();
                         let new =
                             account_delegations_page_with_renewal(db, &actors, &query, now, None)
                                 .await
@@ -13067,8 +13068,6 @@ mod test {
         assert_eq!(page.items.len(), 1);
         assert!(page.next_cursor.is_some());
     }
-
-
 
     #[tokio::test]
     async fn account_query_groups_resources_and_distinguishes_ancestor_revocation() {
