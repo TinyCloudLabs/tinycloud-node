@@ -713,8 +713,9 @@ async fn authorize_mutation_preupload<C: ConnectionTrait, B: StorageSetup, K: Se
 /// How long a boot migration on PostgreSQL waits for any one lock before it
 /// fails (TC-1176). Schema changes need strong table locks, which queue
 /// behind any open transaction on the table and, while queued, block every
-/// later query on it. Deploys run with the writer stopped, so a legitimate
-/// holder is a short transaction that 30s outlasts; a stuck session fails
+/// later query on it. A deploy can overlap the old and new containers (see the
+/// pool comment in the production compose), so a legitimate holder is a short
+/// transaction that 30s outlasts; a stuck session fails
 /// the boot with a clear error instead of hanging it. This bounds each lock
 /// wait, not how long a migration runs.
 const MIGRATION_LOCK_TIMEOUT: &str = "30s";
