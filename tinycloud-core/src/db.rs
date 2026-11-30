@@ -46,7 +46,7 @@ use sea_orm::{
     entity::prelude::*,
     error::{DbErr, RuntimeErr, SqlxError},
     query::*,
-    sea_query::{Expr, ExprTrait, OnConflict, Query, SimpleExpr},
+    sea_query::{Expr, ExprTrait, NullOrdering, OnConflict, Query, SimpleExpr},
     ActiveValue::Set,
     ConnectionTrait, DatabaseTransaction, DbBackend, IntoActiveModel, TransactionTrait,
 };
@@ -1544,6 +1544,16 @@ where
             .await?
             .ok_or(AccountDelegationQueryError::Unauthorized)?;
         let account_dids = account_session_dids(&self.conn, &principal).await?;
+        if self.conn.get_database_backend() == DbBackend::Postgres {
+            return account_delegations_page_with_renewal(
+                &self.conn,
+                &account_dids,
+                query,
+                now,
+                self.renewal_identity.as_ref(),
+            )
+            .await;
+        }
         let actors = account_dids.iter().cloned().collect::<Vec<_>>();
         let rows = delegation::Entity::find()
             .filter(
@@ -7065,11 +7075,96 @@ const MAX_ACCOUNT_SESSION_NODES: usize = 256;
 const ACCOUNT_SESSION_DELEGATION_PAGE_SIZE: u64 = 512;
 const MAX_ACCOUNT_ANCESTOR_NODES: usize = 4096;
 
+/// The v1.26.24 account-wide algorithm, retained only as an equivalence oracle.
+#[cfg(test)]
+async fn query_account_delegations_reference<C: ConnectionTrait>(
+    db: &C,
+    account_dids: &HashSet<String>,
+    query: &DelegationQuery,
+    now: OffsetDateTime,
+    renewal_identity: Option<&crate::renewal::RenewalNodeIdentity>,
+) -> Result<DelegationQueryPage, AccountDelegationQueryError> {
+    let actors = account_dids.iter().cloned().collect::<Vec<_>>();
+    let rows = delegation::Entity::find()
+        .filter(
+            Condition::any()
+                .add(delegation::Column::Delegator.is_in(actors.clone()))
+                .add(delegation::Column::Delegatee.is_in(actors)),
+        )
+        .find_with_related(abilities::Entity)
+        .all(db)
+        .await?;
+    let (delegations, ability_rows): (Vec<_>, Vec<_>) = rows.into_iter().unzip();
+    let roots = delegations.iter().map(|row| row.id).collect::<Vec<_>>();
+    let ancestor_state = load_account_ancestor_state_with_renewal(
+        db,
+        &roots,
+        renewal_identity,
+        now.unix_timestamp(),
+    )
+    .await?;
+    let mut records = Vec::new();
+    for (delegation, abilities) in delegations.into_iter().zip(ability_rows) {
+        let granted = account_dids.contains(&delegation.delegator);
+        let direction = if granted { "granted" } else { "received" };
+        if matches!(query.direction, DelegationQueryDirection::Granted) && !granted
+            || matches!(query.direction, DelegationQueryDirection::Received) && granted
+        {
+            continue;
+        }
+        if let Some(record) = build_account_record(
+            delegation,
+            abilities,
+            &ancestor_state,
+            now,
+            direction,
+            query,
+        )? {
+            records.push(record);
+        }
+    }
+    records.sort_by(|left, right| {
+        right
+            .issued_at
+            .cmp(&left.issued_at)
+            .then_with(|| left.cid.cmp(&right.cid))
+    });
+    if let Some(cursor) = query
+        .decoded_cursor()
+        .map_err(|_| AccountDelegationQueryError::Unauthorized)?
+    {
+        let Some(position) = records.iter().position(|record| record.cid == cursor) else {
+            return Err(AccountDelegationQueryError::Unauthorized);
+        };
+        records.drain(..=position);
+    }
+    let limit = query.limit.unwrap_or(50) as usize;
+    let next_cursor =
+        (records.len() > limit).then(|| DelegationQuery::encode_cursor(&records[limit - 1].cid));
+    records.truncate(limit);
+    Ok(DelegationQueryPage {
+        schema_version: 2,
+        items: records,
+        next_cursor,
+    })
+}
+
 /// Discover only session/control DIDs that were delegated the account's list
 /// capability. Ordinary recipients are deliberately not pulled into the
 /// account relationship graph. Delegations are keyset-paged independently of
 /// their abilities, so neither fan-out nor a large grant set truncates discovery.
 async fn account_session_dids<C: ConnectionTrait>(
+    db: &C,
+    principal: &str,
+) -> Result<HashSet<String>, DbErr> {
+    if db.get_database_backend() == DbBackend::Postgres {
+        return account_session_dids_postgres(db, principal).await;
+    }
+    account_session_dids_legacy(db, principal).await
+}
+
+/// Pre-keyset discovery, also used by the SQLite path.
+async fn account_session_dids_legacy<C: ConnectionTrait>(
     db: &C,
     principal: &str,
 ) -> Result<HashSet<String>, DbErr> {
@@ -7126,6 +7221,66 @@ async fn account_session_dids<C: ConnectionTrait>(
                                 "account-session-graph-node-limit-exceeded".to_string(),
                             ));
                         }
+                    }
+                }
+            }
+        }
+        next.sort();
+        next.dedup();
+        frontier = next;
+    }
+    Err(DbErr::Custom(
+        "account-session-graph-depth-limit-exceeded".to_string(),
+    ))
+}
+
+/// Only list-capability rows can extend the session graph. On PostgreSQL,
+/// use the ability index instead of loading every issued grant and its abilities.
+async fn account_session_dids_postgres<C: ConnectionTrait>(
+    db: &C,
+    principal: &str,
+) -> Result<HashSet<String>, DbErr> {
+    let mut account_dids = HashSet::from([principal.to_string()]);
+    let mut frontier = vec![principal.to_string()];
+    for _ in 0..revocation::MAX_CHAIN_TRAVERSAL_NODES {
+        if frontier.is_empty() {
+            return Ok(account_dids);
+        }
+        let mut next = Vec::new();
+        for delegator in &frontier {
+            let rows = abilities::Entity::find()
+                .filter(abilities::Column::Ability.eq("tinycloud.delegation/list"))
+                .find_also_related(delegation::Entity)
+                .filter(delegation::Column::Delegator.eq(delegator.as_str()))
+                .all(db)
+                .await?;
+            for (ability, delegation) in rows {
+                let Some(delegation) = delegation else {
+                    continue;
+                };
+                let controls_account =
+                    ability
+                        .resource
+                        .tinycloud_resource()
+                        .is_some_and(|resource| {
+                            resource.service().as_str() == "delegation"
+                                && resource
+                                    .path()
+                                    .map(|path| path.as_str().is_empty())
+                                    .unwrap_or(true)
+                                && resource.query().is_none()
+                                && resource.fragment().is_none()
+                                && did_principal_matches(resource.space().did().as_str(), principal)
+                        });
+                if controls_account
+                    && delegation.delegatee.starts_with("did:key:")
+                    && account_dids.insert(delegation.delegatee.clone())
+                {
+                    next.push(delegation.delegatee);
+                    if account_dids.len() > MAX_ACCOUNT_SESSION_NODES {
+                        return Err(DbErr::Custom(
+                            "account-session-graph-node-limit-exceeded".to_string(),
+                        ));
                     }
                 }
             }
@@ -7246,6 +7401,184 @@ impl AccountAncestorState {
             revoked_ancestor_cid: None,
         })
     }
+}
+
+/// PostgreSQL account listing. The indexed CID sort key uses the same ASCII
+/// order as the existing CID string, not the digest's byte order.
+async fn account_delegations_page_with_renewal<C: ConnectionTrait>(
+    db: &C,
+    account_dids: &HashSet<String>,
+    query: &DelegationQuery,
+    now: OffsetDateTime,
+    renewal_identity: Option<&crate::renewal::RenewalNodeIdentity>,
+) -> Result<DelegationQueryPage, AccountDelegationQueryError> {
+    let actors = account_dids.iter().cloned().collect::<Vec<_>>();
+    let direction = match query.direction {
+        DelegationQueryDirection::Granted => delegation::Column::Delegator.is_in(actors.clone()),
+        DelegationQueryDirection::Received => Condition::all()
+            .add(delegation::Column::Delegatee.is_in(actors.clone()))
+            .add(delegation::Column::Delegator.is_not_in(actors.clone()))
+            .into(),
+        _ => Condition::any()
+            .add(delegation::Column::Delegator.is_in(actors.clone()))
+            .add(delegation::Column::Delegatee.is_in(actors.clone()))
+            .into(),
+    };
+    let mut after = None;
+    if let Some(cursor) = query
+        .decoded_cursor()
+        .map_err(|_| AccountDelegationQueryError::Unauthorized)?
+    {
+        let cid: Cid = cursor
+            .parse()
+            .map_err(|_| AccountDelegationQueryError::Unauthorized)?;
+        let id = Hash::from(cid);
+        let row = delegation::Entity::find_by_id(id)
+            .filter(direction.clone())
+            .one(db)
+            .await?
+            .filter(|row| row.id.to_cid(0x55).to_string() == cursor)
+            .ok_or(AccountDelegationQueryError::Unauthorized)?;
+        let ability_rows = std::slice::from_ref(&row)
+            .load_many(abilities::Entity, db)
+            .await?;
+        let state = load_account_ancestor_state_with_renewal(
+            db,
+            &[id],
+            renewal_identity,
+            now.unix_timestamp(),
+        )
+        .await?;
+        let direction_label = if account_dids.contains(&row.delegator) {
+            "granted"
+        } else {
+            "received"
+        };
+        build_account_record(
+            row.clone(),
+            ability_rows.into_iter().next().unwrap_or_default(),
+            &state,
+            now,
+            direction_label,
+            query,
+        )?
+        .ok_or(AccountDelegationQueryError::Unauthorized)?;
+        after = Some((row.issued_at, cursor[cursor.len() - 52..].to_string()));
+    }
+    let limit = query.limit.unwrap_or(50) as usize;
+    let mut records = Vec::with_capacity(limit + 1);
+    let sort_key = "tc_delegation_cid_order(\"delegation\".\"id\") COLLATE \"C\"";
+    // Status and space are evaluated after the scan. Sparse matches may
+    // require further keyset batches; stopping early would change page items
+    // and next_cursor compared with the original filtered listing.
+    loop {
+        let mut candidates = Vec::new();
+        // An account can have several session DIDs. Seek each relationship
+        // separately so the OR across actors cannot force a full account sort.
+        // Granted rows take precedence when both endpoints belong to the account.
+        for actor in &actors {
+            for granted in [true, false] {
+                if granted && matches!(query.direction, DelegationQueryDirection::Received)
+                    || !granted && matches!(query.direction, DelegationQueryDirection::Granted)
+                {
+                    continue;
+                }
+                let mut select = delegation::Entity::find()
+                    .filter(if granted {
+                        delegation::Column::Delegator.eq(actor.as_str())
+                    } else {
+                        delegation::Column::Delegatee.eq(actor.as_str())
+                    })
+                    .order_by_with_nulls(
+                        delegation::Column::IssuedAt,
+                        Order::Desc,
+                        NullOrdering::Last,
+                    )
+                    .order_by_asc(Expr::cust(sort_key))
+                    .limit((limit + 1) as u64);
+                if !granted {
+                    select = select.filter(delegation::Column::Delegator.is_not_in(actors.clone()));
+                }
+                if let Some((issued_at, cid_key)) = &after {
+                    select = select.filter(match issued_at {
+                        Some(issued_at) => Condition::any()
+                            .add(delegation::Column::IssuedAt.lt(*issued_at))
+                            .add(delegation::Column::IssuedAt.is_null())
+                            .add(
+                                Condition::all()
+                                    .add(delegation::Column::IssuedAt.eq(*issued_at))
+                                    .add(Expr::cust(sort_key).gt(cid_key.clone())),
+                            ),
+                        None => Condition::all()
+                            .add(delegation::Column::IssuedAt.is_null())
+                            .add(Expr::cust(sort_key).gt(cid_key.clone())),
+                    });
+                }
+                candidates.extend(
+                    select
+                        .all(db)
+                        .await?
+                        .into_iter()
+                        .map(|row| (row.id.to_cid(0x55).to_string(), row)),
+                );
+            }
+        }
+        candidates.sort_unstable_by(|(left_cid, left), (right_cid, right)| {
+            right
+                .issued_at
+                .cmp(&left.issued_at)
+                .then_with(|| left_cid.cmp(right_cid))
+        });
+        candidates.truncate(limit + 1);
+        let rows = candidates
+            .into_iter()
+            .map(|(_, row)| row)
+            .collect::<Vec<_>>();
+        if rows.is_empty() {
+            break;
+        }
+        let scanned = rows.len();
+        let ability_rows = rows.load_many(abilities::Entity, db).await?;
+        let roots = rows.iter().map(|row| row.id).collect::<Vec<_>>();
+        let state = load_account_ancestor_state_with_renewal(
+            db,
+            &roots,
+            renewal_identity,
+            now.unix_timestamp(),
+        )
+        .await?;
+        for (row, abilities) in rows.into_iter().zip(ability_rows) {
+            let cid = row.id.to_cid(0x55).to_string();
+            after = Some((row.issued_at, cid[cid.len() - 52..].to_string()));
+            let direction_label = if account_dids.contains(&row.delegator) {
+                "granted"
+            } else {
+                "received"
+            };
+            if let Some(record) =
+                build_account_record(row, abilities, &state, now, direction_label, query)?
+            {
+                records.push(record);
+                if records.len() > limit {
+                    let next_cursor = Some(DelegationQuery::encode_cursor(&records[limit - 1].cid));
+                    records.truncate(limit);
+                    return Ok(DelegationQueryPage {
+                        schema_version: 2,
+                        items: records,
+                        next_cursor,
+                    });
+                }
+            }
+        }
+        if scanned < limit + 1 {
+            break;
+        }
+    }
+    Ok(DelegationQueryPage {
+        schema_version: 2,
+        items: records,
+        next_cursor: None,
+    })
 }
 
 /// Rows of `invoker`'s own delegations after `after`, in `id` order: a seek on
@@ -12084,6 +12417,431 @@ mod test {
                 "PostgreSQL omitted session {sign_in}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn postgres_account_query_pages_match_reference_for_all_directions_and_filters() {
+        use sea_orm::{ActiveModelTrait, ActiveValue::Set};
+
+        let Some(schema) = crate::test_support::PostgresTestSchema::new(
+            "postgres_account_query_pages_match_reference_for_all_directions_and_filters",
+        )
+        .await
+        else {
+            return;
+        };
+        let db = &schema.conn;
+        let principal = "did:pkh:eip155:1:0x0000000000000000000000000000000000000001";
+        let sessions = (0..5)
+            .map(|n| format!("did:key:tc4491-session-{n}"))
+            .collect::<Vec<_>>();
+        let other = "did:key:tc4491-other";
+        let recipient = "did:key:tc2132-recipient";
+        let ids = seed_issued(db, principal, 300).await;
+        for did in sessions.iter().map(String::as_str).chain([other]) {
+            actor::ActiveModel {
+                id: Set(did.to_string()),
+            }
+            .insert(db)
+            .await
+            .unwrap();
+        }
+        let now = OffsetDateTime::now_utc();
+        let mut extra = Vec::new();
+        let mut controls = Vec::new();
+        for (n, session) in sessions.iter().enumerate() {
+            let control = crate::hash::hash(format!("tc4491-control-{n}").as_bytes());
+            controls.push(control);
+            extra.push((control, principal.to_string(), session.clone()));
+            extra.push((
+                crate::hash::hash(format!("tc4491-session-grant-{n}").as_bytes()),
+                session.clone(),
+                recipient.to_string(),
+            ));
+        }
+        extra.push((
+            crate::hash::hash(b"tc4491-received"),
+            other.to_string(),
+            principal.to_string(),
+        ));
+        let extra = extra
+            .into_iter()
+            .map(|(id, delegator, delegatee)| delegation::ActiveModel {
+                id: Set(id),
+                delegator: Set(delegator),
+                delegatee: Set(delegatee),
+                expiry: Set(Some(now + time::Duration::hours(1))),
+                issued_at: Set(Some(now)),
+                not_before: Set(None),
+                facts: Set(None),
+                serialization: Set(id.as_ref().to_vec()),
+                serialization_format: Set(0),
+                first_seen_at: Default::default(),
+            })
+            .collect::<Vec<_>>();
+        delegation::Entity::insert_many(extra)
+            .exec(db)
+            .await
+            .unwrap();
+        let resource =
+            "tinycloud:pkh:eip155:1:0x0000000000000000000000000000000000000001:default/delegation";
+        abilities::Entity::insert_many(controls.iter().map(|id| abilities::ActiveModel {
+            resource: Set(resource.parse().unwrap()),
+            ability: Set("tinycloud.delegation/list".to_string().try_into().unwrap()),
+            delegation: Set(*id),
+            caveats: Set(Default::default()),
+        }))
+        .exec(db)
+        .await
+        .unwrap();
+        parent_delegations::Entity::insert_many(ids[..11].windows(2).map(|link| {
+            parent_delegations::ActiveModel {
+                parent: Set(link[0]),
+                child: Set(link[1]),
+            }
+        }))
+        .exec(db)
+        .await
+        .unwrap();
+        for (id, expiry, not_before) in [
+            (ids[20], Some(now - time::Duration::hours(1)), None),
+            (
+                ids[21],
+                Some(now + time::Duration::hours(2)),
+                Some(now + time::Duration::hours(1)),
+            ),
+        ] {
+            delegation::ActiveModel {
+                id: Set(id),
+                expiry: Set(expiry),
+                not_before: Set(not_before),
+                ..Default::default()
+            }
+            .update(db)
+            .await
+            .unwrap();
+        }
+        for id in &ids[50..58] {
+            delegation::ActiveModel {
+                id: Set(*id),
+                issued_at: Set(None),
+                ..Default::default()
+            }
+            .update(db)
+            .await
+            .unwrap();
+        }
+        for id in [ids[0], ids[30]] {
+            revocation::ActiveModel {
+                id: Set(crate::hash::hash(
+                    format!("tc4491-revocation-{id:?}").as_bytes(),
+                )),
+                revoker: Set(principal.to_string()),
+                revoked: Set(id),
+                serialization: Set(id.as_ref().to_vec()),
+                revoked_at: Set(Some(now)),
+            }
+            .insert(db)
+            .await
+            .unwrap();
+        }
+        abilities::ActiveModel {
+            resource: Set(
+                "tinycloud:pkh:eip155:1:0x0000000000000000000000000000000000000001:other/kv/docs"
+                    .parse()
+                    .unwrap(),
+            ),
+            ability: Set("tinycloud.kv/get".to_string().try_into().unwrap()),
+            delegation: Set(ids[40]),
+            caveats: Set(Default::default()),
+        }
+        .insert(db)
+        .await
+        .unwrap();
+        // Without its renewal, this newest row is expired. The first page
+        // must report it active after verifying the signed stamp.
+        delegation::ActiveModel {
+            id: Set(ids[40]),
+            expiry: Set(Some(now - time::Duration::minutes(5))),
+            issued_at: Set(Some(now + time::Duration::minutes(10))),
+            ..Default::default()
+        }
+        .update(db)
+        .await
+        .unwrap();
+        let renewal_identity = crate::renewal::RenewalNodeIdentity {
+            stable_node_did: "did:key:tc4491-node".to_string(),
+            renewer_did: "did:key:tc4491-renewer".to_string(),
+            epoch: 1,
+        };
+        let lease = crate::hash::hash(b"tc4491-lease");
+        let signer = crate::renewal::RenewalSigner::from_seed(
+            [9u8; 32],
+            renewal_identity.stable_node_did.clone(),
+            renewal_identity.epoch,
+        );
+        let renewal_end = OffsetDateTime::from_unix_timestamp(now.unix_timestamp() + 1800).unwrap();
+        let renewal_end_text = renewal_end.format(&Rfc3339).unwrap();
+        let original_cid = ids[40].to_cid(0x55).to_string();
+        let lease_cid = lease.to_cid(0x55).to_string();
+        let (signed_bytes, signature, _) = signer
+            .sign_stamp(&original_cid, &lease_cid, 1, &lease_cid, &renewal_end_text)
+            .unwrap();
+        let stamp = crate::hash::hash(&signed_bytes);
+        db.execute(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "INSERT INTO delegation_cid_alias (id, canonical, encrypted) VALUES ($1,$1,FALSE)",
+            [Vec::<u8>::from(ids[40]).into()],
+        ))
+        .await
+        .unwrap();
+        db.execute(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "INSERT INTO renewal_lease (original_canonical, lease_cid, state, generation, grantor, renewer_did, renewer_epoch, lease_expiry, original_expiry, period_seconds, audience_public_key) SELECT id,$2,'active',1,$3,$4,1,now() + interval '2 hours',expiry,3600,$5 FROM delegation WHERE id=$1",
+            [
+                Vec::<u8>::from(ids[40]).into(),
+                Vec::<u8>::from(lease).into(),
+                principal.to_string().into(),
+                renewal_identity.renewer_did.clone().into(),
+                signer.public_key().to_vec().into(),
+            ],
+        ))
+        .await
+        .unwrap();
+        db.execute(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "INSERT INTO renewal_stamp (cid, original_canonical, lease_cid, generation, previous_stamp_cid, renewer_epoch, new_end, signed_bytes, signature, replay_hash) VALUES ($1,$2,$3,1,$3,1,$4::timestamptz,$5,$6,$7)",
+            [
+                Vec::<u8>::from(stamp).into(),
+                Vec::<u8>::from(ids[40]).into(),
+                Vec::<u8>::from(lease).into(),
+                renewal_end_text.into(),
+                signed_bytes.clone().into(),
+                signature.into(),
+                crate::hash::hash(&signed_bytes).as_ref().to_vec().into(),
+            ],
+        ))
+        .await
+        .unwrap();
+        let actors = account_session_dids(db, principal).await.unwrap();
+        assert_eq!(
+            actors,
+            account_session_dids_legacy(db, principal).await.unwrap()
+        );
+        assert_eq!(actors.len(), 6);
+        let query = DelegationQuery {
+            limit: Some(7),
+            ..Default::default()
+        };
+        let reference = RecordingConn::new(db);
+        let old_dids = account_session_dids_legacy(&reference, principal)
+            .await
+            .unwrap();
+        let old_page = query_account_delegations_reference(
+            &reference,
+            &old_dids,
+            &query,
+            now,
+            Some(&renewal_identity),
+        )
+        .await
+        .unwrap();
+        let old_log = reference.statements().await;
+        let bounded = RecordingConn::new(db);
+        let new_dids = account_session_dids(&bounded, principal).await.unwrap();
+        let new_page = account_delegations_page_with_renewal(
+            &bounded,
+            &new_dids,
+            &query,
+            now,
+            Some(&renewal_identity),
+        )
+        .await
+        .unwrap();
+        let new_log = bounded.statements().await;
+        assert_eq!(new_page.items[0].cid, original_cid);
+        assert_eq!(new_page.items[0].status, "active");
+        assert_eq!(
+            account_delegations_page_with_renewal(db, &actors, &query, now, None)
+                .await
+                .unwrap()
+                .items[0]
+                .status,
+            "expired"
+        );
+        assert_eq!(
+            serde_json::to_value(old_page).unwrap(),
+            serde_json::to_value(new_page).unwrap()
+        );
+        println!(
+            "TC-4491 300 delegations, 5 sessions, 10-depth chain: old statements/rows = {}/{}, new = {}/{}",
+            old_log.len(),
+            old_log.iter().map(|(_, n)| n).sum::<usize>(),
+            new_log.len(),
+            new_log.iter().map(|(_, n)| n).sum::<usize>()
+        );
+        for direction in [
+            DelegationQueryDirection::All,
+            DelegationQueryDirection::Granted,
+            DelegationQueryDirection::Received,
+        ] {
+            for status in [
+                None,
+                Some(DelegationQueryStatus::Active),
+                Some(DelegationQueryStatus::Expired),
+                Some(DelegationQueryStatus::Pending),
+                Some(DelegationQueryStatus::Revoked),
+                Some(DelegationQueryStatus::AncestorRevoked),
+            ] {
+                for space in [
+                    None,
+                    Some("files".to_string()),
+                    Some("other".to_string()),
+                    Some("missing".to_string()),
+                ] {
+                    for limit in [1, 2, 7, 50, 100] {
+                        if status.is_some() && (limit != 7 || space.as_deref() == Some("missing")) {
+                            continue;
+                        }
+                        let mut cursor = None;
+                        loop {
+                            let query = DelegationQuery {
+                                direction,
+                                status,
+                                space: space.clone(),
+                                limit: Some(limit),
+                                cursor: cursor.clone(),
+                            };
+                            let expected =
+                                query_account_delegations_reference(db, &actors, &query, now, None)
+                                    .await
+                                    .unwrap();
+                            let actual = account_delegations_page_with_renewal(
+                                db, &actors, &query, now, None,
+                            )
+                            .await
+                            .unwrap();
+                            assert_eq!(
+                                serde_json::to_value(&actual).unwrap(),
+                                serde_json::to_value(&expected).unwrap(),
+                                "{direction:?}, {status:?}, {space:?}, limit={limit}, cursor={cursor:?}"
+                            );
+                            cursor = expected.next_cursor;
+                            // Exercise every combination's first page, then walk
+                            // complete listings for each direction at limit seven.
+                            if status.is_some() || space.is_some() || limit != 7 {
+                                break;
+                            }
+                            if cursor.is_none() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for query in [
+            DelegationQuery {
+                cursor: Some("!".to_string()),
+                ..Default::default()
+            },
+            DelegationQuery {
+                cursor: Some(DelegationQuery::encode_cursor(
+                    &crate::hash::hash(b"tc4491-missing")
+                        .to_cid(0x55)
+                        .to_string(),
+                )),
+                ..Default::default()
+            },
+            DelegationQuery {
+                status: Some(DelegationQueryStatus::Active),
+                cursor: Some(DelegationQuery::encode_cursor(
+                    &ids[20].to_cid(0x55).to_string(),
+                )),
+                ..Default::default()
+            },
+            DelegationQuery {
+                direction: DelegationQueryDirection::Received,
+                cursor: Some(DelegationQuery::encode_cursor(
+                    &ids[40].to_cid(0x55).to_string(),
+                )),
+                ..Default::default()
+            },
+        ] {
+            assert!(matches!(
+                query_account_delegations_reference(db, &actors, &query, now, None).await,
+                Err(AccountDelegationQueryError::Unauthorized)
+            ));
+            assert!(matches!(
+                account_delegations_page_with_renewal(db, &actors, &query, now, None).await,
+                Err(AccountDelegationQueryError::Unauthorized)
+            ));
+        }
+        assert_eq!(ids.len(), 300);
+    }
+    #[tokio::test]
+    async fn postgres_account_query_page_reads_are_independent_of_account_size() {
+        let Some(schema) = crate::test_support::PostgresTestSchema::new(
+            "postgres_account_query_page_reads_are_independent_of_account_size",
+        )
+        .await
+        else {
+            return;
+        };
+        let db = &schema.conn;
+        let mut counts = Vec::new();
+        for (label, size) in [("small", 50), ("large", 600)] {
+            let principal = format!("did:key:tc4491-{label}");
+            seed_issued(db, &principal, size).await;
+            let query = DelegationQuery {
+                limit: Some(7),
+                ..Default::default()
+            };
+            let now = OffsetDateTime::now_utc();
+            let old = RecordingConn::new(db);
+            let actors = account_session_dids_legacy(&old, &principal).await.unwrap();
+            let expected = query_account_delegations_reference(&old, &actors, &query, now, None)
+                .await
+                .unwrap();
+            let old_log = old.statements().await;
+            let new = RecordingConn::new(db);
+            let actors = account_session_dids(&new, &principal).await.unwrap();
+            let actual = account_delegations_page_with_renewal(&new, &actors, &query, now, None)
+                .await
+                .unwrap();
+            let new_log = new.statements().await;
+            assert_eq!(
+                serde_json::to_value(actual).unwrap(),
+                serde_json::to_value(expected).unwrap()
+            );
+            for (sql, rows) in new_log
+                .iter()
+                .filter(|(sql, _)| sql.contains("tc_delegation_cid_order"))
+            {
+                assert!(
+                    sql.contains("\"delegator\" = ") || sql.contains("\"delegatee\" = "),
+                    "each bounded scan must seek one actor's index: {sql}"
+                );
+                assert!(*rows <= 8, "a scan returned {rows} rows: {sql}");
+            }
+            let old_rows: usize = old_log.iter().map(|(_, rows)| rows).sum();
+            let new_rows: usize = new_log.iter().map(|(_, rows)| rows).sum();
+            assert!(
+                new_rows <= 50,
+                "{size} delegations: {new_rows} rows over {} statements",
+                new_log.len()
+            );
+            assert!(
+                new_rows < old_rows,
+                "{size}: old={old_rows}, new={new_rows}"
+            );
+            counts.push((old_log.len(), new_log.len(), old_rows, new_rows));
+        }
+        assert_eq!(
+            counts[0].1, counts[1].1,
+            "new statement count must not grow with the account"
+        );
+        println!("TC-4491 statement/row counts at 50 and 600 delegations: {counts:?}");
     }
 
     #[tokio::test]
