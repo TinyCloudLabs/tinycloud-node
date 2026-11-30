@@ -140,6 +140,13 @@ services:
       # Append-only record of deleted keys, on the deletion-ledger volume so it
       # survives container replacement. Required by the node while the gate is on.
       TINYCLOUD_ENCRYPTION_NETWORK__DELETION_LEDGER_PATH: /var/lib/tinycloud/ledger/deletions.jsonl
+      # TC-2518: encryption-network decrypt responses carry the receiver key in
+      # the TCW2 v2 wrap (HKDF, bound header). Needs receiving clients on SDK
+      # 3.12.0-beta.10 or later; an older client fails the decrypt with "Local
+      # decryption failed", never wrong plaintext. Rollback: set "false" in the
+      # next compose (stored data is unchanged). key_wrap_require_v2 stays off,
+      # so incoming v1 wraps are still accepted.
+      TINYCLOUD_ENCRYPTION_NETWORK__KEY_WRAP_V2: "true"
       ROCKET_ADDRESS: "0.0.0.0"
       ROCKET_MAX_BLOCKING: "1024"
 
