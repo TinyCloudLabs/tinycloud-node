@@ -7396,7 +7396,7 @@ async fn account_delegations_page_with_renewal<C: ConnectionTrait>(
     let limit = query.limit.unwrap_or(50) as usize;
     // Phase 1 reads all account candidates, but heavy work stays in bounded
     // batches. Sparse status/space filters may scan the whole account: double
-    // each batch up to 1000 to bound statement overhead without a result cap.
+    // each batch up to 2000 to bound statement overhead without a result cap.
     let filtered = query.status.is_some() || query.space.is_some();
     let mut batch_size = if filtered {
         (limit * 2).clamp(50, 200)
@@ -7427,7 +7427,7 @@ async fn account_delegations_page_with_renewal<C: ConnectionTrait>(
             }
         }
         if filtered {
-            batch_size = (batch_size * 2).min(1000);
+            batch_size = (batch_size * 2).min(2000);
         }
     }
     Ok(DelegationQueryPage {
@@ -12825,6 +12825,23 @@ mod test {
                 .count();
             assert_eq!(hydrate_queries % 2, 0);
             let batches = hydrate_queries / 2;
+            if size == 5000 {
+                assert!(batches <= 12, "5000 candidates required {batches} rounds");
+                assert!(
+                    log.len() <= 8 * 12 + 2,
+                    "5000 candidates required {} statements",
+                    log.len()
+                );
+            }
+            assert!(
+                log.iter()
+                    .filter(|(sql, _)| {
+                        sql.contains("FROM \"delegation\"")
+                            && sql.contains("\"delegation\".\"id\" IN")
+                    })
+                    .all(|(_, rows)| *rows <= 2000),
+                "hydration exceeds the per-round candidate cap"
+            );
             assert!(
                 log.len() <= 8 * batches + 2,
                 "constant statements per batch"
@@ -12834,7 +12851,7 @@ mod test {
         println!("TC-4491 sparse status+space statements/light/heavy/batches: {counts:?}");
         for (size, statements, _, _, _) in counts {
             let doublings = (usize::BITS - (size.div_ceil(50) - 1).leading_zeros()) as usize;
-            let bound = 8 * (1 + doublings + size.div_ceil(1000));
+            let bound = 8 * (1 + doublings + size.div_ceil(2000));
             assert!(
                 statements <= bound,
                 "{size} delegations required {statements} statements; bound {bound}"
@@ -12909,7 +12926,7 @@ mod test {
             .map(|(_, rows)| *rows)
             .collect::<Vec<_>>();
         assert_eq!(hydrated_batches.first(), Some(&50));
-        assert!(hydrated_batches.iter().all(|rows| *rows <= 1000));
+        assert!(hydrated_batches.iter().all(|rows| *rows <= 2000));
     }
     #[tokio::test]
     async fn account_query_two_phase_matches_reference_on_sqlite() {
@@ -13398,7 +13415,7 @@ mod test {
                 hydrated_batches.contains(&70),
                 "scan reached the final batch"
             );
-            assert!(hydrated_batches.iter().all(|rows| *rows <= 1000));
+            assert!(hydrated_batches.iter().all(|rows| *rows <= 2000));
         }
     }
     #[tokio::test]
