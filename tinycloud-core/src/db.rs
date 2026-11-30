@@ -7394,16 +7394,20 @@ async fn account_delegations_page_with_renewal<C: ConnectionTrait>(
         0
     };
     let limit = query.limit.unwrap_or(50) as usize;
-    // Each hydration batch is bounded, not total work: sparse status/space
-    // matches require scanning the sorted account list until limit + 1 matches
-    // or exhaustion. Phase 1 always reads the account's full narrow list.
-    let batch_size = if query.status.is_some() || query.space.is_some() {
+    // Phase 1 reads all account candidates, but heavy work stays in bounded
+    // batches. Sparse status/space filters may scan the whole account: double
+    // each batch up to 1000 to bound statement overhead without a result cap.
+    let filtered = query.status.is_some() || query.space.is_some();
+    let mut batch_size = if filtered {
         (limit * 2).clamp(50, 200)
     } else {
         limit + 1
     };
+    let mut offset = after;
     let mut records = Vec::with_capacity(limit + 1);
-    for batch in candidates[after..].chunks(batch_size) {
+    while offset < candidates.len() {
+        let batch = &candidates[offset..(offset + batch_size).min(candidates.len())];
+        offset += batch.len();
         let ids = batch.iter().map(|(id, _, _)| *id).collect::<Vec<_>>();
         let mut hydrated =
             hydrate_account_candidates(db, &ids, account_dids, query, now, renewal_identity)
@@ -7421,6 +7425,9 @@ async fn account_delegations_page_with_renewal<C: ConnectionTrait>(
                     });
                 }
             }
+        }
+        if filtered {
+            batch_size = (batch_size * 2).min(1000);
         }
     }
     Ok(DelegationQueryPage {
@@ -12736,7 +12743,107 @@ mod test {
         println!("TC-4491 statement/row counts at 50 and 600 delegations: {counts:?}");
     }
     #[tokio::test]
-    async fn postgres_account_query_sparse_status_scans_fixed_batches() {
+    async fn postgres_account_query_sparse_filter_statement_growth_is_bounded() {
+        use sea_orm::{ActiveModelTrait, ActiveValue::Set};
+
+        let Some(schema) = crate::test_support::PostgresTestSchema::new(
+            "postgres_account_query_sparse_filter_statement_growth_is_bounded",
+        )
+        .await
+        else {
+            return;
+        };
+        let db = &schema.conn;
+        let mut counts = Vec::new();
+        for size in [600, 5000] {
+            let principal = format!("did:key:tc4491-geometric-{size}");
+            let ids = seed_issued(db, &principal, size).await;
+            let last = ids
+                .iter()
+                .copied()
+                .max_by_key(|id| id.to_cid(0x55).to_string())
+                .unwrap();
+            let now = OffsetDateTime::now_utc();
+            revocation::ActiveModel {
+                id: Set(crate::hash::hash(
+                    format!("tc4491-sparse-{size}").as_bytes(),
+                )),
+                revoker: Set(principal.clone()),
+                revoked: Set(last),
+                serialization: Set(last.as_ref().to_vec()),
+                revoked_at: Set(Some(now)),
+            }
+            .insert(db)
+            .await
+            .unwrap();
+            abilities::ActiveModel {
+                resource: Set(
+                    "tinycloud:pkh:eip155:1:0x0000000000000000000000000000000000000001:other/kv/docs"
+                        .parse()
+                        .unwrap(),
+                ),
+                ability: Set("tinycloud.kv/get".to_string().try_into().unwrap()),
+                delegation: Set(last),
+                caveats: Set(Default::default()),
+            }
+            .insert(db)
+            .await
+            .unwrap();
+            let actors = HashSet::from([principal.clone()]);
+            let query = DelegationQuery {
+                status: Some(DelegationQueryStatus::Revoked),
+                space: Some("other".to_string()),
+                limit: Some(1),
+                ..Default::default()
+            };
+            let recording = RecordingConn::new(db);
+            let page =
+                account_delegations_page_with_renewal(&recording, &actors, &query, now, None)
+                    .await
+                    .unwrap();
+            assert_eq!(page.items.len(), 1);
+            assert_eq!(page.items[0].cid, last.to_cid(0x55).to_string());
+            assert!(page.next_cursor.is_none());
+            let log = recording.statements().await;
+            let light_rows = log
+                .iter()
+                .filter(|(sql, _)| {
+                    sql.contains(
+                        "SELECT \"delegation\".\"id\", \"delegation\".\"issued_at\", \
+                         \"delegation\".\"delegator\", \"delegation\".\"delegatee\"",
+                    )
+                })
+                .map(|(_, rows)| *rows)
+                .collect::<Vec<_>>();
+            assert_eq!(light_rows, vec![size]);
+            let heavy_rows = log.iter().map(|(_, rows)| rows).sum::<usize>() - size;
+            let hydrate_queries = log
+                .iter()
+                .filter(|(sql, _)| {
+                    sql.contains("FROM \"delegation\"") && sql.contains("\"delegation\".\"id\" IN")
+                })
+                .count();
+            assert_eq!(hydrate_queries % 2, 0);
+            let batches = hydrate_queries / 2;
+            assert!(
+                log.len() <= 8 * batches + 2,
+                "constant statements per batch"
+            );
+            counts.push((size, log.len(), size, heavy_rows, batches));
+        }
+        println!("TC-4491 sparse status+space statements/light/heavy/batches: {counts:?}");
+        for (size, statements, _, _, _) in counts {
+            let doublings = (usize::BITS - (size.div_ceil(50) - 1).leading_zeros()) as usize;
+            let bound = 8 * (1 + doublings + size.div_ceil(1000));
+            assert!(
+                statements <= bound,
+                "{size} delegations required {statements} statements; bound {bound}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn postgres_account_query_sparse_status_scans_geometric_batches() {
         use sea_orm::{ActiveModelTrait, ActiveValue::Set};
 
         let Some(schema) = crate::test_support::PostgresTestSchema::new(
@@ -12802,7 +12909,7 @@ mod test {
             .map(|(_, rows)| *rows)
             .collect::<Vec<_>>();
         assert_eq!(hydrated_batches.first(), Some(&50));
-        assert!(hydrated_batches.iter().all(|rows| *rows <= 50));
+        assert!(hydrated_batches.iter().all(|rows| *rows <= 1000));
     }
     #[tokio::test]
     async fn account_query_two_phase_matches_reference_on_sqlite() {
@@ -12840,6 +12947,135 @@ mod test {
         assert_eq!(seen.len(), 12);
         assert!(cursor.is_none());
     }
+    #[tokio::test]
+    async fn account_query_sqlite_off_page_revoked_ancestor_and_filtered_walk() {
+        use sea_orm::{ActiveModelTrait, ActiveValue::Set};
+
+        let db = get_db().await.unwrap();
+        let principal = "did:key:tc4491-sqlite-off-page";
+        let ids = seed_issued(&db.conn, principal, 70).await;
+        let now = OffsetDateTime::now_utc();
+        for (index, id) in ids[..4].iter().enumerate() {
+            delegation::ActiveModel {
+                id: Set(*id),
+                issued_at: Set(Some(if index == 3 {
+                    now + time::Duration::hours(1)
+                } else {
+                    now - time::Duration::hours(1)
+                })),
+                ..Default::default()
+            }
+            .update(&db.conn)
+            .await
+            .unwrap();
+        }
+        parent_delegations::Entity::insert_many(ids[..4].windows(2).map(|pair| {
+            parent_delegations::ActiveModel {
+                parent: Set(pair[0]),
+                child: Set(pair[1]),
+            }
+        }))
+        .exec(&db.conn)
+        .await
+        .unwrap();
+        revocation::ActiveModel {
+            id: Set(crate::hash::hash(b"tc4491-sqlite-ancestor-revocation")),
+            revoker: Set(principal.to_string()),
+            revoked: Set(ids[0]),
+            serialization: Set(ids[0].as_ref().to_vec()),
+            revoked_at: Set(Some(now)),
+        }
+        .insert(&db.conn)
+        .await
+        .unwrap();
+        for id in std::iter::once(&ids[3]).chain(ids[10..].iter().step_by(10)) {
+            abilities::ActiveModel {
+                resource: Set(
+                    "tinycloud:pkh:eip155:1:0x0000000000000000000000000000000000000001:other/kv/docs"
+                        .parse()
+                        .unwrap(),
+                ),
+                ability: Set("tinycloud.kv/get".to_string().try_into().unwrap()),
+                delegation: Set(*id),
+                caveats: Set(Default::default()),
+            }
+            .insert(&db.conn)
+            .await
+            .unwrap();
+        }
+        let actors = HashSet::from([principal.to_string()]);
+        let query = DelegationQuery {
+            limit: Some(2),
+            ..Default::default()
+        };
+        let expected = query_account_delegations_reference(&db.conn, &actors, &query, now, None)
+            .await
+            .unwrap();
+        let actual = account_delegations_page_with_renewal(&db.conn, &actors, &query, now, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::to_value(&actual).unwrap(),
+            serde_json::to_value(&expected).unwrap()
+        );
+        assert_eq!(actual.items[0].cid, ids[3].to_cid(0x55).to_string());
+        assert_eq!(actual.items[0].status, "ancestor_revoked");
+        assert_eq!(
+            actual.items[0].revoked_ancestor_cid.as_deref(),
+            Some(ids[0].to_cid(0x55).to_string().as_str())
+        );
+        assert!(actual.items[1].parents.is_empty());
+        assert!(actual
+            .items
+            .iter()
+            .all(|item| item.cid != ids[0].to_cid(0x55).to_string()));
+        for (status, space, minimum_pages) in [
+            (Some(DelegationQueryStatus::AncestorRevoked), None, 3),
+            (None, Some("other".to_string()), 4),
+            (
+                Some(DelegationQueryStatus::AncestorRevoked),
+                Some("other".to_string()),
+                1,
+            ),
+        ] {
+            let mut cursor = None;
+            let mut pages = 0;
+            let mut seen = HashSet::new();
+            loop {
+                let query = DelegationQuery {
+                    status,
+                    space: space.clone(),
+                    limit: Some(1),
+                    cursor: cursor.clone(),
+                    ..Default::default()
+                };
+                let expected =
+                    query_account_delegations_reference(&db.conn, &actors, &query, now, None)
+                        .await
+                        .unwrap();
+                let actual =
+                    account_delegations_page_with_renewal(&db.conn, &actors, &query, now, None)
+                        .await
+                        .unwrap();
+                assert_eq!(
+                    serde_json::to_value(&actual).unwrap(),
+                    serde_json::to_value(&expected).unwrap(),
+                    "status={status:?}, space={space:?}, cursor={cursor:?}"
+                );
+                for record in &actual.items {
+                    assert!(seen.insert(record.cid.clone()));
+                }
+                cursor = actual.next_cursor;
+                pages += 1;
+                if cursor.is_none() {
+                    break;
+                }
+                assert!(pages <= 70, "filtered cursor walk must terminate");
+            }
+            assert!(pages >= minimum_pages);
+        }
+    }
+
     #[tokio::test]
     async fn postgres_account_query_filtered_cursor_walk_matches_reference() {
         use sea_orm::{ActiveModelTrait, ActiveValue::Set};
@@ -13159,10 +13395,10 @@ mod test {
                 .map(|(_, rows)| *rows)
                 .collect::<Vec<_>>();
             assert!(
-                hydrated_batches.contains(&20),
+                hydrated_batches.contains(&70),
                 "scan reached the final batch"
             );
-            assert!(hydrated_batches.iter().all(|rows| *rows <= 50));
+            assert!(hydrated_batches.iter().all(|rows| *rows <= 1000));
         }
     }
     #[tokio::test]
