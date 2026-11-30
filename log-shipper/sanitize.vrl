@@ -77,13 +77,14 @@ if label == "tinycloud-node" {
     }
   }
   # TC-4177: the deletion ledger's one line per start (target `tinycloud`, info) ships as an individual event. Either the
-  # message plus exactly `event`, `ledger_file` (a declared state), five bounded integer counts and `newest_deleted_at`
-  # (`none` or an RFC 3339 instant: digits, `T`, `:`, `.`, `Z`, `+`, `-` only), or the failure message plus exactly
-  # `event` and an `error_kind` from the ledger's fixed kinds. The message is never copied. Anything else leaves
-  # ledger_start null and the info line is dropped below.
+  # message plus exactly `event`, `ledger_file` (a declared state), five bounded integer counts, `newest_deleted_at`
+  # (`none` or an RFC 3339 instant: digits, `T`, `:`, `.`, `Z`, `+`, `-` only) and the node's boolean `torn_tail`
+  # (TC-4497: the node always emits it; it is checked and not shipped), or the failure message plus `event`, an
+  # `error_kind` from the ledger's fixed kinds and the node's `ledger_file` (`missing` or `unread`; checked, not
+  # shipped). The message is never copied. Anything else leaves ledger_start null and the info line is dropped below.
   ledger_start = null
   if target == __LEDGER_START_TARGET__ && level == "info" && (string(f.event) ?? "") == __LEDGER_START_EVENT__ {
-    if msg == __LEDGER_START_MESSAGE__ && length(f) == 9 {
+    if msg == __LEDGER_START_MESSAGE__ && (length(f) == 9 || (length(f) == 10 && is_boolean(f.torn_tail))) {
       ls_file = string(f.ledger_file) ?? ""
       ls_newest = string(f.newest_deleted_at) ?? ""
       if includes(__LEDGER_START_FILES__, ls_file) && match(ls_newest, r'^(none|\d{4}-\d{2}-\d{2}[Tt]\d{2}:\d{2}:\d{2}(\.\d{1,9})?([Zz]|[+-]\d{2}:\d{2}))$') {
@@ -98,7 +99,7 @@ if label == "tinycloud-node" {
           ledger_start = merge(ls_counts, {"event": __LEDGER_START_EVENT__, "svc": "api", "level": "info", "ledger_file": ls_file, "newest_deleted_at": ls_newest})
         }
       }
-    } else if msg == __LEDGER_START_FAILED_MESSAGE__ && length(f) == 3 {
+    } else if msg == __LEDGER_START_FAILED_MESSAGE__ && (length(f) == 3 || (length(f) == 4 && includes(["missing", "unread"], string(f.ledger_file) ?? ""))) {
       ls_kind = string(f.error_kind) ?? ""
       if includes(__LEDGER_ERROR_KINDS__, ls_kind) {
         ledger_start = {"event": __LEDGER_START_EVENT__, "svc": "api", "level": "info", "error_kind": ls_kind}

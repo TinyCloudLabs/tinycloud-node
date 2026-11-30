@@ -66,8 +66,11 @@ const rejectFor = (name, input, reason) => ({ name, inputs: [{ insert_at: 'logsh
 // latest intent instant as written. Nothing here is an id, key path or file path.
 const ledgerStartCounts = { bytes: 4096, operations: 12, key_entries: 40, committed: 10, aborted: 1 };
 const ledgerStartNewest = '2026-11-23T08:15:30.123456789Z';
-export const ledgerStart = (fields = {}, extra = {}) => ({ timestamp, level: 'INFO', target: LEDGER_START_TARGET, ...extra, fields: { message: LEDGER_START_MESSAGE, event: LEDGER_START_EVENT, ledger_file: 'present', ...ledgerStartCounts, newest_deleted_at: ledgerStartNewest, ...fields } });
-export const ledgerStartFailed = (fields = {}, extra = {}) => ({ timestamp, level: 'INFO', target: LEDGER_START_TARGET, ...extra, fields: { message: LEDGER_START_FAILED_MESSAGE, event: LEDGER_START_EVENT, error_kind: 'io', ...fields } });
+// TC-4497: the defaults are the node's real shape (`torn_tail` on the success line, `ledger_file` on the failure line);
+// `ledgerStartNodeLines` is the node's actual tracing output, asserted equal to it by a Rust test in lib.rs.
+export const ledgerStartNodeLines = JSON.parse(readFileSync(new URL('./fixtures/ledger-start-node-lines.json', import.meta.url), 'utf8'));
+export const ledgerStart = (fields = {}, extra = {}) => ({ timestamp, level: 'INFO', target: LEDGER_START_TARGET, ...extra, fields: { message: LEDGER_START_MESSAGE, event: LEDGER_START_EVENT, ledger_file: 'present', ...ledgerStartCounts, newest_deleted_at: ledgerStartNewest, torn_tail: false, ...fields } });
+export const ledgerStartFailed = (fields = {}, extra = {}) => ({ timestamp, level: 'INFO', target: LEDGER_START_TARGET, ...extra, fields: { message: LEDGER_START_FAILED_MESSAGE, event: LEDGER_START_EVENT, ledger_file: 'missing', error_kind: 'io', ...fields } });
 const ledgerStartShipped = ['aborted', 'bytes', 'committed', 'event', 'key_entries', 'ledger_file', 'level', 'newest_deleted_at', 'operations', 'svc', 'ts'];
 const ledgerStartFailedShipped = ['error_kind', 'event', 'level', 'svc', 'ts'];
 // TC-4464: the node's health lines as `Sampler::report` emits them (tinycloud-node-server/src/node_health.rs): integer
@@ -277,19 +280,28 @@ export const vectorTests = [
   ...['2026-11-23T08:15:30Z', '2026-11-23T08:15:30.5Z', '2026-11-23T08:15:30.123456789+01:00', '2026-11-23t08:15:30-05:30'].map(instant => check(`${LEDGER_START_EVENT} ships the newest instant ${instant} as written`, envelope(ledgerStart({ newest_deleted_at: instant })), `.event == "${LEDGER_START_EVENT}" && .newest_deleted_at == "${instant}" && ${keysAre(ledgerStartShipped)}`)),
   check(`${LEDGER_START_EVENT} failure variant ships only its fixed error_kind`, envelope(ledgerStartFailed()), `.event == "${LEDGER_START_EVENT}" && .svc == "api" && .level == "info" && .error_kind == "io" && ${keysAre(ledgerStartFailedShipped)}`),
   ...LEDGER_ERROR_KINDS.map(kind => check(`${LEDGER_START_EVENT} failure variant ships error_kind ${kind}`, envelope(ledgerStartFailed({ error_kind: kind })), `.event == "${LEDGER_START_EVENT}" && .error_kind == "${kind}" && ${keysAre(ledgerStartFailedShipped)}`)),
+  // TC-4497: the node's own tracing output (fixtures/ledger-start-node-lines.json) ships. These are the lines that
+  // were dropped in production (10 fields with torn_tail; failure with ledger_file) while hand-built fixtures passed.
+  ...['success_created', 'success_empty'].map(name => check(`${LEDGER_START_EVENT}: the node's own ${name} line ships`, envelope({ timestamp, ...ledgerStartNodeLines[name] }), `.event == "${LEDGER_START_EVENT}" && .svc == "api" && .level == "info" && .ledger_file == "${ledgerStartNodeLines[name].fields.ledger_file}" && .bytes == 0 && .operations == 0 && .key_entries == 0 && .committed == 0 && .aborted == 0 && .newest_deleted_at == "none" && ${keysAre(ledgerStartShipped)}`)),
+  ...['failure_created', 'failure_existing'].map(name => check(`${LEDGER_START_EVENT}: the node's own ${name} line ships only its error_kind`, envelope({ timestamp, ...ledgerStartNodeLines[name] }), `.event == "${LEDGER_START_EVENT}" && .svc == "api" && .level == "info" && .error_kind == "io" && ${keysAre(ledgerStartFailedShipped)}`)),
+  check(`${LEDGER_START_EVENT} without torn_tail (the pre-TC-4497 shape) still ships`, envelope(ledgerStart({ torn_tail: undefined })), `.event == "${LEDGER_START_EVENT}" && .ledger_file == "present" && ${keysAre(ledgerStartShipped)}`),
+  check(`${LEDGER_START_EVENT} with torn_tail true ships without it`, envelope(ledgerStart({ torn_tail: true })), `.event == "${LEDGER_START_EVENT}" && ${keysAre(ledgerStartShipped)}`),
+  check(`${LEDGER_START_EVENT} failure variant without ledger_file still ships`, envelope(ledgerStartFailed({ ledger_file: undefined })), `.event == "${LEDGER_START_EVENT}" && .error_kind == "io" && ${keysAre(ledgerStartFailedShipped)}`),
+  check(`${LEDGER_START_EVENT} failure variant with the unread file state ships only its error_kind`, envelope(ledgerStartFailed({ ledger_file: 'unread' })), `.event == "${LEDGER_START_EVENT}" && .error_kind == "io" && ${keysAre(ledgerStartFailedShipped)}`),
   ...[
     ['a negative count', { bytes: -1 }], ['a string count', { operations: '12' }], ['a fractional count', { key_entries: 0.5 }],
     ['an oversized count', { committed: 9007199254740992 }], ['a null count', { aborted: null }], ['a missing count', { aborted: undefined }],
     ['an unlisted file state', { ledger_file: 'lost' }], ['an upper-case file state', { ledger_file: 'PRESENT' }], ['a free-text file state', { ledger_file: canary }], ['a missing file state', { ledger_file: undefined }],
     ['a free-text newest instant', { newest_deleted_at: canary }], ['an empty newest instant', { newest_deleted_at: '' }], ['a date-only newest instant', { newest_deleted_at: '2026-11-23' }],
     ['a newest instant with trailing text', { newest_deleted_at: `2026-11-23T08:15:30Z ${canary}` }], ['a numeric newest instant', { newest_deleted_at: 20261123 }], ['a missing newest instant', { newest_deleted_at: undefined }],
-    ['an extra path field', { path: '/var/lib/tinycloud/ledger/deletions.jsonl' }], ['an extra key field', { key: canary }], ['a torn_tail field', { torn_tail: false }],
+    ['an extra path field', { path: '/var/lib/tinycloud/ledger/deletions.jsonl' }], ['an extra key field', { key: canary }], ['a string torn_tail', { torn_tail: 'false' }], ['a numeric torn_tail', { torn_tail: 0 }], ['a null torn_tail', { torn_tail: null }],
     ['an unlisted message', { message: canary }], ['a missing message', { message: undefined }], ['the failure message with the counts', { message: LEDGER_START_FAILED_MESSAGE }],
     ['a different event name', { event: 'deletion_ledger_opened' }],
   ].map(([label, fields]) => rejectFor(`${LEDGER_START_EVENT} with ${label} is dropped`, envelope(ledgerStart(fields)), 'event' in fields ? 'filtered_level' : 'invalid_fields')),
   ...[
     ['an unlisted kind', { error_kind: 'xyz' }], ['a path as kind', { error_kind: '/var/lib/tinycloud/ledger/deletions.jsonl' }], ['a free-text kind', { error_kind: canary }],
     ['a missing kind', { error_kind: undefined }], ['an extra count field', { bytes: 4096 }], ['an unlisted message', { message: canary }], ['the success message', { message: LEDGER_START_MESSAGE }],
+    ['a success-only file state', { ledger_file: 'present' }], ['a free-text file state', { ledger_file: canary }], ['a torn_tail field', { torn_tail: false }],
   ].map(([label, fields]) => rejectFor(`${LEDGER_START_EVENT} failure variant with ${label} is dropped`, envelope(ledgerStartFailed(fields)), 'invalid_fields')),
   ...[
     ['tinycloud::request', 'invalid_fields'], ['tinycloud::disk_headroom', 'invalid_fields'], ['tinycloud::runtime', 'filtered_level'], ['tinycloud_core', 'filtered_level'],

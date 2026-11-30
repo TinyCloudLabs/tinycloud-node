@@ -753,7 +753,9 @@ Before any CVM mutation the workflow requires:
   is refused by the version guard);
 - the main compose, with its one node digest replaced by 64 zeros, to hash
   to the reviewed N0 template
-  **`86ffe6b3be75877b3a35dee1ab42a073860c370c09536148c0dd9b89b7859ba2`**
+  **`1a6a090e7208f60ebdc7a4ce0137af648733cf8b74940aeae8ba495d935763e1`**
+  (raw `c196d21f0aa8feb48c7cfc5e9a2f66751f70ca065a046a5311f99ff15debe59f` normalized). Before the TC-4497 deletion ledger start shape in the Vector config (the sanitizer now accepts the node's real `deletion_ledger_start` fields) the template was
+  `86ffe6b3be75877b3a35dee1ab42a073860c370c09536148c0dd9b89b7859ba2`
   (raw `53a78d72e291efa6f588f0e0ef308211ede3a214360671a07b405a637875e7d7` normalized). Before the TC-4464 node health and job health events (`node_health`, `node_job_health`) and the `db_pool_closed_in_transaction` / `db_pool_acquire_slow` pool warning codes in the Vector config the template was
   `0391bb7d6b9bd65ab5af5b461bdefc09b688cac397fdc83d8a91e48643ff14f4`
   (raw `867b6da2ba7f907c722c4d2b20ab9cb6d28e774c3a687f8040a60bbf4107cd41` normalized). Before the TC-4466 `cloudflared` restart policy (`unless-stopped` only when `CLOUDFLARE_TUNNEL_TOKEN` is set, otherwise Docker's default `no`) the template was `b7cd7a5bc8836bb083a08ccaf1735171d2c01da2376281f3106c32edf2f23050`
