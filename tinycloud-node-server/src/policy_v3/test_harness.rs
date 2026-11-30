@@ -1690,3 +1690,31 @@ impl Harness {
         ))
     }
 }
+#[tokio::test]
+async fn database_failure_during_policy_authorization_is_server_error() -> anyhow::Result<()> {
+    use tinycloud_core::sea_orm::ConnectionTrait;
+
+    let harness = Harness::new(Backend::Sqlite, Shape::KeySession, "auth_database_failure")
+        .await?
+        .expect("SQLite test database is always available");
+    let authorization = harness.space_owner.delegate(
+        harness.holder.did(),
+        &[(harness.content_resource.to_string(), KV_GET)],
+        Window::until(now() + Duration::hours(2)),
+        &[],
+    )?;
+    harness.import(authorization.clone()).await?;
+
+    let (status, _) = harness.read(&authorization).await?;
+    anyhow::ensure!(status == Status::Ok, "valid control read returned {status}");
+
+    let db = Database::connect(ConnectOptions::new(harness.database_url().to_owned())).await?;
+    db.execute_unprepared("DROP TABLE policy_v3_root").await?;
+
+    let (status, body) = harness.read(&authorization).await?;
+    assert!(
+        status == Status::InternalServerError || status == Status::ServiceUnavailable,
+        "database failure must remain a 5xx response, got {status}: {body:?}"
+    );
+    Ok(())
+}

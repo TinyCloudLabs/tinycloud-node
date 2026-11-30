@@ -61,6 +61,12 @@ const KV_UPLOAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(24
 const _: () =
     assert!(KV_UPLOAD_TIMEOUT.as_secs() < crate::kv_orphans::ORPHAN_GRACE.whole_seconds() as u64);
 
+#[derive(Debug)]
+pub enum SignedDelegationLoadError {
+    Database(DbErr),
+    Invalid(String),
+}
+
 pub const HOOK_DELIVERY_STATUS_PENDING: &str = "pending";
 pub const HOOK_DELIVERY_STATUS_RETRYING: &str = "retrying";
 pub const HOOK_DELIVERY_STATUS_DELIVERED: &str = "delivered";
@@ -949,26 +955,43 @@ where
     }
 
     /// Load and reparse a delegation from its exact signed Authorization
+    /// bytes, retaining database errors for authorization callers.
+    pub async fn load_signed_delegation_typed(
+        &self,
+        cid: tinycloud_auth::ipld_core::cid::Cid,
+    ) -> Result<Option<(delegation::Model, Delegation)>, SignedDelegationLoadError> {
+        let Some(row) = delegation::Entity::find_by_id(Hash::from(cid))
+            .one(&self.conn)
+            .await
+            .map_err(SignedDelegationLoadError::Database)?
+        else {
+            return Ok(None);
+        };
+        let bytes = crate::encryption::maybe_decrypt(self.encryption.as_ref(), &row.serialization)
+            .map_err(|error| SignedDelegationLoadError::Invalid(error.to_string()))?;
+        let event = decode_stored_delegation(bytes)
+            .map_err(|error| SignedDelegationLoadError::Invalid(error.to_string()))?;
+        if event.content_hash() != row.id || event.content_hash() != Hash::from(cid) {
+            return Err(SignedDelegationLoadError::Invalid(
+                "delegation-signed-bytes-mismatch".to_string(),
+            ));
+        }
+        Ok(Some((row, event)))
+    }
+
+    /// Load and reparse a delegation from its exact signed Authorization
     /// bytes. The relational row is returned only so callers can compare all
     /// projections against the signed source of truth.
     pub async fn load_signed_delegation(
         &self,
         cid: tinycloud_auth::ipld_core::cid::Cid,
     ) -> Result<Option<(delegation::Model, Delegation)>, String> {
-        let Some(row) = delegation::Entity::find_by_id(Hash::from(cid))
-            .one(&self.conn)
+        self.load_signed_delegation_typed(cid)
             .await
-            .map_err(|error| error.to_string())?
-        else {
-            return Ok(None);
-        };
-        let bytes = crate::encryption::maybe_decrypt(self.encryption.as_ref(), &row.serialization)
-            .map_err(|error| error.to_string())?;
-        let event = decode_stored_delegation(bytes).map_err(|error| error.to_string())?;
-        if event.content_hash() != row.id || event.content_hash() != Hash::from(cid) {
-            return Err("delegation-signed-bytes-mismatch".to_string());
-        }
-        Ok(Some((row, event)))
+            .map_err(|error| match error {
+                SignedDelegationLoadError::Database(error) => error.to_string(),
+                SignedDelegationLoadError::Invalid(error) => error,
+            })
     }
 
     /// List every space id known to this node (the full `space` table).

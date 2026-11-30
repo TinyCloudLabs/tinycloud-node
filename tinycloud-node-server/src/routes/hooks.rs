@@ -113,7 +113,7 @@ async fn authorize_hook_request(
     let policy_session = policy_v3
         .authorize_invocation(tinycloud, &admitted.invocation().0, None, now)
         .await
-        .map_err(|error| (Status::Forbidden, error.to_string()))?;
+        .map_err(crate::routes::policy_v3_authorization_failure)?;
     Ok(VerifiedHookInvocation {
         admitted,
         policy_session,
@@ -135,9 +135,20 @@ async fn authorize_admitted(
     tinycloud
         .authorize_admitted(&admitted, now)
         .await
-        .map_err(|error| match error.revocation_code() {
-            Some(code) => InvokeError::Revoked(code, error.to_string()),
-            None => (Status::Unauthorized, error.to_string()).into(),
+        .map_err(|error| {
+            if let Some(code) = error.revocation_code() {
+                return InvokeError::Revoked(code, error.to_string());
+            }
+            match &error {
+                tinycloud_core::models::invocation::Error::Db(db) => super::database_failure(
+                    tinycloud_core::failure_diagnostic::Service::Other,
+                    db,
+                    false,
+                    error.to_string(),
+                ),
+                _ => (Status::Unauthorized, error.to_string()),
+            }
+            .into()
         })?;
     Ok(admitted)
 }

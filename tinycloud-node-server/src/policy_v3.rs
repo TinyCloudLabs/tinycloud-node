@@ -39,7 +39,7 @@ use tinycloud_core::{
     },
     relationships::parent_delegations,
     sea_orm::{
-        sea_query::Expr, ActiveModelTrait, ColumnTrait, Condition, ConnectionTrait,
+        error::DbErr, sea_query::Expr, ActiveModelTrait, ColumnTrait, Condition, ConnectionTrait,
         DatabaseTransaction, EntityTrait, QueryFilter, QueryOrder, QuerySelect, Set,
     },
     types::SpaceIdWrap,
@@ -53,6 +53,39 @@ use crate::{
     delivery_link::{open_link_record, utc_millis, ShortLink},
     links_fetch::{LinkFetchError, LinkRecordFetcher},
 };
+#[derive(Debug)]
+pub enum PolicyV3AuthorizationError {
+    Database(DbErr),
+    Refused(&'static str),
+}
+
+impl From<&'static str> for PolicyV3AuthorizationError {
+    fn from(reason: &'static str) -> Self {
+        Self::Refused(reason)
+    }
+}
+
+impl From<tinycloud_core::db::SignedDelegationLoadError> for PolicyV3AuthorizationError {
+    fn from(error: tinycloud_core::db::SignedDelegationLoadError) -> Self {
+        match error {
+            tinycloud_core::db::SignedDelegationLoadError::Database(error) => Self::Database(error),
+            tinycloud_core::db::SignedDelegationLoadError::Invalid(_) => {
+                Self::Refused("policy-session-invalid")
+            }
+        }
+    }
+}
+
+impl std::fmt::Display for PolicyV3AuthorizationError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Database(error) => write!(formatter, "{error}"),
+            Self::Refused(reason) => formatter.write_str(reason),
+        }
+    }
+}
+
+impl std::error::Error for PolicyV3AuthorizationError {}
 
 pub const POLICY_SESSION_PROFILE: &str = "policy-session-ucan/v1";
 pub const POLICY_V1_SCHEMA: &str = "xyz.tinycloud.policy/policy/v1";
@@ -196,44 +229,44 @@ impl PolicyV3Runtime {
         Ok(self)
     }
 
-    async fn is_registered_policy_root(&self, cid: &str) -> Result<bool, &'static str> {
+    async fn is_registered_policy_root(
+        &self,
+        cid: &str,
+    ) -> Result<bool, PolicyV3AuthorizationError> {
         policy_v3_root::Entity::find_by_id(cid.to_owned())
             .one(&self.conn)
             .await
             .map(|root| root.is_some())
-            .map_err(|_| "policy-root-unavailable")
+            .map_err(PolicyV3AuthorizationError::Database)
     }
 
     pub async fn first_admission_allowed(
         &self,
         tinycloud: &crate::TinyCloud,
         event: &Delegation,
-    ) -> Result<(), &'static str> {
+    ) -> Result<(), PolicyV3AuthorizationError> {
         if !is_policy_session(&event.0) {
             return Ok(());
         }
         let Ok(encoded) = std::str::from_utf8(event.serialized_bytes()) else {
-            return Err("policy-session-bytes-invalid");
+            return Err("policy-session-bytes-invalid".into());
         };
         let Ok(reparsed) = decode_delegation(encoded) else {
-            return Err("policy-session-decode-invalid");
+            return Err("policy-session-decode-invalid".into());
         };
         if reparsed.serialized_bytes() != event.serialized_bytes()
             || reparsed.content_hash() != event.content_hash()
             || !is_policy_session(&reparsed.0)
             || reparsed.0.parents.len() != 2
         {
-            return Err("policy-session-roundtrip-invalid");
+            return Err("policy-session-roundtrip-invalid".into());
         }
         let policy_cid = fact(&event.0.delegation, "policyCid").unwrap_or_default();
-        let Some(registration) = policy_v3_registration::Entity::find_by_id(policy_cid)
+        let registration = policy_v3_registration::Entity::find_by_id(policy_cid)
             .one(&self.conn)
             .await
-            .ok()
-            .flatten()
-        else {
-            return Err("policy-session-registration-missing");
-        };
+            .map_err(PolicyV3AuthorizationError::Database)?
+            .ok_or("policy-session-registration-missing")?;
         let proofs: Vec<String> = event.0.parents.iter().map(ToString::to_string).collect();
         if proofs
             != [
@@ -241,77 +274,66 @@ impl PolicyV3Runtime {
                 registration.enforcement_root_cid.clone(),
             ]
         {
-            return Err("policy-session-proof-order-invalid");
+            return Err("policy-session-proof-order-invalid".into());
         }
-        let Ok(enforcer_did) = self
+        let enforcer_did = self
             .authenticated_registration_enforcer(&registration, OffsetDateTime::now_utc())
-            .await
-        else {
-            return Err("policy-session-enforcer-invalid");
-        };
+            .await?;
         if fact(&event.0.delegation, "recipientDid") != Some(event.0.delegate.as_str())
             || fact(&event.0.delegation, "enforcerDid") != Some(enforcer_did.as_str())
             || fact(&event.0.delegation, "nodeAudience") != Some(self.node_did.as_str())
         {
-            return Err("policy-session-facts-invalid");
+            return Err("policy-session-facts-invalid".into());
         }
         let session_cid = event.content_hash().to_cid(0x55).to_string();
-        let Some(session) = policy_v3_session::Entity::find_by_id(session_cid.clone())
+        let session = policy_v3_session::Entity::find_by_id(session_cid.clone())
             .one(&self.conn)
             .await
-            .ok()
-            .flatten()
-        else {
-            return Err("policy-session-admission-missing");
-        };
+            .map_err(PolicyV3AuthorizationError::Database)?
+            .ok_or("policy-session-admission-missing")?;
         if session.state != "admitted"
             || session.session_cid != session_cid
             || session.authorization_bytes != event.serialized_bytes()
             || session.recipient_did != event.0.delegate
         {
-            return Err("policy-session-admission-mismatch");
+            return Err("policy-session-admission-mismatch".into());
         }
         for cid in [
             &registration.policy_root_cid,
             &registration.enforcement_root_cid,
         ] {
-            let Some(root) = policy_v3_root::Entity::find_by_id(cid.clone())
+            let root = policy_v3_root::Entity::find_by_id(cid.clone())
                 .one(&self.conn)
                 .await
-                .ok()
-                .flatten()
+                .map_err(PolicyV3AuthorizationError::Database)?
+                .ok_or("policy-session-root-missing")?;
+            validate_persisted_root(&root, cid, &registration.policy_cid, &self.node_did)
+                .await
+                .map_err(|_| "policy-session-root-status-invalid")?;
+            validate_root_liveness(
+                &self.conn,
+                &root,
+                cid,
+                &self.node_did,
+                OffsetDateTime::now_utc(),
+                true,
+            )
+            .await
+            .map_err(|error| {
+                if error == "root-revocation-unavailable" {
+                    error
+                } else {
+                    "policy-session-root-status-invalid"
+                }
+            })?;
+            let parsed_cid = tinycloud_auth::ipld_core::cid::Cid::try_from(cid.as_str())
+                .map_err(|_| "policy-session-root-cid-invalid")?;
+            let Some((_, graph_root)) = tinycloud.load_signed_delegation_typed(parsed_cid).await?
             else {
-                return Err("policy-session-root-missing");
-            };
-            if validate_persisted_root(&root, cid, &registration.policy_cid, &self.node_did)
-                .await
-                .is_err()
-                || validate_root_liveness(
-                    &self.conn,
-                    &root,
-                    cid,
-                    &self.node_did,
-                    OffsetDateTime::now_utc(),
-                    true,
-                )
-                .await
-                .is_err()
-            {
-                return Err("policy-session-root-status-invalid");
-            }
-            let parsed_cid = match tinycloud_auth::ipld_core::cid::Cid::try_from(cid.as_str()) {
-                Ok(cid) => cid,
-                Err(_) => return Err("policy-session-root-cid-invalid"),
-            };
-            let Some((_, graph_root)) = tinycloud
-                .load_signed_delegation(parsed_cid)
-                .await
-                .map_err(|_| "policy-session-root-graph-unavailable")?
-            else {
-                return Err("policy-session-root-graph-missing");
+                return Err("policy-session-root-graph-missing".into());
             };
             if graph_root.serialized_bytes() != root.authorization_bytes {
-                return Err("policy-session-root-graph-mismatch");
+                return Err("policy-session-root-graph-mismatch".into());
             }
         }
         Ok(())
@@ -326,31 +348,41 @@ impl PolicyV3Runtime {
         &self,
         tinycloud: &crate::TinyCloud,
         event: &Delegation,
-    ) -> Result<(), &'static str> {
+    ) -> Result<(), PolicyV3AuthorizationError> {
         if is_policy_session(&event.0) {
             if event.0.parents.len() == 2 {
-                return self.first_admission_allowed(tinycloud, event).await;
+                return self
+                    .first_admission_allowed(tinycloud, event)
+                    .await
+                    .map_err(PolicyV3AuthorizationError::from);
             }
-            // A descendant carries the same protected profile fact and one
-            // immediate parent. It is ordinary graph data, but it may enter
-            // only below an already admitted S0; roots can never be used as
-            // a one-parent substitute for the conjunctive mint.
             if event.0.parents.len() != 1 {
-                return Err("policy-session-parent-count-invalid");
+                return Err("policy-session-parent-count-invalid".into());
             }
-            // Validate the whole chain up to the admitted S0, then compare the
-            // child with its *immediate* parent (S0 for a first hop, an
-            // earlier descendant for deeper hops).
-            if self
+            if let Err(error) = self
                 .validate_policy_chain(tinycloud, event.0.parents[0])
                 .await
-                .is_err()
             {
-                return Err("policy-session-parent-invalid");
+                return Err(match error {
+                    PolicyV3AuthorizationError::Database(error) => {
+                        PolicyV3AuthorizationError::Database(error)
+                    }
+                    PolicyV3AuthorizationError::Refused(_) => {
+                        "policy-session-parent-invalid".into()
+                    }
+                });
             }
-            let Ok(Some((_, parent))) = tinycloud.load_signed_delegation(event.0.parents[0]).await
-            else {
-                return Err("policy-session-parent-invalid");
+            let (_, parent) = match tinycloud
+                .load_signed_delegation_typed(event.0.parents[0])
+                .await
+            {
+                Ok(Some(parent)) => parent,
+                Ok(None) | Err(tinycloud_core::db::SignedDelegationLoadError::Invalid(_)) => {
+                    return Err("policy-session-parent-invalid".into())
+                }
+                Err(tinycloud_core::db::SignedDelegationLoadError::Database(error)) => {
+                    return Err(PolicyV3AuthorizationError::Database(error))
+                }
             };
             return (event.0.delegator == parent.0.delegate
                 && descendant_time_is_narrower(&event.0, &parent.0)
@@ -358,22 +390,14 @@ impl PolicyV3Runtime {
                 && capabilities_are_contained(&event.0.capabilities, &parent.0.capabilities)
                 && verify_signed_delegation(&event.0.delegation).await.is_ok())
             .then_some(())
-            .ok_or("policy-session-descendant-invalid");
+            .ok_or_else(|| "policy-session-descendant-invalid".into());
         }
         if event.0.parents.is_empty() && is_policy_root(&event.0.delegation) {
-            return Err("policy-root-requires-registration");
+            return Err("policy-root-requires-registration".into());
         }
         for parent in &event.0.parents {
-            // The same persisted-root predicate guards both ordinary
-            // delegation import and invocation fallback. A database error is
-            // fail-closed because it is not safe to classify the parent as
-            // ordinary graph authority when root registration is unknown.
-            if self
-                .is_registered_policy_root(&parent.to_string())
-                .await
-                .unwrap_or(true)
-            {
-                return Err("policy-root-cannot-be-ordinary-parent");
+            if self.is_registered_policy_root(&parent.to_string()).await? {
+                return Err("policy-root-cannot-be-ordinary-parent".into());
             }
         }
         Ok(())
@@ -387,29 +411,35 @@ impl PolicyV3Runtime {
         invocation: &InvocationInfo,
         decrypt_body: Option<&Value>,
         now: OffsetDateTime,
-    ) -> Result<bool, &'static str> {
+    ) -> Result<bool, PolicyV3AuthorizationError> {
         if invocation.parents.len() != 1 {
             for parent in invocation.parents.iter().copied() {
-                if tinycloud
-                    .load_signed_delegation(parent)
-                    .await
-                    .ok()
-                    .flatten()
-                    .is_some_and(|(_, event)| is_policy_session(&event.0))
-                {
-                    return Err("policy-session-requires-one-immediate-parent");
+                match tinycloud.load_signed_delegation_typed(parent).await {
+                    Ok(Some((_, event))) if is_policy_session(&event.0) => {
+                        return Err("policy-session-requires-one-immediate-parent".into());
+                    }
+                    Ok(_) => {}
+                    Err(tinycloud_core::db::SignedDelegationLoadError::Database(error)) => {
+                        return Err(PolicyV3AuthorizationError::Database(error));
+                    }
+                    Err(tinycloud_core::db::SignedDelegationLoadError::Invalid(_)) => {}
                 }
             }
             return Ok(false);
         }
         let parent_cid = invocation.parents[0];
-        let loaded = tinycloud.load_signed_delegation(parent_cid).await;
+        let loaded = tinycloud.load_signed_delegation_typed(parent_cid).await;
         let Some((immediate_row, immediate)) = (match loaded {
             Ok(parent) => parent,
-            Err(_) if self.is_policy_protected_parent(parent_cid).await? => {
-                return Err("policy-session-invalid");
+            Err(tinycloud_core::db::SignedDelegationLoadError::Database(error)) => {
+                return Err(PolicyV3AuthorizationError::Database(error));
             }
-            Err(_) => return Ok(false),
+            Err(tinycloud_core::db::SignedDelegationLoadError::Invalid(_))
+                if self.is_policy_protected_parent(parent_cid).await? =>
+            {
+                return Err("policy-session-invalid".into());
+            }
+            Err(tinycloud_core::db::SignedDelegationLoadError::Invalid(_)) => return Ok(false),
         }) else {
             return Ok(false);
         };
@@ -421,7 +451,7 @@ impl PolicyV3Runtime {
             .is_registered_policy_root(&invocation.parents[0].to_string())
             .await?
         {
-            return Err("policy-root-cannot-authorize-invocation");
+            return Err("policy-root-cannot-authorize-invocation".into());
         }
         if !is_policy_session(&immediate.0) {
             return Ok(false);
@@ -429,13 +459,10 @@ impl PolicyV3Runtime {
         if immediate_row.delegatee != invocation.invoker
             || immediate.0.delegate != invocation.invoker
         {
-            // Principal/audience mismatch is an ordinary graph authorization
-            // failure. Defer it to the existing authorization path so TC-405
-            // does not change its status contract or error vocabulary.
             return Ok(false);
         }
         if !capabilities_are_contained(&invocation.capabilities, &immediate.0.capabilities) {
-            return Err("policy-invocation-capability-widening");
+            return Err("policy-invocation-capability-widening".into());
         }
         let (row, session, policy) = self
             .validate_policy_chain(tinycloud, invocation.parents[0])
@@ -449,20 +476,17 @@ impl PolicyV3Runtime {
             .and_then(|value| OffsetDateTime::from_unix_timestamp(value.as_seconds() as i64).ok())
             .ok_or("policy-invocation-not-before-missing")?;
         if invocation_expiry - invocation_not_before > Duration::seconds(60) {
-            return Err("policy-invocation-lifetime-too-long");
+            return Err("policy-invocation-lifetime-too-long".into());
         }
-        // Long-lived sessions are bounded at mint by the policy and root
-        // expiries (also re-checked through the roots on every invocation);
-        // revocation of a root, session or descendant applies immediately.
         let expires = session.0.expiry.ok_or("policy-session-invalid")?;
         let not_before = session.0.not_before.ok_or("policy-session-invalid")?;
         if now < not_before || now >= expires {
-            return Err("policy-session-expired");
+            return Err("policy-session-expired".into());
         }
         let registration = policy_v3_registration::Entity::find_by_id(row.policy_cid.clone())
             .one(&self.conn)
             .await
-            .map_err(|_| "policy-registration-unavailable")?
+            .map_err(PolicyV3AuthorizationError::Database)?
             .ok_or("policy-registration-missing")?;
         let proof_cids: Vec<String> = session.0.parents.iter().map(ToString::to_string).collect();
         if proof_cids
@@ -476,18 +500,18 @@ impl PolicyV3Runtime {
             || fact(&session.0.delegation, "enforcementDelegationCid")
                 != Some(registration.enforcement_root_cid.as_str())
         {
-            return Err("policy-session-proof-index-mismatch");
+            return Err("policy-session-proof-index-mismatch".into());
         }
         let policy_root = policy_v3_root::Entity::find_by_id(registration.policy_root_cid.clone())
             .one(&self.conn)
             .await
-            .map_err(|_| "policy-root-unavailable")?
+            .map_err(PolicyV3AuthorizationError::Database)?
             .ok_or("policy-root-missing")?;
         let enforcement_root =
             policy_v3_root::Entity::find_by_id(registration.enforcement_root_cid.clone())
                 .one(&self.conn)
                 .await
-                .map_err(|_| "enforcement-root-unavailable")?
+                .map_err(PolicyV3AuthorizationError::Database)?
                 .ok_or("enforcement-root-missing")?;
         let policy_root = decode_delegation(
             std::str::from_utf8(&policy_root.authorization_bytes)
@@ -510,7 +534,7 @@ impl PolicyV3Runtime {
             if fact(&session.0.delegation, key) != fact(&policy_root.0.delegation, key)
                 || fact(&session.0.delegation, key) != fact(&enforcement_root.0.delegation, key)
             {
-                return Err("policy-session-fact-index-mismatch");
+                return Err("policy-session-fact-index-mismatch".into());
             }
         }
         let authenticated_enforcer = self
@@ -522,7 +546,7 @@ impl PolicyV3Runtime {
             || fact(&session.0.delegation, "nodeAudience") != Some(self.node_did.as_str())
             || fact(&session.0.delegation, "recipientDid") != Some(session.0.delegate.as_str())
         {
-            return Err("policy-session-principal-binding-mismatch");
+            return Err("policy-session-principal-binding-mismatch".into());
         }
         for root_cid in [
             registration.policy_root_cid,
@@ -531,19 +555,18 @@ impl PolicyV3Runtime {
             let root = policy_v3_root::Entity::find_by_id(root_cid.clone())
                 .one(&self.conn)
                 .await
-                .map_err(|_| "policy-root-unavailable")?
+                .map_err(PolicyV3AuthorizationError::Database)?
                 .ok_or("policy-root-missing")?;
             validate_persisted_root(&root, &root_cid, &registration.policy_cid, &self.node_did)
                 .await?;
             let root_hash = tinycloud_auth::ipld_core::cid::Cid::try_from(root_cid.as_str())
                 .map_err(|_| "policy-root-invalid")?;
             let (_, graph_root) = tinycloud
-                .load_signed_delegation(root_hash)
-                .await
-                .map_err(|_| "policy-root-unavailable")?
+                .load_signed_delegation_typed(root_hash)
+                .await?
                 .ok_or("policy-root-graph-missing")?;
             if graph_root.serialized_bytes() != root.authorization_bytes {
-                return Err("policy-root-graph-mismatch");
+                return Err("policy-root-graph-mismatch".into());
             }
             validate_root_liveness(&self.conn, &root, &root_cid, &self.node_did, now, true).await?;
         }
@@ -554,17 +577,17 @@ impl PolicyV3Runtime {
     async fn is_policy_protected_parent(
         &self,
         cid: tinycloud_auth::ipld_core::cid::Cid,
-    ) -> Result<bool, &'static str> {
+    ) -> Result<bool, PolicyV3AuthorizationError> {
         let cid_string = cid.to_string();
         if policy_v3_session::Entity::find_by_id(cid_string.clone())
             .one(&self.conn)
             .await
-            .map_err(|_| "policy-session-unavailable")?
+            .map_err(PolicyV3AuthorizationError::Database)?
             .is_some()
             || policy_v3_root::Entity::find_by_id(cid_string)
                 .one(&self.conn)
                 .await
-                .map_err(|_| "policy-root-unavailable")?
+                .map_err(PolicyV3AuthorizationError::Database)?
                 .is_some()
         {
             return Ok(true);
@@ -573,7 +596,7 @@ impl PolicyV3Runtime {
         let row = delegation_model::Entity::find_by_id(tinycloud_core::hash::Hash::from(cid))
             .one(&self.conn)
             .await
-            .map_err(|_| "policy-session-unavailable")?;
+            .map_err(PolicyV3AuthorizationError::Database)?;
         Ok(row.and_then(|row| row.facts).is_some_and(|facts| {
             facts.0.contains_key("xyz.tinycloud.policy/session-fact")
                 || facts.0.contains_key("xyz.tinycloud.policy/root-profile")
@@ -588,27 +611,24 @@ impl PolicyV3Runtime {
         &self,
         tinycloud: &crate::TinyCloud,
         start: tinycloud_auth::ipld_core::cid::Cid,
-    ) -> Result<(policy_v3_session::Model, Delegation, Value), &'static str> {
+    ) -> Result<(policy_v3_session::Model, Delegation, Value), PolicyV3AuthorizationError> {
         let mut current_cid = start;
         let mut child: Option<Delegation> = None;
         let mut visited = std::collections::HashSet::new();
         for _ in 0..=8 {
             if !visited.insert(current_cid.to_string()) {
-                return Err("policy-session-cycle");
+                return Err("policy-session-cycle".into());
             }
-            let Some((row, event)) = tinycloud
-                .load_signed_delegation(current_cid)
-                .await
-                .map_err(|_| "policy-session-invalid")?
+            let Some((row, event)) = tinycloud.load_signed_delegation_typed(current_cid).await?
             else {
-                return Err("policy-session-parent-missing");
+                return Err("policy-session-parent-missing".into());
             };
             verify_signed_delegation(&event.0.delegation)
                 .await
                 .map_err(|_| "policy-session-signature-invalid")?;
             self.validate_graph_projection(&row, &event).await?;
             if !is_policy_session(&event.0) {
-                return Err("policy-session-protected-fact-missing");
+                return Err("policy-session-protected-fact-missing".into());
             }
             if let Some(child) = child.as_ref() {
                 if child.0.delegator != event.0.delegate
@@ -616,7 +636,7 @@ impl PolicyV3Runtime {
                     || !descendant_profile_is_inherited(&child.0, &event.0)
                     || !capabilities_are_contained(&child.0.capabilities, &event.0.capabilities)
                 {
-                    return Err("policy-session-descendant-invalid");
+                    return Err("policy-session-descendant-invalid".into());
                 }
             }
             if event.0.parents.len() == 2 {
@@ -624,7 +644,7 @@ impl PolicyV3Runtime {
                 let index = policy_v3_session::Entity::find_by_id(session_cid.clone())
                     .one(&self.conn)
                     .await
-                    .map_err(|_| "policy-session-unavailable")?
+                    .map_err(PolicyV3AuthorizationError::Database)?
                     .ok_or("policy-session-index-missing")?;
                 if index.state != "admitted"
                     || index.session_cid != session_cid
@@ -639,13 +659,13 @@ impl PolicyV3Runtime {
                         != Some(index.not_before.as_str())
                     || event.0.expiry.map(format_time).as_deref() != Some(index.expires_at.as_str())
                 {
-                    return Err("policy-session-index-mismatch");
+                    return Err("policy-session-index-mismatch".into());
                 }
                 let registration =
                     policy_v3_registration::Entity::find_by_id(index.policy_cid.clone())
                         .one(&self.conn)
                         .await
-                        .map_err(|_| "policy-registration-unavailable")?
+                        .map_err(PolicyV3AuthorizationError::Database)?
                         .ok_or("policy-registration-missing")?;
                 let policy = validate_registration_projection(&registration)
                     .map_err(|_| "policy-registration-projection-mismatch")?;
@@ -663,44 +683,41 @@ impl PolicyV3Runtime {
                     || fact(&event.0.delegation, "policyCid")
                         != Some(registration.policy_cid.as_str())
                 {
-                    return Err("policy-session-proof-index-mismatch");
+                    return Err("policy-session-proof-index-mismatch".into());
                 }
                 self.authorize_roots(&registration, OffsetDateTime::now_utc())
                     .await?;
                 for root_cid in event.0.parents.iter().copied() {
-                    let Some((_, root)) = tinycloud
-                        .load_signed_delegation(root_cid)
-                        .await
-                        .map_err(|_| "policy-root-invalid")?
+                    let Some((_, root)) = tinycloud.load_signed_delegation_typed(root_cid).await?
                     else {
-                        return Err("policy-root-missing");
+                        return Err("policy-root-missing".into());
                     };
                     if !capabilities_are_contained(&event.0.capabilities, &root.0.capabilities) {
-                        return Err("policy-session-capability-widening");
+                        return Err("policy-session-capability-widening".into());
                     }
                 }
                 return Ok((index, event, policy));
             }
             if event.0.parents.len() != 1 {
-                return Err("policy-session-parent-count-invalid");
+                return Err("policy-session-parent-count-invalid".into());
             }
             child = Some(event);
             current_cid = child.as_ref().unwrap().0.parents[0];
         }
-        Err("policy-session-depth-exceeded")
+        Err("policy-session-depth-exceeded".into())
     }
 
     async fn validate_graph_projection(
         &self,
         row: &delegation_model::Model,
         event: &Delegation,
-    ) -> Result<(), &'static str> {
+    ) -> Result<(), PolicyV3AuthorizationError> {
         if row.delegator != event.0.delegator
             || row.delegatee != event.0.delegate
             || row.expiry != event.0.expiry
             || row.not_before != event.0.not_before
         {
-            return Err("policy-session-row-projection-mismatch");
+            return Err("policy-session-row-projection-mismatch".into());
         }
         let expected_fact = match &event.0.delegation {
             TinyCloudDelegation::Ucan(ucan) => {
@@ -714,13 +731,13 @@ impl PolicyV3Runtime {
             .and_then(|facts| facts.0.get("xyz.tinycloud.policy/session-fact"))
             != expected_fact
         {
-            return Err("policy-session-fact-projection-mismatch");
+            return Err("policy-session-fact-projection-mismatch".into());
         }
         let stored = abilities::Entity::find()
             .filter(abilities::Column::Delegation.eq(row.id))
             .all(&self.conn)
             .await
-            .map_err(|_| "policy-session-unavailable")?;
+            .map_err(PolicyV3AuthorizationError::Database)?;
         let mut stored = stored
             .into_iter()
             .map(|ability| {
@@ -740,13 +757,13 @@ impl PolicyV3Runtime {
         stored.sort();
         signed.sort();
         if stored != signed {
-            return Err("policy-session-ability-projection-mismatch");
+            return Err("policy-session-ability-projection-mismatch".into());
         }
         let mut stored_parents = parent_delegations::Entity::find()
             .filter(parent_delegations::Column::Child.eq(row.id))
             .all(&self.conn)
             .await
-            .map_err(|_| "policy-session-unavailable")?
+            .map_err(PolicyV3AuthorizationError::Database)?
             .into_iter()
             .map(|link| link.parent.to_cid(0x55).to_string())
             .collect::<Vec<_>>();
@@ -759,7 +776,7 @@ impl PolicyV3Runtime {
         stored_parents.sort();
         signed_parents.sort();
         if stored_parents != signed_parents {
-            return Err("policy-session-edge-projection-mismatch");
+            return Err("policy-session-edge-projection-mismatch".into());
         }
         Ok(())
     }
@@ -2304,7 +2321,7 @@ pub async fn challenge(
     runtime
         .authorize_roots(&registration, OffsetDateTime::now_utc())
         .await
-        .map_err(|error| (Status::Forbidden, error.into()))?;
+        .map_err(crate::routes::policy_v3_authorization_failure)?;
     request
         .recipient_did
         .parse::<DIDBuf>()
@@ -2429,7 +2446,7 @@ pub async fn mint(
     runtime
         .authorize_roots(&registration, now)
         .await
-        .map_err(|e| (Status::Forbidden, e.into()))?;
+        .map_err(crate::routes::policy_v3_authorization_failure)?;
     // Policies registered before owners had to hold what they grant are
     // checked here too: the owner must have held every root capability when
     // the policy was registered. (Owner sessions may since have expired.)
@@ -2994,11 +3011,11 @@ impl PolicyV3Runtime {
         &self,
         registration: &policy_v3_registration::Model,
         now: OffsetDateTime,
-    ) -> Result<String, &'static str> {
+    ) -> Result<String, PolicyV3AuthorizationError> {
         let root = policy_v3_root::Entity::find_by_id(registration.enforcement_root_cid.clone())
             .one(&self.conn)
             .await
-            .map_err(|_| "enforcement-root-unavailable")?
+            .map_err(PolicyV3AuthorizationError::Database)?
             .ok_or("enforcement-root-missing")?;
         let event = decode_delegation(
             std::str::from_utf8(&root.authorization_bytes)
@@ -3025,7 +3042,7 @@ impl PolicyV3Runtime {
         &self,
         registration: &policy_v3_registration::Model,
         now: OffsetDateTime,
-    ) -> Result<(), &'static str> {
+    ) -> Result<(), PolicyV3AuthorizationError> {
         let policy = validate_registration_projection(registration)
             .map_err(|_| "policy-registration-projection-mismatch")?;
         let mut roots = Vec::new();
@@ -3036,7 +3053,7 @@ impl PolicyV3Runtime {
             let root = policy_v3_root::Entity::find_by_id(cid.clone())
                 .one(&self.conn)
                 .await
-                .map_err(|_| "root-unavailable")?
+                .map_err(PolicyV3AuthorizationError::Database)?
                 .ok_or("root-missing")?;
             validate_persisted_root(&root, cid, &registration.policy_cid, &self.node_did).await?;
             validate_root_liveness(&self.conn, &root, cid, &self.node_did, now, true).await?;

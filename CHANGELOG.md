@@ -2,6 +2,7 @@
 
 ## [Unreleased]
 ### Changes
+- Database errors in Policy/v3 invocation and delegation authorization now use database failure responses (retryable connection loss is 503); actual authorization refusals remain authorization errors.
 - Deploys: the workflow supports an explicit, reason-recorded rollback to an earlier released dstack image on the unchanged N0 compose. It checks image labels, release tag, ancestry, and identical migration sources while preserving the normal forward-release guard.
 
 ## [1.25.17] - 2026-11-03

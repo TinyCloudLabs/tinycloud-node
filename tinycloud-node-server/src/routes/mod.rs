@@ -228,6 +228,29 @@ fn database_failure(
     });
     (status, body)
 }
+pub(crate) fn policy_v3_authorization_failure(
+    error: crate::policy_v3::PolicyV3AuthorizationError,
+) -> (Status, String) {
+    match error {
+        crate::policy_v3::PolicyV3AuthorizationError::Database(error) => database_failure(
+            Service::Other,
+            &error,
+            false,
+            "database error while checking authorization".to_string(),
+        ),
+        crate::policy_v3::PolicyV3AuthorizationError::Refused(reason)
+            if reason.ends_with("unavailable") =>
+        {
+            (
+                Status::ServiceUnavailable,
+                "authorization data temporarily unavailable".to_string(),
+            )
+        }
+        crate::policy_v3::PolicyV3AuthorizationError::Refused(reason) => {
+            (Status::Forbidden, reason.to_string())
+        }
+    }
+}
 
 /// The database error inside a [`TxError`], for [`track_writes_retrying`].
 fn tx_database_error<S: StorageSetup, K: Secrets>(error: &TxError<S, K>) -> Option<&DbErr> {
@@ -490,7 +513,7 @@ pub async fn create_signed_kv_url(
     policy_v3
         .authorize_invocation(tinycloud, &invocation_info, None, OffsetDateTime::now_utc())
         .await
-        .map_err(|error| (Status::Forbidden, error.to_string()))?;
+        .map_err(policy_v3_authorization_failure)?;
     let mint_start = Instant::now();
     let mint_result = mint_signed_kv_url(
         &invocation_info,
@@ -733,8 +756,8 @@ pub async fn delegate(
     let span = info_span!(parent: &req_span.0, "delegate", action = %action_label);
     // Instrumenting async block to handle yielding properly
     async move {
-        if let Err(reason) = policy_v3.ordinary_admission_allowed(tinycloud, &d.0).await {
-            return Err((Status::Forbidden, reason.to_string()).into());
+        if let Err(error) = policy_v3.ordinary_admission_allowed(tinycloud, &d.0).await {
+            return Err(policy_v3_authorization_failure(error).into());
         }
         let timer = crate::prometheus::enabled().then(|| {
             crate::prometheus::AUTHORIZED_INVOKE_HISTOGRAM
@@ -1915,11 +1938,19 @@ async fn invoke_impl(
             let policy_session_invocation = policy_v3
                 .authorize_invocation(tinycloud, &admitted.invocation().0, Some(&body), now)
                 .await
-                .map_err(|error| (Status::Forbidden, error.to_string()))?;
+                .map_err(policy_v3_authorization_failure)?;
             tinycloud
                 .authorize_invocation(&admitted.invocation().0, now)
                 .await
-                .map_err(|error| (Status::Forbidden, error.to_string()))?;
+                .map_err(|error| match &error {
+                    tinycloud_core::models::invocation::Error::Db(db) => database_failure(
+                        Service::Other,
+                        db,
+                        false,
+                        error.to_string(),
+                    ),
+                    _ => (Status::Forbidden, error.to_string()),
+                })?;
             encryption
                 .validate_authorized_decrypt_request(&target, &admitted.invocation().0, &body)
                 .await
@@ -1958,7 +1989,7 @@ async fn invoke_impl(
         let policy_session_invocation = policy_v3
             .authorize_invocation(tinycloud, &admitted.invocation().0, None, now)
             .await
-            .map_err(|error| (Status::Forbidden, error.to_string()))?;
+            .map_err(policy_v3_authorization_failure)?;
 
         // Owner usage read (TC-626): an invocation made only of
         // `tinycloud.space/info` returns the space's storage usage, the
