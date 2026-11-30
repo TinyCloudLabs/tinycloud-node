@@ -9,13 +9,20 @@
 use std::sync::Arc;
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
-use sea_orm::{ActiveModelTrait, ActiveValue::Set, ColumnTrait, DbErr, EntityTrait, QueryFilter};
+use sea_orm::{
+    error::{RuntimeErr, SqlxError},
+    ActiveModelTrait,
+    ActiveValue::Set,
+    ColumnTrait, DatabaseTransaction, DbErr, EntityTrait, PaginatorTrait, QueryFilter,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
 use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 use tinycloud_auth::identity::did_principal_matches;
+use zeroize::Zeroizing;
 
+use crate::db::begin_write_transaction;
 use crate::db_pool::RecoveringConnection;
 use crate::hash::hash;
 use crate::keys::{public_key_to_did_key, Keypair, PublicKey};
@@ -25,10 +32,16 @@ use crate::models::{
 };
 use crate::util::InvocationInfo;
 
-use super::backend::{validate_receiver_public_key, KeyBackend, KeyBackendError};
+use super::backend::{
+    validate_receiver_public_key, wrapped_key_version, KeyBackend, KeyBackendError, KeyWrapContext,
+    KeyWrapPurpose, KeyWrapVersion,
+};
 use super::canonical::{canonical_hash, canonical_json_bytes, hash_hex};
+use super::deletion_ledger::DeletionLedger;
 use super::key_id::{self, EncryptionResource, KeyLocation};
-use super::keys::{canonical_key_urn, network_of, DEFAULT_KEY_CAP_PER_NETWORK};
+use super::keys::{
+    canonical_key_urn, network_of, DEFAULT_KEY_CAP_PER_APP_PREFIX, DEFAULT_KEY_CAP_PER_NETWORK,
+};
 use super::network_id::NetworkId;
 use super::protocol::{
     DecryptFacts, DecryptInvocation, DecryptRequestBody, DecryptResponseBody, KeyAdminFacts,
@@ -38,6 +51,7 @@ use super::protocol::{
 };
 use super::types::{
     KeyBackendKind, NetworkDescriptor, NetworkMemberDescriptor, NetworkState, Threshold,
+    ALG_X25519_AES256GCM, ALG_X25519_HKDF_AES256GCM,
 };
 
 const DEFAULT_INVOCATION_TTL_SECONDS: i64 = 300;
@@ -131,16 +145,24 @@ fn check_decrypt_scope(
     }
 }
 
-/// Checks alg and key version. Root keys are versioned by the network and
-/// checked here; named keys are versioned by their own row and checked
-/// against the body after unwrap in `decrypt_authorized`.
+/// Accept both wrap algorithms independently of the response writer flag.
+/// Root versions come from the network; named versions are checked against
+/// the key row before opening in `unwrap_named_key`.
 fn check_alg_and_version(
     target: &DecryptTarget,
     descriptor: &NetworkDescriptor,
     body: &DecryptRequestBody,
     facts: &DecryptFacts,
 ) -> Result<(), EncryptionServiceError> {
-    if descriptor.alg != body.alg || descriptor.alg != facts.alg {
+    if descriptor.alg != ALG_X25519_AES256GCM
+        || !matches!(
+            body.alg.as_str(),
+            ALG_X25519_AES256GCM | ALG_X25519_HKDF_AES256GCM
+        )
+        || body.alg != facts.alg
+        || body.key_version <= 0
+        || body.key_version != facts.key_version
+    {
         return Err(EncryptionServiceError::AlgKeyVersionMismatch);
     }
     if matches!(target, DecryptTarget::Root(_))
@@ -152,12 +174,21 @@ fn check_alg_and_version(
     Ok(())
 }
 
+fn check_wrapped_algorithm(alg: &str, wrapped: &[u8]) -> Result<(), EncryptionServiceError> {
+    if wrapped_key_version(wrapped).alg() != alg {
+        return Err(EncryptionServiceError::AlgKeyVersionMismatch);
+    }
+    Ok(())
+}
+
 /// Audit outcome for a named-key refusal after reservation.
 fn key_denial_outcome(err: &EncryptionServiceError) -> &'static str {
     match err {
         EncryptionServiceError::KeyBlocked => "denied:key-blocked",
+        EncryptionServiceError::KeyDeleted => "denied:key-deleted",
         EncryptionServiceError::KeyNotFound => "denied:key-not-found",
         EncryptionServiceError::KeyUnwrapFailed(_) => "denied:key-unwrap",
+        EncryptionServiceError::AlgKeyVersionMismatch => "denied:key-version",
         EncryptionServiceError::NetworkNotActive(_) | EncryptionServiceError::NetworkNotFound => {
             "denied:state"
         }
@@ -211,8 +242,8 @@ pub enum EncryptionServiceError {
     Base64(&'static str),
     #[error("node response signing failed: {0}")]
     Signing(String),
-    #[error("deletable_unavailable: deletable keys are not available in this release")]
-    DeletableUnavailable,
+    #[error("key_deleted: the key has been deleted")]
+    KeyDeleted,
     #[error("key_exists: a key already exists at this path")]
     KeyExists,
     #[error("key_not_found: no key exists at this path")]
@@ -227,16 +258,41 @@ pub enum EncryptionServiceError {
     CorruptKeyRow,
     #[error("key_path_invalid: {0}")]
     KeyPathInvalid(String),
+    #[error("owner_only: {0}")]
+    OwnerOnly(String),
+    #[error("deletion_ledger_unavailable: {0}")]
+    DeletionLedger(String),
+    #[error("key_not_deletable: only keys under apps/ can be deleted")]
+    KeyNotDeletable,
+    #[error("{0} key rows under apps/ are not deletable keys; list them with: SELECT network_id, key_path, kind FROM encryption_network_key WHERE (key_path = 'apps' OR substr(key_path, 1, 5) = 'apps/') AND kind <> 'deletable'")]
+    StrayAppKeyRows(u64),
 }
 
 pub struct EncryptionService {
     pub(super) db: RecoveringConnection,
-    node_did: String,
+    pub(super) node_did: String,
     node_keypair: Option<Keypair>,
     pub(super) backend: Arc<dyn KeyBackend>,
     invocation_ttl_seconds: i64,
+    key_wrap_version: KeyWrapVersion,
+    key_wrap_require_v2: bool,
     pub(super) sqlite_writer_lock: Option<Arc<tokio::sync::Mutex<()>>>,
     pub(super) key_cap_per_network: u64,
+    pub(super) deletion_ledger: Option<Arc<DeletionLedger>>,
+    pub(super) key_cap_per_app_prefix: u64,
+    /// Makes the next key delete fail around its commit.
+    #[cfg(test)]
+    pub(super) delete_faults: super::key_delete::DeleteFaults,
+    #[cfg(test)]
+    pub(super) create_faults: CreateFaults,
+}
+
+/// Makes the next network create fail after the numbered insert (0 = never),
+/// once.
+#[cfg(test)]
+#[derive(Default)]
+pub(super) struct CreateFaults {
+    pub(super) fail_after_stage: std::sync::atomic::AtomicU8,
 }
 
 #[derive(Debug, Clone)]
@@ -264,8 +320,16 @@ impl EncryptionService {
             node_keypair: None,
             backend,
             invocation_ttl_seconds: DEFAULT_INVOCATION_TTL_SECONDS,
+            key_wrap_version: KeyWrapVersion::V1,
+            key_wrap_require_v2: false,
             sqlite_writer_lock: None,
             key_cap_per_network: DEFAULT_KEY_CAP_PER_NETWORK,
+            deletion_ledger: None,
+            #[cfg(test)]
+            delete_faults: Default::default(),
+            #[cfg(test)]
+            create_faults: Default::default(),
+            key_cap_per_app_prefix: DEFAULT_KEY_CAP_PER_APP_PREFIX,
         }
     }
 
@@ -281,9 +345,42 @@ impl EncryptionService {
             node_keypair: Some(node_keypair),
             backend,
             invocation_ttl_seconds: DEFAULT_INVOCATION_TTL_SECONDS,
+            key_wrap_version: KeyWrapVersion::V1,
+            key_wrap_require_v2: false,
             sqlite_writer_lock: None,
             key_cap_per_network: DEFAULT_KEY_CAP_PER_NETWORK,
+            deletion_ledger: None,
+            #[cfg(test)]
+            delete_faults: Default::default(),
+            #[cfg(test)]
+            create_faults: Default::default(),
+            key_cap_per_app_prefix: DEFAULT_KEY_CAP_PER_APP_PREFIX,
         }
+    }
+
+    /// Select v2 for response wraps only, independently of request policy.
+    pub fn with_key_wrap_v2(mut self, enabled: bool) -> Self {
+        self.key_wrap_version = if enabled {
+            KeyWrapVersion::V2
+        } else {
+            KeyWrapVersion::V1
+        };
+        self
+    }
+
+    /// Require v2 incoming network-key wraps without restricting receiver responses.
+    pub fn with_key_wrap_require_v2(mut self, enabled: bool) -> Self {
+        self.key_wrap_require_v2 = enabled;
+        self
+    }
+
+    fn check_key_wrap_policy(&self, wrapped: &[u8]) -> Result<(), EncryptionServiceError> {
+        if self.key_wrap_require_v2 && wrapped_key_version(wrapped) != KeyWrapVersion::V2 {
+            return Err(EncryptionServiceError::KeyUnwrapFailed(
+                KeyBackendError::InvalidWrappedKey,
+            ));
+        }
+        Ok(())
     }
 
     pub fn with_sqlite_writer_lock(mut self, lock: Option<Arc<tokio::sync::Mutex<()>>>) -> Self {
@@ -293,6 +390,18 @@ impl EncryptionService {
 
     pub fn with_key_cap_per_network(mut self, cap: u64) -> Self {
         self.key_cap_per_network = cap;
+        self
+    }
+
+    /// The append-only ledger every key deletion is recorded in before it
+    /// commits. Without one, deletes are refused.
+    pub fn with_deletion_ledger(mut self, ledger: Option<Arc<DeletionLedger>>) -> Self {
+        self.deletion_ledger = ledger;
+        self
+    }
+
+    pub fn with_key_cap_per_app_prefix(mut self, cap: u64) -> Self {
+        self.key_cap_per_app_prefix = cap;
         self
     }
 
@@ -317,14 +426,116 @@ impl EncryptionService {
         let network_id = NetworkId::new(req.owner_did.clone(), req.name.clone())
             .map_err(|e| EncryptionServiceError::InvalidBody(format!("invalid network id: {e}")))?;
 
-        // Reject duplicates up-front so callers see a clear error instead of a
-        // generic unique-constraint failure.
-        if encryption_network::Entity::find_by_id(network_id.to_string())
+        // TC-2712: a create that found no network and then lost to a concurrent
+        // create records its attempt as a failed ceremony. This read only
+        // classifies that outcome; the read inside the transaction decides.
+        let started_at = now_rfc3339();
+        let absent_at_start = encryption_network::Entity::find_by_id(network_id.to_string())
             .one(&self.db)
             .await?
-            .is_some()
+            .is_none();
+
+        // Key generation touches no database row and may call the key
+        // backend, so it runs before the transaction opens.
+        let generated = self.backend.generate()?;
+
+        let tx = begin_write_transaction(&self.db, None).await?;
+        // Every outcome ends the transaction here, so the locks it holds are
+        // released before this call returns.
+        let result = match self
+            .create_network_in(&tx, &network_id, &req, generated)
+            .await
         {
-            return Err(EncryptionServiceError::NetworkAlreadyExists);
+            Ok(descriptor) => {
+                tx.commit().await?;
+                Ok(descriptor)
+            }
+            Err(err) => {
+                let _ = tx.rollback().await;
+                match err {
+                    EncryptionServiceError::Db(ref db_err)
+                        if is_supported_unique_violation(db_err) =>
+                    {
+                        self.settle_create_conflict(&network_id, err).await
+                    }
+                    other => Err(other),
+                }
+            }
+        };
+        if absent_at_start && matches!(result, Err(EncryptionServiceError::NetworkAlreadyExists)) {
+            self.record_losing_ceremony(&network_id, started_at).await;
+        }
+        result
+    }
+
+    /// The losing create's own ceremony row was rolled back with its
+    /// transaction, so its attempt is recorded as a failed ceremony after the
+    /// fact (TC-2712). A failure here is logged and never replaces the 409.
+    async fn record_losing_ceremony(&self, network_id: &NetworkId, started_at: String) {
+        let recorded = encryption_ceremony::ActiveModel {
+            ceremony_id: Set(format!("ceremony:{network_id}:{started_at}")),
+            network_id: Set(network_id.to_string()),
+            kind: Set("initial".to_string()),
+            state: Set("failed".to_string()),
+            transcript_hash: Set(None),
+            started_at: Set(started_at),
+            completed_at: Set(Some(now_rfc3339())),
+            failure: Set(Some("network_already_exists".to_string())),
+        }
+        .insert(&self.db)
+        .await;
+        if recorded.is_err() {
+            tracing::warn!(
+                target: "tinycloud::encryption_network",
+                event = "network_create_conflict_ceremony_update_failed",
+                failure_kind = "database_error",
+                "could not record losing network create ceremony as failed"
+            );
+        }
+    }
+
+    /// A unique violation inside create or repair means another writer inserted
+    /// one of these rows first. If the network is now complete, that writer
+    /// won and this call is a duplicate, as on a plain re-create. Otherwise the
+    /// conflict is real and its error is returned.
+    async fn settle_create_conflict(
+        &self,
+        network_id: &NetworkId,
+        err: EncryptionServiceError,
+    ) -> Result<NetworkDescriptor, EncryptionServiceError> {
+        let network_exists = encryption_network::Entity::find_by_id(network_id.to_string())
+            .one(&self.db)
+            .await?
+            .is_some();
+        let has_member = encryption_network_member::Entity::find()
+            .filter(encryption_network_member::Column::NetworkId.eq(network_id.to_string()))
+            .count(&self.db)
+            .await?
+            > 0;
+        if network_exists && has_member {
+            Err(EncryptionServiceError::NetworkAlreadyExists)
+        } else {
+            Err(err)
+        }
+    }
+
+    /// Network, member and ceremony rows for a new network, all inside the
+    /// caller's transaction. A network row left without its member by an
+    /// earlier create is completed in place instead of refused as a duplicate.
+    async fn create_network_in(
+        &self,
+        tx: &DatabaseTransaction,
+        network_id: &NetworkId,
+        req: &CreateNetworkRequest,
+        generated: super::backend::GeneratedKey,
+    ) -> Result<NetworkDescriptor, EncryptionServiceError> {
+        // Reject duplicates up-front so callers see a clear error instead of a
+        // generic unique-constraint failure.
+        if let Some(existing) = encryption_network::Entity::find_by_id(network_id.to_string())
+            .one(tx)
+            .await?
+        {
+            return self.repair_network_in(tx, network_id, existing).await;
         }
 
         let now = now_rfc3339();
@@ -340,13 +551,13 @@ impl EncryptionService {
             completed_at: Set(None),
             failure: Set(None),
         }
-        .insert(&self.db)
+        .insert(tx)
         .await?;
+        self.create_fault_point(1)?;
 
-        let generated = self.backend.generate()?;
         let transcript = hash_hex(&generated.public_key);
 
-        let model = encryption_network::ActiveModel {
+        encryption_network::ActiveModel {
             network_id: Set(network_id.to_string()),
             owner_did: Set(network_id.owner_did().to_string()),
             name: Set(req.name.clone()),
@@ -360,8 +571,10 @@ impl EncryptionService {
             sealed_private_key: Set(Some(generated.sealed_private_key)),
             created_at: Set(now.clone()),
             updated_at: Set(now.clone()),
-        };
-        model.insert(&self.db).await?;
+        }
+        .insert(tx)
+        .await?;
+        self.create_fault_point(2)?;
 
         encryption_network_member::ActiveModel {
             network_id: Set(network_id.to_string()),
@@ -370,24 +583,25 @@ impl EncryptionService {
             share_index: Set(0),
             joined_at: Set(now.clone()),
         }
-        .insert(&self.db)
+        .insert(tx)
         .await?;
+        self.create_fault_point(3)?;
 
         let mut ceremony_active: encryption_ceremony::ActiveModel =
-            encryption_ceremony::Entity::find_by_id(ceremony_id.clone())
-                .one(&self.db)
+            encryption_ceremony::Entity::find_by_id(ceremony_id)
+                .one(tx)
                 .await?
                 .ok_or(EncryptionServiceError::NetworkNotFound)?
                 .into();
         ceremony_active.state = Set("completed".to_string());
         ceremony_active.transcript_hash = Set(Some(transcript));
         ceremony_active.completed_at = Set(Some(now.clone()));
-        ceremony_active.update(&self.db).await?;
+        ceremony_active.update(tx).await?;
 
         Ok(NetworkDescriptor {
             network_id: network_id.clone(),
             owner_did: network_id.owner_did().to_string(),
-            name: req.name,
+            name: req.name.clone(),
             members: vec![NetworkMemberDescriptor {
                 node_id: self.node_did.clone(),
                 role: "primary".to_string(),
@@ -403,16 +617,113 @@ impl EncryptionService {
         })
     }
 
+    /// Completes an active network row that has no member, keeping its key.
+    /// Any other existing network is a duplicate.
+    async fn repair_network_in(
+        &self,
+        tx: &DatabaseTransaction,
+        network_id: &NetworkId,
+        existing: encryption_network::Model,
+    ) -> Result<NetworkDescriptor, EncryptionServiceError> {
+        let has_member = encryption_network_member::Entity::find()
+            .filter(encryption_network_member::Column::NetworkId.eq(network_id.to_string()))
+            .count(tx)
+            .await?
+            > 0;
+        let ours = existing.key_backend == self.backend.kind().as_str()
+            && existing.sealed_private_key.is_some();
+        if has_member || existing.state != NetworkState::Active.as_str() || !ours {
+            return Err(EncryptionServiceError::NetworkAlreadyExists);
+        }
+
+        let now = now_rfc3339();
+        encryption_network_member::ActiveModel {
+            network_id: Set(network_id.to_string()),
+            node_id: Set(self.node_did.clone()),
+            role: Set("primary".to_string()),
+            share_index: Set(0),
+            joined_at: Set(now.clone()),
+        }
+        .insert(tx)
+        .await?;
+
+        let transcript = hash_hex(&existing.public_key);
+        let unfinished = encryption_ceremony::Entity::find()
+            .filter(encryption_ceremony::Column::NetworkId.eq(network_id.to_string()))
+            .filter(encryption_ceremony::Column::State.eq("started"))
+            .all(tx)
+            .await?;
+        for ceremony in unfinished {
+            let mut active: encryption_ceremony::ActiveModel = ceremony.into();
+            active.state = Set("completed".to_string());
+            active.transcript_hash = Set(Some(transcript.clone()));
+            active.completed_at = Set(Some(now.clone()));
+            active.update(tx).await?;
+        }
+
+        Ok(NetworkDescriptor {
+            network_id: network_id.clone(),
+            owner_did: existing.owner_did,
+            name: existing.name,
+            members: vec![NetworkMemberDescriptor {
+                node_id: self.node_did.clone(),
+                role: "primary".to_string(),
+            }],
+            threshold: Threshold {
+                n: existing.threshold_n,
+                t: existing.threshold_t,
+            },
+            state: NetworkState::Active,
+            public_encryption_key: existing.public_key,
+            alg: existing.alg,
+            key_version: existing.key_version,
+            key_backend: self.backend.kind(),
+            created_at: existing.created_at,
+            updated_at: existing.updated_at,
+        })
+    }
+
+    /// Test hook: fails the create after the numbered insert.
+    fn create_fault_point(&self, stage: u8) -> Result<(), EncryptionServiceError> {
+        #[cfg(test)]
+        if self
+            .create_faults
+            .fail_after_stage
+            .compare_exchange(
+                stage,
+                0,
+                std::sync::atomic::Ordering::SeqCst,
+                std::sync::atomic::Ordering::SeqCst,
+            )
+            .is_ok()
+        {
+            return Err(DbErr::Custom(format!("injected failure after insert {stage}")).into());
+        }
+        let _ = stage;
+        Ok(())
+    }
+
     pub async fn get_network(
         &self,
         network_id: &NetworkId,
     ) -> Result<NetworkDescriptor, EncryptionServiceError> {
-        let model = encryption_network::Entity::find_by_id(network_id.to_string())
+        Ok(self.load_network(network_id).await?.0)
+    }
+
+    /// One `encryption_network` lookup, returning the descriptor together with
+    /// the row's sealed private key so a caller that needs both reads the row
+    /// once.
+    async fn load_network(
+        &self,
+        network_id: &NetworkId,
+    ) -> Result<(NetworkDescriptor, Option<Vec<u8>>), EncryptionServiceError> {
+        let mut model = encryption_network::Entity::find_by_id(network_id.to_string())
             .one(&self.db)
             .await?
             .ok_or(EncryptionServiceError::NetworkNotFound)?;
+        let sealed_private_key = model.sealed_private_key.take();
 
-        let members = encryption_network_member::Entity::find()
+        let members: Vec<NetworkMemberDescriptor> = encryption_network_member::Entity::find()
             .filter(encryption_network_member::Column::NetworkId.eq(network_id.to_string()))
             .all(&self.db)
             .await?
@@ -426,10 +737,16 @@ impl EncryptionService {
         let state = NetworkState::parse(&model.state).ok_or_else(|| {
             EncryptionServiceError::InvalidBody(format!("unknown network state: {}", model.state))
         })?;
+        // A network row without its member was left half-created by an older
+        // create. It answers as a missing network, so a caller creates it
+        // again and the create completes it. It is never used as active.
+        if state == NetworkState::Active && members.is_empty() {
+            return Err(EncryptionServiceError::NetworkNotFound);
+        }
         let backend =
             KeyBackendKind::parse(&model.key_backend).unwrap_or(KeyBackendKind::LocalOneOfOne);
 
-        Ok(NetworkDescriptor {
+        let descriptor = NetworkDescriptor {
             network_id: network_id.clone(),
             owner_did: model.owner_did,
             name: model.name,
@@ -445,7 +762,8 @@ impl EncryptionService {
             key_backend: backend,
             created_at: model.created_at,
             updated_at: model.updated_at,
-        })
+        };
+        Ok((descriptor, sealed_private_key))
     }
 
     pub async fn get_network_by_name(
@@ -485,6 +803,9 @@ impl EncryptionService {
             .one(&self.db)
             .await?
             .ok_or(EncryptionServiceError::NetworkNotFound)?;
+        if is_half_created(&self.db, &existing).await? {
+            return Err(EncryptionServiceError::NetworkNotFound);
+        }
 
         let mut active: encryption_network::ActiveModel = existing.into();
         active.state = Set(NetworkState::Revoked.as_str().to_string());
@@ -719,6 +1040,12 @@ impl EncryptionService {
         if !network_id_matches(&cap.with, network_id) {
             return Err(EncryptionServiceError::NetworkMismatch);
         }
+        check_decrypt_scope(
+            &DecryptTarget::Root(network_id.clone()),
+            &cap.with,
+            &body,
+            &invocation.facts,
+        )?;
         if !did_principal_matches(&invocation.issuer, network_id.owner_did()) {
             return Err(EncryptionServiceError::OwnerMismatch);
         }
@@ -740,14 +1067,12 @@ impl EncryptionService {
                 ));
             }
         }
-        if descriptor.alg != body.alg || descriptor.key_version != body.key_version {
-            return Err(EncryptionServiceError::AlgKeyVersionMismatch);
-        }
-        if descriptor.alg != invocation.facts.alg
-            || descriptor.key_version != invocation.facts.key_version
-        {
-            return Err(EncryptionServiceError::AlgKeyVersionMismatch);
-        }
+        check_alg_and_version(
+            &DecryptTarget::Root(network_id.clone()),
+            &descriptor,
+            &body,
+            &invocation.facts,
+        )?;
 
         // ---- Time bounds ----
         self.validate_invocation_time(invocation.not_before, invocation.exp)?;
@@ -757,6 +1082,9 @@ impl EncryptionService {
             decode_base64(&body.receiver_public_key).map_err(EncryptionServiceError::Base64)?;
         let wrapped_key_bytes =
             decode_base64(&body.encrypted_symmetric_key).map_err(EncryptionServiceError::Base64)?;
+        check_receiver_public_key(&receiver_key_bytes)?;
+        check_wrapped_algorithm(&body.alg, &wrapped_key_bytes)?;
+        self.check_key_wrap_policy(&wrapped_key_bytes)?;
 
         let expected_receiver_hash =
             canonical_hash(&Value::String(body.receiver_public_key.clone()));
@@ -805,8 +1133,6 @@ impl EncryptionService {
         }
 
         // ---- Unwrap + rewrap ----
-        let sealed = descriptor.key_backend; // unused but documents the choice
-        let _ = sealed;
         let network_row = encryption_network::Entity::find_by_id(network_id.to_string())
             .one(&self.db)
             .await?
@@ -818,12 +1144,29 @@ impl EncryptionService {
                 .ok_or(EncryptionServiceError::Backend(
                     KeyBackendError::SealedKeyMissing,
                 ))?;
-        let symmetric = self
-            .backend
-            .unwrap(sealed_private_key, &wrapped_key_bytes)?;
-        let rewrapped = self.backend.rewrap(&symmetric, &receiver_key_bytes)?;
-        // Best-effort: zeroize the transient symmetric key copy.
-        drop(symmetric);
+        let network_urn = network_id.to_string();
+        let context = KeyWrapContext {
+            purpose: KeyWrapPurpose::NetworkKey,
+            network_id: &network_urn,
+            key_path: "",
+            key_version: descriptor.key_version,
+            metadata: None,
+        };
+        let symmetric = Zeroizing::new(self.backend.unwrap(
+            sealed_private_key,
+            &wrapped_key_bytes,
+            &context,
+        )?);
+        let response_context = KeyWrapContext {
+            purpose: KeyWrapPurpose::ReceiverKey,
+            ..context
+        };
+        let rewrapped = self.backend.rewrap(
+            &symmetric,
+            &receiver_key_bytes,
+            &response_context,
+            self.key_wrap_version,
+        )?;
 
         let mut response = DecryptResponseBody {
             ty: DECRYPT_RESULT_TYPE.to_string(),
@@ -833,7 +1176,7 @@ impl EncryptionService {
             encrypted_symmetric_key_hash: expected_key_hash,
             receiver_public_key_hash: expected_receiver_hash,
             wrapped_key: encode_base64(&rewrapped),
-            alg: descriptor.alg.clone(),
+            alg: self.key_wrap_version.alg().to_string(),
             key_version: descriptor.key_version,
             request_hash: request_hash.clone(),
             node_id: self.node_did.clone(),
@@ -894,7 +1237,10 @@ impl EncryptionService {
         let receiver_key =
             decode_base64(&body.receiver_public_key).map_err(EncryptionServiceError::Base64)?;
         check_receiver_public_key(&receiver_key)?;
-        decode_base64(&body.encrypted_symmetric_key).map_err(EncryptionServiceError::Base64)?;
+        let wrapped =
+            decode_base64(&body.encrypted_symmetric_key).map_err(EncryptionServiceError::Base64)?;
+        check_wrapped_algorithm(&body.alg, &wrapped)?;
+        self.check_key_wrap_policy(&wrapped)?;
         let receiver_hash = canonical_hash(&Value::String(body.receiver_public_key.clone()));
         let key_hash = canonical_hash(&Value::String(body.encrypted_symmetric_key.clone()));
         if receiver_hash != body.receiver_public_key_hash
@@ -943,7 +1289,7 @@ impl EncryptionService {
             .ok_or(EncryptionServiceError::Unauthorized)?;
         check_decrypt_scope(target, &cap.resource.to_string(), &body, &facts)?;
 
-        let descriptor = self.get_network(network_id).await?;
+        let (descriptor, sealed_private_key) = self.load_network(network_id).await?;
         match descriptor.state {
             NetworkState::Active => {}
             NetworkState::Revoked => {
@@ -969,6 +1315,8 @@ impl EncryptionService {
         check_receiver_public_key(&receiver_key_bytes)?;
         let wrapped_key_bytes =
             decode_base64(&body.encrypted_symmetric_key).map_err(EncryptionServiceError::Base64)?;
+        check_wrapped_algorithm(&body.alg, &wrapped_key_bytes)?;
+        self.check_key_wrap_policy(&wrapped_key_bytes)?;
 
         let expected_receiver_hash =
             canonical_hash(&Value::String(body.receiver_public_key.clone()));
@@ -1009,18 +1357,25 @@ impl EncryptionService {
         // encryption_nonce table a second time. The direct encryption route also reaches this
         // helper without a reservation of its own; that gap is unchanged here.
 
+        let network_urn = network_id.to_string();
+        let context = KeyWrapContext {
+            purpose: KeyWrapPurpose::NetworkKey,
+            network_id: &network_urn,
+            key_path: body.key_path.as_deref().unwrap_or(""),
+            key_version: body.key_version,
+            metadata: None,
+        };
         let (key_version, symmetric) = match target {
             DecryptTarget::Root(_) => {
-                let network_row = encryption_network::Entity::find_by_id(network_id.to_string())
-                    .one(&self.db)
-                    .await?
-                    .ok_or(EncryptionServiceError::NetworkNotFound)?;
-                let sealed_private_key = network_row.sealed_private_key.as_deref().ok_or(
-                    EncryptionServiceError::Backend(KeyBackendError::SealedKeyMissing),
-                )?;
+                let sealed_private_key =
+                    sealed_private_key
+                        .as_deref()
+                        .ok_or(EncryptionServiceError::Backend(
+                            KeyBackendError::SealedKeyMissing,
+                        ))?;
                 let symmetric = self
                     .backend
-                    .unwrap(sealed_private_key, &wrapped_key_bytes)
+                    .unwrap(sealed_private_key, &wrapped_key_bytes, &context)
                     .map_err(|err| {
                         if matches!(
                             err,
@@ -1037,30 +1392,37 @@ impl EncryptionService {
             DecryptTarget::Key { loc, .. } => {
                 // Network and key state are read inside `unwrap_named_key`,
                 // after reservation and immediately before unwrap.
-                let (key_version, symmetric) =
-                    match self.unwrap_named_key(loc, &wrapped_key_bytes).await {
-                        Ok(unwrapped) => unwrapped,
-                        Err(err) => {
-                            self.record_native_audit(
-                                invocation,
-                                target,
-                                &facts,
-                                key_denial_outcome(&err),
-                            )
-                            .await?;
-                            return Err(err);
-                        }
-                    };
-                if key_version != body.key_version || key_version != facts.key_version {
-                    self.record_native_audit(invocation, target, &facts, "denied:key-version")
+                let (key_version, symmetric) = match self
+                    .unwrap_named_key(loc, &wrapped_key_bytes, body.key_version)
+                    .await
+                {
+                    Ok(unwrapped) => unwrapped,
+                    Err(err) => {
+                        self.record_native_audit(
+                            invocation,
+                            target,
+                            &facts,
+                            key_denial_outcome(&err),
+                        )
                         .await?;
-                    return Err(EncryptionServiceError::AlgKeyVersionMismatch);
-                }
+                        return Err(err);
+                    }
+                };
                 (key_version, symmetric)
             }
         };
-        let rewrapped = self.backend.rewrap(&symmetric, &receiver_key_bytes)?;
-        drop(symmetric);
+        let symmetric = Zeroizing::new(symmetric);
+        let response_context = KeyWrapContext {
+            purpose: KeyWrapPurpose::ReceiverKey,
+            key_version,
+            ..context
+        };
+        let rewrapped = self.backend.rewrap(
+            &symmetric,
+            &receiver_key_bytes,
+            &response_context,
+            self.key_wrap_version,
+        )?;
 
         let mut response = DecryptResponseBody {
             ty: DECRYPT_RESULT_TYPE.to_string(),
@@ -1070,7 +1432,7 @@ impl EncryptionService {
             encrypted_symmetric_key_hash: expected_key_hash,
             receiver_public_key_hash: expected_receiver_hash,
             wrapped_key: encode_base64(&rewrapped),
-            alg: descriptor.alg.clone(),
+            alg: self.key_wrap_version.alg().to_string(),
             key_version,
             request_hash: request_hash.clone(),
             node_id: self.node_did.clone(),
@@ -1165,7 +1527,18 @@ impl EncryptionService {
         nonce: &str,
         exp: i64,
     ) -> Result<(), EncryptionServiceError> {
-        let nonce_expires_at = OffsetDateTime::from_unix_timestamp(exp)
+        self.consume_nonce_until(requester_did, nonce, exp).await
+    }
+
+    /// Records `(requester_did, nonce)` as used until `expires_at` (unix
+    /// seconds). A second insert of the same pair is `NonceReplay`.
+    pub(super) async fn consume_nonce_until(
+        &self,
+        requester_did: &str,
+        nonce: &str,
+        expires_at: i64,
+    ) -> Result<(), EncryptionServiceError> {
+        let nonce_expires_at = OffsetDateTime::from_unix_timestamp(expires_at)
             .unwrap_or_else(|_| OffsetDateTime::now_utc())
             .format(&Rfc3339)
             .unwrap_or_else(|_| now_rfc3339());
@@ -1374,9 +1747,36 @@ pub(super) fn now_rfc3339() -> String {
         .unwrap_or_else(|_| "1970-01-01T00:00:00Z".to_string())
 }
 
+/// An active network row with no member, left by an earlier create. Every
+/// lookup answers it as a missing network until a create completes it.
+pub(super) async fn is_half_created<C: sea_orm::ConnectionTrait>(
+    db: &C,
+    row: &encryption_network::Model,
+) -> Result<bool, DbErr> {
+    if row.state != NetworkState::Active.as_str() {
+        return Ok(false);
+    }
+    let members = encryption_network_member::Entity::find()
+        .filter(encryption_network_member::Column::NetworkId.eq(row.network_id.clone()))
+        .count(db)
+        .await?;
+    Ok(members == 0)
+}
+
 pub(super) fn is_unique_violation(err: &DbErr) -> bool {
     let s = err.to_string().to_lowercase();
     s.contains("unique") || s.contains("primary") || s.contains("duplicate")
+}
+
+fn is_supported_unique_violation(err: &DbErr) -> bool {
+    let (DbErr::Conn(RuntimeErr::SqlxError(SqlxError::Database(database)))
+    | DbErr::Exec(RuntimeErr::SqlxError(SqlxError::Database(database)))
+    | DbErr::Query(RuntimeErr::SqlxError(SqlxError::Database(database)))) = err
+    else {
+        return false;
+    };
+
+    matches!(database.code().as_deref(), Some("23505" | "1555" | "2067"))
 }
 
 fn encode_base64(bytes: &[u8]) -> String {

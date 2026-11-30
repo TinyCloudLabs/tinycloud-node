@@ -25,6 +25,7 @@ pub const KEY_DESCRIBE_TYPE: &str = "tinycloud.encryption.key-describe/v1";
 pub const KEY_CREATE_ACTION: &str = "tinycloud.encryption/key.create";
 pub const KEY_BLOCK_ACTION: &str = "tinycloud.encryption/key.block";
 pub const KEY_UNBLOCK_ACTION: &str = "tinycloud.encryption/key.unblock";
+pub const KEY_DELETE_ACTION: &str = "tinycloud.encryption/key.delete";
 
 /// Body of a POST /encryption/networks/<networkId>/decrypt request.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -36,6 +37,7 @@ pub struct DecryptRequestBody {
     pub target_node: String,
     #[serde(rename = "networkId")]
     pub network_id: NetworkId,
+    /// Algorithm of `encryptedSymmetricKey`, independent of descriptor/response algorithms.
     pub alg: String,
     #[serde(rename = "keyVersion")]
     pub key_version: i64,
@@ -71,6 +73,7 @@ pub struct DecryptResponseBody {
     /// Base64-encoded symmetric key wrapped to the receiver public key.
     #[serde(rename = "wrappedKey")]
     pub wrapped_key: String,
+    /// Algorithm of the returned wrap, selected by the node's writer setting.
     pub alg: String,
     #[serde(rename = "keyVersion")]
     pub key_version: i64,

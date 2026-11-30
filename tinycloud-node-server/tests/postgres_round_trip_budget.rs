@@ -129,36 +129,56 @@ use tokio::{
 };
 
 /// Round trips allowed per flow; see the module docs. Each invocation's
-/// transaction-scoped authorization snapshot now fetches edges, delegations,
-/// abilities and revocations in one tagged query (TC-735); capability checks
-/// and connection-release pings are unchanged. Measured on PostgreSQL:
+/// transaction-scoped authorization snapshot fetches edges, delegations,
+/// abilities and revocations in one tagged query (TC-735, #302); capability
+/// checks and connection-release pings are part of each flow's count. Measured
+/// on PostgreSQL before the pre-persist write path:
 ///
-/// - sign-in 71 = peer key 0 + host `/delegate` 18 + session `/delegate` 19
-///   + account-space SQL write 34;
-/// - kv put 35;
-/// - kv get 16, including the read-audit commit.
-///
-/// TC-1274: each epoch-writing commit (both `/delegate`s and the kv put)
-/// gained one round trip, the `epoch_head` cache write, which replaces the
-/// head anti-join over the space's whole history (measured on main: 75, 37,
-/// 22; with the cache: 77, 38, 22).
+/// - sign-in 71 = peer key 0 plus host `/delegate` 18 plus session
+///   `/delegate` 19 plus account-space SQL write 34, including the `epoch_head`
+///   cache writes and post-commit `hook_subscription` SELECT and release ping.
+///   The hook lookup runs asynchronously and can fall outside the measured
+///   window, so a run may print 2 fewer. Details: TC-2214
+/// - kv get 16, including its durable read-audit commit.
 ///
 /// TC-1274: a batch of 100 `kv/get` or `kv/metadata` capabilities is one
-/// `current_kv` lookup per space, so it costs what a single kv get costs
-/// (measured before the batching: 216 round trips and 98 `current_kv`
-/// statements for the 98 distinct keys the fixture asks for). The flows also
-/// check the responses against the fixture, and the test fails if a batch
-/// reads `current_kv` in more than one statement.
+/// `current_kv` lookup per space, so it costs what a single kv get costs. The
+/// flows also check the responses against the fixture, and the test fails if a
+/// batch reads `current_kv` in more than one statement.
 ///
-/// TC-735: the one-statement authorization snapshot (#302) removes six trips
-/// from sign-in and from every read invocation (kv get and both batches:
-/// main alone is 77 and 22) and three from kv put (main alone: 38).
-const BUDGETS: [(&str, u64); 5] = [
+/// KV PUT is 42: 35 round trips for the put itself (31 statements and pings,
+/// with #302 and the `epoch_head` cache write) plus seven around the upload:
+/// the preparatory transaction's `BEGIN`, its authorization graph read, the
+/// candidate-and-attempt claim CTE (which also checks that every invocation
+/// space is hosted) and its `COMMIT`; the preparatory connection's release
+/// ping; the joined active-fence/own-attempt lock that excludes GC after
+/// upload; and the successful-commit CTE that retires the attempt and an
+/// already referenced last fence. A failed last attempt persists a deleting
+/// fence until physical absence is confirmed. SQLite and MySQL use the
+/// equivalent guarded multi-statement paths rather than the PostgreSQL-only
+/// CTEs.
+///
+/// Multi-write puts (a multipart `kv/put` of several keys, one invocation):
+/// the two-key rows use the same request shape, so they differ only in how
+/// many distinct blobs the keys hold. Each distinct blob adds its registration
+/// statement, its fence lock and its finish; every key adds its own
+/// precondition read and write rows. All claims of one put share one
+/// preparatory transaction.
+///
+/// Full-flow ceilings, including asynchronous sign-in work. Details: TC-2214.
+/// Quota-aware KV puts include the TC-2389 `/invoke` `authorize_admitted`
+/// check before quota/hosting lookup (`WITH RECURSIVE "proof_roots"`); its
+/// net round trip is included in the put ceilings. Renewal identity is loaded
+/// once at node startup and reused on requests, so it adds no per-request
+/// database round trips. Fusion follow-up: TC-2426.
+const BUDGETS: [(&str, u64); 7] = [
     ("sign-in", 71),
-    ("kv put", 35),
+    ("kv put", 43),
     ("kv get", 16),
     ("kv batch get", 16),
     ("kv batch head", 16),
+    ("kv put 2 blobs", 49),
+    ("kv put 1 blob 2 keys", 46),
 ];
 
 /// Full sign-in plus put plus get rounds run before the measured one.
@@ -318,18 +338,19 @@ impl FrontendParser {
         }
     }
 
-    fn feed(&mut self, bytes: &[u8]) {
+    fn feed(&mut self, bytes: &[u8]) -> Vec<Vec<u8>> {
+        let mut observed = Vec::new();
         self.buf.extend_from_slice(bytes);
         loop {
             if !self.started {
                 // Untyped startup-phase message: SSLRequest, GSSENCRequest,
                 // CancelRequest or the StartupMessage itself.
                 if self.buf.len() < 8 {
-                    return;
+                    return observed;
                 }
                 let len = be_i32(&self.buf[0..4]).max(8) as usize;
                 if self.buf.len() < len {
-                    return;
+                    return observed;
                 }
                 if be_i32(&self.buf[4..8]) == PROTOCOL_V3 {
                     self.started = true;
@@ -338,21 +359,31 @@ impl FrontendParser {
                 self.buf.drain(..len);
             } else {
                 if self.buf.len() < 5 {
-                    return;
+                    return observed;
                 }
                 let len = be_i32(&self.buf[1..5]).max(4) as usize;
                 if self.buf.len() < 1 + len {
-                    return;
+                    return observed;
                 }
                 let tag = self.buf[0];
                 let body = self.buf[5..1 + len].to_vec();
                 self.buf.drain(..1 + len);
-                self.message(tag, &body);
+                if let Some(bytes) = self.message(tag, &body) {
+                    observed.push(bytes);
+                }
             }
         }
     }
 
-    fn message(&mut self, tag: u8, body: &[u8]) {
+    fn message(&mut self, tag: u8, body: &[u8]) -> Option<Vec<u8>> {
+        // Bind parameter bytes select a request for the existing value/COMMIT
+        // cuts. Execution markers use resolved SQL, including cache hits.
+        let observed = match tag {
+            b'B' => Some(body.to_vec()),
+            b'E' => Some(self.portal.as_bytes().to_vec()),
+            b'Q' => Some(cstr(body).0.into_bytes()),
+            _ => None,
+        };
         match tag {
             b'P' => {
                 let (name, rest) = cstr(body);
@@ -385,6 +416,7 @@ impl FrontendParser {
             b'C' if body.first() == Some(&b'S') => self.cache_traffic = true,
             _ => {}
         }
+        observed
     }
 
     fn finish(&mut self) {
@@ -427,28 +459,32 @@ impl FrontendParser {
 /// Listens on an ephemeral loopback port and relays every connection to
 /// `upstream`. Client bytes are parsed before they are forwarded, so a reply
 /// from PostgreSQL implies the request that caused it is already logged.
-/// Cut the connection that forwards every one of `markers`, in order (TC-1054
+/// Cut the connection that executes/binds every one of `markers`, in order (TC-1054
 /// route tests): the server receives the last one, the node never sees a
 /// reply to it, and the connection is reset. Armed for `times` connections.
 #[derive(Clone, Default)]
-struct Cut(Arc<Mutex<Armed>>);
+struct Cut(Arc<parking_lot::Mutex<Armed>>);
 
 /// The markers still to match, in order, and how many connections to cut.
 type Armed = Option<(Vec<Vec<u8>>, usize)>;
 
 impl Cut {
     fn arm(&self, markers: &[&[u8]], times: usize) {
-        *self.0.lock().unwrap() = Some((markers.iter().map(|m| m.to_vec()).collect(), times));
+        *self.0.lock() = Some((markers.iter().map(|m| m.to_vec()).collect(), times));
     }
 
     fn armed(&self) -> bool {
-        self.0.lock().unwrap().is_some()
+        self.0.lock().is_some()
+    }
+
+    fn disarm(&self) {
+        *self.0.lock() = None;
     }
 
     /// Advance a connection's `progress` through the armed markers over
-    /// `bytes`; whether the connection must now be cut.
+    /// a framed Bind body or resolved executed SQL; whether to cut.
     fn observe(&self, progress: &mut usize, bytes: &[u8]) -> bool {
-        let mut armed = self.0.lock().unwrap();
+        let mut armed = self.0.lock();
         let Some((markers, times)) = armed.as_mut() else {
             *progress = 0;
             return false;
@@ -468,6 +504,18 @@ impl Cut {
         }
         true
     }
+}
+
+fn observe_frontend_cut(
+    parser: &mut FrontendParser,
+    cut: &Cut,
+    progress: &mut usize,
+    bytes: &[u8],
+) -> bool {
+    parser
+        .feed(bytes)
+        .iter()
+        .any(|message| cut.observe(progress, message))
 }
 
 async fn start_proxy(upstream: (String, u16), wire: Wire, cut: Cut) -> Result<SocketAddr> {
@@ -515,8 +563,7 @@ async fn start_proxy(upstream: (String, u16), wire: Wire, cut: Cut) -> Result<So
                         Ok(0) | Err(_) => break,
                         Ok(n) => n,
                     };
-                    parser.feed(&buf[..n]);
-                    let sever = cut.observe(&mut progress, &buf[..n]);
+                    let sever = observe_frontend_cut(&mut parser, &cut, &mut progress, &buf[..n]);
                     if sever {
                         // Before forwarding: no reply may reach the node.
                         severed.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -730,7 +777,7 @@ impl Account {
         let digest = Keccak256::digest(&public.as_bytes()[1..]);
         let address: [u8; 20] = digest[12..].try_into()?;
         let did = format!("did:pkh:eip155:1:0x{}", eip55(&address));
-        let space = SpaceId::new(did.parse::<DIDBuf>()?, ACCOUNT_SPACE.parse()?);
+        let space = SpaceId::new(did.parse::<DIDBuf>()?, ACCOUNT_SPACE.parse()?)?;
         Ok(Self {
             key,
             address,
@@ -956,7 +1003,85 @@ async fn round(node: &Node, account: &Account, out: &mut Vec<Measured>) -> Resul
         read.as_bytes() == KV_VALUE,
         "kv get returned {read:?}, not the value just put"
     );
+    multi_write_puts(node, &session, out).await?;
     batch_reads(node, &session, out).await?;
+    Ok(())
+}
+
+/// TC-735: one invocation writing two keys is a multipart `kv/put` batch. Its
+/// pre-upload registration, fence lock and finish run once per DISTINCT blob
+/// (three round trips each), whatever the number of keys. Two keys holding
+/// different bytes are two blobs; two keys holding the same bytes are one.
+fn multipart_put(keys: &[String], values: &[&[u8]]) -> (ContentType, Vec<u8>) {
+    let boundary = "tc735-multi-write-boundary";
+    let mut body = Vec::new();
+    for (key, value) in keys.iter().zip(values) {
+        body.extend_from_slice(
+            format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"{key}\"\r\n\
+                 Content-Type: application/octet-stream\r\n\r\n"
+            )
+            .as_bytes(),
+        );
+        body.extend_from_slice(value);
+        body.extend_from_slice(b"\r\n");
+    }
+    body.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+    (
+        ContentType::new("multipart", "form-data").with_params(("boundary", boundary)),
+        body,
+    )
+}
+
+async fn multi_write_puts(node: &Node, session: &Session, out: &mut Vec<Measured>) -> Result<()> {
+    let distinct = vec!["multi/distinct-a".to_owned(), "multi/distinct-b".to_owned()];
+    let (content_type, body) = multipart_put(
+        &distinct,
+        &[b"tc735 multi-write blob a", b"tc735 multi-write blob b"],
+    );
+    expect_ok(
+        "kv put 2 blobs",
+        node.measure(
+            "kv put 2 blobs",
+            "POST /invoke kv/put x2 (two blobs)",
+            node.client
+                .post("/invoke")
+                .header(Header::new(
+                    "Authorization",
+                    batch_invocation(session, "tinycloud.kv/put", &distinct)?,
+                ))
+                .header(content_type)
+                .body(body),
+            out,
+        )
+        .await?,
+    )?;
+
+    let same = vec!["multi/same-a".to_owned(), "multi/same-b".to_owned()];
+    let (content_type, body) = multipart_put(
+        &same,
+        &[
+            b"tc735 multi-write shared blob",
+            b"tc735 multi-write shared blob",
+        ],
+    );
+    expect_ok(
+        "kv put 1 blob 2 keys",
+        node.measure(
+            "kv put 1 blob 2 keys",
+            "POST /invoke kv/put x2 (one blob)",
+            node.client
+                .post("/invoke")
+                .header(Header::new(
+                    "Authorization",
+                    batch_invocation(session, "tinycloud.kv/put", &same)?,
+                ))
+                .header(content_type)
+                .body(body),
+            out,
+        )
+        .await?,
+    )?;
     Ok(())
 }
 
@@ -1631,9 +1756,11 @@ async fn kv_put(
 /// failure before any write as `503 unavailable_retryable` with
 /// `Retry-After`, and one after the `COMMIT` was sent as `500
 /// outcome_unknown` without it, through the real node and its pool. The
-/// proxy cuts a connection: both `BEGIN` attempts (the one retry
-/// included), or a `COMMIT` that the server receives and commits but whose
-/// reply never arrives.
+/// proxy cuts a connection: the `BEGIN` of a KV put (a put is not replayed),
+/// both runs of a delegation (its operation is run once more after a loss
+/// before any write, TC-2610, so each run loses its `BEGIN`), or a
+/// `COMMIT` that the server receives and commits but whose reply never
+/// arrives.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn postgres_write_routes_tell_retryable_failures_from_unknown_outcomes() {
     let Some(url) =
@@ -1667,11 +1794,12 @@ async fn postgres_write_routes_tell_retryable_failures_from_unknown_outcomes() {
         let (status, body, _) = kv_put(&node, &session, "tc1054/warm").await?;
         ensure!(status == Status::Ok, "warm-up put: {status} {body}");
 
-        // KV put: no connection survives BEGIN, so nothing was written.
+        // A KV put's preparatory BEGIN runs once: a put is not replayed, so
+        // the cut BEGIN answers the public retryable response.
         node.settle().await?;
-        cut.arm(&[b"BEGIN"], 2);
+        cut.arm(&[b"BEGIN"], 1);
         let (status, body, retry_after) = kv_put(&node, &session, "tc1054/retryable").await?;
-        ensure!(!cut.armed(), "both BEGIN attempts were cut");
+        ensure!(!cut.armed(), "the preparatory BEGIN was cut");
         ensure!(
             status == Status::ServiceUnavailable && body.starts_with("unavailable_retryable:"),
             "kv put before any write: {status} {body}"
@@ -1710,7 +1838,8 @@ async fn postgres_write_routes_tell_retryable_failures_from_unknown_outcomes() {
             "reading back finds the committed put: {status} {read}"
         );
 
-        // Delegation: no connection survives BEGIN.
+        // Delegation: no connection survives BEGIN. One attempt per run, and
+        // the route runs the operation twice.
         let retryable = authorization(&new_session(&account)?.delegation_header)?;
         node.settle().await?;
         cut.arm(&[b"BEGIN"], 2);
@@ -1782,6 +1911,272 @@ async fn postgres_write_routes_tell_retryable_failures_from_unknown_outcomes() {
         .await
         .expect("drop the isolated schema");
     result.expect("route outcomes");
+}
+
+/// The stored delegation rows of the node's schema.
+async fn stored_delegations(node: &Node) -> Result<i64> {
+    Ok(
+        tinycloud_core::sea_orm::sqlx::query_scalar::<_, i64>("SELECT count(*) FROM delegation")
+            .fetch_one(node.pool())
+            .await?,
+    )
+}
+
+/// TC-2346: when no connection survives the first run's `BEGIN` (the
+/// attempt and the pool's one retry are both cut), nothing was written, so
+/// the route runs the delegation once more and answers `200`. The
+/// delegation is stored once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn postgres_delegate_is_retried_when_no_connection_survives_its_first_begin() {
+    let Some(url) = postgres_test_url(
+        "postgres_delegate_is_retried_when_no_connection_survives_its_first_begin",
+    ) else {
+        return;
+    };
+    let admin = Database::connect(url.as_str())
+        .await
+        .expect("connect to PostgreSQL");
+    let schema = format!(
+        "tc2346_routes_{}_{}",
+        std::process::id(),
+        time::OffsetDateTime::now_utc().unix_timestamp_nanos()
+    );
+    admin
+        .execute(Statement::from_string(
+            DbBackend::Postgres,
+            format!("CREATE SCHEMA {schema}"),
+        ))
+        .await
+        .expect("create the isolated schema");
+    let cut = Cut::default();
+    let (node, _datadir) = start_node(&url, &schema, cut.clone(), None)
+        .await
+        .expect("start the node");
+
+    let result = async {
+        let account = Account::new(44)?;
+        sign_in(&node, &account).await?;
+        let before = stored_delegations(&node).await?;
+
+        let header = authorization(&new_session(&account)?.delegation_header)?;
+        node.settle().await?;
+        cut.arm(&[b"BEGIN"], 1);
+        let (status, body, _) = dispatch(
+            node.client
+                .post("/delegate")
+                .header(Header::new("Authorization", header)),
+        )
+        .await;
+        ensure!(!cut.armed(), "the first run's BEGIN was cut");
+        ensure!(
+            status == Status::Ok,
+            "delegate retried after a loss before any write: {status} {body}"
+        );
+        let after = stored_delegations(&node).await?;
+        ensure!(
+            after == before + 1,
+            "the delegation is stored once: {before} rows before, {after} after"
+        );
+        Ok(())
+    }
+    .await;
+    node.pool().close().await;
+    admin
+        .execute(Statement::from_string(
+            DbBackend::Postgres,
+            format!("DROP SCHEMA {schema} CASCADE"),
+        ))
+        .await
+        .expect("drop the isolated schema");
+    result.expect("delegate retry");
+}
+
+/// TC-735: a KV put's preparatory `BEGIN` is not retried, and a lost
+/// connection after a statement of the commit transaction has run is an
+/// unknown outcome that nothing retries: a put that retried would answer 200.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn postgres_kv_put_begin_is_not_retried_and_nothing_follows_a_statement() {
+    let Some(url) =
+        postgres_test_url("postgres_kv_put_begin_is_not_retried_and_nothing_follows_a_statement")
+    else {
+        return;
+    };
+    let admin = Database::connect(url.as_str())
+        .await
+        .expect("connect to PostgreSQL");
+    let schema = format!(
+        "tc735_begin_{}_{}",
+        std::process::id(),
+        time::OffsetDateTime::now_utc().unix_timestamp_nanos()
+    );
+    admin
+        .execute(Statement::from_string(
+            DbBackend::Postgres,
+            format!("CREATE SCHEMA {schema}"),
+        ))
+        .await
+        .expect("create the isolated schema");
+    let cut = Cut::default();
+    let (node, _datadir) = start_node(&url, &schema, cut.clone(), None)
+        .await
+        .expect("start the node");
+
+    let result = async {
+        let account = Account::new(43)?;
+        let session = sign_in(&node, &account).await?;
+        let (status, body, _) = kv_put(&node, &session, "tc735/warm").await?;
+        ensure!(status == Status::Ok, "warm-up put: {status} {body}");
+
+        // Two BEGIN cuts are armed, but the put attempts its BEGIN once, so
+        // one cut is still armed after it answers.
+        node.settle().await?;
+        cut.arm(&[b"BEGIN"], 2);
+        let (status, body, _) = kv_put(&node, &session, "tc735/bounded").await?;
+        ensure!(
+            cut.armed(),
+            "a second BEGIN was attempted: the put was retried"
+        );
+        ensure!(
+            status == Status::ServiceUnavailable && body.starts_with("unavailable_retryable:"),
+            "kv put whose BEGIN never succeeded: {status} {body}"
+        );
+        cut.disarm();
+
+        // Cut a statement inside the commit transaction (the fence lock that
+        // follows the upload): the put is not retried.
+        node.settle().await?;
+        cut.arm(&[b"FOR UPDATE OF fence"], 1);
+        let (status, body, retry_after) = kv_put(&node, &session, "tc735/after-statement").await?;
+        ensure!(!cut.armed(), "the fence lock statement was cut");
+        ensure!(
+            status == Status::InternalServerError && body.starts_with("outcome_unknown:"),
+            "kv put after a statement of its transaction ran: {status} {body}"
+        );
+        ensure!(
+            retry_after.is_none(),
+            "no Retry-After on outcome_unknown: {retry_after:?}"
+        );
+        Ok(())
+    }
+    .await;
+    node.pool().close().await;
+    admin
+        .execute(Statement::from_string(
+            DbBackend::Postgres,
+            format!("DROP SCHEMA {schema} CASCADE"),
+        ))
+        .await
+        .expect("drop the isolated schema");
+    result.expect("begin retry bounds");
+}
+
+/// TC-735: a two-blob put whose later-registered blob has a pending deletion is
+/// refused with 503 and claims nothing. The earlier blob keeps no claim, fence
+/// or ledger row, so the claims share the preparatory transaction.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn postgres_two_blob_put_with_a_pending_deletion_claims_nothing() {
+    let Some(url) =
+        postgres_test_url("postgres_two_blob_put_with_a_pending_deletion_claims_nothing")
+    else {
+        return;
+    };
+    let admin = Database::connect(url.as_str())
+        .await
+        .expect("connect to PostgreSQL");
+    let schema = format!(
+        "tc735_claims_{}_{}",
+        std::process::id(),
+        time::OffsetDateTime::now_utc().unix_timestamp_nanos()
+    );
+    admin
+        .execute(Statement::from_string(
+            DbBackend::Postgres,
+            format!("CREATE SCHEMA {schema}"),
+        ))
+        .await
+        .expect("create the isolated schema");
+    let (node, _datadir) = start_node(&url, &schema, Cut::default(), None)
+        .await
+        .expect("start the node");
+
+    let result = async {
+        let account = Account::new(44)?;
+        let session = sign_in(&node, &account).await?;
+        let (status, body, _) = kv_put(&node, &session, "tc735/warm").await?;
+        ensure!(status == Status::Ok, "warm-up put: {status} {body}");
+
+        let (one, two): (&[u8], &[u8]) = (b"route two-blob first", b"route two-blob second");
+        let (early, late) = if tinycloud_core::hash::hash(one) < tinycloud_core::hash::hash(two) {
+            (one, two)
+        } else {
+            (two, one)
+        };
+        let space = account.space.to_string();
+        let early_hash = Vec::<u8>::from(tinycloud_core::hash::hash(early));
+        let late_hash = Vec::<u8>::from(tinycloud_core::hash::hash(late));
+        let pool = node.pool();
+        tinycloud_core::sea_orm::sqlx::query(
+            "INSERT INTO kv_blob_generation (space, value, generation) VALUES ($1, $2, 0)",
+        )
+        .bind(&space)
+        .bind(&late_hash)
+        .execute(pool)
+        .await?;
+        tinycloud_core::sea_orm::sqlx::query(
+            "INSERT INTO kv_orphan_candidate
+                (space, value, generation, created_at, deleting_at, deletion_bytes)
+             VALUES ($1, $2, 0, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, 1)",
+        )
+        .bind(&space)
+        .bind(&late_hash)
+        .execute(pool)
+        .await?;
+
+        let keys = vec![
+            "tc735/pending-early".to_owned(),
+            "tc735/pending-late".to_owned(),
+        ];
+        let (content_type, multipart) = multipart_put(&keys, &[early, late]);
+        let (status, body, _) = dispatch(
+            node.client
+                .post("/invoke")
+                .header(Header::new(
+                    "Authorization",
+                    batch_invocation(&session, "tinycloud.kv/put", &keys)?,
+                ))
+                .header(content_type)
+                .body(multipart),
+        )
+        .await;
+        ensure!(
+            status == Status::ServiceUnavailable && body.starts_with("unavailable_retryable:"),
+            "two-blob put with a pending deletion: {status} {body}"
+        );
+        for table in [
+            "kv_orphan_attempt",
+            "kv_orphan_candidate",
+            "kv_blob_generation",
+        ] {
+            let rows: i64 = tinycloud_core::sea_orm::sqlx::query_scalar(&format!(
+                "SELECT count(*) FROM {table} WHERE value = $1"
+            ))
+            .bind(&early_hash)
+            .fetch_one(pool)
+            .await?;
+            ensure!(rows == 0, "{table} kept {rows} row(s) for the earlier blob");
+        }
+        Ok(())
+    }
+    .await;
+    node.pool().close().await;
+    admin
+        .execute(Statement::from_string(
+            DbBackend::Postgres,
+            format!("DROP SCHEMA {schema} CASCADE"),
+        ))
+        .await
+        .expect("drop the isolated schema");
+    result.expect("two-blob put with a pending deletion");
 }
 
 /// The `postgres` object of `/info`: exactly the two counters.
@@ -1883,4 +2278,69 @@ async fn postgres_info_reports_connection_counters() {
         .await
         .expect("drop the isolated schema");
     result.expect("postgres counters in /info");
+}
+
+#[cfg(test)]
+mod cut_regressions {
+    use super::*;
+    const FENCE: &[u8] = b"SELECT 1 FOR UPDATE OF fence";
+    fn frame(tag: u8, body: &[u8]) -> Vec<u8> {
+        let mut bytes = vec![tag];
+        bytes.extend_from_slice(&((body.len() + 4) as u32).to_be_bytes());
+        bytes.extend_from_slice(body);
+        bytes
+    }
+    fn parser() -> FrontendParser {
+        let mut parser = FrontendParser::new(Wire::default(), 1);
+        parser.started = true;
+        parser
+    }
+    #[test]
+    fn cut_observes_cached_fence_execution() {
+        let mut parser = parser();
+        let mut parse = b"cached\0".to_vec();
+        parse.extend_from_slice(FENCE);
+        parse.extend_from_slice(&[0, 0, 0]);
+        assert!(parser.feed(&frame(b'P', &parse)).is_empty());
+        let cut = Cut::default();
+        cut.arm(&[b"FOR UPDATE OF fence"], 1);
+        let mut progress = 0;
+        assert!(!observe_frontend_cut(
+            &mut parser,
+            &cut,
+            &mut progress,
+            &frame(b'B', b"\0cached\0")
+        ));
+        assert!(observe_frontend_cut(
+            &mut parser,
+            &cut,
+            &mut progress,
+            &frame(b'E', &[0, 0, 0, 0, 0])
+        ));
+        assert!(!cut.armed());
+    }
+    #[test]
+    fn cut_observes_fence_sql_split_across_reads() {
+        let mut parser = parser();
+        let cut = Cut::default();
+        cut.arm(&[b"FOR UPDATE OF fence"], 1);
+        let mut progress = 0;
+        let mut query = FENCE.to_vec();
+        query.push(0);
+        let query = frame(b'Q', &query);
+        let split = query.len() - 8;
+        assert!(!observe_frontend_cut(
+            &mut parser,
+            &cut,
+            &mut progress,
+            &query[..split]
+        ));
+        assert!(observe_frontend_cut(
+            &mut parser,
+            &cut,
+            &mut progress,
+            &query[split..]
+        ));
+        assert!(!cut.armed());
+    }
 }

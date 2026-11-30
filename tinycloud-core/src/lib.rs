@@ -7,6 +7,7 @@ pub mod database_identity;
 pub mod database_migration;
 pub mod db;
 pub mod db_pool;
+pub mod db_retry;
 pub mod did_resolution;
 #[cfg(feature = "duckdb")]
 pub mod duckdb;
@@ -17,6 +18,7 @@ pub mod events;
 pub mod failure_diagnostic;
 pub mod hash;
 pub mod keys;
+pub mod kv_orphans;
 pub mod kv_sync;
 pub mod manifest;
 pub mod meeting_legacy_guard;
@@ -26,6 +28,7 @@ pub mod policy_authority;
 pub mod policy_capability;
 mod read_audit;
 pub mod relationships;
+pub mod renewal;
 pub mod request_cancel;
 pub mod request_telemetry;
 pub mod share_email;
@@ -39,13 +42,14 @@ pub mod types;
 pub mod util;
 pub mod write_hooks;
 
-pub use admission::{AdmissionError, AdmittedInvocation};
+pub use admission::{AdmissionError, AdmittedInput, AdmittedInvocation};
 pub use db::{
-    Commit, DelegationStatus, InvocationOutcome, KvBatchReadItem, KvBatchReadValue,
-    KvInvokeOptions, KvPrecondition, SpaceDatabase, TransactResult, TxError, TxStoreError,
+    kv_mixes_writes_and_reads, kv_mutation_keys, Commit, DelegationStatus, InvocationOutcome,
+    KvBatchReadItem, KvBatchReadValue, KvInvokeOptions, KvPrecondition, SpaceDatabase,
+    TransactResult, TxError, TxStoreError,
 };
 pub use db_pool::RecoveringConnection;
-pub use encryption::ColumnEncryption;
+pub use encryption::{ColumnEncryption, RowBinding};
 pub use libp2p;
 pub use read_audit::{ReadAuditError, ReadAuditHealth, DEFAULT_READ_AUDIT_WAIT};
 pub use sea_orm;
