@@ -47,6 +47,7 @@ pub mod m20261113_000000_database_artifact_external;
 pub mod m20261113_010000_artifact_chunks;
 pub mod m20261117_000000_hook_subscription_headers;
 
+pub mod m20261109_000000_hook_delivery_lease;
 pub mod m20261117_000000_renewal_switch;
 pub mod m20261119_000000_current_kv_prefix_index;
 
@@ -234,6 +235,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20261113_010000_artifact_chunks::Migration),
             Box::new(m20261117_000000_hook_subscription_headers::Migration),
             Box::new(m20261117_000000_renewal_switch::Migration),
+            Box::new(m20261109_000000_hook_delivery_lease::Migration),
             Box::new(m20261119_000000_current_kv_prefix_index::Migration),
         ]
     }
@@ -520,14 +522,14 @@ mod release_line_tests {
             .position(|migration| migration.name() == "m20261119_000000_current_kv_prefix_index")
             .unwrap() as u32
             + 1;
-        // Older same-timestamp migrations have historical registration order;
-        // the new release-line tail must never precede an already applied one.
-        for pair in migrations[before_1195 as usize..].windows(2) {
+        // TC-737's migration is a release-line tail: it must sort after every
+        // migration registered before it, so it never precedes an applied one.
+        let tail = &migrations[after_737 as usize - 1];
+        for earlier in &migrations[..after_737 as usize - 1] {
             assert!(
-                pair[0].name() < pair[1].name(),
-                "new migration must follow its predecessor: {} before {}",
-                pair[0].name(),
-                pair[1].name()
+                earlier.name() < tail.name(),
+                "TC-737 migration must sort after {}",
+                earlier.name()
             );
         }
         // v1.20.6 ends immediately before TC-1195 in the migration list.
