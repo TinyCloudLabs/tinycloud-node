@@ -7252,6 +7252,7 @@ async fn account_session_dids_postgres<C: ConnectionTrait>(
                 .filter(abilities::Column::Ability.eq("tinycloud.delegation/list"))
                 .find_also_related(delegation::Entity)
                 .filter(delegation::Column::Delegator.eq(delegator.as_str()))
+                .filter(delegation::Column::Delegatee.like("did:key:%"))
                 .all(db)
                 .await?;
             for (ability, delegation) in rows {
@@ -7466,11 +7467,16 @@ async fn account_delegations_page_with_renewal<C: ConnectionTrait>(
         after = Some((row.issued_at, cursor[cursor.len() - 52..].to_string()));
     }
     let limit = query.limit.unwrap_or(50) as usize;
+    // With post-filtering, fixed-size keyset batches bound each round's rows,
+    // not the total work: sparse matches require scanning until limit + 1
+    // matching records or exhaustion. Without filters, read only limit + 1.
+    let batch_size = if query.status.is_some() || query.space.is_some() {
+        (limit * 2).clamp(50, 200)
+    } else {
+        limit + 1
+    };
     let mut records = Vec::with_capacity(limit + 1);
     let sort_key = "tc_delegation_cid_order(\"delegation\".\"id\") COLLATE \"C\"";
-    // Status and space are evaluated after the scan. Sparse matches may
-    // require further keyset batches; stopping early would change page items
-    // and next_cursor compared with the original filtered listing.
     loop {
         let mut candidates = Vec::new();
         // An account can have several session DIDs. Seek each relationship
@@ -7495,7 +7501,7 @@ async fn account_delegations_page_with_renewal<C: ConnectionTrait>(
                         NullOrdering::Last,
                     )
                     .order_by_asc(Expr::cust(sort_key))
-                    .limit((limit + 1) as u64);
+                    .limit(batch_size as u64);
                 if !granted {
                     select = select.filter(delegation::Column::Delegator.is_not_in(actors.clone()));
                 }
@@ -7529,7 +7535,7 @@ async fn account_delegations_page_with_renewal<C: ConnectionTrait>(
                 .cmp(&left.issued_at)
                 .then_with(|| left_cid.cmp(right_cid))
         });
-        candidates.truncate(limit + 1);
+        candidates.truncate(batch_size);
         let rows = candidates
             .into_iter()
             .map(|(_, row)| row)
@@ -7570,7 +7576,7 @@ async fn account_delegations_page_with_renewal<C: ConnectionTrait>(
                 }
             }
         }
-        if scanned < limit + 1 {
+        if scanned < batch_size {
             break;
         }
     }
@@ -12842,6 +12848,69 @@ mod test {
             "new statement count must not grow with the account"
         );
         println!("TC-4491 statement/row counts at 50 and 600 delegations: {counts:?}");
+    }
+    #[tokio::test]
+    async fn postgres_account_query_sparse_status_scans_fixed_batches() {
+        use sea_orm::{ActiveModelTrait, ActiveValue::Set};
+
+        let Some(schema) = crate::test_support::PostgresTestSchema::new(
+            "postgres_account_query_sparse_status_scans_fixed_batches",
+        )
+        .await
+        else {
+            return;
+        };
+        let db = &schema.conn;
+        let principal = "did:key:tc4491-sparse-status";
+        let ids = seed_issued(db, principal, 120).await;
+        let last = ids
+            .iter()
+            .copied()
+            .max_by_key(|id| id.to_cid(0x55).to_string())
+            .unwrap();
+        revocation::ActiveModel {
+            id: Set(crate::hash::hash(b"tc4491-last-revocation")),
+            revoker: Set(principal.to_string()),
+            revoked: Set(last),
+            serialization: Set(last.as_ref().to_vec()),
+            revoked_at: Set(Some(OffsetDateTime::now_utc())),
+        }
+        .insert(db)
+        .await
+        .unwrap();
+        let actors = HashSet::from([principal.to_string()]);
+        let query = DelegationQuery {
+            status: Some(DelegationQueryStatus::Revoked),
+            limit: Some(1),
+            ..Default::default()
+        };
+        let now = OffsetDateTime::now_utc();
+        let expected = query_account_delegations_reference(db, &actors, &query, now, None)
+            .await
+            .unwrap();
+        let recording = RecordingConn::new(db);
+        let actual = account_delegations_page_with_renewal(&recording, &actors, &query, now, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::to_value(actual).unwrap(),
+            serde_json::to_value(expected).unwrap()
+        );
+        let scans = recording
+            .statements()
+            .await
+            .into_iter()
+            .filter(|(sql, _)| {
+                sql.contains("tc_delegation_cid_order") && sql.contains("\"delegator\" = ")
+            })
+            .map(|(_, rows)| rows)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            scans.first(),
+            Some(&50),
+            "limit one scans 50 candidates per batch"
+        );
+        assert!(scans.iter().all(|rows| *rows <= 50));
     }
 
     #[tokio::test]
