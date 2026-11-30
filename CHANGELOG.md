@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Changes
+- **Production compose (log shipper), TC-4497:** `VECTOR_CONFIG_JSON` now ships the node's `deletion_ledger_start` line (TC-4177). The sanitizer required exactly the fields its hand-built test fixtures had, so the node's real line (a boolean `torn_tail` on the success line, `ledger_file` on the failure line) was dropped and 1.26.25 shipped no start line. The fields it ships are unchanged (`torn_tail` and the failure line's `ledger_file` are checked, not shipped). The test fixtures are now the node's real tracing output, pinned by a Rust test. This **changes the compose hash**: the deploy-ready template hash is `1a6a090e7208f60ebdc7a4ce0137af648733cf8b74940aeae8ba495d935763e1` (was `86ffe6b3be75877b3a35dee1ab42a073860c370c09536148c0dd9b89b7859ba2`). It ships with the next node release.
+
 ## [1.26.25] - 2026-11-30
 
 Bounded `POST /delegation/query` database work (#776, TC-4491), node health telemetry and named pool warnings (#770, TC-4464), the `cloudflared` restart-loop fix (#769, TC-4466), a required `sql_identity_fence` choice on deploy dispatch (#768, TC-4465), the TC-2917 chunked SQL artifact migrations (flag off) and the threshold member key store and share volume guard (inert by default). The deploy-ready compose template hash is `86ffe6b3be75877b3a35dee1ab42a073860c370c09536148c0dd9b89b7859ba2`.

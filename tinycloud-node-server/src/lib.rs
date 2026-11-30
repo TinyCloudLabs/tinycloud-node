@@ -3553,6 +3553,80 @@ mod removed_settings_tests {
         }
     }
 }
+
+/// TC-4497: the node's real `deletion_ledger_start` output is the shipper's test fixture. Vector's sanitizer admits
+/// the line only if its fields match exactly; the hand-built fixtures it first shipped with missed `torn_tail` and the
+/// failure variant's `ledger_file`, so production dropped the line. A field added to or removed from
+/// `log_deletion_ledger_start` fails this test until `log-shipper/fixtures/ledger-start-node-lines.json`, and so the
+/// sanitizer cases fed from it, are updated with it.
+#[cfg(test)]
+mod deletion_ledger_start_line_tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Clone, Default)]
+    struct Capture(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Capture {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Capture {
+        type Writer = Capture;
+        fn make_writer(&'a self) -> Capture {
+            self.clone()
+        }
+    }
+
+    /// The one JSON line `log_deletion_ledger_start` writes through the node's JSON log format, without its timestamp.
+    fn emitted(
+        ledger: &tinycloud_core::encryption_network::deletion_ledger::DeletionLedger,
+    ) -> serde_json::Value {
+        let capture = Capture::default();
+        let subscriber = tracing_subscriber::fmt()
+            .json()
+            .without_time()
+            .with_writer(capture.clone())
+            .finish();
+        ::tracing::subscriber::with_default(subscriber, || log_deletion_ledger_start(ledger));
+        let text = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+        assert_eq!(text.lines().count(), 1, "one line per start: {text}");
+        serde_json::from_str(text.lines().next().unwrap()).unwrap()
+    }
+
+    #[test]
+    fn the_start_line_is_what_the_shipper_fixture_says() {
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../log-shipper/fixtures/ledger-start-node-lines.json"
+        ))
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+
+        // A start that created the ledger file.
+        let created_path = dir.path().join("created.jsonl");
+        let created = open_deletion_ledger(&created_path).unwrap();
+        assert_eq!(emitted(&created), fixture["success_created"]);
+        // The file's content cannot be read (here: it is gone): `ledger_file` is `missing` for a created
+        // file and `unread` for one that existed.
+        std::fs::remove_file(&created_path).unwrap();
+        assert_eq!(emitted(&created), fixture["failure_created"]);
+        drop(created);
+
+        // A start over an existing, still empty ledger file.
+        let existing_path = dir.path().join("existing.jsonl");
+        drop(open_deletion_ledger(&existing_path).unwrap());
+        let existing = open_deletion_ledger(&existing_path).unwrap();
+        assert_eq!(emitted(&existing), fixture["success_empty"]);
+        std::fs::remove_file(&existing_path).unwrap();
+        assert_eq!(emitted(&existing), fixture["failure_existing"]);
+    }
+}
 pub mod space_lifecycle;
 pub mod space_purge_executor;
 pub mod space_purge_owner_erasure;
