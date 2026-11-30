@@ -12836,6 +12836,239 @@ mod test {
         assert_eq!(seen.len(), 12);
         assert!(cursor.is_none());
     }
+    #[tokio::test]
+    async fn postgres_account_query_filtered_cursor_walk_matches_reference() {
+        use sea_orm::{ActiveModelTrait, ActiveValue::Set};
+
+        let Some(schema) = crate::test_support::PostgresTestSchema::new(
+            "postgres_account_query_filtered_cursor_walk_matches_reference",
+        )
+        .await
+        else {
+            return;
+        };
+        let db = &schema.conn;
+        let principal = "did:key:tc4491-filtered-walk";
+        let ids = seed_issued(db, principal, 40).await;
+        let now = OffsetDateTime::now_utc();
+        for id in ids.iter().step_by(4) {
+            abilities::ActiveModel {
+                resource: Set("tinycloud:pkh:eip155:1:0x0000000000000000000000000000000000000001:other/kv/docs"
+                    .parse()
+                    .unwrap()),
+                ability: Set("tinycloud.kv/get".to_string().try_into().unwrap()),
+                delegation: Set(*id),
+                caveats: Set(Default::default()),
+            }
+            .insert(db)
+            .await
+            .unwrap();
+        }
+        for id in ids.iter().step_by(10) {
+            revocation::ActiveModel {
+                id: Set(crate::hash::hash(format!("tc4491-filtered-{id:?}").as_bytes())),
+                revoker: Set(principal.to_string()),
+                revoked: Set(*id),
+                serialization: Set(id.as_ref().to_vec()),
+                revoked_at: Set(Some(now)),
+            }
+            .insert(db)
+            .await
+            .unwrap();
+        }
+        let actors = HashSet::from([principal.to_string()]);
+        for status in [
+            None,
+            Some(DelegationQueryStatus::Active),
+            Some(DelegationQueryStatus::Revoked),
+        ] {
+            for space in [None, Some("other".to_string())] {
+                for limit in [1, 2, 7] {
+                    let mut cursor = None;
+                    let mut seen = HashSet::new();
+                    for _ in 0..=40 {
+                        let query = DelegationQuery {
+                            status,
+                            space: space.clone(),
+                            limit: Some(limit),
+                            cursor: cursor.clone(),
+                            ..Default::default()
+                        };
+                        let old = query_account_delegations_reference(
+                            db, &actors, &query, now, None,
+                        )
+                        .await
+                        .unwrap();
+                        let new =
+                            account_delegations_page_with_renewal(db, &actors, &query, now, None)
+                                .await
+                                .unwrap();
+                        assert_eq!(
+                            serde_json::to_value(&new).unwrap(),
+                            serde_json::to_value(&old).unwrap(),
+                            "status={status:?}, space={space:?}, limit={limit}, cursor={cursor:?}"
+                        );
+                        for record in &new.items {
+                            assert!(seen.insert(record.cid.clone()), "repeated page item");
+                        }
+                        cursor = new.next_cursor;
+                        if cursor.is_none() {
+                            break;
+                        }
+                    }
+                    assert!(cursor.is_none(), "filtered listing did not terminate");
+                }
+            }
+        }
+    }
+    #[tokio::test]
+    async fn postgres_account_query_global_ancestor_node_limit_differs_from_page() {
+        use sea_orm::{ActiveModelTrait, ActiveValue::Set};
+
+        let Some(schema) = crate::test_support::PostgresTestSchema::new(
+            "postgres_account_query_global_ancestor_node_limit_differs_from_page",
+        )
+        .await
+        else {
+            return;
+        };
+        let db = &schema.conn;
+        let principal = "did:key:tc4491-ancestor-limit";
+        let ids = seed_issued(db, principal, MAX_ACCOUNT_ANCESTOR_NODES + 1).await;
+        let outside = "did:key:tc4491-outside-ancestor";
+        actor::ActiveModel {
+            id: Set(outside.to_string()),
+        }
+        .insert(db)
+        .await
+        .unwrap();
+        let parent = crate::hash::hash(b"tc4491-outside-ancestor");
+        delegation::ActiveModel {
+            id: Set(parent),
+            delegator: Set(outside.to_string()),
+            delegatee: Set("did:key:tc2132-recipient".to_string()),
+            expiry: Set(None),
+            issued_at: Set(None),
+            not_before: Set(None),
+            facts: Set(None),
+            serialization: Set(parent.as_ref().to_vec()),
+            serialization_format: Set(0),
+            first_seen_at: Default::default(),
+        }
+        .insert(db)
+        .await
+        .unwrap();
+        parent_delegations::ActiveModel {
+            parent: Set(parent),
+            child: Set(ids[0]),
+        }
+        .insert(db)
+        .await
+        .unwrap();
+        let actors = HashSet::from([principal.to_string()]);
+        let query = DelegationQuery {
+            limit: Some(1),
+            ..Default::default()
+        };
+        let now = OffsetDateTime::now_utc();
+        let old = query_account_delegations_reference(db, &actors, &query, now, None)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                &old,
+                AccountDelegationQueryError::Db(DbErr::Custom(message))
+                    if message == "account-ancestor-graph-node-limit-exceeded"
+            ),
+            "{old:?}"
+        );
+        let page = account_delegations_page_with_renewal(db, &actors, &query, now, None)
+            .await
+            .unwrap();
+        assert_eq!(page.items.len(), 1);
+        assert!(page.next_cursor.is_some());
+    }
+
+    #[tokio::test]
+    async fn postgres_account_query_unrelated_overdepth_graph_does_not_fail_page() {
+        use sea_orm::{ActiveModelTrait, ActiveValue::Set};
+
+        let Some(schema) = crate::test_support::PostgresTestSchema::new(
+            "postgres_account_query_unrelated_overdepth_graph_does_not_fail_page",
+        )
+        .await
+        else {
+            return;
+        };
+        let db = &schema.conn;
+        let principal = "did:key:tc4491-unrelated-depth";
+        let ids = seed_issued(db, principal, 10).await;
+        let last = ids
+            .iter()
+            .copied()
+            .max_by_key(|id| id.to_cid(0x55).to_string())
+            .unwrap();
+        let outside = "did:key:tc4491-outside-depth";
+        actor::ActiveModel {
+            id: Set(outside.to_string()),
+        }
+        .insert(db)
+        .await
+        .unwrap();
+        let hidden = (0..=revocation::MAX_CHAIN_TRAVERSAL_NODES)
+            .map(|n| crate::hash::hash(format!("tc4491-hidden-depth-{n}").as_bytes()))
+            .collect::<Vec<_>>();
+        delegation::Entity::insert_many(hidden.iter().map(|id| delegation::ActiveModel {
+            id: Set(*id),
+            delegator: Set(outside.to_string()),
+            delegatee: Set("did:key:tc2132-recipient".to_string()),
+            expiry: Set(None),
+            issued_at: Set(None),
+            not_before: Set(None),
+            facts: Set(None),
+            serialization: Set(id.as_ref().to_vec()),
+            serialization_format: Set(0),
+            first_seen_at: Default::default(),
+        }))
+        .exec(db)
+        .await
+        .unwrap();
+        parent_delegations::Entity::insert_many(
+            std::iter::once((last, hidden[0]))
+                .chain(hidden.windows(2).map(|pair| (pair[0], pair[1])))
+                .map(|(child, parent)| parent_delegations::ActiveModel {
+                    parent: Set(parent),
+                    child: Set(child),
+                }),
+        )
+        .exec(db)
+        .await
+        .unwrap();
+        let actors = HashSet::from([principal.to_string()]);
+        let query = DelegationQuery {
+            limit: Some(1),
+            ..Default::default()
+        };
+        let now = OffsetDateTime::now_utc();
+        let old = query_account_delegations_reference(db, &actors, &query, now, None)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                &old,
+                AccountDelegationQueryError::Db(DbErr::Custom(message))
+                    if message == "account-ancestor-graph-depth-limit-exceeded"
+            ),
+            "{old:?}"
+        );
+        let page = account_delegations_page_with_renewal(db, &actors, &query, now, None)
+            .await
+            .unwrap();
+        assert_eq!(page.items.len(), 1);
+        assert!(page.next_cursor.is_some());
+    }
+
+
 
     #[tokio::test]
     async fn account_query_groups_resources_and_distinguishes_ancestor_revocation() {
