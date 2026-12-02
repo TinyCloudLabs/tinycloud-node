@@ -2861,4 +2861,64 @@ mod tests {
             "the space purge finds the slim read as it finds the full record"
         );
     }
+
+    /// TC-4512: with the database's pool exhausted, a read's audit record still
+    /// commits when the audit drain has its own pool, and does not without it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn postgres_audit_batch_commits_while_the_main_pool_is_exhausted() {
+        use crate::{
+            db::SpaceDatabase, keys::StaticSecret, storage::memory::MemoryStore,
+            test_support::PostgresTestSchema,
+        };
+        use sea_orm::TransactionTrait;
+
+        const TEST: &str = "postgres_audit_batch_commits_while_the_main_pool_is_exhausted";
+        let Some(schema) = PostgresTestSchema::new(TEST).await else {
+            return;
+        };
+        let main = schema_pool(TEST, &schema.conn, 1).await;
+        let db = SpaceDatabase::new(
+            main.clone(),
+            MemoryStore::default(),
+            StaticSecret::new(vec![0; 32]).unwrap(),
+        )
+        .await
+        .unwrap();
+        let held = main.begin().await.unwrap();
+        assert!(
+            tokio::time::timeout(
+                Duration::from_millis(300),
+                main.execute_unprepared("SELECT 1")
+            )
+            .await
+            .is_err(),
+            "the one connection of the main pool is held"
+        );
+
+        // Shared pool: the audit batch cannot get a connection.
+        db.read_audit_pipeline()
+            .set_wait(Duration::from_millis(500));
+        assert_eq!(
+            db.read_audit_pipeline()
+                .enqueue(overlapping_read(1))
+                .await
+                .unwrap_err(),
+            ReadAuditError::Busy
+        );
+
+        // Reserved pool: the same read commits.
+        let db = db.with_read_audit_pool(schema_pool(TEST, &schema.conn, 2).await.into());
+        db.read_audit_pipeline().set_wait(Duration::from_secs(10));
+        db.read_audit_pipeline()
+            .enqueue(overlapping_read(2))
+            .await
+            .unwrap();
+        let (_, invocations, _, _) = audit_rows(&schema.conn).await;
+        assert_eq!(
+            invocations.len(),
+            1,
+            "only the reserved-pool read committed"
+        );
+        held.rollback().await.unwrap();
+    }
 }

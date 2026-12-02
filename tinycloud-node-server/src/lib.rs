@@ -461,6 +461,43 @@ pub async fn connect_database(tinycloud_config: &Config) -> Result<RecoveringCon
     )
 }
 
+/// The reserved pool the read-audit drain commits on (TC-4512), or `None` when
+/// the audit shares the main pool: SQLite and MySQL (their audit batches share
+/// the writer lock, or have no pool recovery hook here) and
+/// `database.read_audit_connections = 0`. It has the main pool's connection
+/// settings, timeouts and recovery hook, and its own, small `max_connections`.
+pub async fn connect_read_audit_pool(
+    tinycloud_config: &Config,
+) -> Result<Option<RecoveringConnection>> {
+    let database = tinycloud_config.storage.database();
+    let connections = tinycloud_config.database.read_audit_connections;
+    if connections == 0
+        || !(database.starts_with("postgres://") || database.starts_with("postgresql://"))
+    {
+        return Ok(None);
+    }
+    let mut connect_opts = ConnectOptions::from(database);
+    connect_opts
+        .max_connections(connections)
+        .idle_timeout(Duration::from_secs(
+            tinycloud_config.database.idle_timeout_secs,
+        ))
+        .max_lifetime(Duration::from_secs(
+            tinycloud_config.database.max_lifetime_secs,
+        ));
+    postgres_pool(
+        connect_opts,
+        tinycloud_config
+            .share_email
+            .postgres_tls
+            .root_cert_path
+            .as_deref(),
+        &tinycloud_config.database,
+    )
+    .await
+    .map(Some)
+}
+
 static POSTGRES_CONNECTIONS_OPENED: AtomicU64 = AtomicU64::new(0);
 
 /// PostgreSQL connections the node's pools have opened in this process.
@@ -1229,6 +1266,10 @@ pub async fn app_with_control(
     // and the fence refuses all space traffic until reconciliation succeeds.
     let tinycloud = match &lifecycle {
         Some((runtime, _)) => tinycloud.with_space_purge_fence(runtime.fence.clone()),
+        None => tinycloud,
+    };
+    let tinycloud = match connect_read_audit_pool(&tinycloud_config).await? {
+        Some(pool) => tinycloud.with_read_audit_pool(pool),
         None => tinycloud,
     };
     let renewer_epoch = tinycloud
@@ -3625,6 +3666,47 @@ mod deletion_ledger_start_line_tests {
         assert_eq!(emitted(&existing), fixture["success_empty"]);
         std::fs::remove_file(&existing_path).unwrap();
         assert_eq!(emitted(&existing), fixture["failure_existing"]);
+    }
+}
+
+#[cfg(test)]
+mod read_audit_pool_tests {
+    use super::*;
+
+    fn config(database: &str, connections: u32) -> Config {
+        let mut config = Config::default();
+        config.storage.database = Some(database.to_string());
+        config.database.read_audit_connections = connections;
+        config
+    }
+
+    /// TC-4512: only PostgreSQL gets a reserved audit pool, and 0 turns it off.
+    #[tokio::test]
+    async fn the_reserved_audit_pool_is_postgres_only_and_sized_by_config() {
+        assert!(connect_read_audit_pool(&config("sqlite::memory:", 2))
+            .await
+            .unwrap()
+            .is_none());
+        const TEST: &str = "the_reserved_audit_pool_is_postgres_only_and_sized_by_config";
+        let Some(url) = crate::test_support::postgres_test_url(TEST) else {
+            return;
+        };
+        assert!(connect_read_audit_pool(&config(&url, 0))
+            .await
+            .unwrap()
+            .is_none());
+        let pool = connect_read_audit_pool(&config(&url, 3))
+            .await
+            .unwrap()
+            .expect("a PostgreSQL URL with connections > 0 gets a pool");
+        assert_eq!(
+            pool.sea_orm_connection()
+                .get_postgres_connection_pool()
+                .options()
+                .get_max_connections(),
+            3
+        );
+        assert!(pool.recovery().is_some(), "the main pool's recovery hook");
     }
 }
 pub mod space_lifecycle;
