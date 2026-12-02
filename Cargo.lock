@@ -9962,7 +9962,7 @@ dependencies = [
 
 [[package]]
 name = "tinycloud-node"
-version = "1.26.25"
+version = "1.26.26"
 dependencies = [
  "aes-gcm",
  "anyhow",
