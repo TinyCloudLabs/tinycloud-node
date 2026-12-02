@@ -2354,6 +2354,13 @@ pub struct DatabaseConfig {
     /// and the `/invoke` deadline, so the typed answer comes first.
     #[serde(default = "default_database_read_audit_wait_ms")]
     pub read_audit_wait_ms: u64,
+    /// PostgreSQL connections reserved for committing read-audit batches
+    /// (TC-4512), a separate pool of this size next to the `max_connections`
+    /// pool, so a saturated main pool cannot time out audit batches. Every
+    /// container then holds `max_connections` + this many. 0 shares the main
+    /// pool. PostgreSQL only; SQLite audit batches share the writer lock.
+    #[serde(default = "default_database_read_audit_connections")]
+    pub read_audit_connections: u32,
 }
 
 fn default_database_max_connections() -> u32 {
@@ -2407,6 +2414,10 @@ fn default_database_read_audit_wait_ms() -> u64 {
     tinycloud_core::DEFAULT_READ_AUDIT_WAIT.as_millis() as u64
 }
 
+fn default_database_read_audit_connections() -> u32 {
+    2
+}
+
 impl Default for DatabaseConfig {
     fn default() -> Self {
         Self {
@@ -2424,6 +2435,7 @@ impl Default for DatabaseConfig {
             tcp_user_timeout_ms: default_database_tcp_user_timeout_ms(),
             retry_window_ms: default_database_retry_window_ms(),
             read_audit_wait_ms: default_database_read_audit_wait_ms(),
+            read_audit_connections: default_database_read_audit_connections(),
         }
     }
 }
@@ -2437,6 +2449,9 @@ impl DatabaseConfig {
     pub fn validate(&self) -> Result<(), &'static str> {
         if self.read_audit_wait_ms == 0 {
             return Err("database.read_audit_wait_ms must be greater than zero");
+        }
+        if self.read_audit_connections > 16 {
+            return Err("database.read_audit_connections must be at most 16");
         }
         if self.idle_in_transaction_timeout_ms != 0
             && u128::from(self.idle_in_transaction_timeout_ms)

@@ -1152,6 +1152,18 @@ impl<C, B, K> SpaceDatabase<C, B, K> {
         self
     }
 
+    /// Commit read-audit batches on `pool` instead of the database's own
+    /// pool (TC-4512). On PostgreSQL the audit drain otherwise takes its
+    /// connections from the pool every request uses, so a saturated pool
+    /// times out audit batches and every waiting read answers 503
+    /// `read_audit`. The replaced pipeline's drain ends when it is dropped
+    /// here; call this before the first request. Not for SQLite, whose audit
+    /// batches share the writer lock with mutations.
+    pub fn with_read_audit_pool(mut self, pool: RecoveringConnection) -> Self {
+        self.read_audit = ReadAuditPipeline::start(pool, self.writer_lock.clone());
+        self
+    }
+
     pub fn space_purge_fence(&self) -> Option<&Arc<crate::space_purge_fence::SpacePurgeFence>> {
         self.space_purge_fence.as_ref()
     }
