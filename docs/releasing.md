@@ -762,7 +762,9 @@ Before any CVM mutation the workflow requires:
   is refused by the version guard);
 - the main compose, with its one node digest replaced by 64 zeros, to hash
   to the reviewed N0 template
-  **`1a6a090e7208f60ebdc7a4ce0137af648733cf8b74940aeae8ba495d935763e1`**
+  **`da61e69bee0cab80d27b85e3f6caf5dad89ba834b6db91290128d396d5b18997`**
+  (raw `2a2853e21ee466f6c111e05cb0fdc55554cb6d67b31c4c960db5413f87bb4cf5` normalized). Before the TC-2518 encryption-network `key_wrap_v2` env line the template was
+  `1a6a090e7208f60ebdc7a4ce0137af648733cf8b74940aeae8ba495d935763e1`
   (raw `c196d21f0aa8feb48c7cfc5e9a2f66751f70ca065a046a5311f99ff15debe59f` normalized). Before the TC-4497 deletion ledger start shape in the Vector config (the sanitizer now accepts the node's real `deletion_ledger_start` fields) the template was
   `86ffe6b3be75877b3a35dee1ab42a073860c370c09536148c0dd9b89b7859ba2`
   (raw `53a78d72e291efa6f588f0e0ef308211ede3a214360671a07b405a637875e7d7` normalized). Before the TC-4464 node health and job health events (`node_health`, `node_job_health`) and the `db_pool_closed_in_transaction` / `db_pool_acquire_slow` pool warning codes in the Vector config the template was
