@@ -2,6 +2,16 @@
 
 ## [Unreleased]
 
+## [1.26.27] - 2026-12-03
+
+Fewer database round trips on every `/invoke` (#784, TC-4527): about 3 of the 14 statements a read sends are gone (14 to 11 in a local single-key run). The purge fence's state check is one statement instead of one read per identity and key, and the admission no longer repeats a fence read before taking its locks. The order of a read against a space purge is unchanged: it is still decided by the fence check made while the admission, owner and space read locks are held, and the read's own probe under the lease still refuses a space fenced after admission.
+
+### Upgrade notes
+
+- **No migration, no flag, no compose change.** The deploy-ready compose template hash stays `1a6a090e7208f60ebdc7a4ce0137af648733cf8b74940aeae8ba495d935763e1`. The rollback guard has no new migration to refuse the previous image (`1.26.26-dstack`).
+- Dispatch with an explicit `-f sql_identity_fence=false` (production); `unset` is refused.
+- Connections are unchanged: main pool plus the reserved audit pool (22 per container, 44 while two overlap).
+
 ## [1.26.26] - 2026-12-02
 
 Read audit on its own PostgreSQL connections (#782, TC-4512) and the node's `deletion_ledger_start` log line shipped for real (#779, TC-4497), plus a docs-only change (#778). The deploy-ready compose template hash is `1a6a090e7208f60ebdc7a4ce0137af648733cf8b74940aeae8ba495d935763e1` (was `86ffe6b3be75877b3a35dee1ab42a073860c370c09536148c0dd9b89b7859ba2`).
