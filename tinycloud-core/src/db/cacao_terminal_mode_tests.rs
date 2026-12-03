@@ -2735,3 +2735,77 @@ async fn backfill_wrong_or_missing_key_leaves_encrypted_rows_unmarked_refused_an
     assert!(steady.completed);
     assert_eq!(steady.scanned, 0);
 }
+
+/// TC-4527: a read whose purge fence lands after the request was admitted
+/// (its lease is held) and before the read's own probe runs is refused as a
+/// missing space. The route's admission no longer repeats its fence read
+/// before the locks, so this probe under the lease is the check that decides
+/// a fence that lands between admission and the read.
+#[tokio::test]
+async fn a_read_on_a_space_fenced_after_admission_is_refused() {
+    use sea_orm::TransactionTrait;
+    let f = Fixture::new(None).await;
+    let seeder = JWK::generate_ed25519().unwrap();
+    f.seed_kv_value(&seeder, b"secret-bytes").await;
+    let app_key = JWK::generate_ed25519().unwrap();
+    let (app_did, _) = verification_method(&app_key);
+    let (token, cid, _) = signed_cacao_token(
+        &f.wallet,
+        &app_did,
+        &[(&f.kv_res, "tinycloud.kv/get")],
+        &[],
+        None,
+        "fenceafteradmit",
+    );
+    must_ok(f.db.delegate(parse_delegation(&token)).await);
+
+    let keys = std::sync::Arc::new(
+        crate::space_purge_ledger::LedgerKeys::new(
+            "test".into(),
+            BTreeMap::from([("test".into(), vec![7; 32])]),
+        )
+        .unwrap(),
+    );
+    let fence = std::sync::Arc::new(crate::space_purge_fence::SpacePurgeFence::new(keys.clone()));
+    fence.set_serving_ready(true);
+    let db = f.db.clone().with_space_purge_fence(fence.clone());
+    let lease = fence
+        .admit_many(&db.conn, std::slice::from_ref(&f.space))
+        .await
+        .unwrap();
+
+    let read = || async {
+        let invocation = signed_invocation(&app_key, &[(&f.kv_res, "tinycloud.kv/get")], &[cid]);
+        let admitted = AdmittedInvocation::admit(invocation, 300).await.unwrap();
+        db.invoke_read_admitted::<MemoryStaging>(
+            &admitted,
+            HashMap::new(),
+            KvInvokeOptions::default(),
+        )
+        .await
+        .map(|_| ())
+    };
+    must_ok(read().await.map_err(|error| error.to_string()));
+
+    let tx = db.conn.begin().await.unwrap();
+    fence
+        .fence_hmac(
+            &tx,
+            "space",
+            "test",
+            &keys
+                .target_hmac("test", "space", &f.space.to_string())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+
+    let refused = read().await;
+    assert!(
+        matches!(refused, Err(TxStoreError::Tx(TxError::SpaceNotFound))),
+        "a read after the fence landed must be refused: {:?}",
+        refused.map_err(|error| error.to_string())
+    );
+    drop(lease);
+}
