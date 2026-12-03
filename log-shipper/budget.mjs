@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
-import { NODE_HEALTH_EVENT, NODE_HEALTH_COUNTERS, NODE_JOB_EVENT, NODE_JOB_COUNTERS } from './health.mjs';
+import { NODE_HEALTH_EVENT, NODE_HEALTH_COUNTERS, NODE_JOB_EVENT, NODE_JOB_COUNTERS, NODE_HOST_EVENT, NODE_HOST_COUNTERS } from './health.mjs';
 
 const schema = JSON.parse(readFileSync(new URL('./fields.json', import.meta.url), 'utf8')).services['tinycloud-node'];
 const longest = values => values.reduce((chosen, value) => Buffer.byteLength(value) > Buffer.byteLength(chosen) ? value : chosen, '');
@@ -109,6 +109,11 @@ export const representativeEvents = Object.freeze({
     level: 'info', ts: common.ts, event: NODE_JOB_EVENT, svc: 'api', job: longest(schema.fields.job.values),
     ...Object.fromEntries(NODE_JOB_COUNTERS.map(name => [name, schema.fields[name].max])),
   }),
+  // TC-4519: the once-a-minute host CPU and run-queue line, at its widest.
+  nodeHostHealth: Object.freeze({
+    level: 'info', ts: common.ts, event: NODE_HOST_EVENT, svc: 'api',
+    ...Object.fromEntries(NODE_HOST_COUNTERS.map(name => [name, schema.fields[name].max])),
+  }),
   gate: Object.freeze({ level: 'warn', ts: common.ts, event: 'logship_gate_summary_total', svc: 'logship', reason: longest(schema.fields.reason.values), count: schema.fields.count.max }),
 });
 
@@ -153,8 +158,8 @@ export function calculateBudget({
   const headroomEventsPerMinute = schema.fields.store.values.length / 5;
   const headroomBytes30Days = headroomEventsPerMinute * eventBytes.storageHeadroom * MINUTES_30_DAYS;
   // TC-4464: also fixed, one node health line and at most one line per background job each minute; reported on its own.
-  const healthEventsPerMinute = 1 + schema.fields.job.values.length;
-  const healthBytes30Days = (eventBytes.nodeHealth + schema.fields.job.values.length * eventBytes.nodeJobHealth) * MINUTES_30_DAYS;
+  const healthEventsPerMinute = 2 + schema.fields.job.values.length;
+  const healthBytes30Days = (eventBytes.nodeHealth + eventBytes.nodeHostHealth + schema.fields.job.values.length * eventBytes.nodeJobHealth) * MINUTES_30_DAYS;
   const sustainableRequestsPerMinute = allocationBytes / (requestPairBytes * MINUTES_30_DAYS);
   const cappedClasses = Object.fromEntries(Object.entries(CAPPED_CLASSES).map(([name, { capPerMinute, representative }]) => [name, {
     capPerMinute, eventBytes: eventBytes[representative], bytes30Days: capPerMinute * eventBytes[representative] * MINUTES_30_DAYS,

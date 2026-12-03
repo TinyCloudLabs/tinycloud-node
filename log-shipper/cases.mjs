@@ -2,7 +2,7 @@
 import { readFileSync } from 'node:fs';
 import { CAPPED_CLASSES } from './budget.mjs';
 import { LEDGER_EVENTS, LEDGER_ERROR_KINDS, LEDGER_TARGETS, LEDGER_START_EVENT, LEDGER_START_TARGET, LEDGER_START_MESSAGE, LEDGER_START_FAILED_MESSAGE, LEDGER_START_FILES } from './ledger.mjs';
-import { NODE_HEALTH_TARGET, NODE_HEALTH_EVENT, NODE_HEALTH_MESSAGE, NODE_HEALTH_COUNTERS, NODE_JOB_EVENT, NODE_JOB_MESSAGE, NODE_JOB_COUNTERS } from './health.mjs';
+import { NODE_HEALTH_TARGET, NODE_HEALTH_EVENT, NODE_HEALTH_MESSAGE, NODE_HEALTH_COUNTERS, NODE_JOB_EVENT, NODE_JOB_MESSAGE, NODE_JOB_COUNTERS, NODE_HOST_EVENT, NODE_HOST_MESSAGE, NODE_HOST_COUNTERS } from './health.mjs';
 export const canary = 'TC959_SYNTHETIC_Bearer_eyJhbGciOiJub25lIn0.email@example.test.did:pkh:0xdeadbeef';
 export const timestamp = '2026-10-16T12:00:00.000Z';
 export const nodeRequest = (fields = {}) => ({ timestamp, level: 'INFO', target: 'tinycloud::request', fields: { message: 'request', method: 'POST', route: '/invoke', status: 200, latency_us: 1234, ...fields } });
@@ -80,6 +80,10 @@ const healthCounts = Object.fromEntries(NODE_HEALTH_COUNTERS.map((name, index) =
 export const nodeHealth = (fields = {}, extra = {}) => ({ timestamp, level: 'INFO', target: NODE_HEALTH_TARGET, ...extra, fields: { message: NODE_HEALTH_MESSAGE, ...healthCounts, ...fields } });
 const jobCounts = { runs: 1, failures: 1, last_ms: 840, max_ms: 1200, running_ms: 0 };
 export const nodeJobHealth = (fields = {}, extra = {}) => ({ timestamp, level: 'INFO', target: NODE_HEALTH_TARGET, ...extra, fields: { message: NODE_JOB_MESSAGE, job: 'kv_orphans', ...jobCounts, ...fields } });
+// TC-4519: the host CPU split and run-queue line, a third kind of health line with its own message and counters.
+const hostCounts = Object.fromEntries(NODE_HOST_COUNTERS.map((name, index) => [name, 100 * index + 3]));
+export const nodeHostHealth = (fields = {}, extra = {}) => ({ timestamp, level: 'INFO', target: NODE_HEALTH_TARGET, ...extra, fields: { message: NODE_HOST_MESSAGE, ...hostCounts, ...fields } });
+const hostShipped = ['event', 'level', 'svc', 'ts', ...NODE_HOST_COUNTERS].sort();
 const healthShipped = ['event', 'level', 'svc', 'ts', ...NODE_HEALTH_COUNTERS].sort();
 const jobShipped = ['event', 'job', 'level', 'svc', 'ts', ...NODE_JOB_COUNTERS].sort();
 const healthValues = counts => Object.entries(counts).map(([key, value]) => `.${key} == ${value}`).join(' && ');
@@ -328,6 +332,16 @@ export const vectorTests = [
     ['a negative counter', { runs: -1 }], ['a string counter', { failures: '0' }], ['a fractional counter', { last_ms: 1.5 }], ['an oversized counter', { max_ms: 9007199254740992 }], ['a missing counter', { running_ms: undefined }],
     ['an extra field', { error: canary }], ['an unlisted message', { message: canary }], ['the node message with the job counters', { message: NODE_HEALTH_MESSAGE }],
   ].map(([label, fields]) => rejectFor(`${NODE_JOB_EVENT} with ${label} is dropped`, envelope(nodeJobHealth(fields)), 'invalid_fields')),
+  check(`${NODE_HOST_EVENT} ships exactly its integer counters as an individual info event`, envelope(nodeHostHealth()), `.event == "${NODE_HOST_EVENT}" && .svc == "api" && .level == "info" && ${healthValues(hostCounts)} && ${keysAre(hostShipped)}`),
+  check(`${NODE_HEALTH_EVENT} still ships under this config with only its own counters`, envelope(nodeHealth()), `.event == "${NODE_HEALTH_EVENT}" && !exists(.host_cpus) && ${keysAre(healthShipped)}`),
+  ...[
+    ['a negative counter', { host_procs_blocked: -1 }], ['a string counter', { proc_threads: '12' }], ['a fractional counter', { host_cpu_idle_permille: 0.5 }],
+    ['an oversized counter', { host_procs_running: 9007199254740992 }], ['a null counter', { host_cpus: null }], ['a missing counter', { proc_threads: undefined }],
+    ['an extra path field', { path: '/proc/stat' }], ['an extra free-text field', { error: canary }], ['an extra DID field', { did: canary }],
+    ['an unlisted message', { message: canary }], ['a missing message', { message: undefined }], ['the node message with the host counters', { message: NODE_HEALTH_MESSAGE }],
+  ].map(([label, fields]) => rejectFor(`${NODE_HOST_EVENT} with ${label} is dropped`, envelope(nodeHostHealth(fields)), 'invalid_fields')),
+  rejectFor(`${NODE_HEALTH_EVENT} with the host counters is dropped`, envelope(nodeHealth(hostCounts)), 'invalid_fields'),
+  check(`${NODE_HOST_EVENT} at error level is a plain unclassified error`, envelope(nodeHostHealth({}, { level: 'ERROR' })), `.event == "node_error" && .event_code == "unclassified" && .event_count == 1 && !exists(.host_cpus) && ${keysAre(unclassifiedKeys)}`),
   ...[
     ['tinycloud::request', 'invalid_fields'], ['tinycloud::disk_headroom', 'invalid_fields'], ['tinycloud::node_health_x', 'filtered_level'], ['tinycloud::node_health::sub', 'filtered_level'],
     ['tinycloud', 'filtered_level'], ['tinycloud_core::db_pool', 'filtered_level'], ['dependency', 'unknown_target'],
@@ -484,6 +498,12 @@ export function requestProfileTests(profile) {
       inputs: [{ insert_at: 'logship_gate', type: 'log', log_fields: logFields(envelope(nodeJobHealth({ job: 'retention' }))) }],
       no_outputs_from: ['event_route.diagnostic', 'event_route.request', 'event_route.storage_headroom', 'event_route.deletion_ledger_start', ...capNames.map(name => `event_route.${name}`)],
       outputs: [{ extract_from: 'event_route.node_health', expected_event_count: 1, conditions: [{ type: 'vrl', source: `assert!(.event == "${NODE_JOB_EVENT}" && .job == "retention" && ${healthValues(jobCounts)})\nassert!(${keysAre(jobShipped)})\nassert!(${safe})` }] }],
+    },
+    {
+      name: `${profile}: ${NODE_HOST_EVENT} reaches the sink with exactly its counters`,
+      inputs: [{ insert_at: 'logship_gate', type: 'log', log_fields: logFields(envelope(nodeHostHealth())) }],
+      no_outputs_from: ['event_route.diagnostic', 'event_route.request', 'event_route.storage_headroom', 'event_route.deletion_ledger_start', ...capNames.map(name => `event_route.${name}`)],
+      outputs: [{ extract_from: 'event_route.node_health', expected_event_count: 1, conditions: [{ type: 'vrl', source: `assert!(.event == "${NODE_HOST_EVENT}" && ${healthValues(hostCounts)})\nassert!(${keysAre(hostShipped)})\nassert!(${safe})` }] }],
     },
     {
       name: `${profile}: ${NODE_HEALTH_EVENT} with a free-text field never reaches the sink route`,
