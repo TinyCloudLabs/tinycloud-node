@@ -62,6 +62,13 @@ const dbAccounting = {
   pool_wait_ms: 0.0000010000000000000002, query_time_ms: 0.0000010000000000000002,
   query_count: schema.fields.query_count.max,
 };
+// Worst-valid statement timing (TC-4519): the in-process lock wait, the slowest statement's time and its longest verb
+// and table labels. Only node_request lines with status below 400 carry them (the request allocation); the capped 5xx
+// class stays as sized, because its 600 MB reserve has under 4 MB of headroom.
+const stmtTiming = {
+  lock_wait_ms: 0.0000010000000000000002, slowest_stmt_ms: 0.0000010000000000000002,
+  slowest_stmt_op: longest(schema.fields.slowest_stmt_op.values), slowest_stmt_table: longest(schema.fields.slowest_stmt_table.values),
+};
 const request = {
   method: longest(schema.fields.method.values), route: longest(schema.fields.route.values),
   status: schema.fields.status.max,
@@ -82,7 +89,7 @@ const request = {
  * upper bound or a fixed event-size guard. Actual ingestion/billing can differ.
  */
 export const representativeEvents = Object.freeze({
-  node: Object.freeze({ ...common, event: 'node_request', svc: 'api', ...request, status: 399, latency_us: schema.fields.latency_us.max, ...correlation, ...dbAccounting }),
+  node: Object.freeze({ ...common, event: 'node_request', svc: 'api', ...request, status: 399, latency_us: schema.fields.latency_us.max, ...correlation, ...dbAccounting, ...stmtTiming }),
   nodeCapped: Object.freeze({ ...common, event: 'node_request', svc: 'api', ...request, latency_us: schema.fields.latency_us.max, ...correlation }),
   nodeCapped5xx: Object.freeze({ ...common, event: 'node_request', svc: 'api', ...request, latency_us: schema.fields.latency_us.max, ...correlation, ...dbAccounting, error_code: longest(schema.fields.error_code.values) }),
   ingress: Object.freeze({ ...common, event: 'ingress_request', svc: 'ingress', ...request, request_time_seconds: 0.0000010000000000000002 }),

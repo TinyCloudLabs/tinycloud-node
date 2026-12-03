@@ -27,6 +27,8 @@ test('request representatives use the schema longest route and method; only node
   assert.ok(representativeEvents.ingress.request_time_seconds >= 0 && representativeEvents.ingress.request_time_seconds <= 86400);
 });
 
+const NEW_STMT_KEYS = ['lock_wait_ms', 'slowest_stmt_ms', 'slowest_stmt_op', 'slowest_stmt_table'];
+
 // test-ruling: TC-3739 log-shipper/budget.test.mjs new test only (2026-11-22)
 test('DB accounting sizes only the status < 400 node line; the capped node line is the same record without it', () => {
   const dbKeys = ['pool_wait_ms', 'query_time_ms', 'query_count'];
@@ -39,7 +41,11 @@ test('DB accounting sizes only the status < 400 node line; the capped node line 
     assert.ok(node[key] >= field.min && node[key] <= field.max);
   }
   assert.equal(node.query_count, nodeSchema.fields.query_count.max);
-  const strip = ({ status, pool_wait_ms, query_time_ms, query_count, ...rest }) => rest;
+  // test-ruling: TC-4519 (Naomi 20:17Z) - the representative node line carries the four statement-timing fields at their longest values; size recomputed from it
+  for (const key of NEW_STMT_KEYS) assert.equal(Object.hasOwn(node, key), true);
+  assert.equal(node.slowest_stmt_table, nodeSchema.fields.slowest_stmt_table.values.reduce((a, b) => (b.length > a.length ? b : a)));
+  assert.equal(serializedEventBytes(node, 'ndjson'), 721);
+  const strip = ({ status, pool_wait_ms, query_time_ms, query_count, lock_wait_ms, slowest_stmt_ms, slowest_stmt_op, slowest_stmt_table, ...rest }) => rest;
   assert.deepEqual(strip(node), strip(nodeCapped));
   assert.ok(serializedEventBytes(node) > serializedEventBytes(nodeCapped));
 });
@@ -55,7 +61,9 @@ test('the capped 5xx node line carries the DB accounting at the schema bounds; t
     assert.equal(Object.hasOwn(nodeCapped, key), false);
   }
   assert.ok(nodeCapped5xx.status >= 500);
-  assert.ok(serializedEventBytes(nodeCapped5xx) > serializedEventBytes(node));
+  for (const key of NEW_STMT_KEYS) assert.equal(Object.hasOwn(nodeCapped5xx, key), false);
+  const cappedBytes = CAPPED_CLASSES.node_request_5xx.capPerMinute * serializedEventBytes(nodeCapped5xx) * MINUTES_30_DAYS;
+  assert.ok(cappedBytes <= CAPPED_ALLOCATION_BYTES);
 });
 
 test('exact serialized bytes account for newlines or singleton JSON array overhead', () => {

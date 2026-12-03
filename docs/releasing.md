@@ -762,7 +762,9 @@ Before any CVM mutation the workflow requires:
   is refused by the version guard);
 - the main compose, with its one node digest replaced by 64 zeros, to hash
   to the reviewed N0 template
-  **`146ee91f4cdfe48dd8b116de83c45936849d05dbbda24b0ad972e11651f76a71`**
+  **`2236265d1abc8d20fc3c5f891c4fd53ffaeaf71fd88aecaf9f21e25f0278b586`**
+  (raw `50fbb7eddbc85fa612fd19b8b97ec6b90ce09f7041dbbeb05017258c1e30d8ab` normalized). Before the TC-4519 node_request statement timing fields in the Vector config (the sanitizer now admits `lock_wait_ms`, `slowest_stmt_ms`, `slowest_stmt_op` and `slowest_stmt_table` on status below 400) the template was
+  `146ee91f4cdfe48dd8b116de83c45936849d05dbbda24b0ad972e11651f76a71`
   (raw `643f972c604dd377b0485661fd55778d423a47a97af57e7d5c03fd05208f40d1` normalized). Before the TC-4519 node host health line in the Vector config (the sanitizer now admits `node host health`) the template was
   `1a6a090e7208f60ebdc7a4ce0137af648733cf8b74940aeae8ba495d935763e1`
   (raw `c196d21f0aa8feb48c7cfc5e9a2f66751f70ca065a046a5311f99ff15debe59f` normalized). Before the TC-4497 deletion ledger start shape in the Vector config (the sanitizer now accepts the node's real `deletion_ledger_start` fields) the template was

@@ -202,6 +202,26 @@ if label == "tinycloud-node" {
         if query_count >= 0 && query_count <= 9007199254740991 { out.query_count = query_count }
       }
     }
+    # TC-4519: where a slow request's time went beyond the pool and query totals, on status below 400 only (the capped
+    # 5xx class has no byte headroom for it). The wait on in-process locks and the slowest single statement (its time,
+    # and a closed verb and table label the node picked from fixed lists; never SQL text). Plain bounded numbers or
+    # exact members of the declared sets; anything else is dropped (the event still ships).
+    if status < 400 {
+      lock_wait = f.lock_wait_ms
+      if is_float(lock_wait) || is_integer(lock_wait) {
+        lock_wait = to_float!(lock_wait)
+        if lock_wait >= 0.0 && lock_wait <= 86400000.0 { out.lock_wait_ms = lock_wait }
+      }
+      slowest_ms = f.slowest_stmt_ms
+      if is_float(slowest_ms) || is_integer(slowest_ms) {
+        slowest_ms = to_float!(slowest_ms)
+        if slowest_ms >= 0.0 && slowest_ms <= 86400000.0 { out.slowest_stmt_ms = slowest_ms }
+      }
+      stmt_op = string(f.slowest_stmt_op) ?? ""
+      if includes(__STMT_OPS__, stmt_op) { out.slowest_stmt_op = stmt_op }
+      stmt_table = string(f.slowest_stmt_table) ?? ""
+      if includes(__STMT_TABLES__, stmt_table) { out.slowest_stmt_table = stmt_table }
+    }
   } else if is_object(db_event) {
     out = db_event
   } else if is_object(headroom) {
