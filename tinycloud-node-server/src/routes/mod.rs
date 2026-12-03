@@ -2147,7 +2147,10 @@ async fn prepare_space_purge_leases(
             live.push(space.clone());
         }
     }
-    match fence.admit_many(tinycloud.connection(), &live).await {
+    // TC-4527: the probe above is the fail-fast fence read, so admission does
+    // not repeat it (`admit_many` would); the fence check under the locks,
+    // which orders this request against a purge, still runs.
+    match fence.admit_unfenced(tinycloud.connection(), &live).await {
         Ok(operations) => {
             for operation in operations {
                 leases.hold_space(operation);
