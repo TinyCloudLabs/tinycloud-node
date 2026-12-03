@@ -163,7 +163,12 @@ fn check_event(event: &Value, route: &str, status: u16) {
     assert_eq!(event["route"], route);
     assert_eq!(event["status"], status);
     assert!(event["latency_us"].as_u64().is_some());
-    for field in ["pool_wait_ms", "query_time_ms", "lock_wait_ms"] {
+    for field in [
+        "pool_wait_ms",
+        "query_time_ms",
+        "lock_wait_ms",
+        "sql_queue_ms",
+    ] {
         let number = event[field]
             .as_f64()
             .unwrap_or_else(|| panic!("missing numeric {field}: {event}"));
@@ -185,6 +190,7 @@ fn check_event(event: &Value, route: &str, status: u16) {
         "query_time_ms",
         "query_count",
         "lock_wait_ms",
+        "sql_queue_ms",
         "slowest_stmt_ms",
         "slowest_stmt_op",
         "slowest_stmt_table",

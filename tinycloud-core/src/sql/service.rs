@@ -661,6 +661,7 @@ impl SqlService {
         db_name: &str,
     ) -> Result<OwnedMutexGuard<()>, SqlError> {
         let lock = self.operation_lock(space, db_name).await;
+        let _queue = sqlx_core::request_telemetry::SqlQueueTimer::new();
         self.bounded(
             (space, db_name),
             || SqlBusyStage::LockWait,
@@ -958,6 +959,7 @@ impl SqlService {
             PHASE_LOADING => SqlBusyStage::ArtifactTransfer,
             _ => SqlBusyStage::Hydration,
         };
+        let _queue = sqlx_core::request_telemetry::SqlQueueTimer::new();
         let ended = self
             .bounded((space, db_name), stage, self.bounds.hydration_wait, async {
                 outcome
@@ -5349,6 +5351,34 @@ mod tests {
             .unwrap();
         drop(held);
         assert_eq!(rows(read(&service, &space).await.unwrap()), 1);
+    }
+
+    #[tokio::test]
+    async fn a_request_queued_on_the_operation_lock_records_sql_queue_time_only() {
+        use std::time::Duration;
+
+        let (repo, space) = seeded("sql-queue-telemetry").await;
+        let cache = TempDir::new().unwrap();
+        let service = SqlService::new(cache.path().to_string_lossy().into_owned(), u64::MAX, repo);
+        read(&service, &space).await.unwrap();
+        let held = service.operation_lock(&space, "a").await.lock_owned().await;
+
+        let metrics = std::sync::Arc::new(sqlx_core::request_telemetry::Metrics::default());
+        let waiter = {
+            let service = service.clone();
+            let space = space.clone();
+            let metrics = std::sync::Arc::clone(&metrics);
+            tokio::spawn(sqlx_core::request_telemetry::scope(metrics, async move {
+                read(&service, &space).await
+            }))
+        };
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        drop(held);
+        waiter.await.unwrap().unwrap();
+
+        let snapshot = metrics.snapshot();
+        assert!(snapshot.sql_queue_ns >= Duration::from_millis(40).as_nanos() as u64);
+        assert_eq!(snapshot.lock_wait_ns, 0);
     }
 
     #[tokio::test]

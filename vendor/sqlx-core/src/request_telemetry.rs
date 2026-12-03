@@ -219,6 +219,7 @@ pub struct Metrics {
     query_time_ns: AtomicU64,
     query_count: AtomicU64,
     lock_wait_ns: AtomicU64,
+    sql_queue_ns: AtomicU64,
     slowest_statement: AtomicU64,
 }
 
@@ -233,6 +234,8 @@ pub struct Snapshot {
     pub query_count: u64,
     /// Time awaiting in-process request locks (not holding them).
     pub lock_wait_ns: u64,
+    /// Time awaiting a SQL database's operation lock or joined hydration.
+    pub sql_queue_ns: u64,
     /// The slowest statement's elapsed nanoseconds, bounded at 24 hours.
     pub slowest_stmt_ns: Option<u64>,
     /// Closed operation label of that same statement.
@@ -252,6 +255,8 @@ impl Metrics {
             .fetch_add(snapshot.query_count, Ordering::Relaxed);
         self.lock_wait_ns
             .fetch_add(snapshot.lock_wait_ns, Ordering::Relaxed);
+        self.sql_queue_ns
+            .fetch_add(snapshot.sql_queue_ns, Ordering::Relaxed);
         if let (Some(ns), Some(op), Some(table)) = (
             snapshot.slowest_stmt_ns,
             snapshot.slowest_stmt_op,
@@ -288,6 +293,12 @@ impl Metrics {
             .fetch_add(nanos(elapsed), Ordering::Relaxed);
     }
 
+    /// Add one wait in a SQL database's operation-lock or hydration queue.
+    pub fn record_sql_queue(&self, elapsed: Duration) {
+        self.sql_queue_ns
+            .fetch_add(nanos(elapsed), Ordering::Relaxed);
+    }
+
     /// Read the current counters; completed worker commands publish before reply.
     pub fn snapshot(&self) -> Snapshot {
         let packed = self.slowest_statement.load(Ordering::Relaxed);
@@ -296,6 +307,7 @@ impl Metrics {
             query_time_ns: self.query_time_ns.load(Ordering::Relaxed),
             query_count: self.query_count.load(Ordering::Relaxed),
             lock_wait_ns: self.lock_wait_ns.load(Ordering::Relaxed),
+            sql_queue_ns: self.sql_queue_ns.load(Ordering::Relaxed),
             slowest_stmt_ns: (packed != 0).then_some(packed >> STATEMENT_LABEL_BITS),
             slowest_stmt_op: (packed != 0).then(|| STATEMENT_OPS[((packed >> 8) & 0xF) as usize]),
             slowest_stmt_table: (packed != 0).then(|| STATEMENT_TABLES[(packed & 0xFF) as usize]),
@@ -459,6 +471,36 @@ impl Drop for LockTimer {
     fn drop(&mut self) {
         if let Some((metrics, started)) = &self.captured {
             metrics.record_lock_wait(started.elapsed());
+        }
+    }
+}
+
+/// Cancellation-safe timer for a request's wait in a SQL database's queue:
+/// the per-database operation lock and the joined hydration. Kept apart from
+/// [`LockTimer`] so a slow request names which queue it sat on.
+pub struct SqlQueueTimer {
+    captured: Option<(Arc<Metrics>, Instant)>,
+}
+
+impl SqlQueueTimer {
+    /// Start measuring only when a request scope is active.
+    pub fn new() -> Self {
+        Self {
+            captured: current().map(|metrics| (metrics, Instant::now())),
+        }
+    }
+}
+
+impl Default for SqlQueueTimer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for SqlQueueTimer {
+    fn drop(&mut self) {
+        if let Some((metrics, started)) = &self.captured {
+            metrics.record_sql_queue(started.elapsed());
         }
     }
 }
