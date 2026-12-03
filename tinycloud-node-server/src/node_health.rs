@@ -6,6 +6,11 @@
 //! requests in flight, the main database pool, and each background job's
 //! passes. The log sidecar ships exactly these fields (log-shipper/health.mjs)
 //! and drops the line if any differs.
+//!
+//! TC-4519: a third line, `node host health`, reports the guest's CPU split
+//! (user, system, iowait, steal, idle), run queue and this process's thread
+//! count from `/proc`, so a stall can be told apart as host CPU starvation,
+//! disk wait or steal. It is its own line so the two above keep their fields.
 
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -345,12 +350,95 @@ fn read_runtime() -> RuntimeReading {
     }
 }
 
+/// The guest's CPU time and run queue (TC-4519): the aggregate `cpu` line of
+/// `/proc/stat` in clock ticks since boot, the number of `cpuN` lines, and
+/// the `procs_running` / `procs_blocked` counts now (the reader itself is one
+/// of the running). A slow node with low process CPU but a long run queue,
+/// iowait or steal is starved by the host, not slow in its own code.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct HostStat {
+    cpus: u64,
+    /// `user` + `nice`.
+    user: u64,
+    /// `system` + `irq` + `softirq`.
+    system: u64,
+    idle: u64,
+    iowait: u64,
+    steal: u64,
+    running: u64,
+    blocked: u64,
+}
+
+/// Parse `/proc/stat`. `guest` and `guest_nice` are already inside `user` and
+/// `nice`, so they are not added again. `None` when the aggregate line is
+/// missing or any number on a line it reads is malformed.
+fn parse_proc_stat(text: &str) -> Option<HostStat> {
+    let mut stat = HostStat::default();
+    let mut aggregate = false;
+    for line in text.lines() {
+        let mut parts = line.split_ascii_whitespace();
+        let Some(name) = parts.next() else {
+            continue;
+        };
+        match name {
+            "cpu" => {
+                let ticks: Vec<u64> = parts.map(|part| part.parse().ok()).collect::<Option<_>>()?;
+                if ticks.len() < 4 {
+                    return None;
+                }
+                let tick = |index: usize| ticks.get(index).copied().unwrap_or(0);
+                stat.user = tick(0).saturating_add(tick(1));
+                stat.system = tick(2).saturating_add(tick(5)).saturating_add(tick(6));
+                stat.idle = tick(3);
+                stat.iowait = tick(4);
+                stat.steal = tick(7);
+                aggregate = true;
+            }
+            "procs_running" => stat.running = parts.next()?.parse().ok()?,
+            "procs_blocked" => stat.blocked = parts.next()?.parse().ok()?,
+            _ => {
+                if name.strip_prefix("cpu").is_some_and(|rest| {
+                    !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit())
+                }) {
+                    stat.cpus += 1;
+                }
+            }
+        }
+    }
+    aggregate.then_some(stat)
+}
+
+fn read_host() -> Option<HostStat> {
+    parse_proc_stat(&std::fs::read_to_string("/proc/stat").ok()?)
+}
+
+/// `Threads:` of `/proc/self/status`: every OS thread of this process, which
+/// includes the tokio blocking pool and any DuckDB threads.
+fn parse_threads(status: &str) -> Option<u64> {
+    status
+        .lines()
+        .find_map(|line| line.strip_prefix("Threads:")?.trim().parse().ok())
+}
+
+fn proc_threads() -> u64 {
+    std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|status| parse_threads(&status))
+        .unwrap_or(0)
+}
+
+/// Per mille of `total`, rounded down: five shares may sum to 995..=1000.
+fn permille(part: u64, total: u64) -> u64 {
+    part.saturating_mul(1000).checked_div(total).unwrap_or(0)
+}
+
 /// The previous report's cumulative readings, so each line carries deltas.
 pub(crate) struct Sampler {
     at: Instant,
     cpu: Option<(Duration, Duration)>,
     busy: Duration,
     pool: PoolReading,
+    host: Option<HostStat>,
 }
 
 impl Sampler {
@@ -362,6 +450,7 @@ impl Sampler {
             cpu: cpu_times(),
             busy: read_runtime().busy,
             pool,
+            host: read_host(),
         }
     }
 
@@ -378,6 +467,7 @@ impl Sampler {
         };
         let runtime = read_runtime();
         let pool = read_pool(conn);
+        let host = read_host();
         let (in_flight, in_flight_max) = IN_FLIGHT.take();
         let last = std::mem::replace(
             self,
@@ -386,6 +476,7 @@ impl Sampler {
                 cpu,
                 busy: runtime.busy,
                 pool,
+                host,
             },
         );
         // A counter below its baseline means the pool was rebuilt: count from 0.
@@ -416,6 +507,14 @@ impl Sampler {
             pool_wait_max_ms = millis(pool.wait_max),
             "node health"
         );
+        if let (Some(before), Some(after)) = (last.host, host) {
+            log_host(
+                &before,
+                &after,
+                now.saturating_duration_since(last.at),
+                proc_threads(),
+            );
+        }
         for job in Job::ALL {
             if let Some(sample) = JOBS[job as usize].take(now) {
                 log_job(job, &sample);
@@ -434,6 +533,32 @@ fn log_job(job: Job, sample: &JobSample) {
         max_ms = sample.max_ms,
         running_ms = sample.running_ms,
         "node job health"
+    );
+}
+
+/// TC-4519: one `node host health` line: how the guest's CPU time split over
+/// the interval and how many threads were runnable or blocked. Counts only.
+fn log_host(before: &HostStat, after: &HostStat, interval: Duration, threads: u64) {
+    let tick = |now: u64, then: u64| now.saturating_sub(then);
+    let user = tick(after.user, before.user);
+    let system = tick(after.system, before.system);
+    let idle = tick(after.idle, before.idle);
+    let iowait = tick(after.iowait, before.iowait);
+    let steal = tick(after.steal, before.steal);
+    let total = user + system + idle + iowait + steal;
+    ::tracing::info!(
+        target: NODE_HEALTH_TARGET,
+        interval_ms = millis(interval),
+        host_cpus = after.cpus,
+        host_cpu_user_permille = permille(user, total),
+        host_cpu_system_permille = permille(system, total),
+        host_cpu_iowait_permille = permille(iowait, total),
+        host_cpu_steal_permille = permille(steal, total),
+        host_cpu_idle_permille = permille(idle, total),
+        host_procs_running = after.running,
+        host_procs_blocked = after.blocked,
+        proc_threads = threads,
+        "node host health"
     );
 }
 
@@ -629,5 +754,115 @@ mod tests {
         drop(second);
         assert_eq!(COUNTER.take(), (0, 1));
         assert_eq!(COUNTER.take(), (0, 0));
+    }
+
+    const PROC_STAT: &str = "cpu  100 10 50 800 20 5 15 10 7 3\n\
+        cpu0 50 5 25 400 10 2 8 5 0 0\n\
+        cpu1 50 5 25 400 10 3 7 5 7 3\n\
+        intr 1 2 3\n\
+        procs_running 4\n\
+        procs_blocked 2\n";
+
+    /// `guest` is not counted twice; `nice` joins user and irq/softirq join
+    /// system; the per-CPU lines are counted, not summed; a kernel without
+    /// the newer columns reads them as 0; a malformed number or a missing
+    /// aggregate line reads nothing rather than a wrong split.
+    #[test]
+    fn proc_stat_parses_into_the_cpu_split_and_run_queue() {
+        assert_eq!(
+            parse_proc_stat(PROC_STAT),
+            Some(HostStat {
+                cpus: 2,
+                user: 110,
+                system: 70,
+                idle: 800,
+                iowait: 20,
+                steal: 10,
+                running: 4,
+                blocked: 2,
+            })
+        );
+        assert_eq!(
+            parse_proc_stat("cpu 1 0 1 2\ncpu0 1 0 1 2\n"),
+            Some(HostStat {
+                cpus: 1,
+                user: 1,
+                system: 1,
+                idle: 2,
+                ..HostStat::default()
+            })
+        );
+        assert_eq!(parse_proc_stat("cpu 1 x 1 2 3\n"), None);
+        assert_eq!(parse_proc_stat("cpu 1 2 3\n"), None);
+        assert_eq!(parse_proc_stat("cpu0 1 0 1 2\nprocs_running 1\n"), None);
+        assert_eq!(parse_proc_stat("cpu 1 0 1 2\nprocs_running x\n"), None);
+        assert_eq!(
+            parse_threads("Name:\tnode\nThreads:\t17\nVmRSS: 5 kB\n"),
+            Some(17)
+        );
+        assert_eq!(parse_threads("Name:\tnode\n"), None);
+    }
+
+    /// The host line carries exactly the integer fields the shipper admits,
+    /// each share is the interval's delta over the total ticks, and an
+    /// interval with no ticks reads 0 rather than dividing by zero.
+    #[test]
+    fn the_host_line_carries_the_shipped_fields_and_interval_shares() {
+        let before = parse_proc_stat(PROC_STAT).unwrap();
+        let after = HostStat {
+            user: before.user + 100,
+            system: before.system + 100,
+            idle: before.idle + 700,
+            iowait: before.iowait + 50,
+            steal: before.steal + 50,
+            running: 9,
+            blocked: 3,
+            ..before
+        };
+        let line = |before: &HostStat, after: &HostStat| {
+            let captured = Captured::default();
+            let subscriber = tracing_subscriber::fmt()
+                .json()
+                .with_writer(captured.clone())
+                .finish();
+            tracing::subscriber::with_default(subscriber, || {
+                log_host(before, after, Duration::from_millis(60_250), 41)
+            });
+            let output = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+            serde_json::from_str::<Value>(output.trim()).unwrap()
+        };
+        let event = line(&before, &after);
+        assert_eq!(event["target"], NODE_HEALTH_TARGET);
+        assert_eq!(event["level"], "INFO");
+        assert_eq!(event["fields"]["message"], "node host health");
+        let mut counters = shipped("NODE_HOST_COUNTERS");
+        counters.sort_unstable();
+        assert_eq!(keys(&event), counters);
+        for counter in &counters {
+            assert!(event["fields"][counter].is_u64(), "{counter}: {event}");
+        }
+        let fields = &event["fields"];
+        assert_eq!(fields["interval_ms"], 60_250);
+        assert_eq!(fields["host_cpus"], 2);
+        assert_eq!(fields["host_cpu_user_permille"], 100);
+        assert_eq!(fields["host_cpu_system_permille"], 100);
+        assert_eq!(fields["host_cpu_iowait_permille"], 50);
+        assert_eq!(fields["host_cpu_steal_permille"], 50);
+        assert_eq!(fields["host_cpu_idle_permille"], 700);
+        assert_eq!(fields["host_procs_running"], 9);
+        assert_eq!(fields["host_procs_blocked"], 3);
+        assert_eq!(fields["proc_threads"], 41);
+
+        let idle = line(&before, &before);
+        assert_eq!(idle["fields"]["host_cpu_idle_permille"], 0);
+        assert_eq!(idle["fields"]["host_cpu_user_permille"], 0);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_running_process_can_be_read() {
+        let host = read_host().expect("/proc/stat parses");
+        assert!(host.cpus >= 1 && host.idle > 0, "{host:?}");
+        assert!(proc_threads() >= 1);
     }
 }

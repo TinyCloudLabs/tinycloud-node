@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+The node reads the guest's CPU split and run queue (TC-4519): a new `node host health` line once a minute with the share of CPU time spent in user, system, iowait and steal, idle, the number of CPUs, the running and blocked task counts and this process's thread count (`/proc/stat` and `/proc/self/status`; counts only, no identifiers). It ships as its own line, so `node health` keeps its fields. **Compose change:** `VECTOR_CONFIG_JSON` admits the new line, so this release changes the compose and the deploy-ready template hash becomes `77973885886e22d0d9ea6f385f0e73de921cb4f99f0c6ee49e2197cb93d20418` (was `1a6a090e…`). A node that does not emit the line still ships `node health` under the new compose, so a rollback to 1.26.27 keeps health telemetry. Correction to 1.26.27: the "about 3 of 14 statements" gain applies only with space lifecycle on (the purge fence installed). Production runs with it off, so #784 changes nothing there.
+
 ## [1.26.27] - 2026-12-03
 
 Fewer database round trips on every `/invoke` (#784, TC-4527): about 3 of the 14 statements a read sends are gone (14 to 11 in a local single-key run). The purge fence's state check is one statement instead of one read per identity and key, and the admission no longer repeats a fence read before taking its locks. The order of a read against a space purge is unchanged: it is still decided by the fence check made while the admission, owner and space read locks are held, and the read's own probe under the lease still refuses a space fenced after admission.

@@ -117,6 +117,9 @@ if label == "tinycloud-node" {
     if msg == __NODE_HEALTH_MESSAGE__ && length(f) == length(__NODE_HEALTH_COUNTERS__) + 1 {
       h_counters = __NODE_HEALTH_COUNTERS__
       h_base = {"event": __NODE_HEALTH_EVENT__, "svc": "api", "level": "info"}
+    } else if msg == __NODE_HOST_MESSAGE__ && length(f) == length(__NODE_HOST_COUNTERS__) + 1 {
+      h_counters = __NODE_HOST_COUNTERS__
+      h_base = {"event": __NODE_HOST_EVENT__, "svc": "api", "level": "info"}
     } else if msg == __NODE_JOB_MESSAGE__ && length(f) == length(__NODE_JOB_COUNTERS__) + 2 && includes(__NODE_JOBS__, string(f.job) ?? "") {
       h_counters = __NODE_JOB_COUNTERS__
       h_base = {"event": __NODE_JOB_EVENT__, "svc": "api", "level": "info", "job": string!(f.job)}

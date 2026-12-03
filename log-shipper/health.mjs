@@ -12,3 +12,8 @@ export const NODE_HEALTH_COUNTERS = Object.freeze(["interval_ms", "cpu_user_ms",
 export const NODE_JOB_EVENT = 'node_job_health';
 export const NODE_JOB_MESSAGE = 'node job health';
 export const NODE_JOB_COUNTERS = Object.freeze(["runs", "failures", "last_ms", "max_ms", "running_ms"]);
+// TC-4519: the guest host's CPU split and run queue, one third line a minute. A separate line, so `node health` keeps its
+// shape: an older node still ships its health line under this config, and this line is dropped by an older config.
+export const NODE_HOST_EVENT = 'node_host_health';
+export const NODE_HOST_MESSAGE = 'node host health';
+export const NODE_HOST_COUNTERS = Object.freeze(["interval_ms", "host_cpus", "host_cpu_user_permille", "host_cpu_system_permille", "host_cpu_iowait_permille", "host_cpu_steal_permille", "host_cpu_idle_permille", "host_procs_running", "host_procs_blocked", "proc_threads"]);

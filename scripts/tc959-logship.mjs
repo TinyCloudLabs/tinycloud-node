@@ -4,7 +4,7 @@ import { resolve } from 'node:path';
 import { vectorTests, requestProfileTests } from '../log-shipper/cases.mjs';
 import { CAPPED_CLASSES, CAP_WINDOW_SECONDS } from '../log-shipper/budget.mjs';
 import { LEDGER_EVENTS, LEDGER_ERROR_KINDS, LEDGER_TARGETS, LEDGER_START_EVENT, LEDGER_START_TARGET, LEDGER_START_MESSAGE, LEDGER_START_FAILED_MESSAGE, LEDGER_START_FILES, LEDGER_START_COUNTERS } from '../log-shipper/ledger.mjs';
-import { NODE_HEALTH_TARGET, NODE_HEALTH_EVENT, NODE_HEALTH_MESSAGE, NODE_HEALTH_COUNTERS, NODE_JOB_EVENT, NODE_JOB_MESSAGE, NODE_JOB_COUNTERS } from '../log-shipper/health.mjs';
+import { NODE_HEALTH_TARGET, NODE_HEALTH_EVENT, NODE_HEALTH_MESSAGE, NODE_HEALTH_COUNTERS, NODE_JOB_EVENT, NODE_JOB_MESSAGE, NODE_JOB_COUNTERS, NODE_HOST_EVENT, NODE_HOST_MESSAGE, NODE_HOST_COUNTERS } from '../log-shipper/health.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const load = name => JSON.parse(readFileSync(resolve(root, 'log-shipper', name), 'utf8'));
@@ -88,6 +88,9 @@ export function buildConfig({ sinkUri = 'https://s2795437.us-west-2a.betterstack
     .replaceAll('__NODE_HEALTH_EVENT__', JSON.stringify(NODE_HEALTH_EVENT))
     .replaceAll('__NODE_HEALTH_MESSAGE__', JSON.stringify(NODE_HEALTH_MESSAGE))
     .replaceAll('__NODE_HEALTH_COUNTERS__', JSON.stringify(NODE_HEALTH_COUNTERS))
+    .replaceAll('__NODE_HOST_EVENT__', JSON.stringify(NODE_HOST_EVENT))
+    .replaceAll('__NODE_HOST_MESSAGE__', JSON.stringify(NODE_HOST_MESSAGE))
+    .replaceAll('__NODE_HOST_COUNTERS__', JSON.stringify(NODE_HOST_COUNTERS))
     .replaceAll('__NODE_JOB_EVENT__', JSON.stringify(NODE_JOB_EVENT))
     .replaceAll('__NODE_JOB_MESSAGE__', JSON.stringify(NODE_JOB_MESSAGE))
     .replaceAll('__NODE_JOB_COUNTERS__', JSON.stringify(NODE_JOB_COUNTERS))
@@ -179,7 +182,7 @@ if !includes(${JSON.stringify(schema.fields.reason.values)}, reason) { reason = 
         // TC-4177: the deletion ledger's one start line ships as is: once per process, no cap or reducer.
         deletion_ledger_start: `.event == ${JSON.stringify(LEDGER_START_EVENT)}`,
         // TC-4464: the node's health lines ship as is: one plus one per started job (six at most) a minute, no cap or reducer.
-        node_health: `includes(${JSON.stringify([NODE_HEALTH_EVENT, NODE_JOB_EVENT])}, .event)`,
+        node_health: `includes(${JSON.stringify([NODE_HEALTH_EVENT, NODE_JOB_EVENT, NODE_HOST_EVENT])}, .event)`,
         diagnostic: '(.event == "node_warning" && .event_code != "db_failure_5xx") || .event == "node_error"',
       } },
       ...Object.fromEntries(Object.entries(CAPPED_CLASSES).map(([name, { capPerMinute }]) => [capName(name), capTransform(name, capPerMinute)])),
