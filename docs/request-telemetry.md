@@ -21,11 +21,17 @@ With INFO logging enabled, Rocket emits one `tinycloud::request` completion even
 | `pool_wait_ms` | Nonnegative numeric elapsed time inside actual pooled-connection acquisition |
 | `query_time_ms` | Nonnegative numeric driver execution elapsed time; not database CPU time |
 | `query_count` | Nonnegative integer execution-attempt count, including failed attempts and awaited transaction controls |
+| `lock_wait_ms` | Nonnegative numeric milliseconds awaiting per-space sequence, per-key KV object, and shared/exclusive chain guards; excludes holding time, bounded at 24 hours |
+| `slowest_stmt_ms` | Optional numeric milliseconds of the request's slowest single SQL statement, including transaction controls; bounded at 24 hours, absent when no statement ran |
+| `slowest_stmt_op` | Optional closed operation label (`select`, `insert`, `update`, `delete`, `begin`, `commit`, `rollback`, `lock`, `other`); absent when no statement ran |
+| `slowest_stmt_table` | Optional table label from sorted `STATEMENT_TABLES` in `vendor/sqlx-core/src/request_telemetry.rs`; `none` for transaction controls or advisory locks, `other` for unrecognized tables; absent when no statement ran |
 | `error_code` | Status 500 and above only: the fixed code of the 5xx's origin, one of the closed set below (TC-3834); absent below 500 |
 
 All production route handlers are wrapped, including generated request/data guards and responder construction. Request identity and counters are installed only for each future poll, restored on every return/yield, and explicitly carried to database workers. They are not globals keyed by a caller-supplied request ID. Reusing the same accepted UUID does not share counters between requests.
 
 Request IDs and pseudonyms are event fields, never Prometheus labels. Methods, route templates, and status retain the existing bounded metric labels. No request URI, query text, SQL parameters, raw space/DID/wallet, or raw database error is added to the event. SQLx (including notices/pool errors), SeaORM, and sqlparser diagnostic output is filtered before all subscriber sinks, independently of log level. Request-related application database warnings use fixed operation/error classes instead of raw causes. HTTP error responses retain their existing behavior.
+
+Statement classification runs only when a completed statement exceeds the request's current maximum. Its SQL text is borrowed for the timer's lifetime, then discarded; only packed duration and closed label indexes remain. The node emits them on every request, but the shipper keeps them on status below 400 only: the capped 5xx reserve (`log-shipper/budget.mjs`) has no byte headroom for them, unlike `pool_wait_ms`, `query_time_ms`, and `query_count`, which also ship on 500 and above.
 
 ### `error_code` (TC-3834)
 

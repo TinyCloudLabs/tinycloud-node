@@ -31,7 +31,7 @@ impl TransactionManager for PgTransactionManager {
 
             // Both SQLx and SeaORM enter this driver directly. Acquisition has
             // already completed; count the actual raw BEGIN/SAVEPOINT attempt.
-            let _query_timer = sqlx_core::request_telemetry::QueryTimer::new();
+            let _query_timer = sqlx_core::request_telemetry::QueryTimer::new_with_sql(&statement);
             let rollback = Rollback::new(conn);
             rollback.conn.queue_simple_query(&statement)?;
             // TC-2954 (upstream sqlx #4394): claim the depth before the round

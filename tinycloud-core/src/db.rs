@@ -1212,7 +1212,10 @@ impl<C, B, K> SpaceDatabase<C, B, K> {
         };
         let mut guards = Vec::with_capacity(locks.len());
         for lock in locks {
-            guards.push(lock.lock_owned().await);
+            let timer = sqlx_core::request_telemetry::LockTimer::new();
+            let guard = lock.lock_owned().await;
+            drop(timer);
+            guards.push(guard);
         }
         guards
     }
@@ -2359,7 +2362,10 @@ where
         let locks = self.chain_locks_for_keys(keys).await;
         let mut guards = Vec::with_capacity(locks.len());
         for lock in locks {
-            guards.push(lock.write_owned().await);
+            let timer = sqlx_core::request_telemetry::LockTimer::new();
+            let guard = lock.write_owned().await;
+            drop(timer);
+            guards.push(guard);
         }
         let elapsed = guard_wait_start.elapsed();
         crate::telemetry::observe_stage(
@@ -2404,7 +2410,10 @@ where
         let locks = self.chain_locks_for_keys(keys).await;
         let mut guards = Vec::with_capacity(locks.len());
         for lock in locks {
-            guards.push(lock.read_owned().await);
+            let timer = sqlx_core::request_telemetry::LockTimer::new();
+            let guard = lock.read_owned().await;
+            drop(timer);
+            guards.push(guard);
         }
         let elapsed = guard_wait_start.elapsed();
         crate::telemetry::observe_stage(
@@ -2447,7 +2456,10 @@ where
 
         let mut guards = Vec::with_capacity(locks.len());
         for lock in locks {
-            guards.push(lock.lock_owned().await);
+            let timer = sqlx_core::request_telemetry::LockTimer::new();
+            let guard = lock.lock_owned().await;
+            drop(timer);
+            guards.push(guard);
         }
         guards
     }
@@ -8075,6 +8087,53 @@ mod test {
     #[tokio::test]
     async fn basic() {
         let _db = get_db().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn space_sequence_lock_wait_counts_only_acquisition() {
+        use std::time::Duration;
+
+        let db = Arc::new(get_db().await.unwrap());
+        let space = test_space_id("lock-telemetry");
+        let holder_metrics = Arc::new(crate::request_telemetry::Metrics::default());
+        let waiter_metrics = Arc::new(crate::request_telemetry::Metrics::default());
+        let (held_tx, held_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let holder = {
+            let db = Arc::clone(&db);
+            let space = space.clone();
+            let metrics = Arc::clone(&holder_metrics);
+            tokio::spawn(sqlx_core::request_telemetry::scope(metrics, async move {
+                let guards = db.acquire_space_sequence_guards(&[space]).await;
+                held_tx.send(()).unwrap();
+                release_rx.await.unwrap();
+                drop(guards);
+            }))
+        };
+        held_rx.await.unwrap();
+
+        let (waiting_tx, waiting_rx) = tokio::sync::oneshot::channel();
+        let waiter = {
+            let db = Arc::clone(&db);
+            let metrics = Arc::clone(&waiter_metrics);
+            tokio::spawn(sqlx_core::request_telemetry::scope(metrics, async move {
+                waiting_tx.send(()).unwrap();
+                db.acquire_space_sequence_guards(&[space]).await
+            }))
+        };
+        waiting_rx.await.unwrap();
+        let hold = Duration::from_millis(50);
+        tokio::time::sleep(hold).await;
+        release_tx.send(()).unwrap();
+        holder.await.unwrap();
+        drop(waiter.await.unwrap());
+
+        assert!(
+            waiter_metrics.snapshot().lock_wait_ns >= Duration::from_millis(40).as_nanos() as u64
+        );
+        assert!(
+            holder_metrics.snapshot().lock_wait_ns < Duration::from_millis(20).as_nanos() as u64
+        );
     }
 
     /// TC-2492: a put records its value's size, and head and list report it

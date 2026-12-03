@@ -31,6 +31,37 @@ async fn pool(max_connections: u32) -> SqlitePool {
 }
 
 #[test]
+fn statement_labels_match_canonical_shipper_enums() {
+    let fields: serde_json::Value =
+        serde_json::from_str(include_str!("../../log-shipper/fields.json")).unwrap();
+    let tables = sqlx_core::request_telemetry::STATEMENT_TABLES;
+    assert!(tables.windows(2).all(|pair| pair[0] < pair[1]));
+    let schema = &fields["services"]["tinycloud-node"]["fields"];
+    for (field, labels) in [
+        (
+            "slowest_stmt_op",
+            sqlx_core::request_telemetry::STATEMENT_OPS,
+        ),
+        (
+            "slowest_stmt_table",
+            sqlx_core::request_telemetry::STATEMENT_TABLES,
+        ),
+    ] {
+        let expected = schema[field]["values"]
+            .as_array()
+            .unwrap_or_else(|| panic!("missing shipper enum {field}"));
+        assert_eq!(
+            expected
+                .iter()
+                .map(|value| value.as_str().unwrap())
+                .collect::<Vec<_>>(),
+            labels,
+            "{field} schema drift"
+        );
+    }
+}
+
+#[test]
 fn scope_restores_nested_and_pending_context() {
     run(async {
         let outer = Arc::new(Metrics::default());
@@ -159,6 +190,33 @@ fn real_pooled_success_and_failures_count_at_execution_boundary() {
         assert!(snapshot.pool_wait_ns > 0);
         pool.execute("SELECT 2").await.unwrap();
         assert_eq!(metrics.snapshot().query_count, 3);
+        pool.close().await;
+    });
+}
+
+#[test]
+fn sqlite_slowest_statement_reports_its_closed_label_and_driver_time() {
+    run(async {
+        let pool = pool(1).await;
+        let metrics = Arc::new(Metrics::default());
+        scope(Arc::clone(&metrics), async {
+            pool.execute("CREATE TABLE kv_write (id INTEGER)")
+                .await
+                .unwrap();
+            pool.execute("INSERT INTO kv_write VALUES (1)")
+                .await
+                .unwrap();
+            sqlx::query("SELECT randomblob(8000000) FROM kv_write")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        })
+        .await;
+        let snapshot = metrics.snapshot();
+        assert_eq!(snapshot.slowest_stmt_op, Some("select"));
+        assert_eq!(snapshot.slowest_stmt_table, Some("kv_write"));
+        assert!(snapshot.slowest_stmt_ns.unwrap() > 0);
+        assert!(snapshot.slowest_stmt_ns.unwrap() <= snapshot.query_time_ns);
         pool.close().await;
     });
 }

@@ -163,7 +163,7 @@ fn check_event(event: &Value, route: &str, status: u16) {
     assert_eq!(event["route"], route);
     assert_eq!(event["status"], status);
     assert!(event["latency_us"].as_u64().is_some());
-    for field in ["pool_wait_ms", "query_time_ms"] {
+    for field in ["pool_wait_ms", "query_time_ms", "lock_wait_ms"] {
         let number = event[field]
             .as_f64()
             .unwrap_or_else(|| panic!("missing numeric {field}: {event}"));
@@ -184,6 +184,10 @@ fn check_event(event: &Value, route: &str, status: u16) {
         "pool_wait_ms",
         "query_time_ms",
         "query_count",
+        "lock_wait_ms",
+        "slowest_stmt_ms",
+        "slowest_stmt_op",
+        "slowest_stmt_table",
         "account_hash",
         "space_hash",
     ];
@@ -212,6 +216,10 @@ fn valid_uuid_is_accepted_normalized_echoed_and_propagated_to_one_event() {
     assert_eq!(event["pool_wait_ms"], 0.0);
     assert_eq!(event["query_time_ms"], 0.0);
     assert_eq!(event["query_count"], 0);
+    assert_eq!(event["lock_wait_ms"], 0.0);
+    for field in ["slowest_stmt_ms", "slowest_stmt_op", "slowest_stmt_table"] {
+        assert!(event.get(field).is_none());
+    }
     assert!(event.get("account_hash").is_none());
     assert!(event.get("space_hash").is_none());
 }
@@ -259,6 +267,9 @@ fn health_probe_counts_its_real_database_transaction() {
     assert!(event["query_count"].as_u64().unwrap() > 0);
     assert!(event["query_time_ms"].as_f64().unwrap() > 0.0);
     assert!(event["pool_wait_ms"].as_f64().unwrap() > 0.0);
+    assert!(event["slowest_stmt_ms"].as_f64().unwrap() > 0.0);
+    assert!(event["slowest_stmt_op"].as_str().is_some());
+    assert!(event["slowest_stmt_table"].as_str().is_some());
 }
 
 #[test]
@@ -308,6 +319,9 @@ fn real_database_requests_have_keyed_pseudonyms_and_no_sql_or_identity_leaks() {
     assert!(event["query_count"].as_u64().unwrap() > 0);
     assert!(event["query_time_ms"].as_f64().unwrap() > 0.0);
     assert!(event["pool_wait_ms"].as_f64().unwrap() > 0.0);
+    assert!(event["slowest_stmt_ms"].as_f64().unwrap() > 0.0);
+    let formatted = serde_json::to_string(&event).unwrap();
+    assert!(!formatted.contains("SELECT ") && !formatted.contains("tc959-private-key"));
     let key = StaticSecret::new(base64::decode_config(SECRET, base64::URL_SAFE_NO_PAD).unwrap())
         .unwrap()
         .derive_key(b"tinycloud/telemetry/pseudonyms/v1");

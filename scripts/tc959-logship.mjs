@@ -75,6 +75,8 @@ export function buildConfig({ sinkUri = 'https://s2795437.us-west-2a.betterstack
     .replaceAll('__DB_FAILURE_KINDS__', JSON.stringify(schema.fields.failure_kind.values))
     .replaceAll('__STORAGE_STORES__', JSON.stringify(schema.fields.store.values))
     .replaceAll('__ERROR_CODES__', JSON.stringify(schema.fields.error_code.values))
+    .replaceAll('__STMT_OPS__', JSON.stringify(schema.fields.slowest_stmt_op.values))
+    .replaceAll('__STMT_TABLES__', JSON.stringify(schema.fields.slowest_stmt_table.values))
     .replaceAll('__LEDGER_EVENTS__', JSON.stringify(LEDGER_EVENTS))
     .replaceAll('__LEDGER_ERROR_KINDS__', JSON.stringify(LEDGER_ERROR_KINDS))
     .replaceAll('__LEDGER_TARGETS__', JSON.stringify(LEDGER_TARGETS))

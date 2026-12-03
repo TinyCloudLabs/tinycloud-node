@@ -1,5 +1,9 @@
 # Changelog
 
+## [Unreleased]
+
+- `node_request` adds in-process lock wait and slowest statement elapsed milliseconds, with closed operation and table labels only; no SQL text or parameters enter telemetry (TC-4519). The fields ship on status below 400 request lines only. **Compose change:** `VECTOR_CONFIG_JSON` admits the four fields, so the deploy-ready template hash becomes `4d0197690621bf11d7b5205ea672e145830a60cc97b233881f88deab6b0f6b20` (was `146ee91f…`).
+
 ## [1.26.28] - 2026-12-03
 
 The node reads the guest's CPU split and run queue (TC-4519): a new `node host health` line once a minute with the share of CPU time spent in user, system, iowait and steal, idle, the number of CPUs, the running and blocked task counts and this process's thread count (`/proc/stat` and `/proc/self/status`; counts only, no identifiers). It ships as its own line, so `node health` keeps its fields. **Compose change:** `VECTOR_CONFIG_JSON` admits the new line, so this release changes the compose and the deploy-ready template hash becomes `146ee91f4cdfe48dd8b116de83c45936849d05dbbda24b0ad972e11651f76a71` (was `1a6a090e…`). A node that does not emit the line still ships `node health` under the new compose, so a rollback to 1.26.27 keeps health telemetry. Correction to 1.26.27: the "about 3 of 14 statements" gain applies only with space lifecycle on (the purge fence installed). Production runs with it off, so #784 changes nothing there.
