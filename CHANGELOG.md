@@ -1,8 +1,15 @@
 # Changelog
 
-## [Unreleased]
+## [1.26.29] - 2026-12-03
 
 - `node_request` adds in-process lock wait and slowest statement elapsed milliseconds, with closed operation and table labels only; no SQL text or parameters enter telemetry (TC-4519). The fields ship on status below 400 request lines only. **Compose change:** `VECTOR_CONFIG_JSON` admits the four fields, so the deploy-ready template hash becomes `4d0197690621bf11d7b5205ea672e145830a60cc97b233881f88deab6b0f6b20` (was `146ee91f…`).
+
+### Upgrade notes
+
+- **No migration and no flag, but the compose changes** (the Vector config admits the four statement timing fields). The deploy-ready compose template hash is `4d0197690621bf11d7b5205ea672e145830a60cc97b233881f88deab6b0f6b20` (was `146ee91f4cdfe48dd8b116de83c45936849d05dbbda24b0ad972e11651f76a71`). One restart.
+- Rollback to `1.26.28-dstack` (revision `35ace7421291591c095de465fb7cbdaf799a3fe6`) is valid: it runs under the new compose and still ships its own health lines; it just does not emit the new fields.
+- Dispatch with an explicit `-f sql_identity_fence=false` (production); `unset` is refused.
+- Connections are unchanged: main pool plus the reserved audit pool.
 
 ## [1.26.28] - 2026-12-03
 
