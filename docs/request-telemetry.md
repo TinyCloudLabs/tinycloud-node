@@ -31,7 +31,7 @@ All production route handlers are wrapped, including generated request/data guar
 
 Request IDs and pseudonyms are event fields, never Prometheus labels. Methods, route templates, and status retain the existing bounded metric labels. No request URI, query text, SQL parameters, raw space/DID/wallet, or raw database error is added to the event. SQLx (including notices/pool errors), SeaORM, and sqlparser diagnostic output is filtered before all subscriber sinks, independently of log level. Request-related application database warnings use fixed operation/error classes instead of raw causes. HTTP error responses retain their existing behavior.
 
-Statement classification runs only when a completed statement exceeds the request's current maximum. Its SQL text is borrowed for the timer's lifetime, then discarded; only packed duration and closed label indexes remain. The shipper keeps these fields under the same status gate as `pool_wait_ms`, `query_time_ms`, and `query_count` (below 400 or 500 and above).
+Statement classification runs only when a completed statement exceeds the request's current maximum. Its SQL text is borrowed for the timer's lifetime, then discarded; only packed duration and closed label indexes remain. The node emits them on every request, but the shipper keeps them on status below 400 only: the capped 5xx reserve (`log-shipper/budget.mjs`) has no byte headroom for them, unlike `pool_wait_ms`, `query_time_ms`, and `query_count`, which also ship on 500 and above.
 
 ### `error_code` (TC-3834)
 

@@ -2,7 +2,7 @@
 
 ## [Unreleased]
 
-- `node_request` adds in-process lock wait and slowest statement elapsed milliseconds, with closed operation and table labels only; no SQL text or parameters enter telemetry (TC-4519). The fields ship on status below 400 request lines only. **Compose change:** `VECTOR_CONFIG_JSON` admits the four fields, so the deploy-ready template hash becomes `2236265d1abc8d20fc3c5f891c4fd53ffaeaf71fd88aecaf9f21e25f0278b586` (was `146ee91f…`).
+- `node_request` adds in-process lock wait and slowest statement elapsed milliseconds, with closed operation and table labels only; no SQL text or parameters enter telemetry (TC-4519). The fields ship on status below 400 request lines only. **Compose change:** `VECTOR_CONFIG_JSON` admits the four fields, so the deploy-ready template hash becomes `4d0197690621bf11d7b5205ea672e145830a60cc97b233881f88deab6b0f6b20` (was `146ee91f…`).
 
 ## [1.26.28] - 2026-12-03
 
