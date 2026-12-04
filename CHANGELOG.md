@@ -3,6 +3,7 @@
 ## [Unreleased]
 
 - SQL: a request that finds its database actor dead no longer evicts a live replacement actor that a sibling request already respawned. The respawn paths (write and export) removed the registry entry by key alone, so concurrent siblings could each evict the previous one's live actor and hydrate the database again; they now remove only the dead actor's own entry (or an entry whose actor has exited). Details: TC-4519.
+- Observability only, no behaviour change: the wait for the node-wide large-transfer permits (artifact loads and saves over 8 MiB, at most 2 at once) is now part of the request's `lock_wait_ms`, and a wait of more than 500 ms on those permits or on a space-sequence guard logs one data-free line (`large_transfer_slow_wait`, `space_guard_slow_wait`: elapsed milliseconds and the withheld count, at most one per second per kind, like `chain_guard_slow_wait`). The log shipper maps both; the embedded Vector config in the N0 compose changes, so the next deploy changes its N0 hash. Details: TC-4519.
 
 ## [1.26.30] - 2026-12-04
 
