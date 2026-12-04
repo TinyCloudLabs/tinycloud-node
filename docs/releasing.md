@@ -762,7 +762,9 @@ Before any CVM mutation the workflow requires:
   is refused by the version guard);
 - the main compose, with its one node digest replaced by 64 zeros, to hash
   to the reviewed N0 template
-  **`4d0197690621bf11d7b5205ea672e145830a60cc97b233881f88deab6b0f6b20`**
+  **`a8bd6a7983ae220a4daff41ca8420af884aedf3ef8692213915cb046665d3cba`**
+  (raw `d26dfc479b679813d22fd6f4091a68a3a6fc0b35d5f389cf7e2a912333822f91` normalized). Before the TC-4519 `node_request` `sql_queue_ms` field in the Vector config (the sanitizer now also admits `sql_queue_ms` on status below 400) and the `TINYCLOUD_STORAGE__SQL__ACTOR_IDLE_TIMEOUT_SECS=1800` env the template was
+  `4d0197690621bf11d7b5205ea672e145830a60cc97b233881f88deab6b0f6b20`
   (raw `50fbb7eddbc85fa612fd19b8b97ec6b90ce09f7041dbbeb05017258c1e30d8ab` normalized). Before the TC-4519 node_request statement timing fields in the Vector config (the sanitizer now admits `lock_wait_ms`, `slowest_stmt_ms`, `slowest_stmt_op` and `slowest_stmt_table` on status below 400) the template was
   `146ee91f4cdfe48dd8b116de83c45936849d05dbbda24b0ad972e11651f76a71`
   (raw `643f972c604dd377b0485661fd55778d423a47a97af57e7d5c03fd05208f40d1` normalized). Before the TC-4519 node host health line in the Vector config (the sanitizer now admits `node host health`) the template was

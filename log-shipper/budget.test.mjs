@@ -27,7 +27,7 @@ test('request representatives use the schema longest route and method; only node
   assert.ok(representativeEvents.ingress.request_time_seconds >= 0 && representativeEvents.ingress.request_time_seconds <= 86400);
 });
 
-const NEW_STMT_KEYS = ['lock_wait_ms', 'slowest_stmt_ms', 'slowest_stmt_op', 'slowest_stmt_table'];
+const NEW_STMT_KEYS = ['lock_wait_ms', 'sql_queue_ms', 'slowest_stmt_ms', 'slowest_stmt_op', 'slowest_stmt_table'];
 
 // test-ruling: TC-3739 log-shipper/budget.test.mjs new test only (2026-11-22)
 test('DB accounting sizes only the status < 400 node line; the capped node line is the same record without it', () => {
@@ -44,8 +44,9 @@ test('DB accounting sizes only the status < 400 node line; the capped node line 
   // test-ruling: TC-4519 (Naomi 20:17Z) - the representative node line carries the four statement-timing fields at their longest values; size recomputed from it
   for (const key of NEW_STMT_KEYS) assert.equal(Object.hasOwn(node, key), true);
   assert.equal(node.slowest_stmt_table, nodeSchema.fields.slowest_stmt_table.values.reduce((a, b) => (b.length > a.length ? b : a)));
-  assert.equal(serializedEventBytes(node, 'ndjson'), 721);
-  const strip = ({ status, pool_wait_ms, query_time_ms, query_count, lock_wait_ms, slowest_stmt_ms, slowest_stmt_op, slowest_stmt_table, ...rest }) => rest;
+  // test-ruling: TC-4519 (Naomi 01:17Z) - (a) the worst-case node line bytes 721 -> 761 (+40 B for `"sql_queue_ms":0.0000010000000000000002,`); (b) NEW_STMT_KEYS and the strip destructure gain sql_queue_ms; no other assertion changes
+  assert.equal(serializedEventBytes(node, 'ndjson'), 761);
+  const strip = ({ status, pool_wait_ms, query_time_ms, query_count, lock_wait_ms, sql_queue_ms, slowest_stmt_ms, slowest_stmt_op, slowest_stmt_table, ...rest }) => rest;
   assert.deepEqual(strip(node), strip(nodeCapped));
   assert.ok(serializedEventBytes(node) > serializedEventBytes(nodeCapped));
 });

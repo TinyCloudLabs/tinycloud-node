@@ -1,5 +1,15 @@
 # Changelog
 
+## [1.26.30] - 2026-12-04
+
+- `node_request` adds `sql_queue_ms`: a request's wait in a SQL database's queue (the per-database operation lock plus its joined hydration), separate from `lock_wait_ms`; status below 400 only (TC-4519). New `storage.sql.actor_idle_timeout_secs` (default 300, the previous built-in value; 0 is refused) sets how long an idle SQL database actor stays resident; the production compose sets 1800, so a database used every 10-15 minutes is no longer re-streamed whole from the artifact store with its same-database requests queued behind the load. **Compose change:** `VECTOR_CONFIG_JSON` admits the field and `TINYCLOUD_STORAGE__SQL__ACTOR_IDLE_TIMEOUT_SECS=1800` is set, so the deploy-ready template hash becomes `a8bd6a7983ae220a4daff41ca8420af884aedf3ef8692213915cb046665d3cba` (was `4d019769…`).
+
+### Upgrade notes
+
+- **No migration and no flag, but the compose changes.** One restart. Idle SQL actors stay resident 30 minutes instead of 5; node RSS baseline before the change is p50 ~80 MiB, max ~120 MiB (1.26.28/1.26.29).
+- Rollback to `1.26.29-dstack` (revision `a4f7aa70926766dbb7e260fcd8dd112c8ebe9df1`) is valid: it ignores the new env key and still ships its own lines; set `TINYCLOUD_STORAGE__SQL__ACTOR_IDLE_TIMEOUT_SECS` back to 300 (or remove it) to return the old residency without a rollback.
+- Dispatch with an explicit `-f sql_identity_fence=false` (production); `unset` is refused.
+
 ## [1.26.29] - 2026-12-03
 
 - `node_request` adds in-process lock wait and slowest statement elapsed milliseconds, with closed operation and table labels only; no SQL text or parameters enter telemetry (TC-4519). The fields ship on status below 400 request lines only. **Compose change:** `VECTOR_CONFIG_JSON` admits the four fields, so the deploy-ready template hash becomes `4d0197690621bf11d7b5205ea672e145830a60cc97b233881f88deab6b0f6b20` (was `146ee91f…`).
