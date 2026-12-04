@@ -762,8 +762,8 @@ Before any CVM mutation the workflow requires:
   is refused by the version guard);
 - the main compose, with its one node digest replaced by 64 zeros, to hash
   to the reviewed N0 template
-  **`42eda2606c1362f42767f2616e3c2f906b8fbda1862e5da56f88a57355c5ca1b`**
-  (raw `b2b0b314f220613267b6ef2d6b02aebdf5c1309162a20756620de15b7bb53f37` normalized). Before the TC-4519 `hydration_slow_load` event code and its shipped `elapsed_ms` in the Vector config (the log-shipper schema, pinned to tinycloud-dev-sam e553c1d3, admits the code) the template was
+  **`2cda30b0bed2df19b5af75f9436e6b2bea708e8a96916e92ada7f0cf69f5147d`**
+  (raw `69cc04f7edad8103a7894c769a9ccc417cf55411b2a9d1f0648456c47d32d33b` normalized). Before the TC-4519 `hydration_slow_load` event code, its message mapping and its shipped `elapsed_ms` in the Vector config (the log-shipper schema, pinned to tinycloud-dev-sam e553c1d3, admits the code) the template was
   `cda5f5150323b740b59bc8b056dd55e0507f6c07a114001d0b91330aca28ebea`
   (raw `3ebd7e856907b387f1a07cfaa51d8f0fe341fbb6610f8435ea7645797678d4f0` normalized). Before the TC-4519 `TINYCLOUD_STORAGE__SQL__HYDRATION_WAIT_TIMEOUT_MS=45000` env the template was
   `0ec47aa9e8119d6d4f51ee7bf0038b11264ffd7323376951f9db4d46782eae82`
