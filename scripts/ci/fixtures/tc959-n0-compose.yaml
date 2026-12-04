@@ -151,7 +151,12 @@ services:
       # survives container replacement. Required by the node while the gate is on.
       TINYCLOUD_ENCRYPTION_NETWORK__DELETION_LEDGER_PATH: /var/lib/tinycloud/ledger/deletions.jsonl
       ROCKET_ADDRESS: "0.0.0.0"
-      ROCKET_MAX_BLOCKING: "1024"
+      # TC-4546: each resident SQL database actor pins one blocking-pool thread
+      # until it has been idle for storage.sql.actor_idle_timeout_secs, so this
+      # caps resident databases (a new one queues at the cap). 4096 moves that
+      # cliff 4x (thread stacks are virtual memory). This service sets no
+      # pids_limit; the CVM kernel limit was not checked.
+      ROCKET_MAX_BLOCKING: "4096"
 
   dstack-ingress:
     image: ghcr.io/tinycloudlabs/tinycloud-node-ingress@sha256:7e5dc37a04ad45a900b5da2761368ddad28b2c126a7240e1f50a813e2e875e9d
