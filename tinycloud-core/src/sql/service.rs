@@ -1338,11 +1338,8 @@ impl SqlService {
                 // base needs one complete snapshot before WAL parts can attach.
                 let snapshot = handle.snapshot().await?;
                 *shape = ArtifactSaveShape {
-                    bytes: snapshot
-                        .as_file()
-                        .metadata()
-                        .map_err(|e| SqlError::Internal(e.to_string()))?
-                        .len(),
+                    // Sizing the log line must never fail a write.
+                    bytes: snapshot.as_file().metadata().map_or(0, |m| m.len()),
                     wal: false,
                 };
                 self.bounded(
