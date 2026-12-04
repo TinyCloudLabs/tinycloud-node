@@ -509,3 +509,51 @@ fn v3_seal_refuses_a_malformed_kem_key() {
         seed.public_key()
     );
 }
+
+#[test]
+fn v3_carries_exactly_one_32_byte_key() {
+    let secret = StaticSecret::random_from_rng(OsRng);
+    let kem_seed = KemSeed::from_bytes(random());
+    let context = KeyWrapContext {
+        purpose: KeyWrapPurpose::NetworkKey,
+        network_id: NETWORK,
+        key_path: "",
+        key_version: 1,
+        metadata: None,
+    };
+    let ephemeral = StaticSecret::random_from_rng(OsRng);
+    for plaintext in [&[7u8; 31][..], &[7u8; 33][..], &[][..]] {
+        assert!(wrap_v3_with_material(
+            PublicKey::from(&secret).as_bytes(),
+            &kem_seed.public_key(),
+            plaintext,
+            &context,
+            &V3SealMaterial {
+                ephemeral: &ephemeral,
+                salt: &random(),
+                nonce: &random(),
+                kem_message: &random(),
+            },
+        )
+        .is_err());
+    }
+    let wrapped = seal(
+        PublicKey::from(&secret).as_bytes(),
+        &kem_seed.public_key(),
+        &[7u8; 32],
+        &context,
+    );
+    assert_eq!(
+        open_wrapped_key_v3(&secret, &kem_seed, &wrapped, &context).unwrap(),
+        [7u8; 32]
+    );
+    let mut longer = wrapped.clone();
+    longer.push(0);
+    let shorter = &wrapped[..wrapped.len() - 1];
+    for frame in [&longer[..], shorter] {
+        assert!(matches!(
+            open_wrapped_key_v3(&secret, &kem_seed, frame, &context),
+            Err(KeyBackendError::InvalidWrappedKey)
+        ));
+    }
+}

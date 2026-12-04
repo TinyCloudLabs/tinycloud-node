@@ -127,6 +127,8 @@ struct WrapHeader {
 const WRAP_V2_MAGIC: &[u8; 4] = b"TCW2";
 const WRAP_V2_INFO: &[u8] = b"tinycloud.encryption.key-wrap/v2";
 const MAX_WRAP_HEADER: usize = 64 * 1024;
+/// The one key a v3 wrap carries is 32 bytes (the JavaScript SDK enforces the same).
+const WRAP_V3_KEY_BYTES: usize = 32;
 
 // JSON.stringify uses UTF-16 key order. Keep this separate from the existing
 // invocation canonicalizer, whose historical ordering must not change.
@@ -510,6 +512,10 @@ pub fn open_wrapped_key_v3(
         return Err(KeyBackendError::InvalidWrappedKey);
     }
     let end = 8 + length;
+    // A v3 wrap carries exactly one 32-byte key: nonce, then 32 bytes plus the GCM tag.
+    if wrapped.len() != end + 12 + WRAP_V3_KEY_BYTES + 16 {
+        return Err(KeyBackendError::InvalidWrappedKey);
+    }
     let header: WrapHeaderV3 =
         serde_json::from_slice(&wrapped[8..end]).map_err(|_| KeyBackendError::InvalidWrappedKey)?;
     let value = serde_json::to_value(&header).map_err(|_| KeyBackendError::InvalidWrappedKey)?;
@@ -593,7 +599,7 @@ pub(crate) fn wrap_v3_with_material(
     material: &V3SealMaterial<'_>,
 ) -> Result<Vec<u8>, KeyBackendError> {
     use ml_kem::kem::TryKeyInit;
-    if !valid_context(context) {
+    if !valid_context(context) || plaintext.len() != WRAP_V3_KEY_BYTES {
         return Err(KeyBackendError::InvalidWrappedKey);
     }
     let recipient_bytes: [u8; 32] = recipient_public_key
