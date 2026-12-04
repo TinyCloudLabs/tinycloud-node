@@ -762,7 +762,9 @@ Before any CVM mutation the workflow requires:
   is refused by the version guard);
 - the main compose, with its one node digest replaced by 64 zeros, to hash
   to the reviewed N0 template
-  **`d4b15add168e550842b7362102f1a8298e6b80dc7765dcdf9ea904a7aaebeaa4`**
+  **`cab152dc62760f2de4941b74c6381eeacddb059c4f4fce01eba5d6599fa7b19f`**
+  (raw `0539c3a001bd8145152200a50282095636bff58fd4d2973c1ee879fbeed33f07` normalized). Before the TC-4519 `artifact_save_slow` event code, its message mapping, its `bytes` and `save_mode` fields and its Vector `slow_load` block (the log-shipper schema, pinned to tinycloud-dev-sam, admits the code) the template was
+  `d4b15add168e550842b7362102f1a8298e6b80dc7765dcdf9ea904a7aaebeaa4`
   (raw `59d7c2f46740fb72b5543759f3b337536849f76b65a8a5c22d5d47463f1f8919` normalized). Before the TC-4519 `hydration_slow_load` event code, its message mapping and its shipped `elapsed_ms` in the Vector config (the log-shipper schema, pinned to tinycloud-dev-sam e553c1d3, admits the code) the template was
   `0e08af988fc58501643b9c1440046065e9a50b0f586b6e00c59b7618d38d1cc3`
   (raw `120812e4ba97574deddcc8d2233a0467aa8639529aa1ec809729a2ac61914157` normalized). Before the TC-4546 `ROCKET_MAX_BLOCKING=4096` env (it was 1024) the template was
