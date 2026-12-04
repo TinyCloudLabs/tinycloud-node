@@ -2617,6 +2617,23 @@ mod tests {
     use std::io::Write;
     use tempfile::NamedTempFile;
 
+    /// TC-4519: the wait for a cold load is the `hydration_wait_timeout_ms`
+    /// key (env `TINYCLOUD_STORAGE__SQL__HYDRATION_WAIT_TIMEOUT_MS`), 30 s
+    /// when unset; the other bounds do not move with it.
+    #[test]
+    fn the_hydration_wait_follows_its_config_key() {
+        let unset = SqlStorageConfig::default().wait_bounds();
+        assert_eq!(unset.hydration_wait, Duration::from_secs(30));
+
+        let set: SqlStorageConfig =
+            serde_json::from_str(r#"{"hydration_wait_timeout_ms": 45000}"#).unwrap();
+        let bounds = set.wait_bounds();
+        assert_eq!(bounds.hydration_wait, Duration::from_secs(45));
+        assert_eq!(bounds.lock_wait, unset.lock_wait);
+        assert_eq!(bounds.artifact_transfer, unset.artifact_transfer);
+        assert_eq!(bounds.hydration_max, unset.hydration_max);
+    }
+
     #[cfg(feature = "duckdb")]
     #[test]
     fn duckdb_disk_bounds_default_on_only_with_chunked_storage() {

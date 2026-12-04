@@ -94,6 +94,11 @@ services:
       # whole from the artifact store, with every same-database request queued
       # behind that load. Revert to 300 (or remove this line) to roll back.
       TINYCLOUD_STORAGE__SQL__ACTOR_IDLE_TIMEOUT_SECS: "1800"
+      # TC-4519: a request that finds its database cold waits for the load up
+      # to 45 s (was the built-in 30 s) before answering 503 sql_busy. Stays
+      # under the 55 s /invoke deadline and the ingress's 60 s, so the joiner
+      # still has time to run its statement. Remove this line to roll back.
+      TINYCLOUD_STORAGE__SQL__HYDRATION_WAIT_TIMEOUT_MS: "45000"
       # TC-1791: enforce the tables / columns / readOnly caveats of delegated
       # SQL grants. Off, such a grant is refused at /delegate, so no stored
       # chain carries them and un-caveated SQL is unchanged.

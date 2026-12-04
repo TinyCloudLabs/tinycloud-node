@@ -762,7 +762,9 @@ Before any CVM mutation the workflow requires:
   is refused by the version guard);
 - the main compose, with its one node digest replaced by 64 zeros, to hash
   to the reviewed N0 template
-  **`0ec47aa9e8119d6d4f51ee7bf0038b11264ffd7323376951f9db4d46782eae82`**
+  **`cda5f5150323b740b59bc8b056dd55e0507f6c07a114001d0b91330aca28ebea`**
+  (raw `3ebd7e856907b387f1a07cfaa51d8f0fe341fbb6610f8435ea7645797678d4f0` normalized). Before the TC-4519 `TINYCLOUD_STORAGE__SQL__HYDRATION_WAIT_TIMEOUT_MS=45000` env the template was
+  `0ec47aa9e8119d6d4f51ee7bf0038b11264ffd7323376951f9db4d46782eae82`
   (raw `a332170aa60ce749f03ee81707c1f1cae9b164c93e7bfbaaa56b5234b495a4c8` normalized). Before the TC-4519 `space_guard_slow_wait` and `large_transfer_slow_wait` event codes in the Vector config (the log-shipper schema, pinned to tinycloud-dev-sam a4308df0, admits both) the template was
   `a8bd6a7983ae220a4daff41ca8420af884aedf3ef8692213915cb046665d3cba`
   (raw `d26dfc479b679813d22fd6f4091a68a3a6fc0b35d5f389cf7e2a912333822f91` normalized). Before the TC-4519 `node_request` `sql_queue_ms` field in the Vector config (the sanitizer now also admits `sql_queue_ms` on status below 400) and the `TINYCLOUD_STORAGE__SQL__ACTOR_IDLE_TIMEOUT_SECS=1800` env the template was
