@@ -886,6 +886,42 @@ pub const DEFAULT_MAX_ARTIFACT_READ_BYTES: u64 = 64 * 1024 * 1024;
 /// on the shared primary. Further ones wait, holding no database connection.
 pub const MAX_CONCURRENT_LARGE_TRANSFERS: usize = 2;
 
+/// Target of the large-transfer slow-wait line (TC-4519).
+const LARGE_TRANSFER_LOG_TARGET: &str = "tinycloud::large_transfer";
+
+static LARGE_TRANSFER_SLOW_WAIT_LIMITER: crate::db::SlowWaitLimiter =
+    crate::db::SlowWaitLimiter::new();
+
+/// One warning per second per process for a wait on the large-transfer
+/// permits above [`crate::db::SLOW_WAIT_THRESHOLD`]. Fixed vocabulary only:
+/// no key, space, database or request data.
+fn log_slow_large_transfer_wait(elapsed: std::time::Duration) {
+    if elapsed <= crate::db::SLOW_WAIT_THRESHOLD {
+        return;
+    }
+    emit_slow_large_transfer_wait(
+        &LARGE_TRANSFER_SLOW_WAIT_LIMITER,
+        crate::db::process_millis(),
+        elapsed,
+    );
+}
+
+fn emit_slow_large_transfer_wait(
+    limiter: &crate::db::SlowWaitLimiter,
+    now_ms: u64,
+    elapsed: std::time::Duration,
+) {
+    if let Some(suppressed) = limiter.admit(now_ms) {
+        tracing::warn!(
+            target: LARGE_TRANSFER_LOG_TARGET,
+            event = "large_transfer_slow_wait",
+            elapsed_ms = elapsed.as_millis() as u64,
+            suppressed,
+            "large transfer permit wait exceeded the slow-wait threshold"
+        );
+    }
+}
+
 tokio::task_local! {
     /// Set once a save has its large-transfer slot (or needs none); see
     /// [`track_transfer_start`].
@@ -1154,12 +1190,18 @@ impl SeaOrmDatabaseArtifactRepository {
         if bytes <= BASE_TIMEOUT_PAYLOAD_BYTES as u64 {
             return None;
         }
-        Some(
-            self.large_transfers
-                .acquire()
-                .await
-                .expect("the large-transfer semaphore is never closed"),
-        )
+        // TC-4519: the wait for one of the node-wide permits is in the
+        // request's `lock_wait_ms` and, past the threshold, in a slow-wait line.
+        let wait_start = std::time::Instant::now();
+        let timer = sqlx_core::request_telemetry::LockTimer::new();
+        let permit = self
+            .large_transfers
+            .acquire()
+            .await
+            .expect("the large-transfer semaphore is never closed");
+        drop(timer);
+        log_slow_large_transfer_wait(wait_start.elapsed());
+        Some(permit)
     }
 
     fn check_write(&self, bytes: usize) -> Result<(), DatabaseArtifactError> {
@@ -2557,6 +2599,109 @@ mod tests {
             reader.await.unwrap().unwrap();
         }
         assert_eq!(entered.load(Ordering::SeqCst), 4);
+    }
+
+    /// Collects the large-transfer slow-wait lines of the current thread.
+    #[derive(Clone, Default)]
+    struct LargeTransferLines(
+        Arc<std::sync::Mutex<Vec<std::collections::BTreeMap<String, String>>>>,
+    );
+
+    struct LineFields<'a>(&'a mut std::collections::BTreeMap<String, String>);
+
+    impl tracing::field::Visit for LineFields<'_> {
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            self.0
+                .insert(field.name().to_string(), format!("{value:?}"));
+        }
+        fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
+            self.0.insert(field.name().to_string(), value.to_string());
+        }
+        fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+            self.0.insert(field.name().to_string(), value.to_string());
+        }
+    }
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for LargeTransferLines {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _ctx: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            if event.metadata().target() != LARGE_TRANSFER_LOG_TARGET {
+                return;
+            }
+            let mut fields = std::collections::BTreeMap::new();
+            event.record(&mut LineFields(&mut fields));
+            self.0.lock().unwrap().push(fields);
+        }
+    }
+
+    /// TC-4519: a large transfer queued on the node-wide permits is timed in
+    /// the request's `lock_wait_ns` and, past the threshold, logged once with
+    /// a data-free line; an immediate permit adds neither.
+    #[tokio::test]
+    async fn a_large_transfer_waiting_for_a_permit_is_timed_and_logged() {
+        use tracing_subscriber::layer::SubscriberExt;
+
+        let conn = Database::connect(ConnectOptions::new("sqlite::memory:".to_string()))
+            .await
+            .unwrap();
+        Migrator::up(&conn, None).await.unwrap();
+        let repo = SeaOrmDatabaseArtifactRepository::new(conn);
+        let large = (BASE_TIMEOUT_PAYLOAD_BYTES + 1) as u64;
+        LARGE_TRANSFER_SLOW_WAIT_LIMITER.reset();
+        let lines = LargeTransferLines::default();
+        let _subscriber =
+            tracing::subscriber::set_default(tracing_subscriber::registry().with(lines.clone()));
+
+        // Free permits: no wait recorded, nothing logged.
+        let free = Arc::new(sqlx_core::request_telemetry::Metrics::default());
+        {
+            let repo = repo.clone();
+            let free = Arc::clone(&free);
+            tokio::spawn(sqlx_core::request_telemetry::scope(free, async move {
+                let _permit = repo.large_transfer_permit(large).await;
+            }))
+            .await
+            .unwrap();
+        }
+        assert!(free.snapshot().lock_wait_ns < 100_000_000);
+        assert!(lines.0.lock().unwrap().is_empty());
+
+        // Both permits held for 600 ms: the waiter's wait is recorded.
+        let held = repo
+            .large_transfers
+            .acquire_many(MAX_CONCURRENT_LARGE_TRANSFERS as u32)
+            .await
+            .unwrap();
+        let waited = Arc::new(sqlx_core::request_telemetry::Metrics::default());
+        let waiter = {
+            let repo = repo.clone();
+            let waited = Arc::clone(&waited);
+            tokio::spawn(sqlx_core::request_telemetry::scope(waited, async move {
+                let _permit = repo.large_transfer_permit(large).await;
+            }))
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+        drop(held);
+        tokio::time::timeout(std::time::Duration::from_secs(5), waiter)
+            .await
+            .expect("the waiter is released with the permits")
+            .unwrap();
+
+        assert!(waited.snapshot().lock_wait_ns >= 500_000_000);
+        let lines = lines.0.lock().unwrap();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        let names: Vec<&str> = lines[0].keys().map(String::as_str).collect();
+        assert_eq!(names, ["elapsed_ms", "event", "message", "suppressed"]);
+        assert_eq!(lines[0]["event"], "large_transfer_slow_wait");
+        assert_eq!(
+            lines[0]["message"],
+            "large transfer permit wait exceeded the slow-wait threshold"
+        );
+        assert_eq!(lines[0]["suppressed"], "0");
+        assert!(lines[0]["elapsed_ms"].parse::<u64>().unwrap() >= 500);
     }
 
     /// The node's statement timeouts (TC-1054), as a save on PostgreSQL runs

@@ -113,36 +113,44 @@ type ExclusiveChainGuard = tokio::sync::OwnedRwLockWriteGuard<()>;
 /// Shared chain guard: held by invocations, which only read chain state.
 type SharedChainGuard = tokio::sync::OwnedRwLockReadGuard<()>;
 
-/// A chain-guard acquisition that waits longer than this is logged (TC-2075).
-const CHAIN_GUARD_SLOW_WAIT: std::time::Duration = std::time::Duration::from_millis(500);
-/// At most one slow-wait line per this interval per process.
-const CHAIN_GUARD_SLOW_WAIT_LOG_INTERVAL_MS: u64 = 1000;
-/// Target of the slow-wait line.
+/// A guard or permit acquisition that waits longer than this is logged
+/// (TC-2075, TC-4519).
+pub(crate) const SLOW_WAIT_THRESHOLD: std::time::Duration = std::time::Duration::from_millis(500);
+/// At most one slow-wait line per this interval per process and wait kind.
+const SLOW_WAIT_LOG_INTERVAL_MS: u64 = 1000;
+/// Target of the chain-guard slow-wait line.
 const CHAIN_GUARD_LOG_TARGET: &str = "tinycloud::chain_guard";
+/// Target of the space-sequence-guard slow-wait line (TC-4519).
+const SPACE_GUARD_LOG_TARGET: &str = "tinycloud::space_guard";
 
 /// Allows one slow-wait line per interval and counts the lines it withheld.
-struct SlowWaitLimiter {
+pub(crate) struct SlowWaitLimiter {
     /// Millisecond stamp of the last emitted line; `u64::MAX` before the first.
     last_emit_ms: AtomicU64,
     suppressed: AtomicU64,
 }
 
 impl SlowWaitLimiter {
-    const fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Self {
             last_emit_ms: AtomicU64::new(u64::MAX),
             suppressed: AtomicU64::new(0),
         }
     }
 
+    /// Forget the last emission, so a test sees the next line.
+    #[cfg(test)]
+    pub(crate) fn reset(&self) {
+        self.last_emit_ms.store(u64::MAX, Ordering::Relaxed);
+        self.suppressed.store(0, Ordering::Relaxed);
+    }
+
     /// `Some(n)`: emit now; `n` lines were withheld since the last emission.
     /// `None`: withhold this one.
-    fn admit(&self, now_ms: u64) -> Option<u64> {
+    pub(crate) fn admit(&self, now_ms: u64) -> Option<u64> {
         loop {
             let last = self.last_emit_ms.load(Ordering::Relaxed);
-            if last != u64::MAX
-                && now_ms.saturating_sub(last) < CHAIN_GUARD_SLOW_WAIT_LOG_INTERVAL_MS
-            {
+            if last != u64::MAX && now_ms.saturating_sub(last) < SLOW_WAIT_LOG_INTERVAL_MS {
                 self.suppressed.fetch_add(1, Ordering::Relaxed);
                 return None;
             }
@@ -158,18 +166,19 @@ impl SlowWaitLimiter {
 }
 
 static CHAIN_GUARD_SLOW_WAIT_LIMITER: SlowWaitLimiter = SlowWaitLimiter::new();
+static SPACE_GUARD_SLOW_WAIT_LIMITER: SlowWaitLimiter = SlowWaitLimiter::new();
 
 static PROCESS_START: std::sync::LazyLock<Instant> = std::sync::LazyLock::new(Instant::now);
 
-fn process_millis() -> u64 {
+pub(crate) fn process_millis() -> u64 {
     PROCESS_START.elapsed().as_millis() as u64
 }
 
 /// One warning per second per process for a chain-guard wait above
-/// [`CHAIN_GUARD_SLOW_WAIT`]. Fixed vocabulary only: no key, space, DID or
+/// [`SLOW_WAIT_THRESHOLD`]. Fixed vocabulary only: no key, space, DID or
 /// request data (TC-961, TC-1796, TC-2073).
 fn log_slow_chain_guard_wait(kind: &'static str, elapsed: std::time::Duration, guards: usize) {
-    if elapsed <= CHAIN_GUARD_SLOW_WAIT {
+    if elapsed <= SLOW_WAIT_THRESHOLD {
         return;
     }
     emit_slow_chain_guard_wait(
@@ -197,6 +206,39 @@ fn emit_slow_chain_guard_wait(
             guards = guards as u64,
             suppressed,
             "chain guard wait exceeded the slow-wait threshold"
+        );
+    }
+}
+
+/// One warning per second per process for a space-sequence-guard wait above
+/// [`SLOW_WAIT_THRESHOLD`] (TC-4519). Same data-free vocabulary as the chain
+/// guard line; the wait itself is already in the request's `lock_wait_ms`.
+fn log_slow_space_guard_wait(elapsed: std::time::Duration, guards: usize) {
+    if elapsed <= SLOW_WAIT_THRESHOLD {
+        return;
+    }
+    emit_slow_space_guard_wait(
+        &SPACE_GUARD_SLOW_WAIT_LIMITER,
+        process_millis(),
+        elapsed,
+        guards,
+    );
+}
+
+fn emit_slow_space_guard_wait(
+    limiter: &SlowWaitLimiter,
+    now_ms: u64,
+    elapsed: std::time::Duration,
+    guards: usize,
+) {
+    if let Some(suppressed) = limiter.admit(now_ms) {
+        tracing::warn!(
+            target: SPACE_GUARD_LOG_TARGET,
+            event = "space_guard_slow_wait",
+            elapsed_ms = elapsed.as_millis() as u64,
+            guards = guards as u64,
+            suppressed,
+            "space sequence guard wait exceeded the slow-wait threshold"
         );
     }
 }
@@ -1210,6 +1252,7 @@ impl<C, B, K> SpaceDatabase<C, B, K> {
                 })
                 .collect::<Vec<_>>()
         };
+        let wait_start = Instant::now();
         let mut guards = Vec::with_capacity(locks.len());
         for lock in locks {
             let timer = sqlx_core::request_telemetry::LockTimer::new();
@@ -1217,6 +1260,7 @@ impl<C, B, K> SpaceDatabase<C, B, K> {
             drop(timer);
             guards.push(guard);
         }
+        log_slow_space_guard_wait(wait_start.elapsed(), guards.len());
         guards
     }
 }
@@ -14265,7 +14309,10 @@ mod test {
         ) {
             // Migrations and other crates log on this thread too; the tests
             // read only the chain-guard target.
-            if event.metadata().target() != CHAIN_GUARD_LOG_TARGET {
+            if !matches!(
+                event.metadata().target(),
+                CHAIN_GUARD_LOG_TARGET | SPACE_GUARD_LOG_TARGET
+            ) {
                 return;
             }
             let mut fields = std::collections::BTreeMap::new();
@@ -14395,6 +14442,65 @@ mod test {
                     .await;
             assert!(events.is_empty(), "{events:?}");
         }
+    }
+
+    /// TC-4519: a space-sequence guard queued behind a held one for `hold`,
+    /// returning what was logged.
+    async fn contended_space_guard_wait(hold: std::time::Duration) -> Vec<CapturedEvent> {
+        let _serial = SLOW_WAIT_TEST_LOCK.lock().await;
+        SPACE_GUARD_SLOW_WAIT_LIMITER
+            .last_emit_ms
+            .store(u64::MAX, Ordering::Relaxed);
+        SPACE_GUARD_SLOW_WAIT_LIMITER
+            .suppressed
+            .store(0, Ordering::Relaxed);
+        let (capture, _subscriber) = capture_events();
+        let db = Arc::new(get_db().await.unwrap());
+        let space = test_space_id("tc4519-space-guard");
+        let held = db
+            .acquire_space_sequence_guards(std::slice::from_ref(&space))
+            .await;
+        let waiter = {
+            let db = Arc::clone(&db);
+            tokio::spawn(async move { drop(db.acquire_space_sequence_guards(&[space]).await) })
+        };
+        tokio::time::sleep(hold).await;
+        drop(held);
+        tokio::time::timeout(std::time::Duration::from_secs(5), waiter)
+            .await
+            .expect("the waiter is released with the guard")
+            .unwrap();
+        let events = std::mem::take(&mut *capture.0.lock().unwrap());
+        events
+    }
+
+    #[tokio::test]
+    async fn space_guard_slow_wait_logs_one_allowlisted_line() {
+        let events = contended_space_guard_wait(std::time::Duration::from_millis(600)).await;
+        assert_eq!(events.len(), 1, "{events:?}");
+        let event = &events[0];
+        assert_eq!(event.target, "tinycloud::space_guard");
+        assert_eq!(event.level, tracing::Level::WARN);
+        // Exactly this vocabulary: no key, space, DID, hash or request data.
+        let names: Vec<&str> = event.fields.keys().map(String::as_str).collect();
+        assert_eq!(
+            names,
+            ["elapsed_ms", "event", "guards", "message", "suppressed"]
+        );
+        assert_eq!(event.fields["event"], "space_guard_slow_wait");
+        assert_eq!(
+            event.fields["message"],
+            "space sequence guard wait exceeded the slow-wait threshold"
+        );
+        assert_eq!(event.fields["guards"], "1");
+        assert_eq!(event.fields["suppressed"], "0");
+        assert!(event.fields["elapsed_ms"].parse::<u64>().unwrap() >= 500);
+    }
+
+    #[tokio::test]
+    async fn space_guard_wait_below_the_threshold_logs_nothing() {
+        let events = contended_space_guard_wait(std::time::Duration::from_millis(150)).await;
+        assert!(events.is_empty(), "{events:?}");
     }
 
     #[test]
