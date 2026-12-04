@@ -15,6 +15,13 @@ pub struct Model {
     pub threshold_t: i32,
     pub key_backend: String,
     pub sealed_private_key: Option<Vec<u8>>,
+    /// ML-KEM-768 encapsulation key of the network's hybrid (key wrap v3)
+    /// half. `None` for a network without one.
+    pub public_kem_key: Option<Vec<u8>>,
+    /// The 64-byte ML-KEM-768 key-generation seed of that half, sealed like
+    /// `sealed_private_key`. A fresh random seed, never derived from the
+    /// X25519 secret. Present exactly when `public_kem_key` is.
+    pub sealed_kem_seed: Option<Vec<u8>>,
     pub created_at: String,
     pub updated_at: String,
 }
