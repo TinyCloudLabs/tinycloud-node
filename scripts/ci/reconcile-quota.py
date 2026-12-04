@@ -219,6 +219,21 @@ def describe_authority(overrides, usage, comps):
         note(f"quota {space.rsplit(':', 1)[1]}: floor={floor} usage_bytes={usage[space]}; {verdict}; billing fields: {fields}")
 
 
+def describe_node_limits(overrides, node_secret):
+    """Failure path only: the node's own override and effective limit per space (GET, best effort),
+    so a billing shortfall also says whether those spaces can refuse writes now."""
+    for space in overrides:
+        name = space.rsplit(":", 1)[1]
+        try:
+            actual = request_json(NODE_HOST, "GET", "/admin/quota/" + quote(space, safe=""), node_secret)
+        except QuotaError:
+            note(f"quota {name}: node quota read failed")
+            continue
+        fields = " ".join(f"{key}={shown(actual.get(key))}" for key in ("override_bytes", "effective_limit_bytes")
+                          if key in actual and (type(actual[key]) is int or actual[key] is None))
+        note(f"quota {name}: node {fields or 'fields unavailable'}")
+
+
 def reconcile(authority, overrides, node_secret, billing_secret, billing_origin):
     """Prove both identities and both authority answers before any node PUT."""
     usage = prove_inventory(overrides, node_secret)
@@ -243,6 +258,7 @@ def reconcile(authority, overrides, node_secret, billing_secret, billing_origin)
             or comp["storage_limit_bytes"] < floor):
             failed.append(space.rsplit(":", 1)[1])
     if failed:
+        describe_node_limits(overrides, node_secret)
         raise QuotaError("billing authority does not cover both reviewed quota floors (failed: "
                          + ", ".join(failed) + ")")
     for space in overrides:

@@ -270,6 +270,9 @@ class AuthorityTests(unittest.TestCase):
         self.assertIn("other_fields=api_token,contact", logs)
         self.assertNotIn("person@example.invalid", logs)
         self.assertIn("quota secrets: floor=1073741824 usage_bytes=10; billing limit covers floor;", logs)
+        # The node's own view is read on failure too (GET only), so impact is visible.
+        self.assertIn("quota applications: node override_bytes=null effective_limit_bytes=123", logs)
+        self.assertIn("quota secrets: node override_bytes=null effective_limit_bytes=123", logs)
 
     def test_stale_local_override_rejects_billing_mode(self):
         self.configure("billing")
