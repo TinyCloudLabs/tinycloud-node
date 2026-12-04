@@ -762,7 +762,9 @@ Before any CVM mutation the workflow requires:
   is refused by the version guard);
 - the main compose, with its one node digest replaced by 64 zeros, to hash
   to the reviewed N0 template
-  **`cda5f5150323b740b59bc8b056dd55e0507f6c07a114001d0b91330aca28ebea`**
+  **`0e08af988fc58501643b9c1440046065e9a50b0f586b6e00c59b7618d38d1cc3`**
+  (raw `120812e4ba97574deddcc8d2233a0467aa8639529aa1ec809729a2ac61914157` normalized). Before the TC-4546 `ROCKET_MAX_BLOCKING=4096` env (it was 1024) the template was
+  `cda5f5150323b740b59bc8b056dd55e0507f6c07a114001d0b91330aca28ebea`
   (raw `3ebd7e856907b387f1a07cfaa51d8f0fe341fbb6610f8435ea7645797678d4f0` normalized). Before the TC-4519 `TINYCLOUD_STORAGE__SQL__HYDRATION_WAIT_TIMEOUT_MS=45000` env the template was
   `0ec47aa9e8119d6d4f51ee7bf0038b11264ffd7323376951f9db4d46782eae82`
   (raw `a332170aa60ce749f03ee81707c1f1cae9b164c93e7bfbaaa56b5234b495a4c8` normalized). Before the TC-4519 `space_guard_slow_wait` and `large_transfer_slow_wait` event codes in the Vector config (the log-shipper schema, pinned to tinycloud-dev-sam a4308df0, admits both) the template was
