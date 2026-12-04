@@ -2,6 +2,7 @@
 
 ## [Unreleased]
 
+- Encryption networks can have an ML-KEM-768 half for hybrid key wraps (TCW3, `x25519-mlkem768-hkdf-aes256gcm/v3`, the JavaScript SDK's format). A network created while `[global.encryption_network] network_kem_v3` is on (default `false`, env `TINYCLOUD_ENCRYPTION_NETWORK__NETWORK_KEM_V3`) gets a fresh random 64-byte ML-KEM seed, sealed beside its X25519 secret, and advertises the encapsulation key as `publicKemKey` on its descriptor. Its network key then opens v3 wraps as well as v1 and v2. Existing networks are not changed and nothing is re-wrapped; with the flag off no ML-KEM key is generated and descriptors are unchanged. `key_wrap_require_v2` now also accepts v3. **Migration:** two nullable columns on `encryption_network` (`public_kem_key`, `sealed_kem_seed`), no backfill; `down` is refused while any network has a seed. Details: TC-2518.
 - SQL: a request that finds its database actor dead no longer evicts a live replacement actor that a sibling request already respawned. The respawn paths (write and export) removed the registry entry by key alone, so concurrent siblings could each evict the previous one's live actor and hydrate the database again; they now remove only the dead actor's own entry (or an entry whose actor has exited). Details: TC-4519.
 
 ## [1.26.30] - 2026-12-04
