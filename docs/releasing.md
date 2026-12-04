@@ -858,7 +858,11 @@ instead. Accept no other ref.
   `tinycloud-node-ingress`). PR builds of the ingress image are not pushed, so
   they are not attested. Images built before TC-3839 have no provenance, so a
   rollback to one of them deploys an image that cannot be checked this way.
-- **The measured manifest.** After every check of a successful `deploy-phala`:
+- **The measured manifest.** After every check of a successful `deploy-phala`
+  (the deploy, the version check and the ingress check, then the Policy/v3
+  probes, the identity-root check and the named-keys check; a failed
+  quota step does not skip them or what follows, TC-4534, but the run still
+  ends red and reports the overrides unverified):
   1. *Capture the deployed app-compose.json* reads the CVM's compose file
      (`phala api /cvms/tinycloud-node/compose_file`). It refuses one that is
      not a JSON object or that carries `encrypted_env`. It writes the file as

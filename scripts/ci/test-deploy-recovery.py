@@ -74,7 +74,7 @@ def enabled(condition, context):
 def step_enabled(name, context):
     block = SOURCE.split("      - name: " + name + "\n", 1)[1]
     prefix = block.split("        run:", 1)[0]
-    if not context["job.success"] and "always()" not in prefix:
+    if not context["job.success"] and "always()" not in prefix and "!cancelled()" not in prefix:
         return False
     if "        if: >-\n" in prefix:
         condition = prefix.split("        if: >-\n", 1)[1].split("\n        env:", 1)[0].strip()[3:-2]
@@ -85,6 +85,11 @@ def step_enabled(name, context):
     else:
         return context["job.success"]
     return enabled(condition, context)
+
+def step_id(name):
+    block = SOURCE.split("      - name: " + name + "\n", 1)[1].split("\n      - name:", 1)[0]
+    found = re.search(r"(?m)^        id: (\w+)$", block)
+    return found[1] if found else None
 
 def input_env_for_step(name, inputs):
     block = SOURCE.split("      - name: " + name + "\n", 1)[1].split("\n      - name:", 1)[0]
@@ -320,14 +325,15 @@ class RecoveryTests(unittest.TestCase):
                 selected = dict(line.split("=", 1) for line in output.read_text().splitlines()) if output.exists() else {}
                 context.update({"steps.pin.outputs." + key: value for key, value in selected.items()})
                 context["steps.deploy.outputs.cvm_mutation_attempted"] = selected.get("cvm_mutation_attempted", "")
+                sid = step_id(name)
                 if not step_enabled(name, context):
-                    if name == "Restore storage quota overrides": context["steps.quotas.outcome"] = "skipped"
+                    if sid: context[f"steps.{sid}.outcome"] = "skipped"
                     continue
                 env.update({"EXPECTED": selected.get("version", inputs["image_version"]), "IMAGE_REVISION": selected.get("revision", REVISION)})
                 env.update(input_env_for_step(name, inputs))
                 result = subprocess.run(["bash", "--noprofile", "--norc", "-e", "-c", script], cwd=root, env=env, capture_output=True, text=True)
                 logs += result.stdout + result.stderr
-                if name == "Restore storage quota overrides": context["steps.quotas.outcome"] = "success" if result.returncode == 0 else "failure"
+                if sid: context[f"steps.{sid}.outcome"] = "success" if result.returncode == 0 else "failure"
                 if result.returncode != 0: context["job.success"] = False
             report = summary.read_text() if summary.exists() else ""
             self.assertNotIn(canary, logs + report, "Sealed canary leaked")
@@ -813,6 +819,33 @@ class RecoveryTests(unittest.TestCase):
         self.assertFalse(result["success"])
         self.assertEqual(result["events"].count("quota-put"), 2)
         self.assertNotIn("OVERRIDES UNVERIFIED", result["summary"])
+
+    def test_quota_failure_does_not_skip_the_post_deploy_gates(self):
+        # TC-4534: a failed quota verification must not skip the read-only gates (and so the signing
+        # steps after them); the job still ends red and says the overrides are unverified.
+        result = self.run_deploy(N0, {"rollback_pre_n0": "true", "rollback_privacy_mode": "keep-json-file"},
+                                 fail_at="quota", approved_privacy="keep-json-file")
+        self.assertFalse(result["success"])
+        self.assertIn("policy-probe", result["events"])
+        self.assertIn("OVERRIDES UNVERIFIED", result["summary"])
+
+    def test_provenance_runs_only_after_a_verified_deploy(self):
+        def condition(name):
+            found = re.search(r"      - name: " + re.escape(name) + r"\n(?:        id: \w+\n)?        if: \$\{\{ (.*) \}\}\n", SOURCE)
+            return found[1]
+        gates = ("deploy", "version_check", "ingress_check", "policy_routes", "identity_root", "named_keys")
+        verified = {f"steps.{gate}.outcome": "success" for gate in gates}
+        capture = condition("Capture the deployed app-compose.json")
+        self.assertTrue(enabled(capture, {**verified, "steps.quotas.outcome": "failure"}))
+        self.assertTrue(enabled(capture, {**verified, "steps.named_keys.outcome": "skipped", "inputs.rollback_pre_n0": True}))
+        for gate in gates:
+            for outcome in ("failure", "skipped"):
+                with self.subTest(gate=gate, outcome=outcome):
+                    self.assertFalse(enabled(capture, {**verified, f"steps.{gate}.outcome": outcome}))
+        for name in ("Sign provenance for the deployed app-compose.json", "Keep the deployed app-compose.json"):
+            self.assertTrue(enabled(condition(name), {"steps.compose.outcome": "success", "steps.quotas.outcome": "failure"}))
+            for outcome in ("failure", "skipped"):
+                self.assertFalse(enabled(condition(name), {"steps.compose.outcome": outcome}))
 
     # TC-3881: post-deploy read-only verification retries one transient read; mutations are never retried.
     READ_STUB = textwrap.dedent(r"""\
