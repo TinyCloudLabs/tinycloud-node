@@ -21,7 +21,8 @@ concurrency:
 
 jobs:
   # Secret scan. A PR scans only its own commits (base..head); main scans the
-  # whole history against the reviewed baseline in .gitleaksignore. The
+  # history reachable from the pushed commit (GITHUB_SHA), not every fetched
+  # branch, against the reviewed baseline in .gitleaksignore. The
   # did:key allowlist lives in .gitleaks.toml. A PR is scanned with the
   # baseline and config of its base commit, so it cannot allowlist its own
   # finding; a baseline change lands in its own PR first. Inline
@@ -74,7 +75,10 @@ jobs:
           fi
           gitleaks "${args[@]}" --log-opts="${BASE_SHA}..${HEAD_SHA}" .
         else
-          gitleaks "${args[@]}" --config .gitleaks.toml --gitleaks-ignore-path .gitleaksignore .
+          # History reachable from the scanned commit only: the default scans
+          # every fetched ref, so an unmerged branch (which its own PR scan
+          # covers) would fail main and the deploy gate.
+          gitleaks "${args[@]}" --config .gitleaks.toml --gitleaks-ignore-path .gitleaksignore --log-opts="${GITHUB_SHA}" .
         fi
 
   # Whole-workspace dependency policy (deny.toml): RustSec advisories, bans and
