@@ -59,6 +59,22 @@ if label == "tinycloud-node" {
       }
     }
   }
+  # TC-4519: a cold SQL database load whose artifact read ran past the node's slow-load threshold
+  # ships one data-free warn event with its duration. Exactly the message, the constant `event`,
+  # `elapsed_ms` and `suppressed` (the withheld count), both bounded integers; anything else
+  # leaves slow_load null and the line falls to the generic path below.
+  slow_load = null
+  if target == "tinycloud::hydration" && level == "warn" && msg == "database hydration artifact read exceeded the slow-load threshold" && length(f) == 4 && f.event == "hydration_slow_load" {
+    sl_elapsed = f.elapsed_ms
+    sl_suppressed = f.suppressed
+    if is_integer(sl_elapsed) && is_integer(sl_suppressed) {
+      sl_elapsed = int!(sl_elapsed)
+      sl_suppressed = int!(sl_suppressed)
+      if sl_elapsed >= 0 && sl_elapsed <= 9007199254740991 && sl_suppressed >= 0 && sl_suppressed <= 100000 {
+        slow_load = {"event": "node_warning", "svc": "api", "level": "warn", "event_code": "hydration_slow_load", "elapsed_ms": sl_elapsed, "suppressed": sl_suppressed}
+      }
+    }
+  }
   # TC-3973: ship the boot summary with exactly the seven bounded counters.
   backfill = null
   if target == "tinycloud_core::models::delegation_mode" && level == "info" && length(f) == 8 {
@@ -232,6 +248,8 @@ if label == "tinycloud-node" {
     out = db_event
   } else if is_object(headroom) {
     out = headroom
+  } else if is_object(slow_load) {
+    out = slow_load
   } else if is_object(backfill) {
     out = backfill
   } else if is_object(ledger_start) {
