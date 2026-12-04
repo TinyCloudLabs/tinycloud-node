@@ -315,6 +315,9 @@ pub const DEFAULT_MAX_DATABASE_BYTES: u64 = 0;
 /// 0 turns the disk headroom check off (no reservation, no free-space reads).
 /// Off by default for the same reason.
 pub const DEFAULT_MIN_FREE_BYTES: u64 = 0;
+/// How long an idle database actor stays resident before it exits. The next
+/// request after that hydrates the database again from its durable artifact.
+pub const DEFAULT_ACTOR_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
 
 /// Everything the actors need to make a commit durable and to refuse a write
 /// that would not fit.
@@ -330,6 +333,7 @@ pub struct DurabilityPolicy {
     pub budget: Arc<DiskBudget>,
     pub free_space: Arc<dyn FreeSpace>,
     pub seams: CommitSeams,
+    pub idle_timeout: std::time::Duration,
 }
 
 impl Default for DurabilityPolicy {
@@ -341,6 +345,7 @@ impl Default for DurabilityPolicy {
             budget: Arc::new(DiskBudget::default()),
             free_space: Arc::new(StatvfsFreeSpace),
             seams: CommitSeams::default(),
+            idle_timeout: DEFAULT_ACTOR_IDLE_TIMEOUT,
         }
     }
 }
@@ -351,6 +356,7 @@ impl std::fmt::Debug for DurabilityPolicy {
             .field("synchronous", &self.synchronous)
             .field("max_database_bytes", &self.max_database_bytes)
             .field("min_free_bytes", &self.min_free_bytes)
+            .field("idle_timeout", &self.idle_timeout)
             .finish_non_exhaustive()
     }
 }

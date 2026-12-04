@@ -203,7 +203,8 @@ if label == "tinycloud-node" {
       }
     }
     # TC-4519: where a slow request's time went beyond the pool and query totals, on status below 400 only (the capped
-    # 5xx class has no byte headroom for it). The wait on in-process locks and the slowest single statement (its time,
+    # 5xx class has no byte headroom for it). The wait on in-process locks, the wait in a SQL database's operation-lock or
+    # hydration queue, and the slowest single statement (its time,
     # and a closed verb and table label the node picked from fixed lists; never SQL text). Plain bounded numbers or
     # exact members of the declared sets; anything else is dropped (the event still ships).
     if status < 400 {
@@ -211,6 +212,11 @@ if label == "tinycloud-node" {
       if is_float(lock_wait) || is_integer(lock_wait) {
         lock_wait = to_float!(lock_wait)
         if lock_wait >= 0.0 && lock_wait <= 86400000.0 { out.lock_wait_ms = lock_wait }
+      }
+      sql_queue = f.sql_queue_ms
+      if is_float(sql_queue) || is_integer(sql_queue) {
+        sql_queue = to_float!(sql_queue)
+        if sql_queue >= 0.0 && sql_queue <= 86400000.0 { out.sql_queue_ms = sql_queue }
       }
       slowest_ms = f.slowest_stmt_ms
       if is_float(slowest_ms) || is_integer(slowest_ms) {

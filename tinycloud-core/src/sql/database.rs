@@ -34,7 +34,6 @@ use super::{
 const MAX_RESPONSE_SIZE: usize = 10 * 1024 * 1024; // 10MB
 const MAX_BOUNDED_QUERY_ROWS: usize = 1_000;
 const MAX_BOUNDED_QUERY_BYTES: usize = 4 * 1024 * 1024;
-const IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300); // 5 min
 
 enum DbMessage {
     Publication {
@@ -399,12 +398,13 @@ fn spawn_actor_inner(
 
         let shutdown_response = loop {
             // Block on receiving with timeout
-            let (context, msg) =
-                match rt.block_on(async { tokio::time::timeout(IDLE_TIMEOUT, rx.recv()).await }) {
-                    Ok(Some(msg)) => msg,
-                    Ok(None) => break None, // Channel closed
-                    Err(_) => break None,   // Idle timeout
-                };
+            let (context, msg) = match rt
+                .block_on(async { tokio::time::timeout(policy.idle_timeout, rx.recv()).await })
+            {
+                Ok(Some(msg)) => msg,
+                Ok(None) => break None, // Channel closed
+                Err(_) => break None,   // Idle timeout
+            };
             let _context = request_telemetry::enter(context);
 
             match msg {

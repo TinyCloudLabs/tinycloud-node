@@ -22,6 +22,7 @@ With INFO logging enabled, Rocket emits one `tinycloud::request` completion even
 | `query_time_ms` | Nonnegative numeric driver execution elapsed time; not database CPU time |
 | `query_count` | Nonnegative integer execution-attempt count, including failed attempts and awaited transaction controls |
 | `lock_wait_ms` | Nonnegative numeric milliseconds awaiting per-space sequence, per-key KV object, and shared/exclusive chain guards; excludes holding time, bounded at 24 hours |
+| `sql_queue_ms` | Nonnegative numeric milliseconds a request waited in a SQL database's queue: the per-database operation lock plus its joined hydration; separate from `lock_wait_ms`; status below 400 only; bounded at 24 hours |
 | `slowest_stmt_ms` | Optional numeric milliseconds of the request's slowest single SQL statement, including transaction controls; bounded at 24 hours, absent when no statement ran |
 | `slowest_stmt_op` | Optional closed operation label (`select`, `insert`, `update`, `delete`, `begin`, `commit`, `rollback`, `lock`, `other`); absent when no statement ran |
 | `slowest_stmt_table` | Optional table label from sorted `STATEMENT_TABLES` in `vendor/sqlx-core/src/request_telemetry.rs`; `none` for transaction controls or advisory locks, `other` for unrecognized tables; absent when no statement ran |
