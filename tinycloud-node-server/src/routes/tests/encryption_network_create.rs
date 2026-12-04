@@ -72,6 +72,8 @@ async fn half_created_network_is_missing_until_a_create_completes_it() -> Result
         threshold_t: Set(1),
         key_backend: Set(donor.key_backend),
         sealed_private_key: Set(donor.sealed_private_key),
+        public_kem_key: Set(None),
+        sealed_kem_seed: Set(None),
         created_at: Set("2026-01-01T00:00:00Z".to_string()),
         updated_at: Set("2026-01-01T00:00:00Z".to_string()),
     }
