@@ -851,7 +851,8 @@ jobs:
           # and the TC-4519 space_guard_slow_wait and large_transfer_slow_wait codes in the Vector config
           # and the TC-4519 SQL hydration wait env (45 s)
           # and the TC-4546 ROCKET_MAX_BLOCKING env (4096)
-          # (raw 120812e4… / 0e08af98… is that template; raw 3ebd7e85… / cda5f515… was the hydration wait one; raw a332170a… / 0ec47aa9… was the slow-wait codes one; raw d26dfc47… / a8bd6a79… was the sql_queue_ms one; raw 50fbb7ed… / 4d019769… was the statement timing fields one
+          # and the TC-4519 hydration_slow_load code and its shipped elapsed_ms in the Vector config
+          # (raw 59d7c2f4… / d4b15add… is that template; raw 120812e4… / 0e08af98… was the ROCKET_MAX_BLOCKING one; raw 3ebd7e85… / cda5f515… was the hydration wait one; raw a332170a… / 0ec47aa9… was the slow-wait codes one; raw d26dfc47… / a8bd6a79… was the sql_queue_ms one; raw 50fbb7ed… / 4d019769… was the statement timing fields one
           # (TC-4519), and raw 643f972c… / 146ee91f… the host health one; the line below lists the earlier ones)
           # (raw c196d21f… / 1a6a090e… with the TC-4497 deletion ledger start shape in the Vector config; 53a78d72… / 86ffe6b3… with TC-4464; 867b6da2… / 0391bb7d… with the TC-4466 cloudflared restart policy conditional on the tunnel token; cb780f0b… / b7cd7a5b… with the database pool of 20; 763caa5b… / 5323f626… with the TC-4308 5xx node_request DB timing fields and the node_request_5xx cap of 8; ef81b59f… / 693f06e8… with TC-4177, TC-4190 and the four TC-1491 P4.2a codes; a52a126d… / a6902dd5… before them; 68f00873… / 91802e6c… before the TC-4249 ingress pin; 7cc95bde… / 8c8785fb… before TC-4194; e0f99bcc… / a8fb25f7… before TC-3973; 97a180a4… / bced82d3… before the named diagnostics, db348152… / 27287a38… before TC-3284, cc219eb5… / 02d90755… before TC-3834, c6d05e1e… / 46287bc3… before TC-3739,
           # e5f1c356… / d1d2ef49… before the TC-1491 caps,
@@ -859,7 +860,7 @@ jobs:
           # 70c71aa0… / 8e602959… with the sidecar, 417719648a0c… / d6af7a70… before TC-3554,
           # 5419a6fb… before TC-1491, d703d69b… before TC-2917, 298ea356… before TC-2346,
           # 192dfb7e… before TC-1777), its single node digest normalized to 64 zeros.
-          n0_template_hash = '0e08af988fc58501643b9c1440046065e9a50b0f586b6e00c59b7618d38d1cc3'
+          n0_template_hash = 'd4b15add168e550842b7362102f1a8298e6b80dc7765dcdf9ea904a7aaebeaa4'
           node_pin = re.compile(rb'(?m)^    image: ghcr\.io/tinycloudlabs/tinycloud-node@sha256:([0-9a-f]{64})$')
           def n0_template(raw):
               pins = list(node_pin.finditer(raw))

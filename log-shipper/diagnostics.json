@@ -83,6 +83,7 @@
     "chain guard wait exceeded the slow-wait threshold": "chain_guard_slow_wait",
     "space sequence guard wait exceeded the slow-wait threshold": "space_guard_slow_wait",
     "large transfer permit wait exceeded the slow-wait threshold": "large_transfer_slow_wait",
+    "database hydration artifact read exceeded the slow-load threshold": "hydration_slow_load",
     "kv head size probe failed; size omitted": "kv_head_size_probe_failed",
     "Database checkpoint save failed; refusing its writes until the back-off ends": "sql_checkpoint_save_backoff",
     "Database exceeds the artifact read limit; not loaded": "sql_database_too_large_to_load",

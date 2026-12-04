@@ -1040,11 +1040,13 @@ impl SqlService {
             inner: self.artifact_repository.as_ref(),
             policy: self.retry_policy.clone(),
         };
+        let load_started = Instant::now();
         let loaded = tokio::time::timeout(
             self.bounds.hydration_max,
             read_artifact(&repository, "sql", &space.to_string(), db_name, &mut sink),
         )
         .await;
+        log_slow_hydration_load(load_started.elapsed());
         let meta = match loaded {
             Ok(Ok(meta)) => meta,
             Ok(Err(error)) => {
@@ -1668,6 +1670,42 @@ impl From<SqlBusyStage> for request_cancel::Stage {
             SqlBusyStage::Hydration => request_cancel::Stage::Hydration,
             SqlBusyStage::ArtifactTransfer => request_cancel::Stage::ArtifactTransfer,
         }
+    }
+}
+
+/// Target of the slow cold-load line (TC-4519).
+const HYDRATION_LOG_TARGET: &str = "tinycloud::hydration";
+
+/// A cold load whose artifact read takes longer than this is logged.
+const HYDRATION_SLOW_LOAD_THRESHOLD: Duration = Duration::from_secs(5);
+
+static HYDRATION_SLOW_LOAD_LIMITER: crate::db::SlowWaitLimiter = crate::db::SlowWaitLimiter::new();
+
+/// One warning per second per process for a cold load whose artifact read
+/// (PG, end to end) ran past [`HYDRATION_SLOW_LOAD_THRESHOLD`], whether it
+/// then succeeded or failed. Fixed vocabulary only: no key, space, database
+/// or request data. A joiner that gives up at `hydration_wait` shows as
+/// `sql_busy`; this line says how long the load itself took.
+fn log_slow_hydration_load(elapsed: Duration) {
+    if elapsed <= HYDRATION_SLOW_LOAD_THRESHOLD {
+        return;
+    }
+    emit_slow_hydration_load(
+        &HYDRATION_SLOW_LOAD_LIMITER,
+        crate::db::process_millis(),
+        elapsed,
+    );
+}
+
+fn emit_slow_hydration_load(limiter: &crate::db::SlowWaitLimiter, now_ms: u64, elapsed: Duration) {
+    if let Some(suppressed) = limiter.admit(now_ms) {
+        tracing::warn!(
+            target: HYDRATION_LOG_TARGET,
+            event = "hydration_slow_load",
+            elapsed_ms = elapsed.as_millis() as u64,
+            suppressed,
+            "database hydration artifact read exceeded the slow-load threshold"
+        );
     }
 }
 
