@@ -1,5 +1,9 @@
 # Changelog
 
+## [Unreleased]
+
+- SQL: a request that finds its database actor dead no longer evicts a live replacement actor that a sibling request already respawned. The respawn paths (write and export) removed the registry entry by key alone, so concurrent siblings could each evict the previous one's live actor and hydrate the database again; they now remove only the dead actor's own entry (or an entry whose actor has exited). Details: TC-4519.
+
 ## [1.26.30] - 2026-12-04
 
 - `node_request` adds `sql_queue_ms`: a request's wait in a SQL database's queue (the per-database operation lock plus its joined hydration), separate from `lock_wait_ms`; status below 400 only (TC-4519). New `storage.sql.actor_idle_timeout_secs` (default 300, the previous built-in value; 0 is refused) sets how long an idle SQL database actor stays resident; the production compose sets 1800, so a database used every 10-15 minutes is no longer re-streamed whole from the artifact store with its same-database requests queued behind the load. **Compose change:** `VECTOR_CONFIG_JSON` admits the field and `TINYCLOUD_STORAGE__SQL__ACTOR_IDLE_TIMEOUT_SECS=1800` is set, so the deploy-ready template hash becomes `a8bd6a7983ae220a4daff41ca8420af884aedf3ef8692213915cb046665d3cba` (was `4d019769…`).

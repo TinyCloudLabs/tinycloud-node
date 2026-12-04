@@ -108,6 +108,17 @@ pub struct DatabaseHandle {
 }
 
 impl DatabaseHandle {
+    /// Whether `other` addresses the same actor: a respawn registers a new
+    /// actor under the key of a dead one.
+    pub(crate) fn is_same_actor(&self, other: &DatabaseHandle) -> bool {
+        self.id == other.id
+    }
+
+    /// Whether the actor has exited and can no longer take a request.
+    pub(crate) fn is_closed(&self) -> bool {
+        self.tx.is_closed()
+    }
+
     /// Close the connection before acknowledging that its local files can be removed.
     pub async fn shutdown(&self) -> Result<(), SqlError> {
         let (response_tx, response_rx) = oneshot::channel();

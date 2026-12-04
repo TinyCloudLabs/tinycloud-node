@@ -580,7 +580,7 @@ impl SqlService {
             Err(SqlError::Internal(ref msg)) if msg.contains("Database actor not available") => {
                 // Actor is dead — remove stale entry and respawn
                 tracing::warn!("Dead SQL actor detected, respawning");
-                self.databases.remove(&key);
+                self.evict_dead_actor(&key, &handle);
                 handle = self.handle(space, db_name).await?;
                 handle
                     .execute_authorized(
@@ -844,12 +844,23 @@ impl SqlService {
                 {
                     // Actor is dead — remove stale entry and fall through to cold read
                     tracing::warn!("Dead SQL actor detected during export, removing");
-                    self.databases.remove(&key);
+                    self.evict_dead_actor(&key, &handle);
                 }
                 other => return other,
             }
         }
         self.handle(space, db_name).await?.export().await
+    }
+
+    /// Drop `dead` from the registry so the next `handle` hydrates a fresh
+    /// actor. The registry may by now hold a LIVE replacement that a sibling
+    /// request already respawned, and an unconditional remove would evict it
+    /// and force another hydration per sibling; so only `dead` itself, or an
+    /// entry whose actor has already exited, is removed.
+    fn evict_dead_actor(&self, key: &(String, String), dead: &DatabaseHandle) {
+        self.databases.remove_if(key, |_, registered| {
+            registered.is_same_actor(dead) || registered.is_closed()
+        });
     }
 
     pub fn db_name_from_path(path: Option<&str>) -> String {
@@ -2160,6 +2171,46 @@ mod tests {
         assert!(result.is_err(), "{result:?}");
         assert!(!service.databases.contains_key(&key));
         assert!(!service.lineage.contains_key(&key));
+    }
+
+    #[tokio::test]
+    async fn tc4519_a_stale_dead_handle_never_evicts_a_live_replacement_actor() {
+        let cache = TempDir::new().unwrap();
+        let space = test_space_id("sql-stale-handle-evict");
+        let service = SqlService::new(
+            cache.path().to_string_lossy().into_owned(),
+            u64::MAX,
+            artifact_repository().await,
+        );
+        let key = (space.to_string(), "a".to_string());
+
+        // A request holds the handle of an actor that has since died.
+        let dead = service.handle(&space, "a").await.unwrap();
+        dead.shutdown().await.unwrap();
+        service.databases.remove(&key);
+        // A sibling request already respawned the database.
+        let live = service.handle(&space, "a").await.unwrap();
+        assert!(!live.is_same_actor(&dead));
+
+        // The stale request's respawn path must leave the live actor alone.
+        service.evict_dead_actor(&key, &dead);
+        let registered = service
+            .databases
+            .get(&key)
+            .map(|entry| entry.clone())
+            .expect("the live replacement is still registered");
+        assert!(registered.is_same_actor(&live));
+        assert!(!registered.is_closed());
+
+        // When the dead actor IS the registered entry, it is still evicted and
+        // the next handle hydrates a fresh actor.
+        live.shutdown().await.unwrap();
+        service.databases.insert(key.clone(), dead.clone());
+        service.evict_dead_actor(&key, &dead);
+        assert!(!service.databases.contains_key(&key));
+        let fresh = service.handle(&space, "a").await.unwrap();
+        assert!(!fresh.is_same_actor(&dead) && !fresh.is_same_actor(&live));
+        assert!(!fresh.is_closed());
     }
 
     #[tokio::test]
