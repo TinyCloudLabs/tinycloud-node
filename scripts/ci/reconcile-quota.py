@@ -5,6 +5,7 @@ import http.client
 import json
 import os
 from pathlib import Path
+import re
 import sys
 import time
 from urllib.parse import quote, urlsplit
@@ -18,6 +19,13 @@ NODE_HOST = "node.tinycloud.xyz"
 # ~110 KiB, in October 2026): bounded at 16 MiB (~150,000 spaces).
 RESPONSE_CAP = 64 * 1024
 USAGE_RESPONSE_CAP = 16 * 1024 * 1024
+# TC-4519: non-secret billing fields printed per space (see describe()); every line is also
+# appended to the step summary.
+BILLING_FIELDS = ("active", "comp_bytes", "account_limit_bytes", "storage_limit_bytes")
+INTEREST = re.compile(r"expir|updated|created|plan|period|until|valid|start|end|renew|tier|source|reason|status|type", re.I)
+SAFE_KEY = re.compile(r"[A-Za-z0-9_]{1,48}")
+SAFE_TEXT = re.compile(r"[A-Za-z0-9:._+\-]{1,40}")
+DIAGNOSTICS = []
 
 
 class QuotaError(Exception):
@@ -135,6 +143,7 @@ def prove_inventory(overrides, node_secret):
         usage[row["space_id"]] = row.get("usage_bytes")
     if any(type(usage.get(space)) is not int or usage[space] <= 0 for space in overrides):
         raise QuotaError("both exact quota targets require positive known usage; no overrides applied")
+    return usage
 
 
 def billing_comp(space, billing_secret, origin):
@@ -155,10 +164,66 @@ def billing_comp(space, billing_secret, origin):
     return result
 
 
+def shown(value):
+    """A printable form of a scalar billing field, or None when it must not be printed."""
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if value is None:
+        return "null"
+    if isinstance(value, int):
+        return str(value)
+    if isinstance(value, str) and SAFE_TEXT.fullmatch(value):
+        return value
+    return None
+
+
+def describe(comp):
+    """Non-secret billing fields only: the four known ones, plus any other scalar whose name
+    says expiry/update/plan/period; every other key is named, never printed."""
+    parts, other = [], []
+    for key in sorted(comp, key=str):
+        if not isinstance(key, str) or not SAFE_KEY.fullmatch(key):
+            other.append("?")
+            continue
+        text = shown(comp[key]) if key in BILLING_FIELDS or INTEREST.search(key) else None
+        if text is None:
+            other.append(key)
+        else:
+            parts.append(f"{key}={text}")
+    return " ".join(parts) + (" other_fields=" + ",".join(other) if other else "")
+
+
+def note(line):
+    print(line)
+    DIAGNOSTICS.append(line)
+
+
+def describe_authority(overrides, usage, comps):
+    """TC-4519: per space, what billing answered against the reviewed floor and the node's usage,
+    on success and on failure. Short space names only; never a URL, header, secret or identity."""
+    for space, floor in overrides.items():
+        comp = comps[space]
+        if comp is None:
+            verdict, fields = "billing unavailable (404)", "-"
+        else:
+            limit = comp.get("storage_limit_bytes")
+            if not comp["active"]:
+                verdict = "billing INACTIVE"
+            elif type(limit) is not int:
+                verdict = "billing active, NO storage_limit_bytes"
+            elif limit < floor:
+                verdict = "billing limit BELOW floor"
+            else:
+                verdict = "billing limit covers floor"
+            fields = describe(comp)
+        note(f"quota {space.rsplit(':', 1)[1]}: floor={floor} usage_bytes={usage[space]}; {verdict}; billing fields: {fields}")
+
+
 def reconcile(authority, overrides, node_secret, billing_secret, billing_origin):
     """Prove both identities and both authority answers before any node PUT."""
-    prove_inventory(overrides, node_secret)
+    usage = prove_inventory(overrides, node_secret)
     comps = {space: billing_comp(space, billing_secret, billing_origin) for space in overrides}
+    describe_authority(overrides, usage, comps)
     if authority == "node-override":
         if any(comp is not None and comp["active"] for comp in comps.values()):
             raise QuotaError("authority mismatch: flip to billing")
@@ -171,11 +236,16 @@ def reconcile(authority, overrides, node_secret, billing_secret, billing_origin)
                 or actual["effective_limit_bytes"] != limit):
                 raise QuotaError("quota override and effective limit did not both verify")
         return "Quota overrides verified: " + "; ".join(f"{name}={limit}" for name, limit in LIMITS.items()) + "."
+    failed = []
     for space, floor in overrides.items():
         comp = comps[space]
         if (comp is None or not comp["active"] or type(comp["storage_limit_bytes"]) is not int
             or comp["storage_limit_bytes"] < floor):
-            raise QuotaError("billing authority does not cover both reviewed quota floors")
+            failed.append(space.rsplit(":", 1)[1])
+    if failed:
+        raise QuotaError("billing authority does not cover both reviewed quota floors (failed: "
+                         + ", ".join(failed) + ")")
+    for space in overrides:
         actual = request_json(NODE_HOST, "GET", "/admin/quota/" + quote(space, safe=""), node_secret)
         if actual.get("space_id") != space or "override_bytes" not in actual:
             raise QuotaError("node quota readback is invalid")
@@ -190,6 +260,7 @@ def main(argv=None):
     modes.add_argument("--validate-only", action="store_true")
     modes.add_argument("--preflight", action="store_true")
     args = parser.parse_args(argv)
+    del DIAGNOSTICS[:]
     try:
         authority, overrides = load_configuration(CONFIG_PATH)
         if args.validate_only:
@@ -211,7 +282,7 @@ def main(argv=None):
     summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
     if summary_path:
         with open(summary_path, "a") as summary:
-            summary.write(message + "\n")
+            summary.write("".join(line + "\n" for line in DIAGNOSTICS) + message + "\n")
     return code
 
 

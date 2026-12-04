@@ -251,6 +251,26 @@ class AuthorityTests(unittest.TestCase):
                 self.assertEqual(self.run_main()[0], 1)
                 self.assertEqual(self.puts(), [])
 
+    def test_failure_names_the_space_and_prints_only_non_secret_billing_fields(self):
+        # TC-4519: an unverified run must say which space failed and why, per space.
+        self.configure("billing")
+        self.billing_active()
+        first = next(iter(LIMITS))
+        self.billing_body[first].update({"storage_limit_bytes": None, "expires_at": "2026-12-04T00:00:00Z",
+                                         "plan": "comp-pro", "contact": "person@example.invalid",
+                                         "api_token": self.billing_secret})
+        code, logs = self.run_main()
+        self.assertEqual(code, 1)
+        self.assertEqual(self.puts(), [])
+        self.assertIn("(failed: applications)", logs)
+        self.assertIn("quota applications: floor=5368709120 usage_bytes=10; billing active, NO storage_limit_bytes;", logs)
+        self.assertIn("expires_at=2026-12-04T00:00:00Z", logs)
+        self.assertIn("plan=comp-pro", logs)
+        self.assertIn("storage_limit_bytes=null", logs)
+        self.assertIn("other_fields=api_token,contact", logs)
+        self.assertNotIn("person@example.invalid", logs)
+        self.assertIn("quota secrets: floor=1073741824 usage_bytes=10; billing limit covers floor;", logs)
+
     def test_stale_local_override_rejects_billing_mode(self):
         self.configure("billing")
         self.billing_active()
