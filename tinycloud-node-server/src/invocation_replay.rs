@@ -4,7 +4,8 @@ use rocket::http::Status;
 use time::{Duration, OffsetDateTime};
 use tinycloud_core::models::invocation_replay;
 use tinycloud_core::sea_orm::{
-    sea_query::OnConflict, ActiveValue::Set, ColumnTrait, Condition, EntityTrait, QueryFilter,
+    sea_query::OnConflict, ActiveValue::Set, ColumnTrait, Condition, DbErr, EntityTrait,
+    QueryFilter,
 };
 use tinycloud_core::RecoveringConnection;
 use tinycloud_core::{
@@ -33,6 +34,10 @@ pub enum InvocationReplayError {
     Duplicate,
     #[error("invocation replay storage unavailable")]
     Database,
+    /// A request-path reservation that failed: the answer already classified
+    /// by `crate::routes::database_failure`.
+    #[error("{body}")]
+    Failed { status: Status, body: String },
     #[error("policy-session invocation is missing a nonce")]
     MissingNonce,
 }
@@ -180,7 +185,7 @@ impl InvocationReplayCache {
                     tinycloud_core::db_pool::transient_error_class(&error).unwrap_or("database"),
                 "invocation replay insert failed"
             );
-            InvocationReplayError::Database
+            replay_insert_failure(&error)
         })?;
 
         if inserted == 0 {
@@ -238,11 +243,28 @@ fn invoker_nonce_key(invoker: &str, nonce: &str) -> Hash {
     hash(&preimage)
 }
 
+/// The answer to a failed replay reservation, classified like every other
+/// database failure: a transient error is a retryable `503`, a failure after
+/// the insert may have been applied is `outcome_unknown`, anything else a
+/// plain `500`. The reservation is an INSERT, so only a connection that was
+/// never acquired is known not to have applied it.
+fn replay_insert_failure(error: &DbErr) -> InvocationReplayError {
+    let write_may_have_applied = !matches!(error, DbErr::ConnectionAcquire(_));
+    let (status, body) = crate::routes::database_failure(
+        tinycloud_core::failure_diagnostic::Service::Other,
+        error,
+        write_may_have_applied,
+        InvocationReplayError::Database.to_string(),
+    );
+    InvocationReplayError::Failed { status, body }
+}
+
 impl From<InvocationReplayError> for (Status, String) {
     fn from(err: InvocationReplayError) -> Self {
         match err {
             InvocationReplayError::Duplicate => (Status::Conflict, err.to_string()),
             InvocationReplayError::Database => (Status::InternalServerError, err.to_string()),
+            InvocationReplayError::Failed { status, body } => (status, body),
             InvocationReplayError::MissingNonce => (Status::Unauthorized, err.to_string()),
         }
     }
@@ -325,6 +347,30 @@ mod tests {
         ConnectOptions, Database, DatabaseConnection, EntityTrait, PaginatorTrait,
     };
     use tinycloud_core::sea_orm_migration::MigratorTrait;
+
+    #[test]
+    fn replay_reservation_failures_are_classified_like_other_database_failures() {
+        use tinycloud_core::sea_orm::error::{ConnAcquireErr, RuntimeErr, SqlxError};
+        let answer = |error: &DbErr| <(Status, String)>::from(replay_insert_failure(error));
+
+        // No connection was acquired: nothing was written, retry is safe.
+        let (status, body) = answer(&DbErr::ConnectionAcquire(ConnAcquireErr::Timeout));
+        assert_eq!(status, Status::ServiceUnavailable);
+        assert!(body.starts_with("unavailable_retryable:"), "{body}");
+
+        // A connection that died under the INSERT: it may have landed.
+        let lost = DbErr::Exec(RuntimeErr::SqlxError(SqlxError::Io(std::io::Error::from(
+            std::io::ErrorKind::TimedOut,
+        ))));
+        let (status, body) = answer(&lost);
+        assert_eq!(status, Status::InternalServerError);
+        assert!(body.starts_with("outcome_unknown:"), "{body}");
+
+        // Not a transient failure: still a plain 500 with the stable text.
+        let (status, body) = answer(&DbErr::Custom("boom".to_owned()));
+        assert_eq!(status, Status::InternalServerError);
+        assert_eq!(body, "invocation replay storage unavailable");
+    }
 
     async fn connect_database(url: &str) -> DatabaseConnection {
         let mut options = ConnectOptions::new(url.to_owned());
