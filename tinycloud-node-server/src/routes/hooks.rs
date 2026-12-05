@@ -127,15 +127,9 @@ async fn authorize_admitted(
     config: &Config,
     now: OffsetDateTime,
 ) -> Result<AdmittedInvocation, InvokeError> {
-    let expiration = invocation.0.invocation.payload().expiration.as_seconds();
     let admitted = AdmittedInvocation::admit(invocation, config.invocation.max_lifetime_secs)
         .await
-        .map_err(|error| {
-            (
-                Status::Unauthorized,
-                super::admission_refusal_message(&error, expiration, OffsetDateTime::now_utc()),
-            )
-        })?;
+        .map_err(|error| (Status::Unauthorized, error.to_string()))?;
     for space in admitted.invocation().0.spaces() {
         tinycloud_core::request_telemetry::observe_space(space);
     }
@@ -225,6 +219,13 @@ fn authorize_ticket_scopes(
     Ok(())
 }
 
+/// Body prefix of the ticket mint's 401 when the invocation's own signed expiry
+/// has passed: a client that signs again can succeed (TC-4548).
+const INVOCATION_EXPIRED: &str = "invocation_expired";
+/// Body prefix of the ticket mint's 401 when the authorizing delegation chain
+/// has ended: signing the invocation again cannot succeed (TC-4548).
+const AUTHORITY_EXPIRED: &str = "authority_expired";
+
 /// The 401 of a ticket that would already be expired. The prefix says which
 /// end passed, so a client knows whether signing again can help: the
 /// invocation's own signed expiry (`invocation_expired`, TC-4548) or the end
@@ -233,9 +234,9 @@ fn authorize_ticket_scopes(
 fn ticket_expiry_refusal(invocation_exp: i64, parent_exp: i64, now: i64) -> (Status, String) {
     let message = "hook ticket expired immediately";
     let body = if invocation_exp <= now {
-        format!("{}: {message}", super::INVOCATION_EXPIRED)
+        format!("{INVOCATION_EXPIRED}: {message}")
     } else if parent_exp <= now {
-        format!("{}: {message}", super::AUTHORITY_EXPIRED)
+        format!("{AUTHORITY_EXPIRED}: {message}")
     } else {
         message.to_string()
     };
@@ -1557,31 +1558,6 @@ mod tests {
         assert_eq!(
             ticket_expiry_refusal(500, 500, 100).1,
             "hook ticket expired immediately"
-        );
-    }
-
-    #[test]
-    fn admission_time_refusal_is_prefixed_only_when_the_invocation_expired() {
-        use tinycloud_core::models::invocation::{Error, InvocationError};
-        use tinycloud_core::AdmissionError;
-        let now = OffsetDateTime::from_unix_timestamp(1_000).unwrap();
-        let invalid_time =
-            AdmissionError::Invocation(Error::InvalidInvocation(InvocationError::InvalidTime));
-
-        // Past its signed exp: re-signing helps.
-        assert_eq!(
-            crate::routes::admission_refusal_message(&invalid_time, 999.0, now),
-            "invocation_expired: Invocation expired or not yet valid"
-        );
-        // Not yet valid: unchanged text, no prefix.
-        assert_eq!(
-            crate::routes::admission_refusal_message(&invalid_time, 2_000.0, now),
-            "Invocation expired or not yet valid"
-        );
-        // Any other admission refusal keeps its own text.
-        assert_eq!(
-            crate::routes::admission_refusal_message(&AdmissionError::LifetimeExceeded, 999.0, now),
-            "Invocation lifetime exceeds server maximum"
         );
     }
 

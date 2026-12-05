@@ -2122,41 +2122,6 @@ fn classify_invocation_time_rejection(
     }
 }
 
-/// Body prefix of a 401 whose cause is the invocation's own signed expiry:
-/// a client that signs again can succeed (TC-4548).
-pub(crate) const INVOCATION_EXPIRED: &str = "invocation_expired";
-/// Body prefix of a 401 whose cause is the end of the authorizing delegation
-/// chain: signing the invocation again cannot succeed (TC-4548).
-pub(crate) const AUTHORITY_EXPIRED: &str = "authority_expired";
-
-/// The 401 text of an `InvalidTime` rejection: prefixed with
-/// [`INVOCATION_EXPIRED`] when the signed `exp` has passed, unchanged when
-/// the window has not opened yet.
-pub(crate) fn invalid_time_message(expiration_secs: f64, now: OffsetDateTime) -> String {
-    let message = invocation_model::InvocationError::InvalidTime.to_string();
-    if now.unix_timestamp() as f64 >= expiration_secs {
-        format!("{INVOCATION_EXPIRED}: {message}")
-    } else {
-        message
-    }
-}
-
-/// The 401 text of an admission refusal: `InvalidTime` as
-/// [`invalid_time_message`], every other cause as its own text.
-pub(crate) fn admission_refusal_message(
-    error: &AdmissionError,
-    expiration_secs: f64,
-    now: OffsetDateTime,
-) -> String {
-    match error {
-        AdmissionError::Invocation(invocation_model::Error::InvalidInvocation(
-            invocation_model::InvocationError::InvalidTime,
-        )) => invalid_time_message(expiration_secs, now),
-        AdmissionError::Invocation(e) => e.to_string(),
-        AdmissionError::LifetimeExceeded => error.to_string(),
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 async fn prepare_space_purge_leases(
     tinycloud: &TinyCloud,
@@ -2249,14 +2214,13 @@ async fn invoke_impl(
         // (a) Cheap, crypto-free, reject-only time precheck: obviously expired
         // or not-yet-valid envelopes are rejected before we pay for DID
         // resolution, so a slow resolver cannot extend pre-admission work.
-        let expiration = i.0 .0.invocation.payload().expiration.as_seconds();
         if i.0 .0.invocation.payload().validate_time(None).is_err() {
             crate::prometheus::observe_invocation_time_rejection(
                 classify_invocation_time_rejection(&i.0 .0, now),
             );
             return Err(InvokeError::Text(
                 Status::Unauthorized,
-                invalid_time_message(expiration, now),
+                invocation_model::InvocationError::InvalidTime.to_string(),
             ));
         }
 
@@ -2265,10 +2229,11 @@ async fn invoke_impl(
         let admitted = AdmittedInvocation::admit(i.0, config.invocation.max_lifetime_secs)
             .await
             .map_err(|error| {
-                (
-                    Status::Unauthorized,
-                    admission_refusal_message(&error, expiration, OffsetDateTime::now_utc()),
-                )
+                let message = match &error {
+                    AdmissionError::Invocation(e) => e.to_string(),
+                    AdmissionError::LifetimeExceeded => error.to_string(),
+                };
+                (Status::Unauthorized, message)
             })?;
         tinycloud.check_registry_capabilities(&admitted.invocation().0.capabilities)
             .await.map_err(registry_failure)?;
