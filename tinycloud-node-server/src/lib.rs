@@ -53,6 +53,7 @@ pub mod runtime;
 pub mod share_email;
 #[cfg(tinycloud_legacy_share_v2)]
 pub mod share_v2;
+pub mod space_create_limit;
 #[cfg(not(tinycloud_legacy_share_v2))]
 pub mod share_v2 {
     #[derive(serde::Serialize)]
@@ -790,6 +791,10 @@ pub fn resolve_runtime_config(tinycloud_config: &Config) -> Result<Config> {
     resolved.spaces.validate().map_err(anyhow::Error::msg)?;
     resolved
         .session_retire
+        .validate()
+        .map_err(anyhow::Error::msg)?;
+    resolved
+        .space_create_limit
         .validate()
         .map_err(anyhow::Error::msg)?;
     resolved
@@ -1544,6 +1549,8 @@ pub async fn app_with_control(
     let replay_max_lifetime_secs = tinycloud_config.invocation.max_lifetime_secs;
 
     let rate_limiter = RateLimiter::new(&tinycloud_config.public_spaces);
+    let space_create_limiter =
+        space_create_limit::SpaceCreateLimiter::new(&tinycloud_config.space_create_limit);
     // TC-3443: the retire request's audience is this node's DID, the one
     // owner-signed key deletes are addressed to.
     let session_retire_runtime = SessionRetireRuntime::new(
@@ -1751,6 +1758,7 @@ pub async fn app_with_control(
         .manage(egress_policy)
         .manage(rate_limiter)
         .manage(session_retire_runtime)
+        .manage(space_create_limiter)
         .manage(tee_context)
         .manage(encryption_service)
         .manage(policy_v3_runtime)
