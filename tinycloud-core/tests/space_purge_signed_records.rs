@@ -1294,3 +1294,107 @@ async fn postgres_tc4092_sweep_tombstones_a_deleted_revocation_and_deletes_its_l
     assert_eq!(leases, 0, "the lease row goes with its delegation");
     f.dispose().await;
 }
+
+/// TC-4519: the worker's 10 s tick must never queue for the exclusive purge
+/// guard while nothing is due. A queued exclusive request would hold every new
+/// writer (shared takers) behind the slowest open writer.
+#[tokio::test]
+async fn postgres_idle_sweep_tick_never_enters_the_guard_queue() {
+    let Some(f) = Fixture::new(false).await else {
+        return;
+    };
+    let open_writer = f.db.begin().await.unwrap();
+    records::operation(&open_writer).await.unwrap();
+    let tick = records::sweep_next(&f.db, &f.keys, None);
+    let new_writer_commits = async {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let new_writer = f.db.begin().await.unwrap();
+        records::operation(&new_writer).await.unwrap();
+        new_writer.commit().await.unwrap();
+    };
+    let (ticked, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(tick, new_writer_commits)
+    })
+    .await
+    .expect("an idle sweep tick waited for an open writer or queued a new one");
+    assert!(!ticked.unwrap());
+    open_writer.commit().await.unwrap();
+    f.dispose().await;
+}
+
+/// TC-4519: a due sweep skips the tick while a writer holds the guard, leaves
+/// the job due, blocks nobody, and runs on the first tick after the writer ends.
+#[tokio::test]
+async fn postgres_due_sweep_skips_while_a_writer_holds_the_guard_then_runs() {
+    let Some(f) = Fixture::new(false).await else {
+        return;
+    };
+    let parent = f.stored("delegation", &scopes(&[A, B]), 3600, &[]).await;
+    let mut control = scopes(&[A]);
+    control.push(format!("urn:cid:{}", parent.id.to_cid(0x55)));
+    let grant = f.stored("delegation", &control, 3600, &[]).await;
+    let a = f.accept(A).await;
+    assert!(f.finish(&a).await);
+    assert_eq!(
+        records::sweep(&f.db, &a.job.purge_id, &f.keys, None)
+            .await
+            .unwrap(),
+        2
+    );
+    let tx = f.db.begin().await.unwrap();
+    records::operation(&tx).await.unwrap();
+    let bytes = f.revocation_bytes(parent.id);
+    models::revocation::ActiveModel {
+        id: Set(hash(&bytes)),
+        revoker: Set(f.issuer.clone()),
+        revoked: Set(parent.id),
+        serialization: Set(bytes),
+        revoked_at: Set(Some(OffsetDateTime::now_utc())),
+    }
+    .insert(&tx)
+    .await
+    .unwrap();
+    records::request_for_records(&tx, &[parent.id])
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+
+    let open_writer = f.db.begin().await.unwrap();
+    records::operation(&open_writer).await.unwrap();
+    let skipped = tokio::time::timeout(
+        Duration::from_secs(5),
+        records::sweep_next(&f.db, &f.keys, None),
+    )
+    .await
+    .expect("a due sweep waited for an open writer")
+    .unwrap();
+    assert!(
+        !skipped,
+        "the tick is skipped while a writer holds the guard"
+    );
+    assert!(delegation::Entity::find_by_id(parent.id)
+        .one(&f.db)
+        .await
+        .unwrap()
+        .is_some());
+    let new_writer = f.db.begin().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), records::operation(&new_writer))
+        .await
+        .expect("a skipped tick left a request in the guard queue")
+        .unwrap();
+    new_writer.commit().await.unwrap();
+    open_writer.commit().await.unwrap();
+
+    assert!(records::sweep_next(&f.db, &f.keys, None).await.unwrap());
+    assert!(delegation::Entity::find_by_id(parent.id)
+        .one(&f.db)
+        .await
+        .unwrap()
+        .is_none());
+    assert!(delegation::Entity::find_by_id(grant.id)
+        .one(&f.db)
+        .await
+        .unwrap()
+        .is_none());
+    f.dispose().await;
+}
