@@ -358,7 +358,12 @@ fn check_event(event: &Value, method: &str, route: &str, status: u16) {
         event["latency_us"].as_u64().is_some(),
         "integer latency: {event}"
     );
-    for field in ["pool_wait_ms", "query_time_ms"] {
+    for field in [
+        "pool_wait_ms",
+        "query_time_ms",
+        "lock_wait_ms",
+        "sql_queue_ms",
+    ] {
         let value = event[field]
             .as_f64()
             .unwrap_or_else(|| panic!("numeric {field}: {event}"));
@@ -381,6 +386,11 @@ fn check_event(event: &Value, method: &str, route: &str, status: u16) {
         "pool_wait_ms",
         "query_time_ms",
         "query_count",
+        "lock_wait_ms",
+        "sql_queue_ms",
+        "slowest_stmt_ms",
+        "slowest_stmt_op",
+        "slowest_stmt_table",
         "account_hash",
         "space_hash",
     ];

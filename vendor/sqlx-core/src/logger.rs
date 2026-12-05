@@ -66,7 +66,7 @@ pub struct QueryLogger<'q> {
     rows_affected: u64,
     start: Instant,
     settings: LogSettings,
-    telemetry: Option<crate::request_telemetry::QueryTimer>,
+    telemetry: Option<crate::request_telemetry::QueryTimer<'q>>,
 }
 
 impl<'q> QueryLogger<'q> {
@@ -77,7 +77,7 @@ impl<'q> QueryLogger<'q> {
             rows_affected: 0,
             start: Instant::now(),
             settings,
-            telemetry: Some(crate::request_telemetry::QueryTimer::new()),
+            telemetry: Some(crate::request_telemetry::QueryTimer::new_with_sql(sql)),
         }
     }
 

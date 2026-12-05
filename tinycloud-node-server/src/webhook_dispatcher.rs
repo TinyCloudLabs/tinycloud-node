@@ -439,7 +439,11 @@ impl WebhookDispatcher {
 pub fn spawn_webhook_dispatcher(dispatcher: WebhookDispatcher) {
     rocket::tokio::spawn(async move {
         loop {
-            if dispatcher.dispatch_due_once().await.is_err() {
+            let pass = crate::node_health::track(
+                crate::node_health::Job::WebhookDispatch,
+                dispatcher.dispatch_due_once(),
+            );
+            if pass.await.is_err() {
                 tracing::warn!("webhook dispatcher loop failed");
             }
 

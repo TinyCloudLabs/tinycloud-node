@@ -27,6 +27,11 @@ mod operation_actor_tests;
 pub mod policy;
 
 const PAGE: usize = 64;
+/// The completed purge whose residue sweep is due. Read bare to probe for work,
+/// and with `FOR UPDATE SKIP LOCKED` to claim it under the purge guard.
+const DUE_SWEEP: &str = "SELECT purge_id FROM space_purge_job j WHERE phase='complete' AND next_attempt_at<=clock_timestamp()
+         AND EXISTS(SELECT 1 FROM space_purge_shared_residue r WHERE r.purge_id=j.purge_id)
+         ORDER BY next_attempt_at,purge_id LIMIT 1";
 pub const SWEEP_INTERVAL_SECONDS: i64 = 24 * 60 * 60;
 
 pub async fn lock<C: ConnectionTrait>(db: &C) -> Result<(), DbErr> {
@@ -1266,12 +1271,46 @@ pub async fn sweep_next(
     keys: &LedgerKeys,
     encryption: Option<&ColumnEncryption>,
 ) -> Result<bool, DbErr> {
+    // TC-4519: the worker runs this every 10 s, and the guard is the exclusive
+    // key every write transaction takes shared as its first statement. A
+    // blocking exclusive request queues behind the slowest open writer and
+    // holds every NEW writer behind itself, so an idle tick must never ask for
+    // it. Look for due work first, without the guard (a plain read), and
+    // return when there is none.
+    if db
+        .query_one(Statement::from_string(
+            DatabaseBackend::Postgres,
+            DUE_SWEEP.to_owned(),
+        ))
+        .await?
+        .is_none()
+    {
+        return Ok(false);
+    }
     let tx = db.begin().await?;
-    lock(&tx).await?;
-    let row=tx.query_one(Statement::from_string(DatabaseBackend::Postgres,
-        "SELECT purge_id FROM space_purge_job j WHERE phase='complete' AND next_attempt_at<=clock_timestamp()
-         AND EXISTS(SELECT 1 FROM space_purge_shared_residue r WHERE r.purge_id=j.purge_id)
-         ORDER BY next_attempt_at,purge_id LIMIT 1 FOR UPDATE SKIP LOCKED".to_owned())).await?;
+    // Work is due: take the guard only if it is free right now. An open writer
+    // holds it shared; skipping leaves the job due, and the next tick retries.
+    let free = tx
+        .query_one(Statement::from_string(
+            DatabaseBackend::Postgres,
+            "SELECT pg_try_advisory_xact_lock(1413698384,2871) AS free".to_owned(),
+        ))
+        .await?
+        .map(|row| row.try_get::<bool>("", "free"))
+        .transpose()?
+        .unwrap_or(false);
+    if !free {
+        tx.rollback().await?;
+        tracing::debug!("space purge residue sweep deferred: purge guard is held");
+        return Ok(false);
+    }
+    // Claim the job again under the guard: the probe above ran without it.
+    let row = tx
+        .query_one(Statement::from_string(
+            DatabaseBackend::Postgres,
+            format!("{DUE_SWEEP} FOR UPDATE SKIP LOCKED"),
+        ))
+        .await?;
     let Some(row) = row else {
         tx.rollback().await?;
         return Ok(false);

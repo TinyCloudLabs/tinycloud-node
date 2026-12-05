@@ -74,7 +74,7 @@ def enabled(condition, context):
 def step_enabled(name, context):
     block = SOURCE.split("      - name: " + name + "\n", 1)[1]
     prefix = block.split("        run:", 1)[0]
-    if not context["job.success"] and "always()" not in prefix:
+    if not context["job.success"] and "always()" not in prefix and "!cancelled()" not in prefix:
         return False
     if "        if: >-\n" in prefix:
         condition = prefix.split("        if: >-\n", 1)[1].split("\n        env:", 1)[0].strip()[3:-2]
@@ -85,6 +85,11 @@ def step_enabled(name, context):
     else:
         return context["job.success"]
     return enabled(condition, context)
+
+def step_id(name):
+    block = SOURCE.split("      - name: " + name + "\n", 1)[1].split("\n      - name:", 1)[0]
+    found = re.search(r"(?m)^        id: (\w+)$", block)
+    return found[1] if found else None
 
 def input_env_for_step(name, inputs):
     block = SOURCE.split("      - name: " + name + "\n", 1)[1].split("\n      - name:", 1)[0]
@@ -145,6 +150,7 @@ elif name=='node':
     assert 'BETTERSTACK_SOURCE_TOKEN' in names and 'QUOTA_BILLING_ADMIN_SECRET' not in names
     data=json.loads(state.read_text()); data['values']['env_names']=names; state.write_text(json.dumps(data))
     sealed=dict(row.split('=',1) for row in Path('.phala-prod.env').read_text().splitlines()); event('sealed-named-keys-v1='+sealed.get('NAMED_KEYS_V1','<absent>'))
+    data=json.loads(state.read_text()); data['values']['sealed_sql_identity_fence']=sealed.get('SQL_IDENTITY_FENCE','<absent>'); state.write_text(json.dumps(data))
     if args[-1]=='--check':
         event('whitelist-check')
         # What sync.mjs does when the CVM's allowed_envs names a variable the sealed file lacks.
@@ -319,21 +325,39 @@ class RecoveryTests(unittest.TestCase):
                 selected = dict(line.split("=", 1) for line in output.read_text().splitlines()) if output.exists() else {}
                 context.update({"steps.pin.outputs." + key: value for key, value in selected.items()})
                 context["steps.deploy.outputs.cvm_mutation_attempted"] = selected.get("cvm_mutation_attempted", "")
+                sid = step_id(name)
                 if not step_enabled(name, context):
-                    if name == "Restore storage quota overrides": context["steps.quotas.outcome"] = "skipped"
+                    if sid: context[f"steps.{sid}.outcome"] = "skipped"
                     continue
                 env.update({"EXPECTED": selected.get("version", inputs["image_version"]), "IMAGE_REVISION": selected.get("revision", REVISION)})
                 env.update(input_env_for_step(name, inputs))
                 result = subprocess.run(["bash", "--noprofile", "--norc", "-e", "-c", script], cwd=root, env=env, capture_output=True, text=True)
                 logs += result.stdout + result.stderr
-                if name == "Restore storage quota overrides": context["steps.quotas.outcome"] = "success" if result.returncode == 0 else "failure"
+                if sid: context[f"steps.{sid}.outcome"] = "success" if result.returncode == 0 else "failure"
                 if result.returncode != 0: context["job.success"] = False
             report = summary.read_text() if summary.exists() else ""
             self.assertNotIn(canary, logs + report, "Sealed canary leaked")
             self.assertFalse((root / ".phala-prod.env").exists(), "Sealed env was not cleaned")
             return {"success": context["job.success"], "events": json.loads(state.read_text())["events"],
                     "compose": compose_path.read_bytes(), "summary": report, "logs": logs,
-                    "env_names": json.loads(state.read_text())["values"].get("env_names", [])}
+                    "env_names": json.loads(state.read_text())["values"].get("env_names", []),
+                    "sealed_sql_identity_fence": json.loads(state.read_text())["values"].get("sealed_sql_identity_fence")}
+
+    def test_deploy_requires_explicit_sql_identity_fence(self):
+        # 2026-11-28: a deploy that omitted the fence got the old default (true) and fenced
+        # production SQL and writes. Without an explicit true/false nothing may run.
+        for value in ("unset", ""):
+            with self.subTest(value=value):
+                result = self.run_deploy(N0, {"sql_identity_fence": value})
+                self.assertFalse(result["success"])
+                self.assertEqual(result["events"], [])
+                self.assertIn("requires an explicit -f sql_identity_fence=false", result["logs"])
+        # An explicit choice reaches the sealed env unchanged.
+        for value in ("true", "false"):
+            with self.subTest(value=value):
+                result = self.run_deploy(N0, {"sql_identity_fence": value})
+                self.assertTrue(result["success"], result["logs"])
+                self.assertEqual(result["sealed_sql_identity_fence"], value)
 
     def test_recovery_current_pre_n0_and_reviewed_n0(self):
         for compose in (PRE_N0_TEMPLATE, PRE_N0, N0):
@@ -796,6 +820,33 @@ class RecoveryTests(unittest.TestCase):
         self.assertEqual(result["events"].count("quota-put"), 2)
         self.assertNotIn("OVERRIDES UNVERIFIED", result["summary"])
 
+    def test_quota_failure_does_not_skip_the_post_deploy_gates(self):
+        # TC-4534: a failed quota verification must not skip the read-only gates (and so the signing
+        # steps after them); the job still ends red and says the overrides are unverified.
+        result = self.run_deploy(N0, {"rollback_pre_n0": "true", "rollback_privacy_mode": "keep-json-file"},
+                                 fail_at="quota", approved_privacy="keep-json-file")
+        self.assertFalse(result["success"])
+        self.assertIn("policy-probe", result["events"])
+        self.assertIn("OVERRIDES UNVERIFIED", result["summary"])
+
+    def test_provenance_runs_only_after_a_verified_deploy(self):
+        def condition(name):
+            found = re.search(r"      - name: " + re.escape(name) + r"\n(?:        id: \w+\n)?        if: \$\{\{ (.*) \}\}\n", SOURCE)
+            return found[1]
+        gates = ("deploy", "version_check", "ingress_check", "policy_routes", "identity_root", "named_keys")
+        verified = {f"steps.{gate}.outcome": "success" for gate in gates}
+        capture = condition("Capture the deployed app-compose.json")
+        self.assertTrue(enabled(capture, {**verified, "steps.quotas.outcome": "failure"}))
+        self.assertTrue(enabled(capture, {**verified, "steps.named_keys.outcome": "skipped", "inputs.rollback_pre_n0": True}))
+        for gate in gates:
+            for outcome in ("failure", "skipped"):
+                with self.subTest(gate=gate, outcome=outcome):
+                    self.assertFalse(enabled(capture, {**verified, f"steps.{gate}.outcome": outcome}))
+        for name in ("Sign provenance for the deployed app-compose.json", "Keep the deployed app-compose.json"):
+            self.assertTrue(enabled(condition(name), {"steps.compose.outcome": "success", "steps.quotas.outcome": "failure"}))
+            for outcome in ("failure", "skipped"):
+                self.assertFalse(enabled(condition(name), {"steps.compose.outcome": outcome}))
+
     # TC-3881: post-deploy read-only verification retries one transient read; mutations are never retried.
     READ_STUB = textwrap.dedent(r"""\
         #!/usr/bin/env bash
@@ -900,6 +951,8 @@ class RecoveryTests(unittest.TestCase):
                 self.assertEqual(tokens[:6], ["gh", "workflow", "run", "docker.yml", "-R", "TinyCloudLabs/tinycloud-node"])
                 self.assertEqual(tokens[tokens.index("--ref") + 1], "main")
                 inputs = dict(tokens[index + 1].split("=", 1) for index, value in enumerate(tokens) if value == "-f")
+                # Copy-paste commands must state the fence; run_deploy's default must not paper over an omission.
+                self.assertEqual(inputs.get("sql_identity_fence"), "false", f"{heading}: production commands state -f sql_identity_fence=false")
                 mode = inputs.get("rollback_privacy_mode", "")
                 rollback_args = {}
                 if heading == "### Audited rollback to a prior N0 release":

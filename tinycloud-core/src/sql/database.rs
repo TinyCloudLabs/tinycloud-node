@@ -34,7 +34,6 @@ use super::{
 const MAX_RESPONSE_SIZE: usize = 10 * 1024 * 1024; // 10MB
 const MAX_BOUNDED_QUERY_ROWS: usize = 1_000;
 const MAX_BOUNDED_QUERY_BYTES: usize = 4 * 1024 * 1024;
-const IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300); // 5 min
 
 enum DbMessage {
     Publication {
@@ -109,6 +108,17 @@ pub struct DatabaseHandle {
 }
 
 impl DatabaseHandle {
+    /// Whether `other` addresses the same actor: a respawn registers a new
+    /// actor under the key of a dead one.
+    pub(crate) fn is_same_actor(&self, other: &DatabaseHandle) -> bool {
+        self.id == other.id
+    }
+
+    /// Whether the actor has exited and can no longer take a request.
+    pub(crate) fn is_closed(&self) -> bool {
+        self.tx.is_closed()
+    }
+
     /// Close the connection before acknowledging that its local files can be removed.
     pub async fn shutdown(&self) -> Result<(), SqlError> {
         let (response_tx, response_rx) = oneshot::channel();
@@ -399,12 +409,13 @@ fn spawn_actor_inner(
 
         let shutdown_response = loop {
             // Block on receiving with timeout
-            let (context, msg) =
-                match rt.block_on(async { tokio::time::timeout(IDLE_TIMEOUT, rx.recv()).await }) {
-                    Ok(Some(msg)) => msg,
-                    Ok(None) => break None, // Channel closed
-                    Err(_) => break None,   // Idle timeout
-                };
+            let (context, msg) = match rt
+                .block_on(async { tokio::time::timeout(policy.idle_timeout, rx.recv()).await })
+            {
+                Ok(Some(msg)) => msg,
+                Ok(None) => break None, // Channel closed
+                Err(_) => break None,   // Idle timeout
+            };
             let _context = request_telemetry::enter(context);
 
             match msg {

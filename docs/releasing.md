@@ -183,6 +183,15 @@ So, for any release whose migrations create tables:
    columns left in place. Going forward again then needs that migration's `up`
    to be idempotent (`IF NOT EXISTS`); otherwise the boot fails with "already
    exists".
+   This does **not** make the image rollback pass: `docker.yml`'s
+   `require_rollback_release` still refuses a rollback whose migration sources
+   differ from the running image, whatever the `seaql_migrations` rows say
+   (TC-4496). The deregister path is also valid only for the TC-2917 chunked
+   artifact migrations (`m20261113_020000_artifact_chunk_wal`,
+   `m20261113_030000_artifact_part_lifecycle`) while the chunked-artifacts flag
+   is off and no `artifact_part` row has `delta_part_id` set. Without deleting
+   the rows the previous binary restart-loops on the unknown `seaql_migrations`
+   rows, so the posture for a release carrying them is fix-forward only.
 
 ### Verify out-of-band indexes after every node deploy (TC-2062)
 
@@ -429,7 +438,9 @@ Environment settings (Settings → Environments → `production`):
   as `PHALA_ENV_CLOUDFLARE_TUNNEL_TOKEN` and writes `CLOUDFLARE_TUNNEL_TOKEN`
   into the sealed env only when it is set and single-line. Unset, the node,
   ingress and log shipper deploy unchanged and the connector (no published
-  ports) cannot authenticate. After a deploy has sealed it, the CVM's
+  ports) cannot authenticate: it exits once at startup (exit 255, cloudflared's
+  usage error) and stays down, because its `restart` renders `unless-stopped`
+  only when the token is set (TC-4466). After a deploy has sealed it, the CVM's
   `allowed_envs` contains the name and `sync.mjs` refuses any later deploy
   that omits the secret, so the tunnel cannot be dropped by accident.
 
@@ -629,8 +640,11 @@ its branch policy before any workflow that names it runs.
      Before #309 lands,
      the ordinary main `:dstack` compose supports forward image
      promotions without installing the sidecar.
-   - `sql_identity_fence=false` is required. The input defaults to `true`,
-     which re-fences SQL/DuckDB in production (503s).
+   - `-f sql_identity_fence=false` must be stated. The input has no usable
+     default: it defaults to `unset`, and the version guard refuses any
+     `deploy_phala=true` dispatch with `unset` before any build or CVM
+     mutation. `true` re-fences SQL/DuckDB and writes in production (503s);
+     on 2026-11-28 a deploy that omitted the flag got the old default `true`.
    - The production ancestry guard still applies: the revision prod is running
      must be an ancestor of the dispatched commit. Every production revision is
      on `main`, so a normal release passes it. Do not set
@@ -744,9 +758,33 @@ input names, they are the recorded labels of `deploy_image_digest`.
 
 Before any CVM mutation the workflow requires:
 
+- an explicit `sql_identity_fence` (`false` in production; the default `unset`
+  is refused by the version guard);
 - the main compose, with its one node digest replaced by 64 zeros, to hash
   to the reviewed N0 template
-  **`5323f6267154b9507b267e4ab6d8ca48a7d22b0d14197574ab73b0e4b8c70ceb`**
+  **`cab152dc62760f2de4941b74c6381eeacddb059c4f4fce01eba5d6599fa7b19f`**
+  (raw `0539c3a001bd8145152200a50282095636bff58fd4d2973c1ee879fbeed33f07` normalized). Before the TC-4519 `artifact_save_slow` event code, its message mapping, its `bytes` and `save_mode` fields and its Vector `slow_load` block (the log-shipper schema, pinned to tinycloud-dev-sam, admits the code) the template was
+  `d4b15add168e550842b7362102f1a8298e6b80dc7765dcdf9ea904a7aaebeaa4`
+  (raw `59d7c2f46740fb72b5543759f3b337536849f76b65a8a5c22d5d47463f1f8919` normalized). Before the TC-4519 `hydration_slow_load` event code, its message mapping and its shipped `elapsed_ms` in the Vector config (the log-shipper schema, pinned to tinycloud-dev-sam e553c1d3, admits the code) the template was
+  `0e08af988fc58501643b9c1440046065e9a50b0f586b6e00c59b7618d38d1cc3`
+  (raw `120812e4ba97574deddcc8d2233a0467aa8639529aa1ec809729a2ac61914157` normalized). Before the TC-4546 `ROCKET_MAX_BLOCKING=4096` env (it was 1024) the template was
+  `cda5f5150323b740b59bc8b056dd55e0507f6c07a114001d0b91330aca28ebea`
+  (raw `3ebd7e856907b387f1a07cfaa51d8f0fe341fbb6610f8435ea7645797678d4f0` normalized). Before the TC-4519 `TINYCLOUD_STORAGE__SQL__HYDRATION_WAIT_TIMEOUT_MS=45000` env the template was
+  `0ec47aa9e8119d6d4f51ee7bf0038b11264ffd7323376951f9db4d46782eae82`
+  (raw `a332170aa60ce749f03ee81707c1f1cae9b164c93e7bfbaaa56b5234b495a4c8` normalized). Before the TC-4519 `space_guard_slow_wait` and `large_transfer_slow_wait` event codes in the Vector config (the log-shipper schema, pinned to tinycloud-dev-sam a4308df0, admits both) the template was
+  `a8bd6a7983ae220a4daff41ca8420af884aedf3ef8692213915cb046665d3cba`
+  (raw `d26dfc479b679813d22fd6f4091a68a3a6fc0b35d5f389cf7e2a912333822f91` normalized). Before the TC-4519 `node_request` `sql_queue_ms` field in the Vector config (the sanitizer now also admits `sql_queue_ms` on status below 400) and the `TINYCLOUD_STORAGE__SQL__ACTOR_IDLE_TIMEOUT_SECS=1800` env the template was
+  `4d0197690621bf11d7b5205ea672e145830a60cc97b233881f88deab6b0f6b20`
+  (raw `50fbb7eddbc85fa612fd19b8b97ec6b90ce09f7041dbbeb05017258c1e30d8ab` normalized). Before the TC-4519 node_request statement timing fields in the Vector config (the sanitizer now admits `lock_wait_ms`, `slowest_stmt_ms`, `slowest_stmt_op` and `slowest_stmt_table` on status below 400) the template was
+  `146ee91f4cdfe48dd8b116de83c45936849d05dbbda24b0ad972e11651f76a71`
+  (raw `643f972c604dd377b0485661fd55778d423a47a97af57e7d5c03fd05208f40d1` normalized). Before the TC-4519 node host health line in the Vector config (the sanitizer now admits `node host health`) the template was
+  `1a6a090e7208f60ebdc7a4ce0137af648733cf8b74940aeae8ba495d935763e1`
+  (raw `c196d21f0aa8feb48c7cfc5e9a2f66751f70ca065a046a5311f99ff15debe59f` normalized). Before the TC-4497 deletion ledger start shape in the Vector config (the sanitizer now accepts the node's real `deletion_ledger_start` fields) the template was
+  `86ffe6b3be75877b3a35dee1ab42a073860c370c09536148c0dd9b89b7859ba2`
+  (raw `53a78d72e291efa6f588f0e0ef308211ede3a214360671a07b405a637875e7d7` normalized). Before the TC-4464 node health and job health events (`node_health`, `node_job_health`) and the `db_pool_closed_in_transaction` / `db_pool_acquire_slow` pool warning codes in the Vector config the template was
+  `0391bb7d6b9bd65ab5af5b461bdefc09b688cac397fdc83d8a91e48643ff14f4`
+  (raw `867b6da2ba7f907c722c4d2b20ab9cb6d28e774c3a687f8040a60bbf4107cd41` normalized). Before the TC-4466 `cloudflared` restart policy (`unless-stopped` only when `CLOUDFLARE_TUNNEL_TOKEN` is set, otherwise Docker's default `no`) the template was `b7cd7a5bc8836bb083a08ccaf1735171d2c01da2376281f3106c32edf2f23050`
+  (raw `cb780f0b5470a5931e00b515eced445c5a9814d51a673b31b14959d422de2007` normalized). Before the database pool of 20 (`TINYCLOUD_DATABASE__MAX_CONNECTIONS`, was 10) the template was `5323f6267154b9507b267e4ab6d8ca48a7d22b0d14197574ab73b0e4b8c70ceb`
   (raw `763caa5b744c82c9e19017a7c6b2f928a322617427c4e91e9d7f319d3caa15eb` normalized). Before the TC-4308 `node_request` DB timing fields on 5xx lines (`pool_wait_ms`, `query_time_ms`, `query_count`) and the `node_request_5xx` cap of 8 per minute in the Vector config the template was `693f06e86e0ea576a435b891214e9aaf528204c66131d85f53b4a805f8c47a60` (raw `ef81b59ff3034ff17c049ac281173c4ac69ee8036f4d6333b19ed260c60e71b9` normalized); before the TC-4177 deletion ledger start line (`deletion_ledger_start`), the TC-4190 `duckdb_cache_cleanup_failed` code and the four TC-1491 P4.2a codes (`store_master_mode_unreadable_refused`, `store_master_backstop_rotation_failed`, `shadow_local_working_copy_missing`, `shadow_local_read_failed`) in the Vector config the template was `a6902dd53525d2392146ef913f81bbdd19248116304a7f100fab206666e6b71c`
   (raw `a52a126def0557db35c46c37477646cb7c2d26490b873b72223235e15c56d69c` normalized, with the TC-4249 ingress pin); before that pin the template was `91802e6cbec5eee1473d8bb63def043cc9e676c807b87904408bf44a2bc12adb`
   (raw `68f008731b6c013a79dad6f17a0d7a4d141505c31b52a8a98f1acdb571c059d4` normalized). Before the TC-4194 `cloudflared` connector service (pinned by digest, no published ports, on its own `cf-edge` network shared only with `tinycloud`, optional sealed `CLOUDFLARE_TUNNEL_TOKEN`) the template was `8c8785fbc80e2dc16358abe0304cec32235367c9b9cfc5e1776704f7019af4f8`
@@ -830,7 +868,11 @@ instead. Accept no other ref.
   `tinycloud-node-ingress`). PR builds of the ingress image are not pushed, so
   they are not attested. Images built before TC-3839 have no provenance, so a
   rollback to one of them deploys an image that cannot be checked this way.
-- **The measured manifest.** After every check of a successful `deploy-phala`:
+- **The measured manifest.** After every check of a successful `deploy-phala`
+  (the deploy, the version check and the ingress check, then the Policy/v3
+  probes, the identity-root check and the named-keys check; a failed
+  quota step does not skip them or what follows, TC-4534, but the run still
+  ends red and reports the overrides unverified):
   1. *Capture the deployed app-compose.json* reads the CVM's compose file
      (`phala api /cvms/tinycloud-node/compose_file`). It refuses one that is
      not a JSON object or that carries `encrypted_env`. It writes the file as

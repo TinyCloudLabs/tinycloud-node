@@ -15,6 +15,20 @@ async fn privacy_world(
     tinycloud_core::sea_orm::DatabaseConnection,
     Arc<tinycloud_core::space_purge_fence::SpacePurgeFence>,
 )> {
+    privacy_world_counted(space, hosted, keys, None).await
+}
+/// `counter`, when given, counts every statement sent on the world's database.
+async fn privacy_world_counted(
+    space: &SpaceId,
+    hosted: bool,
+    keys: Arc<tinycloud_core::space_purge_ledger::LedgerKeys>,
+    counter: Option<Arc<std::sync::atomic::AtomicU64>>,
+) -> Result<(
+    Vec<TempDir>,
+    rocket::Rocket<rocket::Build>,
+    tinycloud_core::sea_orm::DatabaseConnection,
+    Arc<tinycloud_core::space_purge_fence::SpacePurgeFence>,
+)> {
     use tinycloud_core::models::space as space_model;
     use tinycloud_core::sea_orm::ActiveModelTrait;
     use tinycloud_core::sea_orm::ActiveValue::Set;
@@ -26,7 +40,12 @@ async fn privacy_world(
         keys,
     ));
     let tempdir = TempDir::new()?;
-    let db = Database::connect(ConnectOptions::new("sqlite::memory:".to_string())).await?;
+    let mut db = Database::connect(ConnectOptions::new("sqlite::memory:".to_string())).await?;
+    if let Some(counter) = counter {
+        db.set_metric_callback(move |_| {
+            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        });
+    }
     let storage = NodeFileSystemConfig::new(tempdir.path()).open().await?;
     // Mirror what `StorageSetup::create` does for a newly-hosted space:
     // normally that runs as part of a `tinycloud.space/host` delegation
@@ -521,5 +540,61 @@ async fn fenced_delegate_matches_genuine_revoked_chain_without_storing_metadata(
         "raw responses differ"
     );
     assert_eq!(metadata_counts(&c_db).await?, c_before);
+    Ok(())
+}
+
+/// TC-4527: statements one delegated `kv/get` (a 404: the key is absent) sends
+/// on the main database, hosted unfenced space, one stored grant, single-key
+/// ledger; measured on the second request so first-use work is out of the
+/// count. Purge-fence share: two admission checks (one each side of the
+/// locks) plus core's one probe under the lease. Before this change the route
+/// also probed and each check read one row per identity and key:
+/// 14 statements before, 11 after.
+#[tokio::test]
+async fn a_delegated_read_sends_the_expected_statements() -> Result<()> {
+    let mut owner_key = JWK::generate_secp256k1();
+    owner_key.algorithm = Some(tinycloud_auth::ssi::jwk::Algorithm::ES256KR);
+    let owner = tinycloud_auth::resolver::DID_METHODS
+        .generate(&owner_key, "pkh:eip155")
+        .unwrap()
+        .to_string();
+    let space = SpaceId::new(owner.parse()?, "privacy".parse()?)?;
+    let keys = Arc::new(LedgerKeys::new(
+        "test".into(),
+        BTreeMap::from([("test".into(), vec![7; 32])]),
+    )?);
+    let counter = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let (_dirs, world, _db, _fence) =
+        privacy_world_counted(&space, true, keys, Some(counter.clone())).await?;
+    let device = JWK::generate_ed25519()?;
+    let device_vm = tc341_verification_method(&device)?;
+    let device_did = device_vm.split('#').next().unwrap();
+    let grant = signed_grant(&owner_key, &owner, device_did, &space)?;
+    let parent = grant.content_hash();
+    world
+        .state::<TinyCloud>()
+        .unwrap()
+        .delegate(grant)
+        .await
+        .map_err(|error| anyhow::anyhow!("{error}"))?;
+    let client = Client::tracked(world).await?;
+    let warm = raw(
+        &client,
+        &delegated_request(&device, &device_vm, &space, parent)?,
+    )
+    .await;
+    let before = counter.load(std::sync::atomic::Ordering::SeqCst);
+    let measured = raw(
+        &client,
+        &delegated_request(&device, &device_vm, &space, parent)?,
+    )
+    .await;
+    let sent = counter.load(std::sync::atomic::Ordering::SeqCst) - before;
+    eprintln!("statements={sent} warm={} measured={}", warm.0, measured.0);
+    assert_eq!(measured.0, warm.0);
+    assert_eq!(
+        sent, 11,
+        "statements for one delegated read (14 before TC-4527)"
+    );
     Ok(())
 }

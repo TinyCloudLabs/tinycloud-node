@@ -1,5 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
+import { NODE_HEALTH_EVENT, NODE_HEALTH_COUNTERS, NODE_JOB_EVENT, NODE_JOB_COUNTERS, NODE_HOST_EVENT, NODE_HOST_COUNTERS } from './health.mjs';
 
 const schema = JSON.parse(readFileSync(new URL('./fields.json', import.meta.url), 'utf8')).services['tinycloud-node'];
 const longest = values => values.reduce((chosen, value) => Buffer.byteLength(value) > Buffer.byteLength(chosen) ? value : chosen, '');
@@ -61,6 +62,14 @@ const dbAccounting = {
   pool_wait_ms: 0.0000010000000000000002, query_time_ms: 0.0000010000000000000002,
   query_count: schema.fields.query_count.max,
 };
+// Worst-valid statement timing (TC-4519): the in-process lock wait, the wait in a SQL database's operation-lock or
+// hydration queue, the slowest statement's time and its longest verb
+// and table labels. Only node_request lines with status below 400 carry them (the request allocation); the capped 5xx
+// class stays as sized, because its 600 MB reserve has under 4 MB of headroom.
+const stmtTiming = {
+  lock_wait_ms: 0.0000010000000000000002, sql_queue_ms: 0.0000010000000000000002, slowest_stmt_ms: 0.0000010000000000000002,
+  slowest_stmt_op: longest(schema.fields.slowest_stmt_op.values), slowest_stmt_table: longest(schema.fields.slowest_stmt_table.values),
+};
 const request = {
   method: longest(schema.fields.method.values), route: longest(schema.fields.route.values),
   status: schema.fields.status.max,
@@ -81,7 +90,7 @@ const request = {
  * upper bound or a fixed event-size guard. Actual ingestion/billing can differ.
  */
 export const representativeEvents = Object.freeze({
-  node: Object.freeze({ ...common, event: 'node_request', svc: 'api', ...request, status: 399, latency_us: schema.fields.latency_us.max, ...correlation, ...dbAccounting }),
+  node: Object.freeze({ ...common, event: 'node_request', svc: 'api', ...request, status: 399, latency_us: schema.fields.latency_us.max, ...correlation, ...dbAccounting, ...stmtTiming }),
   nodeCapped: Object.freeze({ ...common, event: 'node_request', svc: 'api', ...request, latency_us: schema.fields.latency_us.max, ...correlation }),
   nodeCapped5xx: Object.freeze({ ...common, event: 'node_request', svc: 'api', ...request, latency_us: schema.fields.latency_us.max, ...correlation, ...dbAccounting, error_code: longest(schema.fields.error_code.values) }),
   ingress: Object.freeze({ ...common, event: 'ingress_request', svc: 'ingress', ...request, request_time_seconds: 0.0000010000000000000002 }),
@@ -98,6 +107,20 @@ export const representativeEvents = Object.freeze({
   storageHeadroom: Object.freeze({
     level: 'info', ts: common.ts, event: 'node_storage_headroom', svc: 'api',
     store: longest(schema.fields.store.values), free_bytes: schema.fields.free_bytes.max,
+  }),
+  // TC-4464: the once-a-minute node health line and one job health line per started job, at their widest.
+  nodeHealth: Object.freeze({
+    level: 'info', ts: common.ts, event: NODE_HEALTH_EVENT, svc: 'api',
+    ...Object.fromEntries(NODE_HEALTH_COUNTERS.map(name => [name, schema.fields[name].max])),
+  }),
+  nodeJobHealth: Object.freeze({
+    level: 'info', ts: common.ts, event: NODE_JOB_EVENT, svc: 'api', job: longest(schema.fields.job.values),
+    ...Object.fromEntries(NODE_JOB_COUNTERS.map(name => [name, schema.fields[name].max])),
+  }),
+  // TC-4519: the once-a-minute host CPU and run-queue line, at its widest.
+  nodeHostHealth: Object.freeze({
+    level: 'info', ts: common.ts, event: NODE_HOST_EVENT, svc: 'api',
+    ...Object.fromEntries(NODE_HOST_COUNTERS.map(name => [name, schema.fields[name].max])),
   }),
   gate: Object.freeze({ level: 'warn', ts: common.ts, event: 'logship_gate_summary_total', svc: 'logship', reason: longest(schema.fields.reason.values), count: schema.fields.count.max }),
 });
@@ -142,6 +165,9 @@ export function calculateBudget({
   // TC-2917: a fixed rate, one event per store every 5 minutes, whatever the traffic; reported on its own.
   const headroomEventsPerMinute = schema.fields.store.values.length / 5;
   const headroomBytes30Days = headroomEventsPerMinute * eventBytes.storageHeadroom * MINUTES_30_DAYS;
+  // TC-4464: also fixed, one node health line and at most one line per background job each minute; reported on its own.
+  const healthEventsPerMinute = 2 + schema.fields.job.values.length;
+  const healthBytes30Days = (eventBytes.nodeHealth + eventBytes.nodeHostHealth + schema.fields.job.values.length * eventBytes.nodeJobHealth) * MINUTES_30_DAYS;
   const sustainableRequestsPerMinute = allocationBytes / (requestPairBytes * MINUTES_30_DAYS);
   const cappedClasses = Object.fromEntries(Object.entries(CAPPED_CLASSES).map(([name, { capPerMinute, representative }]) => [name, {
     capPerMinute, eventBytes: eventBytes[representative], bytes30Days: capPerMinute * eventBytes[representative] * MINUTES_30_DAYS,
@@ -159,7 +185,7 @@ export function calculateBudget({
     sustainableRequestsPerMinute,
     sustainableWholeRequestsPerMinute: Math.floor(sustainableRequestsPerMinute),
     withinRequestAllocation: requestBytes30Days <= allocationBytes,
-    diagnosticEventsPerMinute, gateEventsPerMinute, headroomEventsPerMinute, headroomBytes30Days,
+    diagnosticEventsPerMinute, gateEventsPerMinute, headroomEventsPerMinute, headroomBytes30Days, healthEventsPerMinute, healthBytes30Days,
     cappedWindowSeconds: CAP_WINDOW_SECONDS, cappedClasses,
     cappedEventBytes30Days, droppedCountBytes30Days, cappedReserveBytes30Days,
     cappedAllocationBytes: CAPPED_ALLOCATION_BYTES,

@@ -12,6 +12,7 @@ use std::{
     net::TcpListener,
     path::Path,
     process::{Child, Command, Stdio},
+    sync::Mutex,
     time::{Duration, Instant},
 };
 
@@ -27,12 +28,23 @@ impl Drop for KillOnDrop {
     }
 }
 
+/// Ports already handed out in this test binary. The three tests run in
+/// parallel and each drops its probe listener before its server binds, so the
+/// kernel could give one port to two of them (TC-4520); each port is used once.
 fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+    static HANDED_OUT: Mutex<Vec<u16>> = Mutex::new(Vec::new());
+    let mut handed_out = HANDED_OUT.lock().unwrap();
+    loop {
+        let port = TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        if !handed_out.contains(&port) {
+            handed_out.push(port);
+            return port;
+        }
+    }
 }
 
 fn marker(prefix: &str) -> String {
@@ -63,11 +75,29 @@ fn read_logs(dir: &Path) -> String {
     strip_ansi(&format!("{stdout}{stderr}"))
 }
 
-fn wait_until_healthy(client: &reqwest::blocking::Client, base: &str, server: &mut Child) {
+fn wait_until_healthy(
+    client: &reqwest::blocking::Client,
+    base: &str,
+    server: &mut Child,
+    dir: &Path,
+) {
     let deadline = Instant::now() + Duration::from_secs(60);
     while Instant::now() < deadline {
         if let Some(status) = server.try_wait().unwrap() {
-            panic!("tinycloud exited before becoming healthy: {status}");
+            // The child's own last words: without them an early exit (a port
+            // already taken, a config error) cannot be told apart in CI.
+            let stderr = std::fs::read_to_string(dir.join("stderr.log")).unwrap_or_default();
+            let tail: String = stderr
+                .chars()
+                .rev()
+                .take(2000)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect();
+            panic!(
+                "tinycloud exited before becoming healthy: {status}\n--- stderr tail ---\n{tail}"
+            );
         }
         if let Ok(response) = client.get(format!("{base}/healthz")).send() {
             if response.status().is_success() {
@@ -143,7 +173,7 @@ fn assert_request_data_stays_out_of_logs(extra_env: &[(&str, &str)]) {
     let mut server = KillOnDrop(server);
 
     let client = reqwest::blocking::Client::new();
-    wait_until_healthy(&client, &base, &mut server.0);
+    wait_until_healthy(&client, &base, &mut server.0, dir.path());
 
     // Matched routes, query strings, and paths no route matches (Rocket logs
     // those separately, at ERROR). The third value is the expected request

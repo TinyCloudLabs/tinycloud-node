@@ -177,6 +177,14 @@ pub struct EncryptionNetworkConfig {
     pub key_wrap_require_v2: bool,
     #[serde(default)]
     pub deletion_ledger_path: Option<std::path::PathBuf>,
+    /// A threshold member's share directory: an absolute path on a private
+    /// volume that only this node's container mounts. When set, the node is
+    /// made non-dumpable and the directory must exist with mode 0700, be
+    /// owned by the process and take an exclusive lock, or the start is
+    /// refused (TC-2224). Unset: the node is not a threshold member and no
+    /// check runs.
+    #[serde(default)]
+    pub threshold_share_dir: Option<std::path::PathBuf>,
     #[serde(default)]
     pub key_cap_per_network: Option<u64>,
     #[serde(default)]
@@ -1885,6 +1893,11 @@ pub struct SqlStorageConfig {
     /// callers that gave up on it, so the database still warms.
     #[serde(default = "default_sql_hydration_max_ms")]
     pub hydration_max_ms: u64,
+    /// How long an idle database actor stays resident before it exits; the
+    /// next request then hydrates the database again from its artifact
+    /// (TC-4519). Default 300 seconds.
+    #[serde(default = "default_sql_actor_idle_timeout_secs")]
+    pub actor_idle_timeout_secs: u64,
     /// `PRAGMA synchronous` of file-backed databases (TC-1491): `full` makes
     /// every local COMMIT fsync the WAL before it returns, `normal` fsyncs
     /// only at checkpoints. `normal` is the rollback flag.
@@ -1963,6 +1976,10 @@ fn default_sql_hydration_max_ms() -> u64 {
     600_000
 }
 
+fn default_sql_actor_idle_timeout_secs() -> u64 {
+    tinycloud_core::sql::durability::DEFAULT_ACTOR_IDLE_TIMEOUT.as_secs()
+}
+
 impl SqlStorageConfig {
     /// The local durability policy the SQL actors run under.
     pub fn durability(&self) -> tinycloud_core::sql::durability::DurabilityPolicy {
@@ -1970,6 +1987,7 @@ impl SqlStorageConfig {
             synchronous: self.synchronous,
             max_database_bytes: self.max_database_bytes.as_u64(),
             min_free_bytes: self.min_free_bytes.as_u64(),
+            idle_timeout: Duration::from_secs(self.actor_idle_timeout_secs),
             ..Default::default()
         }
     }
@@ -1986,6 +2004,9 @@ impl SqlStorageConfig {
     /// Refuse an artifact read limit below the write limit (TC-2961): the
     /// databases between the two would be saved, then refused on every load.
     pub fn validate(&self) -> Result<(), &'static str> {
+        if self.actor_idle_timeout_secs == 0 {
+            return Err("storage.sql.actor_idle_timeout_secs must be at least 1");
+        }
         let read = self.max_artifact_read_bytes.as_u64();
         let write = self.max_artifact_write_bytes.as_u64();
         if read != 0 && (write == 0 || read < write) {
@@ -2009,6 +2030,7 @@ impl Default for SqlStorageConfig {
             hydration_wait_timeout_ms: default_sql_hydration_wait_timeout_ms(),
             artifact_transfer_timeout_ms: default_sql_artifact_transfer_timeout_ms(),
             hydration_max_ms: default_sql_hydration_max_ms(),
+            actor_idle_timeout_secs: default_sql_actor_idle_timeout_secs(),
             synchronous: Default::default(),
             max_database_bytes: default_sql_max_database_bytes(),
             min_free_bytes: default_sql_min_free_bytes(),
@@ -2346,6 +2368,13 @@ pub struct DatabaseConfig {
     /// and the `/invoke` deadline, so the typed answer comes first.
     #[serde(default = "default_database_read_audit_wait_ms")]
     pub read_audit_wait_ms: u64,
+    /// PostgreSQL connections reserved for committing read-audit batches
+    /// (TC-4512), a separate pool of this size next to the `max_connections`
+    /// pool, so a saturated main pool cannot time out audit batches. Every
+    /// container then holds `max_connections` + this many. 0 shares the main
+    /// pool. PostgreSQL only; SQLite audit batches share the writer lock.
+    #[serde(default = "default_database_read_audit_connections")]
+    pub read_audit_connections: u32,
 }
 
 fn default_database_max_connections() -> u32 {
@@ -2399,6 +2428,10 @@ fn default_database_read_audit_wait_ms() -> u64 {
     tinycloud_core::DEFAULT_READ_AUDIT_WAIT.as_millis() as u64
 }
 
+fn default_database_read_audit_connections() -> u32 {
+    2
+}
+
 impl Default for DatabaseConfig {
     fn default() -> Self {
         Self {
@@ -2416,6 +2449,7 @@ impl Default for DatabaseConfig {
             tcp_user_timeout_ms: default_database_tcp_user_timeout_ms(),
             retry_window_ms: default_database_retry_window_ms(),
             read_audit_wait_ms: default_database_read_audit_wait_ms(),
+            read_audit_connections: default_database_read_audit_connections(),
         }
     }
 }
@@ -2429,6 +2463,9 @@ impl DatabaseConfig {
     pub fn validate(&self) -> Result<(), &'static str> {
         if self.read_audit_wait_ms == 0 {
             return Err("database.read_audit_wait_ms must be greater than zero");
+        }
+        if self.read_audit_connections > 16 {
+            return Err("database.read_audit_connections must be at most 16");
         }
         if self.idle_in_transaction_timeout_ms != 0
             && u128::from(self.idle_in_transaction_timeout_ms)
@@ -2579,6 +2616,23 @@ mod tests {
     use super::*;
     use std::io::Write;
     use tempfile::NamedTempFile;
+
+    /// TC-4519: the wait for a cold load is the `hydration_wait_timeout_ms`
+    /// key (env `TINYCLOUD_STORAGE__SQL__HYDRATION_WAIT_TIMEOUT_MS`), 30 s
+    /// when unset; the other bounds do not move with it.
+    #[test]
+    fn the_hydration_wait_follows_its_config_key() {
+        let unset = SqlStorageConfig::default().wait_bounds();
+        assert_eq!(unset.hydration_wait, Duration::from_secs(30));
+
+        let set: SqlStorageConfig =
+            serde_json::from_str(r#"{"hydration_wait_timeout_ms": 45000}"#).unwrap();
+        let bounds = set.wait_bounds();
+        assert_eq!(bounds.hydration_wait, Duration::from_secs(45));
+        assert_eq!(bounds.lock_wait, unset.lock_wait);
+        assert_eq!(bounds.artifact_transfer, unset.artifact_transfer);
+        assert_eq!(bounds.hydration_max, unset.hydration_max);
+    }
 
     #[cfg(feature = "duckdb")]
     #[test]
@@ -2975,6 +3029,18 @@ mod tests {
             let err = zero.validate().unwrap_err();
             assert!(err.contains(name) && err.contains("above 0"), "{err}");
         }
+    }
+
+    #[test]
+    fn threshold_share_dir_is_unset_by_default_and_parses() {
+        let default: EncryptionNetworkConfig = toml::from_str("").unwrap();
+        assert_eq!(default.threshold_share_dir, None);
+        let set: EncryptionNetworkConfig =
+            toml::from_str("threshold_share_dir = \"/var/lib/tinycloud/threshold\"").unwrap();
+        assert_eq!(
+            set.threshold_share_dir,
+            Some("/var/lib/tinycloud/threshold".into())
+        );
     }
 
     #[test]

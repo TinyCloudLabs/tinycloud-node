@@ -1,7 +1,9 @@
 {
   "scoped": [
     {"target": "rocket::config::config", "message": "found value for deprecated config key `log`", "code": "rocket_deprecated_log_config"},
-    {"target": "rocket::launch", "prefix": "Rocket has launched from ", "code": "rocket_launched"}
+    {"target": "rocket::launch", "prefix": "Rocket has launched from ", "code": "rocket_launched"},
+    {"target": "tinycloud_core::db_pool", "message": "closing a pooled connection released inside a transaction", "code": "db_pool_closed_in_transaction"},
+    {"target": "tinycloud_core::db_pool", "message": "acquired connection, but time to acquire exceeded slow threshold", "code": "db_pool_acquire_slow"}
   ],
   "boot_reindex": {
     "delegation mode boot reindex complete": "delegation_mode_boot_reindex_complete",
@@ -79,6 +81,10 @@
     "idx_kv_write_space_value exists with the wrong definition and is not used for blob reference checks; the node keeps serving and KV writes that attach a blob are slower. Run DROP INDEX CONCURRENTLY idx_kv_write_space_value; and then the CREATE INDEX CONCURRENTLY in docs/releasing.md, section idx_kv_write_space_value": "kv_write_value_index_wrong_shape",
     "request answered with a 5xx": "http_5xx",
     "chain guard wait exceeded the slow-wait threshold": "chain_guard_slow_wait",
+    "space sequence guard wait exceeded the slow-wait threshold": "space_guard_slow_wait",
+    "large transfer permit wait exceeded the slow-wait threshold": "large_transfer_slow_wait",
+    "database hydration artifact read exceeded the slow-load threshold": "hydration_slow_load",
+    "database artifact save exceeded the slow-save threshold": "artifact_save_slow",
     "kv head size probe failed; size omitted": "kv_head_size_probe_failed",
     "Database checkpoint save failed; refusing its writes until the back-off ends": "sql_checkpoint_save_backoff",
     "Database exceeds the artifact read limit; not loaded": "sql_database_too_large_to_load",

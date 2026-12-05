@@ -79,6 +79,33 @@ impl SeaOrmDatabaseArtifactRepository {
         self.reap_parts(ReapScope::All, max_steps).await
     }
 
+    /// Test helper (TC-4520): [`Self::reap_unused_parts`] that tries again when
+    /// a pass fails on `artifact_reap_one`'s 50 ms `lock_timeout` (SQLSTATE
+    /// 55P03), which a concurrent writer or the shared CI Postgres can trip.
+    /// Any other error, and a lock timeout that outlasts the attempts, is
+    /// returned unchanged.
+    #[cfg(test)]
+    pub(crate) async fn reap_unused_parts_after_lock_timeouts(
+        &self,
+        max_steps: usize,
+    ) -> Result<(), DatabaseArtifactError> {
+        let mut attempts = 0;
+        loop {
+            match self.reap_unused_parts(max_steps).await {
+                Err(DatabaseArtifactError::Db(error))
+                    if attempts < 20 && {
+                        let message = error.to_string();
+                        message.contains("55P03") || message.contains("lock timeout")
+                    } =>
+                {
+                    attempts += 1;
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+                result => return result,
+            }
+        }
+    }
+
     async fn reap_owner_best_effort(&self, owner: &str) {
         // A request never pays another owner's cleanup bill. The background
         // collector completes larger passes independently of request success.
@@ -2428,7 +2455,9 @@ mod tests {
             )
             .await
             .unwrap();
-        repo.reap_unused_parts(64).await.unwrap();
+        repo.reap_unused_parts_after_lock_timeouts(64)
+            .await
+            .unwrap();
         assert_eq!(ledger(&fixture).await, (896, 0));
         let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(2));
         let mut racing = repo.clone();
@@ -2450,7 +2479,9 @@ mod tests {
         );
         let until = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
         while ledger(&fixture).await != (896, 0) {
-            repo.reap_unused_parts(64).await.unwrap();
+            repo.reap_unused_parts_after_lock_timeouts(64)
+                .await
+                .unwrap();
             assert!(tokio::time::Instant::now() < until);
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }

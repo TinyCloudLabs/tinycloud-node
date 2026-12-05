@@ -113,15 +113,12 @@ impl SpacePurgeFence {
         locks.insert(key, Arc::downgrade(&lock));
         lock
     }
-    /// Both absent and fenced paths load the same two facts in one statement.
-    pub async fn probe<C: ConnectionTrait>(
+    /// Rows that fence `space`: any owner or space identity, under every
+    /// active HMAC key, that is fenced or has a nonzero generation.
+    fn fenced_select(
         &self,
-        conn: &C,
         space: &SpaceId,
-    ) -> Result<SpaceProbe, FenceError> {
-        if !self.serving_ready.load(Ordering::Acquire) {
-            return Err(FenceError::Unavailable);
-        }
+    ) -> Result<sea_orm::sea_query::SelectStatement, FenceError> {
         let mut identities = Condition::any();
         for (kind, target) in [
             ("owner", space.did().as_str().to_owned()),
@@ -150,6 +147,18 @@ impl SpacePurgeFence {
                     .add(Expr::col(state::Column::Fenced).eq(true))
                     .add(Expr::col(state::Column::Generation).ne(0)),
             );
+        Ok(fenced)
+    }
+    /// Both absent and fenced paths load the same two facts in one statement.
+    pub async fn probe<C: ConnectionTrait>(
+        &self,
+        conn: &C,
+        space: &SpaceId,
+    ) -> Result<SpaceProbe, FenceError> {
+        if !self.serving_ready.load(Ordering::Acquire) {
+            return Err(FenceError::Unavailable);
+        }
+        let fenced = self.fenced_select(space)?;
         let mut exists = Query::select();
         exists
             .expr(Expr::val(1))
@@ -188,11 +197,25 @@ impl SpacePurgeFence {
         requested: &[SpaceId],
     ) -> Result<Vec<SpaceOperation>, FenceError> {
         let spaces: std::collections::BTreeSet<_> = requested.iter().cloned().collect();
-        if spaces.is_empty() {
-            return Ok(Vec::new());
-        }
         for space in &spaces {
             self.check(conn, space).await?;
+        }
+        self.admit_unfenced(conn, requested).await
+    }
+    /// [`Self::admit_many`] for a caller that has just read each space's
+    /// state with [`Self::probe`] and found it unfenced. That read is the
+    /// fail-fast fence check `admit_many` makes before it waits for the
+    /// locks; it orders nothing, so it is not repeated. The check that does
+    /// order this request against a purge is the one made after the shared
+    /// admission, owner and space locks are held, and it stays.
+    pub async fn admit_unfenced<C: ConnectionTrait>(
+        &self,
+        conn: &C,
+        requested: &[SpaceId],
+    ) -> Result<Vec<SpaceOperation>, FenceError> {
+        let spaces: std::collections::BTreeSet<_> = requested.iter().cloned().collect();
+        if spaces.is_empty() {
+            return Ok(Vec::new());
         }
         let admission = self.operations.clone().read_owned().await;
         let owners: std::collections::BTreeSet<_> =
@@ -236,28 +259,25 @@ impl SpacePurgeFence {
         }
         self.check_state(conn, space).await
     }
+    /// One statement: is any owner/space fence identity (under every active
+    /// key) fenced or past generation zero? Same predicate `probe` reports as
+    /// `fenced`; the lookups are one `EXISTS`, not a read per identity and key.
     async fn check_state<C: ConnectionTrait>(
         &self,
         conn: &C,
         space: &SpaceId,
     ) -> Result<(), FenceError> {
-        for (kind, target) in [
-            ("owner", space.did().as_str().to_owned()),
-            ("space", space.to_string()),
-        ] {
-            for key_id in self.keys.key_ids() {
-                let digest = self
-                    .keys
-                    .target_hmac(key_id, kind, &target)
-                    .map_err(|_| FenceError::Unavailable)?;
-                if state::Entity::find_by_id((kind.to_owned(), digest, key_id.to_owned()))
-                    .one(conn)
-                    .await?
-                    .is_some_and(|row| row.fenced || row.generation != 0)
-                {
-                    return Err(FenceError::Deleted);
-                }
-            }
+        let mut query = Query::select();
+        query.expr_as(
+            Expr::exists(self.fenced_select(space)?),
+            Alias::new("fenced"),
+        );
+        let row = conn
+            .query_one(conn.get_database_backend().build(&query))
+            .await?
+            .ok_or(FenceError::Unavailable)?;
+        if row.try_get::<bool>("", "fenced")? {
+            return Err(FenceError::Deleted);
         }
         Ok(())
     }
