@@ -7,13 +7,14 @@ edition = "2021"
 description = "TinyCloud Protocol Node"
 repository = "https://github.com/TinyCloudLabs/tinycloud-node"
 license-file = "LICENSE.md"
+default-run = "tinycloud-node"
 
 [lib]
 name = "tinycloud"
 path = "src/lib.rs"
 
 [[bin]]
-name = "tinycloud"
+name = "tinycloud-node"
 path = "src/main.rs"
 
 [dependencies]

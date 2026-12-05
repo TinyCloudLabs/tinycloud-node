@@ -227,7 +227,7 @@ pub fn renew(
     let paths = LinkPaths::from_data_root(data_root);
     let _lock = StateLock::acquire(&paths)?;
     let mut link_state = state::read_state(&paths)?
-        .ok_or_else(|| anyhow!("link is not enabled — run `tinycloud node link enable <name>`"))?;
+        .ok_or_else(|| anyhow!("link is not enabled — run `tinycloud-node node link enable <name>`"))?;
 
     let identity_state =
         key_provider::resolve_identity_state(keys, data_root, IdentityPurpose::Backup)?;
