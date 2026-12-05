@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.26.32](https://github.com/TinyCloudLabs/tinycloud-node/compare/v0.0.1...v1.26.32) - 2026-12-05
+
+### Fixed
+
+- 401 expiry prefixes and classified replay-reservation failures (TC-4519, TC-4548) ([#808](https://github.com/TinyCloudLabs/tinycloud-node/pull/808))
+- *(hooks)* answer database failures with the retryable 503, not a bare 500 (TC-4519) ([#807](https://github.com/TinyCloudLabs/tinycloud-node/pull/807))
+
 - Preserve database failures during delegation and authorization lookups,
   including hook routes, as server errors. Transient failures before any
   data-plane write use `503 unavailable_retryable` instead of an authorization
