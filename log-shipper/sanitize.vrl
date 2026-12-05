@@ -59,19 +59,37 @@ if label == "tinycloud-node" {
       }
     }
   }
-  # TC-4519: a cold SQL database load whose artifact read ran past the node's slow-load threshold
-  # ships one data-free warn event with its duration. Exactly the message, the constant `event`,
-  # `elapsed_ms` and `suppressed` (the withheld count), both bounded integers; anything else
-  # leaves slow_load null and the line falls to the generic path below.
+  # TC-4519: a cold SQL database load whose artifact read, or a write's durable artifact save, ran past the
+  # node's slow threshold ships one data-free warn event with its duration. Exactly the target's message, the
+  # constant `event`, `elapsed_ms` and `suppressed` (the withheld count), both bounded integers; the save line
+  # also carries `bytes` (a bounded integer, the uploaded size rounded up to a KiB) and `save_mode` (`wal` or
+  # `full`). Anything else leaves slow_load null and the line falls to the generic path below.
   slow_load = null
-  if target == "tinycloud::hydration" && level == "warn" && msg == "database hydration artifact read exceeded the slow-load threshold" && length(f) == 4 && f.event == "hydration_slow_load" {
+  slow_code = null
+  if level == "warn" {
+    if length(f) == 4 && target == "tinycloud::hydration" && msg == "database hydration artifact read exceeded the slow-load threshold" && f.event == "hydration_slow_load" {
+      slow_code = "hydration_slow_load"
+    } else if length(f) == 6 && target == "tinycloud::artifact_save" && msg == "database artifact save exceeded the slow-save threshold" && f.event == "artifact_save_slow" {
+      slow_code = "artifact_save_slow"
+    }
+  }
+  if is_string(slow_code) {
     sl_elapsed = f.elapsed_ms
     sl_suppressed = f.suppressed
     if is_integer(sl_elapsed) && is_integer(sl_suppressed) {
       sl_elapsed = int!(sl_elapsed)
       sl_suppressed = int!(sl_suppressed)
       if sl_elapsed >= 0 && sl_elapsed <= 9007199254740991 && sl_suppressed >= 0 && sl_suppressed <= 100000 {
-        slow_load = {"event": "node_warning", "svc": "api", "level": "warn", "event_code": "hydration_slow_load", "elapsed_ms": sl_elapsed, "suppressed": sl_suppressed}
+        slow_load = {"event": "node_warning", "svc": "api", "level": "warn", "event_code": slow_code, "elapsed_ms": sl_elapsed, "suppressed": sl_suppressed}
+        if slow_code == "artifact_save_slow" {
+          sl_bytes = f.bytes
+          sl_mode = f.save_mode
+          if is_integer(sl_bytes) && (sl_mode == "wal" || sl_mode == "full") && int!(sl_bytes) >= 0 && int!(sl_bytes) <= 9007199254740991 {
+            slow_load = merge(slow_load, {"bytes": int!(sl_bytes), "save_mode": sl_mode})
+          } else {
+            slow_load = null
+          }
+        }
       }
     }
   }
