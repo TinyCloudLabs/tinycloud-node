@@ -15,7 +15,7 @@
 //!
 //! Off by default (`space_create_limit.enabled = false`): the request path then
 //! adds one boolean test and nothing else. A refusal is reported by
-//! one aggregated log line a minute: a count only, never a space, DID or key.
+//! one aggregated `info` line a minute (not warn: it needs no shipped event_code, so no dev-sam change): a count only, never a space, DID or key.
 
 use std::{
     sync::Mutex,
@@ -90,7 +90,7 @@ impl SpaceCreateLimiter {
         if now.saturating_duration_since(state.reported) >= REPORT_WINDOW {
             let refused = std::mem::take(&mut state.refused_since_report);
             state.reported = now;
-            tracing::warn!(
+            tracing::info!(
                 target: LOG_TARGET,
                 refused,
                 window_secs = REPORT_WINDOW.as_secs(),
