@@ -118,7 +118,7 @@ fn free_port() -> u16 {
 /// A `tinycloud` command that inherits no node configuration from the test
 /// process, so only the environment each test sets applies.
 fn tinycloud(cwd: &Path) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_tinycloud"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_tinycloud-node"));
     command
         .env_clear()
         .env("PATH", "/usr/bin:/bin")
