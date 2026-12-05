@@ -127,9 +127,15 @@ async fn authorize_admitted(
     config: &Config,
     now: OffsetDateTime,
 ) -> Result<AdmittedInvocation, InvokeError> {
+    let expiration = invocation.0.invocation.payload().expiration.as_seconds();
     let admitted = AdmittedInvocation::admit(invocation, config.invocation.max_lifetime_secs)
         .await
-        .map_err(|error| (Status::Unauthorized, error.to_string()))?;
+        .map_err(|error| {
+            (
+                Status::Unauthorized,
+                super::admission_refusal_message(&error, expiration, OffsetDateTime::now_utc()),
+            )
+        })?;
     for space in admitted.invocation().0.spaces() {
         tinycloud_core::request_telemetry::observe_space(space);
     }
@@ -219,6 +225,23 @@ fn authorize_ticket_scopes(
     Ok(())
 }
 
+/// The 401 of a ticket that would already be expired. The prefix says which
+/// end passed, so a client knows whether signing again can help: the
+/// invocation's own signed expiry (`invocation_expired`, TC-4548) or the end
+/// of the authorizing delegations (`authority_expired`). A zero requested
+/// lifetime is neither, and keeps the bare text.
+fn ticket_expiry_refusal(invocation_exp: i64, parent_exp: i64, now: i64) -> (Status, String) {
+    let message = "hook ticket expired immediately";
+    let body = if invocation_exp <= now {
+        format!("{}: {message}", super::INVOCATION_EXPIRED)
+    } else if parent_exp <= now {
+        format!("{}: {message}", super::AUTHORITY_EXPIRED)
+    } else {
+        message.to_string()
+    };
+    (Status::Unauthorized, body)
+}
+
 async fn mint_hook_ticket(
     verified: &VerifiedHookInvocation,
     request: HookTicketRequest,
@@ -244,9 +267,10 @@ async fn mint_hook_ticket(
         .min(parent_exp);
 
     if exp <= now.unix_timestamp() {
-        return Err((
-            Status::Unauthorized,
-            "hook ticket expired immediately".to_string(),
+        return Err(ticket_expiry_refusal(
+            invocation_exp,
+            parent_exp,
+            now.unix_timestamp(),
         ));
     }
 
@@ -1490,6 +1514,54 @@ mod tests {
                 "{callback_url}"
             );
         }
+    }
+
+    #[test]
+    fn ticket_expiry_refusal_names_which_end_passed() {
+        // TC-4548: a client re-signs only when its own invocation expired.
+        let (status, body) = ticket_expiry_refusal(100, 500, 100);
+        assert_eq!(status, Status::Unauthorized);
+        assert_eq!(body, "invocation_expired: hook ticket expired immediately");
+
+        let (status, body) = ticket_expiry_refusal(500, 100, 100);
+        assert_eq!(status, Status::Unauthorized);
+        assert_eq!(body, "authority_expired: hook ticket expired immediately");
+
+        // Both ended: the invocation's own expiry is reported first.
+        assert!(ticket_expiry_refusal(90, 90, 100)
+            .1
+            .starts_with("invocation_expired:"));
+
+        // A zero requested lifetime is neither end: the bare text.
+        assert_eq!(
+            ticket_expiry_refusal(500, 500, 100).1,
+            "hook ticket expired immediately"
+        );
+    }
+
+    #[test]
+    fn admission_time_refusal_is_prefixed_only_when_the_invocation_expired() {
+        use tinycloud_core::models::invocation::{Error, InvocationError};
+        use tinycloud_core::AdmissionError;
+        let now = OffsetDateTime::from_unix_timestamp(1_000).unwrap();
+        let invalid_time =
+            AdmissionError::Invocation(Error::InvalidInvocation(InvocationError::InvalidTime));
+
+        // Past its signed exp: re-signing helps.
+        assert_eq!(
+            crate::routes::admission_refusal_message(&invalid_time, 999.0, now),
+            "invocation_expired: Invocation expired or not yet valid"
+        );
+        // Not yet valid: unchanged text, no prefix.
+        assert_eq!(
+            crate::routes::admission_refusal_message(&invalid_time, 2_000.0, now),
+            "Invocation expired or not yet valid"
+        );
+        // Any other admission refusal keeps its own text.
+        assert_eq!(
+            crate::routes::admission_refusal_message(&AdmissionError::LifetimeExceeded, 999.0, now),
+            "Invocation lifetime exceeds server maximum"
+        );
     }
 
     #[test]
