@@ -219,6 +219,30 @@ fn authorize_ticket_scopes(
     Ok(())
 }
 
+/// Body prefix of the ticket mint's 401 when the invocation's own signed expiry
+/// has passed: a client that signs again can succeed (TC-4548).
+const INVOCATION_EXPIRED: &str = "invocation_expired";
+/// Body prefix of the ticket mint's 401 when the authorizing delegation chain
+/// has ended: signing the invocation again cannot succeed (TC-4548).
+const AUTHORITY_EXPIRED: &str = "authority_expired";
+
+/// The 401 of a ticket that would already be expired. The prefix says which
+/// end passed, so a client knows whether signing again can help: the
+/// invocation's own signed expiry (`invocation_expired`, TC-4548) or the end
+/// of the authorizing delegations (`authority_expired`). A zero requested
+/// lifetime is neither, and keeps the bare text.
+fn ticket_expiry_refusal(invocation_exp: i64, parent_exp: i64, now: i64) -> (Status, String) {
+    let message = "hook ticket expired immediately";
+    let body = if invocation_exp <= now {
+        format!("{INVOCATION_EXPIRED}: {message}")
+    } else if parent_exp <= now {
+        format!("{AUTHORITY_EXPIRED}: {message}")
+    } else {
+        message.to_string()
+    };
+    (Status::Unauthorized, body)
+}
+
 async fn mint_hook_ticket(
     verified: &VerifiedHookInvocation,
     request: HookTicketRequest,
@@ -244,9 +268,10 @@ async fn mint_hook_ticket(
         .min(parent_exp);
 
     if exp <= now.unix_timestamp() {
-        return Err((
-            Status::Unauthorized,
-            "hook ticket expired immediately".to_string(),
+        return Err(ticket_expiry_refusal(
+            invocation_exp,
+            parent_exp,
+            now.unix_timestamp(),
         ));
     }
 
@@ -1511,6 +1536,29 @@ mod tests {
                 "{callback_url}"
             );
         }
+    }
+
+    #[test]
+    fn ticket_expiry_refusal_names_which_end_passed() {
+        // TC-4548: a client re-signs only when its own invocation expired.
+        let (status, body) = ticket_expiry_refusal(100, 500, 100);
+        assert_eq!(status, Status::Unauthorized);
+        assert_eq!(body, "invocation_expired: hook ticket expired immediately");
+
+        let (status, body) = ticket_expiry_refusal(500, 100, 100);
+        assert_eq!(status, Status::Unauthorized);
+        assert_eq!(body, "authority_expired: hook ticket expired immediately");
+
+        // Both ended: the invocation's own expiry is reported first.
+        assert!(ticket_expiry_refusal(90, 90, 100)
+            .1
+            .starts_with("invocation_expired:"));
+
+        // A zero requested lifetime is neither end: the bare text.
+        assert_eq!(
+            ticket_expiry_refusal(500, 500, 100).1,
+            "hook ticket expired immediately"
+        );
     }
 
     #[test]
