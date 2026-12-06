@@ -97,7 +97,7 @@ secret = "{}"
         ),
     )?;
     let log = std::fs::File::create(dir.path().join("node.log"))?;
-    let mut command = Command::new(env!("CARGO_BIN_EXE_tinycloud"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_tinycloud-node"));
     for (name, _) in std::env::vars_os() {
         if name.to_string_lossy().starts_with("TINYCLOUD_")
             || name.to_string_lossy().starts_with("ROCKET_")
@@ -486,7 +486,7 @@ secret = "{}"
             ),
         )?;
         let log = std::fs::File::create(dir.path().join("node.log"))?;
-        let mut command = Command::new(env!("CARGO_BIN_EXE_tinycloud"));
+        let mut command = Command::new(env!("CARGO_BIN_EXE_tinycloud-node"));
         for (name, _) in std::env::vars_os() {
             if name.to_string_lossy().starts_with("TINYCLOUD_")
                 || name.to_string_lossy().starts_with("ROCKET_")

@@ -269,9 +269,9 @@ cmd_up() {
   if [[ -z "$node_bin" ]]; then
     if ((build)); then
       log "building tinycloud-node (nice -n 10, -j ${TC887_CARGO_JOBS:-8})"
-      (cd "$ROOT" && nice -n 10 cargo build -p tinycloud-node --bin tinycloud -j "${TC887_CARGO_JOBS:-8}")
+      (cd "$ROOT" && nice -n 10 cargo build -p tinycloud-node --bin tinycloud-node -j "${TC887_CARGO_JOBS:-8}")
     fi
-    node_bin=$(node_target_dir)/debug/tinycloud
+    node_bin=$(node_target_dir)/debug/tinycloud-node
   fi
   [[ -x "$node_bin" ]] || die "node binary $node_bin is missing (build it or set TC887_NODE_BIN)"
   node_bin=$(readlink -f "$node_bin")
@@ -290,8 +290,8 @@ cmd_up() {
   # Run a private copy, so a rebuild of target/ can't swap the binary under
   # the node.
   log "node binary: $node_bin"
-  install -m 0755 "$node_bin" "$run/bin/tinycloud"
-  node_bin=$run/bin/tinycloud
+  install -m 0755 "$node_bin" "$run/bin/tinycloud-node"
+  node_bin=$run/bin/tinycloud-node
 
   local pg_port=${TC887_PG_PORT:-$(free_port)}
   local minio_port=${TC887_MINIO_PORT:-$(free_port)}

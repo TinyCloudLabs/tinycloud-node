@@ -463,7 +463,7 @@ The secret MUST contain at least 32 bytes of entropy (either randomly generated 
 TinyCloud Protocol instances can be started via command line, e.g.:
 
 ``` sh
-TINYCLOUD_PORT=8001 tinycloud
+TINYCLOUD_PORT=8001 tinycloud-node
 ```
 
 If the TinyCloud Protocol instance is not able to find or establish a connection to the configured storage, the instance will terminate.
