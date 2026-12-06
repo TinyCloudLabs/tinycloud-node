@@ -184,7 +184,9 @@ pub(crate) async fn process<C: ConnectionTrait>(
     let now = OffsetDateTime::now_utc();
     validate(db, &i, Some(now), auth_graph, delegated_sql_caveats).await?;
 
-    save(db, i, Some(now), serialized, ops, encryption).await
+    // Public mode currently dispatches through process_admitted; keep this
+    // save boxed if a future entry point dispatches directly to process.
+    Box::pin(save(db, i, Some(now), serialized, ops, encryption)).await
 }
 
 /// Persist a mutation whose authorization was completed by a trusted
@@ -201,14 +203,14 @@ pub(crate) async fn process_internal<C: ConnectionTrait>(
     for space in i.spaces() {
         crate::request_telemetry::observe_space(space);
     }
-    save(
+    Box::pin(save(
         db,
         i,
         Some(OffsetDateTime::now_utc()),
         serialized,
         ops,
         encryption,
-    )
+    ))
     .await
 }
 
@@ -243,7 +245,7 @@ pub(crate) async fn process_admitted<C: ConnectionTrait>(
     let now = OffsetDateTime::now_utc();
     validate(db, &i, Some(now), auth_graph, delegated_sql_caveats).await?;
 
-    save(db, i, Some(now), serialized, ops, encryption).await
+    Box::pin(save(db, i, Some(now), serialized, ops, encryption)).await
 }
 
 /// TC-409: authorize an already-admitted, non-mutating invocation without
