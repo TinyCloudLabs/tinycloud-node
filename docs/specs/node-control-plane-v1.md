@@ -676,16 +676,16 @@ it MUST NOT reshape the JSON contract.
 
 | CLI command | Source |
 |---|---|
-| `tinycloud serve --config <path>` | Base config file plus runtime overlay and env vars |
-| `tinycloud node service install` | Service manager + `service.json` manifest |
-| `tinycloud node service start|stop|restart` | Service manager |
-| `tinycloud node service status --json` | Service manager + `service.json` + `control.json` + `control.token` + local config file + `GET /v1/version` + `GET /v1/status` + `GET /v1/identity` |
-| `tinycloud node service uninstall` | Service manager + `service.json` manifest + runtime files |
-| `tinycloud node status` | `service.json` + `control.json` + `control.token` + `GET /v1/status` |
-| `tinycloud node logs` | `service.json` + `control.json` + `control.token` + `GET /v1/logs/tail` |
-| `tinycloud node doctor` | `service.json` + `control.json` + `control.token` + `GET /v1/status` + `GET /v1/identity` + `GET /v1/config` + local filesystem checks |
-| `tinycloud node key backup` | KeyProvider store + local backup bundle path |
-| `tinycloud node key export` | `service.json` + `control.json` + `control.token` + `GET /v1/identity` |
+| `tinycloud-node serve --config <path>` | Base config file plus runtime overlay and env vars |
+| `tinycloud-node node service install` | Service manager + `service.json` manifest |
+| `tinycloud-node node service start|stop|restart` | Service manager |
+| `tinycloud-node node service status --json` | Service manager + `service.json` + `control.json` + `control.token` + local config file + `GET /v1/version` + `GET /v1/status` + `GET /v1/identity` |
+| `tinycloud-node node service uninstall` | Service manager + `service.json` manifest + runtime files |
+| `tinycloud-node node status` | `service.json` + `control.json` + `control.token` + `GET /v1/status` |
+| `tinycloud-node node logs` | `service.json` + `control.json` + `control.token` + `GET /v1/logs/tail` |
+| `tinycloud-node node doctor` | `service.json` + `control.json` + `control.token` + `GET /v1/status` + `GET /v1/identity` + `GET /v1/config` + local filesystem checks |
+| `tinycloud-node node key backup` | KeyProvider store + local backup bundle path |
+| `tinycloud-node node key export` | `service.json` + `control.json` + `control.token` + `GET /v1/identity` |
 
 ### Control discovery
 
@@ -703,7 +703,7 @@ order:
 If any discovery file is missing or unreadable, the command MUST fail locally
 rather than guessing at a host, port, or token.
 
-### 3.1 `tinycloud serve --config <path>`
+### 3.1 `tinycloud-node serve --config <path>`
 
 Starts the public Rocket server and the separate local control listener.
 

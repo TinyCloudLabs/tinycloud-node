@@ -227,7 +227,7 @@ async fn count(db: &DatabaseConnection, sql: &str) -> i64 {
 /// Run the released binary with a scrubbed environment.
 fn run_tinycloud(args: &[&str], env: &[(&str, &str)]) -> Output {
     let home = tempfile::tempdir().unwrap();
-    Command::new(env!("CARGO_BIN_EXE_tinycloud"))
+    Command::new(env!("CARGO_BIN_EXE_tinycloud-node"))
         .args(args)
         .env_clear()
         .env("PATH", "/usr/bin:/bin")

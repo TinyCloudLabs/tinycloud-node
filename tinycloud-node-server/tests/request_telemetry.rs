@@ -25,7 +25,7 @@ impl Node {
         let root = tempfile::tempdir().unwrap();
         let port = free_port();
         let base = format!("http://127.0.0.1:{port}");
-        let mut command = Command::new(env!("CARGO_BIN_EXE_tinycloud"));
+        let mut command = Command::new(env!("CARGO_BIN_EXE_tinycloud-node"));
         // An inherited configuration must never redirect a test to a real DB.
         for (name, _) in std::env::vars_os() {
             let text = name.to_string_lossy();
