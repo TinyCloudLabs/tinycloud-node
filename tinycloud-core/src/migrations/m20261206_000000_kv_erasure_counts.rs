@@ -7,6 +7,7 @@ enum KvErasure {
     Space,
     DeleteInvocation,
     Key,
+    KeyHash,
     DeleteSeq,
     DeleteEpoch,
     DeleteEpochSeq,
@@ -71,10 +72,53 @@ impl MigrationTrait for Migration {
         Ok(())
     }
 
-    async fn down(&self, _manager: &SchemaManager) -> Result<(), DbErr> {
-        Err(DbErr::Custom(
-            "kv_erasure is fix-forward only: rollback would lose accepted-delete clocks".into(),
-        ))
+    async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        let has_table = manager.has_table("kv_erasure").await?;
+        let has_column = manager.has_column("kv_write", "released_at").await?;
+        if has_table
+            && manager
+                .get_connection()
+                .query_one(sea_orm::Statement::from_string(
+                    manager.get_database_backend(),
+                    "SELECT 1 FROM kv_erasure LIMIT 1",
+                ))
+                .await?
+                .is_some()
+        {
+            return Err(DbErr::Custom(
+                "kv_erasure rollback refused: accepted-delete clocks are present".into(),
+            ));
+        }
+        if has_column
+            && manager
+                .get_connection()
+                .query_one(sea_orm::Statement::from_string(
+                    manager.get_database_backend(),
+                    "SELECT 1 FROM kv_write WHERE released_at IS NOT NULL LIMIT 1",
+                ))
+                .await?
+                .is_some()
+        {
+            return Err(DbErr::Custom(
+                "kv_erasure rollback refused: released history is present".into(),
+            ));
+        }
+        if has_table {
+            manager
+                .drop_table(Table::drop().table(KvErasure::Table).to_owned())
+                .await?;
+        }
+        if has_column {
+            manager
+                .alter_table(
+                    Table::alter()
+                        .table(Alias::new("kv_write"))
+                        .drop_column(Alias::new("released_at"))
+                        .to_owned(),
+                )
+                .await?;
+        }
+        Ok(())
     }
 }
 
@@ -82,12 +126,15 @@ fn table_definition(backend: sea_orm::DbBackend) -> TableCreateStatement {
     use KvErasure as C;
     let mut invocation = ColumnDef::new(C::DeleteInvocation);
     let mut epoch = ColumnDef::new(C::DeleteEpoch);
+    let mut key_hash = ColumnDef::new(C::KeyHash);
     if backend == sea_orm::DbBackend::MySql {
         invocation.var_binary(34);
         epoch.var_binary(34);
+        key_hash.var_binary(32);
     } else {
         invocation.binary();
         epoch.binary();
+        key_hash.binary();
     }
     let mut table = Table::create();
     table
@@ -95,7 +142,8 @@ fn table_definition(backend: sea_orm::DbBackend) -> TableCreateStatement {
         .if_not_exists()
         .col(ColumnDef::new(C::Space).string_len(255).not_null())
         .col(invocation.not_null())
-        .col(ColumnDef::new(C::Key).string_len(255).not_null())
+        .col(ColumnDef::new(C::Key).text().not_null())
+        .col(key_hash.not_null())
         .col(ColumnDef::new(C::DeleteSeq).big_integer().not_null())
         .col(epoch.not_null())
         .col(ColumnDef::new(C::DeleteEpochSeq).big_integer().not_null())
@@ -156,7 +204,7 @@ fn table_definition(backend: sea_orm::DbBackend) -> TableCreateStatement {
             Index::create()
                 .col(C::Space)
                 .col(C::DeleteInvocation)
-                .col(C::Key),
+                .col(C::KeyHash),
         )
         .check(Expr::cust("tier IN ('free','paid','unknown')"))
         .check(Expr::cust("tier_source IN ('billing_cache','none')"))
@@ -201,5 +249,55 @@ mod tests {
             assert!(ddl.contains("delete_invocation"), "{backend:?}");
             assert!(ddl.contains("PRIMARY KEY"), "{backend:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn empty_sqlite_migration_can_roll_back_and_reapply() {
+        let db = sea_orm::Database::connect("sqlite::memory:").await.unwrap();
+        Migrator::up(&db, None).await.unwrap();
+        let manager = SchemaManager::new(&db);
+        Migration.down(&manager).await.unwrap();
+        assert!(!manager.has_table("kv_erasure").await.unwrap());
+        assert!(!manager.has_column("kv_write", "released_at").await.unwrap());
+        Migration.up(&manager).await.unwrap();
+        assert!(manager.has_table("kv_erasure").await.unwrap());
+        assert!(manager.has_column("kv_write", "released_at").await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn empty_postgres_migration_can_roll_back_and_reapply() {
+        let Some(schema) = crate::test_support::PostgresTestSchema::new(
+            "empty_postgres_erasure_migration_rollback",
+        )
+        .await
+        else {
+            return;
+        };
+        let manager = SchemaManager::new(&schema.conn);
+        Migration.down(&manager).await.unwrap();
+        assert!(!manager.has_table("kv_erasure").await.unwrap());
+        assert!(!manager.has_column("kv_write", "released_at").await.unwrap());
+        Migration.up(&manager).await.unwrap();
+        assert!(manager.has_table("kv_erasure").await.unwrap());
+        assert!(manager.has_column("kv_write", "released_at").await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn rollback_refuses_to_discard_accepted_delete_clocks() {
+        use sea_orm::ConnectionTrait;
+        let db = sea_orm::Database::connect("sqlite::memory:").await.unwrap();
+        Migrator::up(&db, None).await.unwrap();
+        db.execute_unprepared(
+            "INSERT INTO kv_erasure
+             (space,delete_invocation,key,key_hash,delete_seq,delete_epoch,delete_epoch_seq,
+              tier,tier_source,tier_reason,deadline_at,due_at)
+             VALUES ('space',x'01','key',zeroblob(32),1,x'01',1,
+                     'unknown','none','no_entry',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)",
+        )
+        .await
+        .unwrap();
+        let manager = SchemaManager::new(&db);
+        assert!(Migration.down(&manager).await.is_err());
+        assert!(manager.has_table("kv_erasure").await.unwrap());
     }
 }

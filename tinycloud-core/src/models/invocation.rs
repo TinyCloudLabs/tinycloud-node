@@ -17,6 +17,7 @@ use sea_orm::{
     Condition, ConnectionTrait, DatabaseBackend, QueryFilter, QueryOrder, Statement,
 };
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 use tinycloud_auth::{
@@ -1125,17 +1126,17 @@ async fn save<C: ConnectionTrait>(
                 let backend = db.get_database_backend();
                 let (p, deadline, due) = match backend {
                     DatabaseBackend::Postgres => (
-                        "$1,$2,$3,$4,$5,$6",
+                        "$1,$2,$3,$4,$5,$6,$7",
                         "CURRENT_TIMESTAMP + INTERVAL '7 days'",
                         "CURRENT_TIMESTAMP + INTERVAL '6 days'",
                     ),
                     DatabaseBackend::Sqlite => (
-                        "?,?,?,?,?,?",
+                        "?,?,?,?,?,?,?",
                         "datetime('now','+7 days')",
                         "datetime('now','+6 days')",
                     ),
                     DatabaseBackend::MySql => (
-                        "?,?,?,?,?,?",
+                        "?,?,?,?,?,?,?",
                         "DATE_ADD(CURRENT_TIMESTAMP, INTERVAL 7 DAY)",
                         "DATE_ADD(CURRENT_TIMESTAMP, INTERVAL 6 DAY)",
                     ),
@@ -1150,7 +1151,7 @@ async fn save<C: ConnectionTrait>(
                     backend,
                     format!(
                         "INSERT INTO kv_erasure
-                         (space, delete_invocation, {key_column}, delete_seq, delete_epoch, delete_epoch_seq,
+                         (space, delete_invocation, {key_column}, key_hash, delete_seq, delete_epoch, delete_epoch_seq,
                           accepted_at, tier, tier_source, tier_reason, deadline_at, due_at)
                          VALUES ({p}, CURRENT_TIMESTAMP, 'unknown', 'none', 'no_entry', {deadline}, {due})"
                     ),
@@ -1158,6 +1159,7 @@ async fn save<C: ConnectionTrait>(
                         space.to_string().into(),
                         Vec::<u8>::from(hash).into(),
                         key.as_str().to_owned().into(),
+                        Sha256::digest(key.as_str().as_bytes()).to_vec().into(),
                         (*seq).into(),
                         Vec::<u8>::from(*epoch).into(),
                         (*epoch_seq).into(),

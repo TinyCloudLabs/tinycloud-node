@@ -956,6 +956,18 @@ async fn remove_records(
             )
             .exec(tx)
             .await?;
+        if tx.get_database_backend() == DatabaseBackend::Postgres {
+            let placeholders = (1..=page.len())
+                .map(|index| format!("${index}"))
+                .collect::<Vec<_>>()
+                .join(",");
+            tx.execute(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                format!("DELETE FROM kv_erasure WHERE delete_invocation IN ({placeholders})"),
+                page.iter().copied().map(Into::into),
+            ))
+            .await?;
+        }
         models::kv_write::Entity::delete_many()
             .filter(models::kv_write::Column::Invocation.is_in(page.iter().copied()))
             .exec(tx)
@@ -1377,4 +1389,61 @@ pub fn metric(purge_hash: &[u8], retained: u64) {
             .set(retained.min(i64::MAX as u64) as i64);
     }
     tracing::info!(target:"tinycloud::space_purge",purge_hash=%hash,retained_signed_records=retained,"Purge signed-record accounting");
+}
+
+#[cfg(test)]
+mod erasure_residue_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn postgres_record_sweep_removes_erasure_for_deleted_invocation_only() {
+        let Some(fixture) = crate::test_support::PostgresTestSchema::new(
+            "postgres_record_sweep_removes_erasure_for_deleted_invocation_only",
+        )
+        .await
+        else {
+            return;
+        };
+        let db = &fixture.conn;
+
+        let purged = hash(b"purged delete invocation");
+        let kept = hash(b"unrelated delete invocation");
+        for (space, invocation) in [
+            ("other-space", purged),
+            ("other-space", kept),
+            ("third-space", kept),
+        ] {
+            db.execute(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "INSERT INTO kv_erasure (space,delete_invocation,key,key_hash,delete_seq,delete_epoch,delete_epoch_seq,tier,tier_source,tier_reason,deadline_at,due_at)
+                 VALUES ($1,$2,'test-key',decode(repeat('00',32),'hex'),1,$2,1,'unknown','none','no_entry',now()+interval '7 days',now()+interval '6 days')",
+                [space.into(), invocation.into()],
+            ))
+            .await
+            .unwrap();
+        }
+
+        let tx = db.begin().await.unwrap();
+        remove_records_for_test(&tx, &HashSet::from([purged]))
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        let remaining = db
+            .query_all(Statement::from_string(
+                DatabaseBackend::Postgres,
+                "SELECT space, delete_invocation FROM kv_erasure ORDER BY space".to_owned(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            remaining
+                .iter()
+                .map(|row| (
+                    row.try_get::<String>("", "space").unwrap(),
+                    row.try_get::<Hash>("", "delete_invocation").unwrap()
+                ))
+                .collect::<Vec<_>>(),
+            vec![("other-space".into(), kept), ("third-space".into(), kept)]
+        );
+    }
 }

@@ -1724,12 +1724,15 @@ pub async fn app_with_control(
                 if erasure_mode == config::KvErasureMode::DryRun {
                     tokio::spawn(async move {
                         let mut interval = tokio::time::interval(Duration::from_secs(60));
+                        let mut cursor = None;
                         tokio::pin!(shutdown);
                         loop {
                             tokio::select! {
                                 _ = interval.tick() => {
-                                    match tinycloud_core::kv_erasure::dry_run(&conn, &store).await {
-                                        Ok(counts) => ::tracing::info!(
+                                    match tinycloud_core::kv_erasure::dry_run(&conn, &store, cursor.as_ref()).await {
+                                        Ok((counts, next)) => {
+                                            cursor = next;
+                                            ::tracing::info!(
                                             target: "tinycloud::kv_erasure",
                                             rows_due = counts.rows_due,
                                             kv_write_rows = counts.writes,
@@ -1740,8 +1743,9 @@ pub async fn app_with_control(
                                             tier_free = counts.tier_free,
                                             tier_paid = counts.tier_paid,
                                             tier_unknown = counts.tier_unknown,
-                                            "kv erasure dry-run counts"
-                                        ),
+                                                "kv erasure dry-run counts"
+                                            );
+                                        },
                                         Err(_) => ::tracing::info!(
                                             target: "tinycloud::kv_erasure",
                                             status = "unavailable",

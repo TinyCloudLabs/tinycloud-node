@@ -21,9 +21,22 @@ pub struct DryRunCounts {
     pub tier_unknown: u64,
 }
 
-/// Count one bounded page under the same row claims a future worker would use.
-/// The transaction is always rolled back; the only storage operation is a stat.
-pub async fn dry_run<C, S>(conn: &C, store: &S) -> Result<DryRunCounts, DbErr>
+/// Position of the last due row counted on a full page. Retained only in the worker's memory.
+#[derive(Debug)]
+pub struct DryRunCursor {
+    due_at: String,
+    space: String,
+    delete_invocation: Hash,
+    key: String,
+}
+
+/// Count one bounded page of due deletes. Database work is rolled back before
+/// probing the block store, so neither row locks nor SQLite's transaction span I/O.
+pub async fn dry_run<C, S>(
+    conn: &C,
+    store: &S,
+    cursor: Option<&DryRunCursor>,
+) -> Result<(DryRunCounts, Option<DryRunCursor>), DbErr>
 where
     C: ConnectionTrait + TransactionTrait,
     S: ImmutableReadStore,
@@ -33,21 +46,67 @@ where
         return Err(DbErr::Custom("kv_erasure dry_run excludes MySQL".into()));
     }
     let tx = conn.begin().await?;
-    let counts = async {
+    let estimate = async {
+        let sqlite_after = if cursor.is_some() {
+            "AND (due_at, space, delete_invocation, key) > (?, ?, ?, ?)"
+        } else {
+            ""
+        };
         if backend == DbBackend::Sqlite {
-            // Acquire the SQLite writer lock before the ordered page. Rolled back.
-            tx.execute(Statement::from_string(
-                backend,
-                format!("UPDATE kv_erasure SET attempts=attempts WHERE rowid IN (SELECT rowid FROM kv_erasure WHERE released_at IS NULL AND due_at <= CURRENT_TIMESTAMP ORDER BY due_at LIMIT {PAGE})"),
-            ))
-            .await?;
+            // Hold the writer claim only while counting this ordered page, never during stat.
+            let update = format!("UPDATE kv_erasure SET attempts=attempts WHERE rowid IN (SELECT rowid FROM kv_erasure WHERE released_at IS NULL AND due_at <= CURRENT_TIMESTAMP {sqlite_after} ORDER BY due_at, space, delete_invocation, key LIMIT {PAGE})");
+            if let Some(cursor) = cursor {
+                tx.execute(Statement::from_sql_and_values(
+                    backend,
+                    update,
+                    [
+                        cursor.due_at.clone().into(),
+                        cursor.space.clone().into(),
+                        cursor.delete_invocation.into(),
+                        cursor.key.clone().into(),
+                    ],
+                ))
+                .await?;
+            } else {
+                tx.execute(Statement::from_string(backend, update)).await?;
+            }
         }
         let claim = if backend == DbBackend::Postgres {
-            format!("SELECT space, delete_invocation, key, tier FROM kv_erasure WHERE released_at IS NULL AND due_at <= CURRENT_TIMESTAMP ORDER BY due_at LIMIT {PAGE} FOR UPDATE SKIP LOCKED")
+            let after = if cursor.is_some() {
+                "AND (due_at, space, delete_invocation, key) > ($1::timestamptz, $2, $3, $4)"
+            } else {
+                ""
+            };
+            format!("SELECT space, delete_invocation, key, tier, due_at::text AS cursor_due_at FROM kv_erasure WHERE released_at IS NULL AND due_at <= CURRENT_TIMESTAMP {after} ORDER BY due_at, space, delete_invocation, key LIMIT {PAGE} FOR UPDATE SKIP LOCKED")
         } else {
-            format!("SELECT space, delete_invocation, key, tier FROM kv_erasure WHERE released_at IS NULL AND due_at <= CURRENT_TIMESTAMP ORDER BY due_at LIMIT {PAGE}")
+            format!("SELECT space, delete_invocation, key, tier, due_at AS cursor_due_at FROM kv_erasure WHERE released_at IS NULL AND due_at <= CURRENT_TIMESTAMP {sqlite_after} ORDER BY due_at, space, delete_invocation, key LIMIT {PAGE}")
         };
-        let due = tx.query_all(Statement::from_string(backend, claim)).await?;
+        let due = if let Some(cursor) = cursor {
+            tx.query_all(Statement::from_sql_and_values(
+                backend,
+                claim,
+                [
+                    cursor.due_at.clone().into(),
+                    cursor.space.clone().into(),
+                    cursor.delete_invocation.into(),
+                    cursor.key.clone().into(),
+                ],
+            ))
+            .await?
+        } else {
+            tx.query_all(Statement::from_string(backend, claim)).await?
+        };
+        let next = if due.len() == PAGE {
+            let last = due.last().expect("full page has a last row");
+            Some(DryRunCursor {
+                due_at: last.try_get("", "cursor_due_at")?,
+                space: last.try_get("", "space")?,
+                delete_invocation: last.try_get("", "delete_invocation")?,
+                key: last.try_get("", "key")?,
+            })
+        } else {
+            None
+        };
         let mut counts = DryRunCounts { rows_due: due.len() as u64, ..Default::default() };
         let mut released = HashSet::new();
         let mut blobs = HashSet::new();
@@ -77,6 +136,7 @@ where
                 blobs.insert((space.clone(), value, generation));
             }
         }
+        let mut to_stat = Vec::new();
         for (space, value, generation) in blobs {
             let live_sql = if backend == DbBackend::Postgres {
                 "SELECT COUNT(*) AS n FROM current_kv WHERE space=$1 AND value=$2 AND generation=$3 AND deleted=false"
@@ -109,20 +169,26 @@ where
                 counts.kept_history += 1;
                 continue;
             }
-            let space_id = space.parse::<SpaceId>().map_err(|_| DbErr::Custom("invalid kv erasure space".into()))?;
-            let content = store
-                .read(&space_id, &value, generation)
-                .await
-                .map_err(|_| DbErr::Custom("kv erasure stat unavailable".into()))?;
-            if let Some(content) = content {
-                counts.blobs += 1;
-                counts.bytes += content.len();
-            }
+            to_stat.push((space, value, generation));
         }
-        Ok(counts)
+        Ok((counts, to_stat, next))
     }.await;
     tx.rollback().await?;
-    counts
+    let (mut counts, to_stat, next) = estimate?;
+    for (space, value, generation) in to_stat {
+        let space_id = space
+            .parse::<SpaceId>()
+            .map_err(|_| DbErr::Custom("invalid kv erasure space".into()))?;
+        if let Some(bytes) = store
+            .size(&space_id, &value, generation)
+            .await
+            .map_err(|_| DbErr::Custom("kv erasure stat unavailable".into()))?
+        {
+            counts.blobs += 1;
+            counts.bytes += bytes;
+        }
+    }
+    Ok((counts, next))
 }
 
 #[cfg(test)]
@@ -218,9 +284,9 @@ mod tests {
         .await
         .unwrap();
         let query = if backend == DbBackend::Postgres {
-            "INSERT INTO kv_erasure (space,delete_invocation,key,delete_seq,delete_epoch,delete_epoch_seq,tier,tier_source,tier_reason,deadline_at,due_at) VALUES ($1,$2,'key',2,$3,2,'unknown','none','no_entry',CURRENT_TIMESTAMP + INTERVAL '7 days',CURRENT_TIMESTAMP - INTERVAL '1 day')"
+            "INSERT INTO kv_erasure (space,delete_invocation,key,key_hash,delete_seq,delete_epoch,delete_epoch_seq,tier,tier_source,tier_reason,deadline_at,due_at) VALUES ($1,$2,'key',decode(repeat('00',32),'hex'),2,$3,2,'unknown','none','no_entry',CURRENT_TIMESTAMP + INTERVAL '7 days',CURRENT_TIMESTAMP - INTERVAL '1 day')"
         } else {
-            "INSERT INTO kv_erasure (space,delete_invocation,key,delete_seq,delete_epoch,delete_epoch_seq,tier,tier_source,tier_reason,deadline_at,due_at) VALUES (?,?,'key',2,?,2,'unknown','none','no_entry',datetime('now','+7 days'),datetime('now','-1 day'))"
+            "INSERT INTO kv_erasure (space,delete_invocation,key,key_hash,delete_seq,delete_epoch,delete_epoch_seq,tier,tier_source,tier_reason,deadline_at,due_at) VALUES (?,?,'key',zeroblob(32),2,?,2,'unknown','none','no_entry',datetime('now','+7 days'),datetime('now','-1 day'))"
         };
         db.execute(Statement::from_sql_and_values(
             backend,
@@ -229,7 +295,8 @@ mod tests {
         ))
         .await
         .unwrap();
-        let result = dry_run(db, &store).await.unwrap();
+        let (result, cursor) = dry_run(db, &store, None).await.unwrap();
+        assert!(cursor.is_none());
         assert_eq!(
             result,
             DryRunCounts {
@@ -260,6 +327,87 @@ mod tests {
             .unwrap();
         assert_eq!(row.try_get::<i64>("", "n").unwrap(), 0);
         assert!(store.contains(&space, &value, 0).await.unwrap());
+    }
+
+    async fn assert_dry_run_pages_without_writing(db: &sea_orm::DatabaseConnection) {
+        let backend = db.get_database_backend();
+        let store = MemoryStore::default();
+        for i in 0..65 {
+            let due = if backend == DbBackend::Postgres {
+                "TIMESTAMPTZ '2000-01-01 00:00:00+00'"
+            } else {
+                "'2000-01-01 00:00:00'"
+            };
+            let key = format!("key-{i:03}");
+            let key_hash = format!("{i:02x}").repeat(32);
+            let sql = if backend == DbBackend::Postgres {
+                format!("INSERT INTO kv_erasure (space,delete_invocation,key,key_hash,delete_seq,delete_epoch,delete_epoch_seq,tier,tier_source,tier_reason,deadline_at,due_at) VALUES ('space',$1,$2,decode('{key_hash}','hex'),1,$3,1,$4,'none','no_entry',CURRENT_TIMESTAMP, {due})")
+            } else {
+                format!("INSERT INTO kv_erasure (space,delete_invocation,key,key_hash,delete_seq,delete_epoch,delete_epoch_seq,tier,tier_source,tier_reason,deadline_at,due_at) VALUES ('space',?,?,X'{key_hash}',1,?,1,?,'none','no_entry',CURRENT_TIMESTAMP, {due})")
+            };
+            let tier = if i == 64 { "paid" } else { "free" };
+            db.execute(Statement::from_sql_and_values(
+                backend,
+                sql,
+                [
+                    hash(b"delete").into(),
+                    key.into(),
+                    hash(b"epoch").into(),
+                    tier.into(),
+                ],
+            ))
+            .await
+            .unwrap();
+        }
+
+        let (first, cursor) = dry_run(db, &store, None).await.unwrap();
+        assert_eq!(first.rows_due, 64);
+        assert_eq!(first.tier_free, 64);
+        assert_eq!(first.tier_paid, 0);
+        // A claimed row can disappear before the next tick; keyset paging must still advance.
+        db.execute(Statement::from_string(
+            backend,
+            "DELETE FROM kv_erasure WHERE key='key-063'",
+        ))
+        .await
+        .unwrap();
+        let (second, end) = dry_run(db, &store, cursor.as_ref()).await.unwrap();
+        assert_eq!(second.rows_due, 1);
+        assert_eq!(second.tier_paid, 1);
+        assert!(end.is_none());
+        let (restart, _) = dry_run(db, &store, None).await.unwrap();
+        assert_eq!(restart.rows_due, 64);
+
+        let row = db
+            .query_one(Statement::from_string(
+                backend,
+                "SELECT COUNT(*) AS n FROM kv_erasure WHERE released_at IS NULL AND attempts=0",
+            ))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.try_get::<i64>("", "n").unwrap(), 64);
+    }
+
+    #[tokio::test]
+    async fn sqlite_dry_run_pages_past_64_due_rows_without_mutating_them() {
+        let db = Database::connect(ConnectOptions::new("sqlite::memory:".to_owned()))
+            .await
+            .unwrap();
+        Migrator::up(&db, None).await.unwrap();
+        assert_dry_run_pages_without_writing(&db).await;
+    }
+
+    #[tokio::test]
+    async fn postgres_dry_run_pages_past_64_due_rows_without_mutating_them() {
+        let Some(fixture) = crate::test_support::PostgresTestSchema::new(
+            "postgres_dry_run_pages_past_64_due_rows_without_mutating_them",
+        )
+        .await
+        else {
+            return;
+        };
+        assert_dry_run_pages_without_writing(&fixture.conn).await;
     }
 
     #[tokio::test]

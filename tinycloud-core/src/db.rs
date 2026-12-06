@@ -10555,6 +10555,88 @@ mod test {
         .unwrap();
     }
 
+    async fn assert_long_key_delete_records_row(
+        db: &SpaceDatabase<sea_orm::DbConn, MemoryStore, StaticSecret>,
+        label: &str,
+    ) {
+        use futures::io::AsyncWriteExt;
+        use sea_orm::ActiveValue::Set;
+        let space = test_space_id(label);
+        space::ActiveModel {
+            id: Set(SpaceIdWrap(space.clone())),
+        }
+        .insert(&db.conn)
+        .await
+        .unwrap();
+        let key = format!(
+            "xyz.tinycloud.tinychat/connectors/fireflies/snapshot/{}",
+            "a".repeat(300)
+        );
+        let path: Path = key.parse().unwrap();
+        let mut stage = HashBuffer::new(Vec::new());
+        stage.write_all(b"long key data").await.unwrap();
+        db.invoke_internal_meeting_snapshot_put::<crate::storage::memory::MemoryStaging>(
+            space.clone(),
+            path.clone(),
+            Metadata(Default::default()),
+            stage,
+            None,
+        )
+        .await
+        .map_err(|error| error.to_string())
+        .unwrap();
+        db.invoke_internal_meeting_snapshot_delete::<crate::storage::memory::MemoryStaging>(
+            space.clone(),
+            path,
+        )
+        .await
+        .map_err(|error| error.to_string())
+        .unwrap();
+        let backend = db.conn.get_database_backend();
+        let placeholder = if backend == DbBackend::Postgres {
+            "$1"
+        } else {
+            "?"
+        };
+        let row = db
+            .conn
+            .query_one(Statement::from_sql_and_values(
+                backend,
+                format!("SELECT key, key_hash FROM kv_erasure WHERE space={placeholder}"),
+                [space.to_string().into()],
+            ))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.try_get::<String>("", "key").unwrap(), key);
+        assert_eq!(row.try_get::<Vec<u8>>("", "key_hash").unwrap().len(), 32);
+    }
+
+    #[tokio::test]
+    async fn sqlite_delete_accepts_a_key_longer_than_255_characters() {
+        let db = get_db().await.unwrap();
+        assert_long_key_delete_records_row(&db, "erasure-long-key-sqlite").await;
+    }
+
+    #[tokio::test]
+    async fn postgres_delete_accepts_a_key_longer_than_255_characters() {
+        let Some(schema) = crate::test_support::PostgresTestSchema::new(
+            "postgres_delete_accepts_a_key_longer_than_255_characters",
+        )
+        .await
+        else {
+            return;
+        };
+        let db = SpaceDatabase::new(
+            schema.conn.clone(),
+            MemoryStore::default(),
+            StaticSecret::new(vec![0; 32]).unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_long_key_delete_records_row(&db, "erasure-long-key-postgres").await;
+    }
+
     #[tokio::test]
     async fn internal_delete_records_unknown_tier_while_erasure_is_off() {
         use futures::io::AsyncWriteExt;
