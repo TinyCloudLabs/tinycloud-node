@@ -902,7 +902,17 @@ jobs:
                   capture_output=True,
               )
               if migration_diff.returncode != 0:
-                  raise SystemExit('::error::Rollback target migration sources differ from the running image; database compatibility is not established')
+                  # Additive-only differences are accepted only when every added migration is on the
+                  # reviewed allowlist; the database half runs in its own step before any deployment.
+                  guard = subprocess.run(
+                      ['python3', 'scripts/ci/rollback-migration-guard.py', revision, running],
+                      capture_output=True, text=True,
+                  )
+                  if guard.returncode != 0:
+                      reason = guard.stdout.strip().removeprefix('::error::').splitlines()[:1]
+                      raise SystemExit('::error::Rollback target migration sources differ from the running image; database compatibility is not established'
+                                       + (' (' + reason[0] + ')' if reason else ''))
+                  print(guard.stdout.strip())
 
           def is_ancestor(older, newer):
               return subprocess.run(['git', 'merge-base', '--is-ancestor', older, newer], capture_output=True).returncode == 0
@@ -1008,6 +1018,21 @@ jobs:
           echo "Resolved image: ${RESOLVED_IMAGE} (revision ${REVISION}, version ${VERSION})"
           printf 'Deployment image: `%s` — version `%s`, revision `%s`.\n' \
             "${RESOLVED_IMAGE}" "${VERSION}" "${REVISION}" >> "$GITHUB_STEP_SUMMARY"
+
+      # Read-only. A rollback across additive-only migrations (rollback-migration-guard.py) must
+      # find each added migration's precondition holding and its seaql_migrations row already
+      # removed, before the older image can replace the running one. Identical migration sources
+      # make this a no-op. The secret is scoped to this step.
+      - name: Verify rollback database compatibility
+        if: ${{ inputs.rollback_release }}
+        env:
+          ROLLBACK_DATABASE_URL: ${{ secrets.PROD_TINYCLOUD_DATABASE_URL }}
+          ROLLBACK_REVISION: ${{ inputs.rollback_image_revision }}
+          # libpq needs the public CA bundle explicitly for verify-full (see rollback-audit).
+          PGSSLROOTCERT: /etc/ssl/certs/ca-certificates.crt
+        run: |
+          set -euo pipefail
+          python3 scripts/ci/rollback-migration-guard.py --database "${ROLLBACK_REVISION}" "${RUNNING_REVISION}"
 
       # The guest runs docker compose v2.26.0 (dstack 0.5.15 base image; meta-virtualization
       # docker-compose_git.bb PV). Its schema refuses e.g. long-form `devices`
