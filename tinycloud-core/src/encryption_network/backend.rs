@@ -14,9 +14,13 @@ use aes_gcm::{
 };
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use hkdf::Hkdf;
+use ml_kem::{
+    kem::{Decapsulate, KeyExport},
+    ml_kem_768, Seed,
+};
 use rand::{rngs::OsRng, RngCore};
 use serde::{Deserialize, Serialize};
-use sha2::Sha256;
+use sha2::{Digest, Sha256};
 use thiserror::Error;
 use x25519_dalek::{PublicKey, StaticSecret};
 use zeroize::{Zeroize, Zeroizing};
@@ -24,7 +28,9 @@ use zeroize::{Zeroize, Zeroizing};
 use crate::encryption::{ColumnEncryption, EncryptionError};
 
 use super::network_id::NetworkId;
-use super::types::{ALG_X25519_AES256GCM, ALG_X25519_HKDF_AES256GCM};
+use super::types::{
+    ALG_X25519_AES256GCM, ALG_X25519_HKDF_AES256GCM, ALG_X25519_MLKEM768_HKDF_AES256GCM,
+};
 
 #[derive(Debug, Error)]
 pub enum KeyBackendError {
@@ -40,6 +46,9 @@ pub enum KeyBackendError {
     InvalidWrappedKey,
     #[error("non-contributory key agreement")]
     NonContributory,
+    /// A v3 (hybrid) wrap reached a path or network without an ML-KEM key.
+    #[error("ML-KEM key material unavailable")]
+    KemUnavailable,
     #[error("aead error: {0}")]
     Aead(String),
     #[error(transparent)]
@@ -52,11 +61,20 @@ pub struct GeneratedKey {
     pub alg: String,
 }
 
-/// Wire format selected for newly written wraps; readers accept both.
+/// The ML-KEM-768 half of a network key: the encapsulation key a network
+/// advertises, and its key-generation seed sealed for storage.
+pub struct GeneratedKem {
+    pub public_kem_key: Vec<u8>,
+    pub sealed_kem_seed: Vec<u8>,
+}
+
+/// Wire format of a wrap. The node writes v1 or v2 (receiver responses) and
+/// reads all three; v3 needs the recipient's ML-KEM key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KeyWrapVersion {
     V1,
     V2,
+    V3,
 }
 
 impl KeyWrapVersion {
@@ -65,6 +83,7 @@ impl KeyWrapVersion {
         match self {
             Self::V1 => ALG_X25519_AES256GCM,
             Self::V2 => ALG_X25519_HKDF_AES256GCM,
+            Self::V3 => ALG_X25519_MLKEM768_HKDF_AES256GCM,
         }
     }
 }
@@ -108,6 +127,8 @@ struct WrapHeader {
 const WRAP_V2_MAGIC: &[u8; 4] = b"TCW2";
 const WRAP_V2_INFO: &[u8] = b"tinycloud.encryption.key-wrap/v2";
 const MAX_WRAP_HEADER: usize = 64 * 1024;
+/// The one key a v3 wrap carries is 32 bytes (the JavaScript SDK enforces the same).
+const WRAP_V3_KEY_BYTES: usize = 32;
 
 // JSON.stringify uses UTF-16 key order. Keep this separate from the existing
 // invocation canonicalizer, whose historical ordering must not change.
@@ -135,10 +156,13 @@ fn canonical_header_bytes(value: &serde_json::Value) -> Vec<u8> {
     out
 }
 
-/// Identifies a wrap without falling back after the v2 magic is recognized.
+/// Identifies a wrap without falling back after the v2 or v3 magic is
+/// recognized.
 pub fn wrapped_key_version(wrapped: &[u8]) -> KeyWrapVersion {
     if wrapped.starts_with(WRAP_V2_MAGIC) {
         KeyWrapVersion::V2
+    } else if wrapped.starts_with(WRAP_V3_MAGIC) {
+        KeyWrapVersion::V3
     } else {
         KeyWrapVersion::V1
     }
@@ -189,8 +213,12 @@ pub fn wrap_to_public_key_with_context(
     context: &KeyWrapContext<'_>,
     version: KeyWrapVersion,
 ) -> Result<Vec<u8>, KeyBackendError> {
-    if version == KeyWrapVersion::V1 {
-        return wrap_to_public_key(recipient_public_key, plaintext);
+    match version {
+        KeyWrapVersion::V1 => return wrap_to_public_key(recipient_public_key, plaintext),
+        KeyWrapVersion::V2 => {}
+        // A v3 seal needs the recipient's ML-KEM key, which no node-side
+        // recipient (a receiver key) has.
+        KeyWrapVersion::V3 => return Err(KeyBackendError::KemUnavailable),
     }
     let ephemeral = StaticSecret::random_from_rng(OsRng);
     let mut salt = [0u8; 32];
@@ -276,8 +304,10 @@ pub fn open_wrapped_key(
     wrapped: &[u8],
     context: &KeyWrapContext<'_>,
 ) -> Result<Vec<u8>, KeyBackendError> {
-    if wrapped_key_version(wrapped) == KeyWrapVersion::V1 {
-        return unwrap_with_secret(secret, wrapped);
+    match wrapped_key_version(wrapped) {
+        KeyWrapVersion::V1 => return unwrap_with_secret(secret, wrapped),
+        KeyWrapVersion::V2 => {}
+        KeyWrapVersion::V3 => return Err(KeyBackendError::KemUnavailable),
     }
     if wrapped.len() < 8 || !valid_context(context) {
         return Err(KeyBackendError::InvalidWrappedKey);
@@ -329,6 +359,317 @@ pub fn open_wrapped_key(
             },
         )
         .map_err(|e| KeyBackendError::Aead(e.to_string()))
+}
+
+// ---------------------------------------------------------------------------
+// Key wrap v3: hybrid X25519 + ML-KEM-768 (FIPS 203). The same format as the
+// JavaScript SDK's, checked against its shared vectors
+// (tests/fixtures/key-wrap-v3.json). Additive: v1 and v2 are unchanged.
+//
+// Frame:   "TCW3" || u32be(headerLength) || canonical JSON header
+//          || nonce (12) || AES-256-GCM ciphertext and tag
+// AAD:     "TCW3" || u32be(headerLength) || canonical JSON header
+// Secrets: ssX = X25519(ephemeral, recipient X25519 key) (all-zero refused)
+//          (ctM, ssM) = ML-KEM-768.Encaps(recipient ML-KEM key)
+// KDF:     key = HKDF-SHA256(ikm = ssM || ssX, salt = header salt,
+//                info = "tinycloud.encryption.key-wrap/v3" || ctM
+//                       || ephemeral || recipient X25519 key
+//                       || SHA-256(recipient ML-KEM key), L = 32)
+// Every info part has a fixed length. The header carries SHA-256 of the
+// recipient's ML-KEM key as `recipientKemKeyId`.
+// ---------------------------------------------------------------------------
+
+const WRAP_V3_MAGIC: &[u8; 4] = b"TCW3";
+const WRAP_V3_INFO: &[u8] = b"tinycloud.encryption.key-wrap/v3";
+const WRAP_V3_KEM: &str = "x25519+ml-kem-768";
+/// ML-KEM-768 sizes (FIPS 203, table 3).
+pub const ML_KEM_768_PUBLIC_KEY_BYTES: usize = 1184;
+pub const ML_KEM_768_CIPHERTEXT_BYTES: usize = 1088;
+/// The stored ML-KEM secret: the 64-byte FIPS 203 key-generation seed d || z.
+pub const ML_KEM_768_SEED_BYTES: usize = 64;
+const ML_KEM_Q: u16 = 3329;
+/// The encoded vector t-hat in an encapsulation key: 3 polynomials of 256
+/// 12-bit coefficients.
+const ML_KEM_768_T_BYTES: usize = 3 * 384;
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct WrapHeaderV3 {
+    v: u32,
+    alg: String,
+    kem: String,
+    kdf: String,
+    aead: String,
+    salt: String,
+    ephemeral_public_key: String,
+    recipient_public_key: String,
+    recipient_kem_key_id: String,
+    kem_ciphertext: String,
+    purpose: KeyWrapPurpose,
+    network_id: String,
+    key_path: String,
+    key_version: i64,
+    metadata: BTreeMap<String, String>,
+}
+
+/// The ML-KEM-768 half of a network key: its 64-byte key-generation seed.
+/// Zeroized on drop.
+pub struct KemSeed(Zeroizing<[u8; ML_KEM_768_SEED_BYTES]>);
+
+impl KemSeed {
+    pub fn from_bytes(bytes: [u8; ML_KEM_768_SEED_BYTES]) -> Self {
+        Self(Zeroizing::new(bytes))
+    }
+
+    fn decapsulation_key(&self) -> ml_kem_768::DecapsulationKey {
+        ml_kem_768::DecapsulationKey::from_seed(Seed::from(*self.0))
+    }
+
+    /// The encapsulation (public) key this seed generates.
+    pub fn public_key(&self) -> Vec<u8> {
+        self.decapsulation_key()
+            .encapsulation_key()
+            .to_bytes()
+            .to_vec()
+    }
+}
+
+/// The identifier a v3 header carries for the recipient's ML-KEM key:
+/// SHA-256 of the encapsulation key.
+pub fn kem_key_id(public_kem_key: &[u8]) -> [u8; 32] {
+    Sha256::digest(public_kem_key).into()
+}
+
+/// FIPS 203 section 7.2 encapsulation-key modulus check: every 12-bit
+/// coefficient of t-hat is already reduced mod q. Also checks the length.
+pub fn ml_kem_768_public_key_is_reduced(public_kem_key: &[u8]) -> bool {
+    if public_kem_key.len() != ML_KEM_768_PUBLIC_KEY_BYTES {
+        return false;
+    }
+    public_kem_key[..ML_KEM_768_T_BYTES]
+        .chunks_exact(3)
+        .all(|bytes| {
+            let (b0, b1, b2) = (
+                u16::from(bytes[0]),
+                u16::from(bytes[1]),
+                u16::from(bytes[2]),
+            );
+            (b0 | ((b1 & 0x0f) << 8)) < ML_KEM_Q && ((b1 >> 4) | (b2 << 4)) < ML_KEM_Q
+        })
+}
+
+/// Canonical base64 of exactly `length` bytes.
+fn decode_header_exact(encoded: &str, length: usize) -> Result<Vec<u8>, KeyBackendError> {
+    let bytes = STANDARD
+        .decode(encoded)
+        .map_err(|_| KeyBackendError::InvalidWrappedKey)?;
+    if bytes.len() != length || STANDARD.encode(&bytes) != encoded {
+        return Err(KeyBackendError::InvalidWrappedKey);
+    }
+    Ok(bytes)
+}
+
+fn wrap_cipher_v3(
+    ss_m: &[u8],
+    ss_x: &[u8; 32],
+    salt: &[u8; 32],
+    kem_ciphertext: &[u8],
+    ephemeral: &[u8; 32],
+    recipient: &[u8; 32],
+    recipient_kem_key_id: &[u8; 32],
+) -> Aes256Gcm {
+    let mut ikm = Zeroizing::new([0u8; 64]);
+    ikm[..32].copy_from_slice(ss_m);
+    ikm[32..].copy_from_slice(ss_x);
+    let mut info = Vec::with_capacity(WRAP_V3_INFO.len() + kem_ciphertext.len() + 96);
+    info.extend_from_slice(WRAP_V3_INFO);
+    info.extend_from_slice(kem_ciphertext);
+    info.extend_from_slice(ephemeral);
+    info.extend_from_slice(recipient);
+    info.extend_from_slice(recipient_kem_key_id);
+    let mut key = Zeroizing::new([0u8; 32]);
+    Hkdf::<Sha256>::new(Some(salt), ikm.as_slice())
+        .expand(&info, key.as_mut_slice())
+        .expect("32 bytes is a valid HKDF-SHA256 output length");
+    Aes256Gcm::new_from_slice(key.as_slice()).expect("32-byte AES-256 key")
+}
+
+/// Open a v3 wrap with both halves of the recipient's key. Every header field
+/// and all supplied context are checked before anything is decrypted; a
+/// frame that is not canonical, names another recipient or carries any
+/// unknown field is refused.
+pub fn open_wrapped_key_v3(
+    secret: &StaticSecret,
+    kem_seed: &KemSeed,
+    wrapped: &[u8],
+    context: &KeyWrapContext<'_>,
+) -> Result<Vec<u8>, KeyBackendError> {
+    if !wrapped.starts_with(WRAP_V3_MAGIC) || wrapped.len() < 8 || !valid_context(context) {
+        return Err(KeyBackendError::InvalidWrappedKey);
+    }
+    let length = u32::from_be_bytes(wrapped[4..8].try_into().expect("four-byte length")) as usize;
+    if length == 0 || length > MAX_WRAP_HEADER || wrapped.len() < 8 + length + 12 + 16 {
+        return Err(KeyBackendError::InvalidWrappedKey);
+    }
+    let end = 8 + length;
+    // A v3 wrap carries exactly one 32-byte key: nonce, then 32 bytes plus the GCM tag.
+    if wrapped.len() != end + 12 + WRAP_V3_KEY_BYTES + 16 {
+        return Err(KeyBackendError::InvalidWrappedKey);
+    }
+    let header: WrapHeaderV3 =
+        serde_json::from_slice(&wrapped[8..end]).map_err(|_| KeyBackendError::InvalidWrappedKey)?;
+    let value = serde_json::to_value(&header).map_err(|_| KeyBackendError::InvalidWrappedKey)?;
+    if canonical_header_bytes(&value) != wrapped[8..end]
+        || header.v != 3
+        || header.alg != ALG_X25519_MLKEM768_HKDF_AES256GCM
+        || header.kem != WRAP_V3_KEM
+        || header.kdf != "hkdf-sha256"
+        || header.aead != "aes-256-gcm"
+        || header.purpose != context.purpose
+        || header.network_id != context.network_id
+        || header.key_path != context.key_path
+        || header.key_version != context.key_version
+        || context
+            .metadata
+            .is_some_and(|metadata| metadata != &header.metadata)
+    {
+        return Err(KeyBackendError::InvalidWrappedKey);
+    }
+    let salt = decode_header_key(&header.salt)?;
+    let ephemeral = decode_header_key(&header.ephemeral_public_key)?;
+    let recipient = decode_header_key(&header.recipient_public_key)?;
+    let recipient_kem_key_id = decode_header_key(&header.recipient_kem_key_id)?;
+    let kem_ciphertext = decode_header_exact(&header.kem_ciphertext, ML_KEM_768_CIPHERTEXT_BYTES)?;
+    if recipient != *PublicKey::from(secret).as_bytes() {
+        return Err(KeyBackendError::InvalidWrappedKey);
+    }
+    let decapsulation_key = kem_seed.decapsulation_key();
+    let own_kem_key_id = kem_key_id(&decapsulation_key.encapsulation_key().to_bytes());
+    if recipient_kem_key_id != own_kem_key_id {
+        return Err(KeyBackendError::InvalidWrappedKey);
+    }
+    let ciphertext = ml_kem_768::Ciphertext::try_from(kem_ciphertext.as_slice())
+        .map_err(|_| KeyBackendError::InvalidWrappedKey)?;
+    // Implicit rejection: a changed ML-KEM ciphertext gives an unrelated
+    // secret, so the AEAD below fails.
+    let ss_m = Zeroizing::new(<[u8; 32]>::from(decapsulation_key.decapsulate(&ciphertext)));
+    let ss_x = secret.diffie_hellman(&PublicKey::from(ephemeral));
+    if !ss_x.was_contributory() {
+        return Err(KeyBackendError::NonContributory);
+    }
+    let cipher = wrap_cipher_v3(
+        ss_m.as_slice(),
+        ss_x.as_bytes(),
+        &salt,
+        &kem_ciphertext,
+        &ephemeral,
+        &recipient,
+        &recipient_kem_key_id,
+    );
+    cipher
+        .decrypt(
+            &Nonce::from(
+                <[u8; 12]>::try_from(&wrapped[end..end + 12])
+                    .map_err(|_| KeyBackendError::InvalidWrappedKey)?,
+            ),
+            Payload {
+                msg: &wrapped[end + 12..],
+                aad: &wrapped[..end],
+            },
+        )
+        .map_err(|e| KeyBackendError::Aead(e.to_string()))
+}
+
+/// Test-only v3 seal with caller-supplied randomness, for round trips and the
+/// shared vectors. The node never seals v3 itself: clients seal to a network.
+#[cfg(test)]
+pub(crate) struct V3SealMaterial<'a> {
+    pub ephemeral: &'a StaticSecret,
+    pub salt: &'a [u8; 32],
+    pub nonce: &'a [u8; 12],
+    pub kem_message: &'a [u8; 32],
+}
+
+#[cfg(test)]
+pub(crate) fn wrap_v3_with_material(
+    recipient_public_key: &[u8],
+    recipient_kem_key: &[u8],
+    plaintext: &[u8],
+    context: &KeyWrapContext<'_>,
+    material: &V3SealMaterial<'_>,
+) -> Result<Vec<u8>, KeyBackendError> {
+    use ml_kem::kem::TryKeyInit;
+    if !valid_context(context) || plaintext.len() != WRAP_V3_KEY_BYTES {
+        return Err(KeyBackendError::InvalidWrappedKey);
+    }
+    let recipient_bytes: [u8; 32] = recipient_public_key
+        .try_into()
+        .map_err(|_| KeyBackendError::InvalidPublicKey)?;
+    if !ml_kem_768_public_key_is_reduced(recipient_kem_key) {
+        return Err(KeyBackendError::InvalidPublicKey);
+    }
+    let encoded = ml_kem::Key::<ml_kem_768::EncapsulationKey>::try_from(recipient_kem_key)
+        .map_err(|_| KeyBackendError::InvalidPublicKey)?;
+    let encapsulation_key = <ml_kem_768::EncapsulationKey as TryKeyInit>::new(&encoded)
+        .map_err(|_| KeyBackendError::InvalidPublicKey)?;
+    let (kem_ciphertext, ss_m) =
+        encapsulation_key.encapsulate_deterministic(&ml_kem::B32::from(*material.kem_message));
+    let ss_m = Zeroizing::new(<[u8; 32]>::from(ss_m));
+    let ephemeral_public = PublicKey::from(material.ephemeral);
+    let ss_x = material
+        .ephemeral
+        .diffie_hellman(&PublicKey::from(recipient_bytes));
+    if !ss_x.was_contributory() {
+        return Err(KeyBackendError::NonContributory);
+    }
+    let recipient_kem_key_id = kem_key_id(recipient_kem_key);
+    let header = WrapHeaderV3 {
+        v: 3,
+        alg: ALG_X25519_MLKEM768_HKDF_AES256GCM.into(),
+        kem: WRAP_V3_KEM.into(),
+        kdf: "hkdf-sha256".into(),
+        aead: "aes-256-gcm".into(),
+        salt: STANDARD.encode(material.salt),
+        ephemeral_public_key: STANDARD.encode(ephemeral_public.as_bytes()),
+        recipient_public_key: STANDARD.encode(recipient_bytes),
+        recipient_kem_key_id: STANDARD.encode(recipient_kem_key_id),
+        kem_ciphertext: STANDARD.encode(kem_ciphertext.as_slice()),
+        purpose: context.purpose,
+        network_id: context.network_id.into(),
+        key_path: context.key_path.into(),
+        key_version: context.key_version,
+        metadata: context.metadata.cloned().unwrap_or_default(),
+    };
+    let value = serde_json::to_value(header).map_err(|_| KeyBackendError::InvalidWrappedKey)?;
+    let header_bytes = canonical_header_bytes(&value);
+    if header_bytes.len() > MAX_WRAP_HEADER {
+        return Err(KeyBackendError::InvalidWrappedKey);
+    }
+    let mut frame = Vec::with_capacity(8 + header_bytes.len() + 12 + plaintext.len() + 16);
+    frame.extend_from_slice(WRAP_V3_MAGIC);
+    frame.extend_from_slice(&(header_bytes.len() as u32).to_be_bytes());
+    frame.extend_from_slice(&header_bytes);
+    let cipher = wrap_cipher_v3(
+        ss_m.as_slice(),
+        ss_x.as_bytes(),
+        material.salt,
+        kem_ciphertext.as_slice(),
+        ephemeral_public.as_bytes(),
+        &recipient_bytes,
+        &recipient_kem_key_id,
+    );
+    let encrypted = cipher
+        .encrypt(
+            &Nonce::from(*material.nonce),
+            Payload {
+                msg: plaintext,
+                aad: &frame,
+            },
+        )
+        .map_err(|e| KeyBackendError::Aead(e.to_string()))?;
+    frame.extend_from_slice(material.nonce);
+    frame.extend_from_slice(&encrypted);
+    Ok(frame)
 }
 
 /// Trait implemented by network key backends.
@@ -393,10 +734,35 @@ pub trait KeyBackend: Send + Sync {
     /// a versioned sealed value, or that does not hold exactly 32 bytes, is
     /// refused.
     fn open_seed(&self, sealed_seed: &[u8]) -> Result<KeySeed, KeyBackendError>;
+
+    /// A new ML-KEM-768 half for a network: a fresh random 64-byte seed from
+    /// the OS CSPRNG, sealed for storage, and its encapsulation key. The seed
+    /// is never derived from the X25519 secret. A backend without ML-KEM
+    /// support refuses.
+    fn generate_kem(&self) -> Result<GeneratedKem, KeyBackendError> {
+        Err(KeyBackendError::KemUnavailable)
+    }
+
+    /// `unwrap` for a network that has an ML-KEM half: a v3 wrap opens with
+    /// both halves, a v1 or v2 wrap with the X25519 half alone, exactly as
+    /// `unwrap`. A backend without ML-KEM support refuses v3.
+    fn unwrap_hybrid(
+        &self,
+        sealed_private_key: &[u8],
+        sealed_kem_seed: &[u8],
+        wrapped_key: &[u8],
+        context: &KeyWrapContext<'_>,
+    ) -> Result<Vec<u8>, KeyBackendError> {
+        let _ = sealed_kem_seed;
+        if wrapped_key_version(wrapped_key) == KeyWrapVersion::V3 {
+            return Err(KeyBackendError::KemUnavailable);
+        }
+        self.unwrap(sealed_private_key, wrapped_key, context)
+    }
 }
 
 fn valid_v1_ephemeral_prefix(public: &[u8]) -> bool {
-    !public.starts_with(WRAP_V2_MAGIC)
+    !public.starts_with(WRAP_V2_MAGIC) && !public.starts_with(WRAP_V3_MAGIC)
 }
 
 /// X25519 ECIES-style key wrap backed by AES-256-GCM. Used both for wrapping to
@@ -527,6 +893,17 @@ impl LocalOneOfOneBackend {
     pub fn new(seal: ColumnEncryption) -> Self {
         Self { seal }
     }
+
+    /// Opens a sealed ML-KEM seed with the strict unseal; anything but
+    /// exactly 64 bytes is refused.
+    fn open_kem_seed(&self, sealed_kem_seed: &[u8]) -> Result<KemSeed, KeyBackendError> {
+        let opened = Zeroizing::new(self.seal.decrypt_legacy(sealed_kem_seed)?);
+        let bytes: [u8; ML_KEM_768_SEED_BYTES] = opened
+            .as_slice()
+            .try_into()
+            .map_err(|_| KeyBackendError::InvalidSealedKey)?;
+        Ok(KemSeed::from_bytes(bytes))
+    }
 }
 
 impl KeyBackend for LocalOneOfOneBackend {
@@ -608,6 +985,36 @@ impl KeyBackend for LocalOneOfOneBackend {
             .try_into()
             .map_err(|_| KeyBackendError::InvalidSealedKey)?;
         Ok(KeySeed::from_bytes(bytes))
+    }
+
+    fn generate_kem(&self) -> Result<GeneratedKem, KeyBackendError> {
+        let mut bytes = Zeroizing::new([0u8; ML_KEM_768_SEED_BYTES]);
+        OsRng.fill_bytes(bytes.as_mut_slice());
+        let sealed_kem_seed = self.seal.encrypt_legacy(bytes.as_slice());
+        let public_kem_key = KemSeed::from_bytes(*bytes).public_key();
+        Ok(GeneratedKem {
+            public_kem_key,
+            sealed_kem_seed,
+        })
+    }
+
+    fn unwrap_hybrid(
+        &self,
+        sealed_private_key: &[u8],
+        sealed_kem_seed: &[u8],
+        wrapped_key: &[u8],
+        context: &KeyWrapContext<'_>,
+    ) -> Result<Vec<u8>, KeyBackendError> {
+        if wrapped_key_version(wrapped_key) != KeyWrapVersion::V3 {
+            return self.unwrap(sealed_private_key, wrapped_key, context);
+        }
+        let secret = self
+            .open_network_secret(sealed_private_key)
+            .map_err(|_| KeyBackendError::SealedKeyUnreadable)?;
+        let kem_seed = self
+            .open_kem_seed(sealed_kem_seed)
+            .map_err(|_| KeyBackendError::SealedKeyUnreadable)?;
+        open_wrapped_key_v3(&secret, &kem_seed, wrapped_key, context)
     }
 
     fn rewrap(

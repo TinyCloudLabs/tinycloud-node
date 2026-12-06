@@ -31,6 +31,29 @@ detection unambiguous. Header strings must be valid Unicode; malformed escaped
 surrogates are rejected by JSON parsing. Stored network secrets and named-key
 seeds require versioned encrypted seals, never plaintext.
 
+### Hybrid key wrap (v3)
+
+TCW3 `x25519-mlkem768-hkdf-aes256gcm/v3` adds ML-KEM-768 (FIPS 203) to the
+X25519 agreement, so a wrap stays sealed if either one holds. Its header is
+the v2 header plus `kem`, `recipientKemKeyId` (SHA-256 of the recipient's
+ML-KEM key) and `kemCiphertext`; the AES-256-GCM key is HKDF-SHA256 over the
+ML-KEM secret followed by the X25519 secret, with both ciphertexts and both
+recipient keys in the info. The format is shared with the JavaScript SDK and
+checked against its vectors.
+
+A network has an ML-KEM half only when it was created while
+`[global.encryption_network] network_kem_v3` is on (default off, env
+`TINYCLOUD_ENCRYPTION_NETWORK__NETWORK_KEM_V3`). The half is a fresh random
+64-byte seed, sealed like the X25519 secret and never derived from it. Its
+encapsulation key is advertised as `publicKemKey` on the network descriptor;
+a network without one omits the field. Existing networks are never given a
+half, and nothing is re-wrapped.
+
+The network key of a network with a half opens v1, v2 and v3 wraps. A v3
+request to a network without a half, or to a named key, is refused as an
+algorithm mismatch. `key_wrap_require_v2` accepts v3 as well as v2. Receiver
+responses stay v1 or v2: receivers have no ML-KEM key.
+
 Details: TC-2518
 
 ## Key paths

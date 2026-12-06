@@ -7,6 +7,8 @@ use super::network_id::NetworkId;
 
 pub const ALG_X25519_AES256GCM: &str = "x25519-aes256gcm/v1";
 pub const ALG_X25519_HKDF_AES256GCM: &str = "x25519-hkdf-aes256gcm/v2";
+/// Key wrap v3: hybrid X25519 + ML-KEM-768 (FIPS 203), HKDF-SHA256, AES-256-GCM.
+pub const ALG_X25519_MLKEM768_HKDF_AES256GCM: &str = "x25519-mlkem768-hkdf-aes256gcm/v3";
 
 /// Lifecycle state of a network. V1 transitions: Pending → Generating → Active.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -106,6 +108,16 @@ pub struct NetworkDescriptor {
     pub state: NetworkState,
     #[serde(rename = "publicEncryptionKey", with = "base64_bytes")]
     pub public_encryption_key: Vec<u8>,
+    /// The ML-KEM-768 encapsulation key of the network's hybrid half, when it
+    /// has one. Clients seal v3 (hybrid) wraps to it. Absent for a network
+    /// without one, and then left out of the JSON.
+    #[serde(
+        rename = "publicKemKey",
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "base64_bytes_opt"
+    )]
+    pub public_kem_key: Option<Vec<u8>>,
     pub alg: String,
     #[serde(rename = "keyVersion")]
     pub key_version: i64,
@@ -168,5 +180,27 @@ mod base64_bytes {
         STANDARD
             .decode(s)
             .map_err(|err| serde::de::Error::custom(err.to_string()))
+    }
+}
+
+mod base64_bytes_opt {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(bytes: &Option<Vec<u8>>, ser: S) -> Result<S::Ok, S::Error> {
+        match bytes {
+            Some(bytes) => ser.serialize_str(&STANDARD.encode(bytes)),
+            None => ser.serialize_none(),
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(de: D) -> Result<Option<Vec<u8>>, D::Error> {
+        Option::<String>::deserialize(de)?
+            .map(|s| {
+                STANDARD
+                    .decode(s)
+                    .map_err(|err| serde::de::Error::custom(err.to_string()))
+            })
+            .transpose()
     }
 }
