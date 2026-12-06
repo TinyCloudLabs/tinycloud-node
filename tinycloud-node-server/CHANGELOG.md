@@ -7,11 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [1.26.36](https://github.com/TinyCloudLabs/tinycloud-node/compare/v1.26.35...v1.26.36) - 2026-12-07
+## [1.26.36](https://github.com/TinyCloudLabs/tinycloud-node/compare/v1.26.35...v1.26.36) - 2026-12-06
 
 ### Fixed
 
 - Normalize UCAN delegation identity handling (TC-4366) ([#762](https://github.com/TinyCloudLabs/tinycloud-node/pull/762))
+
+### Reverted
+
+- The SQL export change from 1.26.35 ([#815](https://github.com/TinyCloudLabs/tinycloud-node/pull/815)) is withdrawn for rework ([#822](https://github.com/TinyCloudLabs/tinycloud-node/pull/822))
 
 ## [1.26.35](https://github.com/TinyCloudLabs/tinycloud-node/compare/v1.26.34...v1.26.35) - 2026-12-06
 
