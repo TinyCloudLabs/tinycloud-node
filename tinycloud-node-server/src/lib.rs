@@ -1729,6 +1729,7 @@ pub async fn app_with_control(
                         loop {
                             tokio::select! {
                                 _ = interval.tick() => {
+                                    let started = std::time::Instant::now();
                                     match tinycloud_core::kv_erasure::dry_run(&conn, &store, cursor.as_ref()).await {
                                         Ok((counts, next)) => {
                                             cursor = next;
@@ -1743,12 +1744,12 @@ pub async fn app_with_control(
                                             tier_free = counts.tier_free,
                                             tier_paid = counts.tier_paid,
                                             tier_unknown = counts.tier_unknown,
+                                            elapsed_ms = started.elapsed().as_millis() as u64,
                                                 "kv erasure dry-run counts"
                                             );
                                         },
                                         Err(_) => ::tracing::info!(
                                             target: "tinycloud::kv_erasure",
-                                            status = "unavailable",
                                             rows_due = 0,
                                             kv_write_rows = 0,
                                             blobs = 0,
@@ -1758,6 +1759,7 @@ pub async fn app_with_control(
                                             tier_free = 0,
                                             tier_paid = 0,
                                             tier_unknown = 0,
+                                            elapsed_ms = started.elapsed().as_millis() as u64,
                                             "kv erasure dry-run counts unavailable"
                                         ),
                                     }

@@ -398,6 +398,11 @@ counts-only line per 60-second pass on PostgreSQL/SQLite; no stored data
 changes. MySQL refuses `dry_run` at startup. `enforce` is not available
 in this binary and is refused at startup on every backend.
 
+Production must keep `mode = "off"` until Naomi approves `dry_run` and Amos
+confirms the data bucket's metadata. A single deleted key can contain
+unbounded history, so a 64-delete count pass can make unbounded stat calls;
+a per-blob resume cursor is required before production `dry_run`.
+
 #### Migrations
 
 TinyCloud Protocol will automatically apply the relevant migrations to your chosen SQL database. Use caution if you are sharing this database with another application.

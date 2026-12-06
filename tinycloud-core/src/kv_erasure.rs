@@ -32,6 +32,9 @@ pub struct DryRunCursor {
 
 /// Count one bounded page of due deletes. Database work is rolled back before
 /// probing the block store, so neither row locks nor SQLite's transaction span I/O.
+/// One delete can have unbounded historical blobs: a 64-row pass does not
+/// strictly bound store stat calls. A per-blob resume cursor must be added
+/// before production dry_run to bound I/O without undercounting bytes.
 pub async fn dry_run<C, S>(
     conn: &C,
     store: &S,
@@ -173,6 +176,8 @@ where
         }
         Ok((counts, to_stat, next))
     }.await;
+    // Rollback consumes the transaction and releases its pooled connection
+    // before any store stat, including remote S3 HEAD requests.
     tx.rollback().await?;
     let (mut counts, to_stat, next) = estimate?;
     for (space, value, generation) in to_stat {
