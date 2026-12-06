@@ -323,23 +323,6 @@ impl Fixture {
             .unwrap();
     }
 }
-
-// test-ruling: TC-4519 retries only a deferred purge-guard try-lock;
-// every caller still requires a completed sweep before checking its records.
-async fn sweep_next_with_retry(f: &Fixture) -> bool {
-    for attempt in 0..50 {
-        if records::sweep_next(&f.db, &f.keys, f.encryption.as_ref())
-            .await
-            .unwrap()
-        {
-            return true;
-        }
-        if attempt < 49 {
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-    }
-    false
-}
 fn scopes(spaces: &[&str]) -> Vec<String> {
     spaces
         .iter()
@@ -578,7 +561,7 @@ async fn postgres_r4_r5_revocation_wakes_parent_residue_but_keeps_live_proof_unt
         .unwrap();
     assert!(before.next_attempt_at > OffsetDateTime::now_utc());
     tx.commit().await.unwrap();
-    assert!(sweep_next_with_retry(&f).await);
+    assert!(records::sweep_next(&f.db, &f.keys, None).await.unwrap());
     assert!(delegation::Entity::find()
         .all(&f.db)
         .await
@@ -651,7 +634,7 @@ async fn postgres_nonspace_resources_follow_owner_retirement_and_revisit_complet
         .space
         .is_none());
     f.retire(OWNER_A).await;
-    assert!(sweep_next_with_retry(&f).await);
+    assert!(records::sweep_next(&f.db, &f.keys, None).await.unwrap());
     assert!(delegation::Entity::find_by_id(d.id)
         .one(&f.db)
         .await
@@ -683,7 +666,7 @@ async fn postgres_nonspace_resources_follow_owner_retirement_and_revisit_complet
         1
     );
     f.retire(OWNER_B).await;
-    assert!(sweep_next_with_retry(&f).await);
+    assert!(records::sweep_next(&f.db, &f.keys, None).await.unwrap());
     assert!(delegation::Entity::find_by_id(d.id)
         .one(&f.db)
         .await
@@ -780,7 +763,9 @@ async fn postgres_current_value_keeps_expired_invocation_proof_until_its_last_li
         .unwrap();
     records::request_for_records(&tx, &[i.id]).await.unwrap();
     tx.commit().await.unwrap();
-    assert!(sweep_next_with_retry(&f).await);
+    assert!(records::sweep_next(&f.db, &f.keys, f.encryption.as_ref())
+        .await
+        .unwrap());
     assert!(invocation::Entity::find_by_id(i.id)
         .one(&f.db)
         .await
@@ -841,7 +826,9 @@ async fn postgres_canonical_alias_proof_survives_until_its_live_child_is_revoked
         .await
         .unwrap();
     tx.commit().await.unwrap();
-    assert!(sweep_next_with_retry(&f).await);
+    assert!(records::sweep_next(&f.db, &f.keys, f.encryption.as_ref())
+        .await
+        .unwrap());
     assert!(delegation::Entity::find()
         .all(&f.db)
         .await
@@ -965,7 +952,7 @@ async fn postgres_policy_projection_proof_keeps_expired_signed_bytes_until_polic
         .unwrap();
     records::request_all(&tx).await.unwrap();
     tx.commit().await.unwrap();
-    assert!(sweep_next_with_retry(&f).await);
+    assert!(records::sweep_next(&f.db, &f.keys, None).await.unwrap());
     assert!(delegation::Entity::find_by_id(parent.id)
         .one(&f.db)
         .await
@@ -1013,7 +1000,7 @@ async fn postgres_control_grants_do_not_keep_a_revoked_unused_record_alive() {
         .await
         .unwrap();
     tx.commit().await.unwrap();
-    assert!(sweep_next_with_retry(&f).await);
+    assert!(records::sweep_next(&f.db, &f.keys, None).await.unwrap());
     assert!(delegation::Entity::find_by_id(parent.id)
         .one(&f.db)
         .await
@@ -1280,7 +1267,7 @@ async fn postgres_tc4092_sweep_tombstones_a_deleted_revocation_and_deletes_its_l
         .await
         .unwrap();
     tx.commit().await.unwrap();
-    assert!(sweep_next_with_retry(&f).await);
+    assert!(records::sweep_next(&f.db, &f.keys, None).await.unwrap());
     assert!(models::revocation::Entity::find()
         .all(&f.db)
         .await
@@ -1398,7 +1385,7 @@ async fn postgres_due_sweep_skips_while_a_writer_holds_the_guard_then_runs() {
     new_writer.commit().await.unwrap();
     open_writer.commit().await.unwrap();
 
-    assert!(sweep_next_with_retry(&f).await);
+    assert!(records::sweep_next(&f.db, &f.keys, None).await.unwrap());
     assert!(delegation::Entity::find_by_id(parent.id)
         .one(&f.db)
         .await
