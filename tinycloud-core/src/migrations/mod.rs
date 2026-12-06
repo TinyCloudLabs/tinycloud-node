@@ -133,7 +133,6 @@ impl MigratorTrait for Migrator {
             // Reversible, so it is listed ahead of the two migrations that are
             // forward-only on PostgreSQL, which stay last.
             Box::new(m20261204_000000_encryption_network_kem::Migration),
-            // Also reversible; keep the two PostgreSQL forward-only migrations last.
             Box::new(m20261206_000000_kv_erasure_counts::Migration),
             Box::new(m20261113_020000_artifact_chunk_wal::Migration),
             Box::new(m20261113_030000_artifact_part_lifecycle::Migration),
