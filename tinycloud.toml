@@ -130,7 +130,7 @@ cors = true
     ## (one JSON line: networkId, keyPath, keyVersion, deletedAt). Required
     ## while `named_keys_v1` is on; an absolute path on durable storage that is
     ## backed up separately from the database. A restore re-applies it with
-    ## `tinycloud node deletion-ledger replay`.
+    ## `tinycloud-node node deletion-ledger replay`.
     ## Env: TINYCLOUD_ENCRYPTION_NETWORK__DELETION_LEDGER_PATH
     # deletion_ledger_path = "/var/lib/tinycloud/deletion-ledger.jsonl"
     ## Caps on live (not deleted) named keys per network; a create or a
