@@ -565,24 +565,16 @@ async fn has_references<C: ConnectionTrait>(
         .filter(kv_write::Column::Space.eq(space.clone()))
         .filter(kv_write::Column::Value.eq(value))
         .filter(kv_write::Column::Generation.eq(generation))
+        .filter(Expr::cust("released_at IS NULL"))
         .select_only()
         .column(kv_write::Column::Seq);
-    let historical = if conn.get_database_backend() == DbBackend::MySql {
-        historical
-    } else {
-        historical.filter(Expr::cust("released_at IS NULL"))
-    };
     let current = current_kv::Entity::find()
         .filter(current_kv::Column::Space.eq(space.clone()))
         .filter(current_kv::Column::Value.eq(value))
         .filter(current_kv::Column::Generation.eq(generation))
+        .filter(current_kv::Column::Deleted.eq(false))
         .select_only()
         .column(current_kv::Column::Seq);
-    let current = if conn.get_database_backend() == DbBackend::MySql {
-        current
-    } else {
-        current.filter(current_kv::Column::Deleted.eq(false))
-    };
     // MySQL's repeatable-read snapshot could precede the writer whose fence
     // we just acquired. Locking reads see its committed references.
     let (historical, current) = if conn.get_database_backend() == DbBackend::MySql {

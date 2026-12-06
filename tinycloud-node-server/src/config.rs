@@ -4292,4 +4292,19 @@ mod tests {
         config.share_email.links_origin_allow_private = true;
         assert!(crate::resolve_runtime_config(&config).is_ok());
     }
+
+    #[test]
+    fn mysql_accepts_delete_recording_but_refuses_the_count_worker_at_boot() {
+        let mut config = Config::default();
+        config.storage.database = Some("mysql://localhost/unused".into());
+        assert!(crate::resolve_runtime_config(&config).is_ok());
+        config.kv_erasure.mode = KvErasureMode::DryRun;
+        let error = crate::resolve_runtime_config(&config).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("kv_erasure dry_run excludes MySQL"),
+            "{error}"
+        );
+    }
 }
