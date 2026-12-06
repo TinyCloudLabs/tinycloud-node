@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.26.35](https://github.com/TinyCloudLabs/tinycloud-node/compare/v1.26.34...v1.26.35) - 2026-12-06
+
+### Added
+
+- *(sql)* unblock >64 MiB chunked SQL writes, export guard, and pipelined chunk uploads (TC-2930, TC-2917) ([#815](https://github.com/TinyCloudLabs/tinycloud-node/pull/815))
+
 ## [1.26.34](https://github.com/TinyCloudLabs/tinycloud-node/compare/v1.26.33...v1.26.34) - 2026-12-06
 
 ### Added
