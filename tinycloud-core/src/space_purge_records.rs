@@ -761,6 +761,144 @@ async fn write_tombstones(
     .await
 }
 
+/// `ids` and every stored id or canonical hash that shares a canonical hash
+/// with one of them. `Graph::aliases` only knows the records a purge reached,
+/// so a kept ancestor needs this read.
+async fn with_aliases(
+    tx: &DatabaseTransaction,
+    ids: &[Hash],
+    lease: &mut Lease<'_>,
+) -> Result<HashSet<Hash>, DbErr> {
+    let mut all: HashSet<Hash> = ids.iter().copied().collect();
+    for page in ids.chunks(PAGE) {
+        lease.keep(tx).await?;
+        let canonical: Vec<Hash> = delegation_cid_alias::Entity::find()
+            .filter(
+                Condition::any()
+                    .add(delegation_cid_alias::Column::Id.is_in(page.iter().copied()))
+                    .add(delegation_cid_alias::Column::Canonical.is_in(page.iter().copied())),
+            )
+            .all(tx)
+            .await?
+            .into_iter()
+            .map(|row| row.canonical)
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
+        for chunk in canonical.chunks(PAGE) {
+            for row in delegation_cid_alias::Entity::find()
+                .filter(delegation_cid_alias::Column::Canonical.is_in(chunk.iter().copied()))
+                .all(tx)
+                .await?
+            {
+                all.extend([row.id, row.canonical]);
+            }
+        }
+    }
+    Ok(all)
+}
+
+/// TC-4391: remember the delegations below a revoked delegation that this
+/// purge deletes. A descendant is refused while the revoked ancestor's
+/// `revocation` row and the `parent_delegation` edges exist; the purge deletes
+/// the edges of what it deletes (and the revocation row of a revoked ancestor
+/// it deletes), so without a tombstone of its own a signed-URL or hook ticket
+/// citing the descendant would work again. The revoked ancestor need not be
+/// deleted: a delegation naming several spaces stays while one of them is
+/// still live, and its revocation row stays with it, but a descendant naming
+/// only the purged space goes. So the seeds are the revoked delegations among
+/// `deleted` AND among all their ancestors, kept or not. Each deleted
+/// descendant gets a tombstone inheriting the revocation time of the seed it
+/// was reached from. Must run while the edges, alias rows and revocation rows
+/// still exist.
+async fn write_descendant_tombstones(
+    tx: &DatabaseTransaction,
+    deleted: &HashSet<Hash>,
+    lease: &mut Lease<'_>,
+) -> Result<(), DbErr> {
+    let ids: Vec<_> = deleted.iter().copied().collect();
+    // Up: every ancestor of a deleted record, with aliases, kept or not.
+    let mut up = with_aliases(tx, &ids, lease).await?;
+    // `children` keeps the edges read, parent to child, for the walk down.
+    let mut children: HashMap<Hash, Vec<Hash>> = HashMap::new();
+    let mut pending: Vec<_> = up.iter().copied().collect();
+    while !pending.is_empty() {
+        let mut next = Vec::new();
+        for page in pending.chunks(PAGE) {
+            lease.keep(tx).await?;
+            let links = parent_delegations::Entity::find()
+                .filter(parent_delegations::Column::Child.is_in(page.iter().copied()))
+                .all(tx)
+                .await?;
+            let parents: Vec<_> = links.iter().map(|link| link.parent).collect();
+            for link in links {
+                children.entry(link.parent).or_default().push(link.child);
+            }
+            for id in with_aliases(tx, &parents, lease).await? {
+                if up.insert(id) {
+                    next.push(id);
+                }
+            }
+        }
+        pending = next;
+    }
+    // The revoked ones among them. `up` holds every alias of a record, so a
+    // revocation of either encoding names each of them.
+    let all: Vec<_> = up.iter().copied().collect();
+    let mut seeds: HashMap<Hash, Option<OffsetDateTime>> = HashMap::new();
+    for page in all.chunks(PAGE) {
+        lease.keep(tx).await?;
+        for (subject, row) in revocation::effective_rows(tx, page).await? {
+            // Several rows may name one record: keep the earliest time.
+            seeds
+                .entry(subject)
+                .and_modify(|at| {
+                    *at = match (*at, row.revoked_at) {
+                        (Some(a), Some(b)) => Some(a.min(b)),
+                        (a, b) => a.or(b),
+                    }
+                })
+                .or_insert(row.revoked_at);
+        }
+    }
+    // Down, earliest revocation first, so a record below several revoked
+    // ancestors takes the earliest `revoked_at` whatever the read order
+    // (`None`, an unknown time, sorts last). The walk runs over the edges the
+    // up-walk read, in memory: it adds no query and cannot outlast the lease.
+    // Only records in `up` are followed, and a deleted descendant's ancestors
+    // are all in it, so nothing below a seed that matters is missed. A seed
+    // is never tombstoned here: its own revocation row gives it its own
+    // tombstone.
+    let mut order: Vec<_> = seeds
+        .iter()
+        .map(|(id, at)| (at.is_none(), *at, *id))
+        .collect();
+    order.sort_unstable();
+    let mut claimed = HashSet::new();
+    let mut descendants = Vec::new();
+    for (_, at, seed) in order {
+        if !claimed.insert(seed) {
+            continue;
+        }
+        let mut frontier = vec![seed];
+        while let Some(parent) = frontier.pop() {
+            for child in children.get(&parent).into_iter().flatten() {
+                if claimed.insert(*child) {
+                    if deleted.contains(child) && !seeds.contains_key(child) {
+                        descendants.push((*child, at));
+                    }
+                    frontier.push(*child);
+                }
+            }
+        }
+    }
+    for page in descendants.chunks(PAGE) {
+        lease.keep(tx).await?;
+        insert_tombstones(tx, page.to_vec()).await?;
+    }
+    Ok(())
+}
+
 /// Tombstones for each revoked delegation, keyed by its canonical hash, by
 /// the revoked id, and by the stored id of every encoding with that canonical
 /// hash (a high-S or low-S ECDSA UCAN twin, a historical CACAO encoding).
@@ -917,6 +1055,7 @@ async fn remove_records(
     // (`policy_v3_root.revoked_at`), which `policy::remove` deletes: tombstone
     // those too.
     policy::tombstone_revoked(tx, deleted, lease).await?;
+    write_descendant_tombstones(tx, deleted, lease).await?;
     for page in ids.chunks(PAGE) {
         lease.keep(tx).await?;
         let refs = alias_family(graph, page);
