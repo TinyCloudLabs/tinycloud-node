@@ -1460,6 +1460,7 @@ pub async fn app_with_control(
         database_artifact_repository.clone(),
     )
     .with_wait_bounds(tinycloud_config.storage.sql.wait_bounds())
+    .with_max_in_flight_exports(tinycloud_config.storage.sql.max_in_flight_exports)
     .with_durability(sql_durability)
     .with_ddl_policy(tinycloud_config.storage.sql.ddl_requires_schema)
     .with_retry_policy(seed_conn.retry_policy());
@@ -2064,21 +2065,27 @@ const CORS_PREFLIGHT_MAX_AGE_SECS: u32 = 7200;
 
 /// `Retry-After` on a failure that is safe to retry (TC-1054, TC-1274).
 ///
-/// Routes report these as plain-text `(Status, String)` `503`s whose body
-/// starts with [`routes::UNAVAILABLE_RETRYABLE`] or
-/// [`routes::REQUEST_TIMEOUT`] (`Retry-After: 1`), or [`routes::SQL_BUSY`]
-/// (`Retry-After: 5`). Other `503`s (cutover fence, missing configuration)
-/// and the `500` [`routes::OUTCOME_UNKNOWN`] get no header.
+/// Routes report retryable `503`s as plain-text bodies beginning with
+/// [`routes::UNAVAILABLE_RETRYABLE`] or [`routes::REQUEST_TIMEOUT`]
+/// (`Retry-After: 1`), or [`routes::SQL_BUSY`] (`Retry-After: 5`).
+/// Export capacity refusals are `429` with [`routes::SQL_EXPORT_BUSY`]
+/// (`Retry-After: 1`). Other `503`s and `429`s get no header.
 fn retry_after_fairing() -> AdHoc {
     AdHoc::on_response("Retry-After", |_, resp| {
         Box::pin(async move {
-            if resp.status() != rocket::http::Status::ServiceUnavailable {
+            let status = resp.status();
+            if status != rocket::http::Status::ServiceUnavailable
+                && status != rocket::http::Status::TooManyRequests
+            {
                 return;
             }
             let Ok(body) = resp.body_mut().to_string().await else {
                 return;
             };
-            let retry_after = if body.starts_with(routes::SQL_BUSY)
+            let retry_after = if status == rocket::http::Status::TooManyRequests {
+                body.starts_with(routes::SQL_EXPORT_BUSY)
+                    .then_some(routes::RETRY_AFTER_SECS)
+            } else if body.starts_with(routes::SQL_BUSY)
                 || body.starts_with(routes::READ_AUDIT_BUSY)
             {
                 Some(routes::SQL_BUSY_RETRY_AFTER_SECS)
@@ -3132,6 +3139,83 @@ mod retry_after_fairing_tests {
             );
             assert!(!response.into_string().await.unwrap().is_empty(), "{path}");
         }
+    }
+
+    #[get("/export")]
+    async fn export_sql(
+        sql: &rocket::State<tinycloud_core::sql::SqlService>,
+        space: &rocket::State<tinycloud_auth::resource::SpaceId>,
+    ) -> Result<crate::auth_guards::InvOut<futures::io::Cursor<Vec<u8>>>, (Status, String)> {
+        let export = sql
+            .export_file(space, "main")
+            .await
+            .map_err(|error| (routes::sql_error_to_status(&error), error.to_string()))?;
+        Ok(crate::auth_guards::InvOut(
+            tinycloud_core::InvocationOutcome::SqlExport(export),
+        ))
+    }
+
+    #[tokio::test]
+    async fn unread_export_bodies_cap_concurrency_and_retry_after_drop() {
+        use tinycloud_auth::{
+            resolver::DID_METHODS,
+            ssi::{dids::DIDBuf, jwk::JWK},
+        };
+        use tinycloud_core::{
+            database_artifacts::SeaOrmDatabaseArtifactRepository,
+            migrations::Migrator,
+            sea_orm::Database,
+            sea_orm_migration::MigratorTrait,
+            sql::{SqlRequest, SqlService},
+        };
+
+        let db = Database::connect("sqlite::memory:").await.unwrap();
+        Migrator::up(&db, None).await.unwrap();
+        let repo = std::sync::Arc::new(SeaOrmDatabaseArtifactRepository::new(db));
+        let jwk = JWK::generate_ed25519().unwrap();
+        let did: DIDBuf = DID_METHODS.generate(&jwk, "key").unwrap();
+        let space =
+            tinycloud_auth::resource::SpaceId::new(did, "export-cap".parse().unwrap()).unwrap();
+        let cache = tempfile::TempDir::new().unwrap();
+        let sql = SqlService::new(cache.path().to_string_lossy().into_owned(), 0, repo);
+        sql.execute(
+            &space,
+            "main",
+            SqlRequest::Execute {
+                schema: None,
+                sql: "CREATE TABLE items (id INTEGER)".into(),
+                params: vec![],
+            },
+            None,
+            "tinycloud.sql/schema".into(),
+        )
+        .await
+        .unwrap();
+        let client = Client::tracked(
+            rocket::build()
+                .mount("/", routes![export_sql])
+                .manage(sql)
+                .manage(space)
+                .attach(retry_after_fairing()),
+        )
+        .await
+        .unwrap();
+
+        let mut held = Vec::new();
+        for _ in 0..16 {
+            let response = client.get("/export").dispatch().await;
+            assert_eq!(response.status(), Status::Ok);
+            held.push(response); // Deliberately leave every body unread.
+        }
+        let refused = client.get("/export").dispatch().await;
+        assert_eq!(refused.status(), Status::new(429));
+        assert_eq!(refused.headers().get_one("Retry-After"), Some("1"));
+        drop(refused);
+        drop(held.pop());
+        let resumed = client.get("/export").dispatch().await;
+        assert_eq!(resumed.status(), Status::Ok);
+        drop(resumed);
+        drop(held);
     }
 
     /// An artifact store that never answers, so a cold SQL database never
