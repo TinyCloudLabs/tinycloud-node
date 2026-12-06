@@ -54,6 +54,8 @@ pub const PURGED_BY_SPACE: &[(&str, PurgePhase)] = &[
     ("artifact_space_owner", PurgePhase::Objects),
     ("current_kv", PurgePhase::Completion),
     ("kv_delete", PurgePhase::Completion),
+    ("kv_erasure", PurgePhase::Completion),
+    ("kv_erasure_release", PurgePhase::Completion),
     ("kv_write", PurgePhase::Completion),
     ("event_order", PurgePhase::Completion),
     ("epoch_order", PurgePhase::Completion),
