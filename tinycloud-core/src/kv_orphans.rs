@@ -422,8 +422,12 @@ pub async fn finish_candidates(
                         FOR UPDATE
                     ), refs AS MATERIALIZED (
                         SELECT EXISTS(
-                            SELECT 1 FROM kv_write WHERE space = $1 AND value = $2 AND generation = $4
-                              AND released_at IS NULL
+                            SELECT 1 FROM kv_write AS w WHERE w.space = $1 AND w.value = $2 AND w.generation = $4
+                              AND NOT EXISTS (
+                                  SELECT 1 FROM kv_erasure_release AS r
+                                  WHERE r.space = w.space AND r.invocation = w.invocation
+                                    AND r.key = w.key AND r.released_at IS NOT NULL
+                              )
                         ) OR EXISTS(
                             SELECT 1 FROM current_kv WHERE space = $1 AND value = $2 AND generation = $4
                               AND deleted = false
@@ -561,11 +565,15 @@ async fn has_references<C: ConnectionTrait>(
     value: Hash,
     generation: i64,
 ) -> Result<bool, DbErr> {
+    let unreleased = match conn.get_database_backend() {
+        DbBackend::MySql => "NOT EXISTS (SELECT 1 FROM kv_erasure_release AS r WHERE r.space = `kv_write`.`space` AND r.invocation = `kv_write`.`invocation` AND r.`key` = `kv_write`.`key` AND r.released_at IS NOT NULL)",
+        DbBackend::Postgres | DbBackend::Sqlite => "NOT EXISTS (SELECT 1 FROM kv_erasure_release AS r WHERE r.space = \"kv_write\".\"space\" AND r.invocation = \"kv_write\".\"invocation\" AND r.\"key\" = \"kv_write\".\"key\" AND r.released_at IS NOT NULL)",
+    };
     let historical = kv_write::Entity::find()
         .filter(kv_write::Column::Space.eq(space.clone()))
         .filter(kv_write::Column::Value.eq(value))
         .filter(kv_write::Column::Generation.eq(generation))
-        .filter(Expr::cust("released_at IS NULL"))
+        .filter(Expr::cust(unreleased))
         .select_only()
         .column(kv_write::Column::Seq);
     let current = current_kv::Entity::find()
@@ -1198,6 +1206,7 @@ mod tests {
         EntityTrait, QueryFilter, Statement, TransactionTrait,
     };
     use sea_orm_migration::MigratorTrait;
+    use sha2::{Digest, Sha256};
     use std::sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
@@ -1553,12 +1562,30 @@ mod tests {
         if backend == DbBackend::Postgres {
             assert_pg_finish_reference(db, &space, value, true, "unreleased").await;
         }
+        let marker_sql = if backend == DbBackend::Postgres {
+            "INSERT INTO kv_erasure_release (space, invocation, key_hash, key, released_at) VALUES ($1,$2,$3,$4,NULL)"
+        } else {
+            "INSERT INTO kv_erasure_release (space, invocation, key_hash, key, released_at) VALUES (?,?,?,?,NULL)"
+        };
+        db.execute(Statement::from_sql_and_values(
+            backend,
+            marker_sql,
+            [
+                space.to_string().into(),
+                Vec::<u8>::from(hash(b"kv_write")).into(),
+                Sha256::digest(b"kv_write").to_vec().into(),
+                "kv_write".into(),
+            ],
+        ))
+        .await
+        .unwrap();
+        assert!(has_references(db, &space_key, value, 0).await.unwrap());
         db.execute(Statement::from_sql_and_values(
             backend,
             if backend == DbBackend::Postgres {
-                "UPDATE kv_write SET released_at = CURRENT_TIMESTAMP WHERE space = $1"
+                "UPDATE kv_erasure_release SET released_at = CURRENT_TIMESTAMP WHERE space = $1 AND key = 'kv_write'"
             } else {
-                "UPDATE kv_write SET released_at = CURRENT_TIMESTAMP WHERE space = ?"
+                "UPDATE kv_erasure_release SET released_at = CURRENT_TIMESTAMP WHERE space = ? AND key = 'kv_write'"
             },
             [space.to_string().into()],
         ))
@@ -1568,6 +1595,49 @@ mod tests {
         if backend == DbBackend::Postgres {
             assert_pg_finish_reference(db, &space, value, false, "released-only").await;
         }
+        db.execute(Statement::from_sql_and_values(
+            backend,
+            if backend == DbBackend::Postgres {
+                "INSERT INTO kv_write (space,key,invocation,seq,epoch,epoch_seq,value,metadata) VALUES ($1,'other',$2,1,$3,1,$4,'{}')"
+            } else {
+                "INSERT INTO kv_write (space,key,invocation,seq,epoch,epoch_seq,value,metadata) VALUES (?,'other',?,1,?,1,?,'{}')"
+            },
+            [
+                space.to_string().into(),
+                Vec::<u8>::from(hash(b"kv_write")).into(),
+                Vec::<u8>::from(hash(b"matrix-epoch")).into(),
+                Vec::<u8>::from(value).into(),
+            ],
+        ))
+        .await
+        .unwrap();
+        assert!(has_references(db, &space_key, value, 0).await.unwrap());
+        if backend == DbBackend::Postgres {
+            assert_pg_finish_reference(db, &space, value, true, "other-key-history").await;
+        }
+        db.execute(Statement::from_sql_and_values(
+            backend,
+            marker_sql,
+            [
+                space.to_string().into(),
+                Vec::<u8>::from(hash(b"kv_write")).into(),
+                Vec::<u8>::from(hash(b"other")).into(),
+                "other".into(),
+            ],
+        ))
+        .await
+        .unwrap();
+        db.execute(Statement::from_sql_and_values(
+            backend,
+            if backend == DbBackend::Postgres {
+                "UPDATE kv_erasure_release SET released_at = CURRENT_TIMESTAMP WHERE space = $1 AND key = 'other'"
+            } else {
+                "UPDATE kv_erasure_release SET released_at = CURRENT_TIMESTAMP WHERE space = ? AND key = 'other'"
+            },
+            [space.to_string().into()],
+        ))
+        .await
+        .unwrap();
         db.execute(insert("current_kv", true)).await.unwrap();
         assert!(!has_references(db, &space_key, value, 0).await.unwrap());
         if backend == DbBackend::Postgres {

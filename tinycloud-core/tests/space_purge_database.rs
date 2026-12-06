@@ -907,9 +907,17 @@ async fn postgres_space_purge_removes_accepted_delete_rows() {
             "INSERT INTO kv_erasure (space,delete_invocation,key,key_hash,delete_seq,delete_epoch,delete_epoch_seq,tier,tier_source,tier_reason,deadline_at,due_at) VALUES($1,$2,'test',$3,1,$2,1,'unknown','none','no_entry',now()+interval '7 days',now()+interval '6 days')",
             vec![space.into(), vec![marker; 34].into(), Sha256::digest(b"test").to_vec().into()],
         ).await;
+        exec(&db,
+            "INSERT INTO kv_erasure_release (space,invocation,key_hash,key,released_at) VALUES($1,$2,$3,'test',now())",
+            vec![space.into(), vec![marker; 34].into(), Sha256::digest(b"test").to_vec().into()],
+        ).await;
     }
     assert_eq!(
         int(&db, "SELECT count(*) AS n FROM kv_erasure", vec![]).await,
+        2
+    );
+    assert_eq!(
+        int(&db, "SELECT count(*) AS n FROM kv_erasure_release", vec![]).await,
         2
     );
     purge(&db, &keys, TARGET).await;
@@ -918,9 +926,22 @@ async fn postgres_space_purge_removes_accepted_delete_rows() {
         1
     );
     assert_eq!(
+        int(&db, "SELECT count(*) AS n FROM kv_erasure_release", vec![]).await,
+        1
+    );
+    assert_eq!(
         int(
             &db,
             "SELECT count(*) AS n FROM kv_erasure WHERE space=$1",
+            vec![KEPT.into()]
+        )
+        .await,
+        1
+    );
+    assert_eq!(
+        int(
+            &db,
+            "SELECT count(*) AS n FROM kv_erasure_release WHERE space=$1",
             vec![KEPT.into()]
         )
         .await,

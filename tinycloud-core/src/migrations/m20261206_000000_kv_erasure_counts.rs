@@ -26,6 +26,16 @@ enum KvErasure {
     LastErrorCode,
 }
 
+#[derive(Iden)]
+enum KvErasureRelease {
+    Table,
+    Space,
+    Invocation,
+    KeyHash,
+    Key,
+    ReleasedAt,
+}
+
 #[derive(DeriveMigrationName)]
 pub struct Migration;
 
@@ -33,21 +43,10 @@ pub struct Migration;
 impl MigrationTrait for Migration {
     async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
         let backend = manager.get_database_backend();
-        if !manager.has_column("kv_write", "released_at").await? {
-            manager
-                .alter_table(
-                    Table::alter()
-                        .table(Alias::new("kv_write"))
-                        .add_column(
-                            ColumnDef::new(Alias::new("released_at"))
-                                .timestamp_with_time_zone()
-                                .null(),
-                        )
-                        .to_owned(),
-                )
-                .await?;
-        }
         manager.create_table(table_definition(backend)).await?;
+        manager
+            .create_table(release_table_definition(backend))
+            .await?;
         if backend == sea_orm::DbBackend::MySql {
             if !manager.has_index("kv_erasure", "kv_erasure_due").await? {
                 manager
@@ -73,49 +72,33 @@ impl MigrationTrait for Migration {
     }
 
     async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
-        let has_table = manager.has_table("kv_erasure").await?;
-        let has_column = manager.has_column("kv_write", "released_at").await?;
-        if has_table
-            && manager
-                .get_connection()
-                .query_one(sea_orm::Statement::from_string(
-                    manager.get_database_backend(),
-                    "SELECT 1 FROM kv_erasure LIMIT 1",
-                ))
-                .await?
-                .is_some()
-        {
-            return Err(DbErr::Custom(
-                "kv_erasure rollback refused: accepted-delete clocks are present".into(),
-            ));
+        for (table, reason) in [
+            ("kv_erasure", "accepted-delete clocks"),
+            ("kv_erasure_release", "released history"),
+        ] {
+            if manager.has_table(table).await?
+                && manager
+                    .get_connection()
+                    .query_one(sea_orm::Statement::from_string(
+                        manager.get_database_backend(),
+                        format!("SELECT 1 FROM {table} LIMIT 1"),
+                    ))
+                    .await?
+                    .is_some()
+            {
+                return Err(DbErr::Custom(format!(
+                    "kv_erasure rollback refused: {reason} is present"
+                )));
+            }
         }
-        if has_column
-            && manager
-                .get_connection()
-                .query_one(sea_orm::Statement::from_string(
-                    manager.get_database_backend(),
-                    "SELECT 1 FROM kv_write WHERE released_at IS NOT NULL LIMIT 1",
-                ))
-                .await?
-                .is_some()
-        {
-            return Err(DbErr::Custom(
-                "kv_erasure rollback refused: released history is present".into(),
-            ));
-        }
-        if has_table {
+        if manager.has_table("kv_erasure_release").await? {
             manager
-                .drop_table(Table::drop().table(KvErasure::Table).to_owned())
+                .drop_table(Table::drop().table(KvErasureRelease::Table).to_owned())
                 .await?;
         }
-        if has_column {
+        if manager.has_table("kv_erasure").await? {
             manager
-                .alter_table(
-                    Table::alter()
-                        .table(Alias::new("kv_write"))
-                        .drop_column(Alias::new("released_at"))
-                        .to_owned(),
-                )
+                .drop_table(Table::drop().table(KvErasure::Table).to_owned())
                 .await?;
         }
         Ok(())
@@ -216,6 +199,38 @@ fn table_definition(backend: sea_orm::DbBackend) -> TableCreateStatement {
         .to_owned()
 }
 
+fn release_table_definition(backend: sea_orm::DbBackend) -> TableCreateStatement {
+    use KvErasureRelease as C;
+    let mut invocation = ColumnDef::new(C::Invocation);
+    let mut key_hash = ColumnDef::new(C::KeyHash);
+    if backend == sea_orm::DbBackend::MySql {
+        invocation.var_binary(34);
+        key_hash.var_binary(32);
+    } else {
+        invocation.binary();
+        key_hash.binary();
+    }
+    Table::create()
+        .table(C::Table)
+        .if_not_exists()
+        .col(ColumnDef::new(C::Space).string_len(255).not_null())
+        .col(invocation.not_null())
+        .col(key_hash.not_null())
+        .col(ColumnDef::new(C::Key).text().not_null())
+        .col(
+            ColumnDef::new(C::ReleasedAt)
+                .timestamp_with_time_zone()
+                .null(),
+        )
+        .primary_key(
+            Index::create()
+                .col(C::Space)
+                .col(C::Invocation)
+                .col(C::KeyHash),
+        )
+        .to_owned()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -233,21 +248,29 @@ mod tests {
             sea_orm::DbBackend::Sqlite,
             sea_orm::DbBackend::MySql,
         ] {
-            let table = table_definition(backend);
-            let ddl = match backend {
-                sea_orm::DbBackend::Postgres => {
-                    table.to_string(sea_orm_migration::sea_query::PostgresQueryBuilder)
-                }
-                sea_orm::DbBackend::Sqlite => {
-                    table.to_string(sea_orm_migration::sea_query::SqliteQueryBuilder)
-                }
-                sea_orm::DbBackend::MySql => {
-                    table.to_string(sea_orm_migration::sea_query::MysqlQueryBuilder)
-                }
-            };
-            assert!(ddl.contains("kv_erasure"), "{backend:?}");
-            assert!(ddl.contains("delete_invocation"), "{backend:?}");
-            assert!(ddl.contains("PRIMARY KEY"), "{backend:?}");
+            for (table, name, invocation) in [
+                (table_definition(backend), "kv_erasure", "delete_invocation"),
+                (
+                    release_table_definition(backend),
+                    "kv_erasure_release",
+                    "invocation",
+                ),
+            ] {
+                let ddl = match backend {
+                    sea_orm::DbBackend::Postgres => {
+                        table.to_string(sea_orm_migration::sea_query::PostgresQueryBuilder)
+                    }
+                    sea_orm::DbBackend::Sqlite => {
+                        table.to_string(sea_orm_migration::sea_query::SqliteQueryBuilder)
+                    }
+                    sea_orm::DbBackend::MySql => {
+                        table.to_string(sea_orm_migration::sea_query::MysqlQueryBuilder)
+                    }
+                };
+                assert!(ddl.contains(name), "{backend:?}");
+                assert!(ddl.contains(invocation), "{backend:?}");
+                assert!(ddl.contains("PRIMARY KEY"), "{backend:?}");
+            }
         }
     }
 
@@ -258,10 +281,12 @@ mod tests {
         let manager = SchemaManager::new(&db);
         Migration.down(&manager).await.unwrap();
         assert!(!manager.has_table("kv_erasure").await.unwrap());
+        assert!(!manager.has_table("kv_erasure_release").await.unwrap());
         assert!(!manager.has_column("kv_write", "released_at").await.unwrap());
         Migration.up(&manager).await.unwrap();
         assert!(manager.has_table("kv_erasure").await.unwrap());
-        assert!(manager.has_column("kv_write", "released_at").await.unwrap());
+        assert!(manager.has_table("kv_erasure_release").await.unwrap());
+        assert!(!manager.has_column("kv_write", "released_at").await.unwrap());
     }
 
     #[tokio::test]
@@ -276,10 +301,12 @@ mod tests {
         let manager = SchemaManager::new(&schema.conn);
         Migration.down(&manager).await.unwrap();
         assert!(!manager.has_table("kv_erasure").await.unwrap());
+        assert!(!manager.has_table("kv_erasure_release").await.unwrap());
         assert!(!manager.has_column("kv_write", "released_at").await.unwrap());
         Migration.up(&manager).await.unwrap();
         assert!(manager.has_table("kv_erasure").await.unwrap());
-        assert!(manager.has_column("kv_write", "released_at").await.unwrap());
+        assert!(manager.has_table("kv_erasure_release").await.unwrap());
+        assert!(!manager.has_column("kv_write", "released_at").await.unwrap());
     }
 
     #[tokio::test]
@@ -298,6 +325,23 @@ mod tests {
         .unwrap();
         let manager = SchemaManager::new(&db);
         assert!(Migration.down(&manager).await.is_err());
+        assert!(manager.has_table("kv_erasure").await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn rollback_refuses_to_discard_release_markers() {
+        use sea_orm::ConnectionTrait;
+        let db = sea_orm::Database::connect("sqlite::memory:").await.unwrap();
+        Migrator::up(&db, None).await.unwrap();
+        db.execute_unprepared(
+            "INSERT INTO kv_erasure_release (space,invocation,key_hash,key,released_at)
+             VALUES ('space',x'01',zeroblob(32),'key',CURRENT_TIMESTAMP)",
+        )
+        .await
+        .unwrap();
+        let manager = SchemaManager::new(&db);
+        assert!(Migration.down(&manager).await.is_err());
+        assert!(manager.has_table("kv_erasure_release").await.unwrap());
         assert!(manager.has_table("kv_erasure").await.unwrap());
     }
 }

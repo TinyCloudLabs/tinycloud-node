@@ -963,6 +963,12 @@ async fn remove_records(
                 .join(",");
             tx.execute(Statement::from_sql_and_values(
                 DatabaseBackend::Postgres,
+                format!("DELETE FROM kv_erasure_release WHERE invocation IN ({placeholders})"),
+                page.iter().copied().map(Into::into),
+            ))
+            .await?;
+            tx.execute(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
                 format!("DELETE FROM kv_erasure WHERE delete_invocation IN ({placeholders})"),
                 page.iter().copied().map(Into::into),
             ))
@@ -1141,6 +1147,7 @@ pub(crate) async fn complete_space(
         "DELETE FROM current_kv WHERE space=$1",
         "DELETE FROM kv_delete WHERE space=$1",
         "DELETE FROM kv_erasure WHERE space=$1",
+        "DELETE FROM kv_erasure_release WHERE space=$1",
         "DELETE FROM kv_write WHERE space=$1",
         "DELETE FROM event_order WHERE space=$1",
         "DELETE FROM epoch_order WHERE space=$1",
@@ -1422,6 +1429,20 @@ mod erasure_residue_tests {
             .await
             .unwrap();
         }
+        for (space, invocation) in [
+            ("other-space", purged),
+            ("other-space", kept),
+            ("third-space", kept),
+        ] {
+            db.execute(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "INSERT INTO kv_erasure_release (space,invocation,key_hash,key,released_at)
+                 VALUES ($1,$2,decode(repeat('00',32),'hex'),'test-key',now())",
+                [space.into(), invocation.into()],
+            ))
+            .await
+            .unwrap();
+        }
 
         let tx = db.begin().await.unwrap();
         remove_records_for_test(&tx, &HashSet::from([purged]))
@@ -1441,6 +1462,23 @@ mod erasure_residue_tests {
                 .map(|row| (
                     row.try_get::<String>("", "space").unwrap(),
                     row.try_get::<Hash>("", "delete_invocation").unwrap()
+                ))
+                .collect::<Vec<_>>(),
+            vec![("other-space".into(), kept), ("third-space".into(), kept)]
+        );
+        let remaining_release = db
+            .query_all(Statement::from_string(
+                DatabaseBackend::Postgres,
+                "SELECT space, invocation FROM kv_erasure_release ORDER BY space".to_owned(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            remaining_release
+                .iter()
+                .map(|row| (
+                    row.try_get::<String>("", "space").unwrap(),
+                    row.try_get::<Hash>("", "invocation").unwrap()
                 ))
                 .collect::<Vec<_>>(),
             vec![("other-space".into(), kept), ("third-space".into(), kept)]

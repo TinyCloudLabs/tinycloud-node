@@ -125,9 +125,9 @@ where
                 _ => return Err(DbErr::Custom("invalid kv erasure tier".into())),
             }
             let sql = if backend == DbBackend::Postgres {
-                "SELECT w.invocation, w.value, w.generation FROM kv_write w JOIN kv_erasure e ON e.space=w.space AND e.key=w.key WHERE e.space=$1 AND e.delete_invocation=$2 AND e.key=$3 AND w.released_at IS NULL AND (w.seq,w.epoch,w.epoch_seq) <= (e.delete_seq,e.delete_epoch,e.delete_epoch_seq)"
+                "SELECT w.invocation, w.value, w.generation FROM kv_write w JOIN kv_erasure e ON e.space=w.space AND e.key=w.key WHERE e.space=$1 AND e.delete_invocation=$2 AND e.key=$3 AND NOT EXISTS (SELECT 1 FROM kv_erasure_release r WHERE r.space=w.space AND r.invocation=w.invocation AND r.key=w.key AND r.released_at IS NOT NULL) AND (w.seq,w.epoch,w.epoch_seq) <= (e.delete_seq,e.delete_epoch,e.delete_epoch_seq)"
             } else {
-                "SELECT w.invocation, w.value, w.generation FROM kv_write w JOIN kv_erasure e ON e.space=w.space AND e.key=w.key WHERE e.space=? AND e.delete_invocation=? AND e.key=? AND w.released_at IS NULL AND (w.seq,w.epoch,w.epoch_seq) <= (e.delete_seq,e.delete_epoch,e.delete_epoch_seq)"
+                "SELECT w.invocation, w.value, w.generation FROM kv_write w JOIN kv_erasure e ON e.space=w.space AND e.key=w.key WHERE e.space=? AND e.delete_invocation=? AND e.key=? AND NOT EXISTS (SELECT 1 FROM kv_erasure_release r WHERE r.space=w.space AND r.invocation=w.invocation AND r.key=w.key AND r.released_at IS NOT NULL) AND (w.seq,w.epoch,w.epoch_seq) <= (e.delete_seq,e.delete_epoch,e.delete_epoch_seq)"
             };
             for write in tx.query_all(Statement::from_sql_and_values(backend, sql, [space.clone().into(), invocation.into(), key.clone().into()])).await? {
                 let written_by: Hash = write.try_get("", "invocation")?;
@@ -153,9 +153,9 @@ where
                 continue;
             }
             let history_sql = if backend == DbBackend::Postgres {
-                "SELECT key, invocation FROM kv_write WHERE space=$1 AND value=$2 AND generation=$3 AND released_at IS NULL"
+                "SELECT w.key, w.invocation FROM kv_write w WHERE w.space=$1 AND w.value=$2 AND w.generation=$3 AND NOT EXISTS (SELECT 1 FROM kv_erasure_release r WHERE r.space=w.space AND r.invocation=w.invocation AND r.key=w.key AND r.released_at IS NOT NULL)"
             } else {
-                "SELECT key, invocation FROM kv_write WHERE space=? AND value=? AND generation=? AND released_at IS NULL"
+                "SELECT w.key, w.invocation FROM kv_write w WHERE w.space=? AND w.value=? AND w.generation=? AND NOT EXISTS (SELECT 1 FROM kv_erasure_release r WHERE r.space=w.space AND r.invocation=w.invocation AND r.key=w.key AND r.released_at IS NOT NULL)"
             };
             let values = [space.clone().into(), value.into(), generation.into()];
             let history = tx.query_all(Statement::from_sql_and_values(backend, history_sql, values)).await?;
@@ -207,6 +207,7 @@ mod tests {
     use futures::io::AsyncWriteExt;
     use sea_orm::{ActiveValue::Set, ConnectOptions, Database, EntityTrait};
     use sea_orm_migration::MigratorTrait;
+    use sha2::{Digest, Sha256};
     use tinycloud_auth::{resolver::DID_METHODS, ssi::jwk::JWK};
 
     async fn assert_dry_run_counts(db: &sea_orm::DatabaseConnection) {
@@ -313,15 +314,51 @@ mod tests {
                 ..Default::default()
             }
         );
+        let marker_sql = if backend == DbBackend::Postgres {
+            "INSERT INTO kv_erasure_release (space,invocation,key_hash,key,released_at) VALUES ($1,$2,$3,'key',NULL)"
+        } else {
+            "INSERT INTO kv_erasure_release (space,invocation,key_hash,key,released_at) VALUES (?,?,?,'key',NULL)"
+        };
+        db.execute(Statement::from_sql_and_values(
+            backend,
+            marker_sql,
+            [
+                space.to_string().into(),
+                w.into(),
+                Sha256::digest(b"key").to_vec().into(),
+            ],
+        ))
+        .await
+        .unwrap();
+        assert_eq!(dry_run(db, &store, None).await.unwrap().0, result);
+        db.execute(Statement::from_sql_and_values(
+            backend,
+            if backend == DbBackend::Postgres {
+                "UPDATE kv_erasure_release SET released_at=CURRENT_TIMESTAMP WHERE space=$1 AND key='key'"
+            } else {
+                "UPDATE kv_erasure_release SET released_at=CURRENT_TIMESTAMP WHERE space=? AND key='key'"
+            },
+            [space.to_string().into()],
+        ))
+        .await
+        .unwrap();
+        assert_eq!(
+            dry_run(db, &store, None).await.unwrap().0,
+            DryRunCounts {
+                rows_due: 1,
+                tier_unknown: 1,
+                ..Default::default()
+            }
+        );
         let row = db
             .query_one(Statement::from_string(
                 backend,
-                "SELECT COUNT(*) AS n FROM kv_write WHERE released_at IS NOT NULL",
+                "SELECT COUNT(*) AS n FROM kv_erasure_release WHERE released_at IS NOT NULL",
             ))
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(row.try_get::<i64>("", "n").unwrap(), 0);
+        assert_eq!(row.try_get::<i64>("", "n").unwrap(), 1);
         let row = db
             .query_one(Statement::from_string(
                 backend,
