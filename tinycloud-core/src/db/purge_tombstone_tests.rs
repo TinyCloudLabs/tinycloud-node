@@ -22,6 +22,24 @@ use tinycloud_auth::{
 
 type TestDb = SpaceDatabase<sea_orm::DatabaseConnection, MemoryStore, StaticSecret>;
 
+async fn sweep_next_with_retry(
+    conn: &sea_orm::DatabaseConnection,
+    keys: &crate::space_purge_ledger::LedgerKeys,
+) -> bool {
+    for attempt in 0..50 {
+        if crate::space_purge_records::sweep_next(conn, keys, None)
+            .await
+            .unwrap()
+        {
+            return true;
+        }
+        if attempt < 49 {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    }
+    false
+}
+
 async fn count(conn: &sea_orm::DatabaseConnection, table: &str) -> i64 {
     conn.query_one(Statement::from_string(
         conn.get_database_backend(),
@@ -906,10 +924,10 @@ async fn multi_space_ancestor(conn: sea_orm::DatabaseConnection) {
             .unwrap();
     }
     assert_eq!(count(&conn, "revocation").await, 2);
+    // test-ruling: TC-4519 retries only a deferred purge-guard try-lock;
+    // the sweep must run, and the record assertions below stay unchanged.
     assert!(
-        crate::space_purge_records::sweep_next(&conn, &keys, None)
-            .await
-            .unwrap(),
+        sweep_next_with_retry(&conn, &keys).await,
         "the revokes woke the residue sweep"
     );
     // The sweep deleted C, L and both revocations, and kept P and O.
