@@ -150,7 +150,7 @@ pub const SQL_BUSY: &str = "sql_busy";
 /// retryable one: the request already waited its bound on a database that is
 /// still busy, and an immediate retry only lengthens the queue.
 pub const SQL_BUSY_RETRY_AFTER_SECS: u32 = 5;
-/// Body prefix of a `429` when all node-wide SQL export body slots are held.
+/// Body prefix of a `429` when a space's SQL export body slots are held.
 pub const SQL_EXPORT_BUSY: &str = "sql_export_busy";
 /// Body prefix of a `503` whose `/invoke` deadline was reached before any
 /// write began (TC-1274).

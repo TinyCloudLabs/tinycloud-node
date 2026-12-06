@@ -317,9 +317,9 @@ pub enum SqlError {
     RowLimitExceeded(usize),
     #[error("Quota exceeded")]
     QuotaExceeded,
-    /// All node-wide export slots are held by in-flight response bodies.
+    /// This space's export slots are held by in-flight response bodies.
     /// No new temporary file was created; a later retry may succeed.
-    #[error("sql_export_busy: too many SQL exports in flight; retry the request")]
+    #[error("sql_export_busy: too many SQL exports in this space; retry the request")]
     ExportCapacityExceeded,
     /// The space is full and the request would have grown the database; it
     /// was undone.

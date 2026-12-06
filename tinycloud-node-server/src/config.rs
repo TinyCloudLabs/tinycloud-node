@@ -1943,11 +1943,11 @@ pub struct SqlStorageConfig {
     /// it below `max_artifact_write_bytes`, or with that off.
     #[serde(default = "default_sql_max_artifact_read_bytes")]
     pub max_artifact_read_bytes: ByteUnit,
-    /// Node-wide cap on SQL exports still being prepared or downloaded.
-    /// Default 16; 0 and values above 64 are refused at startup. A full
+    /// Per-space cap on SQL exports still being prepared or downloaded.
+    /// Default 2; 0 and values above 64 are refused at startup. A full
     /// cap answers `429 sql_export_busy` with `Retry-After`.
-    #[serde(default = "default_sql_max_in_flight_exports")]
-    pub max_in_flight_exports: usize,
+    #[serde(default = "default_sql_max_in_flight_exports_per_space")]
+    pub max_in_flight_exports_per_space: usize,
 }
 
 fn default_sql_chunked_bytes() -> ByteUnit {
@@ -1970,8 +1970,8 @@ fn default_sql_max_artifact_read_bytes() -> ByteUnit {
     ByteUnit::Byte(tinycloud_core::database_artifacts::DEFAULT_MAX_ARTIFACT_READ_BYTES)
 }
 
-fn default_sql_max_in_flight_exports() -> usize {
-    tinycloud_core::sql::DEFAULT_MAX_IN_FLIGHT_EXPORTS
+fn default_sql_max_in_flight_exports_per_space() -> usize {
+    tinycloud_core::sql::DEFAULT_MAX_IN_FLIGHT_EXPORTS_PER_SPACE
 }
 
 fn default_sql_memory_threshold() -> ByteUnit {
@@ -2025,8 +2025,8 @@ impl SqlStorageConfig {
         if self.actor_idle_timeout_secs == 0 {
             return Err("storage.sql.actor_idle_timeout_secs must be at least 1");
         }
-        if !(1..=64).contains(&self.max_in_flight_exports) {
-            return Err("storage.sql.max_in_flight_exports must be between 1 and 64");
+        if !(1..=64).contains(&self.max_in_flight_exports_per_space) {
+            return Err("storage.sql.max_in_flight_exports_per_space must be between 1 and 64");
         }
         let read = self.max_artifact_read_bytes.as_u64();
         let write = self.max_artifact_write_bytes.as_u64();
@@ -2058,7 +2058,7 @@ impl Default for SqlStorageConfig {
             ddl_requires_schema: DdlPolicy::default(),
             max_artifact_write_bytes: default_sql_max_artifact_write_bytes(),
             max_artifact_read_bytes: default_sql_max_artifact_read_bytes(),
-            max_in_flight_exports: default_sql_max_in_flight_exports(),
+            max_in_flight_exports_per_space: default_sql_max_in_flight_exports_per_space(),
         }
     }
 }
@@ -3119,13 +3119,17 @@ mod tests {
     }
 
     #[test]
-    fn sql_export_capacity_defaults_to_16_and_refuses_invalid_limits() {
-        assert_eq!(SqlStorageConfig::default().max_in_flight_exports, 16);
-        let parsed: SqlStorageConfig = toml::from_str("max_in_flight_exports = 64").unwrap();
-        assert_eq!(parsed.max_in_flight_exports, 64);
-        for (limit, valid) in [(0, false), (1, true), (16, true), (64, true), (65, false)] {
+    fn sql_export_capacity_defaults_to_2_per_space_and_refuses_invalid_limits() {
+        assert_eq!(
+            SqlStorageConfig::default().max_in_flight_exports_per_space,
+            2
+        );
+        let parsed: SqlStorageConfig =
+            toml::from_str("max_in_flight_exports_per_space = 64").unwrap();
+        assert_eq!(parsed.max_in_flight_exports_per_space, 64);
+        for (limit, valid) in [(0, false), (1, true), (2, true), (64, true), (65, false)] {
             let mut config = Config::default();
-            config.storage.sql.max_in_flight_exports = limit;
+            config.storage.sql.max_in_flight_exports_per_space = limit;
             assert_eq!(
                 crate::resolve_runtime_config(&config).is_ok(),
                 valid,

@@ -1460,7 +1460,9 @@ pub async fn app_with_control(
         database_artifact_repository.clone(),
     )
     .with_wait_bounds(tinycloud_config.storage.sql.wait_bounds())
-    .with_max_in_flight_exports(tinycloud_config.storage.sql.max_in_flight_exports)
+    .with_max_in_flight_exports_per_space(
+        tinycloud_config.storage.sql.max_in_flight_exports_per_space,
+    )
     .with_durability(sql_durability)
     .with_ddl_policy(tinycloud_config.storage.sql.ddl_requires_schema)
     .with_retry_policy(seed_conn.retry_policy());
@@ -3141,11 +3143,16 @@ mod retry_after_fairing_tests {
         }
     }
 
-    #[get("/export")]
+    #[get("/export/<other>")]
     async fn export_sql(
+        other: bool,
         sql: &rocket::State<tinycloud_core::sql::SqlService>,
-        space: &rocket::State<tinycloud_auth::resource::SpaceId>,
+        spaces: &rocket::State<(
+            tinycloud_auth::resource::SpaceId,
+            tinycloud_auth::resource::SpaceId,
+        )>,
     ) -> Result<crate::auth_guards::InvOut<futures::io::Cursor<Vec<u8>>>, (Status, String)> {
+        let space = if other { &spaces.1 } else { &spaces.0 };
         let export = sql
             .export_file(space, "main")
             .await
@@ -3156,7 +3163,7 @@ mod retry_after_fairing_tests {
     }
 
     #[tokio::test]
-    async fn unread_export_bodies_cap_concurrency_and_retry_after_drop() {
+    async fn unread_exports_are_limited_per_space_without_blocking_other_spaces() {
         use tinycloud_auth::{
             resolver::DID_METHODS,
             ssi::{dids::DIDBuf, jwk::JWK},
@@ -3175,44 +3182,52 @@ mod retry_after_fairing_tests {
         let jwk = JWK::generate_ed25519().unwrap();
         let did: DIDBuf = DID_METHODS.generate(&jwk, "key").unwrap();
         let space =
-            tinycloud_auth::resource::SpaceId::new(did, "export-cap".parse().unwrap()).unwrap();
+            tinycloud_auth::resource::SpaceId::new(did.clone(), "export-cap".parse().unwrap())
+                .unwrap();
+        let other = tinycloud_auth::resource::SpaceId::new(did, "other".parse().unwrap()).unwrap();
         let cache = tempfile::TempDir::new().unwrap();
         let sql = SqlService::new(cache.path().to_string_lossy().into_owned(), 0, repo);
-        sql.execute(
-            &space,
-            "main",
-            SqlRequest::Execute {
-                schema: None,
-                sql: "CREATE TABLE items (id INTEGER)".into(),
-                params: vec![],
-            },
-            None,
-            "tinycloud.sql/schema".into(),
-        )
-        .await
-        .unwrap();
+        for space in [&space, &other] {
+            sql.execute(
+                space,
+                "main",
+                SqlRequest::Execute {
+                    schema: None,
+                    sql: "CREATE TABLE items (id INTEGER)".into(),
+                    params: vec![],
+                },
+                None,
+                "tinycloud.sql/schema".into(),
+            )
+            .await
+            .unwrap();
+        }
         let client = Client::tracked(
             rocket::build()
                 .mount("/", routes![export_sql])
                 .manage(sql)
-                .manage(space)
+                .manage((space, other))
                 .attach(retry_after_fairing()),
         )
         .await
         .unwrap();
 
         let mut held = Vec::new();
-        for _ in 0..16 {
-            let response = client.get("/export").dispatch().await;
+        for _ in 0..2 {
+            let response = client.get("/export/false").dispatch().await;
             assert_eq!(response.status(), Status::Ok);
-            held.push(response); // Deliberately leave every body unread.
+            held.push(response); // Deliberately leave both bodies unread.
         }
-        let refused = client.get("/export").dispatch().await;
+        let refused = client.get("/export/false").dispatch().await;
         assert_eq!(refused.status(), Status::new(429));
         assert_eq!(refused.headers().get_one("Retry-After"), Some("1"));
         drop(refused);
+
+        let other_space = client.get("/export/true").dispatch().await;
+        assert_eq!(other_space.status(), Status::Ok);
+        drop(other_space);
         drop(held.pop());
-        let resumed = client.get("/export").dispatch().await;
+        let resumed = client.get("/export/false").dispatch().await;
         assert_eq!(resumed.status(), Status::Ok);
         drop(resumed);
         drop(held);
