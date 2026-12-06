@@ -77,10 +77,15 @@ impl SeaOrmDatabaseArtifactRepository {
                             && is_lock_timeout_db_err(&error) =>
                     {
                         attempt += 1;
+                        // Named by the log shipper as `sql_artifact_storage_unavailable` (TC-3284);
+                        // the stage and SQLSTATE stay in the local line, not the shipped event.
                         tracing::warn!(
+                            service = "sql",
+                            stage = "artifact_enable",
+                            error_class = "sqlstate_55P03",
                             attempt,
                             max_attempts = CONFIGURE_LOCK_TIMEOUT_RETRIES,
-                            "artifact_enable hit Postgres lock_timeout (55P03); retrying"
+                            "Database artifact storage unavailable"
                         );
                         tokio::time::sleep(std::time::Duration::from_millis(500 * attempt as u64))
                             .await;
