@@ -219,6 +219,30 @@ fn authorize_ticket_scopes(
     Ok(())
 }
 
+/// Body prefix of the ticket mint's 401 when the invocation's own signed expiry
+/// has passed: a client that signs again can succeed (TC-4548).
+const INVOCATION_EXPIRED: &str = "invocation_expired";
+/// Body prefix of the ticket mint's 401 when the authorizing delegation chain
+/// has ended: signing the invocation again cannot succeed (TC-4548).
+const AUTHORITY_EXPIRED: &str = "authority_expired";
+
+/// The 401 of a ticket that would already be expired. The prefix says which
+/// end passed, so a client knows whether signing again can help: the
+/// invocation's own signed expiry (`invocation_expired`, TC-4548) or the end
+/// of the authorizing delegations (`authority_expired`). A zero requested
+/// lifetime is neither, and keeps the bare text.
+fn ticket_expiry_refusal(invocation_exp: i64, parent_exp: i64, now: i64) -> (Status, String) {
+    let message = "hook ticket expired immediately";
+    let body = if invocation_exp <= now {
+        format!("{INVOCATION_EXPIRED}: {message}")
+    } else if parent_exp <= now {
+        format!("{AUTHORITY_EXPIRED}: {message}")
+    } else {
+        message.to_string()
+    };
+    (Status::Unauthorized, body)
+}
+
 async fn mint_hook_ticket(
     verified: &VerifiedHookInvocation,
     request: HookTicketRequest,
@@ -244,9 +268,10 @@ async fn mint_hook_ticket(
         .min(parent_exp);
 
     if exp <= now.unix_timestamp() {
-        return Err((
-            Status::Unauthorized,
-            "hook ticket expired immediately".to_string(),
+        return Err(ticket_expiry_refusal(
+            invocation_exp,
+            parent_exp,
+            now.unix_timestamp(),
         ));
     }
 
@@ -371,7 +396,7 @@ pub async fn hook_events<'r>(
             if let Some(code) = tinycloud
                 .delegation_chains_revocation(&claims.authorizing_delegations)
                 .await
-                .map_err(|error| (Status::InternalServerError, error.to_string()))?
+                .map_err(|error| hook_db_failure(error, false))?
             {
                 *revoked.lock().unwrap() = Some(code);
                 return Err((
@@ -537,7 +562,7 @@ pub async fn create_webhook(
     let active_count = tinycloud
         .count_active_hook_subscriptions(&normalized.space)
         .await
-        .map_err(|e| (Status::InternalServerError, e.to_string()))?;
+        .map_err(|e| hook_db_failure(e, false))?;
     if active_count >= hooks.config().max_webhook_subscriptions_per_space as u64 {
         return Err((
             Status::TooManyRequests,
@@ -599,7 +624,7 @@ pub async fn create_webhook(
     let saved = tinycloud
         .create_hook_subscription(model)
         .await
-        .map_err(|e| (Status::InternalServerError, e.to_string()))?;
+        .map_err(|e| hook_db_failure(e, true))?;
 
     Ok(webhook_response_from_model(&saved).map(Json)?)
 }
@@ -646,7 +671,7 @@ pub async fn list_webhooks(
             normalized_prefix.as_deref(),
         )
         .await
-        .map_err(|e| (Status::InternalServerError, e.to_string()))?;
+        .map_err(|e| hook_db_failure(e, false))?;
 
     // The database predicate is byte-exact and segment-aware. Keep this
     // authorization post-filter as defense in depth.
@@ -701,7 +726,7 @@ pub async fn delete_webhook(
     let subscription = tinycloud
         .find_hook_subscription(subscription_id)
         .await
-        .map_err(|e| (Status::InternalServerError, e.to_string()))?
+        .map_err(|e| hook_db_failure(e, false))?
         .ok_or_else(not_found)?;
 
     let requested_scope = HookSubscription {
@@ -720,7 +745,7 @@ pub async fn delete_webhook(
     tinycloud
         .deactivate_hook_subscription(subscription_id)
         .await
-        .map_err(|e| (Status::InternalServerError, e.to_string()))?;
+        .map_err(|e| hook_db_failure(e, true))?;
     Ok(Status::NoContent)
 }
 
@@ -1022,6 +1047,23 @@ fn hook_subscription_id(
     hasher.finalize().to_cid(0x55).to_string()
 }
 
+/// A database error on a hooks route, answered like every other node route:
+/// a transient outage or timeout is a retryable `503`, never a bare `500`
+/// carrying the driver's text. `is_write` marks a statement that changes
+/// state: a failure after it may have reached the database is an unknown
+/// outcome, one before it (no connection could be had) is still retryable.
+fn hook_db_failure(error: tinycloud_core::sea_orm::DbErr, is_write: bool) -> (Status, String) {
+    let write_may_have_applied =
+        is_write && !matches!(error, tinycloud_core::sea_orm::DbErr::ConnectionAcquire(_));
+    let message = error.to_string();
+    super::database_failure(
+        tinycloud_core::failure_diagnostic::Service::Other,
+        &error,
+        write_may_have_applied,
+        message,
+    )
+}
+
 /// The current effective end of the delegations that authorize a hook ticket:
 /// the earliest, over the cited delegations, of the end `/invoke` reads use.
 /// That is the authorization graph's effective end
@@ -1041,9 +1083,10 @@ async fn find_parent_expiry(
         return Ok(None);
     }
 
-    let tx = tinycloud.readable().await.map_err(super::internal_error(
-        tinycloud_core::failure_diagnostic::ErrorCode::ReadTxError,
-    ))?;
+    let tx = tinycloud
+        .readable()
+        .await
+        .map_err(|e| hook_db_failure(e, false))?;
 
     let parent_ids: Vec<Hash> = parents.iter().map(|cid| Hash::from(*cid)).collect();
 
@@ -1051,7 +1094,7 @@ async fn find_parent_expiry(
         .filter(delegation::Column::Id.is_in(parent_ids))
         .all(&tx)
         .await
-        .map_err(|e| (Status::InternalServerError, e.to_string()))?;
+        .map_err(|e| hook_db_failure(e, false))?;
     drop(tx);
 
     let mut end = None;
@@ -1059,7 +1102,10 @@ async fn find_parent_expiry(
         let effective = tinycloud
             .delegation_effective_expiry(parent.id, now)
             .await
-            .map_err(|e| (Status::InternalServerError, e.to_string()))?;
+            .map_err(|e| match e {
+                tinycloud_core::renewal::RenewalStoreError::Db(db) => hook_db_failure(db, false),
+                other => (Status::InternalServerError, other.to_string()),
+            })?;
         // A chain with no expiry anywhere resolves to `i64::MAX`.
         let parent_end = effective
             .or(parent.expiry.map(|expiry| expiry.unix_timestamp()))
@@ -1490,6 +1536,29 @@ mod tests {
                 "{callback_url}"
             );
         }
+    }
+
+    #[test]
+    fn ticket_expiry_refusal_names_which_end_passed() {
+        // TC-4548: a client re-signs only when its own invocation expired.
+        let (status, body) = ticket_expiry_refusal(100, 500, 100);
+        assert_eq!(status, Status::Unauthorized);
+        assert_eq!(body, "invocation_expired: hook ticket expired immediately");
+
+        let (status, body) = ticket_expiry_refusal(500, 100, 100);
+        assert_eq!(status, Status::Unauthorized);
+        assert_eq!(body, "authority_expired: hook ticket expired immediately");
+
+        // Both ended: the invocation's own expiry is reported first.
+        assert!(ticket_expiry_refusal(90, 90, 100)
+            .1
+            .starts_with("invocation_expired:"));
+
+        // A zero requested lifetime is neither end: the bare text.
+        assert_eq!(
+            ticket_expiry_refusal(500, 500, 100).1,
+            "hook ticket expired immediately"
+        );
     }
 
     #[test]
@@ -3822,5 +3891,37 @@ mod tests {
             .unregister(fixture.session_header(&claim)?, "some-subscription")
             .await;
         assert_delegation_revoked(status, &body)
+    }
+
+    /// A database stall or outage on a hooks route is the node's retryable
+    /// `503` (or `outcome_unknown` for a write that may have landed), never a
+    /// bare `500` with the driver's text. A refusal that is not transient
+    /// stays an ordinary `500`.
+    #[test]
+    fn hook_database_failures_are_retryable_503_not_500() {
+        use tinycloud_core::sea_orm::{
+            error::{ConnAcquireErr, RuntimeErr, SqlxError},
+            DbErr,
+        };
+        let exhausted = || DbErr::ConnectionAcquire(ConnAcquireErr::Timeout);
+        for is_write in [false, true] {
+            let (status, body) = hook_db_failure(exhausted(), is_write);
+            assert_eq!(status, Status::ServiceUnavailable, "write={is_write}");
+            assert!(body.starts_with("unavailable_retryable:"), "{body}");
+        }
+        let lost = || {
+            DbErr::Exec(RuntimeErr::SqlxError(SqlxError::Io(std::io::Error::from(
+                std::io::ErrorKind::TimedOut,
+            ))))
+        };
+        let (status, body) = hook_db_failure(lost(), false);
+        assert_eq!(status, Status::ServiceUnavailable);
+        assert!(body.starts_with("unavailable_retryable:"), "{body}");
+        let (status, body) = hook_db_failure(lost(), true);
+        assert_eq!(status, Status::InternalServerError);
+        assert!(body.starts_with("outcome_unknown:"), "{body}");
+        let (status, body) = hook_db_failure(DbErr::RecordNotFound("x".into()), false);
+        assert_eq!(status, Status::InternalServerError);
+        assert!(!body.contains("unavailable_retryable"), "{body}");
     }
 }

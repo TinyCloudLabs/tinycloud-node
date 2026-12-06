@@ -1040,11 +1040,13 @@ impl SqlService {
             inner: self.artifact_repository.as_ref(),
             policy: self.retry_policy.clone(),
         };
+        let load_started = Instant::now();
         let loaded = tokio::time::timeout(
             self.bounds.hydration_max,
             read_artifact(&repository, "sql", &space.to_string(), db_name, &mut sink),
         )
         .await;
+        log_slow_hydration_load(load_started.elapsed());
         let meta = match loaded {
             Ok(Ok(meta)) => meta,
             Ok(Err(error)) => {
@@ -1241,12 +1243,32 @@ impl SqlService {
         );
     }
 
+    /// [`Self::persist_write`], timed: a durable save that runs past
+    /// [`ARTIFACT_SAVE_SLOW_THRESHOLD`] is logged, whether it then succeeds,
+    /// fails or is cut at the `artifact_transfer` bound (TC-4519).
     async fn persist_write(
         &self,
         space: &SpaceId,
         db_name: &str,
         handle: &DatabaseHandle,
         growth: GrowthPolicy,
+    ) -> Result<(), SqlError> {
+        let started = Instant::now();
+        let mut shape = ArtifactSaveShape::default();
+        let persisted = self
+            .persist_write_untimed(space, db_name, handle, growth, &mut shape)
+            .await;
+        log_slow_artifact_save(started.elapsed(), shape);
+        persisted
+    }
+
+    async fn persist_write_untimed(
+        &self,
+        space: &SpaceId,
+        db_name: &str,
+        handle: &DatabaseHandle,
+        growth: GrowthPolicy,
+        shape: &mut ArtifactSaveShape,
     ) -> Result<(), SqlError> {
         let key = (space.to_string(), db_name.to_string());
         let expected = self.expectation(&key).await?;
@@ -1270,6 +1292,7 @@ impl SqlService {
                 .metadata()
                 .map_err(|e| SqlError::Internal(e.to_string()))?
                 .len();
+            *shape = ArtifactSaveShape { bytes, wal: is_wal };
             if growth == GrowthPolicy::Forbid {
                 let durable = self
                     .artifact_repository
@@ -1314,6 +1337,11 @@ impl SqlService {
                 // Copying the WAL did not checkpoint the actor. An old-format
                 // base needs one complete snapshot before WAL parts can attach.
                 let snapshot = handle.snapshot().await?;
+                *shape = ArtifactSaveShape {
+                    // Sizing the log line must never fail a write.
+                    bytes: snapshot.as_file().metadata().map_or(0, |m| m.len()),
+                    wal: false,
+                };
                 self.bounded(
                     (space, db_name),
                     || SqlBusyStage::ArtifactTransfer,
@@ -1375,6 +1403,10 @@ impl SqlService {
             None
         };
         if let Some(wal) = wal {
+            *shape = ArtifactSaveShape {
+                bytes: wal.len() as u64,
+                wal: true,
+            };
             match self
                 .bounded(
                     (space, db_name),
@@ -1425,6 +1457,10 @@ impl SqlService {
 
         let payload = handle.checkpoint().await?;
         let bytes = payload.len();
+        *shape = ArtifactSaveShape {
+            bytes: bytes as u64,
+            wal: false,
+        };
         if growth == GrowthPolicy::Forbid {
             let durable_bytes = self
                 .bounded(
@@ -1668,6 +1704,96 @@ impl From<SqlBusyStage> for request_cancel::Stage {
             SqlBusyStage::Hydration => request_cancel::Stage::Hydration,
             SqlBusyStage::ArtifactTransfer => request_cancel::Stage::ArtifactTransfer,
         }
+    }
+}
+
+/// Target of the slow cold-load line (TC-4519).
+const HYDRATION_LOG_TARGET: &str = "tinycloud::hydration";
+
+/// A cold load whose artifact read takes longer than this is logged.
+const HYDRATION_SLOW_LOAD_THRESHOLD: Duration = Duration::from_secs(5);
+
+static HYDRATION_SLOW_LOAD_LIMITER: crate::db::SlowWaitLimiter = crate::db::SlowWaitLimiter::new();
+
+/// One warning per second per process for a cold load whose artifact read
+/// (PG, end to end) ran past [`HYDRATION_SLOW_LOAD_THRESHOLD`], whether it
+/// then succeeded or failed. Fixed vocabulary only: no key, space, database
+/// or request data. A joiner that gives up at `hydration_wait` shows as
+/// `sql_busy`; this line says how long the load itself took.
+fn log_slow_hydration_load(elapsed: Duration) {
+    if elapsed <= HYDRATION_SLOW_LOAD_THRESHOLD {
+        return;
+    }
+    emit_slow_hydration_load(
+        &HYDRATION_SLOW_LOAD_LIMITER,
+        crate::db::process_millis(),
+        elapsed,
+    );
+}
+
+fn emit_slow_hydration_load(limiter: &crate::db::SlowWaitLimiter, now_ms: u64, elapsed: Duration) {
+    if let Some(suppressed) = limiter.admit(now_ms) {
+        tracing::warn!(
+            target: HYDRATION_LOG_TARGET,
+            event = "hydration_slow_load",
+            elapsed_ms = elapsed.as_millis() as u64,
+            suppressed,
+            "database hydration artifact read exceeded the slow-load threshold"
+        );
+    }
+}
+
+/// Target of the slow durable-save line (TC-4519).
+const ARTIFACT_SAVE_LOG_TARGET: &str = "tinycloud::artifact_save";
+
+/// A write's durable save that takes longer than this is logged.
+const ARTIFACT_SAVE_SLOW_THRESHOLD: Duration = Duration::from_secs(5);
+
+static ARTIFACT_SAVE_SLOW_LIMITER: crate::db::SlowWaitLimiter = crate::db::SlowWaitLimiter::new();
+
+/// What a write's durable save uploaded: the size of the image it built and
+/// whether it was the WAL (a delta on the stored checkpoint) or a whole
+/// checkpoint. Zero bytes if the save ended before it built an image.
+#[derive(Clone, Copy, Default)]
+struct ArtifactSaveShape {
+    bytes: u64,
+    wal: bool,
+}
+
+/// One warning per second per process for a write's durable save (the
+/// artifact write to PG, end to end) that ran past
+/// [`ARTIFACT_SAVE_SLOW_THRESHOLD`], whether it then succeeded, failed or was
+/// cut at the `artifact_transfer` bound (which answers `outcome_unknown`).
+/// Fixed vocabulary and sizes only: no key, space, database or request data.
+fn log_slow_artifact_save(elapsed: Duration, shape: ArtifactSaveShape) {
+    if elapsed <= ARTIFACT_SAVE_SLOW_THRESHOLD {
+        return;
+    }
+    emit_slow_artifact_save(
+        &ARTIFACT_SAVE_SLOW_LIMITER,
+        crate::db::process_millis(),
+        elapsed,
+        shape,
+    );
+}
+
+fn emit_slow_artifact_save(
+    limiter: &crate::db::SlowWaitLimiter,
+    now_ms: u64,
+    elapsed: Duration,
+    shape: ArtifactSaveShape,
+) {
+    if let Some(suppressed) = limiter.admit(now_ms) {
+        tracing::warn!(
+            target: ARTIFACT_SAVE_LOG_TARGET,
+            event = "artifact_save_slow",
+            elapsed_ms = elapsed.as_millis() as u64,
+            // Rounded up to a whole KiB: a size class, not an exact size.
+            bytes = shape.bytes.div_ceil(1024).saturating_mul(1024),
+            save_mode = if shape.wal { "wal" } else { "full" },
+            suppressed,
+            "database artifact save exceeded the slow-save threshold"
+        );
     }
 }
 

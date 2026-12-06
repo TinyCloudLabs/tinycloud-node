@@ -762,7 +762,17 @@ Before any CVM mutation the workflow requires:
   is refused by the version guard);
 - the main compose, with its one node digest replaced by 64 zeros, to hash
   to the reviewed N0 template
-  **`a8bd6a7983ae220a4daff41ca8420af884aedf3ef8692213915cb046665d3cba`**
+  **`cab152dc62760f2de4941b74c6381eeacddb059c4f4fce01eba5d6599fa7b19f`**
+  (raw `0539c3a001bd8145152200a50282095636bff58fd4d2973c1ee879fbeed33f07` normalized). Before the TC-4519 `artifact_save_slow` event code, its message mapping, its `bytes` and `save_mode` fields and its Vector `slow_load` block (the log-shipper schema, pinned to tinycloud-dev-sam, admits the code) the template was
+  `d4b15add168e550842b7362102f1a8298e6b80dc7765dcdf9ea904a7aaebeaa4`
+  (raw `59d7c2f46740fb72b5543759f3b337536849f76b65a8a5c22d5d47463f1f8919` normalized). Before the TC-4519 `hydration_slow_load` event code, its message mapping and its shipped `elapsed_ms` in the Vector config (the log-shipper schema, pinned to tinycloud-dev-sam e553c1d3, admits the code) the template was
+  `0e08af988fc58501643b9c1440046065e9a50b0f586b6e00c59b7618d38d1cc3`
+  (raw `120812e4ba97574deddcc8d2233a0467aa8639529aa1ec809729a2ac61914157` normalized). Before the TC-4546 `ROCKET_MAX_BLOCKING=4096` env (it was 1024) the template was
+  `cda5f5150323b740b59bc8b056dd55e0507f6c07a114001d0b91330aca28ebea`
+  (raw `3ebd7e856907b387f1a07cfaa51d8f0fe341fbb6610f8435ea7645797678d4f0` normalized). Before the TC-4519 `TINYCLOUD_STORAGE__SQL__HYDRATION_WAIT_TIMEOUT_MS=45000` env the template was
+  `0ec47aa9e8119d6d4f51ee7bf0038b11264ffd7323376951f9db4d46782eae82`
+  (raw `a332170aa60ce749f03ee81707c1f1cae9b164c93e7bfbaaa56b5234b495a4c8` normalized). Before the TC-4519 `space_guard_slow_wait` and `large_transfer_slow_wait` event codes in the Vector config (the log-shipper schema, pinned to tinycloud-dev-sam a4308df0, admits both) the template was
+  `a8bd6a7983ae220a4daff41ca8420af884aedf3ef8692213915cb046665d3cba`
   (raw `d26dfc479b679813d22fd6f4091a68a3a6fc0b35d5f389cf7e2a912333822f91` normalized). Before the TC-4519 `node_request` `sql_queue_ms` field in the Vector config (the sanitizer now also admits `sql_queue_ms` on status below 400) and the `TINYCLOUD_STORAGE__SQL__ACTOR_IDLE_TIMEOUT_SECS=1800` env the template was
   `4d0197690621bf11d7b5205ea672e145830a60cc97b233881f88deab6b0f6b20`
   (raw `50fbb7eddbc85fa612fd19b8b97ec6b90ce09f7041dbbeb05017258c1e30d8ab` normalized). Before the TC-4519 node_request statement timing fields in the Vector config (the sanitizer now admits `lock_wait_ms`, `slowest_stmt_ms`, `slowest_stmt_op` and `slowest_stmt_table` on status below 400) the template was
