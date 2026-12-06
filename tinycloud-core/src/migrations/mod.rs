@@ -62,6 +62,7 @@ pub mod m20261123_000000_delegation_mode;
 pub mod m20261124_000000_sql_wal_mark;
 pub mod m20261125_000000_revocation_tombstone;
 pub mod m20261125_000000_sql_store_mode;
+pub mod m20261125_010000_delegation_cid_alias_rule;
 pub mod m20261204_000000_encryption_network_kem;
 
 pub struct Migrator;
@@ -127,6 +128,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20261124_000000_sql_wal_mark::Migration),
             Box::new(m20261125_000000_revocation_tombstone::Migration),
             Box::new(m20261125_000000_sql_store_mode::Migration),
+            Box::new(m20261125_010000_delegation_cid_alias_rule::Migration),
             // Reversible, so it is listed ahead of the two migrations that are
             // forward-only on PostgreSQL, which stay last.
             Box::new(m20261204_000000_encryption_network_kem::Migration),
