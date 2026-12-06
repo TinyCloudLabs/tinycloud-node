@@ -8795,7 +8795,7 @@ mod tests {
                     schema: Some(vec![
                         "CREATE TABLE big(id INTEGER PRIMARY KEY, v BLOB)".into()
                     ]),
-                    sql: "INSERT INTO big VALUES (1, randomblob(1500000))".into(),
+                    sql: "INSERT INTO big VALUES (1, randomblob(1600000))".into(),
                     params: vec![],
                 },
                 None,
@@ -8818,7 +8818,7 @@ mod tests {
                 "main",
                 SqlRequest::Execute {
                     schema: None,
-                    sql: "INSERT INTO big VALUES (2, randomblob(1600000))".into(),
+                    sql: "INSERT INTO big VALUES (2, randomblob(1800000))".into(),
                     params: vec![],
                 },
                 None,
@@ -8826,8 +8826,14 @@ mod tests {
             )
             .await
             .unwrap();
+        // The blobs are decimal bytes: 1.6 MB + 1.8 MB is a ~3.26 MiB file (1.5 MB + 1.6 MB
+        // was 3,108,864 bytes, under 3 MiB), above three 1 MiB parts and under the 4 MiB caps.
         let exported = service.export_file(&space, "main").await.unwrap();
-        assert!(exported.len() > 3 * 1024 * 1024);
+        assert!(
+            exported.len() > 3 * 1024 * 1024,
+            "exported {} bytes, expected over 3 MiB",
+            exported.len()
+        );
         drop(exported);
 
         // 2. Legacy >1 MiB DB converts to checkpoint-parts-v1 on first write when chunked is ON.
