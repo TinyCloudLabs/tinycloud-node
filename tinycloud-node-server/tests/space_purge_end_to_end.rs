@@ -106,8 +106,8 @@ fn node_config(datadir: &Path, database: &str, stores: &Stores) -> Config {
     // File-backed SQL databases whose checkpoints are chunked in PostgreSQL.
     config.storage.sql.memory_threshold = 0u64.into();
     config.storage.sql.chunked_artifacts = true;
-    config.storage.sql.chunked_artifact_max_bytes = 64 << 20;
-    config.storage.sql.chunked_account_max_bytes = 256 << 20;
+    config.storage.sql.chunked_artifact_max_bytes = (64u64 << 20).into();
+    config.storage.sql.chunked_account_max_bytes = (256u64 << 20).into();
     config.keys = serde_json::from_value(json!({
         "type": "static",
         "secret": base64::encode_config([0x42; 32], URL_SAFE_NO_PAD),

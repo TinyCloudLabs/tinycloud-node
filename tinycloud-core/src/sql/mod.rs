@@ -12,7 +12,10 @@ pub mod types;
 
 pub use authority::{DdlPolicy, SqlAuthority};
 pub use caveats::SqlCaveats;
-pub use service::{SqlService, SqlWaitBounds};
+pub use service::{
+    SqlExportFile, SqlExportStream, SqlService, SqlWaitBounds,
+    DEFAULT_MAX_IN_FLIGHT_EXPORTS_PER_SPACE,
+};
 pub use types::{
     BatchResponse, CaveatArm, ExecuteResponse, QueryResponse, SqlBusyStage, SqlError,
     SqlExecutionResult, SqlRequest, SqlResponse, SqlValue,

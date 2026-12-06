@@ -712,6 +712,26 @@ pub trait DatabaseArtifactRepository: Send + Sync {
         DEFAULT_MAX_ARTIFACT_WRITE_BYTES
     }
 
+    /// Largest checkpoint size permitted for saves to `(service, space, name)`;
+    /// zero disables the pre-execution save limit.
+    ///
+    /// Legacy single-statement saves are bounded by [`Self::max_write_bytes`].
+    /// Chunked saves split the checkpoint into 1 MiB statements, so their
+    /// ceiling is the configured chunked artifact limit rather than the
+    /// single-statement cap (TC-2930 / TC-2917).
+    fn effective_max_write_bytes(&self, service: &str, space: &str, name: &str) -> u64 {
+        if self.chunked_checkpoints(service, space, name) {
+            0
+        } else {
+            self.max_write_bytes()
+        }
+    }
+
+    /// Largest stored part or export payload permitted; zero disables the limit.
+    fn max_read_bytes(&self) -> u64 {
+        DEFAULT_MAX_ARTIFACT_READ_BYTES
+    }
+
     /// The artifact's stored metadata, with no payload bytes read.
     ///
     /// One cheap statement whatever the artifact's size: use it for existence
@@ -1614,6 +1634,18 @@ impl DatabaseArtifactRepository for SeaOrmDatabaseArtifactRepository {
 
     fn max_write_bytes(&self) -> u64 {
         self.max_write_bytes
+    }
+
+    fn effective_max_write_bytes(&self, service: &str, space: &str, name: &str) -> u64 {
+        if self.chunked_checkpoints(service, space, name) {
+            self.chunk_limits.map_or(0, |limits| limits.artifact_bytes)
+        } else {
+            self.max_write_bytes
+        }
+    }
+
+    fn max_read_bytes(&self) -> u64 {
+        self.max_read_bytes
     }
 
     async fn save_snapshot(
