@@ -67,11 +67,11 @@ If any check in steps 2-4 fails, stop. Keep the node fenced and alert with count
 
 ## Re-apply
 
-6. Replay the key-deletion log: `tinycloud node deletion-ledger replay --config <config>`. It is idempotent; the node also replays it at every start. Any `refused` count is an alert; every valid entry is still applied.
+6. Replay the key-deletion log: `tinycloud-node node deletion-ledger replay --config <config>`. It is idempotent; the node also replays it at every start. Any `refused` count is an alert; every valid entry is still applied.
 7. Reconcile the purge ledger against the restored database, with the node stopped:
 
    ```sh
-   tinycloud node purge-ledger reconcile --config <config>
+   tinycloud-node node purge-ledger reconcile --config <config>
    ```
 
    It reads `TINYCLOUD_HOST_ID` and `TINYCLOUD_PURGE_LEDGER_KEYS` from the environment, applies pending migrations, runs the node's startup reconciliation once, and prints counts only. Run it again until a run reports 0 for `repaired_copies`, `tombstones_created`, `purges_resumed`, `prefixes_purged`, `owners_erased_redeleted` and `owners_pruned`. `owner_retirements` and `space_fences` count every record on every run and never reach 0. How to read the report is in `space-purge-storage.md` section 5. It does the following:

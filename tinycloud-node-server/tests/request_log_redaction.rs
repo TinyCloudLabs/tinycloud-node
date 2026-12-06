@@ -139,7 +139,7 @@ fn assert_request_data_stays_out_of_logs(extra_env: &[(&str, &str)]) {
     let webhook_secret = marker("tc3123secret");
     let header_value = marker("tc3123header");
 
-    let mut command = Command::new(env!("CARGO_BIN_EXE_tinycloud"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_tinycloud-node"));
     // Start from no inherited node configuration, so the child can only touch
     // the temporary directory (an inherited TINYCLOUD_STORAGE__DATABASE would
     // otherwise be migrated) and only the log settings below apply.
