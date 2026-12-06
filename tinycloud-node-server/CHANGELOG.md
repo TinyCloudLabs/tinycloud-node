@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.26.37](https://github.com/TinyCloudLabs/tinycloud-node/compare/v1.26.36...v1.26.37) - 2026-12-06
+
+### Added
+
+- *(sql)* The SQL change from 1.26.35 ([#815](https://github.com/TinyCloudLabs/tinycloud-node/pull/815), withdrawn in 1.26.36) is back: >64 MiB chunked SQL writes, the export guard and pipelined chunk uploads (TC-2930, TC-2917) ([#825](https://github.com/TinyCloudLabs/tinycloud-node/pull/825)). It now also caps in-flight SQL exports per space (default 2, `[global.storage.sql].max_in_flight_exports_per_space`, 1 to 64): a further concurrent export of the same space answers 429 `sql_export_busy` with `Retry-After: 1`, and an export no longer holds the node-wide large-transfer slot while it streams.
+- *(kv)* KV deletes record when they were accepted, and an erasure mode (default `off`) can count what would be erased (TC-2471) ([#813](https://github.com/TinyCloudLabs/tinycloud-node/pull/813)). No content is erased by this change. It adds the migration `m20261206_000000_kv_erasure_counts`.
+
+### Changed
+
+- *(ci)* A tested rollback across additive-only migrations is allowed by the deploy workflow's rollback guard (TC-4579) ([#821](https://github.com/TinyCloudLabs/tinycloud-node/pull/821))
+
 ## [1.26.36](https://github.com/TinyCloudLabs/tinycloud-node/compare/v1.26.35...v1.26.36) - 2026-12-06
 
 ### Fixed
@@ -21,7 +32,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- *(sql)* unblock >64 MiB chunked SQL writes, export guard, and pipelined chunk uploads (TC-2930, TC-2917) ([#815](https://github.com/TinyCloudLabs/tinycloud-node/pull/815))
+- *(sql)* unblock >64 MiB chunked SQL writes, export guard, and pipelined chunk uploads (TC-2930, TC-2917) ([#815](https://github.com/TinyCloudLabs/tinycloud-node/pull/815)) (withdrawn in 1.26.36; relanded in 1.26.37)
 
 ## [1.26.34](https://github.com/TinyCloudLabs/tinycloud-node/compare/v1.26.33...v1.26.34) - 2026-12-06
 
