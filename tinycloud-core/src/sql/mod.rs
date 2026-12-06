@@ -13,7 +13,8 @@ pub mod types;
 pub use authority::{DdlPolicy, SqlAuthority};
 pub use caveats::SqlCaveats;
 pub use service::{
-    SqlExportFile, SqlExportStream, SqlService, SqlWaitBounds, DEFAULT_MAX_IN_FLIGHT_EXPORTS,
+    SqlExportFile, SqlExportStream, SqlService, SqlWaitBounds,
+    DEFAULT_MAX_IN_FLIGHT_EXPORTS_PER_SPACE,
 };
 pub use types::{
     BatchResponse, CaveatArm, ExecuteResponse, QueryResponse, SqlBusyStage, SqlError,

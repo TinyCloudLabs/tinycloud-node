@@ -34,8 +34,33 @@ use super::{
 
 static NEXT_TEMP_RESERVATION_ID: AtomicU64 = AtomicU64::new(1);
 
-/// Node-wide cap on SQL exports whose responses are still in flight.
-pub const DEFAULT_MAX_IN_FLIGHT_EXPORTS: usize = 16;
+/// Per-space cap on SQL exports whose responses are still in flight.
+pub const DEFAULT_MAX_IN_FLIGHT_EXPORTS_PER_SPACE: usize = 2;
+
+/// A space's semaphore is kept only while its exports are active.
+type ExportSlots = Arc<std::sync::Mutex<HashMap<String, Weak<tokio::sync::Semaphore>>>>;
+
+struct ExportSlot {
+    slots: ExportSlots,
+    space: String,
+    permit: Option<tokio::sync::OwnedSemaphorePermit>,
+}
+
+impl Drop for ExportSlot {
+    fn drop(&mut self) {
+        let mut slots = self
+            .slots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        drop(self.permit.take());
+        if slots
+            .get(&self.space)
+            .is_some_and(|weak| weak.strong_count() == 0)
+        {
+            slots.remove(&self.space);
+        }
+    }
+}
 
 /// A durable SQLite export backed by a temporary file so large chunked exports
 /// stream straight off disk without buffering the full database in RAM
@@ -45,7 +70,7 @@ pub struct SqlExportFile {
     file: tempfile::NamedTempFile,
     len: u64,
     _disk_reservation: Option<ReservationGuard>,
-    _export_slot: tokio::sync::OwnedSemaphorePermit,
+    _export_slot: ExportSlot,
 }
 
 impl std::fmt::Debug for SqlExportFile {
@@ -90,7 +115,7 @@ pub struct SqlExportStream {
     reader: tokio::fs::File,
     _file: tempfile::NamedTempFile,
     _disk_reservation: Option<ReservationGuard>,
-    _export_slot: tokio::sync::OwnedSemaphorePermit,
+    _export_slot: ExportSlot,
 }
 
 impl tokio::io::AsyncRead for SqlExportStream {
@@ -384,9 +409,10 @@ pub struct SqlService {
     base_path: String,
     memory_threshold: u64,
     artifact_repository: Arc<dyn DatabaseArtifactRepository>,
-    /// Separate from PostgreSQL artifact-transfer slots: held through export
-    /// response streaming to bound temporary files on the node.
-    export_slots: Arc<tokio::sync::Semaphore>,
+    /// Separate from PostgreSQL artifact-transfer slots. Weak entries are
+    /// removed when a space's last export body drops.
+    export_slots: ExportSlots,
+    max_in_flight_exports_per_space: usize,
     bounds: SqlWaitBounds,
     durability: DurabilityPolicy,
     ddl_policy: DdlPolicy,
@@ -426,7 +452,8 @@ impl SqlService {
             base_path,
             memory_threshold,
             artifact_repository,
-            export_slots: Arc::new(tokio::sync::Semaphore::new(DEFAULT_MAX_IN_FLIGHT_EXPORTS)),
+            export_slots: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            max_in_flight_exports_per_space: DEFAULT_MAX_IN_FLIGHT_EXPORTS_PER_SPACE,
             bounds: SqlWaitBounds::default(),
             durability: DurabilityPolicy::default(),
             ddl_policy: DdlPolicy::default(),
@@ -439,11 +466,40 @@ impl SqlService {
         }
     }
 
-    /// Set the node-wide number of in-flight SQL export responses. Configure
-    /// before cloning the service so all requests share this semaphore.
-    pub fn with_max_in_flight_exports(mut self, max: usize) -> Self {
-        self.export_slots = Arc::new(tokio::sync::Semaphore::new(max));
+    /// Set how many export responses one space may hold at once. Configure
+    /// before cloning the service so all requests share the same registry.
+    pub fn with_max_in_flight_exports_per_space(mut self, max: usize) -> Self {
+        self.max_in_flight_exports_per_space = max;
+        self.export_slots = Arc::new(std::sync::Mutex::new(HashMap::new()));
         self
+    }
+
+    fn acquire_export_slot(&self, space: &SpaceId) -> Result<ExportSlot, SqlError> {
+        let key = space.to_string();
+        let permit = {
+            let mut slots = self
+                .export_slots
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let semaphore = match slots.get(&key).and_then(Weak::upgrade) {
+                Some(existing) => existing,
+                None => {
+                    let semaphore = Arc::new(tokio::sync::Semaphore::new(
+                        self.max_in_flight_exports_per_space,
+                    ));
+                    slots.insert(key.clone(), Arc::downgrade(&semaphore));
+                    semaphore
+                }
+            };
+            semaphore
+                .try_acquire_owned()
+                .map_err(|_| SqlError::ExportCapacityExceeded)?
+        };
+        Ok(ExportSlot {
+            slots: Arc::clone(&self.export_slots),
+            space: key,
+            permit: Some(permit),
+        })
     }
 
     /// The node's local durability policy (TC-1491): `synchronous`, the
@@ -938,11 +994,7 @@ impl SqlService {
         db_name: &str,
     ) -> Result<SqlExportFile, SqlError> {
         crate::request_telemetry::observe_space(space);
-        let export_slot = self
-            .export_slots
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| SqlError::ExportCapacityExceeded)?;
+        let export_slot = self.acquire_export_slot(space)?;
         let _operation_guard = self.acquire_operation(space, db_name).await?;
         let key = (space.to_string(), db_name.to_string());
         let max_read = self.artifact_repository.max_read_bytes();
