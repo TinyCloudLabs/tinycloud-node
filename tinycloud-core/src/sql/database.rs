@@ -50,6 +50,9 @@ enum DbMessage {
     Export {
         response_tx: oneshot::Sender<Result<Vec<u8>, SqlError>>,
     },
+    ExportFile {
+        response_tx: oneshot::Sender<Result<tempfile::NamedTempFile, SqlError>>,
+    },
     Snapshot {
         response_tx: oneshot::Sender<Result<tempfile::NamedTempFile, SqlError>>,
     },
@@ -198,6 +201,20 @@ impl DatabaseHandle {
             .send((
                 request_telemetry::current(),
                 DbMessage::Export { response_tx },
+            ))
+            .await
+            .map_err(|_| SqlError::Internal("Database actor not available".to_string()))?;
+        response_rx
+            .await
+            .map_err(|_| SqlError::Internal("Database actor dropped response".to_string()))?
+    }
+
+    pub async fn export_file(&self) -> Result<tempfile::NamedTempFile, SqlError> {
+        let (response_tx, response_rx) = oneshot::channel();
+        self.tx
+            .send((
+                request_telemetry::current(),
+                DbMessage::ExportFile { response_tx },
             ))
             .await
             .map_err(|_| SqlError::Internal("Database actor not available".to_string()))?;
@@ -577,6 +594,10 @@ fn spawn_actor_inner(
                     let result = handle_export(&conn, &mode, &file_path);
                     let _ = response_tx.send(result);
                 }
+                DbMessage::ExportFile { response_tx } => {
+                    let result = handle_export_file(&conn);
+                    let _ = response_tx.send(result);
+                }
                 DbMessage::Snapshot { response_tx } => {
                     let result = handle_snapshot(&conn, &mode);
                     if result.is_ok() {
@@ -809,18 +830,13 @@ fn handle_wal(
         .map_err(|e| SqlError::Internal(e.to_string()))
 }
 
-fn handle_export(
-    conn: &rusqlite::Connection,
-    _mode: &StorageMode,
-    _file_path: &PathBuf,
-) -> Result<Vec<u8>, SqlError> {
+fn handle_export_file(conn: &rusqlite::Connection) -> Result<tempfile::NamedTempFile, SqlError> {
     // Serialize through SQLite's backup API for both in-memory and WAL-backed
-    // file databases so the exported artifact contains a complete checkpoint.
-    let temp_dir = tempfile::tempdir().map_err(|e| SqlError::Internal(e.to_string()))?;
-    let temp_path = temp_dir.path().join("export.db");
-
+    // file databases so the exported artifact contains a complete checkpoint,
+    // without buffering the whole SQLite image in RAM.
+    let export = tempfile::NamedTempFile::new().map_err(|e| SqlError::Internal(e.to_string()))?;
     let mut dest =
-        rusqlite::Connection::open(&temp_path).map_err(|e| SqlError::Internal(e.to_string()))?;
+        rusqlite::Connection::open(export.path()).map_err(|e| SqlError::Internal(e.to_string()))?;
 
     {
         let backup = rusqlite::backup::Backup::new(conn, &mut dest)
@@ -837,8 +853,16 @@ fn handle_export(
     }
 
     drop(dest);
+    Ok(export)
+}
 
-    std::fs::read(&temp_path).map_err(|e| SqlError::Internal(e.to_string()))
+fn handle_export(
+    conn: &rusqlite::Connection,
+    _mode: &StorageMode,
+    _file_path: &PathBuf,
+) -> Result<Vec<u8>, SqlError> {
+    let export = handle_export_file(conn)?;
+    std::fs::read(export.path()).map_err(|e| SqlError::Internal(e.to_string()))
 }
 
 fn handle_snapshot(
