@@ -347,16 +347,10 @@ where
             )
             .respond_to(request),
             InvocationOutcome::SqlResult(json) => Json(json).respond_to(request),
-            InvocationOutcome::SqlExport(export) => {
-                let len = usize::try_from(export.len()).map_err(|_| Status::InternalServerError)?;
-                let reader = export
-                    .into_async_reader()
-                    .map_err(|_| Status::InternalServerError)?;
-                Response::build()
-                    .header(ContentType::new("application", "x-sqlite3"))
-                    .sized_body(len, reader)
-                    .ok()
-            }
+            InvocationOutcome::SqlExport(data) => Response::build()
+                .header(ContentType::new("application", "x-sqlite3"))
+                .sized_body(data.len(), std::io::Cursor::new(data))
+                .ok(),
             InvocationOutcome::DuckDbResult(json) => Json(json).respond_to(request),
             InvocationOutcome::DuckDbExport(data) => Response::build()
                 .header(ContentType::new("application", "x-duckdb"))
