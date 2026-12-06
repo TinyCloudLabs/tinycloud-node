@@ -7,8 +7,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [1.26.33](https://github.com/TinyCloudLabs/tinycloud-node/compare/v0.0.1...v1.26.33) - 2026-12-06
-
 ### Added
 
 - *(encryption)* network ML-KEM-768 half and hybrid key wrap v3 unwrap, flag-off
@@ -21,6 +19,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Merge pull request #796 from TinyCloudLabs/feat/network-kem-v3-unwrap
 - Merge branch 'main' into feat/network-kem-v3-unwrap
+
+## [1.26.33](https://github.com/TinyCloudLabs/tinycloud-node/compare/v0.0.1...v1.26.33) - 2026-12-06
 
 - Preserve database failures during delegation and authorization lookups,
   including hook routes, as server errors. Transient failures before any
