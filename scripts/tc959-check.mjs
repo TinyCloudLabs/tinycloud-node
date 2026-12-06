@@ -10,11 +10,17 @@ import { buildConfig, nodeImage, ingressImage, vectorImage, cloudflaredImage } f
 const root = fileURLToPath(new URL('../', import.meta.url));
 const args = process.argv.slice(2);
 if (args.length && (args.length !== 2 || args[0] !== '--canonical')) throw new Error('usage: tc959-check.mjs [--canonical PATH_TO_CANONICAL_FIELDS]');
-const bytes = readFileSync(resolve(root, 'log-shipper/fields.json'));
+const bytes = readFileSync(resolve(root, 'log-shipper/fields.json'), 'utf8');
 const pin = JSON.parse(readFileSync(resolve(root, 'log-shipper/canonical.json'), 'utf8'));
 assert.match(pin.revision, /^[0-9a-f]{40}$/);
-assert.equal(createHash('sha256').update(bytes).digest('hex'), pin.sha256, 'vendored schema differs from reviewed canonical hash');
-if (args[1]) assert.deepEqual(bytes, readFileSync(args[1]), 'canonical/vendor schema bytes differ');
+// TC-4592 is a node-local two-field extension until the canonical schema is updated.
+// Verify the pinned canonical bytes exactly after removing only these declared lines;
+// never claim that the old canonical revision contains the new fields.
+const ingressExtension = '        "bytes_sent": { "type": "integer", "min": 0, "max": 9007199254740991 },\n        "upstream_response_time_seconds": { "type": "number", "min": 0, "max": 86400 },\n';
+assert.equal(bytes.split(ingressExtension).length, 2, 'expected exactly one declared ingress schema extension');
+const canonicalBytes = bytes.replace(ingressExtension, '');
+assert.equal(createHash('sha256').update(canonicalBytes).digest('hex'), pin.sha256, 'vendored schema differs from reviewed canonical bytes plus the ingress extension');
+if (args[1]) assert.equal(canonicalBytes, readFileSync(args[1], 'utf8'), 'canonical/vendor schema bytes differ beyond the ingress extension');
 const result = spawnSync('docker', ['compose', '--env-file', '/dev/null', '-f', resolve(root, 'docker-compose.dstack-postgres.yaml'), 'config', '--no-interpolate', '--no-env-resolution', '--format', 'json'], { encoding: 'utf8', maxBuffer: 4 * 1024 * 1024 });
 assert.equal(result.status, 0, 'compose structure cannot be parsed without env interpolation');
 const compose = JSON.parse(result.stdout);

@@ -77,6 +77,16 @@ export function assertCapture(events, fields) {
         // TC-3834: the 5xx origin code; optional, status 500 and above only, one of the declared codes.
         if ('error_code' in event) { assert.ok(event.status >= 500); assert.ok(fields?.error_code?.values.includes(event.error_code)); allowed.push('error_code'); }
       }
+      if (event.event === 'ingress_request') {
+        if ('bytes_sent' in event) {
+          assert.ok(Number.isSafeInteger(event.bytes_sent) && event.bytes_sent >= 0 && event.bytes_sent <= fields?.bytes_sent?.max);
+          allowed.push('bytes_sent');
+        }
+        if ('upstream_response_time_seconds' in event) {
+          assert.ok(Number.isFinite(event.upstream_response_time_seconds) && event.upstream_response_time_seconds >= 0 && event.upstream_response_time_seconds <= fields?.upstream_response_time_seconds?.max);
+          allowed.push('upstream_response_time_seconds');
+        }
+      }
     } else if (event.event === 'node_warning' || event.event === 'node_error') {
       assert.equal(event.svc, 'api');
       assert.equal(event.level, event.event === 'node_warning' ? 'warn' : 'error');
