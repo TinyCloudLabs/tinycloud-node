@@ -27,6 +27,18 @@ test('request representatives use the schema longest route and method; only node
   assert.ok(representativeEvents.ingress.request_time_seconds >= 0 && representativeEvents.ingress.request_time_seconds <= 86400);
 });
 
+test('ingress representative accounts for the bounded byte count and upstream timing under both budgets (TC-4592)', () => {
+  const ingress = representativeEvents.ingress;
+  assert.equal(ingress.bytes_sent, nodeSchema.fields.bytes_sent.max);
+  assert.equal(nodeSchema.fields.bytes_sent.min, 0);
+  assert.ok(ingress.upstream_response_time_seconds >= 0 && ingress.upstream_response_time_seconds <= nodeSchema.fields.upstream_response_time_seconds.max);
+  for (const framing of ['ndjson', 'json-array']) {
+    const budget = calculateBudget({ requestsPerMinute: 1, framing });
+    assert.equal(budget.requestPairBytes, serializedEventBytes(representativeEvents.node, framing) + serializedEventBytes(ingress, framing));
+    assert.equal(budget.withinCappedAllocation, true);
+  }
+});
+
 const NEW_STMT_KEYS = ['lock_wait_ms', 'sql_queue_ms', 'slowest_stmt_ms', 'slowest_stmt_op', 'slowest_stmt_table'];
 
 // test-ruling: TC-3739 log-shipper/budget.test.mjs new test only (2026-11-22)
@@ -178,19 +190,16 @@ test('capped classes: worst case is cap x worst-valid bytes x 43,200 minutes plu
     assert.equal(budget.totalBytes30Days, budget.requestBytes30Days + budget.diagnosticReserveBytes30Days);
     assert.equal(budget.totalWithCappedBytes30Days, budget.totalBytes30Days + budget.cappedReserveBytes30Days);
   }
-  // The figures quoted in the runbook: 10 per minute for db_failure_5xx and ingress_request_5xx, 8 for node_request_5xx (TC-4308), 3 per minute for each 4xx class.
-  assert.deepEqual(Object.entries(CAPPED_CLASSES).map(([name, row]) => [name, row.capPerMinute]), [['db_failure_5xx', 10], ['node_request_5xx', 8], ['ingress_request_5xx', 10], ['node_request_4xx', 3], ['ingress_request_4xx', 3]]);
+  // TC-4592: ingress cap reductions keep the 600 MB reserve under both framings with
+  // two more bounded fields on each ingress event; neither ingress cap can rise by one.
+  assert.deepEqual(Object.entries(CAPPED_CLASSES).map(([name, row]) => [name, row.capPerMinute]), [['db_failure_5xx', 10], ['node_request_5xx', 8], ['ingress_request_5xx', 7], ['node_request_4xx', 3], ['ingress_request_4xx', 2]]);
   const ndjson = calculateBudget({ requestsPerMinute: 0 });
-  assert.equal(ndjson.cappedClasses.node_request_4xx.bytes30Days, 3 * 439 * 43200);
-  assert.equal(ndjson.cappedClasses.ingress_request_4xx.bytes30Days, 3 * 223 * 43200);
-  // test-ruling: TC-4308 (Naomi 13:29Z, option A, corrections per real budget.mjs) log-shipper/budget.test.mjs 2d: node_request_5xx cap 10 -> 8, 580-byte node 5xx line with the DB accounting; reserve 596,203,200 NDJSON / 597,888,000 json-array (budget.mjs values, not the hand figure 597,542,400)
-  assert.equal(ndjson.cappedEventBytes30Days, (10 * (402 + 223) + 8 * 580 + 3 * (439 + 223)) * 43200);
-  assert.equal(ndjson.cappedEventBytes30Days, 556_243_200);
+  assert.equal(ndjson.eventBytes.ingress, 311);
+  assert.equal(ndjson.cappedEventBytes30Days, 551_923_200);
   assert.equal(ndjson.droppedCountBytes30Days, 39_960_000);
-  assert.equal(ndjson.cappedReserveBytes30Days, 596_203_200);
-  assert.equal(calculateBudget({ requestsPerMinute: 0, framing: 'json-array' }).cappedReserveBytes30Days, 597_888_000);
-  // The 4xx cap is the largest whole number that fits: one more per minute per 4xx class exceeds the reserve.
-  assert.ok(ndjson.cappedReserveBytes30Days + (439 + 223) * 43200 > CAPPED_ALLOCATION_BYTES);
+  assert.equal(ndjson.cappedReserveBytes30Days, 591_883_200);
+  assert.equal(calculateBudget({ requestsPerMinute: 0, framing: 'json-array' }).cappedReserveBytes30Days, 593_395_200);
+  assert.ok(ndjson.cappedReserveBytes30Days + 311 * MINUTES_30_DAYS > CAPPED_ALLOCATION_BYTES);
 });
 
 // test-ruling: TC-3834 log-shipper/budget.test.mjs new test only (2026-11-24)
@@ -208,14 +217,13 @@ test('a node 5xx line is sized with the longest error_code, and no code may outg
   const { error_code, pool_wait_ms, query_time_ms, query_count, ...rest } = nodeCapped5xx;
   assert.deepEqual(rest, nodeCapped);
   assert.equal(Object.hasOwn(nodeCapped, 'error_code'), false);
-  // test-ruling: TC-4308 (Naomi 13:29Z, option A, corrections per real budget.mjs) log-shipper/budget.test.mjs 2e: MAX_ERROR_CODE_LEN is the node's bound (tinycloud-core), a FLOOR under the
-  // budget, not its exact maximum. `fits` is the longest code the reserve can hold under each framing (the worst case within
-  // CAPPED_ALLOCATION_BYTES). A cap, allocation or representative change moves that room and fails here; with cap 8 and the DB
-  // accounting it is 19 bytes under json-array and 23 under ndjson.
+  // MAX_ERROR_CODE_LEN is a floor under the capped reserve, not its exact maximum.
+  // The TC-4592 ingress cap change gives the node 5xx class room for 32/36 bytes
+  // (json-array/NDJSON), while the emitted code remains bounded to 13.
   const perByte = CAPPED_CLASSES.node_request_5xx.capPerMinute * MINUTES_30_DAYS;
   const fits = framing => error_code.length + Math.floor((CAPPED_ALLOCATION_BYTES - calculateBudget({ requestsPerMinute: 0, framing }).cappedReserveBytes30Days) / perByte);
-  assert.equal(fits('json-array'), 19);
-  assert.equal(fits('ndjson'), 23);
+  assert.equal(fits('json-array'), 32);
+  assert.equal(fits('ndjson'), 36);
   assert.equal(MAX_ERROR_CODE_LEN, 13);
   assert.ok(MAX_ERROR_CODE_LEN <= Math.min(fits('ndjson'), fits('json-array')));
 });

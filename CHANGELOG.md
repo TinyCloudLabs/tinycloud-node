@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- Ingress request logs now include bounded `bytes_sent` and final-attempt `upstream_response_time_seconds` where available; the shipper omits invalid measurements without dropping the request. To retain the capped telemetry reserve, ingress 5xx and 4xx per-minute caps become 7 and 2 (was 10 and 3). The embedded Vector config changes; no node image change. Details: TC-4592.
+
 - KV deletes on PostgreSQL, SQLite and MySQL now record when they were accepted. No content is erased by this change: the new erasure mode defaults to `off`; `dry_run` counts due deletes, stored bytes and shared content on PostgreSQL/SQLite without changing them. `dry_run` on MySQL and `enforce` everywhere are refused at startup (TC-2471).
 
 - Space purge: the residue-sweep tick (every 10 s) no longer asks for the exclusive purge guard when no sweep is due. The guard is the advisory key every write transaction takes shared first, so a blocking exclusive request queued behind the slowest open writer and held every new write behind itself. The tick now probes for due work without the guard, and when work is due takes the guard with `pg_try_advisory_xact_lock`, skipping the tick if a writer holds it (the job stays due and the next tick retries). Purge correctness is unchanged: a sweep that runs still holds the same exclusive guard until commit (TC-4519).

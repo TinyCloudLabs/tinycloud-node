@@ -40,6 +40,17 @@ test('capture rejects unsafe values even when all request positive controls are 
   }
 });
 
+test('capture accepts bounded ingress measurements only on ingress rows (TC-4592)', () => {
+  const fields = JSON.parse(readFileSync(new URL('../log-shipper/fields.json', import.meta.url), 'utf8')).services['tinycloud-node'].fields;
+  const measured = { ...ingress, bytes_sent: 16809984, upstream_response_time_seconds: 2.204 };
+  assert.doesNotThrow(() => assertCapture([measured], fields));
+  for (const bad of [{ bytes_sent: -1 }, { bytes_sent: 1.5 }, { bytes_sent: Number.MAX_SAFE_INTEGER + 1 }, { upstream_response_time_seconds: '2.204' }, { upstream_response_time_seconds: 86400.1 }]) {
+    assert.throws(() => assertCapture([{ ...measured, ...bad }], fields), JSON.stringify(bad));
+  }
+  assert.throws(() => assertCapture([{ ...request, bytes_sent: 2 }], fields));
+  assert.throws(() => assertCapture([{ ...request, upstream_response_time_seconds: 0.1 }], fields));
+});
+
 const goodId = 'a8098c1a-f86e-4b1f-92a7-4b50b53ec932';
 test('capture accepts well-formed N2 correlation fields on node_request only', () => {
   const correlated = { ...request, request_id: goodId, request_id_replaced: false, account_hash: 'a'.repeat(64), space_hash: '0123456789abcdef'.repeat(4) };

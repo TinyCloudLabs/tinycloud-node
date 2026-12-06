@@ -72,7 +72,7 @@ export async function checkNativeVector(vector, baseline) {
       for (const [route, method, status] of [['/healthz', 'GET', 200], ['/version', 'GET', 200], ['/invoke', 'POST', 401]]) {
         await send(frame(nodeRequest({ route, method, status, authorization: canary })));
       }
-      await send(frame(ingressRequest(), 'tinycloud-ingress'));
+      await send(frame(ingressRequest({ bytes: 16809984, upstream_response_time: '0.012, 2.204' }), 'tinycloud-ingress'));
       // Native GELF JSON decoding used to quote this value in its own console.
       await send(frame(nodeRequest({ route: '/healthz' }), 'tinycloud-node', { level: canary, full_message: canary }));
       await send(`{"version":"1.1","short_message":"${canary}`);
@@ -101,7 +101,8 @@ export async function checkNativeVector(vector, baseline) {
     const wire = JSON.stringify(events);
     const hostileKindHits = events.filter(event => 'error_kind' in event && event.error_kind !== 'lock_held').length + ['xyz', '/var/lib/'].filter(value => wire.includes(value)).length;
     const consoleHits = consoleText.split(canary).length - 1;
-    return { status: wireSafe && !malformedHttp && !overflow && requests === 5 && dbFailures === 1 && ledgerEvents === LEDGER_EVENTS.length && events.filter(isLedger).length === LEDGER_EVENTS.length && hostileKindHits === 0 && consoleHits === 0 ? 'passed' : 'failed', request_events: requests, db_failure_events: dbFailures, ledger_events: ledgerEvents, hostile_kind_wire_hits: hostileKindHits, console_canary_hits: consoleHits, wire_safe: wireSafe, positive_controls: 6 + LEDGER_EVENTS.length, console_overflow: overflow };
+    const measuredIngress = events.some(event => event.event === 'ingress_request' && event.bytes_sent === 16809984 && event.upstream_response_time_seconds === 2.204);
+    return { status: wireSafe && measuredIngress && !malformedHttp && !overflow && requests === 5 && dbFailures === 1 && ledgerEvents === LEDGER_EVENTS.length && events.filter(isLedger).length === LEDGER_EVENTS.length && hostileKindHits === 0 && consoleHits === 0 ? 'passed' : 'failed', request_events: requests, db_failure_events: dbFailures, ledger_events: ledgerEvents, hostile_kind_wire_hits: hostileKindHits, console_canary_hits: consoleHits, wire_safe: wireSafe, positive_controls: 6 + LEDGER_EVENTS.length, console_overflow: overflow };
   } finally {
     if (child) { child.kill('SIGTERM'); await closed; }
     server.closeAllConnections();

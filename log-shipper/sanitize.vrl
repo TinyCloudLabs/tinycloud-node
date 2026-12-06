@@ -308,6 +308,22 @@ if label == "tinycloud-node" {
   request_time = to_float!(request_time)
   if status < 100 || status > 599 || request_time < 0 || request_time > 86400 { abort }
   out = {"event": "ingress_request", "svc": "ingress", "level": "info", "method": method, "route": route, "status": status, "request_time_seconds": request_time}
+  # TC-4592: optional bounded measurements; invalid values never discard an otherwise valid row.
+  bytes = j.bytes
+  if is_integer(bytes) {
+    bytes = int!(bytes)
+    if bytes >= 0 && bytes <= 9007199254740991 { out.bytes_sent = bytes }
+  }
+  upstream_time = string(j.upstream_response_time) ?? ""
+  if length(upstream_time) <= 128 {
+    # Nginx separates retries with commas and internal redirects with colons. The final
+    # upstream served the response body; reject malformed lists instead of shipping text.
+    times, times_err = parse_regex(upstream_time, r'^(?:[0-9]+(?:\.[0-9]+)?\s*[,:]\s*)*(?P<last>[0-9]+(?:\.[0-9]+)?)$')
+    if times_err == null {
+      final_time = to_float(times.last) ?? -1.0
+      if final_time >= 0.0 && final_time <= 86400.0 { out.upstream_response_time_seconds = final_time }
+    }
+  }
 }
 if length(ts) > 64 { abort }
 parsed_ts = parse_timestamp!(ts, format: "%+")

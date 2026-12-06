@@ -27,18 +27,16 @@ export const CAPPED_ALLOCATION_BYTES = 600_000_000;
  * ingress_request_5xx are the node and ingress request events with status >= 500; node_request_4xx and
  * ingress_request_4xx are the node and ingress request events with status 400 to 499. `representative` names the
  * worst-valid event in representativeEvents used for the size arithmetic (its status is three digits, as in 4xx).
- * The 4xx cap is the largest whole number that keeps the worst case, including one dropped-count event per class
- * per minute, within CAPPED_ALLOCATION_BYTES: 3. A node 5xx line also carries its `error_code` (TC-3834), at most
- * MAX_ERROR_CODE_LEN bytes, and the three DB accounting fields (TC-4308, +112 bytes). With the DB accounting the
- * node_request_5xx cap is 8 (TC-4308; it was 10): the worst case is 596,203,200 bytes NDJSON and 597,888,000 bytes
- * json-array (a node_request_5xx cap of 9 gives 622,987,200 bytes json-array, and the former 10 gives 648,086,400).
+ * The node 5xx cap remains 8 with the DB accounting (TC-4308). TC-4592 adds two bounded
+ * ingress measurements; the ingress 5xx and 4xx caps are 7 and 2, respectively, so
+ * both NDJSON and json-array worst cases stay below CAPPED_ALLOCATION_BYTES.
  */
 export const CAPPED_CLASSES = Object.freeze({
   db_failure_5xx: Object.freeze({ capPerMinute: 10, representative: 'dbFailure' }),
   node_request_5xx: Object.freeze({ capPerMinute: 8, representative: 'nodeCapped5xx' }),
-  ingress_request_5xx: Object.freeze({ capPerMinute: 10, representative: 'ingress' }),
+  ingress_request_5xx: Object.freeze({ capPerMinute: 7, representative: 'ingress' }),
   node_request_4xx: Object.freeze({ capPerMinute: 3, representative: 'nodeCapped' }),
-  ingress_request_4xx: Object.freeze({ capPerMinute: 3, representative: 'ingress' }),
+  ingress_request_4xx: Object.freeze({ capPerMinute: 2, representative: 'ingress' }),
 });
 
 /**
@@ -76,11 +74,11 @@ const request = {
 };
 
 /**
- * Representative worst-valid N0 wire records: longest schema strings, maximum
- * integer widths, and a long round-trippable fractional ingress duration.
- * Only node_request carries N2 correlation fields (request_id, request_id_replaced, account_hash,
- * space_hash); the ingress log carries none. db_hash is emitted by the F6 typed events only. The node's 5xx
- * diagnostic (dbFailure) ships individually, one event per failing request: it is not an aggregated code. The
+ * Representative worst-valid wire records: longest schema strings, maximum integer widths,
+ * and long round-trippable fractional durations. Only node_request carries N2 correlation
+ * fields; ingress carries bounded measurements, never identifiers. db_hash is emitted by the
+ * F6 typed events only. The node's 5xx diagnostic ships individually.
+ * The diagnostic (dbFailure) is one event per failing request, not an aggregated code. The
  * shipper's dropped-count event (errorsDropped) is emitted by the shipper itself, one per capped class per window. The
  * disk headroom event (storageHeadroom, TC-2917) ships once per local store every 5 minutes. `node` is the request
  * allocation's node line (status below 400, so it also carries the TC-3739 DB accounting); `nodeCapped` is the
@@ -93,7 +91,7 @@ export const representativeEvents = Object.freeze({
   node: Object.freeze({ ...common, event: 'node_request', svc: 'api', ...request, status: 399, latency_us: schema.fields.latency_us.max, ...correlation, ...dbAccounting, ...stmtTiming }),
   nodeCapped: Object.freeze({ ...common, event: 'node_request', svc: 'api', ...request, latency_us: schema.fields.latency_us.max, ...correlation }),
   nodeCapped5xx: Object.freeze({ ...common, event: 'node_request', svc: 'api', ...request, latency_us: schema.fields.latency_us.max, ...correlation, ...dbAccounting, error_code: longest(schema.fields.error_code.values) }),
-  ingress: Object.freeze({ ...common, event: 'ingress_request', svc: 'ingress', ...request, request_time_seconds: 0.0000010000000000000002 }),
+  ingress: Object.freeze({ ...common, event: 'ingress_request', svc: 'ingress', ...request, request_time_seconds: 0.0000010000000000000002, bytes_sent: schema.fields.bytes_sent.max, upstream_response_time_seconds: 0.0000010000000000000002 }),
   diagnostic: Object.freeze({ level: 'warn', ts: common.ts, event: 'node_warning', svc: 'api', event_code: longest(aggregatedCodes), event_count: schema.fields.event_count.max }),
   dbFailure: Object.freeze({
     level: 'warn', ts: common.ts, event: 'node_warning', svc: 'api', event_code: INDIVIDUAL_EVENT_CODES[0], status: 599,
