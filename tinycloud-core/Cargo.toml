@@ -69,6 +69,9 @@ aes-gcm = { version = "0.10.3", features = ["zeroize"] }
 aes = { version = "0.8", features = ["zeroize"] }
 rand = "0.8"
 x25519-dalek = { version = "2.0", features = ["static_secrets"] }
+# Key wrap v3: the ML-KEM-768 (FIPS 203) half of a network key. Pinned: a KEM
+# update is a reviewed change, checked against the shared v3 vectors.
+ml-kem = { version = "=0.3.4", features = ["zeroize"] }
 hex.workspace = true
 base64.workspace = true
 sha2 = "0.10"
