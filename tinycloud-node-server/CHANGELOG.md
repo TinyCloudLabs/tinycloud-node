@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.26.35](https://github.com/TinyCloudLabs/tinycloud-node/compare/v0.0.1...v1.26.35) - 2026-12-06
+
+### Fixed
+
+- normalize UCAN identity (TC-4366) ([#762](https://github.com/TinyCloudLabs/tinycloud-node/pull/762))
+
+### Other
+
+- mark the purge runbooks' data-bucket versioning state UNVERIFIED (TC-2471) ([#817](https://github.com/TinyCloudLabs/tinycloud-node/pull/817))
+- Revert "feat(sql): unblock >64 MiB chunked SQL writes, export guard, and pipelined chunk uploads (TC-2930, TC-2917) ([#815](https://github.com/TinyCloudLabs/tinycloud-node/pull/815))" ([#822](https://github.com/TinyCloudLabs/tinycloud-node/pull/822))
+
 ## [1.26.36](https://github.com/TinyCloudLabs/tinycloud-node/compare/v1.26.35...v1.26.36) - 2026-12-06
 
 ### Fixed
