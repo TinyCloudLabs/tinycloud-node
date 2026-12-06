@@ -1867,10 +1867,10 @@ pub struct SqlStorageConfig {
     /// Opt-in PostgreSQL checkpoint parts (TC-2917); requires explicit capacities.
     #[serde(default)]
     pub chunked_artifacts: bool,
-    #[serde(default)]
-    pub chunked_artifact_max_bytes: u64,
-    #[serde(default)]
-    pub chunked_account_max_bytes: u64,
+    #[serde(default = "default_sql_chunked_bytes")]
+    pub chunked_artifact_max_bytes: ByteUnit,
+    #[serde(default = "default_sql_chunked_bytes")]
+    pub chunked_account_max_bytes: ByteUnit,
     #[serde(default)]
     pub path: Option<String>,
     #[serde(default = "default_sql_memory_threshold")]
@@ -1938,6 +1938,10 @@ pub struct SqlStorageConfig {
     /// it below `max_artifact_write_bytes`, or with that off.
     #[serde(default = "default_sql_max_artifact_read_bytes")]
     pub max_artifact_read_bytes: ByteUnit,
+}
+
+fn default_sql_chunked_bytes() -> ByteUnit {
+    ByteUnit::Byte(0)
 }
 
 fn default_sql_max_database_bytes() -> ByteUnit {
@@ -2022,8 +2026,8 @@ impl Default for SqlStorageConfig {
     fn default() -> Self {
         Self {
             chunked_artifacts: false,
-            chunked_artifact_max_bytes: 0,
-            chunked_account_max_bytes: 0,
+            chunked_artifact_max_bytes: default_sql_chunked_bytes(),
+            chunked_account_max_bytes: default_sql_chunked_bytes(),
             path: None,
             memory_threshold: default_sql_memory_threshold(),
             lock_wait_timeout_ms: default_sql_lock_wait_timeout_ms(),
@@ -2670,8 +2674,8 @@ mod tests {
             let mut config = Config::default();
             config.storage.database = Some("postgres://test@localhost/test".into());
             config.storage.sql.chunked_artifacts = true;
-            config.storage.sql.chunked_artifact_max_bytes = ceiling;
-            config.storage.sql.chunked_account_max_bytes = ceiling * 4;
+            config.storage.sql.chunked_artifact_max_bytes = ByteUnit::Byte(ceiling);
+            config.storage.sql.chunked_account_max_bytes = ByteUnit::Byte(ceiling * 4);
             config.storage.duckdb.min_free_bytes = floor.map(ByteUnit::Byte);
             config
         };
@@ -2897,6 +2901,38 @@ mod tests {
                 "write {write:?} read {read:?}"
             );
         }
+    }
+
+    #[test]
+    fn chunked_artifact_limits_parse_byte_units_and_raw_integers() {
+        let from_units: SqlStorageConfig = toml::from_str(
+            r#"
+            chunked_artifacts = true
+            chunked_artifact_max_bytes = "320 MiB"
+            chunked_account_max_bytes = "4 GiB"
+            "#,
+        )
+        .unwrap();
+        assert!(from_units.chunked_artifacts);
+        assert_eq!(
+            from_units.chunked_artifact_max_bytes.as_u64(),
+            320 * 1024 * 1024
+        );
+        assert_eq!(
+            from_units.chunked_account_max_bytes.as_u64(),
+            4 * 1024 * 1024 * 1024
+        );
+
+        let from_raw: SqlStorageConfig = toml::from_str(
+            r#"
+            chunked_artifacts = true
+            chunked_artifact_max_bytes = 335544320
+            chunked_account_max_bytes = 4294967296
+            "#,
+        )
+        .unwrap();
+        assert_eq!(from_raw.chunked_artifact_max_bytes.as_u64(), 335_544_320);
+        assert_eq!(from_raw.chunked_account_max_bytes.as_u64(), 4_294_967_296);
     }
 
     /// TC-2954: a statement timeout above PostgreSQL's largest is refused at

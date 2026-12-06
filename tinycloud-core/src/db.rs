@@ -5214,7 +5214,7 @@ pub enum InvocationOutcome<R> {
     /// Ordered delegation chain from leaf to root, retaining exact signed bytes.
     DelegationChain(Vec<Delegation>),
     SqlResult(serde_json::Value),
-    SqlExport(Vec<u8>),
+    SqlExport(crate::sql::SqlExportFile),
     DuckDbResult(serde_json::Value),
     DuckDbExport(Vec<u8>),
     DuckDbArrow(Vec<u8>),

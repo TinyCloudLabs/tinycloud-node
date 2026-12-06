@@ -3,7 +3,7 @@ use std::{
     future::Future,
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicU8, Ordering},
+        atomic::{AtomicU64, AtomicU8, Ordering},
         Arc, Weak,
     },
     time::Duration,
@@ -28,9 +28,99 @@ use super::{
     authority::{DdlPolicy, SqlAuthority},
     caveats::SqlCaveats,
     database::{spawn_actor_with_policy, DatabaseHandle, GrowthPolicy},
-    durability::{DurabilityPolicy, ReservationGuard},
+    durability::{DurabilityPolicy, ReservationGuard, ReservationRefused},
     types::*,
 };
+
+static NEXT_TEMP_RESERVATION_ID: AtomicU64 = AtomicU64::new(1);
+
+/// A durable SQLite export backed by a temporary file so large chunked exports
+/// stream straight off disk without buffering the full database in RAM
+/// (TC-2930 / TC-2917). Holds its [`DiskBudget`] reservation and large-transfer
+/// slot until the response stream finishes or drops.
+pub struct SqlExportFile {
+    file: tempfile::NamedTempFile,
+    len: u64,
+    _disk_reservation: Option<ReservationGuard>,
+    _large_transfer: Option<tokio::sync::OwnedSemaphorePermit>,
+}
+
+impl std::fmt::Debug for SqlExportFile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SqlExportFile")
+            .field("len", &self.len)
+            .finish()
+    }
+}
+
+impl SqlExportFile {
+    pub fn len(&self) -> u64 {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    pub fn path(&self) -> &Path {
+        self.file.path()
+    }
+
+    pub fn read_all(self) -> Result<Vec<u8>, SqlError> {
+        std::fs::read(self.file.path()).map_err(|e| SqlError::Internal(e.to_string()))
+    }
+
+    pub fn into_async_reader(self) -> std::io::Result<SqlExportStream> {
+        let std_file = self.file.reopen()?;
+        Ok(SqlExportStream {
+            reader: tokio::fs::File::from_std(std_file),
+            _file: self.file,
+            _disk_reservation: self._disk_reservation,
+            _large_transfer: self._large_transfer,
+        })
+    }
+}
+
+/// Async byte stream over a [`SqlExportFile`], keeping the backing temp file,
+/// disk reservation, and large-transfer permit alive until the stream drops.
+pub struct SqlExportStream {
+    reader: tokio::fs::File,
+    _file: tempfile::NamedTempFile,
+    _disk_reservation: Option<ReservationGuard>,
+    _large_transfer: Option<tokio::sync::OwnedSemaphorePermit>,
+}
+
+impl tokio::io::AsyncRead for SqlExportStream {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.reader).poll_read(cx, buf)
+    }
+}
+
+impl tokio::io::AsyncSeek for SqlExportStream {
+    fn start_seek(
+        mut self: std::pin::Pin<&mut Self>,
+        position: std::io::SeekFrom,
+    ) -> std::io::Result<()> {
+        std::pin::Pin::new(&mut self.reader).start_seek(position)
+    }
+
+    fn poll_complete(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<u64>> {
+        std::pin::Pin::new(&mut self.reader).poll_complete(cx)
+    }
+}
+
+fn existing_ancestor(path: &Path) -> &Path {
+    path.ancestors()
+        .find(|ancestor| !ancestor.as_os_str().is_empty() && ancestor.exists())
+        .unwrap_or_else(|| Path::new("."))
+}
 
 const MAX_WAL_DELTA_BYTES: usize = 8 * 1024 * 1024;
 
@@ -103,6 +193,25 @@ impl DatabaseArtifactRepository for MetaRetry<'_> {
         self.inner
             .read_chunks(service, space, name, meta, sink)
             .await
+    }
+
+    fn max_write_bytes(&self) -> u64 {
+        self.inner.max_write_bytes()
+    }
+
+    fn effective_max_write_bytes(&self, service: &str, space: &str, name: &str) -> u64 {
+        self.inner.effective_max_write_bytes(service, space, name)
+    }
+
+    fn max_read_bytes(&self) -> u64 {
+        self.inner.max_read_bytes()
+    }
+
+    async fn acquire_large_transfer_permit(
+        &self,
+        bytes: u64,
+    ) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        self.inner.acquire_large_transfer_permit(bytes).await
     }
 
     fn chunked_checkpoints(&self, service: &str, space: &str, name: &str) -> bool {
@@ -811,17 +920,55 @@ impl SqlService {
         Ok(result)
     }
 
-    /// Export a durable database without persisting changes. A cached actor
-    /// created by a query or rejected write does not establish its existence.
-    pub async fn export(&self, space: &SpaceId, db_name: &str) -> Result<Vec<u8>, SqlError> {
+    /// Export a durable database to a temporary file without buffering the
+    /// whole SQLite image in RAM (TC-2930 / TC-2917). Enforces `max_read_bytes`,
+    /// acquires a large-transfer slot for databases over 8 MiB (after hydration
+    /// to avoid nested semaphore deadlock), and reserves the temporary backup
+    /// file in [`DiskBudget`].
+    pub async fn export_file(
+        &self,
+        space: &SpaceId,
+        db_name: &str,
+    ) -> Result<SqlExportFile, SqlError> {
         crate::request_telemetry::observe_space(space);
         let _operation_guard = self.acquire_operation(space, db_name).await?;
         let key = (space.to_string(), db_name.to_string());
+        let max_read = self.artifact_repository.max_read_bytes();
+
         if self.is_store_master(space, db_name).await? {
-            return self.local_handle(space, db_name).await?.export().await;
+            let handle = self.local_handle(space, db_name).await?;
+            let estimated = self.estimate_snapshot_bytes(space, db_name, &key);
+            if max_read != 0 && estimated > max_read {
+                return Err(SqlError::DatabaseTooLargeToLoad);
+            }
+            let large_transfer = self
+                .bounded(
+                    (space, db_name),
+                    || SqlBusyStage::ArtifactTransfer,
+                    self.bounds.artifact_transfer,
+                    self.artifact_repository
+                        .acquire_large_transfer_permit(estimated),
+                )
+                .await?;
+            let disk_reservation = self.reserve_temp_disk("export", estimated)?;
+            let file = handle.export_file().await?;
+            let len = file
+                .as_file()
+                .metadata()
+                .map_err(|e| SqlError::Internal(e.to_string()))?
+                .len();
+            if max_read != 0 && len > max_read {
+                return Err(SqlError::DatabaseTooLargeToLoad);
+            }
+            return Ok(SqlExportFile {
+                file,
+                len,
+                _disk_reservation: disk_reservation,
+                _large_transfer: large_transfer,
+            });
         }
 
-        if self
+        let Some(meta) = self
             .bounded(
                 (space, db_name),
                 || SqlBusyStage::ArtifactTransfer,
@@ -831,25 +978,102 @@ impl SqlService {
             )
             .await?
             .map_err(request_artifact_error(space, db_name))?
-            .is_none()
-        {
+        else {
             return Err(SqlError::DatabaseNotFound);
+        };
+
+        let meta_bytes = [
+            meta.size_bytes,
+            meta.checkpoint_size_bytes,
+            meta.delta_size_bytes,
+        ]
+        .into_iter()
+        .map(|b| u64::try_from(b).unwrap_or(0))
+        .max()
+        .unwrap_or(0);
+        if max_read != 0 && meta_bytes > max_read {
+            return Err(SqlError::DatabaseTooLargeToLoad);
         }
 
-        // If there's a live actor, route through it (handles both in-memory and file-backed)
-        if let Some(handle) = self.databases.get(&key).map(|h| h.clone()) {
-            match handle.export().await {
-                Err(SqlError::Internal(ref msg))
-                    if msg.contains("Database actor not available") =>
-                {
-                    // Actor is dead — remove stale entry and fall through to cold read
-                    tracing::warn!("Dead SQL actor detected during export, removing");
-                    self.evict_dead_actor(&key, &handle);
-                }
-                other => return other,
-            }
+        // Hydrate / obtain the live actor BEFORE acquiring the export
+        // large-transfer permit so cold hydration's own permit cannot deadlock
+        // when two cold exports run concurrently.
+        let handle = match self.databases.get(&key).map(|h| h.clone()) {
+            Some(existing) => existing,
+            None => self.handle(space, db_name).await?,
+        };
+        let export_bytes = meta_bytes.max(self.estimate_snapshot_bytes(space, db_name, &key));
+        if max_read != 0 && export_bytes > max_read {
+            return Err(SqlError::DatabaseTooLargeToLoad);
         }
-        self.handle(space, db_name).await?.export().await
+        let large_transfer = self
+            .bounded(
+                (space, db_name),
+                || SqlBusyStage::ArtifactTransfer,
+                self.bounds.artifact_transfer,
+                self.artifact_repository
+                    .acquire_large_transfer_permit(export_bytes),
+            )
+            .await?;
+        let disk_reservation = self.reserve_temp_disk("export", export_bytes)?;
+
+        let file = match handle.export_file().await {
+            Err(SqlError::Internal(ref msg)) if msg.contains("Database actor not available") => {
+                // Actor is dead — drop the export permit before re-hydrating so
+                // cold hydration can acquire a large-transfer slot cleanly.
+                tracing::warn!("Dead SQL actor detected during export, removing");
+                drop(disk_reservation);
+                drop(large_transfer);
+                self.evict_dead_actor(&key, &handle);
+                let fresh = self.handle(space, db_name).await?;
+                let large_transfer = self
+                    .bounded(
+                        (space, db_name),
+                        || SqlBusyStage::ArtifactTransfer,
+                        self.bounds.artifact_transfer,
+                        self.artifact_repository
+                            .acquire_large_transfer_permit(export_bytes),
+                    )
+                    .await?;
+                let disk_reservation = self.reserve_temp_disk("export", export_bytes)?;
+                let file = fresh.export_file().await?;
+                let len = file
+                    .as_file()
+                    .metadata()
+                    .map_err(|e| SqlError::Internal(e.to_string()))?
+                    .len();
+                if max_read != 0 && len > max_read {
+                    return Err(SqlError::DatabaseTooLargeToLoad);
+                }
+                return Ok(SqlExportFile {
+                    file,
+                    len,
+                    _disk_reservation: disk_reservation,
+                    _large_transfer: large_transfer,
+                });
+            }
+            other => other?,
+        };
+        let len = file
+            .as_file()
+            .metadata()
+            .map_err(|e| SqlError::Internal(e.to_string()))?
+            .len();
+        if max_read != 0 && len > max_read {
+            return Err(SqlError::DatabaseTooLargeToLoad);
+        }
+        Ok(SqlExportFile {
+            file,
+            len,
+            _disk_reservation: disk_reservation,
+            _large_transfer: large_transfer,
+        })
+    }
+
+    /// Export a durable database without persisting changes. A cached actor
+    /// created by a query or rejected write does not establish its existence.
+    pub async fn export(&self, space: &SpaceId, db_name: &str) -> Result<Vec<u8>, SqlError> {
+        self.export_file(space, db_name).await?.read_all()
     }
 
     /// Drop `dead` from the registry so the next `handle` hydrates a fresh
@@ -1183,8 +1407,56 @@ impl SqlService {
         ))
     }
 
+    fn reserve_temp_disk(
+        &self,
+        kind: &str,
+        bytes: u64,
+    ) -> Result<Option<ReservationGuard>, SqlError> {
+        if self.durability.min_free_bytes == 0 || bytes == 0 {
+            return Ok(None);
+        }
+        let id = NEXT_TEMP_RESERVATION_ID.fetch_add(1, Ordering::Relaxed);
+        let reservation_key = format!("sql-{kind}:{id}");
+        let dir = existing_ancestor(Path::new(&self.base_path));
+        match self.durability.budget.reserve(
+            &reservation_key,
+            bytes,
+            0,
+            self.durability.free_space.as_ref(),
+            dir,
+            self.durability.min_free_bytes,
+        ) {
+            Ok(()) => Ok(Some(ReservationGuard::new(
+                Arc::clone(&self.durability.budget),
+                reservation_key,
+            ))),
+            Err(ReservationRefused::Headroom) => Err(SqlError::DiskHeadroom),
+            Err(ReservationRefused::Unknown) => Err(SqlError::Internal(
+                "could not read the free disk space".into(),
+            )),
+        }
+    }
+
+    fn estimate_snapshot_bytes(
+        &self,
+        space: &SpaceId,
+        db_name: &str,
+        key: &(String, String),
+    ) -> u64 {
+        let lineage_bytes = self
+            .lineage
+            .get(key)
+            .map_or(0, |entry| entry.checkpoint_size_bytes);
+        let cache = self.cache_path(space, db_name);
+        let main_bytes = std::fs::metadata(&cache).map_or(0, |m| m.len());
+        let wal_bytes = std::fs::metadata(sql_wal_path(&cache)).map_or(0, |m| m.len());
+        lineage_bytes.max(main_bytes.saturating_add(wal_bytes))
+    }
+
     fn checkpoint_over_save_limit(&self, key: &(String, String)) -> bool {
-        let limit = self.artifact_repository.max_write_bytes();
+        let limit = self
+            .artifact_repository
+            .effective_max_write_bytes("sql", &key.0, &key.1);
         limit != 0
             && self
                 .lineage
@@ -1283,9 +1555,13 @@ impl SqlService {
                 None
             };
             let is_wal = wal.is_some();
-            let snapshot = match wal {
-                Some(wal) => wal,
-                None => handle.snapshot().await?,
+            let (_snapshot_disk, snapshot) = match wal {
+                Some(wal) => (None, wal),
+                None => {
+                    let est = self.estimate_snapshot_bytes(space, db_name, &key);
+                    let guard = self.reserve_temp_disk("snapshot", est)?;
+                    (guard, handle.snapshot().await?)
+                }
             };
             let bytes = snapshot
                 .as_file()
@@ -1336,6 +1612,8 @@ impl SqlService {
                 ) {
                 // Copying the WAL did not checkpoint the actor. An old-format
                 // base needs one complete snapshot before WAL parts can attach.
+                let est = self.estimate_snapshot_bytes(space, db_name, &key);
+                let _fallback_snapshot_disk = self.reserve_temp_disk("snapshot", est)?;
                 let snapshot = handle.snapshot().await?;
                 *shape = ArtifactSaveShape {
                     // Sizing the log line must never fail a write.
@@ -7790,6 +8068,21 @@ mod tests {
                 .read_chunks(service, space, name, meta, sink)
                 .await
         }
+        fn max_write_bytes(&self) -> u64 {
+            self.0.inner.max_write_bytes()
+        }
+        fn effective_max_write_bytes(&self, service: &str, space: &str, name: &str) -> u64 {
+            self.0.inner.effective_max_write_bytes(service, space, name)
+        }
+        fn max_read_bytes(&self) -> u64 {
+            self.0.inner.max_read_bytes()
+        }
+        async fn acquire_large_transfer_permit(
+            &self,
+            bytes: u64,
+        ) -> Option<tokio::sync::OwnedSemaphorePermit> {
+            self.0.inner.acquire_large_transfer_permit(bytes).await
+        }
         fn chunked_checkpoints(&self, service: &str, space: &str, name: &str) -> bool {
             self.0.inner.chunked_checkpoints(service, space, name)
         }
@@ -7912,6 +8205,694 @@ mod tests {
             .discard_local_state(&(space.to_string(), "main".into()))
             .await
             .unwrap();
+    }
+
+    /// Test-only in-memory chunked repository simulating `chunked_artifacts`
+    /// with configurable single-row vs chunked write caps, `max_read_bytes`,
+    /// and a 2-slot large-transfer semaphore.
+    struct MockChunkedArtifactRepo {
+        state: std::sync::Mutex<Option<(ArtifactMeta, Vec<u8>)>>,
+        chunked: std::sync::atomic::AtomicBool,
+        legacy_max_write_bytes: u64,
+        chunked_max_write_bytes: u64,
+        max_read_bytes: u64,
+        large_transfers: Arc<tokio::sync::Semaphore>,
+        snapshot_saves: AtomicU64,
+        hydrate_reads: AtomicU64,
+        large_transfer_threshold: u64,
+    }
+
+    impl MockChunkedArtifactRepo {
+        fn new(
+            chunked: bool,
+            legacy_max_write_bytes: u64,
+            chunked_max_write_bytes: u64,
+            max_read_bytes: u64,
+        ) -> Self {
+            Self {
+                state: std::sync::Mutex::new(None),
+                chunked: std::sync::atomic::AtomicBool::new(chunked),
+                legacy_max_write_bytes,
+                chunked_max_write_bytes,
+                max_read_bytes,
+                large_transfers: Arc::new(tokio::sync::Semaphore::new(2)),
+                snapshot_saves: AtomicU64::new(0),
+                hydrate_reads: AtomicU64::new(0),
+                large_transfer_threshold: crate::database_artifacts::BASE_TIMEOUT_PAYLOAD_BYTES
+                    as u64,
+            }
+        }
+
+        fn make_meta(
+            revision: i64,
+            bytes: &[u8],
+            storage_mode: &str,
+            size_override: Option<i64>,
+        ) -> ArtifactMeta {
+            let cid = crate::hash::hash(bytes).to_cid(0x55).to_string();
+            let size = size_override.unwrap_or(bytes.len() as i64);
+            ArtifactMeta {
+                revision,
+                content_hash: cid.clone(),
+                size_bytes: size,
+                checkpoint_size_bytes: size,
+                checkpoint_content_hash: cid,
+                delta_content_hash: None,
+                delta_size_bytes: 0,
+                updated_at: String::new(),
+                storage_mode: storage_mode.into(),
+                backend: "test".into(),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl DatabaseArtifactRepository for MockChunkedArtifactRepo {
+        fn max_write_bytes(&self) -> u64 {
+            self.legacy_max_write_bytes
+        }
+
+        fn effective_max_write_bytes(&self, _service: &str, _space: &str, _name: &str) -> u64 {
+            if self.chunked.load(Ordering::SeqCst) {
+                self.chunked_max_write_bytes
+            } else {
+                self.legacy_max_write_bytes
+            }
+        }
+
+        fn max_read_bytes(&self) -> u64 {
+            self.max_read_bytes
+        }
+
+        async fn acquire_large_transfer_permit(
+            &self,
+            bytes: u64,
+        ) -> Option<tokio::sync::OwnedSemaphorePermit> {
+            if bytes <= self.large_transfer_threshold {
+                return None;
+            }
+            Some(self.large_transfers.clone().acquire_owned().await.unwrap())
+        }
+
+        fn chunked_checkpoints(&self, _service: &str, _space: &str, _name: &str) -> bool {
+            self.chunked.load(Ordering::SeqCst)
+        }
+
+        async fn load_meta(
+            &self,
+            _service: &str,
+            _space: &str,
+            _name: &str,
+        ) -> Result<Option<ArtifactMeta>, DatabaseArtifactError> {
+            Ok(self.state.lock().unwrap().as_ref().map(|(m, _)| m.clone()))
+        }
+
+        async fn read_chunks(
+            &self,
+            _service: &str,
+            _space: &str,
+            _name: &str,
+            _meta: &ArtifactMeta,
+            sink: &mut dyn ArtifactSink,
+        ) -> Result<(), DatabaseArtifactError> {
+            self.hydrate_reads.fetch_add(1, Ordering::SeqCst);
+            let bytes = self
+                .state
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|(_, b)| b.clone())
+                .ok_or(DatabaseArtifactError::ArtifactChanged)?;
+            sink.begin_part(crate::database_artifacts::ArtifactPart::Checkpoint)
+                .await?;
+            sink.size_hint(
+                crate::database_artifacts::ArtifactPart::Checkpoint,
+                bytes.len() as u64,
+            );
+            sink.write(&bytes).await?;
+            sink.finish_part().await?;
+            Ok(())
+        }
+
+        async fn save_snapshot(
+            &self,
+            _service: &str,
+            _space: &str,
+            _name: &str,
+            snapshot: tempfile::NamedTempFile,
+            _expected: ArtifactExpectation,
+        ) -> Result<ArtifactMeta, DatabaseArtifactError> {
+            let bytes = std::fs::read(snapshot.path())
+                .map_err(|e| DatabaseArtifactError::Backend(e.to_string()))?;
+            if self.chunked_max_write_bytes != 0
+                && bytes.len() as u64 > self.chunked_max_write_bytes
+            {
+                return Err(DatabaseArtifactError::StorageLimit);
+            }
+            self.snapshot_saves.fetch_add(1, Ordering::SeqCst);
+            let mut guard = self.state.lock().unwrap();
+            let rev = guard.as_ref().map_or(1, |(m, _)| m.revision + 1);
+            let meta = Self::make_meta(rev, &bytes, "checkpoint-parts-v1", None);
+            *guard = Some((meta.clone(), bytes));
+            Ok(meta)
+        }
+
+        async fn save_wal_snapshot(
+            &self,
+            _service: &str,
+            _space: &str,
+            _name: &str,
+            _snapshot: tempfile::NamedTempFile,
+            _expected: ArtifactExpectation,
+        ) -> Result<ArtifactMeta, DatabaseArtifactError> {
+            let guard = self.state.lock().unwrap();
+            if guard
+                .as_ref()
+                .is_none_or(|(m, _)| m.storage_mode != "checkpoint-parts-v1")
+            {
+                return Err(DatabaseArtifactError::MissingCheckpoint);
+            }
+            // Force snapshot fallback in this mock so checkpoint_size_bytes updates cleanly.
+            Err(DatabaseArtifactError::MissingCheckpoint)
+        }
+
+        async fn save(
+            &self,
+            _service: &str,
+            _space: &str,
+            _name: &str,
+            payload: ::bytes::Bytes,
+            _expected: ArtifactExpectation,
+        ) -> Result<DatabaseArtifact, DatabaseArtifactError> {
+            let bytes = payload.to_vec();
+            let mut guard = self.state.lock().unwrap();
+            let rev = guard.as_ref().map_or(1, |(m, _)| m.revision + 1);
+            let meta = Self::make_meta(rev, &bytes, "database-blob", None);
+            *guard = Some((meta.clone(), bytes.clone()));
+            Ok(DatabaseArtifact {
+                payload: bytes,
+                content_hash: meta.content_hash,
+                revision: meta.revision,
+                size_bytes: meta.size_bytes,
+                updated_at: meta.updated_at,
+                backend: meta.backend,
+                storage_mode: meta.storage_mode,
+                checkpoint_content_hash: meta.checkpoint_content_hash,
+                delta_payload: None,
+                delta_content_hash: None,
+                delta_size_bytes: 0,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn chunked_checkpoint_over_legacy_write_limit_stays_writable_and_respects_chunk_ceiling()
+    {
+        // Legacy single-row write cap is 64 KiB, while chunked cap is 512 KiB.
+        let repo = Arc::new(MockChunkedArtifactRepo::new(
+            true,
+            64 * 1024,
+            512 * 1024,
+            1024 * 1024,
+        ));
+        let cache = TempDir::new().unwrap();
+        let space = test_space_id("tc2930-chunked-growth");
+        let service = SqlService::new(cache.path().to_string_lossy().into_owned(), 0, repo.clone());
+
+        // First write grows the checkpoint past the legacy 64 KiB cap (~120 KiB).
+        service
+            .execute(
+                &space,
+                "main",
+                SqlRequest::Execute {
+                    schema: Some(vec![
+                        "CREATE TABLE blobs(id INTEGER PRIMARY KEY, b BLOB)".into()
+                    ]),
+                    sql: "INSERT INTO blobs VALUES (1, zeroblob(110000))".into(),
+                    params: vec![],
+                },
+                None,
+                "tinycloud.sql/admin".into(),
+            )
+            .await
+            .unwrap();
+        let meta = repo
+            .load_meta("sql", &space.to_string(), "main")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            meta.checkpoint_size_bytes > 64 * 1024,
+            "checkpoint must exceed legacy 64 KiB cap: {}",
+            meta.checkpoint_size_bytes
+        );
+
+        // Regression test for TC-2930 bug: the very next write must NOT be refused
+        // with DatabaseReadOnlySizeLimit even though checkpoint > max_write_bytes().
+        service
+            .execute(
+                &space,
+                "main",
+                SqlRequest::Execute {
+                    schema: None,
+                    sql: "INSERT INTO blobs VALUES (2, zeroblob(8000))".into(),
+                    params: vec![],
+                },
+                None,
+                "tinycloud.sql/write".into(),
+            )
+            .await
+            .unwrap();
+
+        // Still enforces the chunked artifact ceiling if a stored checkpoint exceeds it.
+        {
+            let mut guard = repo.state.lock().unwrap();
+            let (m, b) = guard.take().unwrap();
+            *guard = Some((
+                ArtifactMeta {
+                    checkpoint_size_bytes: 600 * 1024,
+                    size_bytes: 600 * 1024,
+                    ..m
+                },
+                b,
+            ));
+        }
+        service
+            .discard_local_state(&(space.to_string(), "main".into()))
+            .await
+            .unwrap();
+        let refused = service
+            .execute(
+                &space,
+                "main",
+                SqlRequest::Execute {
+                    schema: None,
+                    sql: "INSERT INTO blobs VALUES (3, zeroblob(100))".into(),
+                    params: vec![],
+                },
+                None,
+                "tinycloud.sql/write".into(),
+            )
+            .await;
+        assert!(
+            matches!(refused, Err(SqlError::DatabaseReadOnlySizeLimit)),
+            "expected DatabaseReadOnlySizeLimit above chunked ceiling, got {refused:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn legacy_database_over_single_row_write_limit_converts_when_chunked_enabled() {
+        let repo = Arc::new(MockChunkedArtifactRepo::new(
+            false,
+            64 * 1024,
+            512 * 1024,
+            1024 * 1024,
+        ));
+        let cache = TempDir::new().unwrap();
+        let space = test_space_id("tc2930-legacy-convert");
+
+        // Seed a legacy >64 KiB database while chunked is OFF.
+        let seeder = SqlService::new(cache.path().to_string_lossy().into_owned(), 0, repo.clone());
+        seeder
+            .execute(
+                &space,
+                "main",
+                SqlRequest::Execute {
+                    schema: Some(vec![
+                        "CREATE TABLE notes(id INTEGER PRIMARY KEY, b BLOB)".into()
+                    ]),
+                    sql: "INSERT INTO notes VALUES (1, zeroblob(110000))".into(),
+                    params: vec![],
+                },
+                None,
+                "tinycloud.sql/admin".into(),
+            )
+            .await
+            .unwrap();
+        let legacy_meta = repo
+            .load_meta("sql", &space.to_string(), "main")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(legacy_meta.storage_mode, "database-blob");
+        assert!(legacy_meta.checkpoint_size_bytes > 64 * 1024);
+
+        // With chunked OFF, the next write is locked read-only by legacy max_write_bytes.
+        let blocked = seeder
+            .execute(
+                &space,
+                "main",
+                SqlRequest::Execute {
+                    schema: None,
+                    sql: "INSERT INTO notes VALUES (2, zeroblob(100))".into(),
+                    params: vec![],
+                },
+                None,
+                "tinycloud.sql/write".into(),
+            )
+            .await;
+        assert!(
+            matches!(blocked, Err(SqlError::DatabaseReadOnlySizeLimit)),
+            "expected legacy read-only lock, got {blocked:?}"
+        );
+
+        // Flip chunked ON and reopen: write is admitted, converts to checkpoint-parts-v1, and succeeds.
+        repo.chunked.store(true, Ordering::SeqCst);
+        let cache2 = TempDir::new().unwrap();
+        let service = SqlService::new(
+            cache2.path().to_string_lossy().into_owned(),
+            0,
+            repo.clone(),
+        );
+        service
+            .execute(
+                &space,
+                "main",
+                SqlRequest::Execute {
+                    schema: None,
+                    sql: "INSERT INTO notes VALUES (2, zeroblob(100))".into(),
+                    params: vec![],
+                },
+                None,
+                "tinycloud.sql/write".into(),
+            )
+            .await
+            .unwrap();
+        let converted = repo
+            .load_meta("sql", &space.to_string(), "main")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(converted.storage_mode, "checkpoint-parts-v1");
+        assert_eq!(repo.snapshot_saves.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn export_file_enforces_max_read_bytes_large_transfer_slot_disk_headroom_and_streams() {
+        use tokio::io::AsyncReadExt;
+
+        let mut repo_inner = MockChunkedArtifactRepo::new(true, 64 * 1024, 512 * 1024, 128 * 1024);
+        // Lower large-transfer threshold for fast unit testing of the semaphore path.
+        repo_inner.large_transfer_threshold = 4 * 1024;
+        let repo = Arc::new(repo_inner);
+        let cache = TempDir::new().unwrap();
+        let space = test_space_id("tc2930-export-guard");
+
+        let free = Arc::new(AtomicU64::new(10 * 1024 * 1024));
+        struct DynFree(Arc<AtomicU64>);
+        impl crate::sql::durability::FreeSpace for DynFree {
+            fn free_bytes(&self, _path: &Path) -> std::io::Result<u64> {
+                Ok(self.0.load(Ordering::SeqCst))
+            }
+        }
+        let durability = DurabilityPolicy {
+            min_free_bytes: 1024 * 1024,
+            free_space: Arc::new(DynFree(Arc::clone(&free))),
+            ..Default::default()
+        };
+        let service = SqlService::new(cache.path().to_string_lossy().into_owned(), 0, repo.clone())
+            .with_durability(durability)
+            .with_wait_bounds(SqlWaitBounds {
+                artifact_transfer: Duration::from_millis(80),
+                ..Default::default()
+            });
+
+        // Create a ~32 KiB DB (> 4 KiB test large-transfer threshold, < 128 KiB max_read_bytes).
+        service
+            .execute(
+                &space,
+                "main",
+                SqlRequest::Execute {
+                    schema: Some(vec!["CREATE TABLE t(b BLOB)".into()]),
+                    sql: "INSERT INTO t VALUES (zeroblob(20000))".into(),
+                    params: vec![],
+                },
+                None,
+                "tinycloud.sql/admin".into(),
+            )
+            .await
+            .unwrap();
+
+        // 1. Disk headroom refusal: free space below min_free_bytes + export_bytes.
+        free.store(1024 * 1024, Ordering::SeqCst);
+        let disk_err = service.export_file(&space, "main").await;
+        assert!(
+            matches!(disk_err, Err(SqlError::DiskHeadroom)),
+            "expected DiskHeadroom, got {disk_err:?}"
+        );
+        assert_eq!(service.durability.budget.reserved(), 0);
+        free.store(10 * 1024 * 1024, Ordering::SeqCst);
+
+        // 2. Large-transfer semaphore bound: when both slots are held, export times out busy.
+        let p1 = repo.large_transfers.clone().acquire_owned().await.unwrap();
+        let p2 = repo.large_transfers.clone().acquire_owned().await.unwrap();
+        let busy = service.export_file(&space, "main").await;
+        assert!(
+            matches!(busy, Err(SqlError::Busy(SqlBusyStage::ArtifactTransfer))),
+            "expected ArtifactTransfer busy when both slots held, got {busy:?}"
+        );
+        drop(p1);
+        drop(p2);
+
+        // 3. Streaming export holds permit + disk reservation until stream drops, then releases both.
+        let exported = service.export_file(&space, "main").await.unwrap();
+        let expected_len = exported.len();
+        assert!(expected_len >= 20_000);
+        assert_eq!(repo.large_transfers.available_permits(), 1);
+        assert!(service.durability.budget.reserved() > 0);
+        let mut reader = exported.into_async_reader().unwrap();
+        assert_eq!(repo.large_transfers.available_permits(), 1);
+        let mut streamed = Vec::new();
+        reader.read_to_end(&mut streamed).await.unwrap();
+        assert_eq!(streamed.len() as u64, expected_len);
+        assert!(streamed.starts_with(SQLITE_MAGIC));
+        drop(reader);
+        assert_eq!(repo.large_transfers.available_permits(), 2);
+        assert_eq!(service.durability.budget.reserved(), 0);
+
+        // 4. max_read_bytes refusal happens BEFORE hydration.
+        {
+            let mut guard = repo.state.lock().unwrap();
+            let (m, b) = guard.take().unwrap();
+            *guard = Some((
+                ArtifactMeta {
+                    size_bytes: 256 * 1024,
+                    checkpoint_size_bytes: 256 * 1024,
+                    ..m
+                },
+                b,
+            ));
+        }
+        service
+            .discard_local_state(&(space.to_string(), "main".into()))
+            .await
+            .unwrap();
+        let reads_before = repo.hydrate_reads.load(Ordering::SeqCst);
+        let too_large = service.export_file(&space, "main").await;
+        assert!(
+            matches!(too_large, Err(SqlError::DatabaseTooLargeToLoad)),
+            "expected DatabaseTooLargeToLoad, got {too_large:?}"
+        );
+        assert_eq!(
+            repo.hydrate_reads.load(Ordering::SeqCst),
+            reads_before,
+            "oversized export must fail before hydrating"
+        );
+    }
+
+    #[tokio::test]
+    async fn chunked_snapshot_reserves_and_releases_disk_headroom() {
+        let repo = Arc::new(MockChunkedArtifactRepo::new(
+            true,
+            64 * 1024,
+            512 * 1024,
+            1024 * 1024,
+        ));
+        let cache = TempDir::new().unwrap();
+        let space = test_space_id("tc2930-snapshot-disk");
+
+        let free = Arc::new(AtomicU64::new(10 * 1024 * 1024));
+        struct DynFree(Arc<AtomicU64>);
+        impl crate::sql::durability::FreeSpace for DynFree {
+            fn free_bytes(&self, _path: &Path) -> std::io::Result<u64> {
+                Ok(self.0.load(Ordering::SeqCst))
+            }
+        }
+        let durability = DurabilityPolicy {
+            min_free_bytes: 1024 * 1024,
+            free_space: Arc::new(DynFree(Arc::clone(&free))),
+            ..Default::default()
+        };
+        let service = SqlService::new(cache.path().to_string_lossy().into_owned(), 0, repo.clone())
+            .with_durability(durability);
+
+        service
+            .execute(
+                &space,
+                "main",
+                SqlRequest::Execute {
+                    schema: Some(vec!["CREATE TABLE t(b BLOB)".into()]),
+                    sql: "INSERT INTO t VALUES (zeroblob(40000))".into(),
+                    params: vec![],
+                },
+                None,
+                "tinycloud.sql/admin".into(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(service.durability.budget.reserved(), 0);
+
+        // Shrink free space so write itself fits (small row) but snapshot copy (~44 KiB) exceeds floor.
+        free.store(1024 * 1024 + 20_000, Ordering::SeqCst);
+        let refused = service
+            .execute(
+                &space,
+                "main",
+                SqlRequest::Execute {
+                    schema: None,
+                    sql: "INSERT INTO t VALUES (zeroblob(16))".into(),
+                    params: vec![],
+                },
+                None,
+                "tinycloud.sql/write".into(),
+            )
+            .await;
+        assert!(
+            matches!(refused, Err(SqlError::DiskHeadroom)),
+            "expected DiskHeadroom when snapshot temp file cannot fit, got {refused:?}"
+        );
+        assert_eq!(service.durability.budget.reserved(), 0);
+    }
+
+    #[tokio::test]
+    async fn postgres_chunked_writes_over_single_row_limit_and_legacy_conversion() {
+        let Some(fixture) = crate::test_support::PostgresTestSchema::new(
+            "postgres_chunked_writes_over_single_row_limit_and_legacy_conversion",
+        )
+        .await
+        else {
+            return;
+        };
+        // 1. Chunked DB grows past single-row max_write_bytes (1 MiB) and stays writable
+        //    through pipelined multi-chunk uploads up to chunked_artifact_max_bytes (4 MiB).
+        let repo = Arc::new(
+            SeaOrmDatabaseArtifactRepository::new(fixture.conn.clone())
+                .with_max_write_bytes(1024 * 1024)
+                .with_max_read_bytes(4 * 1024 * 1024)
+                .with_chunk_limits(Some(crate::database_artifacts::chunks::ChunkLimits {
+                    artifact_bytes: 4 * 1024 * 1024,
+                    account_bytes: 16 * 1024 * 1024,
+                })),
+        );
+        let cache = TempDir::new().unwrap();
+        let space = test_space_id("tc2930-pg-over-limit");
+        let service = SqlService::new(cache.path().to_string_lossy().into_owned(), 0, repo.clone());
+        service
+            .execute(
+                &space,
+                "main",
+                SqlRequest::Execute {
+                    schema: Some(vec![
+                        "CREATE TABLE big(id INTEGER PRIMARY KEY, v BLOB)".into()
+                    ]),
+                    sql: "INSERT INTO big VALUES (1, randomblob(1500000))".into(),
+                    params: vec![],
+                },
+                None,
+                "tinycloud.sql/admin".into(),
+            )
+            .await
+            .unwrap();
+        let meta = repo
+            .load_meta("sql", &space.to_string(), "main")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(meta.storage_mode, "checkpoint-parts-v1");
+        assert!(meta.checkpoint_size_bytes > 1024 * 1024);
+
+        // Second write after crossing 1 MiB single-row cap must succeed (not read-only).
+        service
+            .execute(
+                &space,
+                "main",
+                SqlRequest::Execute {
+                    schema: None,
+                    sql: "INSERT INTO big VALUES (2, randomblob(1600000))".into(),
+                    params: vec![],
+                },
+                None,
+                "tinycloud.sql/write".into(),
+            )
+            .await
+            .unwrap();
+        let exported = service.export_file(&space, "main").await.unwrap();
+        assert!(exported.len() > 3 * 1024 * 1024);
+        drop(exported);
+
+        // 2. Legacy >1 MiB DB converts to checkpoint-parts-v1 on first write when chunked is ON.
+        let legacy_repo = Arc::new(
+            SeaOrmDatabaseArtifactRepository::new(fixture.conn.clone())
+                .with_max_write_bytes(4 * 1024 * 1024)
+                .with_max_read_bytes(4 * 1024 * 1024),
+        );
+        let legacy_space = test_space_id("tc2930-pg-legacy");
+        let legacy_cache = TempDir::new().unwrap();
+        let legacy_service = SqlService::new(
+            legacy_cache.path().to_string_lossy().into_owned(),
+            0,
+            legacy_repo.clone(),
+        );
+        legacy_service
+            .execute(
+                &legacy_space,
+                "main",
+                SqlRequest::Execute {
+                    schema: Some(vec![
+                        "CREATE TABLE legacy(id INTEGER PRIMARY KEY, v BLOB)".into()
+                    ]),
+                    sql: "INSERT INTO legacy VALUES (1, randomblob(1300000))".into(),
+                    params: vec![],
+                },
+                None,
+                "tinycloud.sql/admin".into(),
+            )
+            .await
+            .unwrap();
+        let before = legacy_repo
+            .load_meta("sql", &legacy_space.to_string(), "main")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(before.storage_mode, "database-blob");
+        assert!(before.checkpoint_size_bytes > 1024 * 1024);
+
+        let converted_cache = TempDir::new().unwrap();
+        let converted_service = SqlService::new(
+            converted_cache.path().to_string_lossy().into_owned(),
+            0,
+            repo.clone(),
+        );
+        converted_service
+            .execute(
+                &legacy_space,
+                "main",
+                SqlRequest::Execute {
+                    schema: None,
+                    sql: "INSERT INTO legacy VALUES (2, randomblob(1024))".into(),
+                    params: vec![],
+                },
+                None,
+                "tinycloud.sql/write".into(),
+            )
+            .await
+            .unwrap();
+        let after = repo
+            .load_meta("sql", &legacy_space.to_string(), "main")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(after.storage_mode, "checkpoint-parts-v1");
     }
 }
 
