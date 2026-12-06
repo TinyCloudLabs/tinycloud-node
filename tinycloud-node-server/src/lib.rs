@@ -1213,6 +1213,7 @@ pub async fn app_with_control(
     )
     .with_key_wrap_v2(tinycloud_config.encryption_network.key_wrap_v2)
     .with_key_wrap_require_v2(tinycloud_config.encryption_network.key_wrap_require_v2)
+    .with_network_kem(tinycloud_config.encryption_network.network_kem_v3)
     .with_key_cap_per_network(
         tinycloud_config
             .encryption_network
