@@ -247,6 +247,8 @@ async fn trusted_host_members_are_excluded_but_other_members_are_dependencies() 
         threshold_t: 1,
         key_backend: "synthetic".into(),
         sealed_private_key: None,
+        public_kem_key: None,
+        sealed_kem_seed: None,
         created_at: "2026-01-01T00:00:00Z".into(),
         updated_at: "2026-01-01T00:00:00Z".into(),
     }

@@ -3336,3 +3336,311 @@ async fn postgres_path_starts_with_matches_directories_not_siblings() {
     };
     assert_path_starts_with_matches_directories(&fixture.connect(4).await).await;
 }
+
+// Key wrap v3 (hybrid X25519 + ML-KEM-768): the network ML-KEM half, its
+// descriptor field and v3 decrypt on both decrypt routes.
+
+/// A v3 seal to the network's two public keys, as a client makes it.
+fn seal_v3_to(
+    descriptor: &crate::encryption_network::types::NetworkDescriptor,
+    kem_public: &[u8],
+    symmetric: &[u8],
+    context: &KeyWrapContext<'_>,
+) -> Vec<u8> {
+    use super::backend::{wrap_v3_with_material, V3SealMaterial};
+    use rand::RngCore;
+    let (mut salt, mut nonce, mut message) = ([0u8; 32], [0u8; 12], [0u8; 32]);
+    rand::rngs::OsRng.fill_bytes(&mut salt);
+    rand::rngs::OsRng.fill_bytes(&mut nonce);
+    rand::rngs::OsRng.fill_bytes(&mut message);
+    let ephemeral = X25519StaticSecret::random_from_rng(rand::rngs::OsRng);
+    wrap_v3_with_material(
+        &descriptor.public_encryption_key,
+        kem_public,
+        symmetric,
+        context,
+        &V3SealMaterial {
+            ephemeral: &ephemeral,
+            salt: &salt,
+            nonce: &nonce,
+            kem_message: &message,
+        },
+    )
+    .unwrap()
+}
+
+#[tokio::test]
+async fn network_kem_is_off_by_default_and_only_new_networks_get_one() {
+    use crate::models::encryption_network;
+    let db = fresh_db().await;
+    let svc = make_service(db.clone());
+    create_network(&svc).await;
+    let net = network_id();
+    let plain = svc.get_network(&net).await.unwrap();
+    assert_eq!(plain.public_kem_key, None);
+    let json = serde_json::to_value(&plain).unwrap();
+    assert!(json.get("publicKemKey").is_none());
+    assert!(serde_json::to_value(WellKnownRecord::from(&plain))
+        .unwrap()
+        .get("publicKemKey")
+        .is_none());
+    let row = encryption_network::Entity::find_by_id(net.to_string())
+        .one(&db)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!((row.public_kem_key, row.sealed_kem_seed), (None, None));
+
+    // Turning the flag on gives no existing network a half.
+    let kem_svc = make_service(db.clone()).with_network_kem(true);
+    assert_eq!(
+        kem_svc.get_network(&net).await.unwrap().public_kem_key,
+        None
+    );
+    let created = kem_svc
+        .create_one_of_one_network(CreateNetworkRequest {
+            name: "hybrid".to_string(),
+            owner_did: owner_did(),
+            threshold: Threshold::one_of_one(),
+        })
+        .await
+        .unwrap();
+    let kem_public = created
+        .public_kem_key
+        .clone()
+        .expect("new network has a half");
+    assert_eq!(kem_public.len(), 1184);
+    let hybrid = NetworkId::new(owner_did(), "hybrid".to_string()).unwrap();
+    let read = kem_svc.get_network(&hybrid).await.unwrap();
+    assert_eq!(read.public_kem_key.as_deref(), Some(kem_public.as_slice()));
+    assert_eq!(read.alg, ALG_X25519_AES256GCM);
+    let json = serde_json::to_value(&read).unwrap();
+    assert_eq!(json["publicKemKey"], STANDARD.encode(&kem_public));
+    assert_eq!(
+        serde_json::to_value(WellKnownRecord::from(&read)).unwrap()["publicKemKey"],
+        STANDARD.encode(&kem_public)
+    );
+    let back: crate::encryption_network::types::NetworkDescriptor =
+        serde_json::from_value(json).unwrap();
+    assert_eq!(back.public_kem_key, Some(kem_public.clone()));
+    let row = encryption_network::Entity::find_by_id(hybrid.to_string())
+        .one(&db)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.public_kem_key, Some(kem_public));
+    let sealed = row.sealed_kem_seed.expect("sealed seed stored");
+    assert_eq!(sealed[0], 0x01);
+    // A re-create of the same network is a duplicate and changes nothing.
+    assert!(matches!(
+        kem_svc
+            .create_one_of_one_network(CreateNetworkRequest {
+                name: "hybrid".to_string(),
+                owner_did: owner_did(),
+                threshold: Threshold::one_of_one(),
+            })
+            .await,
+        Err(EncryptionServiceError::NetworkAlreadyExists)
+    ));
+}
+
+#[tokio::test]
+async fn kem_network_opens_v1_v2_and_v3_on_native_and_standalone_decrypt() {
+    use super::backend::{open_wrapped_key, wrap_to_public_key_with_context, KeyWrapPurpose};
+    use crate::encryption_network::types::ALG_X25519_MLKEM768_HKDF_AES256GCM;
+    for require_v2 in [false, true] {
+        for incoming in [KeyWrapVersion::V1, KeyWrapVersion::V2, KeyWrapVersion::V3] {
+            for native in [true, false] {
+                let svc = make_service(fresh_db().await)
+                    .with_network_kem(true)
+                    .with_key_wrap_require_v2(require_v2);
+                create_network(&svc).await;
+                let net = network_id();
+                let network = net.to_string();
+                let descriptor = svc.get_network(&net).await.unwrap();
+                let kem_public = descriptor.public_kem_key.clone().unwrap();
+                let empty = BTreeMap::new();
+                let context = KeyWrapContext {
+                    purpose: KeyWrapPurpose::NetworkKey,
+                    network_id: &network,
+                    key_path: "",
+                    key_version: 1,
+                    metadata: Some(&empty),
+                };
+                let mut ctx = make_client_request(&descriptor.public_encryption_key);
+                ctx.wrapped_key = if incoming == KeyWrapVersion::V3 {
+                    seal_v3_to(&descriptor, &kem_public, &ctx.symmetric, &context)
+                } else {
+                    wrap_to_public_key_with_context(
+                        &descriptor.public_encryption_key,
+                        &ctx.symmetric,
+                        &context,
+                        incoming,
+                    )
+                    .unwrap()
+                };
+                let (mut body, _) = build_body(&ctx, &net);
+                body.alg = incoming.alg().to_string();
+                if incoming == KeyWrapVersion::V3 {
+                    assert_eq!(body.alg, ALG_X25519_MLKEM768_HKDF_AES256GCM);
+                }
+                let body_value = serde_json::to_value(&body).unwrap();
+                let result = if native {
+                    let facts = serde_json::to_value(DecryptFacts {
+                        ty: DECRYPT_REQUEST_TYPE.into(),
+                        target_node: NODE_DID.into(),
+                        network_id: net.clone(),
+                        body_hash: canonical_hash(&body_value),
+                        encrypted_symmetric_key_hash: body.encrypted_symmetric_key_hash.clone(),
+                        receiver_public_key_hash: body.receiver_public_key_hash.clone(),
+                        alg: body.alg.clone(),
+                        key_version: 1,
+                        key_path: None,
+                    })
+                    .unwrap();
+                    let invocation = build_session_invocation_for(
+                        &network,
+                        DECRYPT_ACTION,
+                        vec![facts],
+                        NODE_DID,
+                    );
+                    let target = DecryptTarget::Root(net.clone());
+                    let preflight = svc
+                        .validate_authorized_decrypt_request(&target, &invocation, &body_value)
+                        .await;
+                    if require_v2 && incoming == KeyWrapVersion::V1 {
+                        assert!(preflight.is_err());
+                    } else {
+                        preflight.unwrap();
+                    }
+                    svc.decrypt_authorized(&target, &invocation, &body_value)
+                        .await
+                } else {
+                    let inv = build_invocation(&net, &body_value, &ctx, |inv| {
+                        inv.facts.alg = incoming.alg().into()
+                    });
+                    svc.decrypt(&net, &inv, &body_value).await
+                };
+                if require_v2 && incoming == KeyWrapVersion::V1 {
+                    assert!(
+                        matches!(result, Err(EncryptionServiceError::KeyUnwrapFailed(_))),
+                        "v1 under require_v2 (native {native})"
+                    );
+                    continue;
+                }
+                let response = result
+                    .unwrap_or_else(|err| panic!("{incoming:?} native {native}: {err}"))
+                    .response;
+                // Receiver responses stay v1 (the writer flag is off).
+                assert_eq!(response.alg, KeyWrapVersion::V1.alg());
+                let expected = KeyWrapContext {
+                    purpose: KeyWrapPurpose::ReceiverKey,
+                    ..context
+                };
+                assert_eq!(
+                    open_wrapped_key(
+                        &ctx.receiver_secret,
+                        &STANDARD.decode(response.wrapped_key).unwrap(),
+                        &expected
+                    )
+                    .unwrap(),
+                    ctx.symmetric
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn v3_is_refused_without_a_kem_half_for_named_keys_and_under_a_wrong_alg() {
+    use super::backend::{KemSeed, KeyWrapPurpose};
+    use crate::encryption_network::types::{
+        ALG_X25519_HKDF_AES256GCM, ALG_X25519_MLKEM768_HKDF_AES256GCM,
+    };
+    for case in [
+        "no-kem-native",
+        "no-kem-standalone",
+        "named",
+        "alg-v2",
+        "alg-v1",
+    ] {
+        let svc = make_service(fresh_db().await)
+            .with_network_kem(case != "no-kem-native" && case != "no-kem-standalone");
+        create_network(&svc).await;
+        let net = network_id();
+        let network = net.to_string();
+        let descriptor = svc.get_network(&net).await.unwrap();
+        // A network without a half: the client has no ML-KEM key of its
+        // own to use, so it seals to an unrelated one.
+        let kem_public = descriptor
+            .public_kem_key
+            .clone()
+            .unwrap_or_else(|| KemSeed::from_bytes([3u8; 64]).public_key());
+        let path = if case == "named" { "docs/alpha" } else { "" };
+        let public = if case == "named" {
+            svc.create_key(&key_loc(path), false)
+                .await
+                .unwrap()
+                .public_encryption_key
+        } else {
+            descriptor.public_encryption_key.clone()
+        };
+        let mut recipient = descriptor.clone();
+        recipient.public_encryption_key = public.clone();
+        let empty = BTreeMap::new();
+        let context = KeyWrapContext {
+            purpose: KeyWrapPurpose::NetworkKey,
+            network_id: &network,
+            key_path: path,
+            key_version: 1,
+            metadata: Some(&empty),
+        };
+        let mut ctx = make_client_request(&public);
+        ctx.wrapped_key = seal_v3_to(&recipient, &kem_public, &ctx.symmetric, &context);
+        let alg = match case {
+            "alg-v2" => ALG_X25519_HKDF_AES256GCM,
+            "alg-v1" => ALG_X25519_AES256GCM,
+            _ => ALG_X25519_MLKEM768_HKDF_AES256GCM,
+        };
+        let (mut body, _) = build_body(&ctx, &net);
+        body.alg = alg.to_string();
+        body.key_path = (!path.is_empty()).then(|| path.to_string());
+        let body_value = serde_json::to_value(&body).unwrap();
+        let result = if case == "no-kem-standalone" {
+            let inv = build_invocation(&net, &body_value, &ctx, |inv| inv.facts.alg = alg.into());
+            svc.decrypt(&net, &inv, &body_value).await
+        } else {
+            let facts = serde_json::to_value(DecryptFacts {
+                ty: DECRYPT_REQUEST_TYPE.into(),
+                target_node: NODE_DID.into(),
+                network_id: net.clone(),
+                body_hash: canonical_hash(&body_value),
+                encrypted_symmetric_key_hash: body.encrypted_symmetric_key_hash.clone(),
+                receiver_public_key_hash: body.receiver_public_key_hash.clone(),
+                alg: body.alg.clone(),
+                key_version: 1,
+                key_path: body.key_path.clone(),
+            })
+            .unwrap();
+            let (target, resource) = if case == "named" {
+                let urn = canonical_key_urn(&key_loc(path));
+                (DecryptTarget::from_resource(&urn).unwrap(), urn)
+            } else {
+                (DecryptTarget::Root(net.clone()), network.clone())
+            };
+            let invocation =
+                build_session_invocation_for(&resource, DECRYPT_ACTION, vec![facts], NODE_DID);
+            assert!(svc
+                .validate_authorized_decrypt_request(&target, &invocation, &body_value)
+                .await
+                .is_err());
+            svc.decrypt_authorized(&target, &invocation, &body_value)
+                .await
+        };
+        assert!(
+            matches!(result, Err(EncryptionServiceError::AlgKeyVersionMismatch)),
+            "{case}: {:?}",
+            result.map(|_| ())
+        );
+    }
+}

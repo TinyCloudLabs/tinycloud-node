@@ -97,6 +97,8 @@ async fn insert_half_created(db: &DatabaseConnection, svc: &EncryptionService) -
         threshold_t: Set(1),
         key_backend: Set(svc.backend.kind().as_str().to_string()),
         sealed_private_key: Set(Some(generated.sealed_private_key)),
+        public_kem_key: Set(None),
+        sealed_kem_seed: Set(None),
         created_at: Set("2026-01-01T00:00:00Z".to_string()),
         updated_at: Set("2026-01-01T00:00:00Z".to_string()),
     }
@@ -247,6 +249,8 @@ async fn concurrent_creates_and_repairs_on_postgres_leave_one_winner() {
                     threshold_t: Set(1),
                     key_backend: Set(services[0].backend.kind().as_str().to_string()),
                     sealed_private_key: Set(Some(generated.sealed_private_key)),
+                    public_kem_key: Set(None),
+                    sealed_kem_seed: Set(None),
                     created_at: Set("2026-01-01T00:00:00Z".to_string()),
                     updated_at: Set("2026-01-01T00:00:00Z".to_string()),
                 }
