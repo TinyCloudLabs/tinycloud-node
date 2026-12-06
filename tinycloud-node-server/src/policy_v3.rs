@@ -9904,6 +9904,36 @@ mod tests {
         Ok(())
     }
 
+    /// `dispatch()` with the request future built and boxed in a frame of its
+    /// own. In a debug build, every `.dispatch().await` written inline keeps
+    /// stack slots for the dispatch future in its caller's poll frame. Across
+    /// the dozens of requests in [`run_policy_v2_flow`], those slots made its
+    /// frame nearly half of the 2 MiB test-thread stack. Each `/invoke` runs on
+    /// top of that frame, so the deepest one overflowed it under `duckdb`.
+    trait BoxedDispatch<'c> {
+        fn boxed_dispatch(
+            self,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = rocket::local::asynchronous::LocalResponse<'c>>
+                    + 'c,
+            >,
+        >;
+    }
+
+    impl<'c> BoxedDispatch<'c> for rocket::local::asynchronous::LocalRequest<'c> {
+        fn boxed_dispatch(
+            self,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = rocket::local::asynchronous::LocalResponse<'c>>
+                    + 'c,
+            >,
+        > {
+            Box::pin(self.dispatch())
+        }
+    }
+
     async fn run_policy_v2_flow(policy_owner: PolicyOwner) -> anyhow::Result<()> {
         use k256::ecdsa::SigningKey;
         use sha3::Keccak256;
@@ -10463,7 +10493,7 @@ mod tests {
                 "Authorization",
                 sender_authorization,
             ))
-            .dispatch()
+            .boxed_dispatch()
             .await;
         let sender_status = sender_response.status();
         let sender_body = sender_response.into_string().await.unwrap_or_default();
@@ -10503,7 +10533,7 @@ mod tests {
                 ))
                 .encode()?,
             ))
-            .dispatch()
+            .boxed_dispatch()
             .await;
         let second_sender_status = second_sender_response.status();
         let second_sender_body = second_sender_response
@@ -10556,7 +10586,7 @@ mod tests {
             let response = client
                 .post("/delegate")
                 .header(rocket::http::Header::new("Authorization", authorization))
-                .dispatch()
+                .boxed_dispatch()
                 .await;
             let status = response.status();
             let body = response.into_string().await.unwrap_or_default();
@@ -10618,7 +10648,7 @@ mod tests {
                 "Authorization",
                 account_authorization,
             ))
-            .dispatch()
+            .boxed_dispatch()
             .await;
         let account_status = account_response.status();
         let account_body = account_response.into_string().await.unwrap_or_default();
@@ -10678,7 +10708,7 @@ mod tests {
             .header(rocket::http::Header::new("Authorization", seed.encode()?))
             .header(ContentType::Plain)
             .body("tc-470-real-content")
-            .dispatch()
+            .boxed_dispatch()
             .await;
         assert_eq!(seed_response.status(), Status::Ok);
 
@@ -10692,7 +10722,7 @@ mod tests {
                 })
                 .to_string(),
             )
-            .dispatch()
+            .boxed_dispatch()
             .await;
         assert_eq!(binding_response.status(), Status::Ok);
         let live_binding: Value = binding_response.into_json().await.unwrap();
@@ -10718,7 +10748,7 @@ mod tests {
                     .post("/policy/v3/policies")
                     .header(ContentType::JSON)
                     .body(registration.to_string())
-                    .dispatch(),
+                    .boxed_dispatch(),
             )
             .await;
             (
@@ -10851,7 +10881,7 @@ mod tests {
                 delivery_authorization.clone(),
             ))
             .body(serde_json::to_string(&delivery_request)?)
-            .dispatch()
+            .boxed_dispatch()
             .await;
         let delivery_status = delivery_response.status();
         let delivery_body = delivery_response.into_string().await.unwrap_or_default();
@@ -10891,7 +10921,7 @@ mod tests {
                 delivery_authorization.clone(),
             ))
             .body(serde_json::to_string(&delivery_request)?)
-            .dispatch()
+            .boxed_dispatch()
             .await;
         let delivery_retry_status = delivery_retry.status();
         let delivery_retry_body = delivery_retry.into_string().await.unwrap_or_default();
@@ -10941,7 +10971,7 @@ mod tests {
                 delivery_authorization,
             ))
             .body(serde_json::to_string(&rebound_request)?)
-            .dispatch()
+            .boxed_dispatch()
             .await;
         assert_eq!(rebound_response.status(), Status::Conflict);
 
@@ -11003,7 +11033,7 @@ mod tests {
                 domain_delivery.encode()?,
             ))
             .body(serde_json::to_string(&domain_request)?)
-            .dispatch()
+            .boxed_dispatch()
             .await;
         assert_eq!(domain_response.status(), Status::Forbidden);
 
@@ -11082,7 +11112,7 @@ mod tests {
                 })
                 .to_string(),
             )
-            .dispatch()
+            .boxed_dispatch()
             .await;
         assert_eq!(challenge_response.status(), Status::Ok);
         let challenge_value: Value = challenge_response.into_json().await.unwrap();
@@ -11126,7 +11156,7 @@ mod tests {
                 })
                 .to_string(),
             )
-            .dispatch()
+            .boxed_dispatch()
             .await;
         let mint_status = mint_response.status();
         let mint_body = mint_response.into_string().await.unwrap_or_default();
@@ -11185,7 +11215,7 @@ mod tests {
                 "Authorization",
                 child_authorization,
             ))
-            .dispatch()
+            .boxed_dispatch()
             .await;
         let child_status = child_response.status();
         let child_body = child_response.into_string().await.unwrap_or_default();
@@ -11224,7 +11254,7 @@ mod tests {
         let read_response = client
             .post("/invoke")
             .header(rocket::http::Header::new("Authorization", read.encode()?))
-            .dispatch()
+            .boxed_dispatch()
             .await;
         let read_status = read_response.status();
         let read_body = read_response.into_bytes().await.unwrap_or_default();
@@ -11258,7 +11288,7 @@ mod tests {
                     }]})
                     .to_string(),
                 )
-                .dispatch()
+                .boxed_dispatch()
         };
         let hooks_expiry = (OffsetDateTime::now_utc() + Duration::seconds(30)).unix_timestamp();
         let reader_hooks = make_invocation(
@@ -11313,7 +11343,7 @@ mod tests {
                 })
                 .to_string(),
             )
-            .dispatch()
+            .boxed_dispatch()
             .await;
         assert_eq!(v4_challenge_response.status(), Status::Ok);
         let v4_challenge: Value = v4_challenge_response.into_json().await.unwrap();
@@ -11356,7 +11386,7 @@ mod tests {
                 .post("/policy/v3/delegations")
                 .header(ContentType::JSON)
                 .body(explicit_null.to_string())
-                .dispatch()
+                .boxed_dispatch()
                 .await;
             assert_eq!(
                 rejected.status(),
@@ -11369,7 +11399,7 @@ mod tests {
             .post("/policy/v3/delegations")
             .header(ContentType::JSON)
             .body(v4_request.clone())
-            .dispatch()
+            .boxed_dispatch()
             .await;
         let v4_mint_status = v4_mint_response.status();
         let v4_mint_body = v4_mint_response.into_string().await.unwrap_or_default();
@@ -11429,7 +11459,7 @@ mod tests {
                 "Authorization",
                 v4_authorization.to_owned(),
             ))
-            .dispatch()
+            .boxed_dispatch()
             .await;
         let v4_delegate_status = v4_delegate_response.status();
         let v4_delegate_body = v4_delegate_response.into_string().await.unwrap_or_default();
@@ -11464,7 +11494,7 @@ mod tests {
                 "Authorization",
                 v4_read.encode()?,
             ))
-            .dispatch()
+            .boxed_dispatch()
             .await;
         let v4_read_status = v4_read_response.status();
         let v4_read_body = v4_read_response.into_bytes().await.unwrap_or_default();
@@ -11537,7 +11567,7 @@ mod tests {
                     "Authorization",
                     authorization.clone(),
                 ))
-                .dispatch()
+                .boxed_dispatch()
                 .await;
             let status = response.status();
             let body = response.into_string().await.unwrap_or_default();
@@ -11576,7 +11606,7 @@ mod tests {
                 "Authorization",
                 reader_b_invocation(30, "tc529-grandchild-read")?,
             ))
-            .dispatch()
+            .boxed_dispatch()
             .await;
         assert_eq!(grandchild_read.status(), Status::Ok);
         assert_eq!(
@@ -11600,7 +11630,7 @@ mod tests {
                 reader_b_invocation(30, "tc529-grandchild-signed-url")?,
             ))
             .body(signed_request.clone())
-            .dispatch()
+            .boxed_dispatch()
             .await;
         let signed_status = signed.status();
         let signed_body = signed.into_string().await.unwrap_or_default();
@@ -11609,7 +11639,7 @@ mod tests {
             .as_str()
             .unwrap()
             .to_owned();
-        let signed_read = client.get(signed_url).dispatch().await;
+        let signed_read = client.get(signed_url).boxed_dispatch().await;
         assert_eq!(signed_read.status(), Status::Ok);
         assert_eq!(
             signed_read.into_bytes().await.unwrap_or_default(),
@@ -11623,7 +11653,7 @@ mod tests {
                 reader_b_invocation(90, "tc529-grandchild-long-signed-url")?,
             ))
             .body(signed_request)
-            .dispatch()
+            .boxed_dispatch()
             .await;
         assert_eq!(long_signed.status(), Status::Forbidden);
         assert_eq!(
@@ -11651,7 +11681,7 @@ mod tests {
             .post("/policy/v3/delegations")
             .header(ContentType::JSON)
             .body(v4_request)
-            .dispatch()
+            .boxed_dispatch()
             .await;
         assert_eq!(replay.status(), Status::Unauthorized);
 
@@ -11685,7 +11715,7 @@ mod tests {
                     "Authorization",
                     revocation.encode()?,
                 ))
-                .dispatch()
+                .boxed_dispatch()
                 .await;
             let revoked_status = revoked.status();
             let revoked_body = revoked.into_string().await.unwrap_or_default();
@@ -11706,7 +11736,7 @@ mod tests {
                     })
                     .to_string(),
                 )
-                .dispatch()
+                .boxed_dispatch()
                 .await;
             assert_eq!(challenge_response.status(), Status::Ok);
             let fresh_challenge: Value = challenge_response.into_json().await.unwrap();
@@ -11745,7 +11775,7 @@ mod tests {
                     })
                     .to_string(),
                 )
-                .dispatch()
+                .boxed_dispatch()
                 .await;
             let refused_status = refused.status();
             let refused_body = refused.into_string().await.unwrap_or_default();
@@ -11793,7 +11823,7 @@ mod tests {
                 "Authorization",
                 generic_revoke.encode()?,
             ))
-            .dispatch()
+            .boxed_dispatch()
             .await;
         let revoke_status = revoke_response.status();
         let revoke_body = revoke_response.into_string().await.unwrap_or_default();
@@ -11824,7 +11854,7 @@ mod tests {
                 "Authorization",
                 post_revoke_read.encode()?,
             ))
-            .dispatch()
+            .boxed_dispatch()
             .await;
         assert_eq!(post_revoke_invoke.status(), Status::Forbidden);
 
@@ -11839,7 +11869,7 @@ mod tests {
                 })
                 .to_string(),
             )
-            .dispatch()
+            .boxed_dispatch()
             .await;
         assert_eq!(post_revoke_challenge.status(), Status::Forbidden);
 
@@ -11865,7 +11895,7 @@ mod tests {
                 post_revoke_delivery.encode()?,
             ))
             .body(serde_json::to_string(&delivery_request)?)
-            .dispatch()
+            .boxed_dispatch()
             .await;
         assert_eq!(post_revoke_delivery_response.status(), Status::Forbidden);
         Ok(())
