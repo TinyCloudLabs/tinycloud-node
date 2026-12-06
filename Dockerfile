@@ -52,8 +52,9 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     else \
         cargo build --release -p tinycloud-node; \
     fi && \
-    cp /app/target/release/tinycloud-node /app/tinycloud-node && \
-    ln -s /tinycloud-node /app/tinycloud
+    mkdir -p /app/runtime-bin && \
+    cp /app/target/release/tinycloud-node /app/runtime-bin/tinycloud-node && \
+    ln -s /tinycloud-node /app/runtime-bin/tinycloud
 RUN addgroup -g 1000 tinycloud && adduser -u 1000 -G tinycloud -s /bin/sh -D tinycloud
 RUN mkdir -p /scratch-tmp && chmod 1777 /scratch-tmp
 # Directory for the deletion ledger (`deletion_ledger_path`), owned by the
@@ -69,8 +70,10 @@ FROM ${RUNTIME_BASE} AS runtime
 COPY --from=builder /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
 COPY --from=builder /etc/passwd /etc/passwd
 COPY --from=builder /etc/group /etc/group
-COPY --from=builder --chown=tinycloud:tinycloud /app/tinycloud-node /tinycloud-node
-COPY --from=builder --chown=tinycloud:tinycloud /app/tinycloud /tinycloud
+# Copy the directory contents (not single files) so BuildKit preserves the
+# `tinycloud -> /tinycloud-node` compatibility symlink instead of
+# dereferencing it (a dangling link in the builder stage).
+COPY --from=builder --chown=tinycloud:tinycloud /app/runtime-bin/ /
 COPY --from=builder --chown=tinycloud:tinycloud /app/data ./data
 COPY --from=builder --chown=tinycloud:tinycloud /var/lib/tinycloud/ledger /var/lib/tinycloud/ledger
 COPY --from=builder --chown=tinycloud:tinycloud --chmod=0700 /var/lib/tinycloud/threshold /var/lib/tinycloud/threshold
