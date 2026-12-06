@@ -34,6 +34,34 @@ use super::{
 
 static NEXT_TEMP_RESERVATION_ID: AtomicU64 = AtomicU64::new(1);
 
+/// Per-space cap on SQL exports whose responses are still in flight.
+pub const DEFAULT_MAX_IN_FLIGHT_EXPORTS_PER_SPACE: usize = 2;
+
+/// A space's semaphore is kept only while its exports are active.
+type ExportSlots = Arc<std::sync::Mutex<HashMap<String, Weak<tokio::sync::Semaphore>>>>;
+
+struct ExportSlot {
+    slots: ExportSlots,
+    space: String,
+    permit: Option<tokio::sync::OwnedSemaphorePermit>,
+}
+
+impl Drop for ExportSlot {
+    fn drop(&mut self) {
+        let mut slots = self
+            .slots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        drop(self.permit.take());
+        if slots
+            .get(&self.space)
+            .is_some_and(|weak| weak.strong_count() == 0)
+        {
+            slots.remove(&self.space);
+        }
+    }
+}
+
 /// A durable SQLite export backed by a temporary file so large chunked exports
 /// stream straight off disk without buffering the full database in RAM
 /// (TC-2930 / TC-2917). Holds its [`DiskBudget`] reservation until the
@@ -42,6 +70,7 @@ pub struct SqlExportFile {
     file: tempfile::NamedTempFile,
     len: u64,
     _disk_reservation: Option<ReservationGuard>,
+    _export_slot: ExportSlot,
 }
 
 impl std::fmt::Debug for SqlExportFile {
@@ -75,16 +104,18 @@ impl SqlExportFile {
             reader: tokio::fs::File::from_std(std_file),
             _file: self.file,
             _disk_reservation: self._disk_reservation,
+            _export_slot: self._export_slot,
         })
     }
 }
 
-/// Async byte stream over a [`SqlExportFile`], keeping the backing temp file
-/// and disk reservation alive until the stream drops.
+/// Async byte stream over a [`SqlExportFile`], keeping its backing temp file,
+/// disk reservation and export slot alive until the stream drops.
 pub struct SqlExportStream {
     reader: tokio::fs::File,
     _file: tempfile::NamedTempFile,
     _disk_reservation: Option<ReservationGuard>,
+    _export_slot: ExportSlot,
 }
 
 impl tokio::io::AsyncRead for SqlExportStream {
@@ -378,6 +409,10 @@ pub struct SqlService {
     base_path: String,
     memory_threshold: u64,
     artifact_repository: Arc<dyn DatabaseArtifactRepository>,
+    /// Separate from PostgreSQL artifact-transfer slots. Weak entries are
+    /// removed when a space's last export body drops.
+    export_slots: ExportSlots,
+    max_in_flight_exports_per_space: usize,
     bounds: SqlWaitBounds,
     durability: DurabilityPolicy,
     ddl_policy: DdlPolicy,
@@ -417,6 +452,8 @@ impl SqlService {
             base_path,
             memory_threshold,
             artifact_repository,
+            export_slots: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            max_in_flight_exports_per_space: DEFAULT_MAX_IN_FLIGHT_EXPORTS_PER_SPACE,
             bounds: SqlWaitBounds::default(),
             durability: DurabilityPolicy::default(),
             ddl_policy: DdlPolicy::default(),
@@ -427,6 +464,42 @@ impl SqlService {
             store_gate: None,
             local: Arc::new(crate::sql::store::local::LocalFiles::default()),
         }
+    }
+
+    /// Set how many export responses one space may hold at once. Configure
+    /// before cloning the service so all requests share the same registry.
+    pub fn with_max_in_flight_exports_per_space(mut self, max: usize) -> Self {
+        self.max_in_flight_exports_per_space = max;
+        self.export_slots = Arc::new(std::sync::Mutex::new(HashMap::new()));
+        self
+    }
+
+    fn acquire_export_slot(&self, space: &SpaceId) -> Result<ExportSlot, SqlError> {
+        let key = space.to_string();
+        let permit = {
+            let mut slots = self
+                .export_slots
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let semaphore = match slots.get(&key).and_then(Weak::upgrade) {
+                Some(existing) => existing,
+                None => {
+                    let semaphore = Arc::new(tokio::sync::Semaphore::new(
+                        self.max_in_flight_exports_per_space,
+                    ));
+                    slots.insert(key.clone(), Arc::downgrade(&semaphore));
+                    semaphore
+                }
+            };
+            semaphore
+                .try_acquire_owned()
+                .map_err(|_| SqlError::ExportCapacityExceeded)?
+        };
+        Ok(ExportSlot {
+            slots: Arc::clone(&self.export_slots),
+            space: key,
+            permit: Some(permit),
+        })
     }
 
     /// The node's local durability policy (TC-1491): `synchronous`, the
@@ -911,15 +984,17 @@ impl SqlService {
     }
 
     /// Export a durable database to a temporary file without buffering the
-    /// whole SQLite image in RAM (TC-2930 / TC-2917). Enforces `max_read_bytes`
-    /// and reserves the temporary backup file in [`DiskBudget`]. Local disk
-    /// streaming does not consume a PostgreSQL large-transfer slot.
+    /// whole SQLite image in RAM (TC-2930 / TC-2917). Enforces `max_read_bytes`,
+    /// reserves the temporary backup file in [`DiskBudget`], and bounds the
+    /// number of responses holding files. Local disk streaming does not
+    /// consume a PostgreSQL large-transfer slot.
     pub async fn export_file(
         &self,
         space: &SpaceId,
         db_name: &str,
     ) -> Result<SqlExportFile, SqlError> {
         crate::request_telemetry::observe_space(space);
+        let export_slot = self.acquire_export_slot(space)?;
         let _operation_guard = self.acquire_operation(space, db_name).await?;
         let key = (space.to_string(), db_name.to_string());
         let max_read = self.artifact_repository.max_read_bytes();
@@ -944,6 +1019,7 @@ impl SqlService {
                 file,
                 len,
                 _disk_reservation: disk_reservation,
+                _export_slot: export_slot,
             });
         }
 
@@ -1007,6 +1083,7 @@ impl SqlService {
                     file,
                     len,
                     _disk_reservation: disk_reservation,
+                    _export_slot: export_slot,
                 });
             }
             other => other?,
@@ -1023,6 +1100,7 @@ impl SqlService {
             file,
             len,
             _disk_reservation: disk_reservation,
+            _export_slot: export_slot,
         })
     }
 
