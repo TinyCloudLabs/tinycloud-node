@@ -12,13 +12,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - *(encryption)* network ML-KEM-768 half and hybrid key wrap v3 unwrap, flag-off ([#796](https://github.com/TinyCloudLabs/tinycloud-node/pull/796))
-- *(sql)* large SQL writes can be chunked: fixes the checkpoint over-limit error for writes over 64 MiB, adds an export guard and pipelined chunk uploads; chunking stays behind the `chunked_artifacts` flag ([#815](https://github.com/TinyCloudLabs/tinycloud-node/pull/815))
 
 ### Fixed
 
 - *(cli)* rename binary from `tinycloud` to `tinycloud-node` ([#812](https://github.com/TinyCloudLabs/tinycloud-node/pull/812))
-- *(auth)* normalize UCAN identity handling; includes a one-time startup migration that recomputes delegation CID aliases ([#762](https://github.com/TinyCloudLabs/tinycloud-node/pull/762))
-- *(test)* retry the deferred residue sweep in a flaky core lib test, test only ([#816](https://github.com/TinyCloudLabs/tinycloud-node/pull/816))
 
 ## [1.26.33](https://github.com/TinyCloudLabs/tinycloud-node/compare/v0.0.1...v1.26.33) - 2026-12-06
 
