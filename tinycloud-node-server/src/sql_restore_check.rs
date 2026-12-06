@@ -73,8 +73,8 @@ pub async fn run(config: &Config, options: &RestoreCheckOptions) -> Result<RunRe
     let artifacts = SeaOrmDatabaseArtifactRepository::new(conn.clone())
         .with_max_read_bytes(sql.max_artifact_read_bytes.as_u64())
         .with_chunk_limits(sql.chunked_artifacts.then_some(ChunkLimits {
-            artifact_bytes: sql.chunked_artifact_max_bytes.as_u64(),
-            account_bytes: sql.chunked_account_max_bytes.as_u64(),
+            artifact_bytes: sql.chunked_artifact_max_bytes,
+            account_bytes: sql.chunked_account_max_bytes,
         }));
     let run_dir = scratch_run_dir(&options.scratch_dir)?;
     let metrics = Arc::new(PrometheusRestoreMetrics::new()?);
