@@ -57,6 +57,8 @@ pub struct Config {
     #[serde(default)]
     pub retention: RetentionConfig,
     #[serde(default)]
+    pub kv_erasure: KvErasureConfig,
+    #[serde(default)]
     pub epoch_head_backfill: EpochHeadBackfillConfig,
     #[serde(default)]
     pub sql_store: SqlStoreConfig,
@@ -1333,6 +1335,42 @@ impl HooksConfig {
             return Err("hooks.webhook_max_attempts must not exceed 10");
         }
         Ok(())
+    }
+}
+
+/// `[kv_erasure] mode`, also `TINYCLOUD_KV_ERASURE_MODE`. No mode in
+/// this binary may release history or remove bytes.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, Hash, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum KvErasureMode {
+    #[default]
+    Off,
+    DryRun,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Hash, PartialEq, Eq, Default)]
+pub struct KvErasureConfig {
+    #[serde(default)]
+    pub mode: KvErasureMode,
+}
+
+#[cfg(test)]
+mod kv_erasure_config_tests {
+    use super::*;
+
+    #[test]
+    fn default_is_off_and_enforce_is_refused() {
+        assert_eq!(KvErasureConfig::default().mode, KvErasureMode::Off);
+        assert_eq!(
+            serde_json::from_str::<KvErasureConfig>(r#"{"mode":"dry_run"}"#)
+                .unwrap()
+                .mode,
+            KvErasureMode::DryRun
+        );
+        let error = serde_json::from_str::<KvErasureConfig>(r#"{"mode":"enforce"}"#)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("enforce"), "{error}");
     }
 }
 

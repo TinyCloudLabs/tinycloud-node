@@ -10555,6 +10555,58 @@ mod test {
         .unwrap();
     }
 
+    #[tokio::test]
+    async fn internal_delete_records_unknown_tier_while_erasure_is_off() {
+        use futures::io::AsyncWriteExt;
+        use sea_orm::ActiveValue::Set;
+        let db = get_db().await.unwrap();
+        let space = test_space_id("erasure-delete-off");
+        space::ActiveModel {
+            id: Set(SpaceIdWrap(space.clone())),
+        }
+        .insert(&db.conn)
+        .await
+        .unwrap();
+        let path: Path = "xyz.tinycloud.tinychat/connectors/fireflies/snapshot/one"
+            .parse()
+            .unwrap();
+        let mut stage = HashBuffer::new(Vec::new());
+        stage.write_all(b"retained while off").await.unwrap();
+        let value = db
+            .invoke_internal_meeting_snapshot_put::<crate::storage::memory::MemoryStaging>(
+                space.clone(),
+                path.clone(),
+                Metadata(Default::default()),
+                stage,
+                None,
+            )
+            .await
+            .unwrap();
+        db.invoke_internal_meeting_snapshot_delete::<crate::storage::memory::MemoryStaging>(
+            space.clone(),
+            path,
+        )
+        .await
+        .unwrap();
+        let row = db.conn.query_one(Statement::from_sql_and_values(
+            DatabaseBackend::Sqlite,
+            "SELECT tier, tier_source, tier_reason, \
+             CAST(strftime('%s',deadline_at) AS INTEGER)-CAST(strftime('%s',accepted_at) AS INTEGER) AS window, \
+             CAST(strftime('%s',deadline_at) AS INTEGER)-CAST(strftime('%s',due_at) AS INTEGER) AS margin \
+             FROM kv_erasure WHERE space=?",
+            [space.to_string().into()],
+        )).await.unwrap().unwrap();
+        assert_eq!(row.try_get::<String>("", "tier").unwrap(), "unknown");
+        assert_eq!(row.try_get::<String>("", "tier_source").unwrap(), "none");
+        assert_eq!(
+            row.try_get::<String>("", "tier_reason").unwrap(),
+            "no_entry"
+        );
+        assert_eq!(row.try_get::<i64>("", "window").unwrap(), 7 * 86400);
+        assert_eq!(row.try_get::<i64>("", "margin").unwrap(), 86400);
+        assert!(db.storage.contains(&space, &value, 0).await.unwrap());
+    }
+
     #[test]
     fn kv_preconditions_require_the_expected_object_state() {
         let current = crate::hash::hash(b"current");

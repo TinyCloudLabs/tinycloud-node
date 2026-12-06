@@ -776,6 +776,15 @@ pub async fn app(config: &Figment) -> Result<Rocket<Build>> {
 pub fn resolve_runtime_config(tinycloud_config: &Config) -> Result<Config> {
     let mut resolved = tinycloud_config.clone();
     resolved.hooks.validate().map_err(anyhow::Error::msg)?;
+    if let Ok(mode) = std::env::var("TINYCLOUD_KV_ERASURE_MODE") {
+        resolved.kv_erasure.mode = match mode.as_str() {
+            "off" => config::KvErasureMode::Off,
+            "dry_run" => config::KvErasureMode::DryRun,
+            _ => anyhow::bail!(
+                "kv_erasure.mode={mode} is unavailable: this binary supports only off and dry_run; enforce cannot erase data"
+            ),
+        };
+    }
     resolved.database.validate().map_err(anyhow::Error::msg)?;
     resolved
         .storage
@@ -821,6 +830,11 @@ pub fn resolve_runtime_config(tinycloud_config: &Config) -> Result<Config> {
             "storage.duckdb.min_free_bytes must be at least storage.sql.chunked_artifact_max_bytes when chunked artifacts are enabled"
         );
     }
+    anyhow::ensure!(
+        resolved.kv_erasure.mode != config::KvErasureMode::DryRun
+            || !resolved.storage.database().starts_with("mysql"),
+        "kv_erasure dry_run excludes MySQL"
+    );
 
     resolved
         .storage
@@ -1560,6 +1574,9 @@ pub async fn app_with_control(
     spawn_webhook_dispatcher(webhook_dispatcher);
 
     let orphan_conn = seed_conn.clone();
+    let erasure_mode = tinycloud_config.kv_erasure.mode;
+    let erasure_conn = seed_conn.clone();
+    let erasure_store = orphan_store.clone();
 
     // TC-326: capture handles for the telemetry DB sampler before `tinycloud`
     // is moved into Rocket-managed state below.
@@ -1699,6 +1716,55 @@ pub async fn app_with_control(
                 })
             },
         ))
+        .attach(AdHoc::on_liftoff("kv-erasure-dry-run", move |rocket| {
+            let conn = erasure_conn.clone();
+            let store = erasure_store.clone();
+            let shutdown = rocket.shutdown();
+            Box::pin(async move {
+                if erasure_mode == config::KvErasureMode::DryRun {
+                    tokio::spawn(async move {
+                        let mut interval = tokio::time::interval(Duration::from_secs(60));
+                        tokio::pin!(shutdown);
+                        loop {
+                            tokio::select! {
+                                _ = interval.tick() => {
+                                    match tinycloud_core::kv_erasure::dry_run(&conn, &store).await {
+                                        Ok(counts) => ::tracing::info!(
+                                            target: "tinycloud::kv_erasure",
+                                            rows_due = counts.rows_due,
+                                            kv_write_rows = counts.writes,
+                                            blobs = counts.blobs,
+                                            bytes = counts.bytes,
+                                            kept_live = counts.kept_live,
+                                            kept_history = counts.kept_history,
+                                            tier_free = counts.tier_free,
+                                            tier_paid = counts.tier_paid,
+                                            tier_unknown = counts.tier_unknown,
+                                            "kv erasure dry-run counts"
+                                        ),
+                                        Err(_) => ::tracing::info!(
+                                            target: "tinycloud::kv_erasure",
+                                            status = "unavailable",
+                                            rows_due = 0,
+                                            kv_write_rows = 0,
+                                            blobs = 0,
+                                            bytes = 0,
+                                            kept_live = 0,
+                                            kept_history = 0,
+                                            tier_free = 0,
+                                            tier_paid = 0,
+                                            tier_unknown = 0,
+                                            "kv erasure dry-run counts unavailable"
+                                        ),
+                                    }
+                                }
+                                _ = &mut shutdown => break,
+                            }
+                        }
+                    });
+                }
+            })
+        }))
         .attach(AdHoc::on_liftoff("kv-orphan-cleanup", move |rocket| {
             let conn = orphan_conn.clone();
             let store = orphan_store.clone();

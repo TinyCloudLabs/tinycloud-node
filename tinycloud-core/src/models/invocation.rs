@@ -14,7 +14,7 @@ use crate::{hash::Hash, types::Ability};
 use sea_orm::{
     entity::prelude::*,
     sea_query::{Alias, Expr, OnConflict},
-    Condition, ConnectionTrait, DatabaseBackend, QueryFilter, QueryOrder,
+    Condition, ConnectionTrait, DatabaseBackend, QueryFilter, QueryOrder, Statement,
 };
 use serde::Serialize;
 use std::collections::HashMap;
@@ -1120,6 +1120,42 @@ async fn save<C: ConnectionTrait>(
                 }))
                 .exec(db)
                 .await?;
+                // The DB clock, not the signed invocation time, starts the
+                // seven-day unknown-tier window. No billing read occurs here.
+                if db.get_database_backend() != DatabaseBackend::MySql {
+                    let backend = db.get_database_backend();
+                    let (p, deadline, due) = if backend == DatabaseBackend::Postgres {
+                        (
+                            "$1,$2,$3,$4,$5,$6",
+                            "CURRENT_TIMESTAMP + INTERVAL '7 days'",
+                            "CURRENT_TIMESTAMP + INTERVAL '6 days'",
+                        )
+                    } else {
+                        (
+                            "?,?,?,?,?,?",
+                            "datetime('now','+7 days')",
+                            "datetime('now','+6 days')",
+                        )
+                    };
+                    db.execute(Statement::from_sql_and_values(
+                        backend,
+                        format!(
+                            "INSERT INTO kv_erasure
+                             (space, delete_invocation, key, delete_seq, delete_epoch, delete_epoch_seq,
+                              accepted_at, tier, tier_source, tier_reason, deadline_at, due_at)
+                             VALUES ({p}, CURRENT_TIMESTAMP, 'unknown', 'none', 'no_entry', {deadline}, {due})"
+                        ),
+                        [
+                            space.to_string().into(),
+                            Vec::<u8>::from(hash).into(),
+                            key.as_str().to_owned().into(),
+                            (*seq).into(),
+                            Vec::<u8>::from(*epoch).into(),
+                            (*epoch_seq).into(),
+                        ],
+                    ))
+                    .await?;
+                }
                 // TC-732: the tombstone records the delete's own position, so
                 // `current_kv.(seq, epoch, epoch_seq)` stays the position of
                 // the key's last visible change and the change feed delivers

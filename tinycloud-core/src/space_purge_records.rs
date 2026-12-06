@@ -1128,6 +1128,7 @@ pub(crate) async fn complete_space(
     for sql in [
         "DELETE FROM current_kv WHERE space=$1",
         "DELETE FROM kv_delete WHERE space=$1",
+        "DELETE FROM kv_erasure WHERE space=$1",
         "DELETE FROM kv_write WHERE space=$1",
         "DELETE FROM event_order WHERE space=$1",
         "DELETE FROM epoch_order WHERE space=$1",

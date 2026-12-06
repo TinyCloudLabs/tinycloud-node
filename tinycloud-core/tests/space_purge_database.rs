@@ -879,3 +879,55 @@ async fn postgres_network_only_retired_owner_is_erasable() {
         .await
         .unwrap();
 }
+
+#[tokio::test]
+async fn postgres_space_purge_removes_accepted_delete_rows() {
+    let Ok(url) = std::env::var("TINYCLOUD_TEST_POSTGRES_URL") else {
+        return;
+    };
+    let admin = Database::connect(&url).await.unwrap();
+    let schema = format!("purge_kv_erasure_{}", uuid::Uuid::new_v4().simple());
+    admin
+        .execute_unprepared(&format!("CREATE SCHEMA {schema}"))
+        .await
+        .unwrap();
+    let mut options = ConnectOptions::new(url);
+    options.set_schema_search_path(schema.clone());
+    let db = Database::connect(options).await.unwrap();
+    Migrator::up(&db, None).await.unwrap();
+    let keys = LedgerKeys::new(
+        "test".into(),
+        BTreeMap::from([("test".into(), vec![7; 32])]),
+    )
+    .unwrap();
+    for (space, marker) in [(TARGET, 1u8), (KEPT, 2u8)] {
+        exec(&db, "INSERT INTO space(id) VALUES($1)", vec![space.into()]).await;
+        exec(&db,
+            "INSERT INTO kv_erasure (space,delete_invocation,key,delete_seq,delete_epoch,delete_epoch_seq,tier,tier_source,tier_reason,deadline_at,due_at) VALUES($1,$2,'test',1,$2,1,'unknown','none','no_entry',now()+interval '7 days',now()+interval '6 days')",
+            vec![space.into(), vec![marker; 34].into()],
+        ).await;
+    }
+    assert_eq!(
+        int(&db, "SELECT count(*) AS n FROM kv_erasure", vec![]).await,
+        2
+    );
+    purge(&db, &keys, TARGET).await;
+    assert_eq!(
+        int(&db, "SELECT count(*) AS n FROM kv_erasure", vec![]).await,
+        1
+    );
+    assert_eq!(
+        int(
+            &db,
+            "SELECT count(*) AS n FROM kv_erasure WHERE space=$1",
+            vec![KEPT.into()]
+        )
+        .await,
+        1
+    );
+    db.close().await.unwrap();
+    admin
+        .execute_unprepared(&format!("DROP SCHEMA {schema} CASCADE"))
+        .await
+        .unwrap();
+}

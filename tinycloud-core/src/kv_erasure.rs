@@ -1,0 +1,291 @@
+//! Read-only, rollback-only estimates of due delete erasure. No release or fence API.
+use std::collections::HashSet;
+
+use sea_orm::{ConnectionTrait, DbBackend, DbErr, Statement, TransactionTrait};
+use tinycloud_auth::resource::SpaceId;
+
+use crate::{hash::Hash, storage::ImmutableReadStore};
+
+const PAGE: usize = 64;
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct DryRunCounts {
+    pub rows_due: u64,
+    pub writes: u64,
+    pub blobs: u64,
+    pub bytes: u64,
+    pub kept_live: u64,
+    pub kept_history: u64,
+    pub tier_free: u64,
+    pub tier_paid: u64,
+    pub tier_unknown: u64,
+}
+
+/// Count one bounded page under the same row claims a future worker would use.
+/// The transaction is always rolled back; the only storage operation is a stat.
+pub async fn dry_run<C, S>(conn: &C, store: &S) -> Result<DryRunCounts, DbErr>
+where
+    C: ConnectionTrait + TransactionTrait,
+    S: ImmutableReadStore,
+{
+    let backend = conn.get_database_backend();
+    if backend == DbBackend::MySql {
+        return Err(DbErr::Custom("kv_erasure dry_run excludes MySQL".into()));
+    }
+    let tx = conn.begin().await?;
+    let counts = async {
+        if backend == DbBackend::Sqlite {
+            // Acquire the SQLite writer lock before the ordered page. Rolled back.
+            tx.execute(Statement::from_string(
+                backend,
+                format!("UPDATE kv_erasure SET attempts=attempts WHERE rowid IN (SELECT rowid FROM kv_erasure WHERE released_at IS NULL AND due_at <= CURRENT_TIMESTAMP ORDER BY due_at LIMIT {PAGE})"),
+            ))
+            .await?;
+        }
+        let claim = if backend == DbBackend::Postgres {
+            format!("SELECT space, delete_invocation, key, tier FROM kv_erasure WHERE released_at IS NULL AND due_at <= CURRENT_TIMESTAMP ORDER BY due_at LIMIT {PAGE} FOR UPDATE SKIP LOCKED")
+        } else {
+            format!("SELECT space, delete_invocation, key, tier FROM kv_erasure WHERE released_at IS NULL AND due_at <= CURRENT_TIMESTAMP ORDER BY due_at LIMIT {PAGE}")
+        };
+        let due = tx.query_all(Statement::from_string(backend, claim)).await?;
+        let mut counts = DryRunCounts { rows_due: due.len() as u64, ..Default::default() };
+        let mut released = HashSet::new();
+        let mut blobs = HashSet::new();
+        for row in due {
+            let space: String = row.try_get("", "space")?;
+            let invocation: Hash = row.try_get("", "delete_invocation")?;
+            let key: String = row.try_get("", "key")?;
+            let tier: String = row.try_get("", "tier")?;
+            match tier.as_str() {
+                "free" => counts.tier_free += 1,
+                "paid" => counts.tier_paid += 1,
+                "unknown" => counts.tier_unknown += 1,
+                _ => return Err(DbErr::Custom("invalid kv erasure tier".into())),
+            }
+            let sql = if backend == DbBackend::Postgres {
+                "SELECT w.invocation, w.value, w.generation FROM kv_write w JOIN kv_erasure e ON e.space=w.space AND e.key=w.key WHERE e.space=$1 AND e.delete_invocation=$2 AND e.key=$3 AND w.released_at IS NULL AND (w.seq,w.epoch,w.epoch_seq) <= (e.delete_seq,e.delete_epoch,e.delete_epoch_seq)"
+            } else {
+                "SELECT w.invocation, w.value, w.generation FROM kv_write w JOIN kv_erasure e ON e.space=w.space AND e.key=w.key WHERE e.space=? AND e.delete_invocation=? AND e.key=? AND w.released_at IS NULL AND (w.seq,w.epoch,w.epoch_seq) <= (e.delete_seq,e.delete_epoch,e.delete_epoch_seq)"
+            };
+            for write in tx.query_all(Statement::from_sql_and_values(backend, sql, [space.clone().into(), invocation.into(), key.clone().into()])).await? {
+                let written_by: Hash = write.try_get("", "invocation")?;
+                let value: Hash = write.try_get("", "value")?;
+                let generation: i64 = write.try_get("", "generation")?;
+                if released.insert((space.clone(), key.clone(), written_by)) {
+                    counts.writes += 1;
+                }
+                blobs.insert((space.clone(), value, generation));
+            }
+        }
+        for (space, value, generation) in blobs {
+            let live_sql = if backend == DbBackend::Postgres {
+                "SELECT COUNT(*) AS n FROM current_kv WHERE space=$1 AND value=$2 AND generation=$3 AND deleted=false"
+            } else {
+                "SELECT COUNT(*) AS n FROM current_kv WHERE space=? AND value=? AND generation=? AND deleted=false"
+            };
+            let values = [space.clone().into(), value.into(), generation.into()];
+            let live = tx.query_one(Statement::from_sql_and_values(backend, live_sql, values)).await?.ok_or_else(|| DbErr::Custom("kv live count missing".into()))?;
+            if live.try_get::<i64>("", "n")? > 0 {
+                counts.kept_live += 1;
+                continue;
+            }
+            let history_sql = if backend == DbBackend::Postgres {
+                "SELECT key, invocation FROM kv_write WHERE space=$1 AND value=$2 AND generation=$3 AND released_at IS NULL"
+            } else {
+                "SELECT key, invocation FROM kv_write WHERE space=? AND value=? AND generation=? AND released_at IS NULL"
+            };
+            let values = [space.clone().into(), value.into(), generation.into()];
+            let history = tx.query_all(Statement::from_sql_and_values(backend, history_sql, values)).await?;
+            let mut held_by_history = false;
+            for row in history {
+                let key: String = row.try_get("", "key")?;
+                let invocation: Hash = row.try_get("", "invocation")?;
+                if !released.contains(&(space.clone(), key, invocation)) {
+                    held_by_history = true;
+                    break;
+                }
+            }
+            if held_by_history {
+                counts.kept_history += 1;
+                continue;
+            }
+            let space_id = space.parse::<SpaceId>().map_err(|_| DbErr::Custom("invalid kv erasure space".into()))?;
+            let content = store
+                .read(&space_id, &value, generation)
+                .await
+                .map_err(|_| DbErr::Custom("kv erasure stat unavailable".into()))?;
+            if let Some(content) = content {
+                counts.blobs += 1;
+                counts.bytes += content.len();
+            }
+        }
+        Ok(counts)
+    }.await;
+    tx.rollback().await?;
+    counts
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hash::hash;
+    use crate::migrations::Migrator;
+    use crate::storage::{
+        memory::MemoryStore, HashBuffer, ImmutableReadStore, ImmutableWriteStore,
+    };
+    use futures::io::AsyncWriteExt;
+    use sea_orm::{ActiveValue::Set, ConnectOptions, Database, EntityTrait};
+    use sea_orm_migration::MigratorTrait;
+    use tinycloud_auth::{resolver::DID_METHODS, ssi::jwk::JWK};
+
+    async fn assert_dry_run_counts(db: &sea_orm::DatabaseConnection) {
+        let backend = db.get_database_backend();
+        let did = DID_METHODS
+            .generate(&JWK::generate_ed25519().unwrap(), "key")
+            .unwrap();
+        let space = SpaceId::new(did, "files".parse().unwrap()).unwrap();
+        let store = MemoryStore::default();
+        let mut staged = HashBuffer::new(Vec::new());
+        staged.write_all(b"actual stored bytes").await.unwrap();
+        let value = store.persist(&space, staged, 0).await.unwrap();
+        let invocation = hash(b"delete");
+        let epoch = hash(b"epoch");
+        let w = hash(b"write");
+        if backend == DbBackend::Postgres {
+            use crate::models::{
+                actor, epoch as epoch_model, invocation as invocation_model, space as space_model,
+            };
+            use crate::relationships::event_order;
+            use crate::types::SpaceIdWrap;
+            let actor_id = "did:key:erasure-test".to_owned();
+            actor::Entity::insert(actor::ActiveModel {
+                id: Set(actor_id.clone()),
+            })
+            .exec(db)
+            .await
+            .unwrap();
+            space_model::Entity::insert(space_model::ActiveModel {
+                id: Set(SpaceIdWrap(space.clone())),
+            })
+            .exec(db)
+            .await
+            .unwrap();
+            invocation_model::Entity::insert(invocation_model::ActiveModel {
+                id: Set(w),
+                invoker: Set(actor_id),
+                issued_at: Set(time::OffsetDateTime::now_utc()),
+                facts: Set(None),
+                serialization: Set(vec![1]),
+                serialization_format: Default::default(),
+            })
+            .exec(db)
+            .await
+            .unwrap();
+            epoch_model::Entity::insert(epoch_model::ActiveModel {
+                seq: Set(1),
+                id: Set(epoch),
+                space: Set(SpaceIdWrap(space.clone())),
+            })
+            .exec(db)
+            .await
+            .unwrap();
+            event_order::Entity::insert(event_order::ActiveModel {
+                seq: Set(1),
+                epoch: Set(epoch),
+                epoch_seq: Set(1),
+                event: Set(w),
+                space: Set(SpaceIdWrap(space.clone())),
+            })
+            .exec(db)
+            .await
+            .unwrap();
+        }
+        let query = if backend == DbBackend::Postgres {
+            "INSERT INTO kv_write (space,key,invocation,seq,epoch,epoch_seq,value,metadata,generation,size) VALUES ($1,'key',$2,1,$3,1,$4,'{}',0,NULL)"
+        } else {
+            "INSERT INTO kv_write (space,key,invocation,seq,epoch,epoch_seq,value,metadata,generation,size) VALUES (?,'key',?,1,?,1,?,'{}',0,NULL)"
+        };
+        db.execute(Statement::from_sql_and_values(
+            backend,
+            query,
+            [
+                space.to_string().into(),
+                w.into(),
+                epoch.into(),
+                value.into(),
+            ],
+        ))
+        .await
+        .unwrap();
+        let query = if backend == DbBackend::Postgres {
+            "INSERT INTO kv_erasure (space,delete_invocation,key,delete_seq,delete_epoch,delete_epoch_seq,tier,tier_source,tier_reason,deadline_at,due_at) VALUES ($1,$2,'key',2,$3,2,'unknown','none','no_entry',CURRENT_TIMESTAMP + INTERVAL '7 days',CURRENT_TIMESTAMP - INTERVAL '1 day')"
+        } else {
+            "INSERT INTO kv_erasure (space,delete_invocation,key,delete_seq,delete_epoch,delete_epoch_seq,tier,tier_source,tier_reason,deadline_at,due_at) VALUES (?,?,'key',2,?,2,'unknown','none','no_entry',datetime('now','+7 days'),datetime('now','-1 day'))"
+        };
+        db.execute(Statement::from_sql_and_values(
+            backend,
+            query,
+            [space.to_string().into(), invocation.into(), epoch.into()],
+        ))
+        .await
+        .unwrap();
+        let result = dry_run(db, &store).await.unwrap();
+        assert_eq!(
+            result,
+            DryRunCounts {
+                rows_due: 1,
+                writes: 1,
+                blobs: 1,
+                bytes: 19,
+                tier_unknown: 1,
+                ..Default::default()
+            }
+        );
+        let row = db
+            .query_one(Statement::from_string(
+                backend,
+                "SELECT COUNT(*) AS n FROM kv_write WHERE released_at IS NOT NULL",
+            ))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.try_get::<i64>("", "n").unwrap(), 0);
+        let row = db
+            .query_one(Statement::from_string(
+                backend,
+                "SELECT COUNT(*) AS n FROM kv_orphan_candidate WHERE deleting_at IS NOT NULL",
+            ))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.try_get::<i64>("", "n").unwrap(), 0);
+        assert!(store.contains(&space, &value, 0).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn sqlite_dry_run_counts_stored_bytes_without_releasing() {
+        let db = Database::connect(ConnectOptions::new("sqlite::memory:".to_owned()))
+            .await
+            .unwrap();
+        Migrator::up(&db, None).await.unwrap();
+        db.execute(Statement::from_string(
+            DbBackend::Sqlite,
+            "PRAGMA foreign_keys=OFF",
+        ))
+        .await
+        .unwrap();
+        assert_dry_run_counts(&db).await;
+    }
+
+    #[tokio::test]
+    async fn postgres_dry_run_counts_stored_bytes_without_releasing() {
+        let Some(fixture) = crate::test_support::PostgresTestSchema::new(
+            "postgres_dry_run_counts_stored_bytes_without_releasing",
+        )
+        .await
+        else {
+            return;
+        };
+        assert_dry_run_counts(&fixture.conn).await;
+    }
+}
