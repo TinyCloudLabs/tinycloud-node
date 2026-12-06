@@ -989,7 +989,11 @@ dispatch. For `m20261204_000000_encryption_network_kem` (1.26.34, two nullable
    fails before any deployment if the count is not `0` or the row is still
    present.
 
-If you abandon the rollback and the newer node restarts, its migration is
+Run the `DELETE` immediately before the dispatch. If the newer node restarts in
+between, its migration records the row again and the older image then crash-loops
+at boot with a missing-migration error. That is an outage, not data loss: delete
+the row again if the older node fails to boot. If
+you abandon the rollback and the newer node restarts, its migration is
 re-runnable: it finds the columns, does nothing to them and records the row
 again.
 
