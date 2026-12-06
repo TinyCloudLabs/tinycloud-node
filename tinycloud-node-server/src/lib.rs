@@ -804,13 +804,11 @@ pub fn resolve_runtime_config(tinycloud_config: &Config) -> Result<Config> {
             resolved.storage.database().starts_with("postgres"),
             "chunked artifacts require PostgreSQL"
         );
-        let artifact_cap = resolved.storage.sql.chunked_artifact_max_bytes.as_u64();
-        let account_cap = resolved.storage.sql.chunked_account_max_bytes.as_u64();
         anyhow::ensure!(
-            artifact_cap > 0
-                && account_cap > 0
-                && artifact_cap <= i64::MAX as u64
-                && account_cap <= i64::MAX as u64,
+            resolved.storage.sql.chunked_artifact_max_bytes > 0
+                && resolved.storage.sql.chunked_account_max_bytes > 0
+                && resolved.storage.sql.chunked_artifact_max_bytes <= i64::MAX as u64
+                && resolved.storage.sql.chunked_account_max_bytes <= i64::MAX as u64,
             "chunked artifacts require explicit positive capacities within int64"
         );
         // A DuckDB write's reservation is its database's size when it starts.
@@ -818,7 +816,8 @@ pub fn resolve_runtime_config(tinycloud_config: &Config) -> Result<Config> {
         // larger, so the floor must hold one artifact ceiling for that copy.
         #[cfg(feature = "duckdb")]
         anyhow::ensure!(
-            resolved.storage.duckdb.effective_min_free_bytes(true) >= artifact_cap,
+            resolved.storage.duckdb.effective_min_free_bytes(true)
+                >= resolved.storage.sql.chunked_artifact_max_bytes,
             "storage.duckdb.min_free_bytes must be at least storage.sql.chunked_artifact_max_bytes when chunked artifacts are enabled"
         );
     }
@@ -1404,22 +1403,12 @@ pub async fn app_with_control(
                 .max_artifact_read_bytes
                 .as_u64(),
         )
-        .with_chunk_limits(
-            tinycloud_config.storage.sql.chunked_artifacts.then_some(
-                tinycloud_core::database_artifacts::chunks::ChunkLimits {
-                    artifact_bytes: tinycloud_config
-                        .storage
-                        .sql
-                        .chunked_artifact_max_bytes
-                        .as_u64(),
-                    account_bytes: tinycloud_config
-                        .storage
-                        .sql
-                        .chunked_account_max_bytes
-                        .as_u64(),
-                },
-            ),
-        );
+        .with_chunk_limits(tinycloud_config.storage.sql.chunked_artifacts.then_some(
+            tinycloud_core::database_artifacts::chunks::ChunkLimits {
+                artifact_bytes: tinycloud_config.storage.sql.chunked_artifact_max_bytes,
+                account_bytes: tinycloud_config.storage.sql.chunked_account_max_bytes,
+            },
+        ));
     raw_artifact_repository.configure_chunked_storage().await?;
     let artifact_collector = raw_artifact_repository
         .chunk_storage_active()
