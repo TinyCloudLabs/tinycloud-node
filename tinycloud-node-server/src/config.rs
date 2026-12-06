@@ -175,6 +175,11 @@ pub struct EncryptionNetworkConfig {
     /// Require v2 incoming network-key wraps.
     #[serde(default)]
     pub key_wrap_require_v2: bool,
+    /// Give each network created from now on an ML-KEM-768 half (key wrap
+    /// v3) and advertise it as `publicKemKey`. Existing networks are never
+    /// changed, and a network that has a half opens v3 wraps either way.
+    #[serde(default)]
+    pub network_kem_v3: bool,
     #[serde(default)]
     pub deletion_ledger_path: Option<std::path::PathBuf>,
     /// A threshold member's share directory: an absolute path on a private
@@ -2959,6 +2964,18 @@ mod tests {
         assert!(!default.key_wrap_v2);
         let enabled: EncryptionNetworkConfig = toml::from_str("key_wrap_v2 = true").unwrap();
         assert!(enabled.key_wrap_v2);
+        assert!(enabled.validate().is_ok());
+    }
+
+    #[test]
+    fn encryption_network_kem_v3_is_default_off_and_opt_in() {
+        assert!(!Config::default().encryption_network.network_kem_v3);
+        let default: EncryptionNetworkConfig = toml::from_str("").unwrap();
+        assert!(!default.network_kem_v3);
+        let enabled: EncryptionNetworkConfig = toml::from_str("network_kem_v3 = true").unwrap();
+        assert!(enabled.network_kem_v3);
+        assert!(!enabled.key_wrap_v2);
+        assert!(!enabled.key_wrap_require_v2);
         assert!(enabled.validate().is_ok());
     }
 
