@@ -16,21 +16,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - *(cli)* rename binary from `tinycloud` to `tinycloud-node` ([#812](https://github.com/TinyCloudLabs/tinycloud-node/pull/812))
+- *(auth)* normalize UCAN identity handling; includes a one-time startup migration that recomputes delegation CID aliases ([#762](https://github.com/TinyCloudLabs/tinycloud-node/pull/762))
+- *(test)* retry the deferred residue sweep in a flaky core lib test, test only ([#816](https://github.com/TinyCloudLabs/tinycloud-node/pull/816))
 
 ## [1.26.33](https://github.com/TinyCloudLabs/tinycloud-node/compare/v0.0.1...v1.26.33) - 2026-12-06
-
-### Added
-
-- *(encryption)* network ML-KEM-768 half and hybrid key wrap v3 unwrap, flag-off
-
-### Fixed
-
-- *(cli)* rename binary from tinycloud to tinycloud-node ([#812](https://github.com/TinyCloudLabs/tinycloud-node/pull/812))
-
-### Other
-
-- Merge pull request #796 from TinyCloudLabs/feat/network-kem-v3-unwrap
-- Merge branch 'main' into feat/network-kem-v3-unwrap
 
 - Preserve database failures during delegation and authorization lookups,
   including hook routes, as server errors. Transient failures before any
