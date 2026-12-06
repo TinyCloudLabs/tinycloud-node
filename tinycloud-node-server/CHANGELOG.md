@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.26.34](https://github.com/TinyCloudLabs/tinycloud-node/compare/v1.26.33...v1.26.34) - 2026-12-06
+
+### Added
+
+- *(encryption)* network ML-KEM-768 half and hybrid key wrap v3 unwrap, flag-off ([#796](https://github.com/TinyCloudLabs/tinycloud-node/pull/796))
+
+### Fixed
+
+- *(cli)* rename binary from `tinycloud` to `tinycloud-node` ([#812](https://github.com/TinyCloudLabs/tinycloud-node/pull/812))
+
 ## [1.26.33](https://github.com/TinyCloudLabs/tinycloud-node/compare/v0.0.1...v1.26.33) - 2026-12-06
 
 ### Added
