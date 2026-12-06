@@ -22,7 +22,7 @@ The ledger bucket:
 
 ## 2. Old versions in the data bucket
 
-The production data bucket is `tinycloud-production-blocks` (us-west-1). Per Amos's read-only check on 11-19, versioning has never been enabled on it and it has no lifecycle rules. In that state a purge's deletes are final and no old version remains. The node never deletes versions and needs no `s3:DeleteObjectVersion` permission. This is a dated readback, not a guarantee: restore runbook step 2 reads the state again at every restore (`get-bucket-versioning`, `get-bucket-lifecycle-configuration`).
+The production data bucket is `tinycloud-production-blocks` (us-west-1). UNVERIFIED: its versioning, Object Lock, lifecycle and replication state has never been read (the 11-19 "read-only check" this line used to cite was never done). If versioning has never been enabled and there are no lifecycle rules, a purge's deletes are final and no old version remains; that is an assumption, not a readback. The node never deletes versions and needs no `s3:DeleteObjectVersion` permission. Treat the state as UNKNOWN until it is read: restore runbook step 2 reads the state again at every restore (`get-bucket-versioning`, `get-bucket-lifecycle-configuration`).
 
 If versioning is ever turned on, the same change must add a lifecycle rule that expires noncurrent versions 7 days after they become noncurrent and removes expired delete markers. With that rule, purged bytes leave the bucket at most 7 days after the purge, plus the provider's lifecycle lag. Without it, a purge leaves every old version behind.
 
@@ -65,7 +65,7 @@ Any failure stops the start. Once the node is up, if a lifecycle request cannot 
 With the node stopped and the database restored, run:
 
 ```sh
-tinycloud node purge-ledger reconcile --config <config>
+tinycloud-node node purge-ledger reconcile --config <config>
 ```
 
 It reads the database, the stores and the ledger from the config, and `TINYCLOUD_HOST_ID` and `TINYCLOUD_PURGE_LEDGER_KEYS` from the environment. It applies pending database migrations, as node start does, then runs the reconciliation the node runs at startup, once. It prints a JSON report with counts only, never a space, owner or purge ID. It is idempotent: a second run re-creates nothing, and its `purges_in_progress` counts the purges the first run resumed. `--json` prints the report on one line.
