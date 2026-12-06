@@ -3391,14 +3391,14 @@ async fn handle_sql_invoke(
 
     if matches!(sql_request, SqlRequest::Export) {
         let export_start = Instant::now();
-        let export_result = sql_service.export(space, &db_name).await;
+        let export_result = sql_service.export_file(space, &db_name).await;
         crate::prometheus::observe_span(
             "server.sql.export",
             if export_result.is_ok() { "ok" } else { "error" },
             export_start.elapsed(),
         );
-        let data = export_result.map_err(|e| (sql_error_to_status(&e), e.to_string()))?;
-        return Ok(DataOut::One(InvOut(InvocationOutcome::SqlExport(data))));
+        let export = export_result.map_err(|e| (sql_error_to_status(&e), e.to_string()))?;
+        return Ok(DataOut::One(InvOut(InvocationOutcome::SqlExport(export))));
     }
 
     // SQL storage gate — same limit resolution as the KV path. Reads never
