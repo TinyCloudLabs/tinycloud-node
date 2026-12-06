@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.26.36](https://github.com/TinyCloudLabs/tinycloud-node/compare/v1.26.35...v1.26.36) - 2026-12-06
+
+### Fixed
+
+- Normalize UCAN delegation identity handling (TC-4366) ([#762](https://github.com/TinyCloudLabs/tinycloud-node/pull/762))
+
+### Reverted
+
+- The SQL export change from 1.26.35 ([#815](https://github.com/TinyCloudLabs/tinycloud-node/pull/815)) is withdrawn for rework ([#822](https://github.com/TinyCloudLabs/tinycloud-node/pull/822))
+
+## [1.26.35](https://github.com/TinyCloudLabs/tinycloud-node/compare/v1.26.34...v1.26.35) - 2026-12-06
+
+### Added
+
+- *(sql)* unblock >64 MiB chunked SQL writes, export guard, and pipelined chunk uploads (TC-2930, TC-2917) ([#815](https://github.com/TinyCloudLabs/tinycloud-node/pull/815))
+
 ## [1.26.34](https://github.com/TinyCloudLabs/tinycloud-node/compare/v1.26.33...v1.26.34) - 2026-12-06
 
 ### Added
@@ -18,19 +34,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - *(cli)* rename binary from `tinycloud` to `tinycloud-node` ([#812](https://github.com/TinyCloudLabs/tinycloud-node/pull/812))
 
 ## [1.26.33](https://github.com/TinyCloudLabs/tinycloud-node/compare/v0.0.1...v1.26.33) - 2026-12-06
-
-### Added
-
-- *(encryption)* network ML-KEM-768 half and hybrid key wrap v3 unwrap, flag-off
-
-### Fixed
-
-- *(cli)* rename binary from tinycloud to tinycloud-node ([#812](https://github.com/TinyCloudLabs/tinycloud-node/pull/812))
-
-### Other
-
-- Merge pull request #796 from TinyCloudLabs/feat/network-kem-v3-unwrap
-- Merge branch 'main' into feat/network-kem-v3-unwrap
 
 - Preserve database failures during delegation and authorization lookups,
   including hook routes, as server errors. Transient failures before any
