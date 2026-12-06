@@ -238,10 +238,19 @@ mod tests {
     use sea_orm_migration::MigratorTrait;
 
     #[test]
-    fn last_migration_renders_the_erasure_table_for_every_backend() {
+    fn erasure_migration_precedes_forward_only_tail_and_renders_all_backends() {
+        let migrations = Migrator::migrations();
         assert_eq!(
-            Migrator::migrations().last().unwrap().name(),
+            migrations[migrations.len() - 3].name(),
             "m20261206_000000_kv_erasure_counts"
+        );
+        assert_eq!(
+            migrations[migrations.len() - 2].name(),
+            "m20261113_020000_artifact_chunk_wal"
+        );
+        assert_eq!(
+            migrations[migrations.len() - 1].name(),
+            "m20261113_030000_artifact_part_lifecycle"
         );
         for backend in [
             sea_orm::DbBackend::Postgres,

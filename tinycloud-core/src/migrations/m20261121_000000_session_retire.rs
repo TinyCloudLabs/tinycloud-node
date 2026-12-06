@@ -203,21 +203,23 @@ mod tests {
 
     #[tokio::test]
     async fn postgres_session_retire_up_down_up() {
-        // The last three migrations include two forward-only artifact
-        // migrations and kv_erasure. Stop before them: the rollback walk
-        // must not invoke a forward-only artifact migration.
-        // test-ruling: TC-2471 postgres_session_retire_up_down_up skips the
-        // appended erasure migration along with the two artifact migrations.
-        const EXCLUDED_TAIL: usize = 3;
+        // The last two migrations (m20261113_020000_artifact_chunk_wal,
+        // m20261113_030000_artifact_part_lifecycle) are forward-only on
+        // PostgreSQL: `down` refuses them. The schema is migrated without
+        // them, so the roll-back covers only what is applied after
+        // session_retire, and `assert_up_down_up`'s final `up` applies them.
+        // The next migration that is forward-only on PostgreSQL and listed
+        // after session_retire must raise this count (TC-2917).
+        const FORWARD_ONLY_TAIL: usize = 2;
         let Some(fixture) = crate::test_support::PostgresTestSchema::migrated_through(
             "postgres_session_retire_up_down_up",
-            Some((Migrator::migrations().len() - EXCLUDED_TAIL) as u32),
+            Some((Migrator::migrations().len() - FORWARD_ONLY_TAIL) as u32),
         )
         .await
         else {
             return;
         };
-        assert_up_down_up(&fixture.conn, EXCLUDED_TAIL).await;
+        assert_up_down_up(&fixture.conn, FORWARD_ONLY_TAIL).await;
     }
 
     // test-ruling: TC-3755 new tests only (Naomi GO 2026-11-22 04:23Z);
