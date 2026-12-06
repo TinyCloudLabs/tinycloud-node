@@ -8111,6 +8111,7 @@ dependencies = [
  "libp2p",
  "ml-kem",
  "multihash-derive 0.9.1",
+ "p256",
  "pin-project",
  "prometheus",
  "rand 0.8.5",
@@ -8143,7 +8144,7 @@ dependencies = [
 
 [[package]]
 name = "tinycloud-node"
-version = "1.26.34"
+version = "1.26.36"
 dependencies = [
  "aes-gcm",
  "anyhow",

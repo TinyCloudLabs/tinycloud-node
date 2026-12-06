@@ -1,23 +1,11 @@
 //! Opt-in checkpoint persistence with bounded statements and immutable parts.
 use super::*;
-use futures::stream::{FuturesUnordered, StreamExt};
 use rand::RngCore;
 use sea_orm::{ConnectionTrait, DbBackend, Statement, Value};
 use tinycloud_auth::resource::SpaceId;
 use tokio::io::AsyncReadExt;
 
 pub const CHUNK_BYTES: usize = 1024 * 1024;
-/// Bounded concurrent 1 MiB chunk inserts per chunked upload (TC-2930 / TC-2917).
-/// Paired with `large_transfer_permit` (2 slots), keeps concurrent chunk inserts
-/// at most 8 connections while cutting 320 MiB save latency well below 45s.
-pub const CHUNK_UPLOAD_CONCURRENCY: usize = 4;
-const CHUNK_LEASE_REFRESH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
-const CONFIGURE_LOCK_TIMEOUT_RETRIES: usize = 5;
-
-fn is_lock_timeout_db_err(error: &sea_orm::DbErr) -> bool {
-    let message = error.to_string();
-    message.contains("55P03") || message.contains("lock timeout")
-}
 
 #[derive(Debug, Clone, Copy)]
 pub struct ChunkLimits {
@@ -58,41 +46,15 @@ impl SeaOrmDatabaseArtifactRepository {
 
     pub async fn configure_chunked_storage(&self) -> Result<(), DatabaseArtifactError> {
         if let Some(limits) = self.chunk_limits {
-            let mut attempt = 0usize;
-            loop {
-                let result = self
-                    .conn
-                    .execute(statement(
-                        "SELECT artifact_enable($1,$2)",
-                        vec![
-                            (limits.account_bytes.min(i64::MAX as u64) as i64).into(),
-                            (limits.artifact_bytes.min(i64::MAX as u64) as i64).into(),
-                        ],
-                    ))
-                    .await;
-                match result {
-                    Ok(_) => break,
-                    Err(error)
-                        if attempt < CONFIGURE_LOCK_TIMEOUT_RETRIES
-                            && is_lock_timeout_db_err(&error) =>
-                    {
-                        attempt += 1;
-                        // Named by the log shipper as `sql_artifact_storage_unavailable` (TC-3284);
-                        // the stage and SQLSTATE stay in the local line, not the shipped event.
-                        tracing::warn!(
-                            service = "sql",
-                            stage = "artifact_enable",
-                            error_class = "sqlstate_55P03",
-                            attempt,
-                            max_attempts = CONFIGURE_LOCK_TIMEOUT_RETRIES,
-                            "Database artifact storage unavailable"
-                        );
-                        tokio::time::sleep(std::time::Duration::from_millis(500 * attempt as u64))
-                            .await;
-                    }
-                    Err(error) => return Err(error.into()),
-                }
-            }
+            self.conn
+                .execute(statement(
+                    "SELECT artifact_enable($1,$2)",
+                    vec![
+                        (limits.account_bytes.min(i64::MAX as u64) as i64).into(),
+                        (limits.artifact_bytes.min(i64::MAX as u64) as i64).into(),
+                    ],
+                ))
+                .await?;
         }
         Ok(())
     }
@@ -278,10 +240,6 @@ impl SeaOrmDatabaseArtifactRepository {
             .map_err(|_| DatabaseArtifactError::Backend("invalid artifact space".into()))?;
         let owner = space_id.did().to_string();
         self.configure_chunked_storage().await?;
-        let _large = self.large_transfer_permit(size).await;
-        let _ = TRANSFER_STARTED.try_with(|started| {
-            started.store(true, std::sync::atomic::Ordering::Release);
-        });
         // Prioritize this database's retired predecessor over the shared
         // collector. Active uploads retain their lease and are never stolen.
         let _ = tokio::time::timeout(
@@ -361,13 +319,11 @@ impl SeaOrmDatabaseArtifactRepository {
         let mut file = tokio::fs::File::open(snapshot.path())
             .await
             .map_err(io_error)?;
+        let mut buffer = vec![0u8; CHUNK_BYTES];
         let mut hasher = Blake3Hasher::new();
         let mut total = 0u64;
         let mut ordinal = 0i32;
-        let mut last_lease_refresh = std::time::Instant::now();
-        let mut in_flight = FuturesUnordered::new();
         loop {
-            let mut buffer = vec![0u8; CHUNK_BYTES];
             let mut used = 0;
             while used < buffer.len() {
                 let n = file.read(&mut buffer[used..]).await.map_err(io_error)?;
@@ -383,65 +339,12 @@ impl SeaOrmDatabaseArtifactRepository {
             if total > size {
                 return Err(DatabaseArtifactError::StorageLimit);
             }
-            buffer.truncate(used);
-            hasher.update(&buffer);
-            // Periodically refresh the 120s upload lease between waves rather than
-            // taking an exclusive row lock on `artifact_part` on every chunk insert.
-            if last_lease_refresh.elapsed() >= CHUNK_LEASE_REFRESH_INTERVAL {
-                while let Some(res) = in_flight.next().await {
-                    res?;
-                }
-                let refreshed = self
-                    .conn
-                    .execute(statement(
-                        "UPDATE artifact_part SET lease_until=clock_timestamp()+interval '120 seconds' WHERE service=$1 AND space=$2 AND name=$3 AND part_id=$4 AND state='uploading'",
-                        vec![
-                            service.into(),
-                            space.into(),
-                            name.into(),
-                            part_id.clone().into(),
-                        ],
-                    ))
-                    .await?;
-                if refreshed.rows_affected() != 1 {
-                    return Err(DatabaseArtifactError::ArtifactChanged);
-                }
-                last_lease_refresh = std::time::Instant::now();
-            }
-            let conn = self.conn.clone();
-            let svc = service.to_string();
-            let spc = space.to_string();
-            let nm = name.to_string();
-            let pid = part_id.clone();
-            let ord = ordinal;
-            in_flight.push(async move {
-                let inserted = conn
-                    .execute(statement(
-                        "INSERT INTO artifact_chunk(service,space,name,part_id,ordinal,payload) SELECT $1,$2,$3,$4,$5,$6 FROM artifact_part WHERE service=$1 AND space=$2 AND name=$3 AND part_id=$4 AND state='uploading'",
-                        vec![
-                            svc.into(),
-                            spc.into(),
-                            nm.into(),
-                            pid.into(),
-                            ord.into(),
-                            buffer.into(),
-                        ],
-                    ))
-                    .await?;
-                if inserted.rows_affected() != 1 {
-                    return Err(DatabaseArtifactError::ArtifactChanged);
-                }
-                Ok::<(), DatabaseArtifactError>(())
-            });
+            hasher.update(&buffer[..used]);
+            self.conn.execute(statement(
+                "WITH lease AS (UPDATE artifact_part SET lease_until=clock_timestamp()+interval '120 seconds' WHERE service=$1 AND space=$2 AND name=$3 AND part_id=$4 AND state='uploading' RETURNING part_id) INSERT INTO artifact_chunk(service,space,name,part_id,ordinal,payload) SELECT $1,$2,$3,$4,$5,$6 FROM lease",
+                vec![service.into(),space.into(),name.into(),part_id.clone().into(),ordinal.into(),buffer[..used].to_vec().into()],
+            )).await?;
             ordinal += 1;
-            if in_flight.len() >= CHUNK_UPLOAD_CONCURRENCY {
-                if let Some(res) = in_flight.next().await {
-                    res?;
-                }
-            }
-        }
-        while let Some(res) = in_flight.next().await {
-            res?;
         }
         if total != size || ordinal != count {
             return Err(DatabaseArtifactError::SizeMismatch {
@@ -3034,18 +2937,5 @@ CREATE TRIGGER reject_legacy_part_update BEFORE UPDATE ON artifact_part
             );
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
-    }
-
-    #[test]
-    fn lock_timeout_error_detection_matches_sqlstate_55p03() {
-        assert!(is_lock_timeout_db_err(&sea_orm::DbErr::Custom(
-            "error returned from database: 55P03: canceling statement due to lock timeout".into()
-        )));
-        assert!(is_lock_timeout_db_err(&sea_orm::DbErr::Custom(
-            "canceling statement due to lock timeout".into()
-        )));
-        assert!(!is_lock_timeout_db_err(&sea_orm::DbErr::Custom(
-            "23505: duplicate key value violates unique constraint".into()
-        )));
     }
 }
