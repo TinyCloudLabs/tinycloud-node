@@ -102,18 +102,29 @@ def added_migrations(target, running, allowlist):
         content = git("show", f"{running}:{MIGRATIONS}/{name}.rs")
         if hashlib.sha256(content).hexdigest() != allowlist[name]["sha256"]:
             raise Refusal(f"migration {name} differs from the reviewed allowlisted content")
-    diff = git("diff", "--unified=0", "--no-color", "--no-renames", target, running, "--", REGISTRY).decode("utf-8", "replace")
+    # Parse bytes and split on "\n" only. rustc treats \x0b, \x0c, \r and \x85 as whitespace inside
+    # one line, so a splitter that also breaks there (str.splitlines) can hide code from this check.
+    lines = git("diff", "--unified=0", "--no-color", "--no-renames", target, running, "--", REGISTRY).split(b"\n")
+    if lines and lines[-1] == b"":
+        lines.pop()
     plus, minus = [], []
     in_hunk = False
-    for line in diff.splitlines():
+    for raw in lines:
+        if any(byte < 0x20 and byte != 0x09 or byte >= 0x7F for byte in raw):
+            raise Refusal("the migration registry diff contains a control or non-ASCII character")
+        line = raw.decode("ascii")
         if line.startswith("@@"):
             in_hunk = True
-        elif in_hunk and line.startswith("+"):
+        elif not in_hunk:
+            continue
+        elif line.startswith("+"):
             # A whole-line comment cannot change what is registered.
             if not line[1:].strip().startswith("//"):
                 plus.append(line[1:].strip())
-        elif in_hunk and line.startswith("-"):
+        elif line.startswith("-"):
             minus.append(line[1:].strip())
+        elif not line.startswith("\\ No newline"):
+            raise Refusal("the migration registry diff could not be parsed")
     expected = sorted(line for name in added for line in (f"pub mod {name};", f"Box::new({name}::Migration),"))
     if minus or sorted(plus) != expected:
         raise Refusal("the migration registry changes more than registering the allowlisted migrations")

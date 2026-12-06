@@ -1191,6 +1191,33 @@ class RollbackMigrationGuardTests(unittest.TestCase):
         with self.subTest("added file never registered"), tempfile.TemporaryDirectory() as directory:
             self.assertRefused(build_guard_repo(directory, mutate=unregister), "registry changes more than registering")
 
+    @staticmethod
+    def edit_registry(edit):
+        def mutate(repo):
+            registry = repo / MIGRATIONS_DIR / "mod.rs"
+            registry.write_bytes(edit(registry.read_bytes()))
+        return mutate
+
+    def test_registry_removals_rewrites_and_code_with_trailing_comments_are_refused(self):
+        box = f"Box::new({KEM_MIGRATION}::Migration),".encode()
+        for label, edit in (
+                ("removed existing line", lambda raw: raw.replace(b"pub struct Migrator;\n", b"")),
+                ("rewritten existing line", lambda raw: raw.replace(b"pub struct Migrator;", b"pub struct Migrator2;")),
+                ("extra code with a trailing comment", lambda raw: raw.replace(b"    ]\n", b"        Box::new(evil::Migration), // note\n    ]\n")),
+                ("registration with a trailing comment", lambda raw: raw.replace(box, box + b" // note"))):
+            with self.subTest(label), tempfile.TemporaryDirectory() as directory:
+                self.assertRefused(build_guard_repo(directory, mutate=self.edit_registry(edit)), "registry changes more than registering")
+
+    def test_characters_rustc_treats_as_whitespace_inside_one_line_cannot_hide_code(self):
+        # str.splitlines() would split at these and skip the fragment; rustc compiles it as one line.
+        box = f"Box::new({KEM_MIGRATION}::Migration),".encode()
+        for label, char in (("vertical tab", b"\x0b"), ("form feed", b"\x0c"), ("carriage return", b"\r"),
+                            ("next line U+0085", "\u0085".encode()), ("line separator U+2028", "\u2028".encode()),
+                            ("plain non-ASCII", "é".encode()), ("file separator", b"\x1c"), ("delete", b"\x7f")):
+            edit = lambda raw, char=char: raw.replace(box, box + char + b"Box::new(evil::Migration),")
+            with self.subTest(label), tempfile.TemporaryDirectory() as directory:
+                self.assertRefused(build_guard_repo(directory, mutate=self.edit_registry(edit)), "control or non-ASCII")
+
     def test_allowlisted_migration_whose_precondition_fails_is_refused(self):
         with tempfile.TemporaryDirectory() as directory:
             self.assertRefused(build_guard_repo(directory), "does not hold",
