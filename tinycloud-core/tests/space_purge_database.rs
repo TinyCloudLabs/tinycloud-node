@@ -1,3 +1,4 @@
+use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, io::Write};
 use tinycloud_core::{
     database_artifacts::{
@@ -903,8 +904,8 @@ async fn postgres_space_purge_removes_accepted_delete_rows() {
     for (space, marker) in [(TARGET, 1u8), (KEPT, 2u8)] {
         exec(&db, "INSERT INTO space(id) VALUES($1)", vec![space.into()]).await;
         exec(&db,
-            "INSERT INTO kv_erasure (space,delete_invocation,key,delete_seq,delete_epoch,delete_epoch_seq,tier,tier_source,tier_reason,deadline_at,due_at) VALUES($1,$2,'test',1,$2,1,'unknown','none','no_entry',now()+interval '7 days',now()+interval '6 days')",
-            vec![space.into(), vec![marker; 34].into()],
+            "INSERT INTO kv_erasure (space,delete_invocation,key,key_hash,delete_seq,delete_epoch,delete_epoch_seq,tier,tier_source,tier_reason,deadline_at,due_at) VALUES($1,$2,'test',$3,1,$2,1,'unknown','none','no_entry',now()+interval '7 days',now()+interval '6 days')",
+            vec![space.into(), vec![marker; 34].into(), Sha256::digest(b"test").to_vec().into()],
         ).await;
     }
     assert_eq!(
