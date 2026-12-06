@@ -63,7 +63,7 @@ Run the node locally for SDK integration tests:
 TINYCLOUD_STORAGE__DATADIR="$(mktemp -d)/data" \
 ROCKET_ADDRESS=127.0.0.1 \
 ROCKET_PORT=9000 \
-cargo run -p tinycloud-node --bin tinycloud
+cargo run -p tinycloud-node --bin tinycloud-node
 ```
 
 Then run the SDK node test suite from `TinyCloudLabs/js-sdk`:

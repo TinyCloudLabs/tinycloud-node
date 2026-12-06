@@ -37,6 +37,7 @@ jobs:
           TINYCLOUD_HISTORY_SDK_FIXTURE_DIR: ${{ runner.temp }}/scheduler-holder-history
         run: cargo test --locked -p tinycloud-node --features renewal-test-clock --test renewal_scheduler_e2e -- --nocapture
       - run: cargo test --locked -p tinycloud-node --features renewal-test-clock --test renewal_stop_all_e2e -- --nocapture
+      - run: cargo test --locked -p tinycloud-node --features renewal-test-clock --test ucan_identity_renewal_e2e -- --nocapture
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with:
