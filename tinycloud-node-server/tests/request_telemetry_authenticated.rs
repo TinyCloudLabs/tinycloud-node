@@ -78,7 +78,7 @@ impl Node {
         let port = free_port();
         let stdout = root.join(format!("stdout-{run}.log"));
         let stderr = root.join(format!("stderr-{run}.log"));
-        let child = Command::new(env!("CARGO_BIN_EXE_tinycloud"))
+        let child = Command::new(env!("CARGO_BIN_EXE_tinycloud-node"))
             .env_clear()
             .current_dir(root)
             .env("HOME", root)
