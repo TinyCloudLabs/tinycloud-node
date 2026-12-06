@@ -154,6 +154,8 @@ After the reviewed release-line merge and `docker.yml` `workflow_dispatch` build
   jq --arg digest "$TC780_N3_DIGEST" --arg revision "$TC780_MERGED_REVISION" \
     '. + {n3_digest:$digest,n3_revision:$revision}' ./tc780-private/record.json > ./tc780-private/record.next.json
   mv ./tc780-private/record.next.json ./tc780-private/record.json
+  # WARNING: this pins the 1.20.0 image, where /tinycloud is a real file. From an image built after #812
+  # (binary renamed) /tinycloud is a symlink to /tinycloud-node and `docker cp` copies a dangling link: copy /tinycloud-node there.
   cid="$(docker create --platform linux/amd64 "$image")"
   trap 'docker rm "$cid" >/dev/null 2>&1 || true' EXIT
   docker cp "$cid:/tinycloud" ./tc780-private/tinycloud-n3

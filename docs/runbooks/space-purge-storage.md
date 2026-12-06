@@ -65,7 +65,7 @@ Any failure stops the start. Once the node is up, if a lifecycle request cannot 
 With the node stopped and the database restored, run:
 
 ```sh
-tinycloud node purge-ledger reconcile --config <config>
+tinycloud-node node purge-ledger reconcile --config <config>
 ```
 
 It reads the database, the stores and the ledger from the config, and `TINYCLOUD_HOST_ID` and `TINYCLOUD_PURGE_LEDGER_KEYS` from the environment. It applies pending database migrations, as node start does, then runs the reconciliation the node runs at startup, once. It prints a JSON report with counts only, never a space, owner or purge ID. It is idempotent: a second run re-creates nothing, and its `purges_in_progress` counts the purges the first run resumed. `--json` prints the report on one line.
