@@ -109,13 +109,6 @@ impl DatabaseArtifactRepository for SizeTrackingArtifactRepository {
         self.inner.max_read_bytes()
     }
 
-    async fn acquire_large_transfer_permit(
-        &self,
-        bytes: u64,
-    ) -> Option<tokio::sync::OwnedSemaphorePermit> {
-        self.inner.acquire_large_transfer_permit(bytes).await
-    }
-
     async fn load_meta(
         &self,
         service: &str,

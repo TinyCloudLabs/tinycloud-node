@@ -36,13 +36,12 @@ static NEXT_TEMP_RESERVATION_ID: AtomicU64 = AtomicU64::new(1);
 
 /// A durable SQLite export backed by a temporary file so large chunked exports
 /// stream straight off disk without buffering the full database in RAM
-/// (TC-2930 / TC-2917). Holds its [`DiskBudget`] reservation and large-transfer
-/// slot until the response stream finishes or drops.
+/// (TC-2930 / TC-2917). Holds its [`DiskBudget`] reservation until the
+/// response stream finishes or drops.
 pub struct SqlExportFile {
     file: tempfile::NamedTempFile,
     len: u64,
     _disk_reservation: Option<ReservationGuard>,
-    _large_transfer: Option<tokio::sync::OwnedSemaphorePermit>,
 }
 
 impl std::fmt::Debug for SqlExportFile {
@@ -76,18 +75,16 @@ impl SqlExportFile {
             reader: tokio::fs::File::from_std(std_file),
             _file: self.file,
             _disk_reservation: self._disk_reservation,
-            _large_transfer: self._large_transfer,
         })
     }
 }
 
-/// Async byte stream over a [`SqlExportFile`], keeping the backing temp file,
-/// disk reservation, and large-transfer permit alive until the stream drops.
+/// Async byte stream over a [`SqlExportFile`], keeping the backing temp file
+/// and disk reservation alive until the stream drops.
 pub struct SqlExportStream {
     reader: tokio::fs::File,
     _file: tempfile::NamedTempFile,
     _disk_reservation: Option<ReservationGuard>,
-    _large_transfer: Option<tokio::sync::OwnedSemaphorePermit>,
 }
 
 impl tokio::io::AsyncRead for SqlExportStream {
@@ -205,13 +202,6 @@ impl DatabaseArtifactRepository for MetaRetry<'_> {
 
     fn max_read_bytes(&self) -> u64 {
         self.inner.max_read_bytes()
-    }
-
-    async fn acquire_large_transfer_permit(
-        &self,
-        bytes: u64,
-    ) -> Option<tokio::sync::OwnedSemaphorePermit> {
-        self.inner.acquire_large_transfer_permit(bytes).await
     }
 
     fn chunked_checkpoints(&self, service: &str, space: &str, name: &str) -> bool {
@@ -921,10 +911,9 @@ impl SqlService {
     }
 
     /// Export a durable database to a temporary file without buffering the
-    /// whole SQLite image in RAM (TC-2930 / TC-2917). Enforces `max_read_bytes`,
-    /// acquires a large-transfer slot for databases over 8 MiB (after hydration
-    /// to avoid nested semaphore deadlock), and reserves the temporary backup
-    /// file in [`DiskBudget`].
+    /// whole SQLite image in RAM (TC-2930 / TC-2917). Enforces `max_read_bytes`
+    /// and reserves the temporary backup file in [`DiskBudget`]. Local disk
+    /// streaming does not consume a PostgreSQL large-transfer slot.
     pub async fn export_file(
         &self,
         space: &SpaceId,
@@ -941,15 +930,6 @@ impl SqlService {
             if max_read != 0 && estimated > max_read {
                 return Err(SqlError::DatabaseTooLargeToLoad);
             }
-            let large_transfer = self
-                .bounded(
-                    (space, db_name),
-                    || SqlBusyStage::ArtifactTransfer,
-                    self.bounds.artifact_transfer,
-                    self.artifact_repository
-                        .acquire_large_transfer_permit(estimated),
-                )
-                .await?;
             let disk_reservation = self.reserve_temp_disk("export", estimated)?;
             let file = handle.export_file().await?;
             let len = file
@@ -964,7 +944,6 @@ impl SqlService {
                 file,
                 len,
                 _disk_reservation: disk_reservation,
-                _large_transfer: large_transfer,
             });
         }
 
@@ -995,9 +974,8 @@ impl SqlService {
             return Err(SqlError::DatabaseTooLargeToLoad);
         }
 
-        // Hydrate / obtain the live actor BEFORE acquiring the export
-        // large-transfer permit so cold hydration's own permit cannot deadlock
-        // when two cold exports run concurrently.
+        // Hydrate / obtain the live actor before exporting: cold hydration
+        // acquires its own large-transfer permit when needed.
         let handle = match self.databases.get(&key).map(|h| h.clone()) {
             Some(existing) => existing,
             None => self.handle(space, db_name).await?,
@@ -1006,35 +984,15 @@ impl SqlService {
         if max_read != 0 && export_bytes > max_read {
             return Err(SqlError::DatabaseTooLargeToLoad);
         }
-        let large_transfer = self
-            .bounded(
-                (space, db_name),
-                || SqlBusyStage::ArtifactTransfer,
-                self.bounds.artifact_transfer,
-                self.artifact_repository
-                    .acquire_large_transfer_permit(export_bytes),
-            )
-            .await?;
         let disk_reservation = self.reserve_temp_disk("export", export_bytes)?;
 
         let file = match handle.export_file().await {
             Err(SqlError::Internal(ref msg)) if msg.contains("Database actor not available") => {
-                // Actor is dead — drop the export permit before re-hydrating so
-                // cold hydration can acquire a large-transfer slot cleanly.
+                // Actor is dead — re-hydrate before retrying the local backup.
                 tracing::warn!("Dead SQL actor detected during export, removing");
                 drop(disk_reservation);
-                drop(large_transfer);
                 self.evict_dead_actor(&key, &handle);
                 let fresh = self.handle(space, db_name).await?;
-                let large_transfer = self
-                    .bounded(
-                        (space, db_name),
-                        || SqlBusyStage::ArtifactTransfer,
-                        self.bounds.artifact_transfer,
-                        self.artifact_repository
-                            .acquire_large_transfer_permit(export_bytes),
-                    )
-                    .await?;
                 let disk_reservation = self.reserve_temp_disk("export", export_bytes)?;
                 let file = fresh.export_file().await?;
                 let len = file
@@ -1049,7 +1007,6 @@ impl SqlService {
                     file,
                     len,
                     _disk_reservation: disk_reservation,
-                    _large_transfer: large_transfer,
                 });
             }
             other => other?,
@@ -1066,7 +1023,6 @@ impl SqlService {
             file,
             len,
             _disk_reservation: disk_reservation,
-            _large_transfer: large_transfer,
         })
     }
 
@@ -2765,6 +2721,66 @@ mod tests {
                 .unwrap()
                 .is_none());
         }
+    }
+
+    #[tokio::test]
+    async fn unread_large_exports_do_not_block_another_spaces_large_save() {
+        let repo = artifact_repository().await;
+        let export_space = test_space_id("large-export");
+        let save_space = test_space_id("large-save");
+        let fixture = tempfile::NamedTempFile::new().unwrap();
+        let conn = rusqlite::Connection::open(fixture.path()).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE padding (body BLOB);
+             INSERT INTO padding VALUES (zeroblob(8388609));",
+        )
+        .unwrap();
+        drop(conn);
+        let payload = ::bytes::Bytes::from(std::fs::read(fixture.path()).unwrap());
+        assert!(payload.len() > crate::database_artifacts::BASE_TIMEOUT_PAYLOAD_BYTES);
+        repo.save(
+            "sql",
+            &export_space.to_string(),
+            "main",
+            payload.clone(),
+            ArtifactExpectation::Absent,
+        )
+        .await
+        .unwrap();
+        let cache = TempDir::new().unwrap();
+        let service = SqlService::new(cache.path().to_string_lossy().into_owned(), 0, repo.clone());
+
+        // Keep both HTTP body readers alive without consuming either one.
+        let first = service
+            .export_file(&export_space, "main")
+            .await
+            .unwrap()
+            .into_async_reader()
+            .unwrap();
+        let second = service
+            .export_file(&export_space, "main")
+            .await
+            .unwrap()
+            .into_async_reader()
+            .unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            repo.save(
+                "sql",
+                &save_space.to_string(),
+                "main",
+                payload,
+                ArtifactExpectation::Absent,
+            ),
+        )
+        .await
+        .expect("another tenant's large save must not wait for unread export bodies")
+        .unwrap();
+        drop((first, second));
+        service
+            .discard_local_state(&(export_space.to_string(), "main".into()))
+            .await
+            .unwrap();
     }
 
     #[tokio::test]
@@ -8077,12 +8093,6 @@ mod tests {
         fn max_read_bytes(&self) -> u64 {
             self.0.inner.max_read_bytes()
         }
-        async fn acquire_large_transfer_permit(
-            &self,
-            bytes: u64,
-        ) -> Option<tokio::sync::OwnedSemaphorePermit> {
-            self.0.inner.acquire_large_transfer_permit(bytes).await
-        }
         fn chunked_checkpoints(&self, service: &str, space: &str, name: &str) -> bool {
             self.0.inner.chunked_checkpoints(service, space, name)
         }
@@ -8208,18 +8218,15 @@ mod tests {
     }
 
     /// Test-only in-memory chunked repository simulating `chunked_artifacts`
-    /// with configurable single-row vs chunked write caps, `max_read_bytes`,
-    /// and a 2-slot large-transfer semaphore.
+    /// with configurable single-row vs chunked write caps and `max_read_bytes`.
     struct MockChunkedArtifactRepo {
         state: std::sync::Mutex<Option<(ArtifactMeta, Vec<u8>)>>,
         chunked: std::sync::atomic::AtomicBool,
         legacy_max_write_bytes: u64,
         chunked_max_write_bytes: u64,
         max_read_bytes: u64,
-        large_transfers: Arc<tokio::sync::Semaphore>,
         snapshot_saves: AtomicU64,
         hydrate_reads: AtomicU64,
-        large_transfer_threshold: u64,
     }
 
     impl MockChunkedArtifactRepo {
@@ -8235,11 +8242,8 @@ mod tests {
                 legacy_max_write_bytes,
                 chunked_max_write_bytes,
                 max_read_bytes,
-                large_transfers: Arc::new(tokio::sync::Semaphore::new(2)),
                 snapshot_saves: AtomicU64::new(0),
                 hydrate_reads: AtomicU64::new(0),
-                large_transfer_threshold: crate::database_artifacts::BASE_TIMEOUT_PAYLOAD_BYTES
-                    as u64,
             }
         }
 
@@ -8282,16 +8286,6 @@ mod tests {
 
         fn max_read_bytes(&self) -> u64 {
             self.max_read_bytes
-        }
-
-        async fn acquire_large_transfer_permit(
-            &self,
-            bytes: u64,
-        ) -> Option<tokio::sync::OwnedSemaphorePermit> {
-            if bytes <= self.large_transfer_threshold {
-                return None;
-            }
-            Some(self.large_transfers.clone().acquire_owned().await.unwrap())
         }
 
         fn chunked_checkpoints(&self, _service: &str, _space: &str, _name: &str) -> bool {
@@ -8588,13 +8582,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn export_file_enforces_max_read_bytes_large_transfer_slot_disk_headroom_and_streams() {
+    async fn export_file_enforces_max_read_bytes_disk_headroom_and_streams() {
         use tokio::io::AsyncReadExt;
 
-        let mut repo_inner = MockChunkedArtifactRepo::new(true, 64 * 1024, 512 * 1024, 128 * 1024);
-        // Lower large-transfer threshold for fast unit testing of the semaphore path.
-        repo_inner.large_transfer_threshold = 4 * 1024;
-        let repo = Arc::new(repo_inner);
+        let repo = Arc::new(MockChunkedArtifactRepo::new(
+            true,
+            64 * 1024,
+            512 * 1024,
+            128 * 1024,
+        ));
         let cache = TempDir::new().unwrap();
         let space = test_space_id("tc2930-export-guard");
 
@@ -8611,13 +8607,9 @@ mod tests {
             ..Default::default()
         };
         let service = SqlService::new(cache.path().to_string_lossy().into_owned(), 0, repo.clone())
-            .with_durability(durability)
-            .with_wait_bounds(SqlWaitBounds {
-                artifact_transfer: Duration::from_millis(80),
-                ..Default::default()
-            });
+            .with_durability(durability);
 
-        // Create a ~32 KiB DB (> 4 KiB test large-transfer threshold, < 128 KiB max_read_bytes).
+        // Create a ~32 KiB DB (< 128 KiB max_read_bytes).
         service
             .execute(
                 &space,
@@ -8643,34 +8635,20 @@ mod tests {
         assert_eq!(service.durability.budget.reserved(), 0);
         free.store(10 * 1024 * 1024, Ordering::SeqCst);
 
-        // 2. Large-transfer semaphore bound: when both slots are held, export times out busy.
-        let p1 = repo.large_transfers.clone().acquire_owned().await.unwrap();
-        let p2 = repo.large_transfers.clone().acquire_owned().await.unwrap();
-        let busy = service.export_file(&space, "main").await;
-        assert!(
-            matches!(busy, Err(SqlError::Busy(SqlBusyStage::ArtifactTransfer))),
-            "expected ArtifactTransfer busy when both slots held, got {busy:?}"
-        );
-        drop(p1);
-        drop(p2);
-
-        // 3. Streaming export holds permit + disk reservation until stream drops, then releases both.
+        // 2. Streaming export holds its disk reservation until the stream drops.
         let exported = service.export_file(&space, "main").await.unwrap();
         let expected_len = exported.len();
         assert!(expected_len >= 20_000);
-        assert_eq!(repo.large_transfers.available_permits(), 1);
         assert!(service.durability.budget.reserved() > 0);
         let mut reader = exported.into_async_reader().unwrap();
-        assert_eq!(repo.large_transfers.available_permits(), 1);
         let mut streamed = Vec::new();
         reader.read_to_end(&mut streamed).await.unwrap();
         assert_eq!(streamed.len() as u64, expected_len);
         assert!(streamed.starts_with(SQLITE_MAGIC));
         drop(reader);
-        assert_eq!(repo.large_transfers.available_permits(), 2);
         assert_eq!(service.durability.budget.reserved(), 0);
 
-        // 4. max_read_bytes refusal happens BEFORE hydration.
+        // 3. max_read_bytes refusal happens BEFORE hydration.
         {
             let mut guard = repo.state.lock().unwrap();
             let (m, b) = guard.take().unwrap();

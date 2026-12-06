@@ -732,15 +732,6 @@ pub trait DatabaseArtifactRepository: Send + Sync {
         DEFAULT_MAX_ARTIFACT_READ_BYTES
     }
 
-    /// Acquire an owned large-transfer slot for an operation of `bytes`, when
-    /// it exceeds [`BASE_TIMEOUT_PAYLOAD_BYTES`].
-    async fn acquire_large_transfer_permit(
-        &self,
-        _bytes: u64,
-    ) -> Option<tokio::sync::OwnedSemaphorePermit> {
-        None
-    }
-
     /// The artifact's stored metadata, with no payload bytes read.
     ///
     /// One cheap statement whatever the artifact's size: use it for existence
@@ -1233,28 +1224,6 @@ impl SeaOrmDatabaseArtifactRepository {
         Some(permit)
     }
 
-    /// Owned version of [`Self::large_transfer_permit`] for operations (such as
-    /// streaming SQL exports) that hold their slot across an HTTP response body.
-    async fn large_transfer_permit_owned(
-        &self,
-        bytes: u64,
-    ) -> Option<tokio::sync::OwnedSemaphorePermit> {
-        if bytes <= BASE_TIMEOUT_PAYLOAD_BYTES as u64 {
-            return None;
-        }
-        let wait_start = std::time::Instant::now();
-        let timer = sqlx_core::request_telemetry::LockTimer::new();
-        let permit = self
-            .large_transfers
-            .clone()
-            .acquire_owned()
-            .await
-            .expect("the large-transfer semaphore is never closed");
-        drop(timer);
-        log_slow_large_transfer_wait(wait_start.elapsed());
-        Some(permit)
-    }
-
     fn check_write(&self, bytes: usize) -> Result<(), DatabaseArtifactError> {
         let bytes = bytes as u64;
         if self.max_write_bytes != 0 && bytes > self.max_write_bytes {
@@ -1677,13 +1646,6 @@ impl DatabaseArtifactRepository for SeaOrmDatabaseArtifactRepository {
 
     fn max_read_bytes(&self) -> u64 {
         self.max_read_bytes
-    }
-
-    async fn acquire_large_transfer_permit(
-        &self,
-        bytes: u64,
-    ) -> Option<tokio::sync::OwnedSemaphorePermit> {
-        self.large_transfer_permit_owned(bytes).await
     }
 
     async fn save_snapshot(
