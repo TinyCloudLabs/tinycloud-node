@@ -1140,11 +1140,17 @@ async fn save<C: ConnectionTrait>(
                         "DATE_ADD(CURRENT_TIMESTAMP, INTERVAL 6 DAY)",
                     ),
                 };
+                // KEY is reserved on MySQL; quote the column on every backend.
+                let key_column = if backend == DatabaseBackend::MySql {
+                    "`key`"
+                } else {
+                    "\"key\""
+                };
                 db.execute(Statement::from_sql_and_values(
                     backend,
                     format!(
                         "INSERT INTO kv_erasure
-                         (space, delete_invocation, key, delete_seq, delete_epoch, delete_epoch_seq,
+                         (space, delete_invocation, {key_column}, delete_seq, delete_epoch, delete_epoch_seq,
                           accepted_at, tier, tier_source, tier_reason, deadline_at, due_at)
                          VALUES ({p}, CURRENT_TIMESTAMP, 'unknown', 'none', 'no_entry', {deadline}, {due})"
                     ),
