@@ -1857,7 +1857,9 @@ mod tests {
                 .checkpoint(&space, "analytics", &handle, false)
                 .await
                 .unwrap();
-            repo.reap_unused_parts(128).await.unwrap();
+            repo.reap_unused_parts_after_lock_timeouts(128)
+                .await
+                .unwrap();
             let n: i64 = fixture
                 .conn
                 .query_one(Statement::from_sql_and_values(
@@ -1906,7 +1908,9 @@ mod tests {
                 .discard_local_state(&(space.to_string(), "analytics".into()))
                 .await
                 .unwrap();
-            repo.reap_unused_parts(128).await.unwrap();
+            repo.reap_unused_parts_after_lock_timeouts(128)
+                .await
+                .unwrap();
             let state=fixture.conn.query_one(Statement::from_string(DbBackend::Postgres,
                 "SELECT max(octet_length(payload))::bigint AS max_bytes,count(*) FILTER(WHERE pg_column_compression(payload) IS NOT NULL)::bigint AS compressed FROM artifact_chunk".to_string())).await.unwrap().unwrap();
             assert!(state.try_get::<i64>("", "max_bytes").unwrap() <= 1024 * 1024);
