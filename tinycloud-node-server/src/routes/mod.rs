@@ -4976,6 +4976,7 @@ mod tests {
     mod revocation_scope;
     mod space_purge_privacy;
     mod threshold_member_network;
+    mod ucan_identity;
 
     use super::*;
     use crate::{
