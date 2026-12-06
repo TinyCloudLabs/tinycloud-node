@@ -12,6 +12,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - *(encryption)* network ML-KEM-768 half and hybrid key wrap v3 unwrap, flag-off ([#796](https://github.com/TinyCloudLabs/tinycloud-node/pull/796))
+- *(sql)* large SQL writes can be chunked: fixes the checkpoint over-limit error for writes over 64 MiB, adds an export guard and pipelined chunk uploads; chunking stays behind the `chunked_artifacts` flag ([#815](https://github.com/TinyCloudLabs/tinycloud-node/pull/815))
 
 ### Fixed
 
