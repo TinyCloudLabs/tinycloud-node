@@ -33,6 +33,10 @@ cors = true
     # synchronous = "full"
     # max_database_bytes = 0             # per database; over it: 507 sql_database_size_limit
     # min_free_bytes = 0                 # disk kept free; short of it: 507 sql_disk_headroom
+    ## Bound node-wide SQL exports (including unread response bodies) separately
+    ## from PostgreSQL artifact transfers. Full: 429 sql_export_busy, Retry-After: 1.
+    ## Env: TINYCLOUD_STORAGE__SQL__MAX_IN_FLIGHT_EXPORTS
+    # max_in_flight_exports = 16
     ## Schema-changing SQL (CREATE/ALTER/DROP of tables, views and indexes) needs
     ## tinycloud.sql/schema (TC-1581); tinycloud.sql/write covers data statements.
     ## "enforce" (default) refuses the statement, "log" runs it and records it
