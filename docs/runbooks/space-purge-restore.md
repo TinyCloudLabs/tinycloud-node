@@ -51,7 +51,7 @@ The database is the only store that goes back in time. Every step below re-appli
    Data bucket `tinycloud-production-blocks`:
    - `aws s3api get-bucket-versioning --bucket tinycloud-production-blocks` returns no `Status`, meaning versioning has never been enabled.
    - `aws s3api get-bucket-lifecycle-configuration --bucket tinycloud-production-blocks` returns `NoSuchLifecycleConfiguration`.
-   - Together, these two results mean a purge's deletes are final and no old version of a purged object remains. That is the state Amos read on 11-19.
+   - Together, these two results mean a purge's deletes are final and no old version of a purged object remains. UNVERIFIED: nobody has read this state in production (the earlier 11-19 reference had no readback behind it); treat it as unknown until step 2 is done.
    - If `Status` is `Enabled` or `Suspended`, old versions of purged objects can still exist. The lifecycle configuration must then hold a rule that expires noncurrent versions 7 days after they become noncurrent and removes expired delete markers.
      - Without that rule, stop: purged bytes are still in the bucket.
      - With it, write in the restore record that old versions of purged objects last up to 7 days plus the provider's lifecycle lag.
