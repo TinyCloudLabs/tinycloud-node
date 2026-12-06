@@ -10581,15 +10581,17 @@ mod test {
                 None,
             )
             .await
+            .map_err(|error| error.to_string())
             .unwrap();
         db.invoke_internal_meeting_snapshot_delete::<crate::storage::memory::MemoryStaging>(
             space.clone(),
             path,
         )
         .await
+        .map_err(|error| error.to_string())
         .unwrap();
         let row = db.conn.query_one(Statement::from_sql_and_values(
-            DatabaseBackend::Sqlite,
+            sea_orm::DbBackend::Sqlite,
             "SELECT tier, tier_source, tier_reason, \
              CAST(strftime('%s',deadline_at) AS INTEGER)-CAST(strftime('%s',accepted_at) AS INTEGER) AS window, \
              CAST(strftime('%s',deadline_at) AS INTEGER)-CAST(strftime('%s',due_at) AS INTEGER) AS margin \
