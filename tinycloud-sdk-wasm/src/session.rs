@@ -21,7 +21,6 @@ use tinycloud_auth::{
     },
     siwe_recap::{Ability, Capability},
     ssi::{
-        claims::chrono::Timelike,
         claims::jwt::NumericDate,
         dids::{DIDBuf, DIDURLBuf},
         jwk::JWK,
@@ -232,6 +231,21 @@ const MIN_INVOCATION_TTL_SECS: u64 = 30;
 /// Upper clamp for a session-configured invocation TTL (footgun guard).
 const MAX_INVOCATION_TTL_SECS: u64 = 3600;
 
+/// Current UTC timestamp as fractional seconds since the Unix epoch.
+fn now_unix_seconds() -> f64 {
+    #[cfg(target_arch = "wasm32")]
+    {
+        js_sys::Date::now() / 1000.0
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system clock after epoch")
+            .as_secs_f64()
+    }
+}
+
 impl Session {
     /// Effective invocation TTL in seconds: the session's configured value
     /// clamped to `[MIN_INVOCATION_TTL_SECS, MAX_INVOCATION_TTL_SECS]`, or
@@ -249,13 +263,10 @@ impl Session {
         actions: impl IntoIterator<Item = (ResourceId, A)>,
         facts: Option<Vec<serde_json::Value>>,
     ) -> Result<TinyCloudInvocation, InvocationError> {
-        use tinycloud_auth::ssi::claims::chrono;
-        // we have to use chrono here because the time crate doesnt support "now_utc" in wasm
-        let now = chrono::Utc::now();
+        let now_secs = now_unix_seconds();
         // Expire `ttl` seconds in the future (session-configurable, default 120).
         let ttl = self.effective_invocation_ttl_secs();
-        let exp =
-            ((now.timestamp() + ttl as i64) as f64) + (now.nanosecond() as f64 / 1_000_000_000.0);
+        let exp = now_secs + (ttl as f64);
         make_invocation(
             actions,
             &self.delegation_cid,
@@ -274,11 +285,9 @@ impl Session {
         actions: impl IntoIterator<Item = (UriString, A)>,
         facts: Option<Vec<serde_json::Value>>,
     ) -> Result<TinyCloudInvocation, InvocationError> {
-        use tinycloud_auth::ssi::claims::chrono;
-        let now = chrono::Utc::now();
+        let now_secs = now_unix_seconds();
         let ttl = self.effective_invocation_ttl_secs();
-        let exp =
-            ((now.timestamp() + ttl as i64) as f64) + (now.nanosecond() as f64 / 1_000_000_000.0);
+        let exp = now_secs + (ttl as f64);
         make_invocation_from_uris(
             actions,
             &self.delegation_cid,
@@ -791,8 +800,6 @@ pub mod test {
 
     #[test]
     fn invocation_ttl_defaults_is_configurable_and_clamped() {
-        use tinycloud_auth::ssi::claims::chrono;
-
         let service: Service = "kv".parse().unwrap();
         let path: Path = "path".parse().unwrap();
         let action: Ability = "tinycloud.kv/get".parse().unwrap();
@@ -823,14 +830,14 @@ pub mod test {
         // Assert the effective TTL through BOTH invoke paths, since each mints
         // its own expiration from the shared helper.
         let assert_ttl = |session: &Session, expected_ttl: i64| {
-            let before = chrono::Utc::now().timestamp();
+            let before = now_unix_seconds().floor() as i64;
             let via_invoke = session
                 .invoke(
                     [(service.clone(), path.clone(), None, None, [action.clone()])],
                     None,
                 )
                 .expect("invoke should mint");
-            let after = chrono::Utc::now().timestamp();
+            let after = now_unix_seconds().floor() as i64;
             assert_exp(before, after, expected_ttl, &via_invoke);
 
             let uri = session
@@ -838,11 +845,11 @@ pub mod test {
                 .clone()
                 .to_resource(service.clone(), Some(path.clone()), None, None)
                 .as_uri();
-            let before = chrono::Utc::now().timestamp();
+            let before = now_unix_seconds().floor() as i64;
             let via_uri = session
                 .invoke_any_uri([(uri, [action.clone()])], None)
                 .expect("invoke_any_uri should mint");
-            let after = chrono::Utc::now().timestamp();
+            let after = now_unix_seconds().floor() as i64;
             assert_exp(before, after, expected_ttl, &via_uri);
         };
 
