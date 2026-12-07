@@ -971,6 +971,7 @@ pub async fn delegate(
     req_span: TracingSpan,
     tinycloud: &State<TinyCloud>,
     policy_v3: &State<crate::policy_v3::PolicyV3Runtime>,
+    space_create_limiter: crate::space_create_limit::MaybeLimiter<'_>,
 ) -> Result<Json<DelegateResponse>, InvokeError> {
     let action_label = "delegation";
     let span = info_span!(parent: &req_span.0, "delegate", action = %action_label);
@@ -987,6 +988,19 @@ pub async fn delegate(
             .ordinary_admission_allowed(tinycloud, &delegation)
             .await
             .map_err(crate::policy_v3::authorization_failure)?;
+        // TC-4519: optional node-wide limit on NEW space creation. A Rocket
+        // instance that never managed the limiter has no limit.
+        if let Some(limiter) = space_create_limiter.0 {
+            limiter
+                .admit(tinycloud.connection(), &delegation.0.capabilities)
+                .await
+                .map_err(|()| {
+                    InvokeError::from((
+                        Status::TooManyRequests,
+                        "space_creation_rate_limited".to_string(),
+                    ))
+                })?;
+        }
         let timer = crate::prometheus::enabled().then(|| {
             crate::prometheus::AUTHORIZED_INVOKE_HISTOGRAM
                 .with_label_values(&["delegate"])

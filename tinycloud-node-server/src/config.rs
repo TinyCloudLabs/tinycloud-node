@@ -53,6 +53,8 @@ pub struct Config {
     #[serde(default)]
     pub session_retire: SessionRetireConfig,
     #[serde(default)]
+    pub space_create_limit: SpaceCreateLimitConfig,
+    #[serde(default)]
     pub share_email: ShareEmailConfig,
     #[serde(default)]
     pub retention: RetentionConfig,
@@ -1200,6 +1202,50 @@ impl Default for PublicSpacesConfig {
             rate_limit_per_minute: default_rate_limit_per_minute(),
             rate_limit_burst: default_rate_limit_burst(),
             storage_limit: default_public_storage_limit(),
+        }
+    }
+}
+
+/// TC-4519: an optional node-wide limit on NEW space creation through
+/// `/delegate` (see `space_create_limit`). Off by default. Environment form:
+/// `TINYCLOUD_SPACE_CREATE_LIMIT__ENABLED`, `__PER_MINUTE`, `__BURST`.
+#[derive(Serialize, Deserialize, Debug, Clone, Hash, PartialEq, Eq)]
+pub struct SpaceCreateLimitConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    /// Sustained new spaces a minute across the whole node.
+    #[serde(default = "default_space_create_per_minute")]
+    pub per_minute: u32,
+    /// New spaces that may be created at once from a full bucket.
+    #[serde(default = "default_space_create_burst")]
+    pub burst: u32,
+}
+
+fn default_space_create_per_minute() -> u32 {
+    crate::space_create_limit::DEFAULT_PER_MINUTE
+}
+
+fn default_space_create_burst() -> u32 {
+    crate::space_create_limit::DEFAULT_BURST
+}
+
+impl SpaceCreateLimitConfig {
+    /// A zero rate or burst would refuse every new space, so an enabled limit
+    /// with either refuses to start.
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if self.enabled && (self.per_minute == 0 || self.burst == 0) {
+            return Err("space_create_limit.per_minute and burst must be at least 1");
+        }
+        Ok(())
+    }
+}
+
+impl Default for SpaceCreateLimitConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            per_minute: default_space_create_per_minute(),
+            burst: default_space_create_burst(),
         }
     }
 }
