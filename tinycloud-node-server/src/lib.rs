@@ -2072,7 +2072,16 @@ pub async fn app_with_control(
                 tokio::pin!(shutdown);
                 loop {
                     tokio::select! {
-                        _ = interval.tick() => report_storage_headroom(&stores),
+                        _ = interval.tick() => {
+                            // `statvfs` is a blocking syscall: keep it off the async
+                            // workers, which are few (one per CPU), so a slow disk
+                            // cannot stall request handling (TC-4519).
+                            let stores = stores.clone();
+                            let _ = tokio::task::spawn_blocking(move || {
+                                report_storage_headroom(&stores)
+                            })
+                            .await;
+                        }
                         _ = &mut shutdown => break,
                     }
                 }
