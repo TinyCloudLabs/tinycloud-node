@@ -765,7 +765,9 @@ Before any CVM mutation the workflow requires:
   is refused by the version guard);
 - the main compose, with its one node digest replaced by 64 zeros, to hash
   to the reviewed N0 template
-  **`cab152dc62760f2de4941b74c6381eeacddb059c4f4fce01eba5d6599fa7b19f`**
+  **`551c7026c8b1c2bc738bb35207078c7b13f70623885909e0df6102d2b5fa8f9f`**
+  (raw `da33998cc6b375c7090b72df96612e7ff1b1242867731ed54b6f342214f89c87` normalized). Before the TC-4519 `db_client_statement_timeout` diagnostic mapping and regenerated Vector config, the template was
+  `cab152dc62760f2de4941b74c6381eeacddb059c4f4fce01eba5d6599fa7b19f`
   (raw `0539c3a001bd8145152200a50282095636bff58fd4d2973c1ee879fbeed33f07` normalized). Before the TC-4519 `artifact_save_slow` event code, its message mapping, its `bytes` and `save_mode` fields and its Vector `slow_load` block (the log-shipper schema, pinned to tinycloud-dev-sam, admits the code) the template was
   `d4b15add168e550842b7362102f1a8298e6b80dc7765dcdf9ea904a7aaebeaa4`
   (raw `59d7c2f46740fb72b5543759f3b337536849f76b65a8a5c22d5d47463f1f8919` normalized). Before the TC-4519 `hydration_slow_load` event code, its message mapping and its shipped `elapsed_ms` in the Vector config (the log-shipper schema, pinned to tinycloud-dev-sam e553c1d3, admits the code) the template was
