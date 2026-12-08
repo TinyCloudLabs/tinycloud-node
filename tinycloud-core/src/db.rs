@@ -777,7 +777,8 @@ const MIGRATION_LOCK_TIMEOUT: &str = "30s";
 /// failure rolls them all back, records none, and is reported as a
 /// [`DbErr::Migration`].
 /// This deliberately uses the raw sea-orm connection and an explicit
-/// `DatabaseTransaction`, not the per-statement client 15s timeout wrapper.
+/// `DatabaseTransaction` with the migration exemption, not the ordinary 20s
+/// client statement bound.
 /// A legacy upload hold is likewise not one statement; neither path gets a
 /// whole-transaction deadline.
 pub async fn migrate(pool: &RecoveringConnection) -> Result<(), DbErr> {

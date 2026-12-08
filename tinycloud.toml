@@ -74,6 +74,7 @@ cors = true
     # statement_timeout_ms = 30000
     # client_statement_timeout_ms = 20000    # per-statement/COMMIT client bound on PostgreSQL; 0 = off
     # read_audit_statement_timeout_ms = 4000 # reserved audit pool per-statement bound; 0 = off
+    # >65,535-bind audit fallback inserts use the 10 s batch bound, not 4 s individually.
     # retry_window_ms = 10000
     ## How long an authorized read waits for its audit record before 503
     ## read_audit_busy (TC-1317). Its data is never returned without the record.
