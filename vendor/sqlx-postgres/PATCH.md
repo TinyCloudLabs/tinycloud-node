@@ -84,35 +84,6 @@ that cancels only *after* its connection was safely returned cannot poison
 another borrower's session.
 
 This cancellation-token scope is opt-in and does not impose a deadline by
-itself. The driver deadline below covers transaction statements that are not
-wrapped in a cancellation scope. Re-apply alongside the sqlx-core scoped
-wrapper and pool release checks on a vendor bump.
+itself. Re-apply alongside the sqlx-core scoped wrapper and pool release
+checks on a vendor bump.
 
-## Client statement deadlines inside opaque transactions (TC-4519)
-
-`PgConnection::set_client_statement_timeout(limit: Option<Duration>,
-pool: &'static str, on_timeout: fn(&'static str, &'static str, u64))`
-configures an opt-in per-statement client deadline after connection setup.
-The callback receives only the pool name, statement kind
-(`select`/`insert`/`update`/`delete`/`begin`/`commit`/`other`) and elapsed
-milliseconds, never SQL or bind values. On expiry the driver returns SQLx
-`Error::Io` with `TimedOut` and the fixed `client_statement_timeout` marker,
-marks the connection cancelled, and the patched pool hard-closes it even
-when a proxy acknowledges the release ping. The default is disabled.
-
-The deadline covers execution preparation and the entire result stream with
-one absolute clock, including SELECT rows, deferred errors and awaited COMMIT.
-Raw BEGIN/SAVEPOINT uses the same deadline across its awaited response.
-No whole-transaction timer is installed: idle time between statements is
-unbounded (including the KV upload wait). The exact command
-`SET LOCAL statement_timeout = 0` exempts subsequent statements and COMMIT
-in the outer transaction after the command completes successfully; the
-exemption is cleared on server `ReadyForQuery` Idle. The command itself is
-still bounded. The driver skips an operation already carrying the core pool's
-scoped cancellation token, avoiding duplicate timeout callbacks for pooled
-statements/BEGIN. It otherwise bounds statements within a transaction and
-raw BEGIN, not unrelated autocommit or connection initialization work.
-Like any pull-based stream, a stream not being polled cannot trigger the
-deadline until polling resumes. Dropping a partly consumed stream ends its
-deadline; normal connection/transaction cleanup remains responsible for
-draining or closing the connection.

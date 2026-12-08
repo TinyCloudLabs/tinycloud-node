@@ -32,12 +32,12 @@
 //! idle queue; it can only go stale while it sits there.
 //!
 //! A client-side deadline drops pooled statement and `BEGIN` futures before
-//! an unresponsive proxy can hold them until the request deadline. On
-//! PostgreSQL the driver also bounds statements inside an explicit
-//! `DatabaseTransaction`, including COMMIT, without bounding time between
-//! statements. The pool discards a timed-out socket even if a late release
-//! ping gets an answer. TC-1054's TCP keepalive, `TCP_USER_TIMEOUT`, and
-//! PostgreSQL [`StatementTimeouts`] provide independent server/socket bounds.
+//! an unresponsive proxy can hold them until the request deadline. The pool
+//! discards a timed-out socket even if a late release ping gets an answer.
+//! Statements inside an opaque SeaORM `DatabaseTransaction` and its direct
+//! `COMMIT` bypass this wrapper. TC-1054's TCP keepalive, `TCP_USER_TIMEOUT`,
+//! and PostgreSQL [`StatementTimeouts`] provide independent server/socket
+//! bounds.
 
 use std::{
     future::Future,
@@ -366,32 +366,9 @@ pub const EXEMPT_STATEMENT_TIMEOUT: &str = "SET LOCAL statement_timeout = 0";
 /// Fixed error marker: no statement text or bind values enter error reporting.
 pub const CLIENT_STATEMENT_TIMEOUT: &str = "client_statement_timeout";
 
-/// The PostgreSQL driver reports this fixed marker as an I/O timeout when a
-/// statement inside SeaORM's opaque transaction reaches its client deadline.
-/// A socket timeout with a different message remains a connection error.
+/// A fixed marker for the pooled client's timeout, with no SQL or bind values.
 pub fn is_client_statement_timeout(error: &DbErr) -> bool {
-    match error {
-        DbErr::Custom(marker) => marker == CLIENT_STATEMENT_TIMEOUT,
-        DbErr::Conn(RuntimeErr::SqlxError(SqlxError::Io(io)))
-        | DbErr::Exec(RuntimeErr::SqlxError(SqlxError::Io(io)))
-        | DbErr::Query(RuntimeErr::SqlxError(SqlxError::Io(io))) => {
-            io.kind() == std::io::ErrorKind::TimedOut && io.to_string() == CLIENT_STATEMENT_TIMEOUT
-        }
-        _ => false,
-    }
-}
-
-/// Driver callback for transaction statements that bypass `RecoveringConnection`.
-/// The caller supplies only fixed pool and statement labels, never SQL or binds.
-pub fn observe_driver_client_timeout(pool: &'static str, kind: &'static str, elapsed_ms: u64) {
-    observe_db_connection_event(DbConnectionEvent::ClientStatementTimedOut);
-    crate::db_retry::stamp_overload("statement_timeout");
-    tracing::warn!(
-        pool,
-        statement_kind = kind,
-        elapsed_ms,
-        "database client statement timed out"
-    );
+    matches!(error, DbErr::Custom(marker) if marker == CLIENT_STATEMENT_TIMEOUT)
 }
 
 fn statement_kind(sql: &str) -> &'static str {
@@ -515,8 +492,7 @@ impl TransactionTrait for RecoveringConnection {
         let transaction = self
             .run("begin", "begin", true, || self.conn.begin())
             .await?;
-        // The driver bounds subsequent PostgreSQL transaction statements and
-        // COMMIT; the opaque SeaORM transaction bypasses this wrapper.
+        // The opaque SeaORM transaction bypasses this pooled-operation bound.
         note_transaction_began();
         self.scope_local_timeout(transaction).await
     }
