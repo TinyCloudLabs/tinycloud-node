@@ -765,7 +765,9 @@ Before any CVM mutation the workflow requires:
   is refused by the version guard);
 - the main compose, with its one node digest replaced by 64 zeros, to hash
   to the reviewed N0 template
-  **`551c7026c8b1c2bc738bb35207078c7b13f70623885909e0df6102d2b5fa8f9f`**
+  **`2b4dac642fdce1d95b5a7f271de91533505e021b8d1cb135e8b9a7a97ed97541`**
+  (raw `d06a28dcc7417dee9e01f3f9979f6a0267acd9dfe17c544bc53ad0f49b7313f1` normalized). Before the TC-4519 `ROCKET_WORKERS=8` env the template was
+  `551c7026c8b1c2bc738bb35207078c7b13f70623885909e0df6102d2b5fa8f9f`
   (raw `da33998cc6b375c7090b72df96612e7ff1b1242867731ed54b6f342214f89c87` normalized). Before the TC-4519 `db_client_statement_timeout` diagnostic mapping and regenerated Vector config, the template was
   `cab152dc62760f2de4941b74c6381eeacddb059c4f4fce01eba5d6599fa7b19f`
   (raw `0539c3a001bd8145152200a50282095636bff58fd4d2973c1ee879fbeed33f07` normalized). Before the TC-4519 `artifact_save_slow` event code, its message mapping, its `bytes` and `save_mode` fields and its Vector `slow_load` block (the log-shipper schema, pinned to tinycloud-dev-sam, admits the code) the template was

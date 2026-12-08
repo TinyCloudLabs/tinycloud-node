@@ -157,6 +157,11 @@ services:
       # cliff 4x (thread stacks are virtual memory). This service sets no
       # pids_limit; the CVM kernel limit was not checked.
       ROCKET_MAX_BLOCKING: "4096"
+      # TC-4519: Rocket's default is one async worker per visible CPU (2 on the
+      # tdx.medium CVM). Sync syscalls and short CPU stalls on a worker stall
+      # accept for every request, so keep more workers than CPUs. Blocking
+      # work still belongs on the blocking pool; this is headroom, not a fix.
+      ROCKET_WORKERS: "8"
 
   dstack-ingress:
     image: ghcr.io/tinycloudlabs/tinycloud-node-ingress@sha256:7e5dc37a04ad45a900b5da2761368ddad28b2c126a7240e1f50a813e2e875e9d
