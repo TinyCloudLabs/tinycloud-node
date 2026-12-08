@@ -103,6 +103,18 @@ type SpaceSequenceLockRegistry = Arc<tokio::sync::Mutex<HashMap<SpaceId, Weak<Sp
 /// Guards returned by [`SpaceDatabase::acquire_space_sequence_guards`]; hold
 /// them until the transaction commits or rolls back.
 pub type SpaceSequenceGuards = Vec<tokio::sync::OwnedMutexGuard<()>>;
+/// Per-delegatee in-process lock (TC-4519). On PostgreSQL the first write of
+/// storing a delegation to a `did:key` takes that key's session-retire
+/// advisory lock (`session_retire::lock_key`) and holds it to commit, so
+/// every delegation to one delegatee runs one transaction at a time. Taken
+/// BEFORE `BEGIN`, after the chain and space-sequence guards (the order the
+/// database locks are taken in), those waiters queue in memory instead of
+/// each holding a pool connection while blocked on the advisory lock.
+type DelegateeLock = tokio::sync::Mutex<()>;
+type DelegateeLockRegistry = Arc<tokio::sync::Mutex<HashMap<String, Weak<DelegateeLock>>>>;
+/// Guards returned by [`SpaceDatabase::acquire_delegatee_guards`]; hold them
+/// until the transaction commits or rolls back.
+pub type DelegateeGuards = Vec<tokio::sync::OwnedMutexGuard<()>>;
 
 /// Per-delegation guard protecting revocation ordering (TC-324).
 ///
@@ -396,6 +408,7 @@ pub struct SpaceDatabase<C, B, S> {
     revocation_chain_locks: ChainLockRegistry,
     kv_object_locks: KvObjectLockRegistry,
     space_sequence_locks: SpaceSequenceLockRegistry,
+    delegatee_locks: DelegateeLockRegistry,
     // SQLite lock order everywhere: per-space sequence guard, then writer
     // mutex, then BEGIN. Freeze takes only the writer mutex. PostgreSQL has no
     // writer mutex and takes its sequence guard after uploading.
@@ -905,6 +918,7 @@ where
             revocation_chain_locks: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             kv_object_locks: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             space_sequence_locks: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            delegatee_locks: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             writer_lock,
             read_audit,
             database_fence_cache: Arc::new(
@@ -1272,6 +1286,51 @@ impl<C, B, K> SpaceDatabase<C, B, K> {
             guards.push(guard);
         }
         log_slow_space_guard_wait(wait_start.elapsed(), guards.len());
+        guards
+    }
+
+    /// Hold the in-process lock of each retirable (`did:key`) delegatee in
+    /// `dids`, in sorted order, until the transaction commits or rolls back
+    /// (TC-4519). Callers take these after any chain and space-sequence
+    /// guards and before the SQLite writer lock and `BEGIN`: the same order
+    /// the database takes the matching locks in, so no wait cycle can form.
+    /// Other DIDs take no lock.
+    pub async fn acquire_delegatee_guards<'a>(
+        &self,
+        dids: impl IntoIterator<Item = &'a str>,
+    ) -> DelegateeGuards {
+        let mut dids = dids
+            .into_iter()
+            .filter(|did| crate::models::session_retire::is_retirable(did))
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        dids.sort_unstable();
+        dids.dedup();
+        if dids.is_empty() {
+            return Vec::new();
+        }
+        let locks = {
+            let mut registry = self.delegatee_locks.lock().await;
+            registry.retain(|_, lock| lock.strong_count() > 0);
+            dids.into_iter()
+                .map(|did| {
+                    if let Some(lock) = registry.get(&did).and_then(Weak::upgrade) {
+                        lock
+                    } else {
+                        let lock = Arc::new(DelegateeLock::new(()));
+                        registry.insert(did, Arc::downgrade(&lock));
+                        lock
+                    }
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut guards = Vec::with_capacity(locks.len());
+        for lock in locks {
+            let timer = sqlx_core::request_telemetry::LockTimer::new();
+            let guard = lock.lock_owned().await;
+            drop(timer);
+            guards.push(guard);
+        }
         guards
     }
 }
@@ -2536,6 +2595,9 @@ where
         let registry_spaces = self.registry_registration_spaces(&events).await?;
         let spaces = sequence_spaces(&self.conn, &events).await?;
         let _sequence_guards = self.acquire_space_sequence_guards(&spaces).await;
+        let _delegatee_guards = self
+            .acquire_delegatee_guards(delegation_delegatees(&events))
+            .await;
         let _writer = match &self.writer_lock {
             Some(lock) => Some(lock.lock().await),
             None => None,
@@ -3186,6 +3248,9 @@ where
             .await
             .map_err(|error| carried_refusal("delegations".to_owned(), error))?;
         let _sequence_guards = self.acquire_space_sequence_guards(&spaces).await;
+        let _delegatee_guards = self
+            .acquire_delegatee_guards(std::iter::once(did).chain(delegation_delegatees(&events)))
+            .await;
         let _writer = match &self.writer_lock {
             Some(lock) => Some(lock.lock().await),
             None => None,
@@ -5295,6 +5360,16 @@ impl<S: StorageSetup, K: Secrets> From<revocation::Error> for TxError<S, K> {
             revocation::Error::Db(e) => Self::Db(e),
         }
     }
+}
+
+/// The delegatees of the delegations in `events`: the DIDs whose session-retire
+/// advisory lock storing them takes (TC-4519). Callers hold the matching
+/// in-process guards (`acquire_delegatee_guards`) before `BEGIN`.
+fn delegation_delegatees(events: &[Event]) -> impl Iterator<Item = &str> {
+    events.iter().filter_map(|event| match event {
+        Event::Delegation(delegation) => Some(delegation.0.delegate.as_str()),
+        _ => None,
+    })
 }
 
 /// Spaces whose `event_order` a transaction over `events` may append to: the
@@ -14634,6 +14709,50 @@ mod test {
     async fn space_guard_wait_below_the_threshold_logs_nothing() {
         let events = contended_space_guard_wait(std::time::Duration::from_millis(150)).await;
         assert!(events.is_empty(), "{events:?}");
+    }
+
+    /// TC-4519: poll a guard future once; `None` while it is queued.
+    fn poll_once<F: std::future::Future + Unpin>(future: &mut F) -> Option<F::Output> {
+        use std::task::Poll;
+        let waker = futures::task::noop_waker();
+        let mut cx = std::task::Context::from_waker(&waker);
+        match std::pin::Pin::new(future).poll(&mut cx) {
+            Poll::Ready(output) => Some(output),
+            Poll::Pending => None,
+        }
+    }
+
+    #[tokio::test]
+    async fn delegatee_guards_queue_same_did_key_and_release_in_order() {
+        let db = get_db().await.unwrap();
+        let held = db
+            .acquire_delegatee_guards(["did:key:z6MkA", "did:key:z6MkB"])
+            .await;
+        assert_eq!(held.len(), 2);
+        // Same delegatee, either argument order and with a duplicate: waits
+        // (sorted acquisition, so the opposite order cannot deadlock).
+        let mut same = Box::pin(db.acquire_delegatee_guards([
+            "did:key:z6MkB",
+            "did:key:z6MkA",
+            "did:key:z6MkB",
+        ]));
+        assert!(poll_once(&mut same).is_none(), "same delegatee must queue");
+        // Another delegatee is independent.
+        let mut other = Box::pin(db.acquire_delegatee_guards(["did:key:z6MkC"]));
+        assert_eq!(poll_once(&mut other).map(|g| g.len()), Some(1));
+        drop(held);
+        let released = poll_once(&mut same).expect("released with the first holder");
+        assert_eq!(released.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn delegatee_guards_ignore_dids_that_take_no_retire_lock() {
+        let db = get_db().await.unwrap();
+        let did = "did:pkh:eip155:1:0x0000000000000000000000000000000000000001";
+        let first = db.acquire_delegatee_guards([did]).await;
+        assert!(first.is_empty());
+        let mut second = Box::pin(db.acquire_delegatee_guards([did]));
+        assert_eq!(poll_once(&mut second).map(|g| g.len()), Some(0));
     }
 
     #[test]
