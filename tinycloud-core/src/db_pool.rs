@@ -230,6 +230,7 @@ impl RecoveringConnection {
             Err(_) => {
                 observe_db_connection_event(DbConnectionEvent::ClientStatementTimedOut);
                 tracing::warn!(
+                    event = "db_client_statement_timeout",
                     pool = self.pool_name,
                     statement_kind = kind,
                     operation,
@@ -407,6 +408,7 @@ pub fn observe_driver_client_timeout(pool: &'static str, kind: &'static str, ela
     observe_db_connection_event(DbConnectionEvent::ClientStatementTimedOut);
     crate::db_retry::stamp_overload("statement_timeout");
     tracing::warn!(
+        event = "db_client_statement_timeout",
         pool,
         statement_kind = kind,
         elapsed_ms,
