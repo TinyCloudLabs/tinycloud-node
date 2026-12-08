@@ -2504,7 +2504,7 @@ fn default_database_read_audit_wait_ms() -> u64 {
 }
 
 fn default_database_read_audit_connections() -> u32 {
-    6
+    4
 }
 
 impl Default for DatabaseConfig {
@@ -2929,7 +2929,7 @@ mod tests {
     #[test]
     fn client_statement_bounds_default_parse_and_validate() {
         let defaults = DatabaseConfig::default();
-        assert_eq!(defaults.read_audit_connections, 6);
+        assert_eq!(defaults.read_audit_connections, 4);
         let parsed: DatabaseConfig = serde_json::from_str(
             r#"{"client_statement_timeout_ms":0,"read_audit_statement_timeout_ms":0,"read_audit_connections":0}"#,
         )
