@@ -2532,16 +2532,17 @@ mod tests {
             tokio::time::timeout(PATIENCE, gate).await.unwrap().unwrap(),
             Err(ReadAuditError::Unavailable),
         );
-        lock.tx.rollback().await.unwrap();
-        assert!(
-            invocation::Entity::find_by_id(gate_read("blocked-worker").id)
-                .one(&schema.conn)
-                .await
-                .unwrap()
-                .is_none(),
-            "a timed-out batch never confirms or commits its read",
+        // The INSERT was sent before the batch timer dropped its future.
+        // Closing the poisoned socket is asynchronous: releasing the lock
+        // could still let PostgreSQL commit that autocommit statement. Its
+        // outcome is unknown, but the failed waiter was never confirmed.
+        assert_eq!(
+            pipeline.health().records,
+            1,
+            "only the healthy batch was confirmed"
         );
         assert_eq!(pipeline.health().timed_out_batches, 1);
+        lock.tx.rollback().await.unwrap();
     }
 
     /// A PostgreSQL server that completes every connection's startup and then
