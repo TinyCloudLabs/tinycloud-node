@@ -57,6 +57,8 @@ pub struct Config {
     #[serde(default)]
     pub retention: RetentionConfig,
     #[serde(default)]
+    pub kv_erasure: KvErasureConfig,
+    #[serde(default)]
     pub epoch_head_backfill: EpochHeadBackfillConfig,
     #[serde(default)]
     pub sql_store: SqlStoreConfig,
@@ -175,6 +177,11 @@ pub struct EncryptionNetworkConfig {
     /// Require v2 incoming network-key wraps.
     #[serde(default)]
     pub key_wrap_require_v2: bool,
+    /// Give each network created from now on an ML-KEM-768 half (key wrap
+    /// v3) and advertise it as `publicKemKey`. Existing networks are never
+    /// changed, and a network that has a half opens v3 wraps either way.
+    #[serde(default)]
+    pub network_kem_v3: bool,
     #[serde(default)]
     pub deletion_ledger_path: Option<std::path::PathBuf>,
     /// A threshold member's share directory: an absolute path on a private
@@ -1336,6 +1343,42 @@ impl HooksConfig {
     }
 }
 
+/// `[kv_erasure] mode`, also `TINYCLOUD_KV_ERASURE_MODE`. No mode in
+/// this binary may release history or remove bytes.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, Hash, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum KvErasureMode {
+    #[default]
+    Off,
+    DryRun,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Hash, PartialEq, Eq, Default)]
+pub struct KvErasureConfig {
+    #[serde(default)]
+    pub mode: KvErasureMode,
+}
+
+#[cfg(test)]
+mod kv_erasure_config_tests {
+    use super::*;
+
+    #[test]
+    fn default_is_off_and_enforce_is_refused() {
+        assert_eq!(KvErasureConfig::default().mode, KvErasureMode::Off);
+        assert_eq!(
+            serde_json::from_str::<KvErasureConfig>(r#"{"mode":"dry_run"}"#)
+                .unwrap()
+                .mode,
+            KvErasureMode::DryRun
+        );
+        let error = serde_json::from_str::<KvErasureConfig>(r#"{"mode":"enforce"}"#)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("enforce"), "{error}");
+    }
+}
+
 /// Retention sweep policy for terminal `hook_delivery` rows and expired
 /// `signed_kv_ticket` rows (TC-287).
 ///
@@ -1867,10 +1910,10 @@ pub struct SqlStorageConfig {
     /// Opt-in PostgreSQL checkpoint parts (TC-2917); requires explicit capacities.
     #[serde(default)]
     pub chunked_artifacts: bool,
-    #[serde(default)]
-    pub chunked_artifact_max_bytes: u64,
-    #[serde(default)]
-    pub chunked_account_max_bytes: u64,
+    #[serde(default = "default_sql_chunked_bytes")]
+    pub chunked_artifact_max_bytes: ByteUnit,
+    #[serde(default = "default_sql_chunked_bytes")]
+    pub chunked_account_max_bytes: ByteUnit,
     #[serde(default)]
     pub path: Option<String>,
     #[serde(default = "default_sql_memory_threshold")]
@@ -1938,6 +1981,15 @@ pub struct SqlStorageConfig {
     /// it below `max_artifact_write_bytes`, or with that off.
     #[serde(default = "default_sql_max_artifact_read_bytes")]
     pub max_artifact_read_bytes: ByteUnit,
+    /// Per-space cap on SQL exports still being prepared or downloaded.
+    /// Default 2; 0 and values above 64 are refused at startup. A full
+    /// cap answers `429 sql_export_busy` with `Retry-After`.
+    #[serde(default = "default_sql_max_in_flight_exports_per_space")]
+    pub max_in_flight_exports_per_space: usize,
+}
+
+fn default_sql_chunked_bytes() -> ByteUnit {
+    ByteUnit::Byte(0)
 }
 
 fn default_sql_max_database_bytes() -> ByteUnit {
@@ -1954,6 +2006,10 @@ fn default_sql_max_artifact_write_bytes() -> ByteUnit {
 
 fn default_sql_max_artifact_read_bytes() -> ByteUnit {
     ByteUnit::Byte(tinycloud_core::database_artifacts::DEFAULT_MAX_ARTIFACT_READ_BYTES)
+}
+
+fn default_sql_max_in_flight_exports_per_space() -> usize {
+    tinycloud_core::sql::DEFAULT_MAX_IN_FLIGHT_EXPORTS_PER_SPACE
 }
 
 fn default_sql_memory_threshold() -> ByteUnit {
@@ -2007,6 +2063,9 @@ impl SqlStorageConfig {
         if self.actor_idle_timeout_secs == 0 {
             return Err("storage.sql.actor_idle_timeout_secs must be at least 1");
         }
+        if !(1..=64).contains(&self.max_in_flight_exports_per_space) {
+            return Err("storage.sql.max_in_flight_exports_per_space must be between 1 and 64");
+        }
         let read = self.max_artifact_read_bytes.as_u64();
         let write = self.max_artifact_write_bytes.as_u64();
         if read != 0 && (write == 0 || read < write) {
@@ -2022,8 +2081,8 @@ impl Default for SqlStorageConfig {
     fn default() -> Self {
         Self {
             chunked_artifacts: false,
-            chunked_artifact_max_bytes: 0,
-            chunked_account_max_bytes: 0,
+            chunked_artifact_max_bytes: default_sql_chunked_bytes(),
+            chunked_account_max_bytes: default_sql_chunked_bytes(),
             path: None,
             memory_threshold: default_sql_memory_threshold(),
             lock_wait_timeout_ms: default_sql_lock_wait_timeout_ms(),
@@ -2037,6 +2096,7 @@ impl Default for SqlStorageConfig {
             ddl_requires_schema: DdlPolicy::default(),
             max_artifact_write_bytes: default_sql_max_artifact_write_bytes(),
             max_artifact_read_bytes: default_sql_max_artifact_read_bytes(),
+            max_in_flight_exports_per_space: default_sql_max_in_flight_exports_per_space(),
         }
     }
 }
@@ -2670,8 +2730,8 @@ mod tests {
             let mut config = Config::default();
             config.storage.database = Some("postgres://test@localhost/test".into());
             config.storage.sql.chunked_artifacts = true;
-            config.storage.sql.chunked_artifact_max_bytes = ceiling;
-            config.storage.sql.chunked_account_max_bytes = ceiling * 4;
+            config.storage.sql.chunked_artifact_max_bytes = ByteUnit::Byte(ceiling);
+            config.storage.sql.chunked_account_max_bytes = ByteUnit::Byte(ceiling * 4);
             config.storage.duckdb.min_free_bytes = floor.map(ByteUnit::Byte);
             config
         };
@@ -2899,6 +2959,38 @@ mod tests {
         }
     }
 
+    #[test]
+    fn chunked_artifact_limits_parse_byte_units_and_raw_integers() {
+        let from_units: SqlStorageConfig = toml::from_str(
+            r#"
+            chunked_artifacts = true
+            chunked_artifact_max_bytes = "320 MiB"
+            chunked_account_max_bytes = "4 GiB"
+            "#,
+        )
+        .unwrap();
+        assert!(from_units.chunked_artifacts);
+        assert_eq!(
+            from_units.chunked_artifact_max_bytes.as_u64(),
+            320 * 1024 * 1024
+        );
+        assert_eq!(
+            from_units.chunked_account_max_bytes.as_u64(),
+            4 * 1024 * 1024 * 1024
+        );
+
+        let from_raw: SqlStorageConfig = toml::from_str(
+            r#"
+            chunked_artifacts = true
+            chunked_artifact_max_bytes = 335544320
+            chunked_account_max_bytes = 4294967296
+            "#,
+        )
+        .unwrap();
+        assert_eq!(from_raw.chunked_artifact_max_bytes.as_u64(), 335_544_320);
+        assert_eq!(from_raw.chunked_account_max_bytes.as_u64(), 4_294_967_296);
+    }
+
     /// TC-2954: a statement timeout above PostgreSQL's largest is refused at
     /// startup instead of failing every connection after the old node has
     /// stopped.
@@ -2959,6 +3051,18 @@ mod tests {
         assert!(!default.key_wrap_v2);
         let enabled: EncryptionNetworkConfig = toml::from_str("key_wrap_v2 = true").unwrap();
         assert!(enabled.key_wrap_v2);
+        assert!(enabled.validate().is_ok());
+    }
+
+    #[test]
+    fn encryption_network_kem_v3_is_default_off_and_opt_in() {
+        assert!(!Config::default().encryption_network.network_kem_v3);
+        let default: EncryptionNetworkConfig = toml::from_str("").unwrap();
+        assert!(!default.network_kem_v3);
+        let enabled: EncryptionNetworkConfig = toml::from_str("network_kem_v3 = true").unwrap();
+        assert!(enabled.network_kem_v3);
+        assert!(!enabled.key_wrap_v2);
+        assert!(!enabled.key_wrap_require_v2);
         assert!(enabled.validate().is_ok());
     }
 
@@ -3050,6 +3154,26 @@ mod tests {
         assert!(!config.delegated_caveats_enforced);
         let config: SqlConfig = toml::from_str("delegated_caveats_enforced = true").unwrap();
         assert!(config.delegated_caveats_enforced);
+    }
+
+    #[test]
+    fn sql_export_capacity_defaults_to_2_per_space_and_refuses_invalid_limits() {
+        assert_eq!(
+            SqlStorageConfig::default().max_in_flight_exports_per_space,
+            2
+        );
+        let parsed: SqlStorageConfig =
+            toml::from_str("max_in_flight_exports_per_space = 64").unwrap();
+        assert_eq!(parsed.max_in_flight_exports_per_space, 64);
+        for (limit, valid) in [(0, false), (1, true), (2, true), (64, true), (65, false)] {
+            let mut config = Config::default();
+            config.storage.sql.max_in_flight_exports_per_space = limit;
+            assert_eq!(
+                crate::resolve_runtime_config(&config).is_ok(),
+                valid,
+                "{limit}"
+            );
+        }
     }
 
     /// A space ID in the canonical form that `validate_for_database` accepts.
@@ -4253,5 +4377,20 @@ mod tests {
         config.share_email.links_origin = "https://127.0.0.1".into();
         config.share_email.links_origin_allow_private = true;
         assert!(crate::resolve_runtime_config(&config).is_ok());
+    }
+
+    #[test]
+    fn mysql_accepts_delete_recording_but_refuses_the_count_worker_at_boot() {
+        let mut config = Config::default();
+        config.storage.database = Some("mysql://localhost/unused".into());
+        assert!(crate::resolve_runtime_config(&config).is_ok());
+        config.kv_erasure.mode = KvErasureMode::DryRun;
+        let error = crate::resolve_runtime_config(&config).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("kv_erasure dry_run excludes MySQL"),
+            "{error}"
+        );
     }
 }

@@ -101,6 +101,14 @@ impl DatabaseArtifactRepository for SizeTrackingArtifactRepository {
         self.inner.max_write_bytes()
     }
 
+    fn effective_max_write_bytes(&self, service: &str, space: &str, name: &str) -> u64 {
+        self.inner.effective_max_write_bytes(service, space, name)
+    }
+
+    fn max_read_bytes(&self) -> u64 {
+        self.inner.max_read_bytes()
+    }
+
     async fn load_meta(
         &self,
         service: &str,

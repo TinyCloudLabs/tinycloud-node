@@ -776,6 +776,15 @@ pub async fn app(config: &Figment) -> Result<Rocket<Build>> {
 pub fn resolve_runtime_config(tinycloud_config: &Config) -> Result<Config> {
     let mut resolved = tinycloud_config.clone();
     resolved.hooks.validate().map_err(anyhow::Error::msg)?;
+    if let Ok(mode) = std::env::var("TINYCLOUD_KV_ERASURE_MODE") {
+        resolved.kv_erasure.mode = match mode.as_str() {
+            "off" => config::KvErasureMode::Off,
+            "dry_run" => config::KvErasureMode::DryRun,
+            _ => anyhow::bail!(
+                "kv_erasure.mode={mode} is unavailable: this binary supports only off and dry_run; enforce cannot erase data"
+            ),
+        };
+    }
     resolved.database.validate().map_err(anyhow::Error::msg)?;
     resolved
         .storage
@@ -804,11 +813,13 @@ pub fn resolve_runtime_config(tinycloud_config: &Config) -> Result<Config> {
             resolved.storage.database().starts_with("postgres"),
             "chunked artifacts require PostgreSQL"
         );
+        let artifact_cap = resolved.storage.sql.chunked_artifact_max_bytes.as_u64();
+        let account_cap = resolved.storage.sql.chunked_account_max_bytes.as_u64();
         anyhow::ensure!(
-            resolved.storage.sql.chunked_artifact_max_bytes > 0
-                && resolved.storage.sql.chunked_account_max_bytes > 0
-                && resolved.storage.sql.chunked_artifact_max_bytes <= i64::MAX as u64
-                && resolved.storage.sql.chunked_account_max_bytes <= i64::MAX as u64,
+            artifact_cap > 0
+                && account_cap > 0
+                && artifact_cap <= i64::MAX as u64
+                && account_cap <= i64::MAX as u64,
             "chunked artifacts require explicit positive capacities within int64"
         );
         // A DuckDB write's reservation is its database's size when it starts.
@@ -816,11 +827,15 @@ pub fn resolve_runtime_config(tinycloud_config: &Config) -> Result<Config> {
         // larger, so the floor must hold one artifact ceiling for that copy.
         #[cfg(feature = "duckdb")]
         anyhow::ensure!(
-            resolved.storage.duckdb.effective_min_free_bytes(true)
-                >= resolved.storage.sql.chunked_artifact_max_bytes,
+            resolved.storage.duckdb.effective_min_free_bytes(true) >= artifact_cap,
             "storage.duckdb.min_free_bytes must be at least storage.sql.chunked_artifact_max_bytes when chunked artifacts are enabled"
         );
     }
+    anyhow::ensure!(
+        resolved.kv_erasure.mode != config::KvErasureMode::DryRun
+            || !resolved.storage.database().starts_with("mysql"),
+        "kv_erasure dry_run excludes MySQL"
+    );
 
     resolved
         .storage
@@ -1199,6 +1214,7 @@ pub async fn app_with_control(
     )
     .with_key_wrap_v2(tinycloud_config.encryption_network.key_wrap_v2)
     .with_key_wrap_require_v2(tinycloud_config.encryption_network.key_wrap_require_v2)
+    .with_network_kem(tinycloud_config.encryption_network.network_kem_v3)
     .with_key_cap_per_network(
         tinycloud_config
             .encryption_network
@@ -1402,12 +1418,22 @@ pub async fn app_with_control(
                 .max_artifact_read_bytes
                 .as_u64(),
         )
-        .with_chunk_limits(tinycloud_config.storage.sql.chunked_artifacts.then_some(
-            tinycloud_core::database_artifacts::chunks::ChunkLimits {
-                artifact_bytes: tinycloud_config.storage.sql.chunked_artifact_max_bytes,
-                account_bytes: tinycloud_config.storage.sql.chunked_account_max_bytes,
-            },
-        ));
+        .with_chunk_limits(
+            tinycloud_config.storage.sql.chunked_artifacts.then_some(
+                tinycloud_core::database_artifacts::chunks::ChunkLimits {
+                    artifact_bytes: tinycloud_config
+                        .storage
+                        .sql
+                        .chunked_artifact_max_bytes
+                        .as_u64(),
+                    account_bytes: tinycloud_config
+                        .storage
+                        .sql
+                        .chunked_account_max_bytes
+                        .as_u64(),
+                },
+            ),
+        );
     raw_artifact_repository.configure_chunked_storage().await?;
     let artifact_collector = raw_artifact_repository
         .chunk_storage_active()
@@ -1448,6 +1474,9 @@ pub async fn app_with_control(
         database_artifact_repository.clone(),
     )
     .with_wait_bounds(tinycloud_config.storage.sql.wait_bounds())
+    .with_max_in_flight_exports_per_space(
+        tinycloud_config.storage.sql.max_in_flight_exports_per_space,
+    )
     .with_durability(sql_durability)
     .with_ddl_policy(tinycloud_config.storage.sql.ddl_requires_schema)
     .with_retry_policy(seed_conn.retry_policy());
@@ -1560,6 +1589,9 @@ pub async fn app_with_control(
     spawn_webhook_dispatcher(webhook_dispatcher);
 
     let orphan_conn = seed_conn.clone();
+    let erasure_mode = tinycloud_config.kv_erasure.mode;
+    let erasure_conn = seed_conn.clone();
+    let erasure_store = orphan_store.clone();
 
     // TC-326: capture handles for the telemetry DB sampler before `tinycloud`
     // is moved into Rocket-managed state below.
@@ -1699,6 +1731,61 @@ pub async fn app_with_control(
                 })
             },
         ))
+        .attach(AdHoc::on_liftoff("kv-erasure-dry-run", move |rocket| {
+            let conn = erasure_conn.clone();
+            let store = erasure_store.clone();
+            let shutdown = rocket.shutdown();
+            Box::pin(async move {
+                if erasure_mode == config::KvErasureMode::DryRun {
+                    tokio::spawn(async move {
+                        let mut interval = tokio::time::interval(Duration::from_secs(60));
+                        let mut cursor = None;
+                        tokio::pin!(shutdown);
+                        loop {
+                            tokio::select! {
+                                _ = interval.tick() => {
+                                    let started = std::time::Instant::now();
+                                    match tinycloud_core::kv_erasure::dry_run(&conn, &store, cursor.as_ref()).await {
+                                        Ok((counts, next)) => {
+                                            cursor = next;
+                                            ::tracing::info!(
+                                            target: "tinycloud::kv_erasure",
+                                            rows_due = counts.rows_due,
+                                            kv_write_rows = counts.writes,
+                                            blobs = counts.blobs,
+                                            bytes = counts.bytes,
+                                            kept_live = counts.kept_live,
+                                            kept_history = counts.kept_history,
+                                            tier_free = counts.tier_free,
+                                            tier_paid = counts.tier_paid,
+                                            tier_unknown = counts.tier_unknown,
+                                            elapsed_ms = started.elapsed().as_millis() as u64,
+                                                "kv erasure dry-run counts"
+                                            );
+                                        },
+                                        Err(_) => ::tracing::info!(
+                                            target: "tinycloud::kv_erasure",
+                                            rows_due = 0,
+                                            kv_write_rows = 0,
+                                            blobs = 0,
+                                            bytes = 0,
+                                            kept_live = 0,
+                                            kept_history = 0,
+                                            tier_free = 0,
+                                            tier_paid = 0,
+                                            tier_unknown = 0,
+                                            elapsed_ms = started.elapsed().as_millis() as u64,
+                                            "kv erasure dry-run counts unavailable"
+                                        ),
+                                    }
+                                }
+                                _ = &mut shutdown => break,
+                            }
+                        }
+                    });
+                }
+            })
+        }))
         .attach(AdHoc::on_liftoff("kv-orphan-cleanup", move |rocket| {
             let conn = orphan_conn.clone();
             let store = orphan_store.clone();
@@ -2052,21 +2139,27 @@ const CORS_PREFLIGHT_MAX_AGE_SECS: u32 = 7200;
 
 /// `Retry-After` on a failure that is safe to retry (TC-1054, TC-1274).
 ///
-/// Routes report these as plain-text `(Status, String)` `503`s whose body
-/// starts with [`routes::UNAVAILABLE_RETRYABLE`] or
-/// [`routes::REQUEST_TIMEOUT`] (`Retry-After: 1`), or [`routes::SQL_BUSY`]
-/// (`Retry-After: 5`). Other `503`s (cutover fence, missing configuration)
-/// and the `500` [`routes::OUTCOME_UNKNOWN`] get no header.
+/// Routes report retryable `503`s as plain-text bodies beginning with
+/// [`routes::UNAVAILABLE_RETRYABLE`] or [`routes::REQUEST_TIMEOUT`]
+/// (`Retry-After: 1`), or [`routes::SQL_BUSY`] (`Retry-After: 5`).
+/// Export capacity refusals are `429` with [`routes::SQL_EXPORT_BUSY`]
+/// (`Retry-After: 1`). Other `503`s and `429`s get no header.
 fn retry_after_fairing() -> AdHoc {
     AdHoc::on_response("Retry-After", |_, resp| {
         Box::pin(async move {
-            if resp.status() != rocket::http::Status::ServiceUnavailable {
+            let status = resp.status();
+            if status != rocket::http::Status::ServiceUnavailable
+                && status != rocket::http::Status::TooManyRequests
+            {
                 return;
             }
             let Ok(body) = resp.body_mut().to_string().await else {
                 return;
             };
-            let retry_after = if body.starts_with(routes::SQL_BUSY)
+            let retry_after = if status == rocket::http::Status::TooManyRequests {
+                body.starts_with(routes::SQL_EXPORT_BUSY)
+                    .then_some(routes::RETRY_AFTER_SECS)
+            } else if body.starts_with(routes::SQL_BUSY)
                 || body.starts_with(routes::READ_AUDIT_BUSY)
             {
                 Some(routes::SQL_BUSY_RETRY_AFTER_SECS)
@@ -3120,6 +3213,96 @@ mod retry_after_fairing_tests {
             );
             assert!(!response.into_string().await.unwrap().is_empty(), "{path}");
         }
+    }
+
+    #[get("/export/<other>")]
+    async fn export_sql(
+        other: bool,
+        sql: &rocket::State<tinycloud_core::sql::SqlService>,
+        spaces: &rocket::State<(
+            tinycloud_auth::resource::SpaceId,
+            tinycloud_auth::resource::SpaceId,
+        )>,
+    ) -> Result<crate::auth_guards::InvOut<futures::io::Cursor<Vec<u8>>>, (Status, String)> {
+        let space = if other { &spaces.1 } else { &spaces.0 };
+        let export = sql
+            .export_file(space, "main")
+            .await
+            .map_err(|error| (routes::sql_error_to_status(&error), error.to_string()))?;
+        Ok(crate::auth_guards::InvOut(
+            tinycloud_core::InvocationOutcome::SqlExport(export),
+        ))
+    }
+
+    #[tokio::test]
+    async fn unread_exports_are_limited_per_space_without_blocking_other_spaces() {
+        use tinycloud_auth::{
+            resolver::DID_METHODS,
+            ssi::{dids::DIDBuf, jwk::JWK},
+        };
+        use tinycloud_core::{
+            database_artifacts::SeaOrmDatabaseArtifactRepository,
+            migrations::Migrator,
+            sea_orm::Database,
+            sea_orm_migration::MigratorTrait,
+            sql::{SqlRequest, SqlService},
+        };
+
+        let db = Database::connect("sqlite::memory:").await.unwrap();
+        Migrator::up(&db, None).await.unwrap();
+        let repo = std::sync::Arc::new(SeaOrmDatabaseArtifactRepository::new(db));
+        let jwk = JWK::generate_ed25519().unwrap();
+        let did: DIDBuf = DID_METHODS.generate(&jwk, "key").unwrap();
+        let space =
+            tinycloud_auth::resource::SpaceId::new(did.clone(), "export-cap".parse().unwrap())
+                .unwrap();
+        let other = tinycloud_auth::resource::SpaceId::new(did, "other".parse().unwrap()).unwrap();
+        let cache = tempfile::TempDir::new().unwrap();
+        let sql = SqlService::new(cache.path().to_string_lossy().into_owned(), 0, repo);
+        for space in [&space, &other] {
+            sql.execute(
+                space,
+                "main",
+                SqlRequest::Execute {
+                    schema: None,
+                    sql: "CREATE TABLE items (id INTEGER)".into(),
+                    params: vec![],
+                },
+                None,
+                "tinycloud.sql/schema".into(),
+            )
+            .await
+            .unwrap();
+        }
+        let client = Client::tracked(
+            rocket::build()
+                .mount("/", routes![export_sql])
+                .manage(sql)
+                .manage((space, other))
+                .attach(retry_after_fairing()),
+        )
+        .await
+        .unwrap();
+
+        let mut held = Vec::new();
+        for _ in 0..2 {
+            let response = client.get("/export/false").dispatch().await;
+            assert_eq!(response.status(), Status::Ok);
+            held.push(response); // Deliberately leave both bodies unread.
+        }
+        let refused = client.get("/export/false").dispatch().await;
+        assert_eq!(refused.status(), Status::new(429));
+        assert_eq!(refused.headers().get_one("Retry-After"), Some("1"));
+        drop(refused);
+
+        let other_space = client.get("/export/true").dispatch().await;
+        assert_eq!(other_space.status(), Status::Ok);
+        drop(other_space);
+        drop(held.pop());
+        let resumed = client.get("/export/false").dispatch().await;
+        assert_eq!(resumed.status(), Status::Ok);
+        drop(resumed);
+        drop(held);
     }
 
     /// An artifact store that never answers, so a cold SQL database never

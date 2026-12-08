@@ -17,6 +17,9 @@ mod space_purge;
 #[cfg(test)]
 #[path = "db/status_snapshot_tests.rs"]
 mod status_snapshot_tests;
+#[cfg(test)]
+#[path = "db/ucan_identity_tests.rs"]
+mod ucan_identity_tests;
 
 use crate::admission::{sealed, AdmittedInput, AdmittedInvocation};
 use crate::db_pool::RecoveringConnection;
@@ -850,6 +853,9 @@ where
                 .await?;
         }
         delegation_cid_alias::backfill(&tx, encryption.as_ref()).await?;
+        // Boxed: its page query would otherwise enlarge every caller's
+        // future (and, unoptimized, poll frame) that opens a database.
+        Box::pin(delegation_cid_alias::recompute(&tx, encryption.as_ref())).await?;
         tx.commit().await?;
         // TC-3810: backfill the `delegation_mode` side table from stored signed
         // bytes before returning, without rewriting any historical `delegation`
@@ -1480,8 +1486,9 @@ where
         // TC-4092: a cited delegation whose revocation a purge deleted (the
         // delegation is gone with it, so the walk below finds nothing) is
         // still revoked: signed-URL and hook tickets minted from it before the
-        // revocation must not work again.
-        if crate::models::revocation_tombstone::is_tombstoned(&self.conn, &roots).await? {
+        // revocation must not work again. TC-4366: so is a stored delegation
+        // whose other encoding was revoked and purged (its canonical hash).
+        if crate::models::revocation_tombstone::is_cited_tombstoned(&self.conn, &roots).await? {
             return Ok(Some(RevocationCode::DelegationRevoked));
         }
         // The shared traversal budget covers every cited root together.
@@ -5214,7 +5221,7 @@ pub enum InvocationOutcome<R> {
     /// Ordered delegation chain from leaf to root, retaining exact signed bytes.
     DelegationChain(Vec<Delegation>),
     SqlResult(serde_json::Value),
-    SqlExport(Vec<u8>),
+    SqlExport(crate::sql::SqlExportFile),
     DuckDbResult(serde_json::Value),
     DuckDbExport(Vec<u8>),
     DuckDbArrow(Vec<u8>),
@@ -7793,27 +7800,12 @@ async fn load_account_ancestor_state_with_renewal<C: ConnectionTrait>(
         .all(db)
         .await?;
     let revocation_rows = revocation::effective_rows(db, &ids).await?;
-    let policy_revocations = policy_v3_root::Entity::find()
-        .select_only()
-        .column(policy_v3_root::Column::RootCid)
-        .filter(
-            policy_v3_root::Column::RootCid.is_in(ids.iter().map(|id| id.to_cid(0x55).to_string())),
-        )
-        .filter(
-            Condition::any()
-                .add(policy_v3_root::Column::RevokedAt.is_not_null())
-                .add(policy_v3_root::Column::RevocationBytes.is_not_null()),
-        )
-        .into_tuple::<String>()
-        .all(db)
+    // A root revoked under any stored encoding is revoked (TC-4366).
+    let policy_revocations = revocation::policy_root_rows(db, &ids)
         .await?
         .into_iter()
-        .map(|cid| {
-            cid.parse::<tinycloud_auth::authorization::Cid>()
-                .map(Hash::from)
-                .map_err(|error| DbErr::Custom(error.to_string()))
-        })
-        .collect::<Result<HashSet<_>, _>>()?;
+        .filter_map(|(id, _, revoked)| revoked.then_some(id))
+        .collect::<HashSet<_>>();
     let delegations = delegation_rows
         .into_iter()
         .map(|row| (row.id, row))
@@ -10553,6 +10545,142 @@ mod test {
         .await
         .map_err(|error| error.to_string())
         .unwrap();
+    }
+
+    async fn assert_long_key_delete_records_row(
+        db: &SpaceDatabase<sea_orm::DbConn, MemoryStore, StaticSecret>,
+        label: &str,
+    ) {
+        use futures::io::AsyncWriteExt;
+        use sea_orm::ActiveValue::Set;
+        let space = test_space_id(label);
+        space::ActiveModel {
+            id: Set(SpaceIdWrap(space.clone())),
+        }
+        .insert(&db.conn)
+        .await
+        .unwrap();
+        let key = format!(
+            "xyz.tinycloud.tinychat/connectors/fireflies/snapshot/{}",
+            "a".repeat(300)
+        );
+        let path: Path = key.parse().unwrap();
+        let mut stage = HashBuffer::new(Vec::new());
+        stage.write_all(b"long key data").await.unwrap();
+        db.invoke_internal_meeting_snapshot_put::<crate::storage::memory::MemoryStaging>(
+            space.clone(),
+            path.clone(),
+            Metadata(Default::default()),
+            stage,
+            None,
+        )
+        .await
+        .map_err(|error| error.to_string())
+        .unwrap();
+        db.invoke_internal_meeting_snapshot_delete::<crate::storage::memory::MemoryStaging>(
+            space.clone(),
+            path,
+        )
+        .await
+        .map_err(|error| error.to_string())
+        .unwrap();
+        let backend = db.conn.get_database_backend();
+        let placeholder = if backend == DbBackend::Postgres {
+            "$1"
+        } else {
+            "?"
+        };
+        let row = db
+            .conn
+            .query_one(Statement::from_sql_and_values(
+                backend,
+                format!("SELECT key, key_hash FROM kv_erasure WHERE space={placeholder}"),
+                [space.to_string().into()],
+            ))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.try_get::<String>("", "key").unwrap(), key);
+        assert_eq!(row.try_get::<Vec<u8>>("", "key_hash").unwrap().len(), 32);
+    }
+
+    #[tokio::test]
+    async fn sqlite_delete_accepts_a_key_longer_than_255_characters() {
+        let db = get_db().await.unwrap();
+        assert_long_key_delete_records_row(&db, "erasure-long-key-sqlite").await;
+    }
+
+    #[tokio::test]
+    async fn postgres_delete_accepts_a_key_longer_than_255_characters() {
+        let Some(schema) = crate::test_support::PostgresTestSchema::new(
+            "postgres_delete_accepts_a_key_longer_than_255_characters",
+        )
+        .await
+        else {
+            return;
+        };
+        let db = SpaceDatabase::new(
+            schema.conn.clone(),
+            MemoryStore::default(),
+            StaticSecret::new(vec![0; 32]).unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_long_key_delete_records_row(&db, "erasure-long-key-postgres").await;
+    }
+
+    #[tokio::test]
+    async fn internal_delete_records_unknown_tier_while_erasure_is_off() {
+        use futures::io::AsyncWriteExt;
+        use sea_orm::ActiveValue::Set;
+        let db = get_db().await.unwrap();
+        let space = test_space_id("erasure-delete-off");
+        space::ActiveModel {
+            id: Set(SpaceIdWrap(space.clone())),
+        }
+        .insert(&db.conn)
+        .await
+        .unwrap();
+        let path: Path = "xyz.tinycloud.tinychat/connectors/fireflies/snapshot/one"
+            .parse()
+            .unwrap();
+        let mut stage = HashBuffer::new(Vec::new());
+        stage.write_all(b"retained while off").await.unwrap();
+        let value = db
+            .invoke_internal_meeting_snapshot_put::<crate::storage::memory::MemoryStaging>(
+                space.clone(),
+                path.clone(),
+                Metadata(Default::default()),
+                stage,
+                None,
+            )
+            .await
+            .map_err(|error| error.to_string())
+            .unwrap();
+        db.invoke_internal_meeting_snapshot_delete::<crate::storage::memory::MemoryStaging>(
+            space.clone(),
+            path,
+        )
+        .await
+        .map_err(|error| error.to_string())
+        .unwrap();
+        let row = db.conn.query_one(Statement::from_sql_and_values(
+            sea_orm::DbBackend::Sqlite,
+            "SELECT tier, tier_source, tier_reason, \
+             CAST(strftime('%s',deadline_at) AS INTEGER)-CAST(strftime('%s',accepted_at) AS INTEGER) AS window, \
+             CAST(strftime('%s',deadline_at) AS INTEGER)-CAST(strftime('%s',due_at) AS INTEGER) AS margin \
+             FROM kv_erasure WHERE space=?",
+            [space.to_string().into()],
+        )).await.unwrap().unwrap();
+        assert_eq!(row.try_get::<String>("", "tier").unwrap(), "unknown");
+        assert_eq!(row.try_get::<String>("", "tier_source").unwrap(), "none");
+        assert_eq!(
+            row.try_get::<String>("", "tier_reason").unwrap(),
+            "no_entry"
+        );
+        assert_eq!(row.try_get::<i64>("", "window").unwrap(), 7 * 86400);
+        assert_eq!(row.try_get::<i64>("", "margin").unwrap(), 86400);
+        assert!(db.storage.contains(&space, &value, 0).await.unwrap());
     }
 
     #[test]

@@ -1,19 +1,20 @@
 [package]
 name = "tinycloud-node"
 build = "build.rs"
-version = "1.26.32"
+version = "1.26.37"
 authors = ["TinyCloud Protocol"]
 edition = "2021"
 description = "TinyCloud Protocol Node"
 repository = "https://github.com/TinyCloudLabs/tinycloud-node"
 license-file = "LICENSE.md"
+default-run = "tinycloud-node"
 
 [lib]
 name = "tinycloud"
 path = "src/lib.rs"
 
 [[bin]]
-name = "tinycloud"
+name = "tinycloud-node"
 path = "src/main.rs"
 
 [dependencies]

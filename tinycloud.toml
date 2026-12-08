@@ -33,6 +33,11 @@ cors = true
     # synchronous = "full"
     # max_database_bytes = 0             # per database; over it: 507 sql_database_size_limit
     # min_free_bytes = 0                 # disk kept free; short of it: 507 sql_disk_headroom
+    ## Bound in-flight SQL exports per space (including unread response bodies)
+    ## separately from PostgreSQL artifact transfers. Full: 429 sql_export_busy,
+    ## Retry-After: 1.
+    ## Env: TINYCLOUD_STORAGE__SQL__MAX_IN_FLIGHT_EXPORTS_PER_SPACE
+    # max_in_flight_exports_per_space = 2
     ## Schema-changing SQL (CREATE/ALTER/DROP of tables, views and indexes) needs
     ## tinycloud.sql/schema (TC-1581); tinycloud.sql/write covers data statements.
     ## "enforce" (default) refuses the statement, "log" runs it and records it
@@ -114,6 +119,12 @@ cors = true
     ## Require TCW2 incoming network-key wraps; receiver responses are independent.
     ## Env: TINYCLOUD_ENCRYPTION_NETWORK__KEY_WRAP_REQUIRE_V2
     key_wrap_require_v2 = false
+    ## Give each network created from now on an ML-KEM-768 half (key wrap v3,
+    ## hybrid X25519 + ML-KEM) and advertise it as `publicKemKey`. Existing
+    ## networks are never changed. A network that has a half opens v3 wraps
+    ## whether or not this is on.
+    ## Env: TINYCLOUD_ENCRYPTION_NETWORK__NETWORK_KEM_V3
+    network_kem_v3 = false
     ## Serve named keys and advertise the `encryption-named-keys-v1` feature in
     ## GET /info. Only while on are the key routes mounted, key and key-prefix
     ## resources accepted in delegations and named-key decrypt served on
@@ -124,7 +135,7 @@ cors = true
     ## (one JSON line: networkId, keyPath, keyVersion, deletedAt). Required
     ## while `named_keys_v1` is on; an absolute path on durable storage that is
     ## backed up separately from the database. A restore re-applies it with
-    ## `tinycloud node deletion-ledger replay`.
+    ## `tinycloud-node node deletion-ledger replay`.
     ## Env: TINYCLOUD_ENCRYPTION_NETWORK__DELETION_LEDGER_PATH
     # deletion_ledger_path = "/var/lib/tinycloud/deletion-ledger.jsonl"
     ## Caps on live (not deleted) named keys per network; a create or a

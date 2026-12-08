@@ -31,6 +31,29 @@ detection unambiguous. Header strings must be valid Unicode; malformed escaped
 surrogates are rejected by JSON parsing. Stored network secrets and named-key
 seeds require versioned encrypted seals, never plaintext.
 
+### Hybrid key wrap (v3)
+
+TCW3 `x25519-mlkem768-hkdf-aes256gcm/v3` adds ML-KEM-768 (FIPS 203) to the
+X25519 agreement, so a wrap stays sealed if either one holds. Its header is
+the v2 header plus `kem`, `recipientKemKeyId` (SHA-256 of the recipient's
+ML-KEM key) and `kemCiphertext`; the AES-256-GCM key is HKDF-SHA256 over the
+ML-KEM secret followed by the X25519 secret, with both ciphertexts and both
+recipient keys in the info. The format is shared with the JavaScript SDK and
+checked against its vectors.
+
+A network has an ML-KEM half only when it was created while
+`[global.encryption_network] network_kem_v3` is on (default off, env
+`TINYCLOUD_ENCRYPTION_NETWORK__NETWORK_KEM_V3`). The half is a fresh random
+64-byte seed, sealed like the X25519 secret and never derived from it. Its
+encapsulation key is advertised as `publicKemKey` on the network descriptor;
+a network without one omits the field. Existing networks are never given a
+half, and nothing is re-wrapped.
+
+The network key of a network with a half opens v1, v2 and v3 wraps. A v3
+request to a network without a half, or to a named key, is refused as an
+algorithm mismatch. `key_wrap_require_v2` accepts v3 as well as v2. Receiver
+responses stay v1 or v2: receivers have no ML-KEM key.
+
 Details: TC-2518
 
 ## Key paths
@@ -245,7 +268,7 @@ uid 1000 (the node's user) with mode 0700; a volume mounted there is writable
 by the node.
 
 At every start, before any route is served, the node replays the ledger onto
-the database (as `tinycloud node deletion-ledger replay` does) and closes each
+the database (as `tinycloud-node node deletion-ledger replay` does) and closes each
 operation that was still open with a `committed` line. If the ledger cannot be
 opened or replayed, the node logs the event `deletion_ledger_open_failed` or
 `deletion_ledger_replay_failed` with an `error_kind`, and then:
@@ -272,7 +295,7 @@ appends a `committed` line for each operation it closes, so a start that closed
 open operations shows more `committed` lines and bytes than the file held before
 it. And an owner-erasure prune (`prune_owners`) removes settled operations, so
 counts and bytes can drop between starts without the ledger having been lost.
-`missing` is seen only by the first open: `tinycloud node purge-ledger
+`missing` is seen only by the first open: `tinycloud-node node purge-ledger
 reconcile` also creates a missing ledger (it prints a notice on stderr when it
 does), after which the node reports `empty`.
 
@@ -292,7 +315,7 @@ process, so they bypass the caps and the count reducer. A line with any other
 
 Before restoring a database, stop the node and disable its automatic restart.
 After the restore, before the node starts, run
-`tinycloud node deletion-ledger replay [--config <file>] [--ledger <file>]`. It
+`tinycloud-node node deletion-ledger replay [--config <file>] [--ledger <file>]`. It
 sets every key of every committed or still-open operation to `deleted` with no
 seed. It skips aborted operations, rows that are not deletable keys, rows with
 a newer `keyVersion`, and entries whose network or key path is not valid

@@ -1,4 +1,4 @@
-//! Argument routing of the released `tinycloud` binary (TC-1442).
+//! Argument routing of the released `tinycloud-node` binary (TC-1442).
 //!
 //! Only two invocations may reach the server start: no arguments (container
 //! entrypoint) and exactly `--validate-config` (deploy preflight). Everything
@@ -27,7 +27,7 @@ struct Run {
 
 fn run_tinycloud(args: &[&str], env: &[(&str, &str)]) -> Run {
     let home = tempfile::tempdir().unwrap();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_tinycloud"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_tinycloud-node"))
         .args(args)
         .env_clear()
         .env("PATH", "/usr/bin:/bin")
@@ -76,7 +76,7 @@ fn run_tinycloud(args: &[&str], env: &[(&str, &str)]) -> Run {
         .unwrap();
     assert!(
         status.is_some(),
-        "tinycloud {args:?} did not exit within 20s (server started?)\nstdout: {stdout}\nstderr: {stderr}"
+        "tinycloud-node {args:?} did not exit within 20s (server started?)\nstdout: {stdout}\nstderr: {stderr}"
     );
     Run {
         code: status.and_then(|status| status.code()),
@@ -90,7 +90,7 @@ fn assert_cli_handled(args: &[&str], run: &Run) {
     assert!(
         !run.stderr.contains("Failed to start tinycloud-node")
             && !run.stderr.contains("runtime configuration is"),
-        "tinycloud {args:?} fell through to the server start\nstderr: {}",
+        "tinycloud-node {args:?} fell through to the server start\nstderr: {}",
         run.stderr
     );
 }
@@ -108,7 +108,7 @@ fn node_help_lists_subcommands_without_starting_the_server() {
             run.stdout
                 .lines()
                 .any(|line| line.trim_start().starts_with(subcommand)),
-            "`tinycloud node --help` does not list `{subcommand}`:\n{}",
+            "`tinycloud-node node --help` does not list `{subcommand}`:\n{}",
             run.stdout
         );
     }
@@ -125,7 +125,7 @@ fn top_level_help_lists_serve_and_node() {
             run.stdout
                 .lines()
                 .any(|line| line.trim_start().starts_with(subcommand)),
-            "`tinycloud --help` does not list `{subcommand}`:\n{}",
+            "`tinycloud-node --help` does not list `{subcommand}`:\n{}",
             run.stdout
         );
     }
@@ -139,7 +139,7 @@ fn version_prints_the_package_version() {
     assert_eq!(run.code, Some(0), "stderr: {}", run.stderr);
     assert_eq!(
         run.stdout.trim(),
-        format!("tinycloud {}", env!("CARGO_PKG_VERSION"))
+        format!("tinycloud-node {}", env!("CARGO_PKG_VERSION"))
     );
 }
 

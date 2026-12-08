@@ -14,9 +14,10 @@ use crate::{hash::Hash, types::Ability};
 use sea_orm::{
     entity::prelude::*,
     sea_query::{Alias, Expr, OnConflict},
-    Condition, ConnectionTrait, DatabaseBackend, QueryFilter, QueryOrder,
+    Condition, ConnectionTrait, DatabaseBackend, QueryFilter, QueryOrder, Statement,
 };
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 use tinycloud_auth::{
@@ -183,7 +184,9 @@ pub(crate) async fn process<C: ConnectionTrait>(
     let now = OffsetDateTime::now_utc();
     validate(db, &i, Some(now), auth_graph, delegated_sql_caveats).await?;
 
-    save(db, i, Some(now), serialized, ops, encryption).await
+    // Public mode currently dispatches through process_admitted; keep this
+    // save boxed if a future entry point dispatches directly to process.
+    Box::pin(save(db, i, Some(now), serialized, ops, encryption)).await
 }
 
 /// Persist a mutation whose authorization was completed by a trusted
@@ -200,14 +203,14 @@ pub(crate) async fn process_internal<C: ConnectionTrait>(
     for space in i.spaces() {
         crate::request_telemetry::observe_space(space);
     }
-    save(
+    Box::pin(save(
         db,
         i,
         Some(OffsetDateTime::now_utc()),
         serialized,
         ops,
         encryption,
-    )
+    ))
     .await
 }
 
@@ -242,7 +245,7 @@ pub(crate) async fn process_admitted<C: ConnectionTrait>(
     let now = OffsetDateTime::now_utc();
     validate(db, &i, Some(now), auth_graph, delegated_sql_caveats).await?;
 
-    save(db, i, Some(now), serialized, ops, encryption).await
+    Box::pin(save(db, i, Some(now), serialized, ops, encryption)).await
 }
 
 /// TC-409: authorize an already-admitted, non-mutating invocation without
@@ -757,7 +760,7 @@ async fn validate_capabilities<C: ConnectionTrait>(
             // are NOT trusted on their own — they are only authorized when
             // the persisted chain ability row already has a matching or
             // stricter caveat.
-            let mut terminal_cids = std::collections::HashSet::new();
+            let mut terminal_ids = std::collections::HashSet::new();
             for id in root_ids.iter().flat_map(|id| graph.chain_ids_from(id)) {
                 if graph.is_parentless(&id)
                     && graph.delegation(&id).is_some_and(|row| {
@@ -766,13 +769,13 @@ async fn validate_capabilities<C: ConnectionTrait>(
                             .any(|cap| !is_root_authority(cap, &row.delegator))
                     })
                 {
-                    terminal_cids.insert(id.to_cid(0x55).to_string());
+                    terminal_ids.insert(id);
                 }
             }
-            let registered_policy_roots = if terminal_cids.is_empty() {
+            let registered_policy_roots = if terminal_ids.is_empty() {
                 std::collections::HashSet::new()
             } else {
-                Box::pin(live_policy_roots(db, terminal_cids)).await?
+                Box::pin(live_policy_roots(db, terminal_ids)).await?
             };
             for c in &dependant_caps {
                 // TC-119: ability containment is registry-aware. A parent
@@ -876,22 +879,27 @@ async fn validate_capabilities<C: ConnectionTrait>(
     }
 }
 
-/// The live registered policy roots among `root_cids`. Its own function and
-/// boxed at the call site: the sea-orm select held across this await is 1.7 KB
-/// that every `validate_capabilities` caller's future (and, unoptimized, every
-/// poll frame up to the request handler) would otherwise carry.
+/// The CIDs of the live registered policy roots among `roots`: each has its
+/// own registry row, and no stored encoding of it has a revoked row
+/// (TC-4366). Its own function and boxed at the call site: the sea-orm select
+/// held across this await is 1.7 KB that every `validate_capabilities`
+/// caller's future (and, unoptimized, every poll frame up to the request
+/// handler) would otherwise carry.
 async fn live_policy_roots<C: ConnectionTrait>(
     db: &C,
-    root_cids: std::collections::HashSet<String>,
+    roots: std::collections::HashSet<Hash>,
 ) -> Result<std::collections::HashSet<String>, DbErr> {
-    Ok(policy_v3_root::Entity::find()
-        .filter(policy_v3_root::Column::RootCid.is_in(root_cids))
-        .filter(policy_v3_root::Column::RevokedAt.is_null())
-        .filter(policy_v3_root::Column::RevocationBytes.is_null())
-        .all(db)
-        .await?
+    let rows =
+        crate::models::revocation::policy_root_rows(db, &roots.into_iter().collect::<Vec<_>>())
+            .await?;
+    let revoked = rows
+        .iter()
+        .filter_map(|(id, _, revoked)| revoked.then_some(*id))
+        .collect::<std::collections::HashSet<_>>();
+    Ok(rows
         .into_iter()
-        .map(|row| row.root_cid)
+        .filter(|(id, cid, _)| !revoked.contains(id) && *cid == id.to_cid(0x55).to_string())
+        .map(|(_, cid, _)| cid)
         .collect())
 }
 
@@ -1119,6 +1127,51 @@ async fn save<C: ConnectionTrait>(
                     deleted_invocation_id,
                 }))
                 .exec(db)
+                .await?;
+                // The DB clock, not the signed invocation time, starts the
+                // seven-day unknown-tier window. No billing read occurs here.
+                let backend = db.get_database_backend();
+                let (p, deadline, due) = match backend {
+                    DatabaseBackend::Postgres => (
+                        "$1,$2,$3,$4,$5,$6,$7",
+                        "CURRENT_TIMESTAMP + INTERVAL '7 days'",
+                        "CURRENT_TIMESTAMP + INTERVAL '6 days'",
+                    ),
+                    DatabaseBackend::Sqlite => (
+                        "?,?,?,?,?,?,?",
+                        "datetime('now','+7 days')",
+                        "datetime('now','+6 days')",
+                    ),
+                    DatabaseBackend::MySql => (
+                        "?,?,?,?,?,?,?",
+                        "DATE_ADD(CURRENT_TIMESTAMP, INTERVAL 7 DAY)",
+                        "DATE_ADD(CURRENT_TIMESTAMP, INTERVAL 6 DAY)",
+                    ),
+                };
+                // KEY is reserved on MySQL; quote the column on every backend.
+                let key_column = if backend == DatabaseBackend::MySql {
+                    "`key`"
+                } else {
+                    "\"key\""
+                };
+                db.execute(Statement::from_sql_and_values(
+                    backend,
+                    format!(
+                        "INSERT INTO kv_erasure
+                         (space, delete_invocation, {key_column}, key_hash, delete_seq, delete_epoch, delete_epoch_seq,
+                          accepted_at, tier, tier_source, tier_reason, deadline_at, due_at)
+                         VALUES ({p}, CURRENT_TIMESTAMP, 'unknown', 'none', 'no_entry', {deadline}, {due})"
+                    ),
+                    [
+                        space.to_string().into(),
+                        Vec::<u8>::from(hash).into(),
+                        key.as_str().to_owned().into(),
+                        Sha256::digest(key.as_str().as_bytes()).to_vec().into(),
+                        (*seq).into(),
+                        Vec::<u8>::from(*epoch).into(),
+                        (*epoch_seq).into(),
+                    ],
+                ))
                 .await?;
                 // TC-732: the tombstone records the delete's own position, so
                 // `current_kv.(seq, epoch, epoch_seq)` stays the position of

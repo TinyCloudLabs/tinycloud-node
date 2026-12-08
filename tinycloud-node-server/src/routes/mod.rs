@@ -150,6 +150,8 @@ pub const SQL_BUSY: &str = "sql_busy";
 /// retryable one: the request already waited its bound on a database that is
 /// still busy, and an immediate retry only lengthens the queue.
 pub const SQL_BUSY_RETRY_AFTER_SECS: u32 = 5;
+/// Body prefix of a `429` when a space's SQL export body slots are held.
+pub const SQL_EXPORT_BUSY: &str = "sql_export_busy";
 /// Body prefix of a `503` whose `/invoke` deadline was reached before any
 /// write began (TC-1274).
 pub const REQUEST_TIMEOUT: &str = "request_timeout";
@@ -3391,14 +3393,14 @@ async fn handle_sql_invoke(
 
     if matches!(sql_request, SqlRequest::Export) {
         let export_start = Instant::now();
-        let export_result = sql_service.export(space, &db_name).await;
+        let export_result = sql_service.export_file(space, &db_name).await;
         crate::prometheus::observe_span(
             "server.sql.export",
             if export_result.is_ok() { "ok" } else { "error" },
             export_start.elapsed(),
         );
-        let data = export_result.map_err(|e| (sql_error_to_status(&e), e.to_string()))?;
-        return Ok(DataOut::One(InvOut(InvocationOutcome::SqlExport(data))));
+        let export = export_result.map_err(|e| (sql_error_to_status(&e), e.to_string()))?;
+        return Ok(DataOut::One(InvOut(InvocationOutcome::SqlExport(export))));
     }
 
     // SQL storage gate — same limit resolution as the KV path. Reads never
@@ -3990,6 +3992,7 @@ pub(crate) fn sql_error_to_status(err: &SqlError) -> Status {
         SqlError::DatabaseNotFound => Status::NotFound,
         SqlError::ResponseTooLarge(..) | SqlError::RowLimitExceeded(_) => Status::new(413),
         SqlError::QuotaExceeded => Status::new(429),
+        SqlError::ExportCapacityExceeded => Status::new(429),
         SqlError::StorageWouldGrow => Status::new(402),
         // 507, not 413: the SQL client reads 413 as `SQL_RESPONSE_TOO_LARGE`
         // and the KV and quota clients as an exhausted storage plan, and
@@ -4976,6 +4979,7 @@ mod tests {
     mod revocation_scope;
     mod space_purge_privacy;
     mod threshold_member_network;
+    mod ucan_identity;
 
     use super::*;
     use crate::{

@@ -183,15 +183,18 @@ So, for any release whose migrations create tables:
    columns left in place. Going forward again then needs that migration's `up`
    to be idempotent (`IF NOT EXISTS`); otherwise the boot fails with "already
    exists".
-   This does **not** make the image rollback pass: `docker.yml`'s
-   `require_rollback_release` still refuses a rollback whose migration sources
-   differ from the running image, whatever the `seaql_migrations` rows say
-   (TC-4496). The deregister path is also valid only for the TC-2917 chunked
-   artifact migrations (`m20261113_020000_artifact_chunk_wal`,
-   `m20261113_030000_artifact_part_lifecycle`) while the chunked-artifacts flag
-   is off and no `artifact_part` row has `delta_part_id` set. Without deleting
-   the rows the previous binary restart-loops on the unknown `seaql_migrations`
-   rows, so the posture for a release carrying them is fix-forward only.
+   The image rollback must still pass `docker.yml`'s `require_rollback_release`:
+   it refuses a rollback whose migration sources differ from the running image,
+   whatever the `seaql_migrations` rows say (TC-4496), unless every migration
+   the target lacks is on the reviewed list
+   `ops/rollback/additive-migrations.json` (see "Audited rollback to a prior N0
+   release"). The TC-2917 chunked artifact migrations
+   (`m20261113_020000_artifact_chunk_wal`,
+   `m20261113_030000_artifact_part_lifecycle`) are not on that list. Their
+   deregister path is valid only while the chunked-artifacts flag is off and no
+   `artifact_part` row has `delta_part_id` set. Without deleting the rows the
+   previous binary restart-loops on the unknown `seaql_migrations` rows, so the
+   posture for a release carrying them is fix-forward only.
 
 ### Verify out-of-band indexes after every node deploy (TC-2062)
 
@@ -946,15 +949,57 @@ strict ancestor of the currently running image. The normal guard still
 requires the running revision to be an ancestor of dispatched `main`; do not
 set `allow_non_descendant`.
 
-The workflow also requires the migration source tree under
-`tinycloud-core/src/migrations` to be identical at the target and running
-revisions. A target missing migrations present in the running binary is refused
-before deployment. The 1.25.13 to 1.25.17 migration-tree diff is empty, so that
-rollback remains eligible; older releases with a different migration tree do
-not. This is a conservative compatibility check, not a substitute for checking
-other stored-data compatibility. Before dispatch, verify the digest and OCI
-labels against the `Deployment image:` line in the summary of the successful
-run that deployed that release.
+The workflow also compares the migration source tree under
+`tinycloud-core/src/migrations` at the target and running revisions.
+Identical trees pass, as before (the 1.25.13 to 1.25.17 diff is empty). A
+difference passes only when it is additive-only: every file the target lacks is
+a new migration listed in `ops/rollback/additive-migrations.json` (each entry
+carries a reviewed content hash, a one-line reason, the test that proves it,
+and a database precondition), `mod.rs` changes only by registering those
+migrations, and no migration file is modified, deleted or renamed. Any other
+difference is refused before deployment. This is a conservative compatibility
+check, not a substitute for checking other stored-data compatibility. Before
+dispatch, verify the digest and OCI labels against the `Deployment image:` line
+in the summary of the successful run that deployed that release.
+
+**Rolling back across an additive migration.** The workflow never writes to the
+database, so the `seaql_migrations` row is removed by the operator, as the
+database owner (`postgres`; see the table-ownership notes above), before the
+dispatch. For `m20261204_000000_encryption_network_kem` (1.26.34, two nullable
+`encryption_network` columns, `network_kem_v3` off):
+
+1. Read-only check; the result must be `0`. Any other value means a network
+   already holds an ML-KEM key that the older node cannot open, so the release
+   is fix-forward only:
+
+   ```sql
+   SELECT count(*) FROM encryption_network WHERE sealed_kem_seed IS NOT NULL;
+   ```
+
+2. Remove the migration's row. The columns stay in place, and the older node
+   ignores them. Without this step the older image refuses to start:
+
+   ```sql
+   DELETE FROM seaql_migrations
+   WHERE version = 'm20261204_000000_encryption_network_kem';
+   ```
+
+3. Keep `network_kem_v3` off, then dispatch the rollback below. The step
+   `Verify rollback database compatibility` repeats both checks read-only and
+   fails before any deployment if the count is not `0` or the row is still
+   present.
+
+Run the `DELETE` immediately before the dispatch. If the newer node restarts in
+between, its migration records the row again and the older image then crash-loops
+at boot with a missing-migration error. That is an outage, not data loss: delete
+the row again if the older node fails to boot. If
+you abandon the rollback and the newer node restarts, its migration is
+re-runnable: it finds the columns, does nothing to them and records the row
+again.
+
+A migration joins the list by a reviewed change to
+`ops/rollback/additive-migrations.json`. Editing a listed migration file
+changes its hash and fails the guard's test until the entry is reviewed again.
 
 The one-line `rollback_reason` must be 12–300 characters: the first character
 is an ASCII letter or digit; later characters may be ASCII letters or digits,

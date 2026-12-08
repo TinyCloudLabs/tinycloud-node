@@ -16,7 +16,7 @@ use crate::{
 };
 
 #[derive(Debug, Parser)]
-#[command(name = "tinycloud", version, disable_help_subcommand = true)]
+#[command(name = "tinycloud-node", version, disable_help_subcommand = true)]
 pub struct Cli {
     #[command(subcommand)]
     command: Commands,

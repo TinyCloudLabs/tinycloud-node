@@ -389,6 +389,20 @@ With `session`, behind a transaction-pooling proxy (PgBouncer, PlanetScale PSBou
 
 The keepalive options are set by a vendored, patched sqlx-core 0.8.6 (`vendor/sqlx-core`, see its `PATCH.md`; TC-1061 tracks dropping it): sqlx 0.8 has no socket hook, so `connect_tcp` itself sets them on each new connection's socket as it connects, before TLS or any protocol byte, for the targets the node registers (its database host and port). No other socket is touched. The startup line `PostgreSQL pool connection limits` reports the values, `sockets_configured` and `connections_opened`. The public `GET /info` JSON carries the same two counts as `"postgres": {"sockets_configured": …, "connections_opened": …}`; nothing else, and the field is omitted when the database is not PostgreSQL. After a deploy, `postgres.sockets_configured >= postgres.connections_opened > 0` means every connection got its options (see `docs/releasing.md`).
 
+#### KV delete erasure counts (TC-2471)
+
+`[global.kv_erasure] mode = "off"` (default) records accepted KV deletes
+on PostgreSQL, SQLite and MySQL without erasing content. Set
+`mode = "dry_run"` or `TINYCLOUD_KV_ERASURE_MODE=dry_run` to emit one
+counts-only line per 60-second pass on PostgreSQL/SQLite; no stored data
+changes. MySQL refuses `dry_run` at startup. `enforce` is not available
+in this binary and is refused at startup on every backend.
+
+Production must keep `mode = "off"` until Naomi approves `dry_run` and Amos
+confirms the data bucket's metadata. A single deleted key can contain
+unbounded history, so a 64-delete count pass can make unbounded stat calls;
+a per-blob resume cursor is required before production `dry_run`.
+
 #### Migrations
 
 TinyCloud Protocol will automatically apply the relevant migrations to your chosen SQL database. Use caution if you are sharing this database with another application.
@@ -449,7 +463,7 @@ The secret MUST contain at least 32 bytes of entropy (either randomly generated 
 TinyCloud Protocol instances can be started via command line, e.g.:
 
 ``` sh
-TINYCLOUD_PORT=8001 tinycloud
+TINYCLOUD_PORT=8001 tinycloud-node
 ```
 
 If the TinyCloud Protocol instance is not able to find or establish a connection to the configured storage, the instance will terminate.
