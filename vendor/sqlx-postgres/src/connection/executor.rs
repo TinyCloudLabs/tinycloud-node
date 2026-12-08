@@ -1,3 +1,4 @@
+use super::with_statement_deadline;
 use crate::describe::Describe;
 use crate::error::Error;
 use crate::executor::{Execute, Executor};
@@ -360,6 +361,9 @@ impl PgConnection {
                     BackendMessageFormat::ReadyForQuery => {
                         // processing of the query string is complete
                         self.handle_ready_for_query(message)?;
+                        if query == "SET LOCAL statement_timeout = 0" {
+                            self.exempt_client_statement_timeout();
+                        }
                         break;
                     }
 
@@ -398,10 +402,14 @@ impl<'c> Executor<'c> for &'c mut PgConnection {
         let persistent = query.persistent();
 
         Box::pin(try_stream! {
+            let deadline = self.client_statement_deadline(sql, false);
             let arguments = arguments?;
-            let mut s = pin!(self.run(sql, arguments, persistent, metadata).await?);
+            let mut s = pin!(with_statement_deadline(
+                deadline.as_ref(),
+                self.run(sql, arguments, persistent, metadata),
+            ).await?);
 
-            while let Some(v) = s.try_next().await? {
+            while let Some(v) = with_statement_deadline(deadline.as_ref(), s.try_next()).await? {
                 r#yield!(v);
             }
 
@@ -424,15 +432,24 @@ impl<'c> Executor<'c> for &'c mut PgConnection {
         let persistent = query.persistent();
 
         Box::pin(async move {
+            let deadline = self.client_statement_deadline(sql, false);
             let arguments = arguments?;
-            let mut s = pin!(self.run(sql, arguments, persistent, metadata).await?);
+            let mut s = pin!(
+                with_statement_deadline(
+                    deadline.as_ref(),
+                    self.run(sql, arguments, persistent, metadata),
+                )
+                .await?
+            );
 
             // With deferred constraints we need to check all responses as we
             // could get a OK response (with uncommitted data), only to get an
             // error response after (when the deferred constraint is actually
             // checked).
             let mut ret = None;
-            while let Some(result) = s.try_next().await? {
+            while let Some(result) =
+                with_statement_deadline(deadline.as_ref(), s.try_next()).await?
+            {
                 match result {
                     Either::Right(r) if ret.is_none() => ret = Some(r),
                     _ => {}
@@ -451,14 +468,18 @@ impl<'c> Executor<'c> for &'c mut PgConnection {
         'c: 'e,
     {
         Box::pin(async move {
-            self.wait_until_ready().await?;
+            let deadline = self.client_statement_deadline(sql, false);
+            with_statement_deadline(deadline.as_ref(), async {
+                self.wait_until_ready().await?;
 
-            let (_, metadata) = self.get_or_prepare(sql, parameters, true, None).await?;
+                let (_, metadata) = self.get_or_prepare(sql, parameters, true, None).await?;
 
-            Ok(PgStatement {
-                sql: Cow::Borrowed(sql),
-                metadata,
+                Ok(PgStatement {
+                    sql: Cow::Borrowed(sql),
+                    metadata,
+                })
             })
+            .await
         })
     }
 
@@ -470,17 +491,21 @@ impl<'c> Executor<'c> for &'c mut PgConnection {
         'c: 'e,
     {
         Box::pin(async move {
-            self.wait_until_ready().await?;
+            let deadline = self.client_statement_deadline(sql, false);
+            with_statement_deadline(deadline.as_ref(), async {
+                self.wait_until_ready().await?;
 
-            let (stmt_id, metadata) = self.get_or_prepare(sql, &[], true, None).await?;
+                let (stmt_id, metadata) = self.get_or_prepare(sql, &[], true, None).await?;
 
-            let nullable = self.get_nullable_for_columns(stmt_id, &metadata).await?;
+                let nullable = self.get_nullable_for_columns(stmt_id, &metadata).await?;
 
-            Ok(Describe {
-                columns: metadata.columns.clone(),
-                nullable,
-                parameters: Some(Either::Left(metadata.parameters.clone())),
+                Ok(Describe {
+                    columns: metadata.columns.clone(),
+                    nullable,
+                    parameters: Some(Either::Left(metadata.parameters.clone())),
+                })
             })
+            .await
         })
     }
 }

@@ -31,11 +31,13 @@
 //! that ping fails, so a connection is known to be live when it enters the
 //! idle queue; it can only go stale while it sits there.
 //!
-//! None of this bounds a statement whose connection dies silently while it
-//! runs (a network black hole: no FIN, no RST). TC-1054 bounds that in the
-//! node's pool setup, with TCP keepalive and `TCP_USER_TIMEOUT` on every
-//! connection's socket, and bounds slow statements on a live connection with
-//! a PostgreSQL `statement_timeout` ([`StatementTimeouts`]).
+//! A client-side deadline drops pooled statement and `BEGIN` futures before
+//! an unresponsive proxy can hold them until the request deadline. On
+//! PostgreSQL the driver also bounds statements inside opaque SeaORM
+//! transactions, including `COMMIT`, and poisons a timed-out socket.
+//! SQLite and MySQL direct transaction statements still bypass the wrapper.
+//! TC-1054's TCP keepalive, `TCP_USER_TIMEOUT`, and PostgreSQL
+//! [`StatementTimeouts`] provide independent server/socket bounds.
 
 use std::{
     future::Future,
@@ -70,6 +72,8 @@ pub struct RecoveringConnection {
     conn: DatabaseConnection,
     recovery: Option<Arc<PoolRecovery>>,
     statement_timeouts: Option<StatementTimeouts>,
+    client_statement_timeout: Option<Duration>,
+    pool_name: &'static str,
     retry_window: Option<Duration>,
 }
 
@@ -83,6 +87,8 @@ impl RecoveringConnection {
             conn,
             recovery: None,
             statement_timeouts: None,
+            client_statement_timeout: None,
+            pool_name: "main",
             retry_window: None,
         }
     }
@@ -94,6 +100,8 @@ impl RecoveringConnection {
             conn,
             recovery: Some(recovery),
             statement_timeouts: None,
+            client_statement_timeout: None,
+            pool_name: "main",
             retry_window: None,
         }
     }
@@ -112,6 +120,25 @@ impl RecoveringConnection {
     pub fn with_retry_window(mut self, window: Duration) -> Self {
         self.retry_window = Some(window);
         self
+    }
+
+    /// Bound each pooled operation on the client. A zero duration disables
+    /// this bound; the PostgreSQL server-side statement timeout remains separate.
+    pub fn with_client_statement_timeout(
+        mut self,
+        timeout: Duration,
+        pool_name: &'static str,
+    ) -> Self {
+        self.client_statement_timeout = (!timeout.is_zero()).then_some(timeout);
+        self.pool_name = pool_name;
+        self
+    }
+
+    /// Commit an explicit transaction with the same bound as a pooled
+    /// statement. A timeout is outcome-unknown: the owner must not replay
+    /// non-idempotent work or report success.
+    pub async fn commit_transaction(&self, transaction: DatabaseTransaction) -> Result<(), DbErr> {
+        self.bound("commit", "commit", transaction.commit()).await
     }
 
     /// The [`RetryPolicy`] for [`crate::db_retry::retry_owner`], if a budget
@@ -164,11 +191,13 @@ impl RecoveringConnection {
         crate::db_retry::note_failure(error);
     }
 
-    /// Run `attempt` once. `faultable` marks a read or `BEGIN`, the
-    /// statements a test fault plan may fail.
+    /// Run one operation, dropping its future on a client-side timeout.
+    /// On PostgreSQL the vendored pool discards a poisoned connection even
+    /// if a later release ping gets an answer from a proxy.
     async fn run<T, F, Fut>(
         &self,
         operation: &'static str,
+        kind: &'static str,
         faultable: bool,
         attempt: F,
     ) -> Result<T, DbErr>
@@ -178,12 +207,46 @@ impl RecoveringConnection {
     {
         let result = match fault::take(faultable) {
             Some(error) => Err(error),
-            None => attempt().await,
+            None => self.bound(kind, operation, attempt()).await,
         };
         if let Err(error) = &result {
             self.observe_failure(operation, error);
         }
         result
+    }
+
+    async fn bound<T>(
+        &self,
+        kind: &'static str,
+        operation: &'static str,
+        attempt: impl Future<Output = Result<T, DbErr>>,
+    ) -> Result<T, DbErr> {
+        let Some(limit) = self.client_statement_timeout else {
+            return attempt.await;
+        };
+        let began = Instant::now();
+        match tokio::time::timeout(limit, sqlx_core::pool::close_on_cancel(attempt)).await {
+            Ok(result) => result,
+            Err(_) => {
+                observe_db_connection_event(DbConnectionEvent::ClientStatementTimedOut);
+                tracing::warn!(
+                    event = "db_client_statement_timeout",
+                    pool = self.pool_name,
+                    statement_kind = kind,
+                    operation,
+                    elapsed_ms = began.elapsed().as_millis() as u64,
+                    "database client statement timed out"
+                );
+                Err(DbErr::Custom(
+                    if kind == "commit" {
+                        CLIENT_COMMIT_TIMEOUT
+                    } else {
+                        CLIENT_STATEMENT_TIMEOUT
+                    }
+                    .into(),
+                ))
+            }
+        }
     }
 
     /// [`Self::run`] for a statement that the attempt consumes; a write is
@@ -199,10 +262,11 @@ impl RecoveringConnection {
         Fut: Future<Output = Result<T, DbErr>>,
     {
         let read_only = is_read_only_statement(&stmt.sql);
+        let kind = statement_kind(&stmt.sql);
         let in_flight = InFlightWrite::arm(!read_only);
         let result = match fault::take(read_only) {
             Some(error) => Err(error),
-            None => attempt(stmt).await,
+            None => self.bound(kind, operation, attempt(stmt)).await,
         };
         if let Err(error) = &result {
             self.observe_failure(operation, error);
@@ -223,7 +287,7 @@ impl RecoveringConnection {
     /// user-visible KV write committed.
     pub(crate) async fn begin_preparatory(&self) -> Result<DatabaseTransaction, DbErr> {
         let transaction = self
-            .run("begin_preparatory", true, || {
+            .run("begin_preparatory", "begin", true, || {
                 crate::db::begin_write_transaction(&self.conn, None)
             })
             .await?;
@@ -244,9 +308,12 @@ impl RecoveringConnection {
                 && timeouts.is_enabled()
                 && self.conn.get_database_backend() == DatabaseBackend::Postgres
             {
-                transaction
-                    .execute_unprepared(&set_local_statement_timeout(timeouts.base))
-                    .await?;
+                self.bound(
+                    "other",
+                    "set_local_timeout",
+                    transaction.execute_unprepared(&set_local_statement_timeout(timeouts.base)),
+                )
+                .await?;
             }
         }
         Ok(transaction)
@@ -304,6 +371,67 @@ impl StatementTimeouts {
 /// or a backfill may run for minutes.
 pub const EXEMPT_STATEMENT_TIMEOUT: &str = "SET LOCAL statement_timeout = 0";
 
+/// Fixed error marker: no statement text or bind values enter error reporting.
+pub const CLIENT_STATEMENT_TIMEOUT: &str = "client_statement_timeout";
+/// A separate marker for an uncertain PostgreSQL COMMIT, including one made
+/// directly on a SeaORM transaction without a [`track_writes`] scope.
+pub const CLIENT_COMMIT_TIMEOUT: &str = "client_commit_timeout";
+
+fn is_driver_timeout(error: &DbErr, marker: &str) -> bool {
+    match error {
+        DbErr::Conn(RuntimeErr::SqlxError(SqlxError::Io(io)))
+        | DbErr::Exec(RuntimeErr::SqlxError(SqlxError::Io(io)))
+        | DbErr::Query(RuntimeErr::SqlxError(SqlxError::Io(io))) => {
+            io.kind() == std::io::ErrorKind::TimedOut && io.to_string() == marker
+        }
+        _ => false,
+    }
+}
+
+/// A fixed client deadline marker, either from the pool wrapper or the
+/// PostgreSQL driver. Other socket timeouts remain connection errors.
+pub fn is_client_statement_timeout(error: &DbErr) -> bool {
+    matches!(error, DbErr::Custom(marker) if marker == CLIENT_STATEMENT_TIMEOUT)
+        || is_driver_timeout(error, CLIENT_STATEMENT_TIMEOUT)
+}
+
+/// A client-side COMMIT timeout, whether raised by the pooled wrapper or the
+/// PostgreSQL driver; its outcome is unknown even without write tracking.
+pub fn is_client_commit_timeout(error: &DbErr) -> bool {
+    matches!(error, DbErr::Custom(marker) if marker == CLIENT_COMMIT_TIMEOUT)
+        || is_driver_timeout(error, CLIENT_COMMIT_TIMEOUT)
+}
+
+/// Driver callback for transaction statements that bypass `RecoveringConnection`.
+/// The caller supplies fixed pool and statement labels, never SQL or binds.
+pub fn observe_driver_client_timeout(pool: &'static str, kind: &'static str, elapsed_ms: u64) {
+    observe_db_connection_event(DbConnectionEvent::ClientStatementTimedOut);
+    crate::db_retry::stamp_overload("statement_timeout");
+    tracing::warn!(
+        event = "db_client_statement_timeout",
+        pool,
+        statement_kind = kind,
+        elapsed_ms,
+        "database client statement timed out"
+    );
+}
+
+fn statement_kind(sql: &str) -> &'static str {
+    let first = sql
+        .trim_start()
+        .split(|c: char| !c.is_ascii_alphabetic())
+        .next();
+    match first {
+        Some(word) if word.eq_ignore_ascii_case("SELECT") => "select",
+        Some(word) if word.eq_ignore_ascii_case("INSERT") => "insert",
+        Some(word) if word.eq_ignore_ascii_case("UPDATE") => "update",
+        Some(word) if word.eq_ignore_ascii_case("DELETE") => "delete",
+        Some(word) if word.eq_ignore_ascii_case("BEGIN") => "begin",
+        Some(word) if word.eq_ignore_ascii_case("COMMIT") => "commit",
+        _ => "other",
+    }
+}
+
 fn set_local_statement_timeout(timeout: Duration) -> String {
     format!("SET LOCAL statement_timeout = {}", millis(timeout))
 }
@@ -325,6 +453,9 @@ pub fn is_transient_error(error: &DbErr) -> bool {
 /// The class of a [transient](is_transient_error) error, safe to log
 /// (TC-961), or `None` for any other error.
 pub fn transient_error_class(error: &DbErr) -> Option<&'static str> {
+    if is_client_statement_timeout(error) || is_client_commit_timeout(error) {
+        return Some("statement_timeout");
+    }
     if let Some(class) = connection_error_class(error) {
         return Some(class);
     }
@@ -366,7 +497,9 @@ impl ConnectionTrait for RecoveringConnection {
         let read_only = is_read_only_statement(sql);
         let in_flight = InFlightWrite::arm(!read_only);
         let result = self
-            .run("execute", read_only, || self.conn.execute_unprepared(sql))
+            .run("execute", statement_kind(sql), read_only, || {
+                self.conn.execute_unprepared(sql)
+            })
             .await;
         in_flight.disarm();
         if !read_only {
@@ -401,9 +534,10 @@ impl TransactionTrait for RecoveringConnection {
     /// committed. In [`StatementTimeoutMode::Local`] the transaction then
     /// sets its `statement_timeout` (one more round trip).
     async fn begin(&self) -> Result<DatabaseTransaction, DbErr> {
-        let transaction = self.run("begin", true, || self.conn.begin()).await?;
-        // Its statements and COMMIT bypass this type: from here on, a write
-        // may take effect.
+        let transaction = self
+            .run("begin", "begin", true, || self.conn.begin())
+            .await?;
+        // The opaque SeaORM transaction bypasses this pooled-operation bound.
         note_transaction_began();
         self.scope_local_timeout(transaction).await
     }
@@ -414,7 +548,7 @@ impl TransactionTrait for RecoveringConnection {
         access_mode: Option<AccessMode>,
     ) -> Result<DatabaseTransaction, DbErr> {
         let transaction = self
-            .run("begin", true, || {
+            .run("begin", "begin", true, || {
                 self.conn.begin_with_config(isolation_level, access_mode)
             })
             .await?;
@@ -439,7 +573,7 @@ impl TransactionTrait for RecoveringConnection {
         E: std::fmt::Display + std::fmt::Debug + Send,
     {
         let transaction = self.begin().await.map_err(TransactionError::Connection)?;
-        run_transaction(transaction, callback).await
+        run_transaction(self, transaction, callback).await
     }
 
     async fn transaction_with_config<F, T, E>(
@@ -460,7 +594,7 @@ impl TransactionTrait for RecoveringConnection {
             .begin_with_config(isolation_level, access_mode)
             .await
             .map_err(TransactionError::Connection)?;
-        run_transaction(transaction, callback).await
+        run_transaction(self, transaction, callback).await
     }
 }
 
@@ -468,6 +602,7 @@ impl TransactionTrait for RecoveringConnection {
 /// the callback succeeds, roll back when it fails, and report a failed
 /// commit or rollback as a connection error.
 async fn run_transaction<F, T, E>(
+    conn: &RecoveringConnection,
     transaction: DatabaseTransaction,
     callback: F,
 ) -> Result<T, TransactionError<E>>
@@ -483,13 +618,11 @@ where
         .await
         .map_err(TransactionError::Transaction);
     if result.is_ok() {
-        transaction
-            .commit()
+        conn.bound("commit", "commit", transaction.commit())
             .await
             .map_err(TransactionError::Connection)?;
     } else {
-        transaction
-            .rollback()
+        conn.bound("other", "rollback", transaction.rollback())
             .await
             .map_err(TransactionError::Connection)?;
     }
@@ -660,6 +793,9 @@ pub fn is_connection_error(error: &DbErr) -> bool {
 }
 
 pub(crate) fn connection_error_class(error: &DbErr) -> Option<&'static str> {
+    if is_client_statement_timeout(error) || is_client_commit_timeout(error) {
+        return None;
+    }
     let (DbErr::Conn(RuntimeErr::SqlxError(error))
     | DbErr::Exec(RuntimeErr::SqlxError(error))
     | DbErr::Query(RuntimeErr::SqlxError(error))) = error
@@ -719,9 +855,10 @@ tokio::task_local! {
 /// Run `operation` and report whether any write it issued through a
 /// [`RecoveringConnection`] may have taken effect: an explicit read-write
 /// transaction was begun (its statements and `COMMIT` are not observed
-/// individually), or a write statement succeeded or lost its connection
-/// before its result arrived. A write the server refused (a statement
-/// timeout, a constraint) or that never got a connection does not count.
+/// individually), or a write statement succeeded, lost its connection, or
+/// reached the client deadline before its result arrived. A write the server
+/// refused (a server statement timeout, a constraint) or that never got a
+/// connection does not count.
 ///
 /// The routes use it to tell a failure that is safe to retry from one whose
 /// outcome is unknown ([`classify_failure`], TC-1054).
@@ -740,8 +877,8 @@ fn note_write_may_have_applied() {
     let _ = WRITE_MAY_HAVE_APPLIED.try_with(|state| state.applied.store(true, Ordering::SeqCst));
 }
 
-/// An explicit read-write transaction began: its statements and `COMMIT`
-/// bypass this type, so from here on a write may take effect.
+/// An explicit read-write transaction began: from here on a write may take
+/// effect, and a client timeout inside the transaction has an unknown outcome.
 pub(crate) fn note_transaction_began() {
     let _ = WRITE_MAY_HAVE_APPLIED.try_with(|state| {
         state.applied.store(true, Ordering::SeqCst);
@@ -763,7 +900,13 @@ pub(crate) fn arm_in_flight_write() -> InFlightWrite {
 fn note_write_outcome<T>(result: &Result<T, DbErr>) {
     match result {
         Ok(_) => note_write_may_have_applied(),
-        Err(error) if is_connection_error(error) => note_write_may_have_applied(),
+        Err(error)
+            if is_connection_error(error)
+                || is_client_statement_timeout(error)
+                || is_client_commit_timeout(error) =>
+        {
+            note_write_may_have_applied()
+        }
         Err(_) => {}
     }
 }
@@ -937,11 +1080,13 @@ pub enum TransientFailure {
 /// (`write_may_have_applied`, from [`track_writes`]), or `None` when it is
 /// not transient.
 pub fn classify_failure(error: &DbErr, write_may_have_applied: bool) -> Option<TransientFailure> {
-    is_transient_error(error).then_some(if write_may_have_applied {
-        TransientFailure::OutcomeUnknown
-    } else {
-        TransientFailure::Retryable
-    })
+    is_transient_error(error).then_some(
+        if write_may_have_applied || is_client_commit_timeout(error) {
+            TransientFailure::OutcomeUnknown
+        } else {
+            TransientFailure::Retryable
+        },
+    )
 }
 
 /// Keywords that make a statement unsafe to run twice, wherever they occur
@@ -1225,6 +1370,28 @@ mod tests {
             assert!(is_connection_error(&DbErr::Query(RuntimeErr::SqlxError(
                 sqlstate(code)
             ))));
+        }
+    }
+
+    #[test]
+    fn driver_deadlines_are_statement_timeouts_not_connection_losses() {
+        for marker in [CLIENT_STATEMENT_TIMEOUT, CLIENT_COMMIT_TIMEOUT] {
+            for error in wrapped(|| SqlxError::Io(io::Error::new(io::ErrorKind::TimedOut, marker)))
+            {
+                assert!(!is_connection_error(&error), "{error:?}");
+                assert_eq!(transient_error_class(&error), Some("statement_timeout"));
+                assert_eq!(
+                    classify_failure(&error, false),
+                    Some(if marker == CLIENT_COMMIT_TIMEOUT {
+                        TransientFailure::OutcomeUnknown
+                    } else {
+                        TransientFailure::Retryable
+                    })
+                );
+            }
+        }
+        for error in wrapped(|| SqlxError::Io(io::Error::from(io::ErrorKind::TimedOut))) {
+            assert!(is_connection_error(&error), "{error:?}");
         }
     }
 
@@ -1566,6 +1733,21 @@ mod tests {
         })
         .await;
         assert!(applied, "a read-write transaction may commit");
+
+        let timeout = DbErr::Custom(CLIENT_STATEMENT_TIMEOUT.into());
+        let ((), applied) = track_writes(async {
+            note_write_outcome_for_tests(&Err::<(), _>(timeout));
+        })
+        .await;
+        assert!(
+            applied,
+            "an in-flight write timed out with an unknown outcome"
+        );
+        assert_eq!(
+            classify_failure(&DbErr::Custom(CLIENT_STATEMENT_TIMEOUT.into()), applied),
+            Some(TransientFailure::OutcomeUnknown),
+            "a timed-out write or COMMIT is never reported as retryable"
+        );
 
         // Outside `track_writes` nothing is recorded, and nothing fails.
         conn.execute_unprepared("DELETE FROM actor").await.unwrap();

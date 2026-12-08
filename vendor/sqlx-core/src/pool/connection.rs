@@ -9,6 +9,7 @@ use crate::connection::Connection;
 use crate::database::Database;
 use crate::error::Error;
 
+use super::close_on_cancel::CancelToken;
 use super::inner::{is_beyond_max_lifetime, DecrementSizeGuard, PoolInner};
 use crate::pool::options::PoolConnectionMetadata;
 use std::future::Future;
@@ -31,6 +32,7 @@ pub(super) const RELEASE_PING_TIMEOUT: Duration = Duration::from_secs(5);
 pub struct PoolConnection<DB: Database> {
     live: Option<Live<DB>>,
     close_on_drop: bool,
+    close_on_cancel: Option<Arc<CancelToken>>,
     pub(crate) pool: Arc<PoolInner<DB>>,
 }
 
@@ -148,12 +150,13 @@ impl<DB: Database> PoolConnection<DB> {
         // Type hints seem to be broken by `Option` combinators in IntelliJ Rust right now (6/22).
         let floating: Option<Floating<DB, Live<DB>>> =
             self.live.take().map(|live| live.float(self.pool.clone()));
+        let close_on_cancel = self.close_on_cancel.take();
 
         let pool = self.pool.clone();
 
         async move {
             let returned_to_pool = if let Some(floating) = floating {
-                floating.return_to_pool().await
+                floating.return_to_pool(close_on_cancel).await
             } else {
                 false
             };
@@ -208,7 +211,16 @@ impl<'c, DB: Database> crate::acquire::Acquire<'c> for &'c mut PoolConnection<DB
 /// Returns the connection to the [`Pool`][crate::pool::Pool] it was checked-out from.
 impl<DB: Database> Drop for PoolConnection<DB> {
     fn drop(&mut self) {
-        if self.close_on_drop {
+        if self.close_on_drop
+            || self
+                .live
+                .as_ref()
+                .is_some_and(|live| live.raw.was_cancelled())
+            || self
+                .close_on_cancel
+                .as_ref()
+                .is_some_and(|token| token.is_poisoned())
+        {
             crate::rt::spawn(self.take_and_close());
             return;
         }
@@ -269,8 +281,9 @@ impl<DB: Database> Floating<DB, Live<DB>> {
 
         guard.cancel();
         PoolConnection {
-            live: Some(inner),
             close_on_drop: false,
+            live: Some(inner),
+            close_on_cancel: super::close_on_cancel::current(),
             pool,
         }
     }
@@ -282,7 +295,17 @@ impl<DB: Database> Floating<DB, Live<DB>> {
     /// Return the connection to the pool.
     ///
     /// Returns `true` if the connection was successfully returned, `false` if it was closed.
-    async fn return_to_pool(mut self) -> bool {
+    async fn return_to_pool(mut self, close_on_cancel: Option<Arc<CancelToken>>) -> bool {
+        // A cancelled operation may have dropped its PoolConnection before its timeout fired;
+        // keep the token through release and recheck after all awaited hooks and the ping.
+        if self.raw.was_cancelled()
+            || close_on_cancel
+                .as_ref()
+                .is_some_and(|token| token.is_poisoned())
+        {
+            let _ = crate::rt::timeout(CLOSE_ON_DROP_TIMEOUT, self.close_hard()).await;
+            return false;
+        }
         // Immediately close the connection.
         if self.guard.pool.is_closed() {
             self.close().await;
@@ -341,6 +364,15 @@ impl<DB: Database> Floating<DB, Live<DB>> {
             // closes the socket and releases the permit.
             let _ = crate::rt::timeout(CLOSE_ON_DROP_TIMEOUT, self.close_hard()).await;
             false
+        } else if self.raw.was_cancelled()
+            || close_on_cancel
+                .as_ref()
+                .is_some_and(|token| token.is_poisoned())
+        {
+            // A proxy can acknowledge a release ping *after* the operation timed out. A
+            // successful ping cannot make an already-cancelled connection safe to reuse.
+            let _ = crate::rt::timeout(CLOSE_ON_DROP_TIMEOUT, self.close_hard()).await;
+            false
         } else if self.raw.in_server_transaction_block() {
             // TC-2954: the ping read the server's transaction status after everything queued,
             // including any drop-time rollback. A session still inside a transaction would run
@@ -357,6 +389,9 @@ impl<DB: Database> Floating<DB, Live<DB>> {
             false
         } else {
             // if the connection is still viable, release it to the pool
+            // The release ping completed before cancellation. The connection is no longer
+            // borrowed by that operation; later borrowers must not inherit its token.
+            self.raw.clear_cancel_tokens_on_release();
             self.release();
             true
         }

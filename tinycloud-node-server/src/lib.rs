@@ -423,9 +423,14 @@ pub async fn connect_database(tinycloud_config: &Config) -> Result<RecoveringCon
             .sqlx_logging_level(STATEMENT_LOG_LEVEL)
             .sqlx_slow_statements_logging_settings(STATEMENT_LOG_LEVEL, SLOW_STATEMENT_THRESHOLD);
         return Ok(
-            RecoveringConnection::new(Database::connect(connect_opts).await?).with_retry_window(
-                Duration::from_millis(tinycloud_config.database.retry_window_ms),
-            ),
+            RecoveringConnection::new(Database::connect(connect_opts).await?)
+                .with_retry_window(Duration::from_millis(
+                    tinycloud_config.database.retry_window_ms,
+                ))
+                .with_client_statement_timeout(
+                    Duration::from_millis(tinycloud_config.database.client_statement_timeout_ms),
+                    "main",
+                ),
         );
     }
     let mut connect_opts = ConnectOptions::from(database);
@@ -455,9 +460,14 @@ pub async fn connect_database(tinycloud_config: &Config) -> Result<RecoveringCon
         .sqlx_logging_level(STATEMENT_LOG_LEVEL)
         .sqlx_slow_statements_logging_settings(STATEMENT_LOG_LEVEL, SLOW_STATEMENT_THRESHOLD);
     Ok(
-        RecoveringConnection::new(Database::connect(connect_opts).await?).with_retry_window(
-            Duration::from_millis(tinycloud_config.database.retry_window_ms),
-        ),
+        RecoveringConnection::new(Database::connect(connect_opts).await?)
+            .with_retry_window(Duration::from_millis(
+                tinycloud_config.database.retry_window_ms,
+            ))
+            .with_client_statement_timeout(
+                Duration::from_millis(tinycloud_config.database.client_statement_timeout_ms),
+                "main",
+            ),
     )
 }
 
@@ -485,17 +495,21 @@ pub async fn connect_read_audit_pool(
         .max_lifetime(Duration::from_secs(
             tinycloud_config.database.max_lifetime_secs,
         ));
-    postgres_pool(
-        connect_opts,
-        tinycloud_config
-            .share_email
-            .postgres_tls
-            .root_cert_path
-            .as_deref(),
-        &tinycloud_config.database,
-    )
-    .await
-    .map(Some)
+    Ok(Some(
+        postgres_pool_with_recovery_named(
+            connect_opts,
+            tinycloud_config
+                .share_email
+                .postgres_tls
+                .root_cert_path
+                .as_deref(),
+            &tinycloud_config.database,
+            PoolRecovery::new(),
+            "audit",
+            tinycloud_config.database.read_audit_statement_timeout_ms,
+        )
+        .await?,
+    ))
 }
 
 static POSTGRES_CONNECTIONS_OPENED: AtomicU64 = AtomicU64::new(0);
@@ -521,6 +535,8 @@ pub fn postgres_connections_opened() -> u64 {
 ///   so a connection the network drops silently fails within tens of
 ///   seconds instead of hanging for up to ~15 min. A connect whose options
 ///   cannot be set fails;
+/// - a PostgreSQL driver client deadline for each statement, including
+///   statements and `COMMIT` inside an opaque SeaORM transaction; and
 /// - in [`tinycloud_core::db_pool::StatementTimeoutMode::Session`], `SET statement_timeout`, so a
 ///   statement stuck on a live connection fails server-side. Migrations
 ///   lift it for their own transaction ([`tinycloud_core::db::migrate`]).
@@ -534,7 +550,15 @@ pub async fn postgres_pool(
     root_cert_path: Option<&str>,
     database: &config::DatabaseConfig,
 ) -> Result<RecoveringConnection> {
-    postgres_pool_with_recovery(connect_opts, root_cert_path, database, PoolRecovery::new()).await
+    postgres_pool_with_recovery_named(
+        connect_opts,
+        root_cert_path,
+        database,
+        PoolRecovery::new(),
+        "main",
+        database.client_statement_timeout_ms,
+    )
+    .await
 }
 
 /// [`postgres_pool`] with a given recovery state. Production uses
@@ -545,6 +569,25 @@ pub async fn postgres_pool_with_recovery(
     root_cert_path: Option<&str>,
     database: &config::DatabaseConfig,
     recovery: Arc<PoolRecovery>,
+) -> Result<RecoveringConnection> {
+    postgres_pool_with_recovery_named(
+        connect_opts,
+        root_cert_path,
+        database,
+        recovery,
+        "main",
+        database.client_statement_timeout_ms,
+    )
+    .await
+}
+
+async fn postgres_pool_with_recovery_named(
+    connect_opts: ConnectOptions,
+    root_cert_path: Option<&str>,
+    database: &config::DatabaseConfig,
+    recovery: Arc<PoolRecovery>,
+    pool_name: &'static str,
+    client_statement_timeout_ms: u64,
 ) -> Result<RecoveringConnection> {
     use tinycloud_core::sea_orm::{
         sqlx::{postgres::PgConnectOptions, ConnectOptions as _, Executor as _, Postgres},
@@ -576,6 +619,8 @@ pub async fn postgres_pool_with_recovery(
     } else {
         0
     };
+    let driver_timeout = (client_statement_timeout_ms != 0)
+        .then(|| Duration::from_millis(client_statement_timeout_ms));
     let pool = recovery
         .install(
             connect_opts
@@ -593,6 +638,11 @@ pub async fn postgres_pool_with_recovery(
                 {
                     conn.execute(statement.as_str()).await?;
                 }
+                conn.set_client_statement_timeout(
+                    driver_timeout,
+                    pool_name,
+                    tinycloud_core::db_pool::observe_driver_client_timeout,
+                );
                 Ok(())
             })
         })
@@ -623,7 +673,11 @@ pub async fn postgres_pool_with_recovery(
         recovery,
     )
     .with_statement_timeouts(statement_timeouts)
-    .with_retry_window(Duration::from_millis(database.retry_window_ms)))
+    .with_retry_window(Duration::from_millis(database.retry_window_ms))
+    .with_client_statement_timeout(
+        Duration::from_millis(client_statement_timeout_ms),
+        pool_name,
+    ))
 }
 
 fn node_replay_cache(tinycloud: &TinyCloud) -> InvocationReplayCache {
@@ -786,6 +840,20 @@ pub fn resolve_runtime_config(tinycloud_config: &Config) -> Result<Config> {
         };
     }
     resolved.database.validate().map_err(anyhow::Error::msg)?;
+    if resolved.invocation.deadline_ms != 0 && resolved.database.client_statement_timeout_ms != 0 {
+        anyhow::ensure!(
+            resolved.database.client_statement_timeout_ms < resolved.invocation.deadline_ms,
+            "database.client_statement_timeout_ms must be below invocation.deadline_ms when both are enabled"
+        );
+    }
+    if resolved.invocation.deadline_ms != 0
+        && resolved.database.read_audit_statement_timeout_ms != 0
+    {
+        anyhow::ensure!(
+            resolved.database.read_audit_statement_timeout_ms < resolved.invocation.deadline_ms,
+            "database.read_audit_statement_timeout_ms must be below invocation.deadline_ms when both are enabled"
+        );
+    }
     resolved
         .storage
         .sql
@@ -1285,7 +1353,10 @@ pub async fn app_with_control(
         None => tinycloud,
     };
     let tinycloud = match connect_read_audit_pool(&tinycloud_config).await? {
-        Some(pool) => tinycloud.with_read_audit_pool(pool),
+        Some(pool) => tinycloud.with_read_audit_pool(
+            pool,
+            tinycloud_config.database.read_audit_connections as usize,
+        ),
         None => tinycloud,
     };
     let renewer_epoch = tinycloud
