@@ -475,6 +475,7 @@ where
             observe_db_connection_event(DbConnectionEvent::OperationRetried);
             // Never the statement text or its values (TC-961).
             tracing::warn!(
+                event = "db_operation_retried",
                 operation,
                 error_class,
                 "retrying operation after a database connection failure or client timeout"

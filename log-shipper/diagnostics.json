@@ -170,6 +170,8 @@
     "created a new node identity at ": "node_identity_created"
   },
   "event": {
+    "db_client_statement_timeout": "db_client_statement_timeout",
+    "db_operation_retried": "db_operation_retried",
     "did_resolution_refused": "did_resolution_refused",
     "renewal_scheduler_lease_failed": "renewal_scheduler_lease_failed",
     "session_retire_failed": "session_retire_failed"
