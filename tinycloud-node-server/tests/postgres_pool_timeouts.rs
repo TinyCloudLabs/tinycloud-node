@@ -58,7 +58,8 @@ use tinycloud_core::database_artifacts::{
     MemorySink, SeaOrmDatabaseArtifactRepository,
 };
 use tinycloud_core::db_pool::{
-    is_transient_error, track_writes, transient_error_class, StatementTimeoutMode,
+    is_client_statement_timeout, is_transient_error, track_writes, transient_error_class,
+    StatementTimeoutMode,
 };
 use tinycloud_core::sea_orm::{
     ConnectOptions, ConnectionTrait, Database, DatabaseConnection, DbBackend, Statement,
@@ -233,6 +234,15 @@ async fn pool(url: String, tune: impl FnOnce(&mut Config)) -> RecoveringConnecti
     tinycloud::connect_database(&config)
         .await
         .expect("production pool connects")
+}
+
+async fn backend_pid(conn: &RecoveringConnection) -> i32 {
+    conn.query_one(statement("SELECT pg_backend_pid()"))
+        .await
+        .unwrap()
+        .unwrap()
+        .try_get_by_index(0)
+        .unwrap()
 }
 
 fn upstream_addr(url: &str) -> SocketAddr {
@@ -1499,4 +1509,94 @@ async fn mid_hydration_blackhole_with(
     drop(blackhole);
     schema.drop().await;
     (elapsed, cut)
+}
+
+/// A SeaORM transaction does not pass its statements through
+/// RecoveringConnection. The PostgreSQL driver must bound them, refuse the
+/// timed-out socket, and open a different one for the next borrower.
+#[tokio::test]
+async fn postgres_transaction_statement_client_timeout_drops_connection() {
+    let Some(url) = postgres_url("postgres_transaction_statement_client_timeout_drops_connection")
+    else {
+        return;
+    };
+    let schema = Schema::new(&url, "txclienttimeout").await;
+    let conn = pool(schema.url(&url, None), |config| {
+        config.database.max_connections = 1;
+        config.database.statement_timeout_mode = StatementTimeoutMode::Off;
+        config.database.client_statement_timeout_ms = 150;
+    })
+    .await;
+    let before = backend_pid(&conn).await;
+    let tx = conn.begin().await.unwrap();
+    let started = Instant::now();
+    let error = tx
+        .execute_unprepared("SELECT pg_sleep(0.5)")
+        .await
+        .unwrap_err();
+    assert!(is_client_statement_timeout(&error), "{error:?}");
+    assert!(started.elapsed() < Duration::from_millis(450));
+    drop(tx);
+    let after = tokio::time::timeout(Duration::from_secs(6), backend_pid(&conn))
+        .await
+        .expect("a new connection opens after the timed-out one is discarded");
+    assert_ne!(before, after, "the timed-out socket was never pooled again");
+    let exempt = conn.begin().await.unwrap();
+    exempt
+        .execute_unprepared(tinycloud_core::db_pool::EXEMPT_STATEMENT_TIMEOUT)
+        .await
+        .unwrap();
+    exempt
+        .execute_unprepared("SELECT pg_sleep(0.3)")
+        .await
+        .expect("migration-style statements are exempt from the client deadline");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    exempt
+        .commit()
+        .await
+        .expect("a long-held exempt transaction commits");
+    conn.sea_orm_connection().clone().close().await.unwrap();
+    schema.drop().await;
+}
+
+/// A deferred trigger can keep COMMIT on the wire past the client deadline.
+/// The caller receives a timeout, not a success or a replay of the write.
+#[tokio::test]
+async fn postgres_commit_client_timeout_reports_unknown_outcome() {
+    let Some(url) = postgres_url("postgres_commit_client_timeout_reports_unknown_outcome") else {
+        return;
+    };
+    let schema = Schema::new(&url, "commitclienttimeout").await;
+    schema
+        .exec(&format!(
+            "CREATE TABLE {}.slow_commit_row (id bigint PRIMARY KEY); \
+             CREATE FUNCTION {}.slow_commit() RETURNS trigger LANGUAGE plpgsql AS \
+             $$ BEGIN PERFORM pg_sleep(0.4); RETURN NEW; END $$; \
+             CREATE CONSTRAINT TRIGGER slow_commit AFTER INSERT ON {}.slow_commit_row \
+             DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION {}.slow_commit();",
+            schema.name, schema.name, schema.name, schema.name
+        ))
+        .await;
+    let conn = pool(schema.url(&url, None), |config| {
+        config.database.max_connections = 1;
+        config.database.statement_timeout_mode = StatementTimeoutMode::Off;
+        config.database.client_statement_timeout_ms = 150;
+    })
+    .await;
+    let tx = conn.begin().await.unwrap();
+    tx.execute_unprepared("INSERT INTO slow_commit_row (id) VALUES (1)")
+        .await
+        .unwrap();
+    let started = Instant::now();
+    let error = tx.commit().await.unwrap_err();
+    assert!(is_client_statement_timeout(&error), "{error:?}");
+    assert!(started.elapsed() < Duration::from_millis(450));
+    assert_eq!(
+        tinycloud_core::failure_diagnostic::failure_kind(&error),
+        "statement_timeout"
+    );
+    // Whether the insert committed is deliberately not asserted: COMMIT may
+    // finish after the client disconnects. The caller must report an error.
+    conn.sea_orm_connection().clone().close().await.unwrap();
+    schema.drop().await;
 }
