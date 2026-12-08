@@ -237,9 +237,10 @@ pub struct ReadAuditHealth {
 /// A batch in flight longer than this (the commit, plus the SQLite writer-lock
 /// wait) is reported (TC-1317).
 const SLOW_BATCH: Duration = Duration::from_secs(5);
-/// The bound on one batch's commit, from its connection acquire to its result
-/// (TC-2035). A commit that does not finish is failed as a retryable error and
-/// its connection is closed, so the drain moves on to the next batch.
+/// The bound on one batch's commit, from connection acquire to its result
+/// (TC-2035). An unfinished batch fails retryably and its drain moves on.
+/// PostgreSQL discards the poisoned connection; SQLite does not guarantee
+/// that a timed-out commit's held connection is poisoned.
 ///
 /// It is below [`DEFAULT_READ_AUDIT_WAIT`], so a read that queued behind the
 /// stuck batch is still waiting when the next batch forms, and below
@@ -604,9 +605,9 @@ async fn commit_batch(
             persisted
         },
     ));
-    // A commit that does not finish in time fails this batch's waiters as
-    // retryable, like a transient database error, and drops the commit
-    // future; dropping it closes the connection it holds (TC-2035).
+    // An unfinished commit fails this batch's waiters retryably and drops
+    // the future. PostgreSQL discards a poisoned connection; SQLite does
+    // not guarantee that a held transaction's connection is poisoned.
     let limit = Duration::from_millis(stats.batch_timeout_ms.load(Ordering::Relaxed));
     let began = Instant::now();
     // A panic fails this batch's waiters; the drain goes on (TC-1317).
