@@ -39,7 +39,8 @@ use tokio::time::Instant;
 
 use crate::{
     db_pool::{
-        connection_error_class, is_client_statement_timeout, WriteState, WRITE_MAY_HAVE_APPLIED,
+        connection_error_class, is_client_commit_timeout, is_client_statement_timeout, WriteState,
+        WRITE_MAY_HAVE_APPLIED,
     },
     failure_diagnostic::{failure_kind, KIND_CONNECTION_LOST, KIND_IO},
     request_cancel::{self, RequestCancel},
@@ -47,7 +48,7 @@ use crate::{
 };
 
 #[cfg(test)]
-use crate::db_pool::CLIENT_STATEMENT_TIMEOUT;
+use crate::db_pool::{CLIENT_COMMIT_TIMEOUT, CLIENT_STATEMENT_TIMEOUT};
 
 /// How long every retry is suppressed after an overload signal.
 pub const OVERLOAD_SUPPRESS: Duration = Duration::from_secs(30);
@@ -387,7 +388,12 @@ where
         let result = Box::pin(attempt()).await;
         let applied = WRITE_MAY_HAVE_APPLIED
             .try_with(|state| state.applied())
-            .unwrap_or(false);
+            .unwrap_or(false)
+            || result
+                .as_ref()
+                .err()
+                .and_then(&db_error)
+                .is_some_and(is_client_commit_timeout);
         return (result, applied);
     }
     OWNER
@@ -397,7 +403,12 @@ where
             let result = WRITE_MAY_HAVE_APPLIED
                 .scope(Arc::clone(&first_state), Box::pin(attempt()))
                 .await;
-            let first_applied = first_state.applied();
+            let first_applied = first_state.applied()
+                || result
+                    .as_ref()
+                    .err()
+                    .and_then(&db_error)
+                    .is_some_and(is_client_commit_timeout);
 
             let error_class = match &result {
                 Err(error) => db_error(error).and_then(|error| {
@@ -503,7 +514,13 @@ where
                             note_failure_in(overload, error);
                         }
                     }
-                    (second, second_state.applied())
+                    let applied = second_state.applied()
+                        || second
+                            .as_ref()
+                            .err()
+                            .and_then(&db_error)
+                            .is_some_and(is_client_commit_timeout);
+                    (second, applied)
                 }
                 Err(_) => {
                     // The attempt's future is dropped. A statement already
@@ -984,6 +1001,31 @@ mod tests {
                     1
                 }
             );
+        }
+    }
+
+    /// A direct SeaORM COMMIT can bypass the task-local write tracker. Its
+    /// distinct timeout marker must still prevent even idempotent replay.
+    #[tokio::test(start_paused = true)]
+    async fn commit_timeout_without_write_tracking_is_unknown_and_never_replayed() {
+        let makers: [fn() -> DbErr; 2] = [
+            || DbErr::Custom(CLIENT_COMMIT_TIMEOUT.into()),
+            || {
+                DbErr::Exec(RuntimeErr::SqlxError(SqlxError::Io(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    CLIENT_COMMIT_TIMEOUT,
+                ))))
+            },
+        ];
+        for make in makers {
+            let attempts = AtomicUsize::new(0);
+            let (result, applied) = run(Replay::IdempotentStatement, policy(), &attempts, |_| {
+                Err(make())
+            })
+            .await;
+            assert!(result.is_err());
+            assert!(applied, "an uncertain COMMIT must be reported as applied");
+            assert_eq!(attempts.load(Ordering::SeqCst), 1);
         }
     }
 
