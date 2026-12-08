@@ -192,8 +192,8 @@ impl RecoveringConnection {
     }
 
     /// Run one operation, dropping its future on a client-side timeout.
-    /// The vendored pool discards a cancelled connection even if a subsequent
-    /// release ping gets an answer from a proxy.
+    /// On PostgreSQL the vendored pool discards a poisoned connection even
+    /// if a later release ping gets an answer from a proxy.
     async fn run<T, F, Fut>(
         &self,
         operation: &'static str,

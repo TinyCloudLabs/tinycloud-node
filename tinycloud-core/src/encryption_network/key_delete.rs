@@ -266,10 +266,9 @@ impl EncryptionService {
     }
 
     /// Whether the intent's delete committed, read in a new transaction that
-    /// first takes the network row lock. A commit that is still running holds
-    /// that lock, so the read waits for its outcome (at most 30 seconds on
-    /// PostgreSQL) instead of seeing the rows as they were before it. Any
-    /// error, a lock timeout included, leaves the intent open.
+    /// first takes the network row lock. A commit still running holds the
+    /// lock; PostgreSQL's lock timeout is 30 seconds, but the client statement
+    /// bound can fail at 20 seconds first. Any error leaves the intent open.
     async fn reread_committed(&self, intent: &Intent) -> Result<bool, sea_orm::DbErr> {
         #[cfg(test)]
         if self

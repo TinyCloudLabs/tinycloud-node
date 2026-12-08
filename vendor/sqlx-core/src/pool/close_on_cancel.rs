@@ -84,12 +84,13 @@ impl Drop for PoisonOnDrop {
     }
 }
 
-/// A future whose borrowed pooled connections are closed if it is cancelled.
+/// A future whose connections checked out inside its scope are closed if cancelled.
 ///
 /// Wrap the inner SeaORM/SQLx operation in this scope *before* passing it to a timeout.
-/// Cancellation poisons the token before dropping the operation's future; release checks the
-/// same token after the ping, too, so a delayed ping response cannot return the socket to the pool.
-/// A completed operation leaves its connections eligible for ordinary release.
+/// Cancellation poisons the token before dropping the operation's future; release checks
+/// it after the ping, so a delayed ping response cannot re-pool the socket. PostgreSQL
+/// also tags connections already held by a transaction when they perform I/O in scope;
+/// SQLite/MySQL direct transaction statements do not gain that guarantee.
 #[pin_project]
 pub struct CloseOnCancel<F> {
     // Rust drops fields in declaration order: poison first, then drop the inner future and its
