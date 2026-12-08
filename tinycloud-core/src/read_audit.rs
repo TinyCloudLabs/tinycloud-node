@@ -4,7 +4,8 @@
 //! they happened. They authorize and read on ordinary database connections,
 //! then wait for this pipeline to commit their immutable invocation record
 //! before the response is acknowledged. Concurrent records are drained into
-//! one transaction. Mutations and audit batches share the same writer lock.
+//! batches, with independent batches committed on separate pool connections.
+//! Mutations and SQLite audit batches share the same writer lock.
 //!
 //! A read's record is its invoker's `actor` row, its `invocation` row, which
 //! holds the signed request, and one `invoked_abilities` row per capability
@@ -119,9 +120,9 @@ struct PipelineStats {
     /// SQLite this includes the wait for the writer lock, not only the commit.
     slow_batches: AtomicU64,
     max_commit_ms: AtomicU64,
-    /// When the batch now being committed started, in ms since `epoch` plus
-    /// one; 0 when none is in flight.
-    in_flight_since: AtomicU64,
+    /// When each worker's batch started, in ms since `epoch` plus one;
+    /// zero when that worker is idle.
+    in_flight_since: Vec<AtomicU64>,
     /// The longest queue wait of the last formed batch's records.
     last_queue_wait_ms: AtomicU64,
     /// The class of the latest failed batch (a fixed string).
@@ -156,7 +157,7 @@ impl Default for PipelineStats {
             busy: AtomicU64::new(0),
             slow_batches: AtomicU64::new(0),
             max_commit_ms: AtomicU64::new(0),
-            in_flight_since: AtomicU64::new(0),
+            in_flight_since: vec![AtomicU64::new(0)],
             last_queue_wait_ms: AtomicU64::new(0),
             last_failure_class: std::sync::Mutex::new("other"),
             stopped: AtomicU64::new(0),
@@ -174,14 +175,27 @@ impl Default for PipelineStats {
 }
 
 impl PipelineStats {
+    fn with_workers(workers: usize) -> Self {
+        let mut stats = Self::default();
+        stats
+            .in_flight_since
+            .resize_with(workers, || AtomicU64::new(0));
+        stats
+    }
+
     fn in_flight_age(&self) -> Duration {
-        match self.in_flight_since.load(Ordering::Acquire) {
-            0 => Duration::ZERO,
-            since => self
-                .epoch
-                .elapsed()
-                .saturating_sub(Duration::from_millis(since - 1)),
-        }
+        self.in_flight_since
+            .iter()
+            .filter_map(|since| match since.load(Ordering::Acquire) {
+                0 => None,
+                started => Some(
+                    self.epoch
+                        .elapsed()
+                        .saturating_sub(Duration::from_millis(started - 1)),
+                ),
+            })
+            .max()
+            .unwrap_or_default()
     }
 
     fn failure_class(&self) -> &'static str {
@@ -207,7 +221,7 @@ pub struct ReadAuditHealth {
     pub busy: u64,
     /// Records waiting in the queue.
     pub queue_depth: u64,
-    /// How long the batch being committed has been in flight (0 if none).
+    /// How long the oldest currently committing batch has been in flight.
     pub in_flight_batch_age_ms: u64,
     /// The longest queue wait among the records of the last formed batch.
     pub last_queue_wait_ms: u64,
@@ -223,9 +237,10 @@ pub struct ReadAuditHealth {
 /// A batch in flight longer than this (the commit, plus the SQLite writer-lock
 /// wait) is reported (TC-1317).
 const SLOW_BATCH: Duration = Duration::from_secs(5);
-/// The bound on one batch's commit, from its connection acquire to its result
-/// (TC-2035). A commit that does not finish is failed as a retryable error and
-/// its connection is closed, so the drain moves on to the next batch.
+/// The bound on one batch's commit, from connection acquire to its result
+/// (TC-2035). An unfinished batch fails retryably and its drain moves on.
+/// PostgreSQL discards the poisoned connection; SQLite does not guarantee
+/// that a timed-out commit's held connection is poisoned.
 ///
 /// It is below [`DEFAULT_READ_AUDIT_WAIT`], so a read that queued behind the
 /// stuck batch is still waiting when the next batch forms, and below
@@ -258,20 +273,31 @@ impl ReadAuditPipeline {
     pub(crate) fn start(
         conn: impl Into<RecoveringConnection>,
         writer_lock: Option<Arc<Mutex<()>>>,
+        worker_count: usize,
     ) -> Self {
         let conn = conn.into();
+        // The shared pool and SQLite's serialized writer must retain one drain.
+        let workers = if writer_lock.is_some() || conn.get_database_backend() == DbBackend::Sqlite {
+            1
+        } else {
+            worker_count.max(1)
+        };
         let (sender, receiver) = mpsc::channel(CHANNEL_CAPACITY);
-        let stats = Arc::new(PipelineStats::default());
+        let receiver = Arc::new(Mutex::new(receiver));
+        let stats = Arc::new(PipelineStats::with_workers(workers));
         #[cfg(test)]
         let gate = Arc::new(Mutex::new(()));
-        tokio::spawn(run_pipeline(
-            conn,
-            writer_lock,
-            receiver,
-            stats.clone(),
-            #[cfg(test)]
-            gate.clone(),
-        ));
+        for worker in 0..workers {
+            tokio::spawn(run_pipeline(
+                conn.clone(),
+                writer_lock.clone(),
+                receiver.clone(),
+                stats.clone(),
+                worker,
+                #[cfg(test)]
+                gate.clone(),
+            ));
+        }
         tokio::spawn(run_watchdog(sender.downgrade(), stats.clone()));
         Self {
             sender,
@@ -486,11 +512,18 @@ fn watch(stats: &PipelineStats, state: &mut WatchdogState, now: ReadAuditHealth,
 async fn run_pipeline(
     conn: RecoveringConnection,
     writer_lock: Option<Arc<Mutex<()>>>,
-    mut receiver: mpsc::Receiver<Command>,
+    receiver: Arc<Mutex<mpsc::Receiver<Command>>>,
     stats: Arc<PipelineStats>,
+    worker: usize,
     #[cfg(test)] gate: Arc<Mutex<()>>,
 ) {
-    while let Some(first) = receiver.recv().await {
+    loop {
+        // Only batch formation owns the queue mutex; no worker holds it while
+        // waiting for the writer lock, a connection, or its batch commit.
+        let mut receiver = receiver.lock().await;
+        let Some(first) = receiver.recv().await else {
+            break;
+        };
         let mut batch = vec![first];
         tokio::task::yield_now().await;
         while batch.len() < MAX_BATCH_SIZE {
@@ -499,6 +532,7 @@ async fn run_pipeline(
                 Err(_) => break,
             }
         }
+        drop(receiver);
         let formed = Instant::now();
         let queue_wait = batch
             .iter()
@@ -524,9 +558,7 @@ async fn run_pipeline(
         // In flight from here, including the SQLite writer-lock wait, so a
         // batch stuck on that lock shows as a stalled drain.
         let started = stats.epoch.elapsed();
-        stats
-            .in_flight_since
-            .store(started.as_millis() as u64 + 1, Ordering::Release);
+        stats.in_flight_since[worker].store(started.as_millis() as u64 + 1, Ordering::Release);
         #[cfg(test)]
         drop(gate.lock().await);
         let _writer = match &writer_lock {
@@ -534,7 +566,7 @@ async fn run_pipeline(
             None => None,
         };
         commit_batch(&conn, batch, &stats).await;
-        stats.in_flight_since.store(0, Ordering::Release);
+        stats.in_flight_since[worker].store(0, Ordering::Release);
         let took = stats.epoch.elapsed().saturating_sub(started);
         if took >= SLOW_BATCH {
             stats.slow_batches.fetch_add(1, Ordering::Relaxed);
@@ -573,14 +605,17 @@ async fn commit_batch(
             persisted
         },
     ));
-    // A commit that does not finish in time fails this batch's waiters as
-    // retryable, like a transient database error, and drops the commit
-    // future; dropping it closes the connection it holds (TC-2035).
+    // An unfinished commit fails this batch's waiters retryably and drops
+    // the future. PostgreSQL discards a poisoned connection; SQLite does
+    // not guarantee that a held transaction's connection is poisoned.
     let limit = Duration::from_millis(stats.batch_timeout_ms.load(Ordering::Relaxed));
     let began = Instant::now();
     // A panic fails this batch's waiters; the drain goes on (TC-1317).
-    let result = match tokio::time::timeout(limit, futures::FutureExt::catch_unwind(persisted))
-        .await
+    let result = match tokio::time::timeout(
+        limit,
+        sqlx_core::pool::close_on_cancel(futures::FutureExt::catch_unwind(persisted)),
+    )
+    .await
     {
         Ok(Ok(Ok(()))) => Ok(()),
         Ok(Ok(Err(error))) => {
@@ -667,7 +702,7 @@ async fn persist_batch(conn: &RecoveringConnection, batch: &[Command]) -> Result
     }
     let tx = conn.begin().await?;
     persist_inserts(&tx, inserts).await?;
-    tx.commit().await
+    conn.commit_transaction(tx).await
 }
 
 /// PostgreSQL commits the batch's INSERTs as one statement instead of
@@ -732,11 +767,12 @@ fn audit_inserts(batch: &[Command]) -> Option<AuditInserts> {
     // same id) to their first occurrence so every downstream VALUES list is
     // duplicate-free at the invocation level.
     let mut seen_invocations = HashSet::new();
-    let records: Vec<&ReadAuditRecord> = batch
+    let mut records: Vec<&ReadAuditRecord> = batch
         .iter()
         .map(|command| &command.record)
         .filter(|record| seen_invocations.insert(record.id))
         .collect();
+    records.sort_unstable_by_key(|record| record.id);
 
     if records.is_empty() {
         return None;
@@ -744,11 +780,16 @@ fn audit_inserts(batch: &[Command]) -> Option<AuditInserts> {
 
     // 1. Actors — one row per distinct invoker.
     let mut seen_actors = HashSet::new();
-    let actors: Vec<actor::ActiveModel> = records
+    let mut actor_ids: Vec<&str> = records
         .iter()
         .filter(|record| seen_actors.insert(record.invoker.as_str()))
-        .map(|record| actor::ActiveModel {
-            id: Set(record.invoker.clone()),
+        .map(|record| record.invoker.as_str())
+        .collect();
+    actor_ids.sort_unstable();
+    let actors: Vec<actor::ActiveModel> = actor_ids
+        .into_iter()
+        .map(|id| actor::ActiveModel {
+            id: Set(id.to_owned()),
         })
         .collect();
     let actors = actor::Entity::insert_many(actors).on_conflict(
@@ -778,7 +819,7 @@ fn audit_inserts(batch: &[Command]) -> Option<AuditInserts> {
     // 3. Invoked abilities — every (invocation, resource, ability) across the
     //    batch, deduplicated by the full primary key.
     let mut seen_abilities = HashSet::new();
-    let abilities: Vec<invoked_abilities::ActiveModel> = records
+    let mut abilities: Vec<(Hash, Resource, Ability)> = records
         .iter()
         .flat_map(|record| {
             let invocation = record.id;
@@ -787,9 +828,13 @@ fn audit_inserts(batch: &[Command]) -> Option<AuditInserts> {
                 .iter()
                 .map(move |(resource, ability)| (invocation, resource.clone(), ability.clone()))
         })
-        .filter(|(invocation, resource, ability)| {
-            seen_abilities.insert((*invocation, resource.clone(), ability.clone()))
-        })
+        .filter(|key| seen_abilities.insert(key.clone()))
+        .collect();
+    // Every VALUES list follows its conflict-key order regardless of which
+    // worker formed it, avoiding inverted lock acquisition across batches.
+    abilities.sort_unstable();
+    let abilities: Vec<invoked_abilities::ActiveModel> = abilities
+        .into_iter()
         .map(
             |(invocation, resource, ability)| invoked_abilities::ActiveModel {
                 invocation: Set(invocation),
@@ -951,7 +996,7 @@ mod tests {
             directory.path().join("audit.db").display()
         );
         let conn = database(url.clone(), 8).await;
-        let pipeline = ReadAuditPipeline::start(conn.clone(), Some(Arc::new(Mutex::new(()))));
+        let pipeline = ReadAuditPipeline::start(conn.clone(), Some(Arc::new(Mutex::new(()))), 1);
         pipeline.set_wait(COMMIT_TEST_WAIT);
 
         let requests = (0..32)
@@ -998,7 +1043,7 @@ mod tests {
         let conn = Database::connect(options).await.unwrap();
         Migrator::up(&conn, None).await.unwrap();
         let writer_lock = Arc::new(Mutex::new(()));
-        let pipeline = ReadAuditPipeline::start(conn.clone(), Some(writer_lock.clone()));
+        let pipeline = ReadAuditPipeline::start(conn.clone(), Some(writer_lock.clone()), 1);
         pipeline.set_wait(COMMIT_TEST_WAIT);
         let writer = writer_lock.lock().await;
 
@@ -1427,7 +1472,7 @@ mod tests {
 
         // The pipeline itself, without a writer lock as on PostgreSQL in
         // production: concurrent reads group commit and are durable.
-        let pipeline = ReadAuditPipeline::start(single.conn.clone(), None);
+        let pipeline = ReadAuditPipeline::start(single.conn.clone(), None, 1);
         pipeline.set_wait(COMMIT_TEST_WAIT);
         let before = invocation::Entity::find()
             .count(&single.conn)
@@ -1771,7 +1816,8 @@ mod tests {
                 .collect::<Vec<_>>()
         };
 
-        let pipeline = ReadAuditPipeline::start(schema_pool(TEST, &pipelined.conn, 4).await, None);
+        let pipeline =
+            ReadAuditPipeline::start(schema_pool(TEST, &pipelined.conn, 4).await, None, 1);
         pipeline.set_wait(COMMIT_TEST_WAIT);
         let locks = schema_pool(TEST, &pipelined.conn, 1).await;
         let stalled = stall(&pipeline, &locks, &pipelined.conn, "overlap-gate").await;
@@ -1962,6 +2008,7 @@ mod tests {
             RecoveringConnection::new(schema_pool(TEST, conn, 4).await)
                 .with_retry_window(Duration::from_secs(10)),
             None,
+            1,
         );
         pipeline.set_wait(COMMIT_TEST_WAIT);
         let locks = schema_pool(TEST, conn, 2).await;
@@ -2114,7 +2161,7 @@ mod tests {
             directory.path().join("bounded.db").display()
         );
         let conn = database(url, 4).await;
-        let pipeline = ReadAuditPipeline::start(conn.clone(), Some(Arc::new(Mutex::new(()))));
+        let pipeline = ReadAuditPipeline::start(conn.clone(), Some(Arc::new(Mutex::new(()))), 1);
         (directory, conn, pipeline)
     }
 
@@ -2454,6 +2501,51 @@ mod tests {
         assert!(committed(&conn, 6).await);
     }
 
+    /// A blocked connection occupies only its own audit worker: a second
+    /// worker commits before the blocked batch fails at its bound.
+    #[tokio::test]
+    async fn postgres_blocked_audit_worker_does_not_hold_up_another_batch() {
+        use crate::test_support::PostgresTestSchema;
+
+        const TEST: &str = "postgres_blocked_audit_worker_does_not_hold_up_another_batch";
+        let Some(schema) = PostgresTestSchema::new(TEST).await else {
+            return;
+        };
+        let pipeline = ReadAuditPipeline::start(schema_pool(TEST, &schema.conn, 2).await, None, 2);
+        pipeline.set_wait(COMMIT_TEST_WAIT);
+        pipeline.set_batch_timeout(Duration::from_secs(3));
+        let Stall { lock, gate } =
+            stall(&pipeline, &schema.conn, &schema.conn, "blocked-worker").await;
+
+        let healthy = gate_read("independent-worker");
+        let healthy_id = healthy.id;
+        tokio::time::timeout(PATIENCE, pipeline.enqueue(healthy))
+            .await
+            .expect("the second worker finishes while the first is blocked")
+            .unwrap();
+        assert!(!gate.is_finished(), "the blocked batch was not confirmed");
+        assert!(invocation::Entity::find_by_id(healthy_id)
+            .one(&schema.conn)
+            .await
+            .unwrap()
+            .is_some());
+        assert_eq!(
+            tokio::time::timeout(PATIENCE, gate).await.unwrap().unwrap(),
+            Err(ReadAuditError::Unavailable),
+        );
+        // The INSERT was sent before the batch timer dropped its future.
+        // Closing the poisoned socket is asynchronous: releasing the lock
+        // could still let PostgreSQL commit that autocommit statement. Its
+        // outcome is unknown, but the failed waiter was never confirmed.
+        assert_eq!(
+            pipeline.health().records,
+            1,
+            "only the healthy batch was confirmed"
+        );
+        assert_eq!(pipeline.health().timed_out_batches, 1);
+        lock.tx.rollback().await.unwrap();
+    }
+
     /// A PostgreSQL server that completes every connection's startup and then
     /// never answers, and what it saw of its sockets.
     struct BlackHole {
@@ -2521,19 +2613,22 @@ mod tests {
             .expect("the black hole completes the startup")
     }
 
-    /// A batch whose connection stalls (the server never answers) fails
-    /// within the commit bound as retryable. The stalled connection's release
-    /// ping is then bounded too: its socket is closed and its pool permit
-    /// freed within the commit bound plus the ping bound, instead of being
-    /// held for ever, so the one-connection pool serves the next acquire on a
-    /// new socket, and the drain keeps going.
+    /// A connection that never answers fails at the client statement bound,
+    /// before the longer batch bound. Its record is not confirmed. The bounded
+    /// release ping closes the stalled socket and frees the one-slot pool, so
+    /// the following batch can acquire a fresh connection.
     #[tokio::test]
     async fn tc2035_a_stalled_connection_is_closed_and_its_pool_slot_freed() {
         let server = black_hole().await;
         let pool = black_hole_pool(&server).await;
         let conn = sea_orm::SqlxPostgresConnector::from_sqlx_postgres_pool(pool.clone());
-        let pipeline = ReadAuditPipeline::start(RecoveringConnection::new(conn), None);
-        pipeline.set_batch_timeout(Duration::from_millis(300));
+        let pipeline = ReadAuditPipeline::start(
+            RecoveringConnection::new(conn)
+                .with_client_statement_timeout(Duration::from_millis(150), "audit"),
+            None,
+            1,
+        );
+        pipeline.set_batch_timeout(Duration::from_secs(10));
         assert_eq!((pool.size(), pool.num_idle()), (1, 1));
         assert_eq!(server.accepted.load(Ordering::SeqCst), 1);
 
@@ -2544,10 +2639,11 @@ mod tests {
         );
         assert!(
             started.elapsed() < Duration::from_secs(2),
-            "answered at the commit bound"
+            "answered at the client statement bound, not the batch bound"
         );
         let health = pipeline.health();
-        assert_eq!((health.timed_out_batches, health.failed_batches), (1, 1));
+        assert_eq!((health.timed_out_batches, health.failed_batches), (0, 1));
+        assert_eq!(pipeline.stats.failure_class(), "statement_timeout");
         // The permit and socket recover once the release ping's bound passes.
         until(|| pool.size() == 0 && server.closed.load(Ordering::SeqCst) == 1).await;
         assert_eq!(pool.num_idle(), 0);
@@ -2565,13 +2661,13 @@ mod tests {
         drop(fresh);
         until(|| pool.size() == 0 && server.closed.load(Ordering::SeqCst) == 2).await;
 
-        // The drain went on: the next batch opens a connection, stalls,
-        // times out, and closes it as well.
+        // The drain went on: the next batch opens a connection, fails at its
+        // statement bound, and closes it as well.
         assert_eq!(
             bounded(&pipeline, 1).await,
             Err(ReadAuditError::Unavailable)
         );
-        assert_eq!(pipeline.health().timed_out_batches, 2);
+        assert_eq!(pipeline.health().timed_out_batches, 0);
         until(|| pool.size() == 0).await;
         until(|| server.closed.load(Ordering::SeqCst) == 3).await;
         assert_eq!(server.accepted.load(Ordering::SeqCst), 3);
@@ -2594,7 +2690,7 @@ mod tests {
             abilities: record.abilities.clone(),
         };
 
-        let pipeline = ReadAuditPipeline::start(conn.clone(), None);
+        let pipeline = ReadAuditPipeline::start(conn.clone(), None, 1);
         pipeline.set_batch_timeout(Duration::from_secs(3));
         pipeline
             .stats
@@ -2757,7 +2853,7 @@ mod tests {
             )
         );
 
-        let pipeline = ReadAuditPipeline::start(conn.clone(), writer_lock);
+        let pipeline = ReadAuditPipeline::start(conn.clone(), writer_lock, 1);
         pipeline.set_wait(COMMIT_TEST_WAIT);
         let (replayed, fresh) =
             tokio::join!(pipeline.record(&old, None), pipeline.record(&new, None));
@@ -2907,7 +3003,7 @@ mod tests {
         );
 
         // Reserved pool: the same read commits.
-        let db = db.with_read_audit_pool(schema_pool(TEST, &schema.conn, 2).await.into());
+        let db = db.with_read_audit_pool(schema_pool(TEST, &schema.conn, 2).await.into(), 2);
         db.read_audit_pipeline().set_wait(Duration::from_secs(10));
         db.read_audit_pipeline()
             .enqueue(overlapping_read(2))
