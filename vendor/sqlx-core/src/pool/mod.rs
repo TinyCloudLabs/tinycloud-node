@@ -72,6 +72,12 @@ use crate::error::Error;
 use crate::transaction::Transaction;
 
 pub use self::acquire_stats::PoolAcquireStats;
+#[doc(hidden)]
+pub use self::close_on_cancel::close_on_cancel;
+#[doc(hidden)]
+pub use self::close_on_cancel::current as current_cancel_token;
+#[doc(hidden)]
+pub use self::close_on_cancel::CancelToken;
 pub use self::connection::PoolConnection;
 use self::inner::PoolInner;
 #[doc(hidden)]
@@ -85,6 +91,7 @@ mod executor;
 pub mod maybe;
 
 mod acquire_stats;
+mod close_on_cancel;
 mod connection;
 mod inner;
 mod options;

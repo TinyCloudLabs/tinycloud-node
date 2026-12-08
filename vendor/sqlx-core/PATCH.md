@@ -194,3 +194,47 @@ line keeps its sqlx target and stays dropped.
 Re-apply the three hunks and the slow-acquire target. The regression is
 `pool_acquire_stats_count_each_outcome_and_the_waiters` in
 `tinycloud-core/tests/sqlx_request_telemetry.rs`.
+
+## Cancellation-safe release of timed-out pooled operations (TC-4519)
+
+`src/pool/close_on_cancel.rs` adds the opt-in
+`sqlx_core::pool::close_on_cancel(future)` wrapper. The caller wraps the
+SeaORM/SQLx operation *inside* its client-side timeout. A per-operation token
+is available only while polling that future, and is attached to each
+`PoolConnection` it acquires. PostgreSQL also records it on an already-borrowed
+connection when that connection starts work. Nested scopes link separate
+tokens to their parent: an inner timeout does not cancel the outer retry
+owner, but cancelling the owner poisons connections retained by its children.
+If the operation is cancelled, its wrapper
+poisons the token **before** its inner future (and any borrowed connection)
+is dropped. A successfully completed operation does not poison it. The
+poll-scoped context is restored before another task runs on the same thread;
+the token is not a pool-wide or thread-wide timeout flag.
+
+`src/pool/connection.rs` closes a poisoned borrowed connection instead of
+running its release ping, and carries the token into an already-started
+release task. It also checks the PostgreSQL driver's cancellation flag for
+work on a connection borrowed before this scope. It checks again after the
+release ping, before putting the
+connection in the idle queue: even a proxy that acknowledges the ping after
+the client deadline cannot return that cancelled operation's connection to
+another borrower. On a successful release it clears the PostgreSQL driver's
+prior operation tokens before pooling the connection, so a later cancellation
+cannot poison an unrelated borrower. Hard close is bounded by the existing
+close timeout and the pool permit is freed on every path. Ordinary operations
+still use the existing release/transaction checks unchanged.
+
+An existing SeaORM `DatabaseTransaction` holds a connection outside later
+statement scopes. The paired `sqlx-postgres` hook stamps the currently polled
+scope's token on that raw connection during query, BEGIN and awaited transaction
+controls, preventing its eventual re-pooling even if a statement times out
+before the transaction drops. Callers must still place client-side timeouts
+around those transaction operations (or the encompassing transaction):
+unwrapped work does not acquire a cancellation deadline automatically.
+
+On a vendor bump re-apply the scoped wrapper, connection token field at
+reattachment, `Connection::was_cancelled`/`clear_cancel_tokens_on_release`
+for raw driver poisoning without borrower bleed, cancellation close-on-drop
+check, and both release checks (before hooks and after ping). Remove when
+upstream offers an equivalent per-operation timeout cancellation hook with
+post-ping refusal to re-pool.

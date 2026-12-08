@@ -776,6 +776,10 @@ const MIGRATION_LOCK_TIMEOUT: &str = "30s";
 /// becomes a savepoint, so the migrations stay atomic as before: a lock-wait
 /// failure rolls them all back, records none, and is reported as a
 /// [`DbErr::Migration`].
+/// This deliberately uses the raw sea-orm connection and an explicit
+/// `DatabaseTransaction`, not the per-statement client 15s timeout wrapper.
+/// A legacy upload hold is likewise not one statement; neither path gets a
+/// whole-transaction deadline.
 pub async fn migrate(pool: &RecoveringConnection) -> Result<(), DbErr> {
     let conn = pool.sea_orm_connection();
     if conn.get_database_backend() != sea_orm::DatabaseBackend::Postgres {
@@ -884,7 +888,7 @@ where
         };
         let writer_lock = (pool.get_database_backend() == sea_orm::DatabaseBackend::Sqlite)
             .then(|| Arc::new(tokio::sync::Mutex::new(())));
-        let read_audit = ReadAuditPipeline::start(pool.clone(), writer_lock.clone());
+        let read_audit = ReadAuditPipeline::start(pool.clone(), writer_lock.clone(), 1);
         Ok(Self {
             candidate_conn: pool,
             conn,
@@ -1201,14 +1205,14 @@ impl<C, B, K> SpaceDatabase<C, B, K> {
     }
 
     /// Commit read-audit batches on `pool` instead of the database's own
-    /// pool (TC-4512). On PostgreSQL the audit drain otherwise takes its
-    /// connections from the pool every request uses, so a saturated pool
-    /// times out audit batches and every waiting read answers 503
-    /// `read_audit`. The replaced pipeline's drain ends when it is dropped
-    /// here; call this before the first request. Not for SQLite, whose audit
-    /// batches share the writer lock with mutations.
-    pub fn with_read_audit_pool(mut self, pool: RecoveringConnection) -> Self {
-        self.read_audit = ReadAuditPipeline::start(pool, self.writer_lock.clone());
+    /// pool (TC-4512). The reserved PostgreSQL pool runs `worker_count`
+    /// independent batches concurrently; pass its connection limit so no
+    /// worker waits behind another worker's stalled connection. The shared
+    /// pool starts with one worker. The replaced pipeline's drain ends when
+    /// dropped here; call this before the first request. SQLite always uses
+    /// one worker and shares the writer lock with mutations.
+    pub fn with_read_audit_pool(mut self, pool: RecoveringConnection, worker_count: usize) -> Self {
+        self.read_audit = ReadAuditPipeline::start(pool, self.writer_lock.clone(), worker_count);
         self
     }
 

@@ -2375,6 +2375,13 @@ pub struct DatabaseConfig {
     /// Zero disables it.
     #[serde(default = "default_database_statement_timeout_ms")]
     pub statement_timeout_ms: u64,
+    /// Client-side bound on a capability-database statement, in milliseconds.
+    /// Zero disables it; this also applies to SQLite and MySQL.
+    #[serde(default = "default_database_client_statement_timeout_ms")]
+    pub client_statement_timeout_ms: u64,
+    /// Client-side bound on a read-audit batch statement. Zero disables it.
+    #[serde(default = "default_database_read_audit_statement_timeout_ms")]
+    pub read_audit_statement_timeout_ms: u64,
     /// PostgreSQL `idle_in_transaction_session_timeout`, in milliseconds, set
     /// once on every pooled connection (TC-2954): the server ends a session
     /// that sits idle inside a transaction this long, so a leaked or stalled
@@ -2457,6 +2464,14 @@ fn default_database_statement_timeout_ms() -> u64 {
     30_000
 }
 
+fn default_database_client_statement_timeout_ms() -> u64 {
+    15_000
+}
+
+fn default_database_read_audit_statement_timeout_ms() -> u64 {
+    3_000
+}
+
 fn default_database_idle_in_transaction_timeout_ms() -> u64 {
     300_000
 }
@@ -2489,7 +2504,7 @@ fn default_database_read_audit_wait_ms() -> u64 {
 }
 
 fn default_database_read_audit_connections() -> u32 {
-    2
+    6
 }
 
 impl Default for DatabaseConfig {
@@ -2501,6 +2516,8 @@ impl Default for DatabaseConfig {
             max_lifetime_secs: default_database_max_lifetime_secs(),
             statement_timeout_mode: StatementTimeoutMode::default(),
             statement_timeout_ms: default_database_statement_timeout_ms(),
+            client_statement_timeout_ms: default_database_client_statement_timeout_ms(),
+            read_audit_statement_timeout_ms: default_database_read_audit_statement_timeout_ms(),
             idle_in_transaction_timeout_ms: default_database_idle_in_transaction_timeout_ms(),
             tcp_keepalive: true,
             tcp_keepalive_idle_secs: default_database_tcp_keepalive_idle_secs(),
@@ -2526,6 +2543,25 @@ impl DatabaseConfig {
         }
         if self.read_audit_connections > 16 {
             return Err("database.read_audit_connections must be at most 16");
+        }
+        if self.client_statement_timeout_ms != 0
+            && self.statement_timeout_mode != StatementTimeoutMode::Off
+            && self.statement_timeout_ms != 0
+            && self.client_statement_timeout_ms >= self.statement_timeout_ms
+        {
+            return Err("database.client_statement_timeout_ms must be below database.statement_timeout_ms when both are enabled");
+        }
+        if self.read_audit_statement_timeout_ms != 0
+            && self.statement_timeout_mode != StatementTimeoutMode::Off
+            && self.statement_timeout_ms != 0
+            && self.read_audit_statement_timeout_ms >= self.statement_timeout_ms
+        {
+            return Err("database.read_audit_statement_timeout_ms must be below database.statement_timeout_ms when both are enabled");
+        }
+        if self.read_audit_statement_timeout_ms != 0
+            && self.read_audit_statement_timeout_ms >= self.read_audit_wait_ms
+        {
+            return Err("database.read_audit_statement_timeout_ms must be below database.read_audit_wait_ms");
         }
         if self.idle_in_transaction_timeout_ms != 0
             && u128::from(self.idle_in_transaction_timeout_ms)
@@ -2879,7 +2915,7 @@ mod tests {
     /// node refuses to start with it.
     #[test]
     fn tc1317_startup_rejects_a_zero_read_audit_wait() {
-        for (wait_ms, ok) in [(0, false), (1, true), (20_000, true)] {
+        for (wait_ms, ok) in [(0, false), (1, false), (20_000, true)] {
             let mut config = Config::default();
             config.database.read_audit_wait_ms = wait_ms;
             assert_eq!(
@@ -2888,6 +2924,46 @@ mod tests {
                 "{wait_ms}"
             );
         }
+    }
+
+    #[test]
+    fn client_statement_bounds_default_parse_and_validate() {
+        let defaults = DatabaseConfig::default();
+        assert_eq!(defaults.client_statement_timeout_ms, 15_000);
+        assert_eq!(defaults.read_audit_statement_timeout_ms, 3_000);
+        assert_eq!(defaults.read_audit_connections, 6);
+        let parsed: DatabaseConfig = serde_json::from_str(
+            r#"{"client_statement_timeout_ms":0,"read_audit_statement_timeout_ms":0,"read_audit_connections":0}"#,
+        )
+        .unwrap();
+        assert!(parsed.validate().is_ok());
+        for (client_ms, audit_ms, wait_ms) in [
+            (30_000, 3_000, 20_000),
+            (15_000, 30_000, 20_000),
+            (15_000, 20_000, 20_000),
+        ] {
+            let mut config = defaults.clone();
+            config.client_statement_timeout_ms = client_ms;
+            config.read_audit_statement_timeout_ms = audit_ms;
+            config.read_audit_wait_ms = wait_ms;
+            assert!(config.validate().is_err());
+        }
+        let mut config = Config::default();
+        config.invocation.deadline_ms = 15_000;
+        assert!(crate::resolve_runtime_config(&config)
+            .unwrap_err()
+            .to_string()
+            .contains("database.client_statement_timeout_ms must be below invocation.deadline_ms"));
+        config.database.client_statement_timeout_ms = 0;
+        config.invocation.deadline_ms = 3_000;
+        assert!(crate::resolve_runtime_config(&config)
+            .unwrap_err()
+            .to_string()
+            .contains(
+                "database.read_audit_statement_timeout_ms must be below invocation.deadline_ms"
+            ));
+        config.invocation.deadline_ms = 0;
+        assert!(crate::resolve_runtime_config(&config).is_ok());
     }
 
     /// TC-3443: a zero session-retire TTL refuses to start.

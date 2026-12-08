@@ -167,6 +167,8 @@ pub enum DbConnectionEvent {
     Lost,
     /// The acquire hook pinged an idle connection released before a loss.
     Revalidated,
+    /// A client-side deadline dropped a pooled database operation.
+    ClientStatementTimedOut,
     /// That ping failed and the connection was closed.
     RevalidationFailed,
     /// A whole `/delegate` or `/invoke` authorization operation that lost
@@ -195,6 +197,7 @@ impl DbConnectionEvent {
             Self::Lost => "lost",
             Self::Revalidated => "revalidated",
             Self::RevalidationFailed => "revalidation_failed",
+            Self::ClientStatementTimedOut => "client_statement_timed_out",
             Self::OperationRetried => "operation_retried",
             Self::OperationRetrySucceeded => "operation_retry_succeeded",
             Self::OperationRetrySkippedSlow => "operation_retry_skipped_slow",

@@ -169,6 +169,18 @@ pub trait Connection: Send {
         false
     }
 
+    /// Whether a cancelled operation has made this socket unsafe to reuse. The pool checks
+    /// this both before and after the release ping (TinyCloud TC-4519).
+    #[doc(hidden)]
+    fn was_cancelled(&self) -> bool {
+        false
+    }
+
+    /// Forget completed operation scopes after a checked-out connection has been safely
+    /// released. An unrelated later borrower must not inherit the previous operation's token.
+    #[doc(hidden)]
+    fn clear_cancel_tokens_on_release(&mut self) {}
+
     /// Establish a new database connection.
     ///
     /// A value of [`Options`][Self::Options] is parsed from the provided connection string. This parsing
