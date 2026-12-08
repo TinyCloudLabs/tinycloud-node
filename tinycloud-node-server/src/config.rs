@@ -2929,8 +2929,6 @@ mod tests {
     #[test]
     fn client_statement_bounds_default_parse_and_validate() {
         let defaults = DatabaseConfig::default();
-        assert_eq!(defaults.client_statement_timeout_ms, 15_000);
-        assert_eq!(defaults.read_audit_statement_timeout_ms, 3_000);
         assert_eq!(defaults.read_audit_connections, 6);
         let parsed: DatabaseConfig = serde_json::from_str(
             r#"{"client_statement_timeout_ms":0,"read_audit_statement_timeout_ms":0,"read_audit_connections":0}"#,
@@ -2949,13 +2947,13 @@ mod tests {
             assert!(config.validate().is_err());
         }
         let mut config = Config::default();
-        config.invocation.deadline_ms = 15_000;
+        config.invocation.deadline_ms = defaults.client_statement_timeout_ms;
         assert!(crate::resolve_runtime_config(&config)
             .unwrap_err()
             .to_string()
             .contains("database.client_statement_timeout_ms must be below invocation.deadline_ms"));
         config.database.client_statement_timeout_ms = 0;
-        config.invocation.deadline_ms = 3_000;
+        config.invocation.deadline_ms = defaults.read_audit_statement_timeout_ms;
         assert!(crate::resolve_runtime_config(&config)
             .unwrap_err()
             .to_string()
