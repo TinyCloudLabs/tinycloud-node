@@ -166,6 +166,77 @@ pub async fn register_candidates_hosted<C: ConnectionTrait>(
     let mut generations = Vec::with_capacity(blobs.len());
     for (space, value) in ordered_unique(blobs).iter() {
         let key = SpaceIdWrap(space.clone());
+        if conn.get_database_backend() == DbBackend::Sqlite {
+            let row = conn
+                .query_one(Statement::from_sql_and_values(
+                    DbBackend::Sqlite,
+                    "INSERT INTO kv_blob_generation (space, value, generation)
+                     VALUES (?, ?, 0)
+                     ON CONFLICT (space, value) DO UPDATE
+                       SET generation = kv_blob_generation.generation
+                     RETURNING generation",
+                    [key.clone().into(), (*value).into()],
+                ))
+                .await?
+                .ok_or_else(|| DbErr::Custom("KV generation ledger missing".into()))?;
+            let generation: i64 = row.try_get("", "generation")?;
+            let now = match registered_at {
+                Some(now) => now,
+                None => {
+                    let now = database_now(conn).await?;
+                    registered_at = Some(now);
+                    now
+                }
+            };
+            let active = conn
+                .query_one(Statement::from_sql_and_values(
+                    DbBackend::Sqlite,
+                    "INSERT INTO kv_orphan_candidate
+                        (space, value, generation, created_at, deleting_at, deletion_bytes)
+                     VALUES (?, ?, ?, ?, NULL, NULL)
+                     ON CONFLICT (space, value) DO UPDATE
+                       SET created_at = excluded.created_at
+                     WHERE kv_orphan_candidate.deleting_at IS NULL
+                       AND kv_orphan_candidate.generation = excluded.generation
+                     RETURNING 1 AS ok",
+                    [
+                        key.clone().into(),
+                        (*value).into(),
+                        generation.into(),
+                        now.into(),
+                    ],
+                ))
+                .await?
+                .is_some();
+            if !active {
+                return Err(DbErr::Custom(UNAVAILABLE_DELETING.into()));
+            }
+            let inserted = attempt::Entity::insert(attempt::ActiveModel {
+                space: sea_orm::ActiveValue::Set(key),
+                value: sea_orm::ActiveValue::Set(*value),
+                attempt_id: sea_orm::ActiveValue::Set(attempt_id.to_owned()),
+                generation: sea_orm::ActiveValue::Set(generation),
+                created_at: sea_orm::ActiveValue::Set(now),
+                retry_after: sea_orm::ActiveValue::Set(None),
+            })
+            .on_conflict(
+                OnConflict::columns([
+                    attempt::Column::Space,
+                    attempt::Column::Value,
+                    attempt::Column::AttemptId,
+                ])
+                .do_nothing()
+                .to_owned(),
+            )
+            .exec(conn)
+            .await;
+            match inserted {
+                Ok(_) | Err(DbErr::RecordNotInserted) => {}
+                Err(error) => return Err(error),
+            }
+            generations.push((space.clone(), *value, generation));
+            continue;
+        }
         if conn.get_database_backend() == DbBackend::MySql {
             conn.execute(Statement::from_sql_and_values(
                 DbBackend::MySql,
@@ -357,6 +428,35 @@ pub async fn lock_candidates(
             }
             continue;
         }
+        if tx.get_database_backend() == DbBackend::Sqlite {
+            let owned = tx
+                .execute(Statement::from_sql_and_values(
+                    DbBackend::Sqlite,
+                    "UPDATE kv_orphan_candidate
+                     SET created_at = created_at
+                     WHERE space = ? AND value = ? AND generation = ? AND deleting_at IS NULL
+                       AND EXISTS (
+                           SELECT 1 FROM kv_orphan_attempt AS claim
+                           WHERE claim.space = kv_orphan_candidate.space
+                             AND claim.value = kv_orphan_candidate.value
+                             AND claim.generation = kv_orphan_candidate.generation
+                             AND claim.attempt_id = ?
+                       )",
+                    [
+                        key.into(),
+                        (*value).into(),
+                        (*generation).into(),
+                        attempt_id.to_owned().into(),
+                    ],
+                ))
+                .await?
+                .rows_affected()
+                == 1;
+            if !owned {
+                return Err(DbErr::Custom(UNAVAILABLE_MISSING.into()));
+            }
+            continue;
+        }
         let active = if tx.get_database_backend() == DbBackend::Sqlite {
             candidate::Entity::update_many()
                 .col_expr(
@@ -491,6 +591,49 @@ pub async fn finish_candidates(
             return Err(DbErr::Custom(
                 "KV blob attempt disappeared before commit".into(),
             ));
+        }
+        if tx.get_database_backend() == DbBackend::Sqlite {
+            let retired = tx
+                .execute(Statement::from_sql_and_values(
+                    DbBackend::Sqlite,
+                    "DELETE FROM kv_orphan_candidate
+                     WHERE space = ? AND value = ? AND generation = ?
+                       AND NOT EXISTS (
+                           SELECT 1 FROM kv_orphan_attempt AS other
+                           WHERE other.space = kv_orphan_candidate.space
+                             AND other.value = kv_orphan_candidate.value
+                             AND other.generation = kv_orphan_candidate.generation
+                       )
+                       AND (
+                           EXISTS (
+                               SELECT 1 FROM kv_write AS w
+                               WHERE w.space = kv_orphan_candidate.space
+                                 AND w.value = kv_orphan_candidate.value
+                                 AND w.generation = kv_orphan_candidate.generation
+                                 AND NOT EXISTS (
+                                     SELECT 1 FROM kv_erasure_release AS r
+                                     WHERE r.space = w.space
+                                       AND r.invocation = w.invocation
+                                       AND r.key = w.key
+                                       AND r.released_at IS NOT NULL
+                                 )
+                           )
+                           OR EXISTS (
+                               SELECT 1 FROM current_kv
+                               WHERE space = kv_orphan_candidate.space
+                                 AND value = kv_orphan_candidate.value
+                                 AND generation = kv_orphan_candidate.generation
+                                 AND deleted = 0
+                           )
+                       )",
+                    [key.clone().into(), (*value).into(), (*generation).into()],
+                ))
+                .await?
+                .rows_affected();
+            if retired == 0 && has_attempts(tx, &key, *value, *generation).await? {
+                wake_attempts(tx, &key, *value, *generation, attempt_id).await?;
+            }
+            continue;
         }
         if has_attempts(tx, &key, *value, *generation).await? {
             wake_attempts(tx, &key, *value, *generation, attempt_id).await?;
