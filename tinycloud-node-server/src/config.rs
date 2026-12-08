@@ -2465,11 +2465,11 @@ fn default_database_statement_timeout_ms() -> u64 {
 }
 
 fn default_database_client_statement_timeout_ms() -> u64 {
-    15_000
+    20_000
 }
 
 fn default_database_read_audit_statement_timeout_ms() -> u64 {
-    3_000
+    4_000
 }
 
 fn default_database_idle_in_transaction_timeout_ms() -> u64 {
@@ -2936,9 +2936,9 @@ mod tests {
         .unwrap();
         assert!(parsed.validate().is_ok());
         for (client_ms, audit_ms, wait_ms) in [
-            (30_000, 3_000, 20_000),
-            (15_000, 30_000, 20_000),
-            (15_000, 20_000, 20_000),
+            (30_000, defaults.read_audit_statement_timeout_ms, 20_000),
+            (defaults.client_statement_timeout_ms, 30_000, 20_000),
+            (defaults.client_statement_timeout_ms, 20_000, 20_000),
         ] {
             let mut config = defaults.clone();
             config.client_statement_timeout_ms = client_ms;
