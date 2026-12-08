@@ -2375,7 +2375,8 @@ pub struct DatabaseConfig {
     /// Zero disables it.
     #[serde(default = "default_database_statement_timeout_ms")]
     pub statement_timeout_ms: u64,
-    /// Client-side bound on a capability-database statement, in milliseconds.
+    /// Client-side bound on pooled capability-database statements and `BEGIN`,
+    /// in milliseconds; explicit transaction statements bypass the wrapper.
     /// Zero disables it; this also applies to SQLite and MySQL.
     #[serde(default = "default_database_client_statement_timeout_ms")]
     pub client_statement_timeout_ms: u64,

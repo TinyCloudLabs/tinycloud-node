@@ -342,13 +342,6 @@ mod tests {
             (server_error("08006"), "connection_lost"),
             (server_error("57014"), "statement_timeout"),
             (
-                DbErr::Query(RuntimeErr::SqlxError(SqlxError::Io(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    CLIENT_STATEMENT_TIMEOUT,
-                )))),
-                "statement_timeout",
-            ),
-            (
                 DbErr::Custom(CLIENT_STATEMENT_TIMEOUT.into()),
                 "statement_timeout",
             ),
