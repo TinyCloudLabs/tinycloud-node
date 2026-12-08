@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.26.38](https://github.com/TinyCloudLabs/tinycloud-node/compare/v1.26.37...v1.26.38) - 2026-12-08
+
+### Fixed
+
+- *(db)* Capability-database statements have a 20 s client-side limit (`0` disables) and the reserved read-audit statements a 4 s limit; a statement that exceeds it drops its connection instead of hanging, and the PostgreSQL driver bounds direct SeaORM transaction statements and `COMMIT` individually (no whole-transaction timer; a timed-out `COMMIT` has an unknown outcome and is never replayed; SQLite/MySQL direct transaction statements are not covered). PostgreSQL read audits use four reserved connections and four drain workers by default, so a stuck audit batch no longer holds up another; a timed-out audit batch never confirms its read (fail closed). Invalid timeout relationships refuse startup. The key-deletion `lock_timeout` is 15 s so PostgreSQL's own lock error fires before the 20 s client limit. New log event `db_client_statement_timeout`. The regenerated Vector config in the N0 compose moves the deploy gate's reviewed N0 template pin (log-shipper config only; no env, service, image, volume or healthcheck change). A `rollback_release` to v1.26.37 runs the new compose with the old image. Uses up to 24 database connections per container (20 main plus 4 audit; 48 during a rollout against 44 before) (TC-4519) ([#829](https://github.com/TinyCloudLabs/tinycloud-node/pull/829))
+
+### Security
+
+- *(deps)* Bump `serde_json` to 1.0.157 (RUSTSEC-2026-0649, RUSTSEC-2026-0650); `Cargo.lock` only ([#831](https://github.com/TinyCloudLabs/tinycloud-node/pull/831))
+
 ## [1.26.37](https://github.com/TinyCloudLabs/tinycloud-node/compare/v1.26.36...v1.26.37) - 2026-12-06
 
 ### Added
