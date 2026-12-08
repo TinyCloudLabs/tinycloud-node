@@ -78,7 +78,7 @@ cors = true
     ## How long an authorized read waits for its audit record before 503
     ## read_audit_busy (TC-1317). Its data is never returned without the record.
     # read_audit_wait_ms = 20000
-    # read_audit_connections = 6             # PostgreSQL reserved pool and workers; 0 = shared pool
+    # read_audit_connections = 4             # PostgreSQL reserved pool and workers; 0 = shared pool
 
 [global.invocation]
     ## /invoke deadline (TC-1274): before any write, the request is stopped and
