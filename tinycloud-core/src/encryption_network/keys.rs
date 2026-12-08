@@ -245,34 +245,37 @@ impl EncryptionService {
             None => None,
         };
         let network = network_of(loc)?;
-        let tx = begin_write_transaction(&self.db, None).await?;
-        // Every outcome ends the transaction here. A dropped transaction is
-        // rolled back by a task sqlx spawns, and the network row lock would
-        // outlive this call until that task runs.
-        match self.create_key_in(&tx, &network, loc).await {
-            Ok(CreateStep::Inserted(row) | CreateStep::Reinstalled(row)) => {
-                tx.commit().await?;
-                descriptor(row)
-            }
-            Ok(CreateStep::Existing(row)) => {
-                tx.rollback().await?;
-                existing_create_answer(row)
-            }
-            Ok(CreateStep::Raced) => {
-                // Another writer committed the same key first. Roll back, then
-                // answer from the committed row on the pool.
-                tx.rollback().await?;
-                match find_key_row(&self.db, &network, loc.path()).await? {
-                    Some(existing) => existing_create_answer(existing),
-                    None => Err(EncryptionServiceError::KeyExists),
+        let outcome = self
+            .db
+            .bound_transaction(async {
+                let tx = begin_write_transaction(&self.db, None).await?;
+                // End every outcome explicitly before releasing the network writer lock.
+                match self.create_key_in(&tx, &network, loc).await {
+                    Ok(CreateStep::Inserted(row) | CreateStep::Reinstalled(row)) => {
+                        tx.commit().await?;
+                        descriptor(row).map(Some)
+                    }
+                    Ok(CreateStep::Existing(row)) => {
+                        tx.rollback().await?;
+                        existing_create_answer(row).map(Some)
+                    }
+                    Ok(CreateStep::Raced) => {
+                        tx.rollback().await?;
+                        Ok(None)
+                    }
+                    Err(err) => {
+                        let _ = tx.rollback().await;
+                        Err(err)
+                    }
                 }
-            }
-            Err(err) => {
-                // The original error is the answer. A rollback that fails has
-                // lost the connection, which ends the transaction anyway.
-                let _ = tx.rollback().await;
-                Err(err)
-            }
+            })
+            .await?;
+        match outcome {
+            Some(descriptor) => Ok(descriptor),
+            None => match find_key_row(&self.db, &network, loc.path()).await? {
+                Some(existing) => existing_create_answer(existing),
+                None => Err(EncryptionServiceError::KeyExists),
+            },
         }
     }
 
@@ -491,17 +494,21 @@ impl EncryptionService {
             None => None,
         };
         let network = network_of(loc)?;
-        let tx = begin_write_transaction(&self.db, None).await?;
-        match self.set_key_state_in(&tx, &network, loc, target).await {
-            Ok(row) => {
-                tx.commit().await?;
-                descriptor(row)
-            }
-            Err(err) => {
-                let _ = tx.rollback().await;
-                Err(err)
-            }
-        }
+        self.db
+            .bound_transaction(async {
+                let tx = begin_write_transaction(&self.db, None).await?;
+                match self.set_key_state_in(&tx, &network, loc, target).await {
+                    Ok(row) => {
+                        tx.commit().await?;
+                        descriptor(row)
+                    }
+                    Err(err) => {
+                        let _ = tx.rollback().await;
+                        Err(err)
+                    }
+                }
+            })
+            .await
     }
 
     /// Under the network row lock: reads the row and writes the new state

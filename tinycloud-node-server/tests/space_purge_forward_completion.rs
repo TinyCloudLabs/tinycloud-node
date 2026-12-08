@@ -27,6 +27,7 @@ use tinycloud_core::{
     space_purge_worker::{claim_specific, ClaimedPurge},
     sql::SqlService,
     storage::{either::Either, StorageConfig},
+    RecoveringConnection,
 };
 
 // test-ruling: TC-2871 ledger out of the data bucket (Naomi 11-18): the fixture
@@ -35,6 +36,7 @@ use tinycloud_core::{
 struct Fixture {
     admin: DatabaseConnection,
     db: DatabaseConnection,
+    conn: RecoveringConnection,
     schema: String,
     root: tempfile::TempDir,
     blocks: FileSystemStore,
@@ -62,6 +64,7 @@ impl Fixture {
         options.set_schema_search_path(schema.clone());
         let db = Database::connect(options).await.unwrap();
         Migrator::up(&db, None).await.unwrap();
+        let conn = RecoveringConnection::new(db.clone());
         let root = tempfile::tempdir().unwrap();
         let blocks = root.path().join("blocks");
         let store = FileSystemConfig::new(&blocks).open().await.unwrap();
@@ -164,6 +167,7 @@ impl Fixture {
         Some(Self {
             admin,
             db,
+            conn,
             schema,
             root,
             blocks: store,
@@ -180,6 +184,7 @@ impl Fixture {
     fn executor<'a>(&'a self, blocks: &'a BlockStores) -> SpacePurgeExecutor<'a> {
         SpacePurgeExecutor {
             db: &self.db,
+            conn: &self.conn,
             blocks,
             ledger: &self.ledger,
             sql: &self.sql,

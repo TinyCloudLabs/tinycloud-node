@@ -5,6 +5,12 @@ use sea_orm::{
     DbBackend, EntityTrait, QueryFilter, QueryOrder, QuerySelect, Set, TransactionTrait,
 };
 
+impl From<sea_orm::DbErr> for AuthorityError {
+    fn from(_: sea_orm::DbErr) -> Self {
+        Self::TransactionFailed
+    }
+}
+
 #[derive(Clone)]
 pub struct DatabaseAuthorityStore {
     db: crate::db_pool::RecoveringConnection,
@@ -43,22 +49,26 @@ impl DatabaseAuthorityStore {
         artifact: VerifiedDelegation,
         status: AuthorityStatus,
     ) -> Result<(), AuthorityError> {
-        let transaction = self
-            .db
-            .begin()
+        self.db
+            .bound_transaction(async {
+                let transaction = self
+                    .db
+                    .begin()
+                    .await
+                    .map_err(|_| AuthorityError::TransactionFailed)?;
+                crate::space_purge_records::operation(&transaction)
+                    .await
+                    .map_err(|_| AuthorityError::TransactionFailed)?;
+                policy_delegation::Entity::insert(artifact_model(&artifact, &status)?)
+                    .exec(&transaction)
+                    .await
+                    .map_err(|_| AuthorityError::TransactionFailed)?;
+                transaction
+                    .commit()
+                    .await
+                    .map_err(|_| AuthorityError::TransactionFailed)
+            })
             .await
-            .map_err(|_| AuthorityError::TransactionFailed)?;
-        crate::space_purge_records::operation(&transaction)
-            .await
-            .map_err(|_| AuthorityError::TransactionFailed)?;
-        policy_delegation::Entity::insert(artifact_model(&artifact, &status)?)
-            .exec(&transaction)
-            .await
-            .map_err(|_| AuthorityError::TransactionFailed)?;
-        transaction
-            .commit()
-            .await
-            .map_err(|_| AuthorityError::TransactionFailed)
     }
 
     /// Admit one cryptographically verified parent on the caller's
@@ -158,45 +168,58 @@ impl DatabaseAuthorityStore {
     ) -> Result<(), AuthorityError> {
         let _guards = self.acquire_chain_guards(&[cid.to_string()]).await;
         const MAX_ATTEMPTS: usize = 8;
+        enum Attempt {
+            Committed,
+            Conflict,
+            Raced,
+        }
         for attempt in 0..MAX_ATTEMPTS {
-            let transaction = self
+            let outcome = self
                 .db
-                .begin_with_config(policy_isolation_level(&self.db), None)
-                .await
-                .map_err(|_| AuthorityError::TransactionFailed)?;
-            let updated = match self
-                .set_status_update(&transaction, cid, &status, attempt)
-                .await
-            {
-                Ok(Ok(rows)) => rows,
-                Ok(Err(error)) => {
-                    let _ = transaction.rollback().await;
-                    if attempt + 1 < MAX_ATTEMPTS && retryable_sqlite_conflict(&error) {
-                        sqlite_conflict_backoff(attempt).await;
-                        continue;
+                .bound_transaction(async {
+                    let transaction = self
+                        .db
+                        .begin_with_config(policy_isolation_level(&self.db), None)
+                        .await
+                        .map_err(|_| AuthorityError::TransactionFailed)?;
+                    let updated = match self
+                        .set_status_update(&transaction, cid, &status, attempt)
+                        .await
+                    {
+                        Ok(Ok(rows)) => rows,
+                        Ok(Err(error)) => {
+                            let _ = transaction.rollback().await;
+                            if retryable_sqlite_conflict(&error) {
+                                return Ok(Attempt::Conflict);
+                            }
+                            return Err(AuthorityError::TransactionFailed);
+                        }
+                        Err(error) => {
+                            let _ = transaction.rollback().await;
+                            return Err(error);
+                        }
+                    };
+                    if updated != 1 {
+                        let _ = transaction.rollback().await;
+                        return Ok(Attempt::Raced);
                     }
-                    return Err(AuthorityError::TransactionFailed);
-                }
-                Err(error) => {
-                    let _ = transaction.rollback().await;
-                    return Err(error);
-                }
-            };
-            if updated != 1 {
-                let _ = transaction.rollback().await;
-                if attempt + 1 < MAX_ATTEMPTS {
-                    tokio::task::yield_now().await;
-                    continue;
-                }
-                return Err(AuthorityError::AuthorityStateUnavailable);
-            }
-            match transaction.commit().await {
-                Ok(()) => return Ok(()),
-                Err(error) if attempt + 1 < MAX_ATTEMPTS && retryable_sqlite_conflict(&error) => {
+                    match transaction.commit().await {
+                        Ok(()) => Ok(Attempt::Committed),
+                        Err(error) if retryable_sqlite_conflict(&error) => Ok(Attempt::Conflict),
+                        Err(_) => Err(AuthorityError::TransactionFailed),
+                    }
+                })
+                .await?;
+            match outcome {
+                Attempt::Committed => return Ok(()),
+                Attempt::Conflict if attempt + 1 < MAX_ATTEMPTS => {
                     sqlite_conflict_backoff(attempt).await;
-                    continue;
                 }
-                Err(_) => return Err(AuthorityError::TransactionFailed),
+                Attempt::Conflict => return Err(AuthorityError::TransactionFailed),
+                Attempt::Raced if attempt + 1 < MAX_ATTEMPTS => {
+                    tokio::task::yield_now().await;
+                }
+                Attempt::Raced => return Err(AuthorityError::AuthorityStateUnavailable),
             }
         }
         Err(AuthorityError::AuthorityStateUnavailable)
@@ -500,27 +523,37 @@ impl DatabaseAuthorityStore {
         challenge_id: String,
         consumed_at: OffsetDateTime,
     ) -> Result<(), AuthorityError> {
-        let transaction = self
-            .db
-            .begin_with_config(policy_isolation_level(&self.db), None)
-            .await
-            .map_err(|_| AuthorityError::TransactionFailed)?;
-        let operation = self
-            .persist_root_in_transaction(&transaction, artifact, audit, challenge_id, consumed_at)
-            .await;
-        match operation {
-            Ok(()) => transaction
-                .commit()
-                .await
-                .map_err(|_| AuthorityError::TransactionFailed),
-            Err(error) => {
-                transaction
-                    .rollback()
+        self.db
+            .bound_transaction(async {
+                let transaction = self
+                    .db
+                    .begin_with_config(policy_isolation_level(&self.db), None)
                     .await
                     .map_err(|_| AuthorityError::TransactionFailed)?;
-                Err(error)
-            }
-        }
+                let operation = self
+                    .persist_root_in_transaction(
+                        &transaction,
+                        artifact,
+                        audit,
+                        challenge_id,
+                        consumed_at,
+                    )
+                    .await;
+                match operation {
+                    Ok(()) => transaction
+                        .commit()
+                        .await
+                        .map_err(|_| AuthorityError::TransactionFailed),
+                    Err(error) => {
+                        transaction
+                            .rollback()
+                            .await
+                            .map_err(|_| AuthorityError::TransactionFailed)?;
+                        Err(error)
+                    }
+                }
+            })
+            .await
     }
 
     /// Persist a verified root, its status/edges/audit, and consume its
@@ -615,64 +648,69 @@ impl DatabaseAuthorityStore {
         verified_at: OffsetDateTime,
         mut ancestry: Vec<String>,
     ) -> Result<(), AuthorityError> {
-        let transaction = self
-            .db
-            .begin_with_config(policy_isolation_level(&self.db), None)
-            .await
-            .map_err(|_| AuthorityError::TransactionFailed)?;
-        crate::space_purge_records::operation(&transaction)
-            .await
-            .map_err(|_| AuthorityError::TransactionFailed)?;
-        let operation = async {
-            ancestry.sort();
-            ancestry.dedup();
-            let parent_cid = &artifact.0.proof_cids[0];
-            let mut locked_artifacts = HashMap::new();
-            for cid in &ancestry {
-                let row = delegation_row(&transaction, cid, true).await?;
-                let verified = ensure_live_model(&row, verified_at, cid != parent_cid)?;
-                locked_artifacts.insert(cid.clone(), verified);
-            }
-            validate_locked_ancestry(&transaction, parent_cid, &locked_artifacts).await?;
-            #[cfg(test)]
-            self.wait_at_race_barrier().await;
-            policy_delegation::Entity::insert(artifact_model(
-                &artifact,
-                &AuthorityStatus {
-                    checked_at: verified_at,
-                    fresh_until: verified_at + time::Duration::seconds(MAX_STATUS_AGE_SECONDS),
-                    sequence: 0,
-                    revoked_at: None,
-                },
-            )?)
-            .exec(&transaction)
-            .await
-            .map_err(|_| AuthorityError::TransactionFailed)?;
-            policy_edge::ActiveModel {
-                child_cid: Set(artifact.0.delegation_cid.clone()),
-                position: Set(0),
-                parent_cid: Set(artifact.0.proof_cids[0].clone()),
-                edge_kind: Set("immediate".to_string()),
-            }
-            .insert(&transaction)
-            .await
-            .map_err(|_| AuthorityError::TransactionFailed)?;
-            Ok(())
-        }
-        .await;
-        match operation {
-            Ok(()) => transaction
-                .commit()
-                .await
-                .map_err(|_| AuthorityError::TransactionFailed),
-            Err(error) => {
-                transaction
-                    .rollback()
+        self.db
+            .bound_transaction(async {
+                let transaction = self
+                    .db
+                    .begin_with_config(policy_isolation_level(&self.db), None)
                     .await
                     .map_err(|_| AuthorityError::TransactionFailed)?;
-                Err(error)
-            }
-        }
+                crate::space_purge_records::operation(&transaction)
+                    .await
+                    .map_err(|_| AuthorityError::TransactionFailed)?;
+                let operation = async {
+                    ancestry.sort();
+                    ancestry.dedup();
+                    let parent_cid = &artifact.0.proof_cids[0];
+                    let mut locked_artifacts = HashMap::new();
+                    for cid in &ancestry {
+                        let row = delegation_row(&transaction, cid, true).await?;
+                        let verified = ensure_live_model(&row, verified_at, cid != parent_cid)?;
+                        locked_artifacts.insert(cid.clone(), verified);
+                    }
+                    validate_locked_ancestry(&transaction, parent_cid, &locked_artifacts).await?;
+                    #[cfg(test)]
+                    self.wait_at_race_barrier().await;
+                    policy_delegation::Entity::insert(artifact_model(
+                        &artifact,
+                        &AuthorityStatus {
+                            checked_at: verified_at,
+                            fresh_until: verified_at
+                                + time::Duration::seconds(MAX_STATUS_AGE_SECONDS),
+                            sequence: 0,
+                            revoked_at: None,
+                        },
+                    )?)
+                    .exec(&transaction)
+                    .await
+                    .map_err(|_| AuthorityError::TransactionFailed)?;
+                    policy_edge::ActiveModel {
+                        child_cid: Set(artifact.0.delegation_cid.clone()),
+                        position: Set(0),
+                        parent_cid: Set(artifact.0.proof_cids[0].clone()),
+                        edge_kind: Set("immediate".to_string()),
+                    }
+                    .insert(&transaction)
+                    .await
+                    .map_err(|_| AuthorityError::TransactionFailed)?;
+                    Ok(())
+                }
+                .await;
+                match operation {
+                    Ok(()) => transaction
+                        .commit()
+                        .await
+                        .map_err(|_| AuthorityError::TransactionFailed),
+                    Err(error) => {
+                        transaction
+                            .rollback()
+                            .await
+                            .map_err(|_| AuthorityError::TransactionFailed)?;
+                        Err(error)
+                    }
+                }
+            })
+            .await
     }
 }
 

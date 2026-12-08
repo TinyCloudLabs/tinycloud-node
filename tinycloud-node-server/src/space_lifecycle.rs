@@ -81,6 +81,9 @@ pub fn lifecycle_error(status: Status, _request: &Request<'_>) -> ApiError {
 fn unavailable<E>(_: E) -> ApiError {
     error(Status::ServiceUnavailable, "unavailable_retryable")
 }
+fn commit_outcome_unknown(_: impl std::fmt::Display) -> ApiError {
+    error(Status::InternalServerError, "commit_outcome_unknown")
+}
 fn proof_error(err: OwnerProofError) -> ApiError {
     match err {
         OwnerProofError::NotOwner => error(Status::NotFound, "not_found"),
@@ -328,6 +331,20 @@ impl LifecycleRuntime {
             return Err(unavailable(()));
         }
         let tx = self.conn.begin().await.map_err(unavailable)?;
+        self.management_transaction_in(tx, proof, kind, target_kind, target)
+            .await
+    }
+    async fn management_transaction_in(
+        &self,
+        tx: DatabaseTransaction,
+        proof: &OwnerProof,
+        kind: &str,
+        target_kind: &str,
+        target: &str,
+    ) -> Result<DatabaseTransaction, ApiError> {
+        if !self.ledger_verified.load(Ordering::Acquire) {
+            return Err(unavailable(()));
+        }
         // Signed metadata writers take the graph lock before owner rows.
         // Retirement must use that order too when capturing its snapshot.
         if kind == "retire-owner" {
@@ -542,112 +559,130 @@ pub async fn list_my_spaces(
         })
         .transpose()?;
     let _admission = runtime.fence.lifecycle_operation().await;
-    let tx = runtime
-        .management_transaction(&proof, "list", "owner", &owner)
-        .await?;
-    let mut all = Query::select();
-    all.column(space::Column::Id).from(space::Entity);
-    let mut active = Query::select();
-    active
-        .column(space_purge_job::Column::Space)
-        .from(space_purge_job::Entity)
-        .and_where(Expr::col(space_purge_job::Column::Phase).ne("complete"));
-    all.union(UnionType::Distinct, active);
-    // SQL-only namespaces need not have a hosted KV space row.
-    for (table, column) in [
-        ("database_alias", "space"),
-        ("database_artifact", "space"),
-        ("database_legacy_artifact", "space"),
-        ("sql_store_manifest", "space"),
-        ("sql_store_object", "space"),
-    ] {
-        let mut namespace = Query::select();
-        namespace.column(Alias::new(column)).from(Alias::new(table));
-        all.union(UnionType::Distinct, namespace);
-    }
-    let binary_id = match tx.get_database_backend() {
-        tinycloud_core::sea_orm::DbBackend::Postgres => "id COLLATE \"C\"",
-        tinycloud_core::sea_orm::DbBackend::Sqlite => "id COLLATE BINARY",
-        tinycloud_core::sea_orm::DbBackend::MySql => "BINARY id",
-    };
-    let mut page = Query::select();
-    page.column(Alias::new("id"))
-        .from_subquery(all.clone(), Alias::new("owned"))
-        .and_where(
-            Expr::col(Alias::new("id"))
-                .like(LikeExpr::new(prefix_pattern(&owner_prefix(&owner))).escape('!')),
-        )
-        .order_by_expr(Expr::cust(binary_id), Order::Asc)
-        .limit(501);
-    if let Some(cursor) = cursor {
-        page.and_where(Expr::expr(Expr::cust(binary_id)).gt(cursor));
-    }
-    let rows = tx
-        .query_all(tx.get_database_backend().build(&page))
+    runtime
+        .conn
+        .bound_transaction(async {
+            let result = async {
+                let tx = runtime.conn.begin().await.map_err(unavailable)?;
+                let tx = runtime
+                    .management_transaction_in(tx, &proof, "list", "owner", &owner)
+                    .await?;
+                let mut all = Query::select();
+                all.column(space::Column::Id).from(space::Entity);
+                let mut active = Query::select();
+                active
+                    .column(space_purge_job::Column::Space)
+                    .from(space_purge_job::Entity)
+                    .and_where(Expr::col(space_purge_job::Column::Phase).ne("complete"));
+                all.union(UnionType::Distinct, active);
+                // SQL-only namespaces need not have a hosted KV space row.
+                for (table, column) in [
+                    ("database_alias", "space"),
+                    ("database_artifact", "space"),
+                    ("database_legacy_artifact", "space"),
+                    ("sql_store_manifest", "space"),
+                    ("sql_store_object", "space"),
+                ] {
+                    let mut namespace = Query::select();
+                    namespace.column(Alias::new(column)).from(Alias::new(table));
+                    all.union(UnionType::Distinct, namespace);
+                }
+                let binary_id = match tx.get_database_backend() {
+                    tinycloud_core::sea_orm::DbBackend::Postgres => "id COLLATE \"C\"",
+                    tinycloud_core::sea_orm::DbBackend::Sqlite => "id COLLATE BINARY",
+                    tinycloud_core::sea_orm::DbBackend::MySql => "BINARY id",
+                };
+                let mut page = Query::select();
+                page.column(Alias::new("id"))
+                    .from_subquery(all.clone(), Alias::new("owned"))
+                    .and_where(
+                        Expr::col(Alias::new("id"))
+                            .like(LikeExpr::new(prefix_pattern(&owner_prefix(&owner))).escape('!')),
+                    )
+                    .order_by_expr(Expr::cust(binary_id), Order::Asc)
+                    .limit(501);
+                if let Some(cursor) = cursor {
+                    page.and_where(Expr::expr(Expr::cust(binary_id)).gt(cursor));
+                }
+                let rows = tx
+                    .query_all(tx.get_database_backend().build(&page))
+                    .await
+                    .map_err(unavailable)?;
+                let mut spaces = rows
+                    .into_iter()
+                    .map(|row| row.try_get::<String>("", "id"))
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(unavailable)?;
+                for id in &spaces {
+                    let parsed: SpaceId = id.parse().map_err(unavailable)?;
+                    if parsed.did().as_str() != owner || parsed.to_string() != *id {
+                        return Err(unavailable(()));
+                    }
+                }
+                if spaces.is_empty() {
+                    let mut known_namespace = Query::select();
+                    known_namespace
+                        .column(Alias::new("id"))
+                        .from_subquery(all, Alias::new("owned"))
+                        .and_where(
+                            Expr::col(Alias::new("id")).like(
+                                LikeExpr::new(prefix_pattern(&owner_prefix(&owner))).escape('!'),
+                            ),
+                        )
+                        .limit(1);
+                    let known_space = tx
+                        .query_one(tx.get_database_backend().build(&known_namespace))
+                        .await
+                        .map_err(unavailable)?
+                        .is_some();
+                    let hashes = runtime.owner_hmacs(&owner)?;
+                    let known_retirement = space_retirement::Entity::find()
+                        .filter(space_retirement::Column::OwnerHmac.is_in(hashes.clone()))
+                        .one(&tx)
+                        .await
+                        .map_err(unavailable)?
+                        .is_some();
+                    let known_job = space_purge_job::Entity::find()
+                        .filter(space_purge_job::Column::OwnerHmac.is_in(hashes))
+                        .one(&tx)
+                        .await
+                        .map_err(unavailable)?
+                        .is_some();
+                    if !known_space && !known_retirement && !known_job {
+                        return Ok::<_, ApiError>((tx, Err(error(Status::NotFound, "not_found"))));
+                    }
+                }
+                let last_page = spaces.len() <= 500;
+                spaces.truncate(500);
+                let next_cursor = if last_page {
+                    None
+                } else {
+                    spaces
+                        .last()
+                        .map(|id| encode_config(id.as_bytes(), URL_SAFE_NO_PAD))
+                };
+                Ok::<_, ApiError>((
+                    tx,
+                    Ok(Json(ListResponse {
+                        version: 1,
+                        host_id: runtime.host_id.clone(),
+                        owner_did: owner,
+                        spaces,
+                        next_cursor,
+                        last_page,
+                    })),
+                ))
+            }
+            .await;
+            let (tx, response) = match result {
+                Ok(result) => result,
+                Err(err) => return Ok(Err(err)),
+            };
+            tx.commit().await?;
+            Ok::<_, tinycloud_core::sea_orm::DbErr>(response)
+        })
         .await
-        .map_err(unavailable)?;
-    let mut spaces = rows
-        .into_iter()
-        .map(|row| row.try_get::<String>("", "id"))
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(unavailable)?;
-    for id in &spaces {
-        let parsed: SpaceId = id.parse().map_err(unavailable)?;
-        if parsed.did().as_str() != owner || parsed.to_string() != *id {
-            return Err(unavailable(()));
-        }
-    }
-    if spaces.is_empty() {
-        let mut known_namespace = Query::select();
-        known_namespace
-            .column(Alias::new("id"))
-            .from_subquery(all, Alias::new("owned"))
-            .and_where(
-                Expr::col(Alias::new("id"))
-                    .like(LikeExpr::new(prefix_pattern(&owner_prefix(&owner))).escape('!')),
-            )
-            .limit(1);
-        let known_space = tx
-            .query_one(tx.get_database_backend().build(&known_namespace))
-            .await
-            .map_err(unavailable)?
-            .is_some();
-        let hashes = runtime.owner_hmacs(&owner)?;
-        let known_retirement = space_retirement::Entity::find()
-            .filter(space_retirement::Column::OwnerHmac.is_in(hashes.clone()))
-            .one(&tx)
-            .await
-            .map_err(unavailable)?
-            .is_some();
-        let known_job = space_purge_job::Entity::find()
-            .filter(space_purge_job::Column::OwnerHmac.is_in(hashes))
-            .one(&tx)
-            .await
-            .map_err(unavailable)?
-            .is_some();
-        if !known_space && !known_retirement && !known_job {
-            tx.commit().await.map_err(unavailable)?;
-            return Err(error(Status::NotFound, "not_found"));
-        }
-    }
-    let last_page = spaces.len() <= 500;
-    spaces.truncate(500);
-    let next_cursor = if last_page {
-        None
-    } else {
-        spaces
-            .last()
-            .map(|id| encode_config(id.as_bytes(), URL_SAFE_NO_PAD))
-    };
-    tx.commit().await.map_err(unavailable)?;
-    Ok(Json(ListResponse {
-        version: 1,
-        host_id: runtime.host_id.clone(),
-        owner_did: owner,
-        spaces,
-        next_cursor,
-        last_page,
-    }))
+        .map_err(commit_outcome_unknown)?
 }
 
 /// An external write may have succeeded even when its acknowledgement or DB
@@ -1106,24 +1141,42 @@ pub async fn purge_status(
     .await
     .map_err(proof_error)?;
     let _admission = runtime.fence.lifecycle_operation().await;
-    let tx = runtime
-        .management_transaction(&proof, "status", "space", &space.to_string())
-        .await?;
-    runtime.bind_operation(&tx, &proof, "status", &id).await?;
-    let job = space_purge_job::Entity::find_by_id(id)
-        .one(&tx)
+    runtime
+        .conn
+        .bound_transaction(async {
+            let result = async {
+                let tx = runtime.conn.begin().await.map_err(unavailable)?;
+                let tx = runtime
+                    .management_transaction_in(tx, &proof, "status", "space", &space.to_string())
+                    .await?;
+                runtime.bind_operation(&tx, &proof, "status", &id).await?;
+                let job = space_purge_job::Entity::find_by_id(id)
+                    .one(&tx)
+                    .await
+                    .map_err(unavailable)?;
+                let response = match job {
+                    Some(job) if runtime.job_matches(&job, &space)? => {
+                        Some(purge_response(&runtime.host_id, &job)?)
+                    }
+                    _ => None,
+                };
+                Ok::<_, ApiError>((
+                    tx,
+                    response
+                        .map(Json)
+                        .ok_or_else(|| error(Status::NotFound, "not_found")),
+                ))
+            }
+            .await;
+            let (tx, response) = match result {
+                Ok(result) => result,
+                Err(err) => return Ok(Err(err)),
+            };
+            tx.commit().await?;
+            Ok::<_, tinycloud_core::sea_orm::DbErr>(response)
+        })
         .await
-        .map_err(unavailable)?;
-    let response = match job {
-        Some(job) if runtime.job_matches(&job, &space)? => {
-            Some(purge_response(&runtime.host_id, &job)?)
-        }
-        _ => None,
-    };
-    tx.commit().await.map_err(unavailable)?;
-    response
-        .map(Json)
-        .ok_or_else(|| error(Status::NotFound, "not_found"))
+        .map_err(commit_outcome_unknown)?
 }
 
 pub mod leases;

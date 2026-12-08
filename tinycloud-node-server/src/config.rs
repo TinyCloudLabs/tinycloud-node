@@ -2380,6 +2380,11 @@ pub struct DatabaseConfig {
     /// Zero disables it; this also applies to SQLite and MySQL.
     #[serde(default = "default_database_client_statement_timeout_ms")]
     pub client_statement_timeout_ms: u64,
+    /// Whole explicit transaction owner deadline, including direct COMMIT,
+    /// in milliseconds; zero disables it. Long migration and protected
+    /// legacy upload transactions are exempt.
+    #[serde(default = "default_database_client_transaction_timeout_ms")]
+    pub client_transaction_timeout_ms: u64,
     /// Client-side bound on a read-audit batch statement. Zero disables it.
     #[serde(default = "default_database_read_audit_statement_timeout_ms")]
     pub read_audit_statement_timeout_ms: u64,
@@ -2469,6 +2474,10 @@ fn default_database_client_statement_timeout_ms() -> u64 {
     20_000
 }
 
+fn default_database_client_transaction_timeout_ms() -> u64 {
+    30_000
+}
+
 fn default_database_read_audit_statement_timeout_ms() -> u64 {
     4_000
 }
@@ -2518,6 +2527,7 @@ impl Default for DatabaseConfig {
             statement_timeout_mode: StatementTimeoutMode::default(),
             statement_timeout_ms: default_database_statement_timeout_ms(),
             client_statement_timeout_ms: default_database_client_statement_timeout_ms(),
+            client_transaction_timeout_ms: default_database_client_transaction_timeout_ms(),
             read_audit_statement_timeout_ms: default_database_read_audit_statement_timeout_ms(),
             idle_in_transaction_timeout_ms: default_database_idle_in_transaction_timeout_ms(),
             tcp_keepalive: true,
@@ -2551,6 +2561,9 @@ impl DatabaseConfig {
             && self.client_statement_timeout_ms >= self.statement_timeout_ms
         {
             return Err("database.client_statement_timeout_ms must be below database.statement_timeout_ms when both are enabled");
+        }
+        if self.client_transaction_timeout_ms >= 55_000 {
+            return Err("database.client_transaction_timeout_ms must be below 55000");
         }
         if self.read_audit_statement_timeout_ms != 0
             && self.statement_timeout_mode != StatementTimeoutMode::Off
@@ -2932,10 +2945,14 @@ mod tests {
         let defaults = DatabaseConfig::default();
         assert_eq!(defaults.read_audit_connections, 4);
         let parsed: DatabaseConfig = serde_json::from_str(
-            r#"{"client_statement_timeout_ms":0,"read_audit_statement_timeout_ms":0,"read_audit_connections":0}"#,
+            r#"{"client_statement_timeout_ms":0,"client_transaction_timeout_ms":0,"read_audit_statement_timeout_ms":0,"read_audit_connections":0}"#,
         )
         .unwrap();
         assert!(parsed.validate().is_ok());
+        assert_eq!(defaults.client_transaction_timeout_ms, 30_000);
+        let mut too_long = defaults.clone();
+        too_long.client_transaction_timeout_ms = 55_000;
+        assert!(too_long.validate().is_err());
         for (client_ms, audit_ms, wait_ms) in [
             (30_000, defaults.read_audit_statement_timeout_ms, 20_000),
             (defaults.client_statement_timeout_ms, 30_000, 20_000),
@@ -2961,8 +2978,17 @@ mod tests {
             .contains(
                 "database.read_audit_statement_timeout_ms must be below invocation.deadline_ms"
             ));
+        config.database.client_transaction_timeout_ms = 0;
         config.invocation.deadline_ms = 0;
         assert!(crate::resolve_runtime_config(&config).is_ok());
+        config.database.client_transaction_timeout_ms = defaults.client_transaction_timeout_ms;
+        config.invocation.deadline_ms = defaults.client_transaction_timeout_ms;
+        assert!(crate::resolve_runtime_config(&config)
+            .unwrap_err()
+            .to_string()
+            .contains(
+                "database.client_transaction_timeout_ms must be below invocation.deadline_ms"
+            ));
     }
 
     /// TC-3443: a zero session-retire TTL refuses to start.

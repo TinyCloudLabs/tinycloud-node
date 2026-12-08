@@ -777,9 +777,9 @@ const MIGRATION_LOCK_TIMEOUT: &str = "30s";
 /// failure rolls them all back, records none, and is reported as a
 /// [`DbErr::Migration`].
 /// This deliberately uses the raw sea-orm connection and an explicit
-/// `DatabaseTransaction`, not the per-statement client 15s timeout wrapper.
-/// A legacy upload hold is likewise not one statement; neither path gets a
-/// whole-transaction deadline.
+/// `DatabaseTransaction`, not the pooled client timeout wrapper or the
+/// whole-transaction deadline. A protected legacy upload likewise keeps
+/// its transaction across storage I/O and is exempt from the latter.
 pub async fn migrate(pool: &RecoveringConnection) -> Result<(), DbErr> {
     let conn = pool.sea_orm_connection();
     if conn.get_database_backend() != sea_orm::DatabaseBackend::Postgres {
@@ -1047,14 +1047,15 @@ impl<C, B> SpaceDatabase<C, B, StaticSecret> {
             .renewal_identity
             .as_ref()
             .ok_or(crate::renewal::RenewalStoreError::IdentityEpoch)?;
-        crate::renewal::issue_stamp(
-            &self.conn,
-            request,
-            &self.secrets,
-            identity,
-            self.encryption.as_ref(),
-        )
-        .await
+        self.candidate_conn
+            .bound_transaction(crate::renewal::issue_stamp(
+                &self.conn,
+                request,
+                &self.secrets,
+                identity,
+                self.encryption.as_ref(),
+            ))
+            .await
     }
 }
 impl<C, B, K> SpaceDatabase<C, B, K> {
@@ -1078,15 +1079,16 @@ impl<C, B, K> SpaceDatabase<C, B, K> {
                 .ok_or(crate::renewal::control::ControlError(
                     "renewal_state_unavailable",
                 ))?;
-        crate::renewal::control::execute(
-            &self.conn,
-            admitted,
-            body,
-            replay,
-            identity,
-            self.encryption.as_ref(),
-        )
-        .await
+        self.candidate_conn
+            .bound_transaction(crate::renewal::control::execute(
+                &self.conn,
+                admitted,
+                body,
+                replay,
+                identity,
+                self.encryption.as_ref(),
+            ))
+            .await
     }
 
     /// Pause or resume all scheduled renewals on this node's database.
@@ -1101,12 +1103,13 @@ impl<C, B, K> SpaceDatabase<C, B, K> {
             Some(lock) => Some(lock.lock().await),
             None => None,
         };
-        crate::renewal::set_renewals_paused(
-            &self.conn,
-            paused,
-            crate::renewal::verifier_now().unix_timestamp(),
-        )
-        .await
+        self.candidate_conn
+            .bound_transaction(crate::renewal::set_renewals_paused(
+                &self.conn,
+                paused,
+                crate::renewal::verifier_now().unix_timestamp(),
+            ))
+            .await
     }
 
     /// TC-3443: delete retire rows that have expired.
@@ -1342,26 +1345,34 @@ where
     where
         C: ConnectionTrait,
     {
-        // Acknowledgement must never wait indefinitely for a stalled upload.
-        // On timeout the transaction is dropped (and rolled back), so the
-        // caller cannot treat a failed freeze as a drained write barrier.
-        tokio::time::timeout(std::time::Duration::from_secs(30), async {
-            let _writer = match &self.writer_lock {
-                Some(lock) => Some(lock.lock().await),
-                None => None,
-            };
-            let tx = self.begin_graph_transaction().await?;
-            let status =
-                crate::meeting_legacy_guard::transition(&tx, space, frozen, expected_generation)
-                    .await?;
-            tx.commit().await?;
-            Ok(status)
-        })
+        // A timeout drops the transaction and poisons its pooled connection;
+        // COMMIT may already have landed, so a failed freeze is never an ACK.
+        let started = Instant::now();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            sqlx_core::pool::close_on_cancel(async {
+                let _writer = match &self.writer_lock {
+                    Some(lock) => Some(lock.lock().await),
+                    None => None,
+                };
+                let tx = self.begin_graph_transaction().await?;
+                let status = crate::meeting_legacy_guard::transition(
+                    &tx,
+                    space,
+                    frozen,
+                    expected_generation,
+                )
+                .await?;
+                tx.commit().await?;
+                Ok(status)
+            }),
+        )
         .await
         .unwrap_or_else(|_| {
-            Err(crate::meeting_legacy_guard::FreezeError::Db(DbErr::Custom(
-                "legacy meeting freeze timed out waiting for in-flight writes".into(),
-            )))
+            Err(crate::meeting_legacy_guard::FreezeError::Db(
+                self.candidate_conn
+                    .client_transaction_timeout_error(started.elapsed()),
+            ))
         })
     }
 
@@ -2539,36 +2550,40 @@ where
             Some(lock) => Some(lock.lock().await),
             None => None,
         };
-        let tx = self.begin_graph_transaction().await?;
-        // `transact` takes the database-side sequence lock itself, first.
+        self.candidate_conn
+            .bound_transaction(async {
+                let tx = self.begin_graph_transaction().await?;
+                // `transact` takes the database-side sequence lock itself, first.
 
-        let result = transact_verified(
-            &tx,
-            &self.storage,
-            &self.secrets,
-            self.renewal_identity.as_ref(),
-            events,
-            self.encryption.as_ref(),
-            None,
-            &[],
-            self.delegated_sql_caveats,
-            self.named_keys,
-            self.space_purge_fence.as_deref(),
-            verified,
-            registry_spaces.as_ref(),
-        )
-        .await?;
+                let result = transact_verified(
+                    &tx,
+                    &self.storage,
+                    &self.secrets,
+                    self.renewal_identity.as_ref(),
+                    events,
+                    self.encryption.as_ref(),
+                    None,
+                    &[],
+                    self.delegated_sql_caveats,
+                    self.named_keys,
+                    self.space_purge_fence.as_deref(),
+                    verified,
+                    registry_spaces.as_ref(),
+                )
+                .await?;
 
-        let start = Instant::now();
-        let commit_result = tx.commit().await;
-        crate::telemetry::observe_stage(
-            crate::telemetry::InvocationStage::EpochPersist,
-            crate::telemetry::StageOutcome::from(commit_result.is_ok()),
-            start.elapsed(),
-        );
-        commit_result?;
+                let start = Instant::now();
+                let commit_result = tx.commit().await;
+                crate::telemetry::observe_stage(
+                    crate::telemetry::InvocationStage::EpochPersist,
+                    crate::telemetry::StageOutcome::from(commit_result.is_ok()),
+                    start.elapsed(),
+                );
+                commit_result?;
 
-        Ok(result)
+                Ok::<TransactResult, TxError<B, K>>(result)
+            })
+            .await
     }
 
     /// Commit a KV edit after a separate policy authority transaction has
@@ -2719,14 +2734,19 @@ where
     /// purge refusal its first registration would get (TC-2871).
     async fn answer_stored_delegation(&self, delegation: &Delegation) -> Result<(), TxError<B, K>> {
         if self.space_purge_fence.is_some() {
-            let tx = self.begin_graph_transaction().await?;
-            space_purge::lock_delegation::<B, K>(
-                &tx,
-                self.space_purge_fence.as_deref(),
-                delegation,
-            )
-            .await?;
-            tx.commit().await?;
+            self.candidate_conn
+                .bound_transaction(async {
+                    let tx = self.begin_graph_transaction().await?;
+                    space_purge::lock_delegation::<B, K>(
+                        &tx,
+                        self.space_purge_fence.as_deref(),
+                        delegation,
+                    )
+                    .await?;
+                    tx.commit().await?;
+                    Ok::<(), TxError<B, K>>(())
+                })
+                .await?;
         }
         // The content-addressed row authenticates these exact signed bytes.
         for space in delegation.0.spaces() {
@@ -3189,48 +3209,59 @@ where
             Some(lock) => Some(lock.lock().await),
             None => None,
         };
-        let tx = self.begin_graph_transaction().await?;
-        // The space sequence locks `transact_verified` would take, first,
-        // then the key's own lock; the stores below take no lock again.
-        let events: Vec<(Hash, Event)> = events
-            .into_iter()
-            .map(|event| (event.hash(), event))
-            .collect();
-        let held: Vec<SpaceId> = event_spaces(&tx, &events)
-            .await?
-            .into_keys()
-            .filter(|space| {
-                registry_spaces
-                    .as_ref()
-                    .is_none_or(|served| served.contains(space))
-            })
-            .collect();
-        crate::kv_sync::lock_space_sequences_not_held(&tx, held.iter(), &[]).await?;
-        session_retire::lock_did(&tx, did).await?;
-        for (index, (_, event)) in indexes.into_iter().zip(events) {
-            transact_verified(
-                &tx,
-                &self.storage,
-                &self.secrets,
-                self.renewal_identity.as_ref(),
-                vec![event],
-                self.encryption.as_ref(),
-                None,
-                &held,
-                self.delegated_sql_caveats,
-                self.named_keys,
-                self.space_purge_fence.as_deref(),
-                &verified,
-                registry_spaces.as_ref(),
-            )
-            .await
-            .map_err(|error| carried_refusal(format!("delegation {index}"), error))?;
-        }
-        let mut outcome =
-            session_retire::retire_in(&tx, did, session_retire::stored_now(), ttl, pending_end)
+        let outcome = self
+            .candidate_conn
+            .bound_transaction(async {
+                let tx = self.begin_graph_transaction().await?;
+                // The space sequence locks `transact_verified` would take, first,
+                // then the key's own lock; the stores below take no lock again.
+                let events: Vec<(Hash, Event)> = events
+                    .into_iter()
+                    .map(|event| (event.hash(), event))
+                    .collect();
+                let held: Vec<SpaceId> = event_spaces(&tx, &events)
+                    .await?
+                    .into_keys()
+                    .filter(|space| {
+                        registry_spaces
+                            .as_ref()
+                            .is_none_or(|served| served.contains(space))
+                    })
+                    .collect();
+                crate::kv_sync::lock_space_sequences_not_held(&tx, held.iter(), &[]).await?;
+                session_retire::lock_did(&tx, did).await?;
+                for (index, (_, event)) in indexes.into_iter().zip(events) {
+                    transact_verified(
+                        &tx,
+                        &self.storage,
+                        &self.secrets,
+                        self.renewal_identity.as_ref(),
+                        vec![event],
+                        self.encryption.as_ref(),
+                        None,
+                        &held,
+                        self.delegated_sql_caveats,
+                        self.named_keys,
+                        self.space_purge_fence.as_deref(),
+                        &verified,
+                        registry_spaces.as_ref(),
+                    )
+                    .await
+                    .map_err(|error| carried_refusal(format!("delegation {index}"), error))?;
+                }
+                let mut outcome = session_retire::retire_in(
+                    &tx,
+                    did,
+                    session_retire::stored_now(),
+                    ttl,
+                    pending_end,
+                )
                 .await?;
-        tx.commit().await?;
-        outcome.skipped = skipped;
+                tx.commit().await?;
+                outcome.skipped = skipped;
+                Ok::<_, SessionRetireError>(outcome)
+            })
+            .await?;
         Ok(outcome)
     }
 
@@ -3970,52 +4001,57 @@ where
                     None => None,
                 }
             };
-            let tx = match legacy_tx {
-                Some(tx) => tx,
-                None => begin_mutation().await?,
-            };
-            crate::kv_sync::lock_space_sequences(&tx, &sequence_spaces).await?;
-            // Legacy freeze alone holds its transaction across upload. Take
-            // the hash fence only now, after all external storage I/O, for
-            // both legacy and ordinary writes.
-            if !blobs.is_empty() {
-                crate::kv_orphans::lock_candidates(&tx, &blobs, &attempt_id)
-                    .await
-                    .map_err(|error| {
-                        if crate::kv_orphans::is_candidate_unavailable(&error) {
-                            TxStoreError::KvCandidateUnavailable
-                        } else {
-                            error.into()
-                        }
-                    })?;
-            }
-            // TC-2375: spend the replay row in this transaction, first among
-            // its statements after the locks, so every later refusal or lost
-            // connection rolls it back with the write.
-            if let Some(row) = options.replay.clone() {
-                let inserted = invocation_replay::Entity::insert(row.into_active_model())
-                    .on_conflict(
-                        OnConflict::column(invocation_replay::Column::ContentHash)
-                            .do_nothing()
-                            .to_owned(),
-                    )
-                    .exec_without_returning(&tx)
-                    .await?;
-                if inserted == 0 {
-                    return Err(TxStoreError::InvocationReplayed);
+            // Start the whole-transaction budget after blob I/O and guard
+            // acquisition. Protected legacy writes already hold a transaction
+            // across the 240 s upload and deliberately bypass this budget.
+            let finish = async {
+                let tx = match legacy_tx {
+                    Some(tx) => tx,
+                    None => begin_mutation().await?,
+                };
+                crate::kv_sync::lock_space_sequences(&tx, &sequence_spaces).await?;
+                // Legacy freeze alone holds its transaction across upload. Take
+                // the hash fence only now, after all external storage I/O, for
+                // both legacy and ordinary writes.
+                if !blobs.is_empty() {
+                    crate::kv_orphans::lock_candidates(&tx, &blobs, &attempt_id)
+                        .await
+                        .map_err(|error| {
+                            if crate::kv_orphans::is_candidate_unavailable(&error) {
+                                TxStoreError::KvCandidateUnavailable
+                            } else {
+                                error.into()
+                            }
+                        })?;
                 }
-            }
-            // The sequence lock precedes every precondition read under READ
-            // COMMITTED, including when an upload was prepared concurrently.
-            // SQLite already holds its single-writer lock at BEGIN, preventing a
-            // read-to-write upgrade race. Multi-space PG locks are acquired in
-            // stable order to avoid cross-space deadlocks.
-            // DbTxBody spans post-begin to pre-commit. The guard defaults to an
-            // `error` outcome so any `?`/early return inside the transaction is
-            // recorded as a failure; it is disarmed to `ok` right before commit.
-            let tx_body_timer =
-                crate::telemetry::StageTimer::start(crate::telemetry::InvocationStage::DbTxBody);
-            let auth_graph_result = match self.renewal_identity.as_ref() {
+                // TC-2375: spend the replay row in this transaction, first among
+                // its statements after the locks, so every later refusal or lost
+                // connection rolls it back with the write.
+                if let Some(row) = options.replay.clone() {
+                    let inserted = invocation_replay::Entity::insert(row.into_active_model())
+                        .on_conflict(
+                            OnConflict::column(invocation_replay::Column::ContentHash)
+                                .do_nothing()
+                                .to_owned(),
+                        )
+                        .exec_without_returning(&tx)
+                        .await?;
+                    if inserted == 0 {
+                        return Err(TxStoreError::InvocationReplayed);
+                    }
+                }
+                // The sequence lock precedes every precondition read under READ
+                // COMMITTED, including when an upload was prepared concurrently.
+                // SQLite already holds its single-writer lock at BEGIN, preventing a
+                // read-to-write upgrade race. Multi-space PG locks are acquired in
+                // stable order to avoid cross-space deadlocks.
+                // DbTxBody spans post-begin to pre-commit. The guard defaults to an
+                // `error` outcome so any `?`/early return inside the transaction is
+                // recorded as a failure; it is disarmed to `ok` right before commit.
+                let tx_body_timer = crate::telemetry::StageTimer::start(
+                    crate::telemetry::InvocationStage::DbTxBody,
+                );
+                let auth_graph_result = match self.renewal_identity.as_ref() {
                 Some(identity) => {
                     crate::auth_graph::AuthGraphSnapshot::load_with_renewal_identity_and_encryption(
                         &tx,
@@ -4037,93 +4073,99 @@ where
                     .await
                 }
             };
-            let auth_graph = match auth_graph_result {
-                Ok(graph) => graph,
-                Err(error) => {
-                    crate::telemetry::observe_stage(
-                        crate::telemetry::InvocationStage::AuthorizationGraphLoad,
-                        crate::telemetry::StageOutcome::Error,
-                        authz_start.elapsed(),
-                    );
-                    return Err(TxStoreError::Tx(match error {
-                        revocation::ChainTraversalError::Db(error) => TxError::Db(error),
-                        revocation::ChainTraversalError::LimitExceeded => {
-                            TxError::ChainTraversalLimitExceeded
+                let auth_graph = match auth_graph_result {
+                    Ok(graph) => graph,
+                    Err(error) => {
+                        crate::telemetry::observe_stage(
+                            crate::telemetry::InvocationStage::AuthorizationGraphLoad,
+                            crate::telemetry::StageOutcome::Error,
+                            authz_start.elapsed(),
+                        );
+                        return Err(TxStoreError::Tx(match error {
+                            revocation::ChainTraversalError::Db(error) => TxError::Db(error),
+                            revocation::ChainTraversalError::LimitExceeded => {
+                                TxError::ChainTraversalLimitExceeded
+                            }
+                        }));
+                    }
+                };
+                crate::telemetry::observe_stage(
+                    crate::telemetry::InvocationStage::AuthorizationGraphLoad,
+                    crate::telemetry::StageOutcome::Ok,
+                    authz_start.elapsed(),
+                );
+                let mut deleted_hashes = HashMap::new();
+                for key @ (space, path) in &mutation_keys {
+                    let current = get_kv_entity(&tx, space, path).await?;
+                    if let Some(precondition) = options.preconditions.get(key) {
+                        let matches = kv_precondition_matches(
+                            *precondition,
+                            current.as_ref().map(|entry| entry.value),
+                        );
+                        if !matches {
+                            // The precondition rides unsigned beside the signed
+                            // invocation. Commit the transaction so the replay
+                            // row alone is spent: a leaked refused request
+                            // cannot be resent without it to write another
+                            // value. A failed commit is the transaction's own
+                            // database error: it may or may not have committed
+                            // (a lost reply), so the route reports it as an
+                            // unknown outcome and the caller reads back first.
+                            if options.replay.is_some() {
+                                tx.commit().await?;
+                            }
+                            return Err(TxStoreError::KvPreconditionFailed);
                         }
-                    }));
-                }
-            };
-            crate::telemetry::observe_stage(
-                crate::telemetry::InvocationStage::AuthorizationGraphLoad,
-                crate::telemetry::StageOutcome::Ok,
-                authz_start.elapsed(),
-            );
-            let mut deleted_hashes = HashMap::new();
-            for key @ (space, path) in &mutation_keys {
-                let current = get_kv_entity(&tx, space, path).await?;
-                if let Some(precondition) = options.preconditions.get(key) {
-                    let matches = kv_precondition_matches(
-                        *precondition,
-                        current.as_ref().map(|entry| entry.value),
-                    );
-                    if !matches {
-                        // The precondition rides unsigned beside the signed
-                        // invocation. Commit the transaction so the replay
-                        // row alone is spent: a leaked refused request
-                        // cannot be resent without it to write another
-                        // value. A failed commit is the transaction's own
-                        // database error: it may or may not have committed
-                        // (a lost reply), so the route reports it as an
-                        // unknown outcome and the caller reads back first.
-                        if options.replay.is_some() {
-                            tx.commit().await?;
-                        }
-                        return Err(TxStoreError::KvPreconditionFailed);
+                    }
+                    if let Some(entry) = current {
+                        deleted_hashes.insert(key.clone(), entry.value);
                     }
                 }
-                if let Some(entry) = current {
-                    deleted_hashes.insert(key.clone(), entry.value);
-                }
-            }
-            //  verify and commit invocation and kv operations
-            let event = match mode {
-                InvokeMode::Internal | InvokeMode::MeetingPublication => {
-                    Event::InternalInvocation(Box::new(invocation), ops)
-                }
-                InvokeMode::Admitted => Event::AdmittedInvocation(Box::new(invocation), ops),
-                InvokeMode::Public => Event::Invocation(Box::new(invocation), ops),
-            };
-            let commit = transact(
-                &tx,
-                &self.storage,
-                &self.secrets,
-                self.renewal_identity.as_ref(),
-                vec![event],
-                self.encryption.as_ref(),
-                Some(&auth_graph),
-                // Taken on this `tx` right after BEGIN, above.
-                &sequence_spaces,
-                self.delegated_sql_caveats,
-                self.named_keys,
-                self.space_purge_fence.as_deref(),
-                None,
-            )
-            .await?;
-
-            let pending = self
-                .invocation_side_effects::<S>(&tx, &caps, &write_hashes, &deleted_hashes)
+                //  verify and commit invocation and kv operations
+                let event = match mode {
+                    InvokeMode::Internal | InvokeMode::MeetingPublication => {
+                        Event::InternalInvocation(Box::new(invocation), ops)
+                    }
+                    InvokeMode::Admitted => Event::AdmittedInvocation(Box::new(invocation), ops),
+                    InvokeMode::Public => Event::Invocation(Box::new(invocation), ops),
+                };
+                let commit = transact(
+                    &tx,
+                    &self.storage,
+                    &self.secrets,
+                    self.renewal_identity.as_ref(),
+                    vec![event],
+                    self.encryption.as_ref(),
+                    Some(&auth_graph),
+                    // Taken on this `tx` right after BEGIN, above.
+                    &sequence_spaces,
+                    self.delegated_sql_caveats,
+                    self.named_keys,
+                    self.space_purge_fence.as_deref(),
+                    None,
+                )
                 .await?;
-            if !blobs.is_empty() {
-                crate::kv_orphans::finish_candidates(&tx, &blobs, &attempt_id).await?;
-            }
 
-            // Record the transaction body as successful (post-begin to
-            // pre-commit) before the commit itself; commit latency is tracked
-            // separately (EpochPersist on the delegate/revoke path).
-            tx_body_timer.observe_ok();
-            // commit tx if all side effects worked
-            tx.commit().await?;
-            Ok((commit, pending))
+                let pending = self
+                    .invocation_side_effects::<S>(&tx, &caps, &write_hashes, &deleted_hashes)
+                    .await?;
+                if !blobs.is_empty() {
+                    crate::kv_orphans::finish_candidates(&tx, &blobs, &attempt_id).await?;
+                }
+
+                // Record the transaction body as successful (post-begin to
+                // pre-commit) before the commit itself; commit latency is tracked
+                // separately (EpochPersist on the delegate/revoke path).
+                tx_body_timer.observe_ok();
+                // commit tx if all side effects worked
+                tx.commit().await?;
+                Ok::<_, TxStoreError<B, S, K>>((commit, pending))
+            };
+            if protected {
+                finish.await
+            } else {
+                self.candidate_conn.bound_transaction(finish).await
+            }
         })
         .await;
         if result.is_err() && !blobs.is_empty() {
@@ -4177,38 +4219,43 @@ where
     where
         B: StorageSetup,
     {
-        let tx = self.candidate_conn.begin_preparatory().await?;
-        let claim_checks_hosting =
-            !blobs.is_empty() && tx.get_database_backend() == DbBackend::Postgres;
-        authorize_mutation_preupload::<_, B, K>(
-            &tx,
-            invocation,
-            mode,
-            now,
-            spaces,
-            self.delegated_sql_caveats,
-            self.renewal_identity.as_ref(),
-            !claim_checks_hosting,
-            self.space_purge_fence.as_deref(),
-            self.encryption.as_ref(),
-        )
-        .await?;
-        for space in spaces {
-            space_purge::lock_live::<B, K>(
-                &tx,
-                self.space_purge_fence.as_deref(),
-                space,
-                &invocation.0.invoker,
-            )
-            .await?;
-        }
-        let generations = if blobs.is_empty() {
-            Vec::new()
-        } else {
-            crate::kv_orphans::register_candidates_hosted(&tx, blobs, attempt_id, spaces).await?
-        };
-        tx.commit().await?;
-        Ok(generations)
+        self.candidate_conn
+            .bound_transaction(async {
+                let tx = self.candidate_conn.begin_preparatory().await?;
+                let claim_checks_hosting =
+                    !blobs.is_empty() && tx.get_database_backend() == DbBackend::Postgres;
+                authorize_mutation_preupload::<_, B, K>(
+                    &tx,
+                    invocation,
+                    mode,
+                    now,
+                    spaces,
+                    self.delegated_sql_caveats,
+                    self.renewal_identity.as_ref(),
+                    !claim_checks_hosting,
+                    self.space_purge_fence.as_deref(),
+                    self.encryption.as_ref(),
+                )
+                .await?;
+                for space in spaces {
+                    space_purge::lock_live::<B, K>(
+                        &tx,
+                        self.space_purge_fence.as_deref(),
+                        space,
+                        &invocation.0.invoker,
+                    )
+                    .await?;
+                }
+                let generations = if blobs.is_empty() {
+                    Vec::new()
+                } else {
+                    crate::kv_orphans::register_candidates_hosted(&tx, blobs, attempt_id, spaces)
+                        .await?
+                };
+                tx.commit().await?;
+                Ok::<_, TxError<B, K>>(generations)
+            })
+            .await
     }
 
     /// Upload staged KV blobs under their registered generations before any
@@ -10034,7 +10081,8 @@ mod test {
         };
         let storage = LegacyPausedStore::default();
         let first = SpaceDatabase::new(
-            schema.conn.clone(),
+            RecoveringConnection::new(schema.conn.clone())
+                .with_client_transaction_timeout(std::time::Duration::from_millis(50)),
             storage.clone(),
             StaticSecret::new(vec![0; 32]).unwrap(),
         )

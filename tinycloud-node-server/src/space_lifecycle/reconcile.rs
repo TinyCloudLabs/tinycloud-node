@@ -29,7 +29,7 @@ use tinycloud_core::{
     models::{space, space_purge_job, space_purge_ledger_copy, space_retirement},
     sea_orm::{
         ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, DatabaseConnection,
-        DbBackend, EntityTrait, QueryFilter, Statement, TransactionTrait,
+        DbBackend, DbErr, EntityTrait, QueryFilter, Statement, TransactionTrait,
     },
     space_purge_ledger::LedgerRecord,
 };
@@ -171,17 +171,29 @@ impl LifecycleRuntime {
                 "resource" => {
                     let digest = hex::decode(&record.target_hmac)
                         .map_err(fail("invalid purge ledger record"))?;
-                    let tx = db
-                        .begin()
+                    self.conn
+                        .bound_transaction(async {
+                            let result = async {
+                                let tx = db
+                                    .begin()
+                                    .await
+                                    .map_err(fail("purge fence import failed"))?;
+                                self.fence
+                                    .fence_hmac(&tx, "resource", &record.key_id, &digest)
+                                    .await
+                                    .map_err(fail("purge fence import failed"))?;
+                                Ok::<_, Error>(tx)
+                            }
+                            .await;
+                            let tx = match result {
+                                Ok(tx) => tx,
+                                Err(err) => return Ok(Err(err)),
+                            };
+                            tx.commit().await?;
+                            Ok::<_, DbErr>(Ok(()))
+                        })
                         .await
-                        .map_err(fail("purge fence import failed"))?;
-                    self.fence
-                        .fence_hmac(&tx, "resource", &record.key_id, &digest)
-                        .await
-                        .map_err(fail("purge fence import failed"))?;
-                    tx.commit()
-                        .await
-                        .map_err(fail("purge fence import failed"))?;
+                        .map_err(fail("purge fence import failed"))??;
                     report.resource_fences += 1;
                 }
                 _ => {
@@ -232,36 +244,49 @@ impl LifecycleRuntime {
     ) -> Result<(), Error> {
         let failed = || Error::other("owner retirement import failed");
         let digest = hex::decode(&record.target_hmac).map_err(|_| failed())?;
-        let tx = db.begin().await.map_err(|_| failed())?;
-        tinycloud_core::space_purge_records::lock(&tx)
-            .await
-            .map_err(|_| failed())?;
-        self.fence
-            .fence_hmac(&tx, "owner", &record.key_id, &digest)
-            .await
-            .map_err(|_| failed())?;
-        if space_retirement::Entity::find_by_id((digest.clone(), record.key_id.clone()))
-            .one(&tx)
+        self.conn
+            .bound_transaction(async {
+                let result = async {
+                    let tx = db.begin().await.map_err(|_| failed())?;
+                    tinycloud_core::space_purge_records::lock(&tx)
+                        .await
+                        .map_err(|_| failed())?;
+                    self.fence
+                        .fence_hmac(&tx, "owner", &record.key_id, &digest)
+                        .await
+                        .map_err(|_| failed())?;
+                    if space_retirement::Entity::find_by_id((digest.clone(), record.key_id.clone()))
+                        .one(&tx)
+                        .await
+                        .map_err(|_| failed())?
+                        .is_none()
+                    {
+                        space_retirement::ActiveModel {
+                            owner_hmac: Set(digest),
+                            hmac_key_id: Set(record.key_id.clone()),
+                            retirement_id: Set(record.operation_id.clone()),
+                            accepted_at: Set(OffsetDateTime::from_unix_timestamp(record.timestamp)
+                                .map_err(|_| failed())?),
+                        }
+                        .insert(&tx)
+                        .await
+                        .map_err(|_| failed())?;
+                    }
+                    tinycloud_core::space_purge_records::request_all(&tx)
+                        .await
+                        .map_err(|_| failed())?;
+                    Ok::<_, Error>(tx)
+                }
+                .await;
+                let tx = match result {
+                    Ok(tx) => tx,
+                    Err(err) => return Ok(Err(err)),
+                };
+                tx.commit().await?;
+                Ok::<_, DbErr>(Ok(()))
+            })
             .await
             .map_err(|_| failed())?
-            .is_none()
-        {
-            space_retirement::ActiveModel {
-                owner_hmac: Set(digest),
-                hmac_key_id: Set(record.key_id.clone()),
-                retirement_id: Set(record.operation_id.clone()),
-                accepted_at: Set(
-                    OffsetDateTime::from_unix_timestamp(record.timestamp).map_err(|_| failed())?
-                ),
-            }
-            .insert(&tx)
-            .await
-            .map_err(|_| failed())?;
-        }
-        tinycloud_core::space_purge_records::request_all(&tx)
-            .await
-            .map_err(|_| failed())?;
-        tx.commit().await.map_err(|_| failed())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -284,86 +309,100 @@ impl LifecycleRuntime {
             (None, None) => return Ok(()),
         };
         let digest = hex::decode(target).map_err(|_| failed())?;
-        let tx = db.begin().await.map_err(|_| failed())?;
-        let generation = self
-            .fence
-            .fence_hmac(&tx, "space", key_id, &digest)
-            .await
-            .map_err(|_| failed())?;
-        report.space_fences += 1;
-        if let Some(completed) = completed {
-            let completed_at =
-                OffsetDateTime::from_unix_timestamp(completed.timestamp).map_err(|_| failed())?;
-            let inserted = tx
-                .execute(Statement::from_sql_and_values(
-                    DbBackend::Postgres,
-                    "INSERT INTO space_purge_tombstone(tombstone_hmac,hmac_key_id,purge_id,completed_at)
-                     VALUES($1,$2,$3,$4) ON CONFLICT DO NOTHING",
-                    [
-                        digest.clone().into(),
-                        key_id.into(),
-                        operation_id.clone().into(),
-                        completed_at.into(),
-                    ],
-                ))
-                .await
-                .map_err(|_| failed())?;
-            report.tombstones_created += inserted.rows_affected() as usize;
-        }
-        let jobs = space_purge_job::Entity::find()
-            .filter(space_purge_job::Column::TombstoneHmac.eq(digest.clone()))
-            .filter(space_purge_job::Column::HmacKeyId.eq(key_id))
-            .all(&tx)
-            .await
-            .map_err(|_| failed())?;
-        if !jobs.is_empty() {
-            if jobs.iter().any(|job| job.purge_id != operation_id) {
-                return Err(Error::other("purge job conflicts with the ledger"));
-            }
-            if jobs.iter().any(|job| job.phase != "complete") {
-                report.purges_in_progress += 1;
-            }
-            return tx.commit().await.map_err(|_| failed());
-        }
-        if live.is_none() {
-            *live = Some(self.live_spaces(db).await?);
-        }
-        let space = live
-            .as_ref()
-            .and_then(|live| live.get(&(key_id.to_owned(), digest.clone())));
-        match (space, accepted) {
-            (Some(space), Some(accepted)) => {
-                let now = OffsetDateTime::now_utc();
-                space_purge_job::ActiveModel {
-                    purge_id: Set(operation_id),
-                    space: Set(Some(space.to_string())),
-                    tombstone_hmac: Set(digest),
-                    hmac_key_id: Set(key_id.into()),
-                    owner_hmac: Set(self
-                        .keys
-                        .target_hmac(key_id, "owner", space.did().as_str())
-                        .map_err(|_| failed())?),
-                    accepted_at: Set(OffsetDateTime::from_unix_timestamp(accepted.timestamp)
-                        .map_err(|_| failed())?),
-                    phase: Set("drain".into()),
-                    fence_generation: Set(generation),
-                    updated_at: Set(now),
-                    next_attempt_at: Set(now),
-                    attempt_count: Set(0),
-                    last_error_code: Set(None),
-                    lease_token: Set(None),
-                    lease_until: Set(None),
+        self.conn
+            .bound_transaction(async {
+                let result = async {
+                    let tx = db.begin().await.map_err(|_| failed())?;
+                    let generation = self
+                        .fence
+                        .fence_hmac(&tx, "space", key_id, &digest)
+                        .await
+                        .map_err(|_| failed())?;
+                    report.space_fences += 1;
+                    if let Some(completed) = completed {
+                        let completed_at =
+                            OffsetDateTime::from_unix_timestamp(completed.timestamp).map_err(|_| failed())?;
+                        let inserted = tx
+                            .execute(Statement::from_sql_and_values(
+                                DbBackend::Postgres,
+                                "INSERT INTO space_purge_tombstone(tombstone_hmac,hmac_key_id,purge_id,completed_at)
+                                 VALUES($1,$2,$3,$4) ON CONFLICT DO NOTHING",
+                                [
+                                    digest.clone().into(),
+                                    key_id.into(),
+                                    operation_id.clone().into(),
+                                    completed_at.into(),
+                                ],
+                            ))
+                            .await
+                            .map_err(|_| failed())?;
+                        report.tombstones_created += inserted.rows_affected() as usize;
+                    }
+                    let jobs = space_purge_job::Entity::find()
+                        .filter(space_purge_job::Column::TombstoneHmac.eq(digest.clone()))
+                        .filter(space_purge_job::Column::HmacKeyId.eq(key_id))
+                        .all(&tx)
+                        .await
+                        .map_err(|_| failed())?;
+                    if !jobs.is_empty() {
+                        if jobs.iter().any(|job| job.purge_id != operation_id) {
+                            return Err(Error::other("purge job conflicts with the ledger"));
+                        }
+                        if jobs.iter().any(|job| job.phase != "complete") {
+                            report.purges_in_progress += 1;
+                        }
+                        return Ok(tx);
+                    }
+                    if live.is_none() {
+                        *live = Some(self.live_spaces(db).await?);
+                    }
+                    let space = live
+                        .as_ref()
+                        .and_then(|live| live.get(&(key_id.to_owned(), digest.clone())));
+                    match (space, accepted) {
+                        (Some(space), Some(accepted)) => {
+                            let now = OffsetDateTime::now_utc();
+                            space_purge_job::ActiveModel {
+                                purge_id: Set(operation_id),
+                                space: Set(Some(space.to_string())),
+                                tombstone_hmac: Set(digest),
+                                hmac_key_id: Set(key_id.into()),
+                                owner_hmac: Set(self
+                                    .keys
+                                    .target_hmac(key_id, "owner", space.did().as_str())
+                                    .map_err(|_| failed())?),
+                                accepted_at: Set(OffsetDateTime::from_unix_timestamp(accepted.timestamp)
+                                    .map_err(|_| failed())?),
+                                phase: Set("drain".into()),
+                                fence_generation: Set(generation),
+                                updated_at: Set(now),
+                                next_attempt_at: Set(now),
+                                attempt_count: Set(0),
+                                last_error_code: Set(None),
+                                lease_token: Set(None),
+                                lease_until: Set(None),
+                            }
+                            .insert(&tx)
+                            .await
+                            .map_err(|_| failed())?;
+                            report.purges_resumed += 1;
+                        }
+                        (Some(_), None) => report.purges_unresumable += 1,
+                        (None, _) if completed.is_none() => report.purges_without_live_space += 1,
+                        (None, _) => {}
+                    }
+                    Ok::<_, Error>(tx)
                 }
-                .insert(&tx)
-                .await
-                .map_err(|_| failed())?;
-                report.purges_resumed += 1;
-            }
-            (Some(_), None) => report.purges_unresumable += 1,
-            (None, _) if completed.is_none() => report.purges_without_live_space += 1,
-            (None, _) => {}
-        }
-        tx.commit().await.map_err(|_| failed())
+                .await;
+                let tx = match result {
+                    Ok(tx) => tx,
+                    Err(err) => return Ok(Err(err)),
+                };
+                tx.commit().await?;
+                Ok::<_, DbErr>(Ok(()))
+            })
+            .await
+            .map_err(|_| failed())?
     }
 
     async fn live_spaces(&self, db: &DatabaseConnection) -> Result<LiveSpaces, Error> {

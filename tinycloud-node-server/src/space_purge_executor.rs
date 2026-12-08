@@ -22,6 +22,7 @@ use tinycloud_core::{
     space_purge_worker::{self, ClaimedPurge},
     sql::SqlService,
     storage::either::Either,
+    RecoveringConnection,
 };
 
 pub enum SqlPurgeStore<'a> {
@@ -164,8 +165,10 @@ impl PurgeStores {
         &'a self,
         db: &'a DatabaseConnection,
         keys: &'a LedgerKeys,
+        conn: &'a RecoveringConnection,
     ) -> SpacePurgeExecutor<'a> {
         SpacePurgeExecutor {
+            conn,
             db,
             blocks: &self.blocks,
             ledger: &self.ledger,
@@ -324,7 +327,7 @@ async fn execute_job(
         .await
         .map_err(|_| "fence_unavailable")?;
     stores
-        .executor(db, keys)
+        .executor(db, keys, runtime.connection())
         .execute_claimed(job, &drain)
         .await
         .map_err(|error| error.code())
@@ -332,6 +335,7 @@ async fn execute_job(
 
 pub struct SpacePurgeExecutor<'a> {
     pub db: &'a DatabaseConnection,
+    pub conn: &'a RecoveringConnection,
     pub blocks: &'a BlockStores,
     /// The purge ledger's own store, never `blocks` (TC-2871).
     pub ledger: &'a PurgeLedger,
@@ -387,16 +391,21 @@ impl SpacePurgeExecutor<'_> {
                 PhaseOutcome::LeaseLost
             }),
             "database" => {
-                let tx = self.db.begin().await?;
-                tinycloud_core::space_purge_database::delete_sql_and_hook_rows(&tx, job).await?;
-                let advanced = space_purge_worker::advance(&tx, job).await?;
-                if advanced {
-                    tx.commit().await?;
-                    Ok(PhaseOutcome::Advanced)
-                } else {
-                    tx.rollback().await?;
-                    Ok(PhaseOutcome::LeaseLost)
-                }
+                self.conn
+                    .bound_transaction(async {
+                        let tx = self.db.begin().await?;
+                        tinycloud_core::space_purge_database::delete_sql_and_hook_rows(&tx, job)
+                            .await?;
+                        let advanced = space_purge_worker::advance(&tx, job).await?;
+                        if advanced {
+                            tx.commit().await?;
+                            Ok(PhaseOutcome::Advanced)
+                        } else {
+                            tx.rollback().await?;
+                            Ok(PhaseOutcome::LeaseLost)
+                        }
+                    })
+                    .await
             }
             // Signed records, share projections and their target links are
             // removed together in the terminal transaction, preserving R1-R6.

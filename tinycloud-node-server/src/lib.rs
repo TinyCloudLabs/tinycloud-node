@@ -430,7 +430,10 @@ pub async fn connect_database(tinycloud_config: &Config) -> Result<RecoveringCon
                 .with_client_statement_timeout(
                     Duration::from_millis(tinycloud_config.database.client_statement_timeout_ms),
                     "main",
-                ),
+                )
+                .with_client_transaction_timeout(Duration::from_millis(
+                    tinycloud_config.database.client_transaction_timeout_ms,
+                )),
         );
     }
     let mut connect_opts = ConnectOptions::from(database);
@@ -467,7 +470,10 @@ pub async fn connect_database(tinycloud_config: &Config) -> Result<RecoveringCon
             .with_client_statement_timeout(
                 Duration::from_millis(tinycloud_config.database.client_statement_timeout_ms),
                 "main",
-            ),
+            )
+            .with_client_transaction_timeout(Duration::from_millis(
+                tinycloud_config.database.client_transaction_timeout_ms,
+            )),
     )
 }
 
@@ -668,7 +674,12 @@ async fn postgres_pool_with_recovery_named(
     .with_client_statement_timeout(
         Duration::from_millis(client_statement_timeout_ms),
         pool_name,
-    ))
+    )
+    .with_client_transaction_timeout(Duration::from_millis(if pool_name == "audit" {
+        client_statement_timeout_ms.saturating_mul(2).min(9_000)
+    } else {
+        database.client_transaction_timeout_ms
+    })))
 }
 
 fn node_replay_cache(tinycloud: &TinyCloud) -> InvocationReplayCache {
@@ -843,6 +854,13 @@ pub fn resolve_runtime_config(tinycloud_config: &Config) -> Result<Config> {
         anyhow::ensure!(
             resolved.database.read_audit_statement_timeout_ms < resolved.invocation.deadline_ms,
             "database.read_audit_statement_timeout_ms must be below invocation.deadline_ms when both are enabled"
+        );
+    }
+    if resolved.invocation.deadline_ms != 0 && resolved.database.client_transaction_timeout_ms != 0
+    {
+        anyhow::ensure!(
+            resolved.database.client_transaction_timeout_ms < resolved.invocation.deadline_ms,
+            "database.client_transaction_timeout_ms must be below invocation.deadline_ms when both are enabled"
         );
     }
     resolved

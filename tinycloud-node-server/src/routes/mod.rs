@@ -788,6 +788,7 @@ pub async fn renewal_state_control(
             "auth_required" => Status::Unauthorized,
             "unauthorized_control" => Status::Forbidden,
             "renewal_state_unavailable" => Status::ServiceUnavailable,
+            "outcome_unknown" => Status::InternalServerError,
             _ => Status::Conflict,
         };
         Custom(

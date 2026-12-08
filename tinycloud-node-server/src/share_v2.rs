@@ -970,22 +970,34 @@ pub async fn register_policy(
         expires_at: Set(registration.expires_at.clone()),
         revoked_at: Set(None),
     };
-    let transaction = runtime
+    runtime
         .conn
-        .begin()
+        .bound_transaction(async {
+            let result = async {
+                let transaction = runtime
+                    .conn
+                    .begin()
+                    .await
+                    .map_err(|_| error(Status::ServiceUnavailable, "capability_unavailable"))?;
+                tinycloud_core::space_purge_records::operation(&transaction)
+                    .await
+                    .map_err(|_| error(Status::ServiceUnavailable, "capability_unavailable"))?;
+                model
+                    .insert(&transaction)
+                    .await
+                    .map_err(|_| error(Status::Conflict, "policy_registration_exists"))?;
+                Ok::<_, ApiErrorResponse>(transaction)
+            }
+            .await;
+            let transaction = match result {
+                Ok(transaction) => transaction,
+                Err(err) => return Ok(Err(err)),
+            };
+            transaction.commit().await?;
+            Ok::<_, tinycloud_core::sea_orm::DbErr>(Ok(()))
+        })
         .await
-        .map_err(|_| error(Status::ServiceUnavailable, "capability_unavailable"))?;
-    tinycloud_core::space_purge_records::operation(&transaction)
-        .await
-        .map_err(|_| error(Status::ServiceUnavailable, "capability_unavailable"))?;
-    model
-        .insert(&transaction)
-        .await
-        .map_err(|_| error(Status::Conflict, "policy_registration_exists"))?;
-    transaction
-        .commit()
-        .await
-        .map_err(|_| error(Status::ServiceUnavailable, "capability_unavailable"))?;
+        .map_err(|_| error(Status::InternalServerError, "commit_outcome_unknown"))??;
 
     let receipt = Receipt {
         registration,
@@ -2841,39 +2853,53 @@ pub async fn policy_session_v2(
         expires_at: Set(timestamp(session_expires)),
         revoked_at: Set(None),
     };
-    let transaction = runtime
+    runtime
         .conn
-        .begin()
+        .bound_transaction(async {
+            let result = async {
+                let transaction = runtime
+                    .conn
+                    .begin()
+                    .await
+                    .map_err(|_| error(Status::ServiceUnavailable, "capability_unavailable"))?;
+                tinycloud_core::space_purge_records::operation(&transaction)
+                    .await
+                    .map_err(|_| error(Status::ServiceUnavailable, "capability_unavailable"))?;
+                let consumed = share_anonymous_challenge::Entity::update_many()
+                    .col_expr(
+                        share_anonymous_challenge::Column::ConsumedAt,
+                        Expr::value(timestamp(now)),
+                    )
+                    .filter(
+                        share_anonymous_challenge::Column::ChallengeId.eq(&request.challenge_id),
+                    )
+                    .filter(share_anonymous_challenge::Column::ConsumedAt.is_null())
+                    .exec(&transaction)
+                    .await
+                    .map_err(|_| error(Status::ServiceUnavailable, "capability_unavailable"))?;
+                if consumed.rows_affected != 1 {
+                    transaction
+                        .rollback()
+                        .await
+                        .map_err(|_| error(Status::ServiceUnavailable, "capability_unavailable"))?;
+                    return Err(share_error("policy_session_replayed"));
+                }
+                session_model
+                    .insert(&transaction)
+                    .await
+                    .map_err(|_| error(Status::Conflict, "policy_session_replayed"))?;
+                Ok::<_, ApiErrorResponse>(transaction)
+            }
+            .await;
+            let transaction = match result {
+                Ok(transaction) => transaction,
+                Err(err) => return Ok(Err(err)),
+            };
+            transaction.commit().await?;
+            Ok::<_, tinycloud_core::sea_orm::DbErr>(Ok(()))
+        })
         .await
-        .map_err(|_| error(Status::ServiceUnavailable, "capability_unavailable"))?;
-    tinycloud_core::space_purge_records::operation(&transaction)
-        .await
-        .map_err(|_| error(Status::ServiceUnavailable, "capability_unavailable"))?;
-    let consumed = share_anonymous_challenge::Entity::update_many()
-        .col_expr(
-            share_anonymous_challenge::Column::ConsumedAt,
-            Expr::value(timestamp(now)),
-        )
-        .filter(share_anonymous_challenge::Column::ChallengeId.eq(&request.challenge_id))
-        .filter(share_anonymous_challenge::Column::ConsumedAt.is_null())
-        .exec(&transaction)
-        .await
-        .map_err(|_| error(Status::ServiceUnavailable, "capability_unavailable"))?;
-    if consumed.rows_affected != 1 {
-        transaction
-            .rollback()
-            .await
-            .map_err(|_| error(Status::ServiceUnavailable, "capability_unavailable"))?;
-        return Err(share_error("policy_session_replayed"));
-    }
-    session_model
-        .insert(&transaction)
-        .await
-        .map_err(|_| error(Status::Conflict, "policy_session_replayed"))?;
-    transaction
-        .commit()
-        .await
-        .map_err(|_| error(Status::ServiceUnavailable, "capability_unavailable"))?;
+        .map_err(|_| error(Status::InternalServerError, "commit_outcome_unknown"))??;
     let session = serde_json::json!({
         "type": "TinyCloudSharePolicySession",
         "version": 2,

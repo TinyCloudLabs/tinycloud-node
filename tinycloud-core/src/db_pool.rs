@@ -73,6 +73,7 @@ pub struct RecoveringConnection {
     recovery: Option<Arc<PoolRecovery>>,
     statement_timeouts: Option<StatementTimeouts>,
     client_statement_timeout: Option<Duration>,
+    client_transaction_timeout: Option<Duration>,
     pool_name: &'static str,
     retry_window: Option<Duration>,
 }
@@ -88,6 +89,7 @@ impl RecoveringConnection {
             recovery: None,
             statement_timeouts: None,
             client_statement_timeout: None,
+            client_transaction_timeout: None,
             pool_name: "main",
             retry_window: None,
         }
@@ -101,6 +103,7 @@ impl RecoveringConnection {
             recovery: Some(recovery),
             statement_timeouts: None,
             client_statement_timeout: None,
+            client_transaction_timeout: None,
             pool_name: "main",
             retry_window: None,
         }
@@ -132,6 +135,53 @@ impl RecoveringConnection {
         self.client_statement_timeout = (!timeout.is_zero()).then_some(timeout);
         self.pool_name = pool_name;
         self
+    }
+
+    /// Bound a complete transaction owner's future, including its COMMIT.
+    /// Dropping the future also drops its transaction; the scoped SQLx token
+    /// prevents a connection with an unanswered statement from being re-pooled.
+    /// Callers must leave legitimate long holds outside this scope.
+    pub fn with_client_transaction_timeout(mut self, timeout: Duration) -> Self {
+        self.client_transaction_timeout = (!timeout.is_zero()).then_some(timeout);
+        self
+    }
+
+    pub async fn bound_transaction<T, E>(
+        &self,
+        future: impl Future<Output = Result<T, E>>,
+    ) -> Result<T, E>
+    where
+        E: From<DbErr>,
+    {
+        self.bound_transaction_map(future, E::from).await
+    }
+
+    async fn bound_transaction_map<T, E>(
+        &self,
+        future: impl Future<Output = Result<T, E>>,
+        timeout_error: impl FnOnce(DbErr) -> E,
+    ) -> Result<T, E> {
+        let Some(limit) = self.client_transaction_timeout else {
+            return future.await;
+        };
+        let began = Instant::now();
+        match tokio::time::timeout(limit, sqlx_core::pool::close_on_cancel(future)).await {
+            Ok(result) => result,
+            Err(_) => Err(timeout_error(
+                self.client_transaction_timeout_error(began.elapsed()),
+            )),
+        }
+    }
+
+    pub(crate) fn client_transaction_timeout_error(&self, elapsed: Duration) -> DbErr {
+        observe_db_connection_event(DbConnectionEvent::ClientStatementTimedOut);
+        tracing::warn!(
+            pool = self.pool_name,
+            statement_kind = "other",
+            elapsed_ms = elapsed.as_millis() as u64,
+            "database client transaction timed out"
+        );
+        DbErr::Custom(CLIENT_TRANSACTION_TIMEOUT.into())
     }
 
     /// Commit an explicit transaction with the same bound as a pooled
@@ -366,9 +416,16 @@ pub const EXEMPT_STATEMENT_TIMEOUT: &str = "SET LOCAL statement_timeout = 0";
 /// Fixed error marker: no statement text or bind values enter error reporting.
 pub const CLIENT_STATEMENT_TIMEOUT: &str = "client_statement_timeout";
 
+/// A whole-transaction timeout never authorizes replay: COMMIT may be unknown.
+pub const CLIENT_TRANSACTION_TIMEOUT: &str = "client_transaction_timeout";
+
 /// A fixed marker for the pooled client's timeout, with no SQL or bind values.
 pub fn is_client_statement_timeout(error: &DbErr) -> bool {
     matches!(error, DbErr::Custom(marker) if marker == CLIENT_STATEMENT_TIMEOUT)
+}
+
+pub fn is_client_transaction_timeout(error: &DbErr) -> bool {
+    matches!(error, DbErr::Custom(marker) if marker == CLIENT_TRANSACTION_TIMEOUT)
 }
 
 fn statement_kind(sql: &str) -> &'static str {
@@ -408,7 +465,7 @@ pub fn is_transient_error(error: &DbErr) -> bool {
 /// The class of a [transient](is_transient_error) error, safe to log
 /// (TC-961), or `None` for any other error.
 pub fn transient_error_class(error: &DbErr) -> Option<&'static str> {
-    if is_client_statement_timeout(error) {
+    if is_client_statement_timeout(error) || is_client_transaction_timeout(error) {
         return Some("statement_timeout");
     }
     if let Some(class) = connection_error_class(error) {
@@ -527,8 +584,14 @@ impl TransactionTrait for RecoveringConnection {
         T: Send,
         E: std::fmt::Display + std::fmt::Debug + Send,
     {
-        let transaction = self.begin().await.map_err(TransactionError::Connection)?;
-        run_transaction(self, transaction, callback).await
+        self.bound_transaction_map(
+            async {
+                let transaction = self.begin().await.map_err(TransactionError::Connection)?;
+                run_transaction(self, transaction, callback).await
+            },
+            TransactionError::Connection,
+        )
+        .await
     }
 
     async fn transaction_with_config<F, T, E>(
@@ -545,11 +608,17 @@ impl TransactionTrait for RecoveringConnection {
         T: Send,
         E: std::fmt::Display + std::fmt::Debug + Send,
     {
-        let transaction = self
-            .begin_with_config(isolation_level, access_mode)
-            .await
-            .map_err(TransactionError::Connection)?;
-        run_transaction(self, transaction, callback).await
+        self.bound_transaction_map(
+            async {
+                let transaction = self
+                    .begin_with_config(isolation_level, access_mode)
+                    .await
+                    .map_err(TransactionError::Connection)?;
+                run_transaction(self, transaction, callback).await
+            },
+            TransactionError::Connection,
+        )
+        .await
     }
 }
 
@@ -1028,6 +1097,9 @@ pub enum TransientFailure {
 /// (`write_may_have_applied`, from [`track_writes`]), or `None` when it is
 /// not transient.
 pub fn classify_failure(error: &DbErr, write_may_have_applied: bool) -> Option<TransientFailure> {
+    if is_client_transaction_timeout(error) {
+        return Some(TransientFailure::OutcomeUnknown);
+    }
     is_transient_error(error).then_some(if write_may_have_applied {
         TransientFailure::OutcomeUnknown
     } else {

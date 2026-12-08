@@ -1625,7 +1625,7 @@ fn map_authority_error(error: AuthorityError) -> PortError {
 
 fn map_state_error(error: StateError) -> PortError {
     match error {
-        StateError::Storage => PortError::Storage,
+        StateError::Storage | StateError::OutcomeUnknown => PortError::Storage,
         StateError::Replay => PortError::Replay,
         StateError::BodyTooLarge
         | StateError::QuotaExceeded

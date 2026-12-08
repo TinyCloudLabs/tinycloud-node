@@ -1809,119 +1809,127 @@ impl DatabaseArtifactRepository for SeaOrmDatabaseArtifactRepository {
                 delta_size_bytes: 0,
             });
         }
-        let scope = self.marked_write_scope(space).await?;
+        self.conn
+            .bound_transaction(async {
+                let scope = self.marked_write_scope(space).await?;
 
-        match existing.as_ref() {
-            Some(existing) => {
-                // Compare-and-swap on the (revision, checkpoint) this save read.
-                // That alone is a CONCURRENCY guard: it catches a writer whose
-                // base was superseded between this read and this update, and
-                // nothing else — a save re-reads the row every time, so a writer
-                // running alone always matches whatever is current no matter how
-                // stale its own database is. The lineage assertion checked above
-                // is what rejects that writer; pairing the two here is what makes
-                // the assertion atomic. Callers surface the conflict and force
-                // actor rehydration rather than retry.
-                let update = database_artifact::Entity::update_many()
-                    .col_expr(database_artifact::Column::Revision, Expr::value(revision))
-                    .col_expr(
-                        database_artifact::Column::ContentHash,
-                        Expr::value(content_hash.clone()),
-                    )
-                    .col_expr(
-                        database_artifact::Column::Payload,
-                        Expr::value(payload.to_vec()),
-                    )
-                    .col_expr(
-                        database_artifact::Column::SizeBytes,
-                        Expr::value(size_bytes),
-                    )
-                    .col_expr(
-                        database_artifact::Column::Backend,
-                        Expr::value("storage.database"),
-                    )
-                    .col_expr(
-                        database_artifact::Column::StorageMode,
-                        Expr::value("database-blob"),
-                    )
-                    .col_expr(
-                        database_artifact::Column::UpdatedAt,
-                        Expr::value(now.clone()),
-                    )
-                    .col_expr(
-                        database_artifact::Column::CheckpointSizeBytes,
-                        Expr::value(size_bytes),
-                    )
-                    .col_expr(
-                        database_artifact::Column::CheckpointContentHash,
-                        Expr::value(content_hash.clone()),
-                    )
-                    .col_expr(
-                        database_artifact::Column::DeltaPayload,
-                        Expr::value(Option::<Vec<u8>>::None),
-                    )
-                    .col_expr(
-                        database_artifact::Column::DeltaContentHash,
-                        Expr::value(Option::<String>::None),
-                    )
-                    .col_expr(
-                        database_artifact::Column::DeltaSizeBytes,
-                        Expr::value(0_i64),
-                    )
-                    .filter(database_artifact::Column::Service.eq(service))
-                    .filter(database_artifact::Column::Space.eq(space))
-                    .filter(database_artifact::Column::Name.eq(name))
-                    .filter(database_artifact::Column::Revision.eq(existing.revision))
-                    .filter(
-                        database_artifact::Column::CheckpointContentHash
-                            .eq(existing.checkpoint_content_hash.clone()),
-                    )
-                    .exec(&scope)
-                    .await?;
-                if update.rows_affected != 1 {
-                    return Err(DatabaseArtifactError::Backend(
-                        "concurrent database artifact update".to_string(),
-                    ));
-                }
-            }
-            None => {
-                database_artifact::ActiveModel {
-                    service: Set(service.to_string()),
-                    space: Set(space.to_string()),
-                    name: Set(name.to_string()),
-                    revision: Set(revision),
-                    content_hash: Set(content_hash.clone()),
-                    payload: Set(payload.to_vec()),
-                    size_bytes: Set(size_bytes),
-                    backend: Set("storage.database".to_string()),
-                    storage_mode: Set("database-blob".to_string()),
-                    created_at: Set(now.clone()),
-                    updated_at: Set(now.clone()),
-                    checkpoint_size_bytes: Set(size_bytes),
-                    checkpoint_content_hash: Set(content_hash.clone()),
-                    delta_payload: Set(None),
-                    delta_content_hash: Set(None),
-                    delta_size_bytes: Set(0),
-                }
-                .insert(&scope)
-                .await
-                .map_err(|error| {
-                    // For this table the composite primary key is the only unique
-                    // constraint; translate a unique violation only for this Absent
-                    // INSERT. Details: TC-2214
-                    if expected == ArtifactExpectation::Absent
-                        && matches!(error.sql_err(), Some(SqlErr::UniqueConstraintViolation(_)))
-                    {
-                        DatabaseArtifactError::StaleLineage
-                    } else {
-                        error.into()
+                match existing.as_ref() {
+                    Some(existing) => {
+                        // Compare-and-swap on the (revision, checkpoint) this save read.
+                        // That alone is a CONCURRENCY guard: it catches a writer whose
+                        // base was superseded between this read and this update, and
+                        // nothing else — a save re-reads the row every time, so a writer
+                        // running alone always matches whatever is current no matter how
+                        // stale its own database is. The lineage assertion checked above
+                        // is what rejects that writer; pairing the two here is what makes
+                        // the assertion atomic. Callers surface the conflict and force
+                        // actor rehydration rather than retry.
+                        let update = database_artifact::Entity::update_many()
+                            .col_expr(database_artifact::Column::Revision, Expr::value(revision))
+                            .col_expr(
+                                database_artifact::Column::ContentHash,
+                                Expr::value(content_hash.clone()),
+                            )
+                            .col_expr(
+                                database_artifact::Column::Payload,
+                                Expr::value(payload.to_vec()),
+                            )
+                            .col_expr(
+                                database_artifact::Column::SizeBytes,
+                                Expr::value(size_bytes),
+                            )
+                            .col_expr(
+                                database_artifact::Column::Backend,
+                                Expr::value("storage.database"),
+                            )
+                            .col_expr(
+                                database_artifact::Column::StorageMode,
+                                Expr::value("database-blob"),
+                            )
+                            .col_expr(
+                                database_artifact::Column::UpdatedAt,
+                                Expr::value(now.clone()),
+                            )
+                            .col_expr(
+                                database_artifact::Column::CheckpointSizeBytes,
+                                Expr::value(size_bytes),
+                            )
+                            .col_expr(
+                                database_artifact::Column::CheckpointContentHash,
+                                Expr::value(content_hash.clone()),
+                            )
+                            .col_expr(
+                                database_artifact::Column::DeltaPayload,
+                                Expr::value(Option::<Vec<u8>>::None),
+                            )
+                            .col_expr(
+                                database_artifact::Column::DeltaContentHash,
+                                Expr::value(Option::<String>::None),
+                            )
+                            .col_expr(
+                                database_artifact::Column::DeltaSizeBytes,
+                                Expr::value(0_i64),
+                            )
+                            .filter(database_artifact::Column::Service.eq(service))
+                            .filter(database_artifact::Column::Space.eq(space))
+                            .filter(database_artifact::Column::Name.eq(name))
+                            .filter(database_artifact::Column::Revision.eq(existing.revision))
+                            .filter(
+                                database_artifact::Column::CheckpointContentHash
+                                    .eq(existing.checkpoint_content_hash.clone()),
+                            )
+                            .exec(&scope)
+                            .await?;
+                        if update.rows_affected != 1 {
+                            return Err(DatabaseArtifactError::Backend(
+                                "concurrent database artifact update".to_string(),
+                            ));
+                        }
                     }
-                })?;
-            }
-        }
-        // A new checkpoint truncates the WAL, so the marks of the old one go.
-        drop_wal_marks(&scope, service, space, name).await?;
-        scope.commit().await?;
+                    None => {
+                        database_artifact::ActiveModel {
+                            service: Set(service.to_string()),
+                            space: Set(space.to_string()),
+                            name: Set(name.to_string()),
+                            revision: Set(revision),
+                            content_hash: Set(content_hash.clone()),
+                            payload: Set(payload.to_vec()),
+                            size_bytes: Set(size_bytes),
+                            backend: Set("storage.database".to_string()),
+                            storage_mode: Set("database-blob".to_string()),
+                            created_at: Set(now.clone()),
+                            updated_at: Set(now.clone()),
+                            checkpoint_size_bytes: Set(size_bytes),
+                            checkpoint_content_hash: Set(content_hash.clone()),
+                            delta_payload: Set(None),
+                            delta_content_hash: Set(None),
+                            delta_size_bytes: Set(0),
+                        }
+                        .insert(&scope)
+                        .await
+                        .map_err(|error| {
+                            // For this table the composite primary key is the only unique
+                            // constraint; translate a unique violation only for this Absent
+                            // INSERT. Details: TC-2214
+                            if expected == ArtifactExpectation::Absent
+                                && matches!(
+                                    error.sql_err(),
+                                    Some(SqlErr::UniqueConstraintViolation(_))
+                                )
+                            {
+                                DatabaseArtifactError::StaleLineage
+                            } else {
+                                error.into()
+                            }
+                        })?;
+                    }
+                }
+                // A new checkpoint truncates the WAL, so the marks of the old one go.
+                drop_wal_marks(&scope, service, space, name).await?;
+                scope.commit().await?;
+                Ok::<(), DatabaseArtifactError>(())
+            })
+            .await?;
 
         Ok(DatabaseArtifact {
             payload: payload.to_vec(),
@@ -2011,77 +2019,82 @@ impl DatabaseArtifactRepository for SeaOrmDatabaseArtifactRepository {
                 delta_size_bytes,
             });
         }
-        let scope = self.marked_write_scope(space).await?;
+        self.conn
+            .bound_transaction(async {
+                let scope = self.marked_write_scope(space).await?;
 
-        let update = database_artifact::Entity::update_many()
-            .col_expr(database_artifact::Column::Revision, Expr::value(revision))
-            .col_expr(
-                database_artifact::Column::ContentHash,
-                Expr::value(logical_content_hash),
-            )
-            .col_expr(
-                database_artifact::Column::DeltaPayload,
-                Expr::value(Some(payload.to_vec())),
-            )
-            .col_expr(
-                database_artifact::Column::DeltaContentHash,
-                Expr::value(Some(delta_content_hash)),
-            )
-            .col_expr(
-                database_artifact::Column::DeltaSizeBytes,
-                Expr::value(delta_size_bytes),
-            )
-            .col_expr(
-                database_artifact::Column::SizeBytes,
-                Expr::value(size_bytes),
-            )
-            .col_expr(
-                database_artifact::Column::StorageMode,
-                Expr::value("checkpoint+wal"),
-            )
-            .col_expr(database_artifact::Column::UpdatedAt, Expr::value(now))
-            .filter(database_artifact::Column::Service.eq(service))
-            .filter(database_artifact::Column::Space.eq(space))
-            .filter(database_artifact::Column::Name.eq(name))
-            .filter(database_artifact::Column::Revision.eq(existing.0))
-            .filter(database_artifact::Column::CheckpointContentHash.eq(existing.2.clone()))
-            .exec(&scope)
+                let update = database_artifact::Entity::update_many()
+                    .col_expr(database_artifact::Column::Revision, Expr::value(revision))
+                    .col_expr(
+                        database_artifact::Column::ContentHash,
+                        Expr::value(logical_content_hash),
+                    )
+                    .col_expr(
+                        database_artifact::Column::DeltaPayload,
+                        Expr::value(Some(payload.to_vec())),
+                    )
+                    .col_expr(
+                        database_artifact::Column::DeltaContentHash,
+                        Expr::value(Some(delta_content_hash)),
+                    )
+                    .col_expr(
+                        database_artifact::Column::DeltaSizeBytes,
+                        Expr::value(delta_size_bytes),
+                    )
+                    .col_expr(
+                        database_artifact::Column::SizeBytes,
+                        Expr::value(size_bytes),
+                    )
+                    .col_expr(
+                        database_artifact::Column::StorageMode,
+                        Expr::value("checkpoint+wal"),
+                    )
+                    .col_expr(database_artifact::Column::UpdatedAt, Expr::value(now))
+                    .filter(database_artifact::Column::Service.eq(service))
+                    .filter(database_artifact::Column::Space.eq(space))
+                    .filter(database_artifact::Column::Name.eq(name))
+                    .filter(database_artifact::Column::Revision.eq(existing.0))
+                    .filter(database_artifact::Column::CheckpointContentHash.eq(existing.2.clone()))
+                    .exec(&scope)
+                    .await?;
+                if update.rows_affected != 1 {
+                    return Err(DatabaseArtifactError::Backend(
+                        "concurrent database artifact update".to_string(),
+                    ));
+                }
+
+                // The mark commits with the WAL it describes: where the stored WAL
+                // ends at this revision, and the SHA-256 of its bytes.
+                sql_wal_mark::Entity::insert(sql_wal_mark::ActiveModel {
+                    service: Set(service.to_string()),
+                    space: Set(space.to_string()),
+                    name: Set(name.to_string()),
+                    revision: Set(revision),
+                    checkpoint_content_hash: Set(existing.2.clone()),
+                    wal_end_bytes: Set(delta_size_bytes),
+                    wal_prefix_sha256: Set(sha256_hex(&payload)),
+                })
+                .on_conflict(
+                    OnConflict::columns([
+                        sql_wal_mark::Column::Service,
+                        sql_wal_mark::Column::Space,
+                        sql_wal_mark::Column::Name,
+                        sql_wal_mark::Column::Revision,
+                    ])
+                    .update_columns([
+                        sql_wal_mark::Column::CheckpointContentHash,
+                        sql_wal_mark::Column::WalEndBytes,
+                        sql_wal_mark::Column::WalPrefixSha256,
+                    ])
+                    .to_owned(),
+                )
+                .exec_without_returning(&scope)
+                .await?;
+
+                scope.commit().await?;
+                Ok::<(), DatabaseArtifactError>(())
+            })
             .await?;
-        if update.rows_affected != 1 {
-            return Err(DatabaseArtifactError::Backend(
-                "concurrent database artifact update".to_string(),
-            ));
-        }
-
-        // The mark commits with the WAL it describes: where the stored WAL
-        // ends at this revision, and the SHA-256 of its bytes.
-        sql_wal_mark::Entity::insert(sql_wal_mark::ActiveModel {
-            service: Set(service.to_string()),
-            space: Set(space.to_string()),
-            name: Set(name.to_string()),
-            revision: Set(revision),
-            checkpoint_content_hash: Set(existing.2.clone()),
-            wal_end_bytes: Set(delta_size_bytes),
-            wal_prefix_sha256: Set(sha256_hex(&payload)),
-        })
-        .on_conflict(
-            OnConflict::columns([
-                sql_wal_mark::Column::Service,
-                sql_wal_mark::Column::Space,
-                sql_wal_mark::Column::Name,
-                sql_wal_mark::Column::Revision,
-            ])
-            .update_columns([
-                sql_wal_mark::Column::CheckpointContentHash,
-                sql_wal_mark::Column::WalEndBytes,
-                sql_wal_mark::Column::WalPrefixSha256,
-            ])
-            .to_owned(),
-        )
-        .exec_without_returning(&scope)
-        .await?;
-
-        scope.commit().await?;
         Ok(DeltaSave {
             revision,
             size_bytes,

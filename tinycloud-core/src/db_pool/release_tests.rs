@@ -3,6 +3,7 @@
 //! that transaction: acknowledged, then lost when it ends without a commit.
 
 use sea_orm::sqlx::{self, postgres::PgPoolOptions, Executor, PgPool};
+use sea_orm::ConnectionTrait;
 use sea_orm::TransactionTrait;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -204,6 +205,59 @@ async fn postgres_a_deadline_during_a_sea_orm_begin_returns_the_connection_outsi
             write_survived: true,
         }
     );
+}
+
+/// A whole-owner deadline drops a SeaORM transaction with a query still
+/// awaiting a proxy reply. The poisoned socket cannot serve a later borrower.
+#[tokio::test]
+async fn postgres_transaction_owner_timeout_closes_the_in_flight_socket() {
+    let Some(fixture) =
+        PostgresTestSchema::new("postgres_transaction_owner_timeout_closes_the_in_flight_socket")
+            .await
+    else {
+        return;
+    };
+    let admin = fixture.conn.get_postgres_connection_pool();
+    let direct = single_connection_pool(&fixture).await;
+    let options = direct.connect_options().as_ref().clone();
+    direct.close().await;
+    let delay_ms = Arc::new(AtomicU64::new(0));
+    let port = delaying_proxy(
+        (options.get_host().to_owned(), options.get_port()),
+        Arc::clone(&delay_ms),
+    )
+    .await;
+    let pool = PgPoolOptions::new()
+        .max_connections(1)
+        .test_before_acquire(false)
+        .connect_with(options.host("127.0.0.1").port(port))
+        .await
+        .unwrap();
+    let original_pid = backend_pid(&pool).await;
+    let conn = super::RecoveringConnection::new(
+        sea_orm::SqlxPostgresConnector::from_sqlx_postgres_pool(pool.clone()),
+    )
+    .with_client_transaction_timeout(Duration::from_millis(100));
+    let began = tokio::time::Instant::now();
+    let result: Result<(), sea_orm::DbErr> = conn
+        .bound_transaction(async {
+            let tx = conn.begin().await?;
+            delay_ms.store(300, Ordering::SeqCst);
+            tx.execute_unprepared("SELECT 1").await?;
+            tx.commit().await
+        })
+        .await;
+    assert!(result
+        .as_ref()
+        .is_err_and(super::is_client_transaction_timeout));
+    assert!(began.elapsed() < Duration::from_millis(250));
+    delay_ms.store(0, Ordering::SeqCst);
+    let next = tokio::time::timeout(Duration::from_secs(6), next_borrower_writes(&pool, admin))
+        .await
+        .expect("a fresh connection replaces the poisoned transaction socket");
+    assert_ne!(next.pid, original_pid);
+    assert_eq!(next.state, "idle");
+    assert!(next.write_survived);
 }
 
 /// A connection whose session is still inside a transaction when it is

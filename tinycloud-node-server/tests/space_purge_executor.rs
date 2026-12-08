@@ -39,6 +39,7 @@ async fn postgres_filesystem_executor_drains_defers_claims_and_resumes_exact_pre
     options.set_schema_search_path(schema.clone());
     let db = Database::connect(options).await.unwrap();
     Migrator::up(&db, None).await.unwrap();
+    let conn = tinycloud_core::RecoveringConnection::new(db.clone());
     let root = tempfile::tempdir().unwrap();
     let blocks_root = root.path().join("blocks");
     let cache_root = root.path().join("cache");
@@ -157,6 +158,7 @@ async fn postgres_filesystem_executor_drains_defers_claims_and_resumes_exact_pre
     let drain = fence.drain(&db, &a).await.unwrap();
     let executor = SpacePurgeExecutor {
         db: &db,
+        conn: &conn,
         blocks: &blocks,
         ledger: &ledger,
         sql: &sql,
@@ -234,6 +236,7 @@ async fn postgres_filesystem_executor_drains_defers_claims_and_resumes_exact_pre
     let drain = resumed_fence.drain(&db, &a).await.unwrap();
     let executor = SpacePurgeExecutor {
         db: &db,
+        conn: &conn,
         blocks: &blocks,
         ledger: &ledger,
         sql: &resumed_sql,

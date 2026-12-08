@@ -254,7 +254,20 @@ pub async fn set_renewals(
     let switch = tinycloud
         .set_renewals_paused(body.paused)
         .await
-        .map_err(|_| switch_unavailable())?;
+        .map_err(|error| {
+            match error {
+            tinycloud_core::renewal::RenewalStoreError::Db(db_error)
+                if tinycloud_core::db_pool::is_client_transaction_timeout(&db_error) =>
+            {
+                (
+                    Status::InternalServerError,
+                    "outcome_unknown: renewal switch may have committed; read state before retrying"
+                        .to_owned(),
+                )
+            }
+            _ => switch_unavailable(),
+        }
+        })?;
     // Fixed text per state: the log shipper keys warnings by message.
     if switch.paused {
         ::tracing::warn!(

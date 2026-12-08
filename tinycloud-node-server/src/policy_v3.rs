@@ -2316,53 +2316,69 @@ pub async fn register_policy(
         Some(lock) => Some(lock.lock().await),
         None => None,
     };
-    let txn = tinycloud_core::db::begin_write_transaction(&runtime.conn, None)
+    runtime
+        .conn
+        .bound_transaction(async {
+            let result = async {
+                let txn = tinycloud_core::db::begin_write_transaction(&runtime.conn, None)
+                    .await
+                    .map_err(db_error)?;
+                tinycloud_core::space_purge_records::operation(&txn)
+                    .await
+                    .map_err(db_error)?;
+                let roots = [
+                    (
+                        policy_root_cid.clone(),
+                        "policy-authority",
+                        request.policy_root.into_bytes(),
+                        policy_status,
+                    ),
+                    (
+                        enforcement_root_cid.clone(),
+                        "policy-enforcement",
+                        request.enforcement_root.into_bytes(),
+                        enforcement_status,
+                    ),
+                ];
+                let written = register_policy_writes_verified(
+                    &txn,
+                    tinycloud,
+                    &sequence_spaces,
+                    root_delegations,
+                    registration,
+                    &request.policy_cid,
+                    roots,
+                    &verified,
+                )
+                .await;
+                // The owner was shown above to hold decrypt on this exact key, so the
+                // registration records it; a full key limit refuses the registration.
+                let written = match written {
+                    Ok(()) => encryption
+                        .record_deterministic_key_in(&txn, &share_key)
+                        .await
+                        .map_err(share_key_error),
+                    Err(err) => Err(err),
+                };
+                match written {
+                    Ok(()) => {}
+                    Err(err) => {
+                        let _ = txn.rollback().await;
+                        return Err(err);
+                    }
+                }
+                Ok::<_, (Status, String)>(txn)
+            }
+            .await;
+            let txn = match result {
+                Ok(txn) => txn,
+                Err(err) => return Ok(Err(err)),
+            };
+            txn.commit().await?;
+            Ok(Ok(()))
+        })
         .await
-        .map_err(db_error)?;
-    tinycloud_core::space_purge_records::operation(&txn)
-        .await
-        .map_err(db_error)?;
-    let roots = [
-        (
-            policy_root_cid.clone(),
-            "policy-authority",
-            request.policy_root.into_bytes(),
-            policy_status,
-        ),
-        (
-            enforcement_root_cid.clone(),
-            "policy-enforcement",
-            request.enforcement_root.into_bytes(),
-            enforcement_status,
-        ),
-    ];
-    let written = register_policy_writes_verified(
-        &txn,
-        tinycloud,
-        &sequence_spaces,
-        root_delegations,
-        registration,
-        &request.policy_cid,
-        roots,
-        &verified,
-    )
-    .await;
-    // The owner was shown above to hold decrypt on this exact key, so the
-    // registration records it; a full key limit refuses the registration.
-    let written = match written {
-        Ok(()) => encryption
-            .record_deterministic_key_in(&txn, &share_key)
-            .await
-            .map_err(share_key_error),
-        Err(err) => Err(err),
-    };
-    match written {
-        Ok(()) => txn.commit().await.map_err(db_error)?,
-        Err(err) => {
-            let _ = txn.rollback().await;
-            return Err(err);
-        }
-    }
+        .map_err(commit_error)??;
     Ok(Json(RegisterResponse {
         policy_cid: request.policy_cid,
         policy_root_cid,
@@ -2959,133 +2975,152 @@ pub async fn mint(
         Some(lock) => Some(lock.lock().await),
         None => None,
     };
-    let txn = tinycloud_core::db::begin_write_transaction(&runtime.conn, None)
-        .await
-        .map_err(db_error)?;
-    tinycloud_core::space_purge_records::operation(&txn)
-        .await
-        .map_err(db_error)?;
-    tinycloud_core::kv_sync::lock_space_sequences(&txn, &sequence_spaces)
-        .await
-        .map_err(db_error)?;
-    if let Some(proof) = account_owner_proof.as_ref() {
-        validate_locked_account_owner(&txn, proof).await?;
-    }
-    let locked_challenge = policy_v3_challenge::Entity::find_by_id(request.challenge_id.clone())
-        .lock_exclusive()
-        .one(&txn)
-        .await
-        .map_err(db_error)?
-        .ok_or((Status::Unauthorized, "challenge-invalid".into()))?;
-    if locked_challenge.policy_cid != challenge.policy_cid
-        || locked_challenge.recipient_did != challenge.recipient_did
-        || locked_challenge.nonce_hash_hex != challenge.nonce_hash_hex
-        || locked_challenge.requested_capabilities != challenge.requested_capabilities
-        || locked_challenge.issued_at != challenge.issued_at
-        || locked_challenge.expires_at != challenge.expires_at
-        || locked_challenge.consumed_at.is_some()
-        || parse_time(&locked_challenge.expires_at).map_err(bad)? <= now
-        || hex::encode(Sha256::digest(request.nonce.as_bytes())) != locked_challenge.nonce_hash_hex
-    {
-        return Err((Status::Unauthorized, "challenge-invalid".into()));
-    }
-    let locked_registration =
-        policy_v3_registration::Entity::find_by_id(registration.policy_cid.clone())
-            .lock_exclusive()
-            .one(&txn)
-            .await
-            .map_err(db_error)?
-            .ok_or((Status::Conflict, "policy-registration-changed".into()))?;
-    validate_registration_projection(&locked_registration)?;
-    if locked_registration.policy_bytes != registration.policy_bytes
-        || locked_registration.policy_root_cid != registration.policy_root_cid
-        || locked_registration.enforcement_root_cid != registration.enforcement_root_cid
-        || locked_registration.attested_enforcer_binding_bytes
-            != registration.attested_enforcer_binding_bytes
-    {
-        return Err((Status::Conflict, "policy-registration-changed".into()));
-    }
-    for root_cid in [
-        &registration.policy_root_cid,
-        &registration.enforcement_root_cid,
-    ] {
-        let root = policy_v3_root::Entity::find_by_id(root_cid.clone())
-            .lock_exclusive()
-            .one(&txn)
-            .await
-            .map_err(db_error)?
-            .ok_or((Status::Forbidden, "policy-root-missing".into()))?;
-        // TC-2986: `authorize_roots` verified this CID's signature before
-        // BEGIN, and the CID binds the bytes; only the projection, time
-        // window and liveness are checked under the locks.
-        validate_verified_persisted_root(
-            &root,
-            root_cid,
-            &registration.policy_cid,
-            &runtime.node_did,
-        )
-        .map_err(|error| (Status::Forbidden, error.into()))?;
-        validate_root_liveness(&txn, &root, root_cid, &runtime.node_did, now, true)
-            .await
-            .map_err(authorization_failure)?;
-        if root.revoked_at.is_some()
-            || root.revocation_bytes.is_some()
-            || root
-                .status_fresh_until
-                .as_deref()
-                .and_then(|value| parse_time(value).ok())
-                .is_none_or(|fresh_until| fresh_until <= now)
-        {
-            return Err((Status::Conflict, "policy-root-state-changed".into()));
-        }
-        let locked = policy_v3_root::Entity::update_many()
-            .col_expr(
-                policy_v3_root::Column::AdmissionEpoch,
-                Expr::value(root.admission_epoch + 1),
-            )
-            .filter(policy_v3_root::Column::RootCid.eq(root_cid.clone()))
-            .filter(policy_v3_root::Column::AdmissionEpoch.eq(root.admission_epoch))
-            .filter(policy_v3_root::Column::StatusSequence.eq(root.status_sequence))
-            .filter(policy_v3_root::Column::RevokedAt.is_null())
-            .filter(policy_v3_root::Column::RevocationBytes.is_null())
-            .exec(&txn)
-            .await
-            .map_err(db_error)?;
-        if locked.rows_affected != 1 {
-            return Err((Status::Conflict, "policy-root-state-changed".into()));
-        }
-    }
-    // TC-2986: the claim, presentation and credential admission, the
-    // requested capabilities and the allow decision were evaluated before
-    // BEGIN, at this same `now`, from inputs shown equal under the locks
-    // above: the challenge's fields, the registration's policy bytes and
-    // root CIDs, and the roots those CIDs content-address. Their result
-    // cannot differ here, so they are not run again while holding the locks.
-    let reserved = policy_v3_challenge::Entity::update_many()
-        .col_expr(
-            policy_v3_challenge::Column::ConsumedAt,
-            Expr::value(format_time(now)),
-        )
-        .filter(policy_v3_challenge::Column::ChallengeId.eq(request.challenge_id.clone()))
-        .filter(policy_v3_challenge::Column::ConsumedAt.is_null())
-        .exec(&txn)
-        .await
-        .map_err(db_error)?;
-    if reserved.rows_affected != 1 {
-        return Err((Status::Unauthorized, "challenge-invalid".into()));
-    }
+    runtime
+        .conn
+        .bound_transaction(async {
+            let result = async {
+                let txn = tinycloud_core::db::begin_write_transaction(&runtime.conn, None)
+                    .await
+                    .map_err(db_error)?;
+                tinycloud_core::space_purge_records::operation(&txn)
+                    .await
+                    .map_err(db_error)?;
+                tinycloud_core::kv_sync::lock_space_sequences(&txn, &sequence_spaces)
+                    .await
+                    .map_err(db_error)?;
+                if let Some(proof) = account_owner_proof.as_ref() {
+                    validate_locked_account_owner(&txn, proof).await?;
+                }
+                let locked_challenge =
+                    policy_v3_challenge::Entity::find_by_id(request.challenge_id.clone())
+                        .lock_exclusive()
+                        .one(&txn)
+                        .await
+                        .map_err(db_error)?
+                        .ok_or((Status::Unauthorized, "challenge-invalid".into()))?;
+                if locked_challenge.policy_cid != challenge.policy_cid
+                    || locked_challenge.recipient_did != challenge.recipient_did
+                    || locked_challenge.nonce_hash_hex != challenge.nonce_hash_hex
+                    || locked_challenge.requested_capabilities != challenge.requested_capabilities
+                    || locked_challenge.issued_at != challenge.issued_at
+                    || locked_challenge.expires_at != challenge.expires_at
+                    || locked_challenge.consumed_at.is_some()
+                    || parse_time(&locked_challenge.expires_at).map_err(bad)? <= now
+                    || hex::encode(Sha256::digest(request.nonce.as_bytes()))
+                        != locked_challenge.nonce_hash_hex
+                {
+                    return Err((Status::Unauthorized, "challenge-invalid".into()));
+                }
+                let locked_registration =
+                    policy_v3_registration::Entity::find_by_id(registration.policy_cid.clone())
+                        .lock_exclusive()
+                        .one(&txn)
+                        .await
+                        .map_err(db_error)?
+                        .ok_or((Status::Conflict, "policy-registration-changed".into()))?;
+                validate_registration_projection(&locked_registration)?;
+                if locked_registration.policy_bytes != registration.policy_bytes
+                    || locked_registration.policy_root_cid != registration.policy_root_cid
+                    || locked_registration.enforcement_root_cid != registration.enforcement_root_cid
+                    || locked_registration.attested_enforcer_binding_bytes
+                        != registration.attested_enforcer_binding_bytes
+                {
+                    return Err((Status::Conflict, "policy-registration-changed".into()));
+                }
+                for root_cid in [
+                    &registration.policy_root_cid,
+                    &registration.enforcement_root_cid,
+                ] {
+                    let root = policy_v3_root::Entity::find_by_id(root_cid.clone())
+                        .lock_exclusive()
+                        .one(&txn)
+                        .await
+                        .map_err(db_error)?
+                        .ok_or((Status::Forbidden, "policy-root-missing".into()))?;
+                    // TC-2986: `authorize_roots` verified this CID's signature before
+                    // BEGIN, and the CID binds the bytes; only the projection, time
+                    // window and liveness are checked under the locks.
+                    validate_verified_persisted_root(
+                        &root,
+                        root_cid,
+                        &registration.policy_cid,
+                        &runtime.node_did,
+                    )
+                    .map_err(|error| (Status::Forbidden, error.into()))?;
+                    validate_root_liveness(&txn, &root, root_cid, &runtime.node_did, now, true)
+                        .await
+                        .map_err(authorization_failure)?;
+                    if root.revoked_at.is_some()
+                        || root.revocation_bytes.is_some()
+                        || root
+                            .status_fresh_until
+                            .as_deref()
+                            .and_then(|value| parse_time(value).ok())
+                            .is_none_or(|fresh_until| fresh_until <= now)
+                    {
+                        return Err((Status::Conflict, "policy-root-state-changed".into()));
+                    }
+                    let locked = policy_v3_root::Entity::update_many()
+                        .col_expr(
+                            policy_v3_root::Column::AdmissionEpoch,
+                            Expr::value(root.admission_epoch + 1),
+                        )
+                        .filter(policy_v3_root::Column::RootCid.eq(root_cid.clone()))
+                        .filter(policy_v3_root::Column::AdmissionEpoch.eq(root.admission_epoch))
+                        .filter(policy_v3_root::Column::StatusSequence.eq(root.status_sequence))
+                        .filter(policy_v3_root::Column::RevokedAt.is_null())
+                        .filter(policy_v3_root::Column::RevocationBytes.is_null())
+                        .exec(&txn)
+                        .await
+                        .map_err(db_error)?;
+                    if locked.rows_affected != 1 {
+                        return Err((Status::Conflict, "policy-root-state-changed".into()));
+                    }
+                }
+                // TC-2986: the claim, presentation and credential admission, the
+                // requested capabilities and the allow decision were evaluated before
+                // BEGIN, at this same `now`, from inputs shown equal under the locks
+                // above: the challenge's fields, the registration's policy bytes and
+                // root CIDs, and the roots those CIDs content-address. Their result
+                // cannot differ here, so they are not run again while holding the locks.
+                let reserved = policy_v3_challenge::Entity::update_many()
+                    .col_expr(
+                        policy_v3_challenge::Column::ConsumedAt,
+                        Expr::value(format_time(now)),
+                    )
+                    .filter(
+                        policy_v3_challenge::Column::ChallengeId.eq(request.challenge_id.clone()),
+                    )
+                    .filter(policy_v3_challenge::Column::ConsumedAt.is_null())
+                    .exec(&txn)
+                    .await
+                    .map_err(db_error)?;
+                if reserved.rows_affected != 1 {
+                    return Err((Status::Unauthorized, "challenge-invalid".into()));
+                }
 
-    session_model.insert(&txn).await.map_err(|_| {
-        (
-            Status::Conflict,
-            "claim-jti-or-session-already-consumed".into(),
-        )
-    })?;
-    tinycloud
-        .delegate_batch_in_transaction_verified(&txn, vec![event], &verified)
+                session_model.insert(&txn).await.map_err(|_| {
+                    (
+                        Status::Conflict,
+                        "claim-jti-or-session-already-consumed".into(),
+                    )
+                })?;
+                tinycloud
+                    .delegate_batch_in_transaction_verified(&txn, vec![event], &verified)
+                    .await
+                    .map_err(|error| (Status::Forbidden, error.to_string()))?;
+                Ok::<_, (Status, String)>(txn)
+            }
+            .await;
+            let txn = match result {
+                Ok(txn) => txn,
+                Err(err) => return Ok(Err(err)),
+            };
+            txn.commit().await?;
+            Ok(Ok(()))
+        })
         .await
-        .map_err(|error| (Status::Forbidden, error.to_string()))?;
-    txn.commit().await.map_err(db_error)?;
+        .map_err(commit_error)??;
     Ok(Json(MintResponse {
         session_cid,
         authorization: encoded,
@@ -3877,43 +3912,58 @@ pub async fn status(
         None,
         None,
     )?;
-    let txn = tinycloud_core::db::begin_write_transaction(&runtime.conn, None)
+    runtime
+        .conn
+        .bound_transaction(async {
+            let result = async {
+                let txn = tinycloud_core::db::begin_write_transaction(&runtime.conn, None)
+                    .await
+                    .map_err(db_error)?;
+                tinycloud_core::space_purge_records::operation(&txn)
+                    .await
+                    .map_err(db_error)?;
+                let updated = policy_v3_root::Entity::update_many()
+                    .col_expr(
+                        policy_v3_root::Column::StatusCheckpointBytes,
+                        Expr::value(checkpoint),
+                    )
+                    .col_expr(
+                        policy_v3_root::Column::PreviousCheckpointDigestHex,
+                        Expr::value(previous),
+                    )
+                    .col_expr(
+                        policy_v3_root::Column::StatusSequence,
+                        Expr::value(sequence),
+                    )
+                    .col_expr(
+                        policy_v3_root::Column::StatusCheckedAt,
+                        Expr::value(format_time(now)),
+                    )
+                    .col_expr(
+                        policy_v3_root::Column::StatusFreshUntil,
+                        Expr::value(format_time(root_expiry)),
+                    )
+                    .filter(policy_v3_root::Column::RootCid.eq(request.root_cid.clone()))
+                    .filter(policy_v3_root::Column::StatusSequence.eq(root.status_sequence))
+                    .filter(policy_v3_root::Column::RevokedAt.is_null())
+                    .exec(&txn)
+                    .await
+                    .map_err(db_error)?;
+                if updated.rows_affected != 1 {
+                    return Err((Status::Conflict, "status-concurrent-update".into()));
+                }
+                Ok::<_, (Status, String)>(txn)
+            }
+            .await;
+            let txn = match result {
+                Ok(txn) => txn,
+                Err(err) => return Ok(Err(err)),
+            };
+            txn.commit().await?;
+            Ok(Ok(()))
+        })
         .await
-        .map_err(db_error)?;
-    tinycloud_core::space_purge_records::operation(&txn)
-        .await
-        .map_err(db_error)?;
-    let updated = policy_v3_root::Entity::update_many()
-        .col_expr(
-            policy_v3_root::Column::StatusCheckpointBytes,
-            Expr::value(checkpoint),
-        )
-        .col_expr(
-            policy_v3_root::Column::PreviousCheckpointDigestHex,
-            Expr::value(previous),
-        )
-        .col_expr(
-            policy_v3_root::Column::StatusSequence,
-            Expr::value(sequence),
-        )
-        .col_expr(
-            policy_v3_root::Column::StatusCheckedAt,
-            Expr::value(format_time(now)),
-        )
-        .col_expr(
-            policy_v3_root::Column::StatusFreshUntil,
-            Expr::value(format_time(root_expiry)),
-        )
-        .filter(policy_v3_root::Column::RootCid.eq(request.root_cid.clone()))
-        .filter(policy_v3_root::Column::StatusSequence.eq(root.status_sequence))
-        .filter(policy_v3_root::Column::RevokedAt.is_null())
-        .exec(&txn)
-        .await
-        .map_err(db_error)?;
-    if updated.rows_affected != 1 {
-        return Err((Status::Conflict, "status-concurrent-update".into()));
-    }
-    txn.commit().await.map_err(db_error)?;
+        .map_err(commit_error)??;
     Ok(Json(StatusResponse {
         root_cid: request.root_cid,
         sequence,
@@ -4052,54 +4102,69 @@ pub async fn revoke_root(
         Some(format_time(revoked_at)),
         Some(revocation_digest),
     )?;
-    let txn = tinycloud_core::db::begin_write_transaction(&runtime.conn, None)
+    runtime
+        .conn
+        .bound_transaction(async {
+            let result = async {
+                let txn = tinycloud_core::db::begin_write_transaction(&runtime.conn, None)
+                    .await
+                    .map_err(db_error)?;
+                tinycloud_core::space_purge_records::operation(&txn)
+                    .await
+                    .map_err(db_error)?;
+                let updated = policy_v3_root::Entity::update_many()
+                    .col_expr(
+                        policy_v3_root::Column::StatusCheckpointBytes,
+                        Expr::value(checkpoint),
+                    )
+                    .col_expr(
+                        policy_v3_root::Column::PreviousCheckpointDigestHex,
+                        Expr::value(previous),
+                    )
+                    .col_expr(
+                        policy_v3_root::Column::StatusSequence,
+                        Expr::value(sequence),
+                    )
+                    .col_expr(
+                        policy_v3_root::Column::StatusCheckedAt,
+                        Expr::value(format_time(OffsetDateTime::now_utc())),
+                    )
+                    .col_expr(
+                        policy_v3_root::Column::StatusFreshUntil,
+                        Expr::value(format_time(root_expiry)),
+                    )
+                    .col_expr(
+                        policy_v3_root::Column::RevokedAt,
+                        Expr::value(format_time(revoked_at)),
+                    )
+                    .col_expr(
+                        policy_v3_root::Column::RevocationBytes,
+                        Expr::value(revocation_bytes),
+                    )
+                    .filter(policy_v3_root::Column::RootCid.eq(root_cid.clone()))
+                    .filter(policy_v3_root::Column::StatusSequence.eq(root.status_sequence))
+                    .filter(policy_v3_root::Column::RevokedAt.is_null())
+                    .exec(&txn)
+                    .await
+                    .map_err(db_error)?;
+                if updated.rows_affected != 1 {
+                    return Err((Status::Conflict, "root-revocation-concurrent".into()));
+                }
+                tinycloud_core::space_purge_records::request_all(&txn)
+                    .await
+                    .map_err(db_error)?;
+                Ok::<_, (Status, String)>(txn)
+            }
+            .await;
+            let txn = match result {
+                Ok(txn) => txn,
+                Err(err) => return Ok(Err(err)),
+            };
+            txn.commit().await?;
+            Ok(Ok(()))
+        })
         .await
-        .map_err(db_error)?;
-    tinycloud_core::space_purge_records::operation(&txn)
-        .await
-        .map_err(db_error)?;
-    let updated = policy_v3_root::Entity::update_many()
-        .col_expr(
-            policy_v3_root::Column::StatusCheckpointBytes,
-            Expr::value(checkpoint),
-        )
-        .col_expr(
-            policy_v3_root::Column::PreviousCheckpointDigestHex,
-            Expr::value(previous),
-        )
-        .col_expr(
-            policy_v3_root::Column::StatusSequence,
-            Expr::value(sequence),
-        )
-        .col_expr(
-            policy_v3_root::Column::StatusCheckedAt,
-            Expr::value(format_time(OffsetDateTime::now_utc())),
-        )
-        .col_expr(
-            policy_v3_root::Column::StatusFreshUntil,
-            Expr::value(format_time(root_expiry)),
-        )
-        .col_expr(
-            policy_v3_root::Column::RevokedAt,
-            Expr::value(format_time(revoked_at)),
-        )
-        .col_expr(
-            policy_v3_root::Column::RevocationBytes,
-            Expr::value(revocation_bytes),
-        )
-        .filter(policy_v3_root::Column::RootCid.eq(root_cid.clone()))
-        .filter(policy_v3_root::Column::StatusSequence.eq(root.status_sequence))
-        .filter(policy_v3_root::Column::RevokedAt.is_null())
-        .exec(&txn)
-        .await
-        .map_err(db_error)?;
-    if updated.rows_affected != 1 {
-        return Err((Status::Conflict, "root-revocation-concurrent".into()));
-    }
-    tinycloud_core::space_purge_records::request_all(&txn)
-        .await
-        .map_err(db_error)?;
-    txn.commit().await.map_err(db_error)?;
+        .map_err(commit_error)??;
     Ok(Json(crate::routes::RevokeResponse {
         revoked: true,
         cid: root_cid,
@@ -7028,6 +7093,9 @@ fn bad(error: impl std::fmt::Display) -> (Status, String) {
 }
 fn db_error(error: impl std::fmt::Display) -> (Status, String) {
     (Status::ServiceUnavailable, error.to_string())
+}
+fn commit_error(error: tinycloud_core::sea_orm::DbErr) -> (Status, String) {
+    (Status::InternalServerError, error.to_string())
 }
 
 #[cfg(test)]

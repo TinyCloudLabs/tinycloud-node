@@ -345,8 +345,10 @@ async fn postgres_owner_http_retirement_and_purge_physically_remove_only_the_tar
     let accepted = response.into_json::<PurgeResponse>().await.unwrap();
     assert_eq!(accepted.state, "purging");
     let drain = fence.drain(&db, &target).await.unwrap();
+    let conn = tinycloud_core::RecoveringConnection::new(db.clone());
     let executor = SpacePurgeExecutor {
         db: &db,
+        conn: &conn,
         blocks: &blocks,
         ledger: &purge_ledger,
         sql: &sql,
@@ -640,8 +642,10 @@ async fn postgres_retired_owner_purge_of_lowercase_address_space_deletes_owner_n
             .unwrap()
     );
     let drain = fence.drain(&db, &target).await.unwrap();
+    let conn = tinycloud_core::RecoveringConnection::new(db.clone());
     let executor = SpacePurgeExecutor {
         db: &db,
+        conn: &conn,
         blocks: &blocks,
         ledger: &purge_ledger,
         sql: &sql,
