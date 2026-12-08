@@ -15,7 +15,9 @@ use sea_orm::{
 
 #[cfg(test)]
 use crate::db_pool::CLIENT_STATEMENT_TIMEOUT;
-use crate::db_pool::{is_client_statement_timeout, is_connection_error};
+use crate::db_pool::{
+    is_client_statement_timeout, is_client_transaction_timeout, is_connection_error,
+};
 
 /// Which service the failed request belongs to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -240,7 +242,7 @@ impl ErrorCode {
 /// A fixed class of a database failure, from the error's variant and, for a
 /// server error, its SQLSTATE. Never any text of the error.
 pub fn failure_kind(error: &DbErr) -> &'static str {
-    if is_client_statement_timeout(error) {
+    if is_client_statement_timeout(error) || is_client_transaction_timeout(error) {
         return "statement_timeout";
     }
     match error {

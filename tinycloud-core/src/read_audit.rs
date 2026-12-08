@@ -699,9 +699,12 @@ async fn persist_batch(conn: &RecoveringConnection, batch: &[Command]) -> Result
             return result.map(|_| ());
         }
     }
-    let tx = conn.begin().await?;
-    persist_inserts(&tx, inserts).await?;
-    conn.commit_transaction(tx).await
+    conn.bound_transaction(async {
+        let tx = conn.begin().await?;
+        persist_inserts(&tx, inserts).await?;
+        conn.commit_transaction(tx).await
+    })
+    .await
 }
 
 /// PostgreSQL commits the batch's INSERTs as one statement instead of

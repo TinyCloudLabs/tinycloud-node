@@ -2583,6 +2583,7 @@ pub async fn policy_challenge(
         .await
         .map_err(|state_error| match state_error {
             StateError::Storage => error(Status::ServiceUnavailable, "capability_unavailable"),
+            StateError::OutcomeUnknown => error(Status::InternalServerError, "outcome_unknown"),
             StateError::Invalid => error(Status::BadRequest, "invalid_content_source"),
             StateError::BodyTooLarge => error(Status::PayloadTooLarge, "invalid_content_source"),
             StateError::QuotaExceeded => error(Status::TooManyRequests, "rate_limited"),

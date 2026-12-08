@@ -558,16 +558,21 @@ INSERT INTO database_artifact(service,space,name,checkpoint_part_id,revision,con
 SELECT $1,$2,$3,$4,$5,$6,$6,$7,$7,''::bytea,'storage.database','checkpoint-parts-v1',$8,$8,0,1
 FROM ready ON CONFLICT DO NOTHING"#
         };
-        let scope = self.marked_write_scope(space).await?;
-        if scope.execute(statement(sql, values)).await?.rows_affected() != 1 {
-            return Err(DatabaseArtifactError::StaleLineage);
-        }
-        // Either publish replaces the stored WAL, so the old WAL's marks go. A checkpoint
-        // truncates the WAL; a chunked WAL part is cumulative and writes no mark of its own,
-        // so shadow reads of a chunked database use the whole-WAL `wal-cum-v1` format
-        // (safe, but uploads the whole WAL each time).
-        drop_wal_marks(&scope, service, space, name).await?;
-        scope.commit().await?;
+        self.conn
+            .bound_transaction(async {
+                let scope = self.marked_write_scope(space).await?;
+                if scope.execute(statement(sql, values)).await?.rows_affected() != 1 {
+                    return Err(DatabaseArtifactError::StaleLineage);
+                }
+                // Either publish replaces the stored WAL, so the old WAL's marks go. A checkpoint
+                // truncates the WAL; a chunked WAL part is cumulative and writes no mark of its own,
+                // so shadow reads of a chunked database use the whole-WAL `wal-cum-v1` format
+                // (safe, but uploads the whole WAL each time).
+                drop_wal_marks(&scope, service, space, name).await?;
+                scope.commit().await?;
+                Ok::<(), DatabaseArtifactError>(())
+            })
+            .await?;
         cleanup.armed = false;
         // Reclamation is outside the publish statement. If this pass cannot
         // finish, the periodic collector keeps the bytes charged until freed.

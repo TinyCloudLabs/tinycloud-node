@@ -474,28 +474,34 @@ impl EncryptionService {
             None
         };
 
-        let tx = begin_write_transaction(&self.db, None).await?;
-        // Every outcome ends the transaction here, so the locks it holds are
-        // released before this call returns.
-        let result = match self
-            .create_network_in(&tx, &network_id, &req, generated, kem)
-            .await
-        {
-            Ok(descriptor) => {
-                tx.commit().await?;
-                Ok(descriptor)
-            }
-            Err(err) => {
-                let _ = tx.rollback().await;
-                match err {
-                    EncryptionServiceError::Db(ref db_err)
-                        if is_supported_unique_violation(db_err) =>
-                    {
-                        self.settle_create_conflict(&network_id, err).await
+        let result = self
+            .db
+            .bound_transaction(async {
+                let tx = begin_write_transaction(&self.db, None).await?;
+                // End every outcome before releasing the SQLite writer lock.
+                match self
+                    .create_network_in(&tx, &network_id, &req, generated, kem)
+                    .await
+                {
+                    Ok(descriptor) => {
+                        tx.commit().await?;
+                        Ok(descriptor)
                     }
-                    other => Err(other),
+                    Err(err) => {
+                        let _ = tx.rollback().await;
+                        Err(err)
+                    }
                 }
+            })
+            .await;
+        let result = match result {
+            Err(err)
+                if matches!(&err, EncryptionServiceError::Db(db_err)
+                if is_supported_unique_violation(db_err)) =>
+            {
+                self.settle_create_conflict(&network_id, err).await
             }
+            other => other,
         };
         if absent_at_start && matches!(result, Err(EncryptionServiceError::NetworkAlreadyExists)) {
             self.record_losing_ceremony(&network_id, started_at).await;

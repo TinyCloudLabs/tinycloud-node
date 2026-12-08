@@ -149,8 +149,12 @@ impl From<super::RenewalStoreError> for ControlError {
     }
 }
 impl From<sea_orm::DbErr> for ControlError {
-    fn from(_: sea_orm::DbErr) -> Self {
-        Self("renewal_state_unavailable")
+    fn from(error: sea_orm::DbErr) -> Self {
+        if crate::db_pool::is_client_transaction_timeout(&error) {
+            Self("outcome_unknown")
+        } else {
+            Self("renewal_state_unavailable")
+        }
     }
 }
 

@@ -58,7 +58,8 @@ use tinycloud_core::database_artifacts::{
     MemorySink, SeaOrmDatabaseArtifactRepository,
 };
 use tinycloud_core::db_pool::{
-    is_transient_error, track_writes, transient_error_class, StatementTimeoutMode,
+    classify_failure, is_client_transaction_timeout, is_transient_error, track_writes,
+    transient_error_class, StatementTimeoutMode, TransientFailure,
 };
 use tinycloud_core::sea_orm::{
     ConnectOptions, ConnectionTrait, Database, DatabaseConnection, DbBackend, Statement,
@@ -1499,4 +1500,56 @@ async fn mid_hydration_blackhole_with(
     drop(blackhole);
     schema.drop().await;
     (elapsed, cut)
+}
+
+/// A lost COMMIT acknowledgement is an error with an unknown outcome, never
+/// a successful write or an automatically replayable transaction.
+#[tokio::test]
+async fn postgres_whole_transaction_deadline_at_commit_reports_unknown_outcome() {
+    let Some(url) =
+        postgres_url("postgres_whole_transaction_deadline_at_commit_reports_unknown_outcome")
+    else {
+        return;
+    };
+    let schema = Schema::new(&url, "txcommitbound").await;
+    schema
+        .exec(&format!(
+            "CREATE TABLE {}.slow_commit_row (id bigint PRIMARY KEY); \
+             CREATE FUNCTION {}.slow_commit() RETURNS trigger LANGUAGE plpgsql AS \
+             $$ BEGIN PERFORM pg_sleep(0.4); RETURN NEW; END $$; \
+             CREATE CONSTRAINT TRIGGER slow_commit AFTER INSERT ON {}.slow_commit_row \
+             DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION {}.slow_commit();",
+            schema.name, schema.name, schema.name, schema.name
+        ))
+        .await;
+    let conn = pool(schema.url(&url, None), |config| {
+        config.database.max_connections = 1;
+        config.database.statement_timeout_mode = StatementTimeoutMode::Off;
+        config.database.client_transaction_timeout_ms = 150;
+    })
+    .await;
+    let began = Instant::now();
+    let error = conn
+        .bound_transaction(async {
+            let tx = conn.begin().await?;
+            tx.execute_unprepared("INSERT INTO slow_commit_row (id) VALUES (1)")
+                .await?;
+            tx.commit().await
+        })
+        .await
+        .unwrap_err();
+    assert!(is_client_transaction_timeout(&error), "{error:?}");
+    assert!(began.elapsed() < Duration::from_millis(450));
+    assert_eq!(
+        tinycloud_core::failure_diagnostic::failure_kind(&error),
+        "statement_timeout"
+    );
+    assert_eq!(
+        classify_failure(&error, false),
+        Some(TransientFailure::OutcomeUnknown)
+    );
+    // Whether the insert committed is deliberately not asserted: the server
+    // may finish COMMIT after the client's timeout.
+    conn.sea_orm_connection().clone().close().await.unwrap();
+    schema.drop().await;
 }

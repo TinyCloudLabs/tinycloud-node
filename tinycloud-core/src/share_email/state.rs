@@ -35,6 +35,8 @@ pub const SHARE_QUOTA: i64 = 60;
 pub enum StateError {
     #[error("share-email state unavailable")]
     Storage,
+    #[error("share-email transaction outcome unknown")]
+    OutcomeUnknown,
     #[error("share-email request denied")]
     Invalid,
     #[error("share-email request body exceeds limit")]
@@ -48,8 +50,12 @@ pub enum StateError {
 }
 
 impl From<DbErr> for StateError {
-    fn from(_: DbErr) -> Self {
-        Self::Storage
+    fn from(error: DbErr) -> Self {
+        if crate::db_pool::is_client_transaction_timeout(&error) {
+            Self::OutcomeUnknown
+        } else {
+            Self::Storage
+        }
     }
 }
 
@@ -94,28 +100,32 @@ impl ProtocolStateRepository {
             // for a replayed JTI.
             consumed_at: Set(Some(timestamp(now)?)),
         };
-        let tx = self.conn.begin().await?;
-        match reserve_invitation_authorization_in(
-            &tx,
-            receipt,
-            &jti,
-            model,
-            &binding_json,
-            authorization_digest,
-            now,
-        )
-        .await
-        {
-            Ok(()) => {
-                tx.commit().await?;
-                Ok(())
-            }
-            Err(err) => {
-                // Every refusal ends the transaction here; the original error is returned.
-                let _ = tx.rollback().await;
-                Err(err)
-            }
-        }
+        self.conn
+            .bound_transaction(async {
+                let tx = self.conn.begin().await?;
+                match reserve_invitation_authorization_in(
+                    &tx,
+                    receipt,
+                    &jti,
+                    model,
+                    &binding_json,
+                    authorization_digest,
+                    now,
+                )
+                .await
+                {
+                    Ok(()) => {
+                        tx.commit().await?;
+                        Ok(())
+                    }
+                    Err(err) => {
+                        // Every refusal ends the transaction here; the original error is returned.
+                        let _ = tx.rollback().await;
+                        Err(err)
+                    }
+                }
+            })
+            .await
     }
 
     /// Consume the addressed-authoring JTI in the same durable replay table
@@ -140,22 +150,26 @@ impl ProtocolStateRepository {
             expires_at: Set(timestamp(expires_at)?),
             consumed_at: Set(Some(timestamp(issued_at)?)),
         };
-        let tx = self.conn.begin().await?;
-        let result = share_invitation_authorization_jti::Entity::insert(model)
-            .exec(&tx)
+        self.conn
+            .bound_transaction(async {
+                let tx = self.conn.begin().await?;
+                let result = share_invitation_authorization_jti::Entity::insert(model)
+                    .exec(&tx)
+                    .await
+                    .map(|_| ())
+                    .map_err(|_| StateError::Replay);
+                match result {
+                    Ok(()) => {
+                        tx.commit().await?;
+                        Ok(())
+                    }
+                    Err(error) => {
+                        tx.rollback().await?;
+                        Err(error)
+                    }
+                }
+            })
             .await
-            .map(|_| ())
-            .map_err(|_| StateError::Replay);
-        match result {
-            Ok(()) => {
-                tx.commit().await?;
-                Ok(())
-            }
-            Err(error) => {
-                tx.rollback().await?;
-                Err(error)
-            }
-        }
     }
 
     pub async fn create_anonymous_challenge(
@@ -169,58 +183,62 @@ impl ProtocolStateRepository {
         if request.expires_at <= now || request.expires_at > now + CHALLENGE_TTL {
             return Err(StateError::Invalid);
         }
-        let tx = self.conn.begin().await?;
-        let challenge_id = request.challenge_id.clone();
-        let existed = share_anonymous_challenge::Entity::find_by_id(&challenge_id)
-            .one(&tx)
-            .await?
-            .is_some();
-        share_anonymous_challenge::Entity::insert(share_anonymous_challenge::ActiveModel {
-            challenge_id: Set(challenge_id.clone()),
-            request_digest: Set(request.request_digest.clone()),
-            binding_json: Set(request.binding_json.clone()),
-            origin_digest: Set(request.origin_digest.clone()),
-            ip_digest: Set(request.ip_digest.clone()),
-            share_digest: Set(request.share_digest.clone()),
-            nonce_hash: Set(request.nonce_hash.clone()),
-            issued_at: Set(timestamp(request.issued_at)?),
-            expires_at: Set(timestamp(request.expires_at)?),
-            consumed_at: Set(None),
-        })
-        .on_conflict(
-            OnConflict::column(share_anonymous_challenge::Column::ChallengeId)
-                .do_nothing()
-                .to_owned(),
-        )
-        .exec(&tx)
-        .await?;
-        if existed {
-            let existing = share_anonymous_challenge::Entity::find_by_id(&challenge_id)
-                .one(&tx)
-                .await?
-                .ok_or(StateError::Storage)?;
-            if existing.request_digest != request.request_digest
-                || existing.binding_json != request.binding_json
-            {
-                return Err(StateError::Replay);
-            }
-            tx.commit().await?;
-            return Ok(());
-        }
-        let existing = share_anonymous_challenge::Entity::find_by_id(&challenge_id)
-            .one(&tx)
-            .await?
-            .ok_or(StateError::Storage)?;
-        if existing.request_digest != request.request_digest
-            || existing.binding_json != request.binding_json
-        {
-            return Err(StateError::Replay);
-        }
-        for quota in request.quotas() {
-            increment_quota(&tx, quota, now).await?;
-        }
-        tx.commit().await?;
-        Ok(())
+        self.conn
+            .bound_transaction(async {
+                let tx = self.conn.begin().await?;
+                let challenge_id = request.challenge_id.clone();
+                let existed = share_anonymous_challenge::Entity::find_by_id(&challenge_id)
+                    .one(&tx)
+                    .await?
+                    .is_some();
+                share_anonymous_challenge::Entity::insert(share_anonymous_challenge::ActiveModel {
+                    challenge_id: Set(challenge_id.clone()),
+                    request_digest: Set(request.request_digest.clone()),
+                    binding_json: Set(request.binding_json.clone()),
+                    origin_digest: Set(request.origin_digest.clone()),
+                    ip_digest: Set(request.ip_digest.clone()),
+                    share_digest: Set(request.share_digest.clone()),
+                    nonce_hash: Set(request.nonce_hash.clone()),
+                    issued_at: Set(timestamp(request.issued_at)?),
+                    expires_at: Set(timestamp(request.expires_at)?),
+                    consumed_at: Set(None),
+                })
+                .on_conflict(
+                    OnConflict::column(share_anonymous_challenge::Column::ChallengeId)
+                        .do_nothing()
+                        .to_owned(),
+                )
+                .exec(&tx)
+                .await?;
+                if existed {
+                    let existing = share_anonymous_challenge::Entity::find_by_id(&challenge_id)
+                        .one(&tx)
+                        .await?
+                        .ok_or(StateError::Storage)?;
+                    if existing.request_digest != request.request_digest
+                        || existing.binding_json != request.binding_json
+                    {
+                        return Err(StateError::Replay);
+                    }
+                    tx.commit().await?;
+                    return Ok(());
+                }
+                let existing = share_anonymous_challenge::Entity::find_by_id(&challenge_id)
+                    .one(&tx)
+                    .await?
+                    .ok_or(StateError::Storage)?;
+                if existing.request_digest != request.request_digest
+                    || existing.binding_json != request.binding_json
+                {
+                    return Err(StateError::Replay);
+                }
+                for quota in request.quotas() {
+                    increment_quota(&tx, quota, now).await?;
+                }
+                tx.commit().await?;
+                Ok(())
+            })
+            .await
     }
 
     pub async fn consume_anonymous_challenge(
@@ -251,33 +269,37 @@ impl ProtocolStateRepository {
         nonce_hash: Option<&str>,
         now: OffsetDateTime,
     ) -> Result<(), StateError> {
-        let tx = self.conn.begin().await?;
-        let row = share_anonymous_challenge::Entity::find_by_id(challenge_id)
-            .one(&tx)
-            .await?
-            .ok_or(StateError::Replay)?;
-        if row.request_digest != request_digest
-            || row.binding_json != *binding_json
-            || nonce_hash.is_some_and(|expected| row.nonce_hash != expected)
-            || row.consumed_at.is_some()
-            || parse_timestamp(&row.expires_at)? <= now
-        {
-            return Err(StateError::Replay);
-        }
-        let changed = share_anonymous_challenge::Entity::update_many()
-            .col_expr(
-                share_anonymous_challenge::Column::ConsumedAt,
-                Expr::value(timestamp(now)?),
-            )
-            .filter(share_anonymous_challenge::Column::ChallengeId.eq(challenge_id))
-            .filter(share_anonymous_challenge::Column::ConsumedAt.is_null())
-            .exec(&tx)
-            .await?;
-        if changed.rows_affected != 1 {
-            return Err(StateError::Replay);
-        }
-        tx.commit().await?;
-        Ok(())
+        self.conn
+            .bound_transaction(async {
+                let tx = self.conn.begin().await?;
+                let row = share_anonymous_challenge::Entity::find_by_id(challenge_id)
+                    .one(&tx)
+                    .await?
+                    .ok_or(StateError::Replay)?;
+                if row.request_digest != request_digest
+                    || row.binding_json != *binding_json
+                    || nonce_hash.is_some_and(|expected| row.nonce_hash != expected)
+                    || row.consumed_at.is_some()
+                    || parse_timestamp(&row.expires_at)? <= now
+                {
+                    return Err(StateError::Replay);
+                }
+                let changed = share_anonymous_challenge::Entity::update_many()
+                    .col_expr(
+                        share_anonymous_challenge::Column::ConsumedAt,
+                        Expr::value(timestamp(now)?),
+                    )
+                    .filter(share_anonymous_challenge::Column::ChallengeId.eq(challenge_id))
+                    .filter(share_anonymous_challenge::Column::ConsumedAt.is_null())
+                    .exec(&tx)
+                    .await?;
+                if changed.rows_affected != 1 {
+                    return Err(StateError::Replay);
+                }
+                tx.commit().await?;
+                Ok(())
+            })
+            .await
     }
 
     /// Persists the opaque handle and the privacy-safe audit event in one
@@ -289,10 +311,14 @@ impl ProtocolStateRepository {
         audit: AuditEvent,
         now: OffsetDateTime,
     ) -> Result<SessionHandleMapping, StateError> {
-        let tx = self.conn.begin().await?;
-        let result = Self::commit_session_body(&tx, session, audit, now).await?;
-        tx.commit().await?;
-        Ok(result)
+        self.conn
+            .bound_transaction(async {
+                let tx = self.conn.begin().await?;
+                let result = Self::commit_session_body(&tx, session, audit, now).await?;
+                tx.commit().await?;
+                Ok(result)
+            })
+            .await
     }
 
     /// Transaction-scoped variant of [`Self::commit_session`] for callers
@@ -458,10 +484,14 @@ impl ProtocolStateRepository {
         read: HolderReadJti,
         now: OffsetDateTime,
     ) -> Result<(), StateError> {
-        let tx = self.conn.begin().await?;
-        Self::consume_holder_read_jti_body(&tx, read, now).await?;
-        tx.commit().await?;
-        Ok(())
+        self.conn
+            .bound_transaction(async {
+                let tx = self.conn.begin().await?;
+                Self::consume_holder_read_jti_body(&tx, read, now).await?;
+                tx.commit().await?;
+                Ok(())
+            })
+            .await
     }
 
     /// Transaction-scoped variant of [`Self::consume_holder_read_jti`] for
@@ -513,30 +543,34 @@ impl ProtocolStateRepository {
     }
 
     pub async fn cleanup(&self, now: OffsetDateTime) -> Result<(), StateError> {
-        let tx = self.conn.begin().await?;
-        let now = timestamp(now)?;
-        share_invitation_authorization_jti::Entity::delete_many()
-            .filter(share_invitation_authorization_jti::Column::ExpiresAt.lt(&now))
-            .exec(&tx)
-            .await?;
-        share_anonymous_challenge::Entity::delete_many()
-            .filter(share_anonymous_challenge::Column::ExpiresAt.lt(&now))
-            .exec(&tx)
-            .await?;
-        share_holder_read_jti::Entity::delete_many()
-            .filter(share_holder_read_jti::Column::ExpiresAt.lt(&now))
-            .exec(&tx)
-            .await?;
-        share_session_handle::Entity::delete_many()
-            .filter(share_session_handle::Column::ExpiresAt.lt(&now))
-            .exec(&tx)
-            .await?;
-        share_email_quota::Entity::delete_many()
-            .filter(share_email_quota::Column::ExpiresAt.lt(&now))
-            .exec(&tx)
-            .await?;
-        tx.commit().await?;
-        Ok(())
+        self.conn
+            .bound_transaction(async {
+                let tx = self.conn.begin().await?;
+                let now = timestamp(now)?;
+                share_invitation_authorization_jti::Entity::delete_many()
+                    .filter(share_invitation_authorization_jti::Column::ExpiresAt.lt(&now))
+                    .exec(&tx)
+                    .await?;
+                share_anonymous_challenge::Entity::delete_many()
+                    .filter(share_anonymous_challenge::Column::ExpiresAt.lt(&now))
+                    .exec(&tx)
+                    .await?;
+                share_holder_read_jti::Entity::delete_many()
+                    .filter(share_holder_read_jti::Column::ExpiresAt.lt(&now))
+                    .exec(&tx)
+                    .await?;
+                share_session_handle::Entity::delete_many()
+                    .filter(share_session_handle::Column::ExpiresAt.lt(&now))
+                    .exec(&tx)
+                    .await?;
+                share_email_quota::Entity::delete_many()
+                    .filter(share_email_quota::Column::ExpiresAt.lt(&now))
+                    .exec(&tx)
+                    .await?;
+                tx.commit().await?;
+                Ok(())
+            })
+            .await
     }
 }
 
