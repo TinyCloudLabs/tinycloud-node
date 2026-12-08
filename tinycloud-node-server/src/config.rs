@@ -2465,11 +2465,11 @@ fn default_database_statement_timeout_ms() -> u64 {
 }
 
 fn default_database_client_statement_timeout_ms() -> u64 {
-    25_000
+    20_000
 }
 
 fn default_database_read_audit_statement_timeout_ms() -> u64 {
-    5_000
+    4_000
 }
 
 fn default_database_idle_in_transaction_timeout_ms() -> u64 {
