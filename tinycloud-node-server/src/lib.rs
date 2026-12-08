@@ -535,6 +535,8 @@ pub fn postgres_connections_opened() -> u64 {
 ///   so a connection the network drops silently fails within tens of
 ///   seconds instead of hanging for up to ~15 min. A connect whose options
 ///   cannot be set fails;
+/// - a PostgreSQL driver client deadline for each statement, including
+///   statements and `COMMIT` inside an opaque SeaORM transaction; and
 /// - in [`tinycloud_core::db_pool::StatementTimeoutMode::Session`], `SET statement_timeout`, so a
 ///   statement stuck on a live connection fails server-side. Migrations
 ///   lift it for their own transaction ([`tinycloud_core::db::migrate`]).
@@ -617,6 +619,8 @@ async fn postgres_pool_with_recovery_named(
     } else {
         0
     };
+    let driver_timeout = (client_statement_timeout_ms != 0)
+        .then(|| Duration::from_millis(client_statement_timeout_ms));
     let pool = recovery
         .install(
             connect_opts
@@ -634,6 +638,11 @@ async fn postgres_pool_with_recovery_named(
                 {
                     conn.execute(statement.as_str()).await?;
                 }
+                conn.set_client_statement_timeout(
+                    driver_timeout,
+                    pool_name,
+                    tinycloud_core::db_pool::observe_driver_client_timeout,
+                );
                 Ok(())
             })
         })

@@ -2375,12 +2375,15 @@ pub struct DatabaseConfig {
     /// Zero disables it.
     #[serde(default = "default_database_statement_timeout_ms")]
     pub statement_timeout_ms: u64,
-    /// Client-side bound on pooled capability-database statements and `BEGIN`,
-    /// in milliseconds; explicit transaction statements bypass the wrapper.
-    /// Zero disables it; this also applies to SQLite and MySQL.
+    /// Client-side bound on each pooled capability-database statement and
+    /// `BEGIN`, in milliseconds. On PostgreSQL the driver also bounds direct
+    /// SeaORM transaction statements and `COMMIT` (an uncertain commit is
+    /// never replayed). SQLite and MySQL direct transaction statements
+    /// bypass the pooled wrapper. Zero disables the client bound.
     #[serde(default = "default_database_client_statement_timeout_ms")]
     pub client_statement_timeout_ms: u64,
-    /// Client-side bound on a read-audit batch statement. Zero disables it.
+    /// Client-side bound on each reserved read-audit pool statement. Zero
+    /// disables it.
     #[serde(default = "default_database_read_audit_statement_timeout_ms")]
     pub read_audit_statement_timeout_ms: u64,
     /// PostgreSQL `idle_in_transaction_session_timeout`, in milliseconds, set

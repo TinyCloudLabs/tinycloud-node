@@ -58,8 +58,11 @@ use tinycloud_core::database_artifacts::{
     MemorySink, SeaOrmDatabaseArtifactRepository,
 };
 use tinycloud_core::db_pool::{
+    classify_failure, is_client_commit_timeout, is_client_statement_timeout, is_connection_error,
     is_transient_error, track_writes, transient_error_class, StatementTimeoutMode,
+    TransientFailure,
 };
+use tinycloud_core::db_retry::Replay;
 use tinycloud_core::sea_orm::{
     ConnectOptions, ConnectionTrait, Database, DatabaseConnection, DbBackend, Statement,
     TransactionTrait,
@@ -248,6 +251,15 @@ fn upstream_addr(url: &str) -> SocketAddr {
 
 fn statement(sql: &str) -> Statement {
     Statement::from_string(DbBackend::Postgres, sql)
+}
+
+async fn backend_pid(conn: &RecoveringConnection) -> i32 {
+    conn.query_one(statement("SELECT pg_backend_pid()"))
+        .await
+        .unwrap()
+        .unwrap()
+        .try_get_by_index(0)
+        .unwrap()
 }
 
 async fn show_statement_timeout<C: ConnectionTrait>(conn: &C) -> String {
@@ -1499,4 +1511,192 @@ async fn mid_hydration_blackhole_with(
     drop(blackhole);
     schema.drop().await;
     (elapsed, cut)
+}
+
+/// Both PostgreSQL pools configure their own driver deadlines, even for
+/// statements inside direct SeaORM transactions that bypass the wrapper.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn postgres_audit_pool_has_its_own_direct_transaction_deadline() {
+    let Some(url) = postgres_url("postgres_audit_pool_has_its_own_direct_transaction_deadline")
+    else {
+        return;
+    };
+    let schema = Schema::new(&url, "auditdriver").await;
+    let mut config = Config::default();
+    config.storage.database = Some(schema.url(&url, None));
+    config.database.max_connections = 1;
+    config.database.read_audit_connections = 1;
+    config.database.statement_timeout_mode = StatementTimeoutMode::Off;
+    config.database.client_statement_timeout_ms = 1_500;
+    config.database.read_audit_statement_timeout_ms = 100;
+    let main = tinycloud::connect_database(&config).await.unwrap();
+    let audit = tinycloud::connect_read_audit_pool(&config)
+        .await
+        .unwrap()
+        .expect("PostgreSQL reserved audit pool");
+
+    let main_tx = main.sea_orm_connection().begin().await.unwrap();
+    main_tx
+        .execute_unprepared("SELECT pg_sleep(0.35)")
+        .await
+        .expect("main pool has the longer driver deadline");
+    main_tx.commit().await.unwrap();
+
+    let audit_tx = audit.sea_orm_connection().begin().await.unwrap();
+    let error = audit_tx
+        .execute_unprepared("SELECT pg_sleep(0.35)")
+        .await
+        .expect_err("audit pool has the shorter driver deadline");
+    assert!(is_client_statement_timeout(&error), "{error:?}");
+    drop(audit_tx);
+    main.sea_orm_connection().clone().close().await.unwrap();
+    audit.sea_orm_connection().clone().close().await.unwrap();
+    schema.drop().await;
+}
+
+/// Disabling the client deadline must also disable it inside a direct
+/// PostgreSQL transaction, not only in the pooled wrapper.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn postgres_zero_client_deadline_allows_direct_transaction_statement() {
+    let Some(url) =
+        postgres_url("postgres_zero_client_deadline_allows_direct_transaction_statement")
+    else {
+        return;
+    };
+    let schema = Schema::new(&url, "zerodriver").await;
+    let conn = pool(schema.url(&url, None), |config| {
+        config.database.statement_timeout_mode = StatementTimeoutMode::Off;
+        config.database.client_statement_timeout_ms = 0;
+    })
+    .await;
+    let tx = conn.sea_orm_connection().begin().await.unwrap();
+    tx.execute_unprepared("SELECT pg_sleep(0.2)")
+        .await
+        .expect("zero disables the driver deadline");
+    tx.commit().await.unwrap();
+    conn.sea_orm_connection().clone().close().await.unwrap();
+    schema.drop().await;
+}
+
+/// Direct SeaORM transaction statements bypass the pooled wrapper. The
+/// PostgreSQL driver bounds each one, permanently discards its timed-out
+/// socket, and honors migration-style SET LOCAL exemptions.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn postgres_direct_transaction_statement_deadline_and_exemption() {
+    let Some(url) = postgres_url("postgres_direct_transaction_statement_deadline_and_exemption")
+    else {
+        return;
+    };
+    let schema = Schema::new(&url, "txclienttimeout").await;
+    let conn = pool(schema.url(&url, None), |config| {
+        config.database.max_connections = 1;
+        config.database.statement_timeout_mode = StatementTimeoutMode::Off;
+        config.database.client_statement_timeout_ms = 150;
+    })
+    .await;
+    let before = backend_pid(&conn).await;
+    let tx = conn.sea_orm_connection().begin().await.unwrap();
+    let started = Instant::now();
+    let error = tx
+        .execute_unprepared("SELECT pg_sleep(0.5)")
+        .await
+        .expect_err("direct transaction statement must reach the client deadline");
+    assert!(is_client_statement_timeout(&error), "{error:?}");
+    assert!(started.elapsed() < Duration::from_millis(450));
+    drop(tx);
+    let after = tokio::time::timeout(Duration::from_secs(6), backend_pid(&conn))
+        .await
+        .expect("a new connection opens after the timed-out socket is discarded");
+    assert_ne!(before, after, "a timed-out socket must not be pooled");
+
+    let exempt = conn.sea_orm_connection().begin().await.unwrap();
+    exempt
+        .execute_unprepared(tinycloud_core::db_pool::EXEMPT_STATEMENT_TIMEOUT)
+        .await
+        .unwrap();
+    exempt
+        .execute_unprepared("SELECT pg_sleep(0.3)")
+        .await
+        .expect("a migration-style statement is exempt from the client deadline");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    exempt
+        .commit()
+        .await
+        .expect("an exempt transaction commits");
+    conn.sea_orm_connection().clone().close().await.unwrap();
+    schema.drop().await;
+}
+
+/// A deferred trigger holds COMMIT on the wire beyond the client deadline.
+/// Even a direct SeaORM transaction without task-local write tracking must
+/// report unknown outcome and must not replay the operation.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn postgres_direct_commit_timeout_is_unknown_and_never_replayed() {
+    let Some(url) = postgres_url("postgres_direct_commit_timeout_is_unknown_and_never_replayed")
+    else {
+        return;
+    };
+    let schema = Schema::new(&url, "commitclienttimeout").await;
+    schema
+        .exec(&format!(
+            "CREATE TABLE {}.slow_commit_row (id bigint PRIMARY KEY); \
+             CREATE FUNCTION {}.slow_commit() RETURNS trigger LANGUAGE plpgsql AS \
+             $$ BEGIN PERFORM pg_sleep(0.4); RETURN NEW; END $$; \
+             CREATE CONSTRAINT TRIGGER slow_commit AFTER INSERT ON {}.slow_commit_row \
+             DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION {}.slow_commit();",
+            schema.name, schema.name, schema.name, schema.name
+        ))
+        .await;
+    let conn = pool(schema.url(&url, None), |config| {
+        config.database.max_connections = 1;
+        config.database.statement_timeout_mode = StatementTimeoutMode::Off;
+        config.database.client_statement_timeout_ms = 150;
+    })
+    .await;
+    let before = backend_pid(&conn).await;
+    let attempts = AtomicU64::new(0);
+    let started = Instant::now();
+    let (result, applied) = tinycloud_core::db_retry::retry_owner(
+        "commit_timeout_test",
+        conn.retry_policy(),
+        Replay::IdempotentStatement,
+        || {
+            attempts.fetch_add(1, Ordering::SeqCst);
+            async {
+                let tx = conn.sea_orm_connection().begin().await?;
+                tx.execute_unprepared(
+                    "INSERT INTO slow_commit_row (id) VALUES (1) ON CONFLICT DO NOTHING",
+                )
+                .await?;
+                tx.commit().await
+            }
+        },
+        |error: &tinycloud_core::sea_orm::DbErr| Some(error),
+    )
+    .await;
+    let error = result.expect_err("an unacknowledged COMMIT must not succeed");
+    assert!(started.elapsed() < Duration::from_millis(450));
+    assert!(is_client_commit_timeout(&error), "{error:?}");
+    assert!(!is_connection_error(&error), "{error:?}");
+    assert_eq!(
+        tinycloud_core::failure_diagnostic::failure_kind(&error),
+        "statement_timeout"
+    );
+    assert_eq!(
+        classify_failure(&error, false),
+        Some(TransientFailure::OutcomeUnknown)
+    );
+    assert!(
+        applied,
+        "retry owner reports an uncertain COMMIT as applied"
+    );
+    assert_eq!(attempts.load(Ordering::SeqCst), 1, "COMMIT must not replay");
+    // Whether the insert committed is deliberately not asserted: COMMIT may
+    // finish after the client disconnects. The caller must report an error.
+    let after = tokio::time::timeout(Duration::from_secs(6), backend_pid(&conn))
+        .await
+        .expect("a new connection opens after the uncertain COMMIT");
+    assert_ne!(before, after, "a timed-out socket must not be pooled");
+    conn.sea_orm_connection().clone().close().await.unwrap();
+    schema.drop().await;
 }

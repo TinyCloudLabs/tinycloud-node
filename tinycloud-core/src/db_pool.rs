@@ -32,12 +32,12 @@
 //! idle queue; it can only go stale while it sits there.
 //!
 //! A client-side deadline drops pooled statement and `BEGIN` futures before
-//! an unresponsive proxy can hold them until the request deadline. The pool
-//! discards a timed-out socket even if a late release ping gets an answer.
-//! Statements inside an opaque SeaORM `DatabaseTransaction` and its direct
-//! `COMMIT` bypass this wrapper. TC-1054's TCP keepalive, `TCP_USER_TIMEOUT`,
-//! and PostgreSQL [`StatementTimeouts`] provide independent server/socket
-//! bounds.
+//! an unresponsive proxy can hold them until the request deadline. On
+//! PostgreSQL the driver also bounds statements inside opaque SeaORM
+//! transactions, including `COMMIT`, and poisons a timed-out socket.
+//! SQLite and MySQL direct transaction statements still bypass the wrapper.
+//! TC-1054's TCP keepalive, `TCP_USER_TIMEOUT`, and PostgreSQL
+//! [`StatementTimeouts`] provide independent server/socket bounds.
 
 use std::{
     future::Future,
@@ -236,7 +236,14 @@ impl RecoveringConnection {
                     elapsed_ms = began.elapsed().as_millis() as u64,
                     "database client statement timed out"
                 );
-                Err(DbErr::Custom(CLIENT_STATEMENT_TIMEOUT.into()))
+                Err(DbErr::Custom(
+                    if kind == "commit" {
+                        CLIENT_COMMIT_TIMEOUT
+                    } else {
+                        CLIENT_STATEMENT_TIMEOUT
+                    }
+                    .into(),
+                ))
             }
         }
     }
@@ -365,10 +372,46 @@ pub const EXEMPT_STATEMENT_TIMEOUT: &str = "SET LOCAL statement_timeout = 0";
 
 /// Fixed error marker: no statement text or bind values enter error reporting.
 pub const CLIENT_STATEMENT_TIMEOUT: &str = "client_statement_timeout";
+/// A separate marker for an uncertain PostgreSQL COMMIT, including one made
+/// directly on a SeaORM transaction without a [`track_writes`] scope.
+pub const CLIENT_COMMIT_TIMEOUT: &str = "client_commit_timeout";
 
-/// A fixed marker for the pooled client's timeout, with no SQL or bind values.
+fn is_driver_timeout(error: &DbErr, marker: &str) -> bool {
+    match error {
+        DbErr::Conn(RuntimeErr::SqlxError(SqlxError::Io(io)))
+        | DbErr::Exec(RuntimeErr::SqlxError(SqlxError::Io(io)))
+        | DbErr::Query(RuntimeErr::SqlxError(SqlxError::Io(io))) => {
+            io.kind() == std::io::ErrorKind::TimedOut && io.to_string() == marker
+        }
+        _ => false,
+    }
+}
+
+/// A fixed client deadline marker, either from the pool wrapper or the
+/// PostgreSQL driver. Other socket timeouts remain connection errors.
 pub fn is_client_statement_timeout(error: &DbErr) -> bool {
     matches!(error, DbErr::Custom(marker) if marker == CLIENT_STATEMENT_TIMEOUT)
+        || is_driver_timeout(error, CLIENT_STATEMENT_TIMEOUT)
+}
+
+/// A client-side COMMIT timeout, whether raised by the pooled wrapper or the
+/// PostgreSQL driver; its outcome is unknown even without write tracking.
+pub fn is_client_commit_timeout(error: &DbErr) -> bool {
+    matches!(error, DbErr::Custom(marker) if marker == CLIENT_COMMIT_TIMEOUT)
+        || is_driver_timeout(error, CLIENT_COMMIT_TIMEOUT)
+}
+
+/// Driver callback for transaction statements that bypass `RecoveringConnection`.
+/// The caller supplies fixed pool and statement labels, never SQL or binds.
+pub fn observe_driver_client_timeout(pool: &'static str, kind: &'static str, elapsed_ms: u64) {
+    observe_db_connection_event(DbConnectionEvent::ClientStatementTimedOut);
+    crate::db_retry::stamp_overload("statement_timeout");
+    tracing::warn!(
+        pool,
+        statement_kind = kind,
+        elapsed_ms,
+        "database client statement timed out"
+    );
 }
 
 fn statement_kind(sql: &str) -> &'static str {
@@ -408,7 +451,7 @@ pub fn is_transient_error(error: &DbErr) -> bool {
 /// The class of a [transient](is_transient_error) error, safe to log
 /// (TC-961), or `None` for any other error.
 pub fn transient_error_class(error: &DbErr) -> Option<&'static str> {
-    if is_client_statement_timeout(error) {
+    if is_client_statement_timeout(error) || is_client_commit_timeout(error) {
         return Some("statement_timeout");
     }
     if let Some(class) = connection_error_class(error) {
@@ -748,6 +791,9 @@ pub fn is_connection_error(error: &DbErr) -> bool {
 }
 
 pub(crate) fn connection_error_class(error: &DbErr) -> Option<&'static str> {
+    if is_client_statement_timeout(error) || is_client_commit_timeout(error) {
+        return None;
+    }
     let (DbErr::Conn(RuntimeErr::SqlxError(error))
     | DbErr::Exec(RuntimeErr::SqlxError(error))
     | DbErr::Query(RuntimeErr::SqlxError(error))) = error
@@ -852,7 +898,11 @@ pub(crate) fn arm_in_flight_write() -> InFlightWrite {
 fn note_write_outcome<T>(result: &Result<T, DbErr>) {
     match result {
         Ok(_) => note_write_may_have_applied(),
-        Err(error) if is_connection_error(error) || is_client_statement_timeout(error) => {
+        Err(error)
+            if is_connection_error(error)
+                || is_client_statement_timeout(error)
+                || is_client_commit_timeout(error) =>
+        {
             note_write_may_have_applied()
         }
         Err(_) => {}
@@ -1028,11 +1078,13 @@ pub enum TransientFailure {
 /// (`write_may_have_applied`, from [`track_writes`]), or `None` when it is
 /// not transient.
 pub fn classify_failure(error: &DbErr, write_may_have_applied: bool) -> Option<TransientFailure> {
-    is_transient_error(error).then_some(if write_may_have_applied {
-        TransientFailure::OutcomeUnknown
-    } else {
-        TransientFailure::Retryable
-    })
+    is_transient_error(error).then_some(
+        if write_may_have_applied || is_client_commit_timeout(error) {
+            TransientFailure::OutcomeUnknown
+        } else {
+            TransientFailure::Retryable
+        },
+    )
 }
 
 /// Keywords that make a statement unsafe to run twice, wherever they occur
@@ -1316,6 +1368,28 @@ mod tests {
             assert!(is_connection_error(&DbErr::Query(RuntimeErr::SqlxError(
                 sqlstate(code)
             ))));
+        }
+    }
+
+    #[test]
+    fn driver_deadlines_are_statement_timeouts_not_connection_losses() {
+        for marker in [CLIENT_STATEMENT_TIMEOUT, CLIENT_COMMIT_TIMEOUT] {
+            for error in wrapped(|| SqlxError::Io(io::Error::new(io::ErrorKind::TimedOut, marker)))
+            {
+                assert!(!is_connection_error(&error), "{error:?}");
+                assert_eq!(transient_error_class(&error), Some("statement_timeout"));
+                assert_eq!(
+                    classify_failure(&error, false),
+                    Some(if marker == CLIENT_COMMIT_TIMEOUT {
+                        TransientFailure::OutcomeUnknown
+                    } else {
+                        TransientFailure::Retryable
+                    })
+                );
+            }
+        }
+        for error in wrapped(|| SqlxError::Io(io::Error::from(io::ErrorKind::TimedOut))) {
+            assert!(is_connection_error(&error), "{error:?}");
         }
     }
 

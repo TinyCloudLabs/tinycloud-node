@@ -1,7 +1,7 @@
 # Changelog
 
 ## [Unreleased]
-- Capability-database statements now have a 20 s client-side limit (0 disables), reserved read-audit statements a 4 s limit, and PostgreSQL read audits use four reserved connections and workers by default; invalid timeout relationships refuse startup (TC-4519).
+- Capability-database statements now have a 20 s client-side limit (0 disables), reserved read-audit statements a 4 s limit, and PostgreSQL read audits use four reserved connections and workers by default; invalid timeout relationships refuse startup. The PostgreSQL driver also bounds direct SeaORM transaction statements and `COMMIT` individually, without a whole-transaction timer; a timed-out `COMMIT` has an unknown outcome and is never replayed. SQLite/MySQL direct transaction statements are not covered (TC-4519).
 
 - KV deletes on PostgreSQL, SQLite and MySQL now record when they were accepted. No content is erased by this change: the new erasure mode defaults to `off`; `dry_run` counts due deletes, stored bytes and shared content on PostgreSQL/SQLite without changing them. `dry_run` on MySQL and `enforce` everywhere are refused at startup (TC-2471).
 
