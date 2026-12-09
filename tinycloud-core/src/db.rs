@@ -690,24 +690,26 @@ async fn invocation_authorization_graph<C: ConnectionTrait>(
     now: OffsetDateTime,
     encryption: Option<&ColumnEncryption>,
 ) -> Result<crate::auth_graph::AuthGraphSnapshot, invocation::Error> {
-    let result = match identity {
-        Some(identity) => {
-            crate::auth_graph::AuthGraphSnapshot::load_with_renewal_identity_and_encryption(
-                conn,
-                roots,
-                &identity.stable_node_did,
-                &identity.renewer_did,
-                identity.epoch,
-                now.unix_timestamp(),
-                encryption,
-            )
-            .await
-        }
-        None => {
-            crate::auth_graph::AuthGraphSnapshot::load_with_encryption(conn, roots, encryption)
-                .await
-        }
-    };
+    invocation_authorization_graph_with_spaces(conn, roots, identity, now, encryption, &[]).await
+}
+
+async fn invocation_authorization_graph_with_spaces<C: ConnectionTrait>(
+    conn: &C,
+    roots: &[Hash],
+    identity: Option<&crate::renewal::RenewalNodeIdentity>,
+    now: OffsetDateTime,
+    encryption: Option<&ColumnEncryption>,
+    required_spaces: &[SpaceId],
+) -> Result<crate::auth_graph::AuthGraphSnapshot, invocation::Error> {
+    let result = crate::auth_graph::AuthGraphSnapshot::load_with_options(
+        conn,
+        roots,
+        identity,
+        now.unix_timestamp(),
+        encryption,
+        required_spaces,
+    )
+    .await;
     result.map_err(|error| match error {
         crate::auth_graph::ChainTraversalError::Db(error) => invocation::Error::Db(error),
         crate::auth_graph::ChainTraversalError::LimitExceeded => {
@@ -784,6 +786,7 @@ async fn authorize_mutation_preupload<C: ConnectionTrait, B: StorageSetup, K: Se
     let (mode, lifecycle) =
         space_purge::probe::<B, K, _>(conn, fence, &invocation.0, mode, preflight.probes.as_ref())
             .await?;
+    let mut snapshot_spaces_present = None;
     match mode {
         InvokeMode::Admitted => {
             let roots = invocation
@@ -803,12 +806,18 @@ async fn authorize_mutation_preupload<C: ConnectionTrait, B: StorageSetup, K: Se
             {
                 Some(graph) => graph,
                 None => {
-                    loaded = invocation_authorization_graph(
+                    let check_spaces = if check_hosted && lifecycle.is_none() {
+                        spaces
+                    } else {
+                        &[]
+                    };
+                    loaded = invocation_authorization_graph_with_spaces(
                         conn,
                         &roots,
                         renewal_identity,
                         now,
                         encryption,
+                        check_spaces,
                     )
                     .await
                     .map_err(TxError::<B, K>::from)?;
@@ -824,6 +833,7 @@ async fn authorize_mutation_preupload<C: ConnectionTrait, B: StorageSetup, K: Se
             )
             .await
             .map_err(TxError::<B, K>::from)?;
+            snapshot_spaces_present = graph.all_spaces_present(spaces);
         }
         InvokeMode::Public => verify_invocation_authorization(
             conn,
@@ -839,11 +849,17 @@ async fn authorize_mutation_preupload<C: ConnectionTrait, B: StorageSetup, K: Se
     }
     space_purge::refuse_absent::<B, K>(&lifecycle)?;
     if check_hosted && lifecycle.is_none() {
-        let hosted = space::Entity::find()
-            .filter(space::Column::Id.is_in(spaces.iter().cloned().map(SpaceIdWrap)))
-            .count(conn)
-            .await?;
-        if hosted != spaces.len() as u64 {
+        let all_hosted = match snapshot_spaces_present {
+            Some(present) => present,
+            None => {
+                space::Entity::find()
+                    .filter(space::Column::Id.is_in(spaces.iter().cloned().map(SpaceIdWrap)))
+                    .count(conn)
+                    .await?
+                    == spaces.len() as u64
+            }
+        };
+        if !all_hosted {
             return Err(TxError::SpaceNotFound);
         }
     }
@@ -1321,6 +1337,11 @@ impl<C, B, K> SpaceDatabase<C, B, K> {
     /// committed alongside ordinary delegation/revocation writes.
     pub fn connection(&self) -> &C {
         &self.conn
+    }
+
+    /// Column encryption configuration, if enabled on this node.
+    pub fn encryption(&self) -> Option<&ColumnEncryption> {
+        self.encryption.as_ref()
     }
 
     /// Share the SQL/DuckDB cutover fence cache with all node data paths.
@@ -4197,28 +4218,15 @@ where
             // recorded as a failure; it is disarmed to `ok` right before commit.
             let tx_body_timer =
                 crate::telemetry::StageTimer::start(crate::telemetry::InvocationStage::DbTxBody);
-            let auth_graph_result = match self.renewal_identity.as_ref() {
-                Some(identity) => {
-                    crate::auth_graph::AuthGraphSnapshot::load_with_renewal_identity_and_encryption(
-                        &tx,
-                        &roots,
-                        &identity.stable_node_did,
-                        &identity.renewer_did,
-                        identity.epoch,
-                        now.unix_timestamp(),
-                        self.encryption.as_ref(),
-                    )
-                    .await
-                }
-                None => {
-                    crate::auth_graph::AuthGraphSnapshot::load_with_encryption(
-                        &tx,
-                        &roots,
-                        self.encryption.as_ref(),
-                    )
-                    .await
-                }
-            };
+            let auth_graph_result = crate::auth_graph::AuthGraphSnapshot::load_with_options(
+                &tx,
+                &roots,
+                self.renewal_identity.as_ref(),
+                now.unix_timestamp(),
+                self.encryption.as_ref(),
+                &sequence_spaces,
+            )
+            .await;
             let auth_graph = match auth_graph_result {
                 Ok(graph) => graph,
                 Err(error) => {
@@ -4678,12 +4686,20 @@ where
                     .and_then(|sync| sync.retention_grant),
             );
         }
-        let auth_graph = invocation_authorization_graph(
+        let mut requested_spaces_vec = invocation.0.spaces().cloned().collect::<Vec<_>>();
+        requested_spaces_vec.sort_unstable();
+        requested_spaces_vec.dedup();
+        let auth_graph = invocation_authorization_graph_with_spaces(
             &self.conn,
             &roots,
             self.renewal_identity.as_ref(),
             now,
             self.encryption.as_ref(),
+            if lifecycle.is_none() {
+                &requested_spaces_vec
+            } else {
+                &[]
+            },
         )
         .await
         .map_err(TxError::<B, K>::from)?;
@@ -4700,13 +4716,21 @@ where
         .map_err(TxError::<B, K>::from)?;
 
         space_purge::refuse_absent::<B, K>(&lifecycle)?;
-        let requested_spaces = invocation.0.spaces().cloned().collect::<HashSet<_>>();
-        if lifecycle.is_none() && !requested_spaces.is_empty() {
-            let hosted = space::Entity::find()
-                .filter(space::Column::Id.is_in(requested_spaces.iter().cloned().map(SpaceIdWrap)))
-                .count(&self.conn)
-                .await?;
-            if hosted != requested_spaces.len() as u64 {
+        if lifecycle.is_none() && !requested_spaces_vec.is_empty() {
+            let all_hosted = match auth_graph.all_spaces_present(&requested_spaces_vec) {
+                Some(present) => present,
+                None => {
+                    space::Entity::find()
+                        .filter(
+                            space::Column::Id
+                                .is_in(requested_spaces_vec.iter().cloned().map(SpaceIdWrap)),
+                        )
+                        .count(&self.conn)
+                        .await?
+                        == requested_spaces_vec.len() as u64
+                }
+            };
+            if !all_hosted {
                 return Err(TxError::SpaceNotFound.into());
             }
         }
@@ -5976,6 +6000,10 @@ pub(crate) async fn transact_verified<S: StorageSetup, K: Secrets>(
 
         let existing: HashSet<SpaceId> = if all_space_ids.is_empty() {
             HashSet::new()
+        } else if let Some(present) =
+            auth_graph.and_then(|g| g.present_if_all_checked(&all_space_ids))
+        {
+            present
         } else {
             space::Entity::find()
                 .filter(space::Column::Id.is_in(all_space_ids))
@@ -6015,13 +6043,19 @@ pub(crate) async fn transact_verified<S: StorageSetup, K: Secrets>(
             .map(SpaceIdWrap)
             .collect();
         if !to_check.is_empty() {
-            let existing: HashSet<SpaceId> = space::Entity::find()
-                .filter(space::Column::Id.is_in(to_check))
-                .all(db)
-                .await?
-                .into_iter()
-                .map(|s| s.id.0)
-                .collect();
+            let existing: HashSet<SpaceId> = if let Some(present) =
+                auth_graph.and_then(|g| g.present_if_all_checked(&to_check))
+            {
+                present
+            } else {
+                space::Entity::find()
+                    .filter(space::Column::Id.is_in(to_check))
+                    .all(db)
+                    .await?
+                    .into_iter()
+                    .map(|s| s.id.0)
+                    .collect()
+            };
             if event_spaces
                 .keys()
                 .any(|s| !new_space_ids.contains(s) && !existing.contains(s))
