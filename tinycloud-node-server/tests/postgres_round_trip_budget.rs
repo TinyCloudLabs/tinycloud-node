@@ -183,12 +183,12 @@ use tokio::{
 const BUDGETS: [(&str, u64); 8] = [
     ("sign-in", 71),
     ("sql write", 22),
-    ("kv put", 33),
+    ("kv put", 29),
     ("kv get", 16),
     ("kv batch get", 16),
     ("kv batch head", 16),
-    ("kv put 2 blobs", 38),
-    ("kv put 1 blob 2 keys", 35),
+    ("kv put 2 blobs", 33),
+    ("kv put 1 blob 2 keys", 30),
 ];
 
 /// Full sign-in plus put plus get rounds run before the measured one.
