@@ -1016,52 +1016,126 @@ async fn save<C: ConnectionTrait>(
         ),
     );
 
-    // Ensure the invoker actor exists before inserting the invocation
-    crate::space_purge_records::operation_actors(db, &[&invocation.invoker]).await?;
-
-    match Entity::insert(ActiveModel::from(Model {
-        id: hash,
-        issued_at,
-        serialization: stored_serialization,
-        serialization_format: if encryption.is_some() { 2 } else { 0 },
-        facts: None,
-        invoker,
-    }))
-    .on_conflict(OnConflict::column(Column::Id).do_nothing().to_owned())
-    .exec(db)
-    .await
-    {
-        Err(DbErr::RecordNotInserted) => return Ok(hash),
-        r => {
-            r?;
-        }
-    };
-
-    // save invoked abilities
-    if !invocation.capabilities.is_empty() {
-        invoked_abilities::Entity::insert_many(invocation.capabilities.into_iter().map(|c| {
-            invoked_abilities::ActiveModel::from(invoked_abilities::Model {
+    // Ensure the invoker actor exists before inserting the invocation. On
+    // PostgreSQL the actor, the invocation, its abilities and parents and
+    // the leading `kv/put` writes are one statement.
+    let mut fused_writes = 0;
+    if db.get_database_backend() == DatabaseBackend::Postgres {
+        let writes: Vec<kv_write::Model> = parameters
+            .iter()
+            .map_while(|param| match param {
+                VersionedOperation::KvWrite {
+                    key,
+                    value,
+                    generation,
+                    metadata,
+                    size,
+                    space,
+                    seq,
+                    epoch,
+                    epoch_seq,
+                } => Some(kv_write::Model {
+                    invocation: hash,
+                    key: key.clone().into(),
+                    value: *value,
+                    generation: *generation,
+                    space: space.clone().into(),
+                    metadata: metadata.clone(),
+                    size: Some(*size),
+                    seq: *seq,
+                    epoch: *epoch,
+                    epoch_seq: *epoch_seq,
+                }),
+                VersionedOperation::KvDelete { .. } => None,
+            })
+            .take(MAX_FUSED_KV_WRITES)
+            .collect();
+        let abilities: Vec<invoked_abilities::Model> = invocation
+            .capabilities
+            .into_iter()
+            .map(|c| invoked_abilities::Model {
                 invocation: hash,
                 resource: c.resource,
                 ability: c.ability,
             })
-        }))
-        .exec(db)
-        .await?;
-    }
-    // save parent relationships
-    if !invocation.parents.is_empty() {
-        parent_delegations::Entity::insert_many(invocation.parents.into_iter().map(|p| {
-            parent_delegations::ActiveModel::from(parent_delegations::Model {
+            .collect();
+        let parents: Vec<parent_delegations::Model> = invocation
+            .parents
+            .into_iter()
+            .map(|p| parent_delegations::Model {
                 child: hash,
                 parent: p.into(),
             })
-        }))
-        .exec(db)
+            .collect();
+        let inserted = insert_signed_records_postgres(
+            db,
+            Model {
+                id: hash,
+                issued_at,
+                serialization: stored_serialization,
+                serialization_format: if encryption.is_some() { 2 } else { 0 },
+                facts: None,
+                invoker,
+            },
+            abilities,
+            parents,
+            &writes,
+        )
         .await?;
+        if !inserted {
+            return Ok(hash);
+        }
+        for write in &writes {
+            upsert_current_kv(db, write.clone()).await?;
+        }
+        fused_writes = writes.len();
+    } else {
+        crate::space_purge_records::operation_actors(db, &[&invocation.invoker]).await?;
+
+        match Entity::insert(ActiveModel::from(Model {
+            id: hash,
+            issued_at,
+            serialization: stored_serialization,
+            serialization_format: if encryption.is_some() { 2 } else { 0 },
+            facts: None,
+            invoker,
+        }))
+        .on_conflict(OnConflict::column(Column::Id).do_nothing().to_owned())
+        .exec(db)
+        .await
+        {
+            Err(DbErr::RecordNotInserted) => return Ok(hash),
+            r => {
+                r?;
+            }
+        };
+
+        // save invoked abilities
+        if !invocation.capabilities.is_empty() {
+            invoked_abilities::Entity::insert_many(invocation.capabilities.into_iter().map(|c| {
+                invoked_abilities::ActiveModel::from(invoked_abilities::Model {
+                    invocation: hash,
+                    resource: c.resource,
+                    ability: c.ability,
+                })
+            }))
+            .exec(db)
+            .await?;
+        }
+        // save parent relationships
+        if !invocation.parents.is_empty() {
+            parent_delegations::Entity::insert_many(invocation.parents.into_iter().map(|p| {
+                parent_delegations::ActiveModel::from(parent_delegations::Model {
+                    child: hash,
+                    parent: p.into(),
+                })
+            }))
+            .exec(db)
+            .await?;
+        }
     }
 
-    for param in &parameters {
+    for param in parameters.iter().skip(fused_writes) {
         match param {
             VersionedOperation::KvWrite {
                 key,
@@ -1192,6 +1266,127 @@ async fn save<C: ConnectionTrait>(
     enqueue_kv_webhook_deliveries(db, hash, &invocation.invoker, issued_at, &parameters).await?;
 
     Ok(hash)
+}
+
+/// Most `kv/put` rows one fused insert statement carries: 10 bind values each,
+/// far below PostgreSQL's limit of 65535 binds per statement.
+const MAX_FUSED_KV_WRITES: usize = 2_000;
+
+/// One `INSERT ... SELECT` CTE named `cte` for `models`: a row of the
+/// `A` table per model, selected from `source` so that it inserts nothing
+/// when `source` returns no row. `tail` follows the select. Bind values are
+/// appended to `binds`.
+fn insert_cte<A, M>(
+    cte: &str,
+    source: &str,
+    tail: &str,
+    models: Vec<M>,
+    binds: &mut Vec<Value>,
+) -> String
+where
+    A: ActiveModelTrait + From<M>,
+{
+    use sea_orm::{sea_query::Iden, Iterable};
+    type Col<A> = <<A as ActiveModelTrait>::Entity as EntityTrait>::Column;
+    let table = <A::Entity as Default>::default().table_name().to_owned();
+    let columns: Vec<String> = Col::<A>::iter()
+        .map(|column| format!("\"{}\"", Iden::to_string(&column)))
+        .collect();
+    let column_list = columns.join(",");
+    let selected = columns
+        .iter()
+        .map(|column| format!("v.{column}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let rows = models
+        .into_iter()
+        .map(|model| {
+            let active = A::from(model);
+            let placeholders = Col::<A>::iter()
+                .map(|column| {
+                    binds.push(active.get(column).unwrap());
+                    format!("${}", binds.len())
+                })
+                .collect::<Vec<_>>()
+                .join(",");
+            format!("({placeholders})")
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    format!(
+        "{cte} AS (INSERT INTO \"{table}\" ({column_list}) SELECT {selected} FROM {source} CROSS JOIN (VALUES {rows}) AS v({column_list}){tail})"
+    )
+}
+
+/// PostgreSQL: the invoker's `actor`, the `invocation`, its
+/// `invoked_abilities`, its `parent_delegation` links and the leading
+/// `kv_write` rows in ONE statement (TC-4642). Returns whether the
+/// invocation row was inserted; `false` is a replay, which, as before, stores
+/// nothing but the (idempotent) actor.
+///
+/// The shared purge guard is read by the actor and invocation inserts, so it
+/// is taken before any of them writes, where the unfused path took it. The
+/// invocation insert returns its id; abilities, parents and writes select
+/// from that, so they are written exactly when the invocation was. Every
+/// foreign key is checked at the end of the statement, after all of them.
+async fn insert_signed_records_postgres<C: ConnectionTrait>(
+    db: &C,
+    invocation: Model,
+    abilities: Vec<invoked_abilities::Model>,
+    parents: Vec<parent_delegations::Model>,
+    writes: &[kv_write::Model],
+) -> Result<bool, DbErr> {
+    let mut binds: Vec<Value> = vec![invocation.invoker.clone().into()];
+    let mut ctes = vec![
+        crate::space_purge_records::OPERATION_GUARD_CTE.to_owned(),
+        "actor_ins AS (INSERT INTO actor(id) SELECT actors.id FROM purge_guard CROSS JOIN (VALUES ($1)) AS actors(id) ON CONFLICT(id) DO NOTHING)".to_owned(),
+        insert_cte::<ActiveModel, _>(
+            "inv",
+            "purge_guard",
+            " ON CONFLICT (\"id\") DO NOTHING RETURNING \"id\"",
+            vec![invocation],
+            &mut binds,
+        ),
+    ];
+    if !abilities.is_empty() {
+        ctes.push(insert_cte::<invoked_abilities::ActiveModel, _>(
+            "abilities_ins",
+            "inv",
+            "",
+            abilities,
+            &mut binds,
+        ));
+    }
+    if !parents.is_empty() {
+        ctes.push(insert_cte::<parent_delegations::ActiveModel, _>(
+            "parents_ins",
+            "inv",
+            "",
+            parents,
+            &mut binds,
+        ));
+    }
+    if !writes.is_empty() {
+        ctes.push(insert_cte::<kv_write::ActiveModel, _>(
+            "writes_ins",
+            "inv",
+            "",
+            writes.to_vec(),
+            &mut binds,
+        ));
+    }
+    let row = db
+        .query_one(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            format!(
+                "WITH {} SELECT (SELECT count(*) FROM inv)::bigint",
+                ctes.join(", ")
+            ),
+            binds,
+        ))
+        .await?
+        .ok_or_else(|| DbErr::Custom("a write statement returned no row".to_string()))?;
+    Ok(row.try_get_by_index::<i64>(0)? > 0)
 }
 
 /// Whether the `incoming` row should replace the `existing` `current_kv` row:
@@ -1491,6 +1686,9 @@ async fn enqueue_kv_webhook_deliveries<C: ConnectionTrait>(
     let _ = invocation_hash;
     Ok(())
 }
+
+#[cfg(test)]
+mod fused_save_tests;
 
 #[cfg(test)]
 mod tests {

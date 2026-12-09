@@ -4,7 +4,8 @@ use sea_orm::{
     sea_query::{Alias, Expr, OnConflict, Query},
     ActiveModelTrait,
     ActiveValue::Set,
-    Condition, ConnectionTrait, DatabaseTransaction, DbErr, EntityTrait, QuerySelect,
+    Condition, ConnectionTrait, DatabaseBackend, DatabaseTransaction, DbErr, EntityTrait,
+    QuerySelect, Statement, Value,
 };
 use std::{
     collections::BTreeMap,
@@ -16,6 +17,45 @@ use std::{
 };
 use tinycloud_auth::resource::SpaceId;
 use tokio::sync::{OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock};
+
+#[cfg(test)]
+mod fused_lock_tests;
+
+/// The CTEs [`SpacePurgeFence::lock_live_ctes`] built, their bind values and
+/// how many active-key rows a complete lock sees.
+pub(crate) struct FenceLockCtes {
+    pub(crate) ctes: String,
+    pub(crate) lock_cte: String,
+    pub(crate) binds: Vec<Value>,
+    active: i64,
+}
+
+impl FenceLockCtes {
+    /// What the statement saw: `fenced` rows that are fenced or past
+    /// generation zero, and `active` rows under the active key. A fenced row
+    /// is [`FenceError::Deleted`]. `Ok(false)` says an active row was not
+    /// visible, so nothing is locked yet.
+    pub(crate) fn verdict(&self, fenced: i64, active: i64) -> Result<bool, FenceError> {
+        if fenced > 0 {
+            return Err(FenceError::Deleted);
+        }
+        Ok(active >= self.active)
+    }
+
+    /// A boolean SQL condition over `fence_rows`: every active-key row was
+    /// seen and none is fenced. A write guarded by it only runs once the
+    /// identities are locked and live.
+    pub(crate) fn clear_condition(&self) -> String {
+        format!(
+            r#"(SELECT count(*) FROM "fence_rows" WHERE "active") >= {} AND NOT EXISTS (SELECT 1 FROM "fence_rows" WHERE "fenced" OR "generation" <> 0)"#,
+            self.active
+        )
+    }
+
+    /// Two `bigint` scalar subqueries over `fence_rows`, for
+    /// [`Self::verdict`]: the fenced rows, then the active rows.
+    pub(crate) const SEEN_COLUMNS: &'static str = r#"(SELECT count(*) FROM "fence_rows" WHERE "fenced" OR "generation" <> 0)::bigint, (SELECT count(*) FROM "fence_rows" WHERE "active")::bigint"#;
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum FenceError {
@@ -325,6 +365,11 @@ impl SpacePurgeFence {
         }
         self.lock_live(tx, &operation.space).await
     }
+    /// Ensure the owner and space fence rows exist and lock every identity's
+    /// row `FOR SHARE` until the transaction ends, refusing a fenced space.
+    /// On PostgreSQL this is ONE statement ([`Self::lock_live_ctes`]), run at
+    /// the point the per-row statements ran; the other backends keep one
+    /// ensure and one locking read per identity.
     pub async fn lock_live(
         &self,
         tx: &DatabaseTransaction,
@@ -333,27 +378,137 @@ impl SpacePurgeFence {
         if !self.serving_ready.load(Ordering::Acquire) {
             return Err(FenceError::Unavailable);
         }
-        for (kind, target) in [
+        if tx.get_database_backend() == DatabaseBackend::Postgres {
+            let fence = self.lock_live_ctes(space, 1)?;
+            // An active identity's row is not visible to the statement that
+            // inserted it, or that waited for a concurrent insert: the
+            // second statement locks what is there now, as the per-row path
+            // did. It runs the first time a space or owner is seen.
+            for ctes in [&fence.ctes, &fence.lock_cte] {
+                let rows = tx
+                    .query_all(Statement::from_sql_and_values(
+                        DatabaseBackend::Postgres,
+                        format!(
+                            r#"WITH {ctes} SELECT "active", "fenced", "generation" FROM "fence_rows""#
+                        ),
+                        fence.binds.clone(),
+                    ))
+                    .await?;
+                let mut fenced = 0;
+                let mut active = 0;
+                for row in &rows {
+                    if row.try_get_by_index::<bool>(1)? || row.try_get_by_index::<i64>(2)? != 0 {
+                        fenced += 1;
+                    }
+                    if row.try_get_by_index::<bool>(0)? {
+                        active += 1;
+                    }
+                }
+                if fence.verdict(fenced, active)? {
+                    break;
+                }
+            }
+            return Ok(());
+        }
+        for (kind, target) in self.identities(space) {
+            self.ensure(tx, kind, &target).await?;
+            self.lock_identity(tx, kind, &target).await?;
+        }
+        Ok(())
+    }
+    fn identities(&self, space: &SpaceId) -> [(&'static str, String); 2] {
+        [
             ("owner", space.did().as_str().to_owned()),
             ("space", space.to_string()),
-        ] {
-            self.ensure(tx, kind, &target).await?;
+        ]
+    }
+    /// `FOR SHARE` the row of `target` under every key, refusing a fenced one.
+    async fn lock_identity(
+        &self,
+        tx: &DatabaseTransaction,
+        kind: &str,
+        target: &str,
+    ) -> Result<(), FenceError> {
+        for key_id in self.keys.key_ids() {
+            let digest = self
+                .keys
+                .target_hmac(key_id, kind, target)
+                .map_err(|_| FenceError::Unavailable)?;
+            if state::Entity::find_by_id((kind.to_owned(), digest, key_id.to_owned()))
+                .lock_shared()
+                .one(tx)
+                .await?
+                .is_some_and(|row| row.fenced || row.generation != 0)
+            {
+                return Err(FenceError::Deleted);
+            }
+        }
+        Ok(())
+    }
+    /// PostgreSQL: the two CTEs of the live lock, for one statement that
+    /// reads `fence_rows` (columns `active`, `fenced`, `generation`).
+    /// `fence_ensured` inserts the owner and space rows under the active key
+    /// when missing; `fence_rows` locks `FOR SHARE` the rows of every
+    /// identity under every key, owner before space and keys ascending, the
+    /// order the per-row path locked them in (`LockRows` sits above the
+    /// sort). Placeholders start at `$first_bind`.
+    ///
+    /// All parts of a statement share one snapshot, so a row inserted by the
+    /// statement itself, or by a transaction that committed after the
+    /// statement began (the insert waits for it), is not seen by `fence_rows`:
+    /// the caller must treat fewer `active` rows than
+    /// [`FenceLockCtes::verdict`] expects as "not locked yet" and lock them
+    /// with a following statement, and must not write before then.
+    pub(crate) fn lock_live_ctes(
+        &self,
+        space: &SpaceId,
+        first_bind: usize,
+    ) -> Result<FenceLockCtes, FenceError> {
+        if !self.serving_ready.load(Ordering::Acquire) {
+            return Err(FenceError::Unavailable);
+        }
+        let active_key_id = self.keys.active_key_id();
+        let mut binds: Vec<Value> = Vec::new();
+        let mut ensure_rows = Vec::new();
+        let mut lock_rows = Vec::new();
+        let mut active = 0;
+        for (kind, target) in self.identities(space) {
             for key_id in self.keys.key_ids() {
                 let digest = self
                     .keys
                     .target_hmac(key_id, kind, &target)
                     .map_err(|_| FenceError::Unavailable)?;
-                if state::Entity::find_by_id((kind.to_owned(), digest, key_id.to_owned()))
-                    .lock_shared()
-                    .one(tx)
-                    .await?
-                    .is_some_and(|row| row.fenced || row.generation != 0)
-                {
-                    return Err(FenceError::Deleted);
+                let at = first_bind + binds.len();
+                binds.push(kind.into());
+                binds.push(digest.into());
+                binds.push(key_id.into());
+                let is_active = key_id == active_key_id;
+                if is_active {
+                    active += 1;
+                    ensure_rows.push(format!("(${at},${},${},0,false)", at + 1, at + 2));
                 }
+                lock_rows.push(format!(
+                    "({},${at},${},${},{is_active})",
+                    lock_rows.len() + 1,
+                    at + 1,
+                    at + 2,
+                ));
             }
         }
-        Ok(())
+        let lock_cte = format!(
+            r#""fence_rows" AS MATERIALIZED (SELECT w."active", f."fenced", f."generation" FROM "space_purge_fence" f JOIN (VALUES {}) AS w("ord", "kind", "target_hmac", "hmac_key_id", "active") ON f."kind" = w."kind" AND f."target_hmac" = w."target_hmac" AND f."hmac_key_id" = w."hmac_key_id" ORDER BY w."ord" FOR SHARE OF f)"#,
+            lock_rows.join(", "),
+        );
+        let ctes = format!(
+            r#""fence_ensured" AS (INSERT INTO "space_purge_fence" ("kind", "target_hmac", "hmac_key_id", "generation", "fenced") VALUES {} ON CONFLICT ("kind", "target_hmac", "hmac_key_id") DO NOTHING), {lock_cte}"#,
+            ensure_rows.join(", "),
+        );
+        Ok(FenceLockCtes {
+            ctes,
+            lock_cte,
+            binds,
+            active,
+        })
     }
     pub async fn retirement_drain(&self, owner: &str) -> OwnedRwLockWriteGuard<()> {
         self.lock(format!("owner:{owner}")).write_owned().await

@@ -1,5 +1,7 @@
 use std::future::Future;
 pub mod chunks;
+#[cfg(test)]
+mod fenced_delta_tests;
 
 use async_trait::async_trait;
 use sea_orm::{
@@ -1226,10 +1228,21 @@ impl SeaOrmDatabaseArtifactRepository {
     /// write). The next revision and the logical hash follow from `base`: the
     /// update only matches a row that has exactly that revision and checkpoint.
     ///
+    /// The artifact write and its WAL mark are ONE autocommit statement.
+    /// With a purge fence the statement also ensures and `FOR SHARE`-locks
+    /// the fence rows (TC-2871) and the UPDATE only matches while none is
+    /// fenced, so the lock is taken before the write and held until the
+    /// statement's transaction commits (TC-4642: this was a transaction of
+    /// `BEGIN`, the lock statements, the UPDATE, the mark and `COMMIT`).
+    /// A fence row the statement could not see yet (first use of an owner or
+    /// space) makes it write nothing; it is run once more, when the rows its
+    /// first run inserted are visible.
+    ///
     /// A miss says why from the statement's own snapshot of the row, taken
     /// before it waited on any concurrent writer: a row that differs from
     /// `base` is a stale lineage; one that matches it was changed in between,
-    /// which is the concurrent-update conflict.
+    /// which is the concurrent-update conflict. A fenced space is reported
+    /// before either.
     async fn save_delta_cas(
         &self,
         key: (&str, &str, &str),
@@ -1248,43 +1261,73 @@ impl SeaOrmDatabaseArtifactRepository {
         let now = OffsetDateTime::now_utc()
             .format(&Rfc3339)
             .expect("current timestamps should format as RFC3339");
-        let single = self.single_statement_marks();
-        let marks = if single {
-            r#", "marked" AS (INSERT INTO "sql_wal_mark" ("service", "space", "name", "revision", "checkpoint_content_hash", "wal_end_bytes", "wal_prefix_sha256") SELECT $1::text, $2::text, $3::text, $4::bigint, $11::text, $8::bigint, $12::text FROM "written" ON CONFLICT ("service", "space", "name", "revision") DO UPDATE SET "checkpoint_content_hash" = EXCLUDED."checkpoint_content_hash", "wal_end_bytes" = EXCLUDED."wal_end_bytes", "wal_prefix_sha256" = EXCLUDED."wal_prefix_sha256" RETURNING 1)"#
-        } else {
-            ""
+        let fence = match &self.purge_fence {
+            Some(fence) => {
+                let space = space
+                    .parse()
+                    .map_err(|_| DatabaseArtifactError::LifecycleUnavailable)?;
+                Some(
+                    fence
+                        .lock_live_ctes(&space, 13)
+                        .map_err(artifact_fence_error)?,
+                )
+            }
+            None => None,
+        };
+        let (fence_ctes, fence_guard, fence_columns) = match &fence {
+            Some(fence) => (
+                format!(", {}", fence.ctes),
+                format!(" AND {}", fence.clear_condition()),
+                format!(
+                    ", {}",
+                    crate::space_purge_fence::FenceLockCtes::SEEN_COLUMNS
+                ),
+            ),
+            None => Default::default(),
         };
         let sql = format!(
-            r#"WITH "current" AS (SELECT "revision", "checkpoint_content_hash" FROM "database_artifact" WHERE "service" = $1 AND "space" = $2 AND "name" = $3), "written" AS (UPDATE "database_artifact" SET "revision" = $4, "content_hash" = $5, "delta_payload" = $6, "delta_content_hash" = $7, "delta_size_bytes" = $8, "size_bytes" = "checkpoint_size_bytes" + $8, "storage_mode" = 'checkpoint+wal', "updated_at" = $9 WHERE "service" = $1 AND "space" = $2 AND "name" = $3 AND "revision" = $10 AND "checkpoint_content_hash" = $11 RETURNING "size_bytes"){marks} SELECT (SELECT count(*) FROM "written")::bigint, (SELECT "size_bytes" FROM "written"), (SELECT "revision" FROM "current"), (SELECT "checkpoint_content_hash" FROM "current")"#
+            r#"WITH "current" AS (SELECT "revision", "checkpoint_content_hash" FROM "database_artifact" WHERE "service" = $1 AND "space" = $2 AND "name" = $3){fence_ctes}, "written" AS (UPDATE "database_artifact" SET "revision" = $4, "content_hash" = $5, "delta_payload" = $6, "delta_content_hash" = $7, "delta_size_bytes" = $8, "size_bytes" = "checkpoint_size_bytes" + $8, "storage_mode" = 'checkpoint+wal', "updated_at" = $9 WHERE "service" = $1 AND "space" = $2 AND "name" = $3 AND "revision" = $10 AND "checkpoint_content_hash" = $11{fence_guard} RETURNING "size_bytes"), "marked" AS (INSERT INTO "sql_wal_mark" ("service", "space", "name", "revision", "checkpoint_content_hash", "wal_end_bytes", "wal_prefix_sha256") SELECT $1::text, $2::text, $3::text, $4::bigint, $11::text, $8::bigint, $12::text FROM "written" ON CONFLICT ("service", "space", "name", "revision") DO UPDATE SET "checkpoint_content_hash" = EXCLUDED."checkpoint_content_hash", "wal_end_bytes" = EXCLUDED."wal_end_bytes", "wal_prefix_sha256" = EXCLUDED."wal_prefix_sha256" RETURNING 1) SELECT (SELECT count(*) FROM "written")::bigint, (SELECT "size_bytes" FROM "written"), (SELECT "revision" FROM "current"), (SELECT "checkpoint_content_hash" FROM "current"){fence_columns}"#
         );
-        let statement = sea_orm::Statement::from_sql_and_values(
-            sea_orm::DatabaseBackend::Postgres,
-            sql,
-            vec![
-                service.into(),
-                space.into(),
-                name.into(),
-                revision.into(),
-                logical_content_hash.into(),
-                payload.to_vec().into(),
-                delta_content_hash.into(),
-                delta_size_bytes.into(),
-                now.into(),
-                base.0.into(),
-                base.1.into(),
-                sha256_hex(payload).into(),
-            ],
-        );
-        let scope = if single {
-            None
-        } else {
-            Some(self.marked_write_scope(space).await?)
-        };
-        let row = match &scope {
-            Some(scope) => scope.query_one(statement).await?,
-            None => self.conn.query_one(statement).await?,
+        let mut binds: Vec<sea_orm::Value> = vec![
+            service.into(),
+            space.into(),
+            name.into(),
+            revision.into(),
+            logical_content_hash.into(),
+            payload.to_vec().into(),
+            delta_content_hash.into(),
+            delta_size_bytes.into(),
+            now.into(),
+            base.0.into(),
+            base.1.into(),
+            sha256_hex(payload).into(),
+        ];
+        if let Some(fence) = &fence {
+            binds.extend(fence.binds.iter().cloned());
         }
-        .ok_or_else(|| DbErr::Custom("a write statement returned no row".to_string()))?;
+        let statement =
+            sea_orm::Statement::from_sql_and_values(sea_orm::DatabaseBackend::Postgres, sql, binds);
+        let mut runs = 0;
+        let row = loop {
+            let row = self
+                .conn
+                .query_one(statement.clone())
+                .await?
+                .ok_or_else(|| DbErr::Custom("a write statement returned no row".to_string()))?;
+            let Some(fence) = &fence else {
+                break row;
+            };
+            runs += 1;
+            let complete = fence
+                .verdict(row.try_get_by_index(4)?, row.try_get_by_index(5)?)
+                .map_err(artifact_fence_error)?;
+            if complete {
+                break row;
+            }
+            if runs == 2 {
+                return Err(DatabaseArtifactError::LifecycleUnavailable);
+            }
+        };
         if row.try_get_by_index::<i64>(0)? != 1 {
             let current = (
                 row.try_get_by_index::<Option<i64>>(2)?,
@@ -1303,10 +1346,6 @@ impl SeaOrmDatabaseArtifactRepository {
         let size_bytes = row
             .try_get_by_index::<Option<i64>>(1)?
             .ok_or_else(|| DbErr::Custom("a written artifact returned no size".to_string()))?;
-        if let Some(scope) = scope {
-            Self::insert_wal_mark(&scope, key, revision, base.1, payload).await?;
-            scope.commit().await?;
-        }
         Ok(DeltaSave {
             revision,
             size_bytes,
