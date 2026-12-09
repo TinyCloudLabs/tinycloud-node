@@ -146,7 +146,7 @@ use tokio::{
 /// flows also check the responses against the fixture, and the test fails if a
 /// batch reads `current_kv` in more than one statement.
 ///
-/// KV PUT is 33: the put itself plus the work around the upload: the
+/// KV PUT is 29: the put itself plus the work around the upload: the
 /// preparatory transaction's `BEGIN`, the candidate-and-attempt claim CTE
 /// (which also checks that every invocation space is hosted) and its `COMMIT`;
 /// the preparatory connection's release ping; the joined active-fence/own-
