@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.26.40](https://github.com/TinyCloudLabs/tinycloud-node/compare/v1.26.39...v1.26.40) - 2026-12-10
+
+### Changed
+
+- *(core)* Fewer PostgreSQL round trips per write `/invoke` (second step), with no change in what is accepted or stored: a KV put's commit transaction writes the invocation's actor, invocation, ability, parent and leading `kv_write` rows in one statement (still after the shared purge guard; the `current_kv` upsert stays its own statement), the purge fence's live check ensures and share-locks its rows in one statement (two the first time a space or owner is seen, which preserves the per-row path's refusal of a fence committed meanwhile; if the rows stay invisible it refuses rather than proceeding), and a purge-fenced SQL WAL-delta save is one statement instead of a transaction of eight round trips, with the fence check, the base revision and checkpoint check, and the WAL mark together. Measured on PostgreSQL 14: a KV put 33 → 29 round trips, two blobs 38 → 33 ([#840](https://github.com/TinyCloudLabs/tinycloud-node/pull/840))
+
 ## [1.26.39](https://github.com/TinyCloudLabs/tinycloud-node/compare/v1.26.38...v1.26.39) - 2026-12-09
 
 ### Changed
