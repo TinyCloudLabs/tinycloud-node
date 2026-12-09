@@ -129,7 +129,7 @@ pub(crate) async fn read<C: ConnectionTrait>(
 ) -> Result<(HashMap<SpaceIdWrap, i64>, Heads), DbErr> {
     if db.get_database_backend() == DatabaseBackend::Postgres {
         let (next_seqs, cached) = read_fused(db, spaces).await?;
-        let heads = resolve(db, spaces, &next_seqs, cached).await?;
+        let heads = plan_heads(db, spaces, &next_seqs, cached).await?;
         return Ok((next_seqs, heads));
     }
     // One ungrouped MAX(seq) query per space (spaces per commit are ~1). A
@@ -204,12 +204,12 @@ pub(crate) async fn current<C: ConnectionTrait>(
     next_seqs: &HashMap<SpaceIdWrap, i64>,
 ) -> Result<Heads, DbErr> {
     let cached = cached_heads(db, spaces).await?;
-    resolve(db, spaces, next_seqs, cached).await
+    plan_heads(db, spaces, next_seqs, cached).await
 }
 
 /// The heads of `spaces` given their `cached` rows: the cache where it is
 /// provably current, the anti-join for a space where it is not.
-async fn resolve<C: ConnectionTrait>(
+async fn plan_heads<C: ConnectionTrait>(
     db: &C,
     spaces: &[SpaceIdWrap],
     next_seqs: &HashMap<SpaceIdWrap, i64>,
