@@ -736,3 +736,70 @@ async fn postgres_the_fused_write_is_labelled_insert_epoch() {
         ]
     );
 }
+
+/// What the separate `epoch` insert reported as `TxError::EpochInsert` it still
+/// does: a statement timeout (57014) during the fused write is the epoch insert
+/// failing, as it was when that insert was its own statement, and nothing else
+/// is written. A failed edge or event row, which was plain, still is.
+#[tokio::test]
+async fn postgres_a_statement_timeout_in_the_fused_write_is_an_epoch_error() {
+    let Some(fixture) = PostgresTestSchema::new(
+        "postgres_a_statement_timeout_in_the_fused_write_is_an_epoch_error",
+    )
+    .await
+    else {
+        return;
+    };
+    let conn = &fixture.conn;
+    let space = space_of();
+    add_space(conn, &space).await;
+    let (_, heads) = read(conn, &[wrap(&space)]).await.unwrap();
+    conn.execute_unprepared(
+        "CREATE FUNCTION cancel_insert() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+         RAISE EXCEPTION 'canceling statement due to statement timeout' USING ERRCODE = '57014'; END $$; \
+         CREATE TRIGGER cancel_insert BEFORE INSERT ON epoch FOR EACH ROW EXECUTE FUNCTION cancel_insert()",
+    )
+    .await
+    .unwrap();
+    let appended = || append(&space, &[], hash(b"e0"), 0, &[(hash(b"event"), 0)]);
+    match appended().save_fused(conn, &heads).await {
+        Err(AppendError::Epoch(error)) => {
+            assert!(error.to_string().contains("statement timeout"), "{error}");
+            assert!(!crate::db::is_pk_epoch_conflict(&error));
+        }
+        Err(AppendError::Other(error)) => panic!("plain error {error:?}"),
+        Ok(()) => panic!("the append succeeded"),
+    }
+    assert_eq!(counts(conn).await, [0; 4]);
+
+    // The same cancel on an event row's insert, which nothing tells from the
+    // epoch insert's: the statement as a whole timed out.
+    conn.execute_unprepared(
+        "DROP TRIGGER cancel_insert ON epoch; \
+         CREATE TRIGGER cancel_insert BEFORE INSERT ON event_order FOR EACH ROW EXECUTE FUNCTION cancel_insert()",
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        appended().save_fused(conn, &heads).await,
+        Err(AppendError::Epoch(_))
+    ));
+    assert_eq!(counts(conn).await, [0; 4]);
+}
+
+/// Errors that are not a database's report on a row (a lost connection, a pool
+/// timeout) are the epoch insert failing, as before.
+#[test]
+fn transport_errors_are_epoch_errors() {
+    use std::io::{Error, ErrorKind};
+    for error in [
+        DbErr::Query(RuntimeErr::SqlxError(SqlxError::Io(Error::new(
+            ErrorKind::ConnectionReset,
+            "connection reset",
+        )))),
+        DbErr::Exec(RuntimeErr::SqlxError(SqlxError::PoolTimedOut)),
+        DbErr::Conn(RuntimeErr::SqlxError(SqlxError::PoolClosed)),
+    ] {
+        assert!(is_epoch_error(&error), "{error:?}");
+    }
+}
