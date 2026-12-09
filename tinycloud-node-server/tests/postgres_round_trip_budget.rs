@@ -187,8 +187,8 @@ const BUDGETS: [(&str, u64); 8] = [
     ("kv get", 16),
     ("kv batch get", 16),
     ("kv batch head", 16),
-    ("kv put 2 blobs", 49),
-    ("kv put 1 blob 2 keys", 46),
+    ("kv put 2 blobs", 38),
+    ("kv put 1 blob 2 keys", 35),
 ];
 
 /// Full sign-in plus put plus get rounds run before the measured one.
