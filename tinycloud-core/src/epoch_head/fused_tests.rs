@@ -692,3 +692,47 @@ fn an_append_of_too_many_rows_is_not_one_statement() {
     assert!(append(&space, &[], id, 0, &events(5_000)).fits_one_statement());
     assert!(!append(&space, &[], id, 0, &events(6_000)).fits_one_statement());
 }
+
+/// The telemetry label of what a put really sends: the fused write is
+/// `insert/epoch` (not `other/other`, the bucket for unclassified statements)
+/// and the fused read stays `select/event_order`. Nothing in this path is
+/// `insert/event_order`, `insert/epoch_order`, `update/epoch_head`,
+/// `insert/epoch_head` or `select/epoch_head` any more.
+#[tokio::test]
+async fn postgres_the_fused_write_is_labelled_insert_epoch() {
+    let Some(fixture) =
+        PostgresTestSchema::new("postgres_the_fused_write_is_labelled_insert_epoch").await
+    else {
+        return;
+    };
+    let (db, log) = postgres_db(&fixture).await;
+    let owner = Owner::generate();
+    host(&db, &owner).await;
+    // A first put and a second, which add the head insert and the head update.
+    let mut labels = Vec::new();
+    for key in ["a", "b"] {
+        drain(&log);
+        run(&db, &owner, &[Op::Put(key, b"1")]).await;
+        for sql in drain(&log) {
+            let metrics = sqlx_core::request_telemetry::Metrics::default();
+            metrics.record_statement(std::time::Duration::from_millis(3), &sql);
+            let snapshot = metrics.snapshot();
+            if let Some(kind) = kinds(std::slice::from_ref(&sql)).first() {
+                labels.push((
+                    *kind,
+                    snapshot.slowest_stmt_op.unwrap(),
+                    snapshot.slowest_stmt_table.unwrap(),
+                ));
+            }
+        }
+    }
+    assert_eq!(
+        labels,
+        [
+            ("fused read", "select", "event_order"),
+            ("fused write", "insert", "epoch"),
+            ("fused read", "select", "event_order"),
+            ("fused write", "insert", "epoch"),
+        ]
+    );
+}
