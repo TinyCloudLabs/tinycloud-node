@@ -770,6 +770,32 @@ fn snapshot_query(roots: &[Hash]) -> WithQuery {
         )
         .and_where(within_budget());
     query.union(UnionType::All, retired_rows);
+    // The canonical lock identity of every closure node that stores a
+    // different one (`delegation_cid_alias`): what `load_chain_lock_ids`
+    // joins in its own statement, so the chain guards can be keyed from this
+    // snapshot. `node` is the stored id, `parent` its canonical id; no rows
+    // unless a delegation was stored under a second encoding.
+    let lock_alias = Alias::new("lock_alias");
+    let mut lock_alias_fields: [SimpleExpr; 13] = std::array::from_fn(|_| null());
+    lock_alias_fields[0] = node(lookup_name.clone());
+    lock_alias_fields[1] =
+        Expr::col((lock_alias.clone(), delegation_cid_alias::Column::Canonical)).into();
+    let mut lock_alias_rows = snapshot_branch(7, lock_alias_fields);
+    lock_alias_rows
+        .from(lookup_name.clone())
+        .join_as(
+            JoinType::InnerJoin,
+            delegation_cid_alias::Entity,
+            lock_alias.clone(),
+            Expr::col((lock_alias.clone(), delegation_cid_alias::Column::Id))
+                .equals((lookup_name.clone(), id.clone())),
+        )
+        .and_where(
+            Expr::col((lock_alias.clone(), delegation_cid_alias::Column::Canonical))
+                .ne(Expr::col((lock_alias, delegation_cid_alias::Column::Id))),
+        )
+        .and_where(within_budget());
+    query.union(UnionType::All, lock_alias_rows);
     query.with(
         WithClause::new()
             .recursive(true)
@@ -1138,6 +1164,100 @@ fn resolve_effective_end(
     }
     result
 }
+
+/// The ancestor closure of one invocation's proofs, loaded once before a
+/// write's upload so that the pre-checks that follow (the chain guards' lock
+/// keys, the delegation-mode check and the prep transaction's authorization)
+/// read it from memory instead of repeating the closure statement.
+///
+/// This is only ever an early reject and a source of lock keys. A node's
+/// parent edges and canonical alias are immutable once stored, so keys derived
+/// from it equal the ones a fresh load would give; revocations and expiry are
+/// not, so the commit transaction loads its own snapshot under the guards and
+/// stays authoritative.
+#[derive(Clone, Debug)]
+pub struct PreflightGraph {
+    /// The proof roots this graph was loaded for, sorted and deduplicated.
+    roots: Vec<Hash>,
+    snapshot: std::sync::Arc<AuthGraphSnapshot>,
+    /// Stored delegation id -> canonical lock id, for nodes that differ.
+    lock_aliases: std::sync::Arc<HashMap<Hash, Hash>>,
+}
+
+fn normalized_roots(roots: &[Hash]) -> Vec<Hash> {
+    let mut roots = roots.to_vec();
+    roots.sort_by(|left, right| left.as_ref().cmp(right.as_ref()));
+    roots.dedup();
+    roots
+}
+
+impl PreflightGraph {
+    pub(crate) async fn load<C: ConnectionTrait>(
+        db: &C,
+        roots: &[Hash],
+        identity: Option<(&str, &str, u64, i64)>,
+        encryption: Option<&ColumnEncryption>,
+    ) -> Result<Self, ChainTraversalError> {
+        let (snapshot, lock_aliases) =
+            AuthGraphSnapshot::load_with_lock_aliases(db, roots, identity, encryption).await?;
+        Ok(Self {
+            roots: normalized_roots(roots),
+            snapshot: std::sync::Arc::new(snapshot),
+            lock_aliases: std::sync::Arc::new(lock_aliases),
+        })
+    }
+
+    pub(crate) fn snapshot(&self) -> &AuthGraphSnapshot {
+        &self.snapshot
+    }
+
+    /// The graph, when it was loaded for exactly these roots.
+    pub(crate) fn snapshot_for(&self, roots: &[Hash]) -> Option<&AuthGraphSnapshot> {
+        (normalized_roots(roots) == self.roots).then_some(&*self.snapshot)
+    }
+
+    /// What [`load_chain_lock_ids_and_modes`] returns for `roots`, derived
+    /// from this graph; `None` unless it was loaded for exactly these roots.
+    /// Same traversal, order and budget as [`load_closure`]. Modes come from
+    /// the snapshot, which derives an unmarked delegation's mode fail-closed
+    /// from its stored bytes, as the unmarked fallback does.
+    pub(crate) fn closure_with_modes(
+        &self,
+        roots: &[Hash],
+    ) -> Option<Result<ClosureWithModes, ChainTraversalError>> {
+        let mut nodes = normalized_roots(roots);
+        if nodes != self.roots {
+            return None;
+        }
+        if nodes.len() > MAX_CHAIN_TRAVERSAL_NODES {
+            return Some(Err(ChainTraversalError::LimitExceeded));
+        }
+        let parents = &self.snapshot.parents;
+        let mut visited = nodes.iter().copied().collect::<HashSet<_>>();
+        let mut frontier = nodes.clone();
+        while let Some(current) = frontier.pop() {
+            for parent in parents.get(&current).map(Vec::as_slice).unwrap_or(&[]) {
+                if visited.insert(*parent) {
+                    if visited.len() > MAX_CHAIN_TRAVERSAL_NODES {
+                        return Some(Err(ChainTraversalError::LimitExceeded));
+                    }
+                    nodes.push(*parent);
+                    frontier.push(*parent);
+                }
+            }
+        }
+        for id in &mut nodes {
+            if let Some(canonical) = self.lock_aliases.get(id) {
+                *id = *canonical;
+            }
+        }
+        Some(Ok(ClosureWithModes {
+            nodes,
+            edges: parents.clone(),
+            modes: self.snapshot.modes.clone(),
+        }))
+    }
+}
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct AuthGraphSnapshot {
     parents: HashMap<Hash, Vec<Hash>>,
@@ -1212,21 +1332,38 @@ impl AuthGraphSnapshot {
         identity: Option<(&str, &str, u64, i64)>,
         encryption: Option<&ColumnEncryption>,
     ) -> Result<Self, ChainTraversalError> {
+        Self::load_with_lock_aliases(db, roots, identity, encryption)
+            .await
+            .map(|(snapshot, _)| snapshot)
+    }
+
+    /// [`Self::load_inner`] plus the canonical lock identity of every closure
+    /// node whose stored id is not its canonical one, from the same single
+    /// round trip (the `7` rows).
+    async fn load_with_lock_aliases<C: ConnectionTrait>(
+        db: &C,
+        roots: &[Hash],
+        identity: Option<(&str, &str, u64, i64)>,
+        encryption: Option<&ColumnEncryption>,
+    ) -> Result<(Self, HashMap<Hash, Hash>), ChainTraversalError> {
         let mut nodes = roots.to_vec();
         nodes.dedup();
         if nodes.len() > MAX_CHAIN_TRAVERSAL_NODES {
             return Err(ChainTraversalError::LimitExceeded);
         }
         if nodes.is_empty() {
-            return Ok(Self {
-                parents: HashMap::new(),
-                delegations: HashMap::new(),
-                abilities: HashMap::new(),
-                revoked: HashSet::new(),
-                renewal_effective_ends: HashMap::new(),
-                retired: HashMap::new(),
-                modes: HashMap::new(),
-            });
+            return Ok((
+                Self {
+                    parents: HashMap::new(),
+                    delegations: HashMap::new(),
+                    abilities: HashMap::new(),
+                    revoked: HashSet::new(),
+                    renewal_effective_ends: HashMap::new(),
+                    retired: HashMap::new(),
+                    modes: HashMap::new(),
+                },
+                HashMap::new(),
+            ));
         }
 
         let rows = db
@@ -1239,6 +1376,7 @@ impl AuthGraphSnapshot {
         let mut renewal_candidates = Vec::new();
         let mut retired = HashMap::new();
         let mut modes = HashMap::new();
+        let mut lock_aliases = HashMap::new();
         let mut edge_count = 0;
         for row in rows {
             let node: Hash = row.try_get("", "node")?;
@@ -1307,6 +1445,9 @@ impl AuthGraphSnapshot {
                         (row.try_get("", "expiry")?, row.try_get("", "issued_at")?),
                     );
                 }
+                7 => {
+                    lock_aliases.insert(node, row.try_get("", "parent")?);
+                }
                 _ => return Err(DbErr::Type("unknown authorization graph row".into()).into()),
             }
         }
@@ -1331,15 +1472,18 @@ impl AuthGraphSnapshot {
 
         let renewal_effective_ends =
             effective_ends(&parents, &delegations, &revoked, renewal_candidates);
-        Ok(Self {
-            parents,
-            delegations,
-            abilities,
-            revoked,
-            renewal_effective_ends,
-            retired,
-            modes,
-        })
+        Ok((
+            Self {
+                parents,
+                delegations,
+                abilities,
+                revoked,
+                renewal_effective_ends,
+                retired,
+                modes,
+            },
+            lock_aliases,
+        ))
     }
 
     /// TC-3810: side-table delegation mode for any delegation in the loaded
@@ -2791,6 +2935,61 @@ mod tests {
         let query = statement.lock().unwrap().take().unwrap();
         let rows = db.query_all(query).await.unwrap();
         assert_eq!(rows.len(), 1);
+    }
+
+    /// TC-4642: the lock keys, edges and modes a write needs for its chain
+    /// guards and mode check come out of the graph its route already loaded
+    /// exactly as the dedicated closure load returns them, aliases included.
+    #[tokio::test]
+    async fn preflight_closure_matches_the_lock_key_load() {
+        let (db, _) = counted_database().await;
+        assert_preflight_closure_matches(&db).await;
+        if let Some(fixture) =
+            crate::test_support::PostgresTestSchema::new("preflight_closure_matches").await
+        {
+            actor::ActiveModel {
+                id: Set("did:key:actor".to_owned()),
+            }
+            .insert(&fixture.conn)
+            .await
+            .unwrap();
+            assert_preflight_closure_matches(&fixture.conn).await;
+        }
+    }
+
+    async fn assert_preflight_closure_matches(db: &DatabaseConnection) {
+        let ids = insert_chain(db, "preflight-closure", 3).await;
+        // A mid-chain delegation stored under a second encoding: its lock
+        // identity is the canonical one.
+        let canonical = hash(b"preflight-closure-canonical");
+        insert_alias(db, ids[1], canonical).await;
+        delegation_mode::ActiveModel {
+            delegation_id: Set(ids[3]),
+            mode: Set("terminal".to_owned()),
+        }
+        .insert(db)
+        .await
+        .unwrap();
+
+        let roots = [ids[0]];
+        let expected = load_chain_lock_ids_and_modes(db, &roots).await.unwrap();
+        let graph = PreflightGraph::load(db, &roots, None, None).await.unwrap();
+        let actual = graph.closure_with_modes(&roots).unwrap().unwrap();
+        assert_eq!(actual.nodes, expected.nodes);
+        assert!(actual.nodes.contains(&canonical));
+        assert!(!actual.nodes.contains(&ids[1]));
+        assert_eq!(actual.edges, expected.edges);
+        for (id, mode) in &expected.modes {
+            assert_eq!(actual.modes.get(id), Some(mode));
+        }
+        // Unmarked delegations are derived, not left out.
+        assert!(ids.iter().all(|id| actual.modes.contains_key(id)));
+
+        // Roots are compared as a set, and a graph for other roots is not used.
+        assert!(graph.closure_with_modes(&[ids[0], ids[0]]).is_some());
+        assert!(graph.closure_with_modes(&[ids[1]]).is_none());
+        assert!(graph.snapshot_for(&[ids[1]]).is_none());
+        assert!(graph.snapshot_for(&roots).is_some());
     }
 
     #[tokio::test]
