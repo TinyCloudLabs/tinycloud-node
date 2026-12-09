@@ -2,11 +2,16 @@ use super::*;
 use crate::space_purge_fence::{FenceError, SpaceProbe, SpacePurgeFence};
 use std::collections::BTreeMap;
 
+/// `carried` is the state the route already read for this request: it is used
+/// instead of reading each space again when it covers every space of the
+/// invocation, and the owner-fenced refusal below applies to it unchanged.
+/// The commit transaction's `lock_live` stays the authority on the fence.
 pub(super) async fn probe<B: StorageSetup, K: Secrets, C: ConnectionTrait>(
     conn: &C,
     fence: Option<&SpacePurgeFence>,
     info: &crate::util::InvocationInfo,
     mode: InvokeMode,
+    carried: Option<&BTreeMap<SpaceId, SpaceProbe>>,
 ) -> Result<(InvokeMode, Option<BTreeMap<SpaceId, SpaceProbe>>), TxError<B, K>> {
     let Some(fence) = fence else {
         return Ok((mode, None));
@@ -21,15 +26,19 @@ pub(super) async fn probe<B: StorageSetup, K: Secrets, C: ConnectionTrait>(
     } else {
         mode
     };
+    let carried = carried.filter(|states| info.spaces().all(|space| states.contains_key(space)));
     let mut probes = BTreeMap::new();
     for space in info.spaces() {
         if probes.contains_key(space) {
             continue;
         }
-        let state = fence
-            .probe(conn, space)
-            .await
-            .map_err(|err| database_error::<B, K>(err))?;
+        let state = match carried.and_then(|states| states.get(space)) {
+            Some(state) => *state,
+            None => fence
+                .probe(conn, space)
+                .await
+                .map_err(|err| database_error::<B, K>(err))?,
+        };
         if state.fenced
             && info.invoker.starts_with("did:pkh:")
             && did_principal_matches(space.did().as_str(), &info.invoker)

@@ -2,6 +2,9 @@
 #[path = "db/cacao_terminal_mode_tests.rs"]
 mod cacao_terminal_mode_tests;
 #[cfg(test)]
+#[path = "db/preflight_tests.rs"]
+mod preflight_tests;
+#[cfg(test)]
 #[path = "db/purge_readmission_tests.rs"]
 mod purge_readmission_tests;
 #[cfg(test)]
@@ -462,6 +465,37 @@ pub struct KvInvokeOptions {
     /// it reads no value and answers [`InvocationOutcome::KvBatchUnchanged`]
     /// alone. Either way it is authorized and its read audited as usual.
     pub kv_batch_if_none_match: Option<Vec<[u8; 32]>>,
+    /// What the route read before the upload; see [`Preflight`].
+    pub preflight: Preflight,
+}
+
+/// What a write's route already read, carried into core so the pre-checks
+/// after the body upload need not read it again. Everything here is an early
+/// reject or a lock key; the commit transaction takes its own authorization
+/// graph and fence locks under the guards, and those stay authoritative.
+#[derive(Debug, Clone, Default)]
+pub struct Preflight {
+    pub(crate) graph: Option<crate::auth_graph::PreflightGraph>,
+    pub(crate) probes:
+        Option<std::collections::BTreeMap<SpaceId, crate::space_purge_fence::SpaceProbe>>,
+}
+
+impl Preflight {
+    /// The closure the route loaded when it authorized the invocation
+    /// ([`SpaceDatabase::authorize_admitted_preflight`]).
+    pub fn with_graph(mut self, graph: crate::auth_graph::PreflightGraph) -> Self {
+        self.graph = Some(graph);
+        self
+    }
+
+    /// Each invocation space's fence state, as the route probed it.
+    pub fn with_probes(
+        mut self,
+        probes: std::collections::BTreeMap<SpaceId, crate::space_purge_fence::SpaceProbe>,
+    ) -> Self {
+        self.probes = Some(probes);
+        self
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -702,6 +736,33 @@ async fn verify_invocation_authorization<C: ConnectionTrait>(
     invocation::authorize_admitted(conn, invocation, now, Some(&graph), delegated_sql_caveats).await
 }
 
+/// [`invocation_authorization_graph`] that keeps the loaded closure for reuse
+/// by the rest of the same request (see [`Preflight`]).
+async fn invocation_preflight_graph<C: ConnectionTrait>(
+    conn: &C,
+    roots: &[Hash],
+    identity: Option<&crate::renewal::RenewalNodeIdentity>,
+    now: OffsetDateTime,
+    encryption: Option<&ColumnEncryption>,
+) -> Result<crate::auth_graph::PreflightGraph, invocation::Error> {
+    let identity = identity.map(|identity| {
+        (
+            identity.stable_node_did.as_str(),
+            identity.renewer_did.as_str(),
+            identity.epoch,
+            now.unix_timestamp(),
+        )
+    });
+    crate::auth_graph::PreflightGraph::load(conn, roots, identity, encryption)
+        .await
+        .map_err(|error| match error {
+            crate::auth_graph::ChainTraversalError::Db(error) => invocation::Error::Db(error),
+            crate::auth_graph::ChainTraversalError::LimitExceeded => {
+                invocation::InvocationError::ChainTraversalLimitExceeded.into()
+            }
+        })
+}
+
 /// Reject unauthorized or unhosted mutations before any content upload.
 /// The commit transaction repeats authorization after the sequence lock.
 /// `check_hosted` is false only where the caller's registration statement
@@ -718,8 +779,11 @@ async fn authorize_mutation_preupload<C: ConnectionTrait, B: StorageSetup, K: Se
     check_hosted: bool,
     fence: Option<&crate::space_purge_fence::SpacePurgeFence>,
     encryption: Option<&ColumnEncryption>,
+    preflight: &Preflight,
 ) -> Result<(), TxError<B, K>> {
-    let (mode, lifecycle) = space_purge::probe::<B, K, _>(conn, fence, &invocation.0, mode).await?;
+    let (mode, lifecycle) =
+        space_purge::probe::<B, K, _>(conn, fence, &invocation.0, mode, preflight.probes.as_ref())
+            .await?;
     match mode {
         InvokeMode::Admitted => {
             let roots = invocation
@@ -729,15 +793,33 @@ async fn authorize_mutation_preupload<C: ConnectionTrait, B: StorageSetup, K: Se
                 .copied()
                 .map(Hash::from)
                 .collect::<Vec<_>>();
-            let graph =
-                invocation_authorization_graph(conn, &roots, renewal_identity, now, encryption)
+            // The route's own load of this closure, when it ran one for these
+            // roots; the commit transaction loads its own under the guards.
+            let loaded;
+            let graph = match preflight
+                .graph
+                .as_ref()
+                .and_then(|graph| graph.snapshot_for(&roots))
+            {
+                Some(graph) => graph,
+                None => {
+                    loaded = invocation_authorization_graph(
+                        conn,
+                        &roots,
+                        renewal_identity,
+                        now,
+                        encryption,
+                    )
                     .await
                     .map_err(TxError::<B, K>::from)?;
+                    &loaded
+                }
+            };
             invocation::authorize_admitted(
                 conn,
                 &invocation.0,
                 now,
-                Some(&graph),
+                Some(graph),
                 delegated_sql_caveats,
             )
             .await
@@ -1495,6 +1577,23 @@ where
     where
         K: Secrets,
     {
+        self.authorize_admitted_preflight(invocation, now)
+            .await
+            .map(|_| ())
+    }
+
+    /// [`Self::authorize_admitted`] that hands back the ancestor closure it
+    /// loaded. A write passes it in its [`KvInvokeOptions::preflight`] so the
+    /// pre-checks after the upload read that closure instead of loading it
+    /// again; the commit transaction still loads its own.
+    pub async fn authorize_admitted_preflight(
+        &self,
+        invocation: &crate::AdmittedInvocation,
+        now: OffsetDateTime,
+    ) -> Result<crate::auth_graph::PreflightGraph, crate::models::invocation::Error>
+    where
+        K: Secrets,
+    {
         let invocation_info = &invocation.invocation().0;
         if self.secrets.renewal_seed().is_some_and(|seed| {
             crate::renewal::renewal_identity_from_seed(seed).0 == invocation_info.invoker
@@ -1515,7 +1614,7 @@ where
             .copied()
             .map(Hash::from)
             .collect::<Vec<_>>();
-        let graph = invocation_authorization_graph(
+        let graph = invocation_preflight_graph(
             &self.conn,
             &roots,
             self.renewal_identity.as_ref(),
@@ -1527,10 +1626,11 @@ where
             &self.conn,
             invocation_info,
             now,
-            Some(&graph),
+            Some(graph.snapshot()),
             self.delegated_sql_caveats,
         )
-        .await
+        .await?;
+        Ok(graph)
     }
 
     /// Check the persisted revocation state for cited delegations and every
@@ -3732,14 +3832,29 @@ where
         );
         let authz_start = Instant::now();
         let closure_start = Instant::now();
-        let closure = crate::auth_graph::load_chain_lock_ids_and_modes(&self.conn, &guard_roots)
-            .await
-            .map_err(|error| match error {
-                revocation::ChainTraversalError::Db(error) => TxError::Db(error),
-                revocation::ChainTraversalError::LimitExceeded => {
-                    TxError::ChainTraversalLimitExceeded
-                }
-            });
+        // A write's route loaded this closure for its first authorization;
+        // the lock keys and modes come from that load when it was for exactly
+        // these roots (an edge or alias never changes once stored). The
+        // commit transaction below still loads its own graph under the guards.
+        let shared = if guard_roots == roots {
+            options
+                .preflight
+                .graph
+                .as_ref()
+                .and_then(|graph| graph.closure_with_modes(&guard_roots))
+        } else {
+            None
+        };
+        let closure = match shared {
+            Some(closure) => closure,
+            None => {
+                crate::auth_graph::load_chain_lock_ids_and_modes(&self.conn, &guard_roots).await
+            }
+        }
+        .map_err(|error| match error {
+            revocation::ChainTraversalError::Db(error) => TxError::Db(error),
+            revocation::ChainTraversalError::LimitExceeded => TxError::ChainTraversalLimitExceeded,
+        });
         crate::telemetry::observe_stage(
             crate::telemetry::InvocationStage::ChainClosureQuery,
             crate::telemetry::StageOutcome::from(closure.is_ok()),
@@ -3901,6 +4016,7 @@ where
                 &sequence_spaces,
                 &blobs,
                 &attempt_id,
+                &options.preflight,
             ))
             .await;
             match prepared {
@@ -4124,10 +4240,18 @@ where
                 crate::telemetry::StageOutcome::Ok,
                 authz_start.elapsed(),
             );
+            // The current row is read only where it is used: to check a
+            // precondition, or to answer a `kv/del` with the hash it removed.
+            // A put with no precondition on its key needs no read.
+            let delete_keys = kv_delete_keys(&caps);
             let mut deleted_hashes = HashMap::new();
             for key @ (space, path) in &mutation_keys {
+                let precondition = options.preconditions.get(key);
+                if precondition.is_none() && !delete_keys.contains(key) {
+                    continue;
+                }
                 let current = get_kv_entity(&tx, space, path).await?;
-                if let Some(precondition) = options.preconditions.get(key) {
+                if let Some(precondition) = precondition {
                     let matches = kv_precondition_matches(
                         *precondition,
                         current.as_ref().map(|entry| entry.value),
@@ -4231,6 +4355,7 @@ where
     ///
     /// A separate function, not inline in the caller: see
     /// [`Self::persist_registered_blobs`].
+    #[allow(clippy::too_many_arguments)]
     async fn register_preupload(
         &self,
         invocation: &Invocation,
@@ -4239,6 +4364,7 @@ where
         spaces: &[SpaceId],
         blobs: &[(SpaceId, Hash)],
         attempt_id: &str,
+        preflight: &Preflight,
     ) -> Result<Vec<(SpaceId, Hash, i64)>, TxError<B, K>>
     where
         B: StorageSetup,
@@ -4257,6 +4383,7 @@ where
             !claim_checks_hosting,
             self.space_purge_fence.as_deref(),
             self.encryption.as_ref(),
+            preflight,
         )
         .await?;
         for space in spaces {
@@ -4524,6 +4651,7 @@ where
             self.space_purge_fence.as_deref(),
             &invocation.0,
             mode,
+            None,
         )
         .await?;
         let now = OffsetDateTime::now_utc();
@@ -4905,6 +5033,21 @@ pub fn kv_mutation_keys(invocation: &Invocation) -> Vec<(SpaceId, Path)> {
             if resource.service().as_str() != "kv"
                 || !matches!(ability, "tinycloud.kv/put" | "tinycloud.kv/del")
             {
+                return None;
+            }
+            Some((resource.space().clone(), resource.path()?.clone()))
+        })
+        .collect()
+}
+
+/// The `(space, path)` of every `kv/del` among `caps`, the keys whose current
+/// row [`SpaceDatabase::invocation_side_effects`] reports as deleted.
+fn kv_delete_keys(caps: &[crate::util::Capability]) -> HashSet<(SpaceId, Path)> {
+    caps.iter()
+        .filter_map(|cap| {
+            let resource = cap.resource.tinycloud_resource()?;
+            let ability = crate::policy_capability::resolve_alias(cap.ability.as_ref().as_ref());
+            if resource.service().as_str() != "kv" || ability != "tinycloud.kv/del" {
                 return None;
             }
             Some((resource.space().clone(), resource.path()?.clone()))
