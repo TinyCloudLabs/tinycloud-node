@@ -1181,6 +1181,139 @@ impl SeaOrmDatabaseArtifactRepository {
         .await
     }
 
+    /// The mark of a WAL delta: where the stored WAL ends at `revision`, and
+    /// the SHA-256 of its bytes. Written in the transaction of the delta.
+    async fn insert_wal_mark(
+        scope: &FencedWrite,
+        key: (&str, &str, &str),
+        revision: i64,
+        checkpoint_content_hash: &str,
+        delta: &[u8],
+    ) -> Result<(), DbErr> {
+        let (service, space, name) = key;
+        sql_wal_mark::Entity::insert(sql_wal_mark::ActiveModel {
+            service: Set(service.to_string()),
+            space: Set(space.to_string()),
+            name: Set(name.to_string()),
+            revision: Set(revision),
+            checkpoint_content_hash: Set(checkpoint_content_hash.to_string()),
+            wal_end_bytes: Set(i64::try_from(delta.len()).unwrap_or(i64::MAX)),
+            wal_prefix_sha256: Set(sha256_hex(delta)),
+        })
+        .on_conflict(
+            OnConflict::columns([
+                sql_wal_mark::Column::Service,
+                sql_wal_mark::Column::Space,
+                sql_wal_mark::Column::Name,
+                sql_wal_mark::Column::Revision,
+            ])
+            .update_columns([
+                sql_wal_mark::Column::CheckpointContentHash,
+                sql_wal_mark::Column::WalEndBytes,
+                sql_wal_mark::Column::WalPrefixSha256,
+            ])
+            .to_owned(),
+        )
+        .exec_without_returning(scope)
+        .await
+        .map(|_| ())
+    }
+
+    /// PostgreSQL `save_delta` for a caller that derives from exactly
+    /// `base` = (revision, checkpoint hash). The compare-and-swap UPDATE
+    /// computes the new size from the row's own checkpoint size and returns
+    /// it, so the row is not read first (one round trip fewer than read, then
+    /// write). The next revision and the logical hash follow from `base`: the
+    /// update only matches a row that has exactly that revision and checkpoint.
+    ///
+    /// A miss says why from the statement's own snapshot of the row, taken
+    /// before it waited on any concurrent writer: a row that differs from
+    /// `base` is a stale lineage; one that matches it was changed in between,
+    /// which is the concurrent-update conflict.
+    async fn save_delta_cas(
+        &self,
+        key: (&str, &str, &str),
+        base: (i64, &str),
+        payload: &[u8],
+    ) -> Result<DeltaSave, DatabaseArtifactError> {
+        use sea_orm::ConnectionTrait;
+        let (service, space, name) = key;
+        let delta_size_bytes = i64::try_from(payload.len())
+            .map_err(|_| DatabaseArtifactError::PayloadTooLarge(payload.len() as u64))?;
+        let delta_content_hash = hash(payload).to_cid(0x55).to_string();
+        let logical_content_hash = hash(format!("{}:{}", base.1, delta_content_hash).as_bytes())
+            .to_cid(0x55)
+            .to_string();
+        let revision = base.0 + 1;
+        let now = OffsetDateTime::now_utc()
+            .format(&Rfc3339)
+            .expect("current timestamps should format as RFC3339");
+        let single = self.single_statement_marks();
+        let marks = if single {
+            r#", "marked" AS (INSERT INTO "sql_wal_mark" ("service", "space", "name", "revision", "checkpoint_content_hash", "wal_end_bytes", "wal_prefix_sha256") SELECT $1::text, $2::text, $3::text, $4::bigint, $11::text, $8::bigint, $12::text FROM "written" ON CONFLICT ("service", "space", "name", "revision") DO UPDATE SET "checkpoint_content_hash" = EXCLUDED."checkpoint_content_hash", "wal_end_bytes" = EXCLUDED."wal_end_bytes", "wal_prefix_sha256" = EXCLUDED."wal_prefix_sha256" RETURNING 1)"#
+        } else {
+            ""
+        };
+        let sql = format!(
+            r#"WITH "current" AS (SELECT "revision", "checkpoint_content_hash" FROM "database_artifact" WHERE "service" = $1 AND "space" = $2 AND "name" = $3), "written" AS (UPDATE "database_artifact" SET "revision" = $4, "content_hash" = $5, "delta_payload" = $6, "delta_content_hash" = $7, "delta_size_bytes" = $8, "size_bytes" = "checkpoint_size_bytes" + $8, "storage_mode" = 'checkpoint+wal', "updated_at" = $9 WHERE "service" = $1 AND "space" = $2 AND "name" = $3 AND "revision" = $10 AND "checkpoint_content_hash" = $11 RETURNING "size_bytes"){marks} SELECT (SELECT count(*) FROM "written")::bigint, (SELECT "size_bytes" FROM "written"), (SELECT "revision" FROM "current"), (SELECT "checkpoint_content_hash" FROM "current")"#
+        );
+        let statement = sea_orm::Statement::from_sql_and_values(
+            sea_orm::DatabaseBackend::Postgres,
+            sql,
+            vec![
+                service.into(),
+                space.into(),
+                name.into(),
+                revision.into(),
+                logical_content_hash.into(),
+                payload.to_vec().into(),
+                delta_content_hash.into(),
+                delta_size_bytes.into(),
+                now.into(),
+                base.0.into(),
+                base.1.into(),
+                sha256_hex(payload).into(),
+            ],
+        );
+        let scope = if single {
+            None
+        } else {
+            Some(self.marked_write_scope(space).await?)
+        };
+        let row = match &scope {
+            Some(scope) => scope.query_one(statement).await?,
+            None => self.conn.query_one(statement).await?,
+        }
+        .ok_or_else(|| DbErr::Custom("a write statement returned no row".to_string()))?;
+        if row.try_get_by_index::<i64>(0)? != 1 {
+            let current = (
+                row.try_get_by_index::<Option<i64>>(2)?,
+                row.try_get_by_index::<Option<String>>(3)?,
+            );
+            return Err(match current {
+                (Some(revision), Some(hash)) if revision == base.0 && hash == base.1 => {
+                    DatabaseArtifactError::Backend(
+                        "concurrent database artifact update".to_string(),
+                    )
+                }
+                (Some(_), Some(_)) => DatabaseArtifactError::StaleLineage,
+                _ => DatabaseArtifactError::MissingCheckpoint,
+            });
+        }
+        let size_bytes = row
+            .try_get_by_index::<Option<i64>>(1)?
+            .ok_or_else(|| DbErr::Custom("a written artifact returned no size".to_string()))?;
+        if let Some(scope) = scope {
+            Self::insert_wal_mark(&scope, key, revision, base.1, payload).await?;
+            scope.commit().await?;
+        }
+        Ok(DeltaSave {
+            revision,
+            size_bytes,
+            delta_size_bytes,
+        })
+    }
+
     /// Share the node's SQLite gate: artifact writes use the capability DB and
     /// must not advance its WAL beneath a delegation transaction's snapshot.
     pub fn with_sqlite_writer_lock(
@@ -1952,6 +2085,26 @@ impl DatabaseArtifactRepository for SeaOrmDatabaseArtifactRepository {
             Some(lock) => Some(lock.lock().await),
             None => None,
         };
+        // PostgreSQL, a caller that derives from a known checkpoint: the
+        // lineage check, the size and the write are one statement; no read
+        // of the row first.
+        if sea_orm::ConnectionTrait::get_database_backend(&self.conn)
+            == sea_orm::DatabaseBackend::Postgres
+        {
+            if let ArtifactExpectation::Derived {
+                revision,
+                checkpoint_content_hash,
+            } = &expected
+            {
+                return self
+                    .save_delta_cas(
+                        (service, space, name),
+                        (*revision, checkpoint_content_hash),
+                        &payload,
+                    )
+                    .await;
+            }
+        }
         let existing = database_artifact::Entity::find_by_id((
             service.to_string(),
             space.to_string(),
@@ -2055,30 +2208,13 @@ impl DatabaseArtifactRepository for SeaOrmDatabaseArtifactRepository {
 
         // The mark commits with the WAL it describes: where the stored WAL
         // ends at this revision, and the SHA-256 of its bytes.
-        sql_wal_mark::Entity::insert(sql_wal_mark::ActiveModel {
-            service: Set(service.to_string()),
-            space: Set(space.to_string()),
-            name: Set(name.to_string()),
-            revision: Set(revision),
-            checkpoint_content_hash: Set(existing.2.clone()),
-            wal_end_bytes: Set(delta_size_bytes),
-            wal_prefix_sha256: Set(sha256_hex(&payload)),
-        })
-        .on_conflict(
-            OnConflict::columns([
-                sql_wal_mark::Column::Service,
-                sql_wal_mark::Column::Space,
-                sql_wal_mark::Column::Name,
-                sql_wal_mark::Column::Revision,
-            ])
-            .update_columns([
-                sql_wal_mark::Column::CheckpointContentHash,
-                sql_wal_mark::Column::WalEndBytes,
-                sql_wal_mark::Column::WalPrefixSha256,
-            ])
-            .to_owned(),
+        Self::insert_wal_mark(
+            &scope,
+            (service, space, name),
+            revision,
+            &existing.2,
+            &payload,
         )
-        .exec_without_returning(&scope)
         .await?;
 
         scope.commit().await?;
@@ -4234,6 +4370,132 @@ mod tests {
                 wal_prefix_sha256: wal_sha256(wal),
             }]
         );
+    }
+
+    /// TC-4642: a PostgreSQL WAL-delta save for a caller that derives from a
+    /// known checkpoint does not read the row first; the compare-and-swap
+    /// UPDATE returns the new size. A base that is not the stored one is still
+    /// refused with the lineage error and writes nothing, and a row that is not
+    /// there is still a missing checkpoint. Run for the single-statement pool
+    /// path and for the purge-fence transaction path.
+    #[tokio::test]
+    async fn postgres_delta_save_checks_its_base_in_the_update() {
+        let Some(fixture) = crate::test_support::PostgresTestSchema::new(
+            "postgres_delta_save_checks_its_base_in_the_update",
+        )
+        .await
+        else {
+            return;
+        };
+        let space = "tinycloud:pkh:eip155:1:0x0000000000000000000000000000000000000002:delta-cas";
+        let keys = std::sync::Arc::new(
+            crate::space_purge_ledger::LedgerKeys::new(
+                "test".into(),
+                std::collections::BTreeMap::from([("test".into(), vec![7; 32])]),
+            )
+            .unwrap(),
+        );
+        let fence =
+            std::sync::Arc::new(crate::space_purge_fence::SpacePurgeFence::new(keys.clone()));
+        fence.set_serving_ready(true);
+        let pool = SeaOrmDatabaseArtifactRepository::new(fixture.conn.clone());
+        let fenced = SeaOrmDatabaseArtifactRepository::new(fixture.conn.clone())
+            .with_space_purge_fence(Some(fence));
+        for (label, repo) in [("pool", pool), ("fence", fenced)] {
+            let name = label;
+            let base = repo
+                .save(
+                    "sql",
+                    space,
+                    name,
+                    b"checkpoint".to_vec().into(),
+                    ArtifactExpectation::Absent,
+                )
+                .await
+                .unwrap();
+            let derived = |revision: i64, checkpoint: &str| ArtifactExpectation::Derived {
+                revision,
+                checkpoint_content_hash: checkpoint.to_string(),
+            };
+            let saved = repo
+                .save_delta(
+                    "sql",
+                    space,
+                    name,
+                    b"first-wal".to_vec().into(),
+                    derived(base.revision, &base.checkpoint_content_hash),
+                )
+                .await
+                .unwrap();
+            assert_eq!(saved.revision, base.revision + 1, "{label}");
+            assert_eq!(saved.delta_size_bytes, 9, "{label}");
+            assert_eq!(saved.size_bytes, 10 + 9, "{label}: checkpoint plus the WAL");
+            let row = |name: &'static str| {
+                let conn = fixture.conn.clone();
+                async move {
+                    database_artifact::Entity::find_by_id((
+                        "sql".to_string(),
+                        space.to_string(),
+                        name.to_string(),
+                    ))
+                    .one(&conn)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                }
+            };
+            let stored = row(name).await;
+            assert_eq!(stored.revision, saved.revision, "{label}");
+            assert_eq!(stored.size_bytes, saved.size_bytes, "{label}");
+            assert_eq!(stored.delta_payload.as_deref(), Some(&b"first-wal"[..]));
+
+            // The revision the caller read is no longer current.
+            let err = repo
+                .save_delta(
+                    "sql",
+                    space,
+                    name,
+                    b"stale-revision".to_vec().into(),
+                    derived(base.revision, &base.checkpoint_content_hash),
+                )
+                .await
+                .expect_err("a delta on a superseded revision must not attach");
+            assert!(
+                matches!(err, DatabaseArtifactError::StaleLineage),
+                "{label}: {err:?}"
+            );
+            // The revision is current but the checkpoint it hydrated is not.
+            let err = repo
+                .save_delta(
+                    "sql",
+                    space,
+                    name,
+                    b"stale-checkpoint".to_vec().into(),
+                    derived(saved.revision, "another-checkpoint"),
+                )
+                .await
+                .expect_err("a delta on another checkpoint must not attach");
+            assert!(
+                matches!(err, DatabaseArtifactError::StaleLineage),
+                "{label}: {err:?}"
+            );
+            assert_eq!(row(name).await, stored, "{label}: nothing was written");
+
+            let err = repo
+                .save_delta(
+                    "sql",
+                    space,
+                    "never-saved",
+                    b"wal".to_vec().into(),
+                    derived(1, "checkpoint"),
+                )
+                .await
+                .expect_err("a delta needs a checkpoint to attach to");
+            assert!(
+                matches!(err, DatabaseArtifactError::MissingCheckpoint),
+                "{label}: {err:?}"
+            );
+        }
     }
 
     #[tokio::test]
