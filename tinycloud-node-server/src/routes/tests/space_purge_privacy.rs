@@ -547,9 +547,9 @@ async fn fenced_delegate_matches_genuine_revoked_chain_without_storing_metadata(
 /// on the main database, hosted unfenced space, one stored grant, single-key
 /// ledger; measured on the second request so first-use work is out of the
 /// count. Purge-fence share: two admission checks (one each side of the
-/// locks) plus core's one probe under the lease. Before this change the route
-/// also probed and each check read one row per identity and key:
-/// 14 statements before, 11 after.
+/// locks) plus core's one probe under the lease. Before TC-4527 this read sent
+/// 14 statements, 11 after TC-4527, and 10 after batching the policy_v3 single-
+/// parent probe into one query.
 #[tokio::test]
 async fn a_delegated_read_sends_the_expected_statements() -> Result<()> {
     let mut owner_key = JWK::generate_secp256k1();
@@ -593,8 +593,8 @@ async fn a_delegated_read_sends_the_expected_statements() -> Result<()> {
     eprintln!("statements={sent} warm={} measured={}", warm.0, measured.0);
     assert_eq!(measured.0, warm.0);
     assert_eq!(
-        sent, 11,
-        "statements for one delegated read (14 before TC-4527)"
+        sent, 10,
+        "statements for one delegated read (14 before TC-4527, 11 before batched policy_v3 probe)"
     );
     Ok(())
 }

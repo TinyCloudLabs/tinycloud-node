@@ -48,6 +48,8 @@ fn graph(edges: &[(Hash, Hash)], rows: &[(Hash, &str)]) -> AuthGraphSnapshot {
             .collect(),
         revoked: HashSet::new(),
         renewal_effective_ends: HashMap::new(),
+        checked_spaces: HashSet::new(),
+        present_spaces: HashSet::new(),
     }
 }
 fn covers(cap: &abilities::Model) -> bool {
