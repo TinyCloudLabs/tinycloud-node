@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.26.39](https://github.com/TinyCloudLabs/tinycloud-node/compare/v1.26.38...v1.26.39) - 2026-12-09
+
+### Changed
+
+- *(core)* Fewer PostgreSQL round trips per write `/invoke`, with no change in what is accepted or stored: a KV put loads its proofs' ancestor closure once for its pre-checks instead of three times (the commit transaction still loads its own under the sequence lock and chain guards), skips the current-row read when the put has no precondition for the key, builds its live-bus hook events from the invocation instead of re-reading the committed rows, and the prepare transaction reuses the route's purge-fence probe. A SQL write's WAL-delta save checks its base revision and checkpoint hash in the compare-and-swap UPDATE instead of reading them first. Measured on PostgreSQL 14: a KV put 43 → 33 round trips, a SQL write 24 → 22 ([#838](https://github.com/TinyCloudLabs/tinycloud-node/pull/838))
+
+### Fixed
+
+- *(core)* `POST /delegate` calls to one `did:key` delegatee no longer hold a database connection while they wait their turn: the node queues them in memory, after its chain and space guards and before taking a connection for the transaction, so a burst of delegations to one key cannot fill the pool ([#836](https://github.com/TinyCloudLabs/tinycloud-node/pull/836))
+- *(node)* The storage-headroom report (`statvfs` per store, every 5 minutes) runs on the blocking pool instead of an async worker, so a slow data disk cannot stall request handling ([#834](https://github.com/TinyCloudLabs/tinycloud-node/pull/834))
+
+### CI
+
+- The logship boundary job has a 50-minute timeout instead of 35 minutes ([#833](https://github.com/TinyCloudLabs/tinycloud-node/pull/833))
+
 ## [1.26.38](https://github.com/TinyCloudLabs/tinycloud-node/compare/v1.26.37...v1.26.38) - 2026-12-08
 
 ### Fixed
