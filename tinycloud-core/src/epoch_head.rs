@@ -250,9 +250,10 @@ pub(crate) struct Append {
     pub(crate) event_orders: Vec<event_order::Model>,
 }
 
-/// Which row of an [`Append`] failed, as far as `transact` tells them apart:
-/// the `epoch` insert (a duplicate epoch, or a space that is not there) is
-/// the one a retried delegation reconciles; every other failure is plain.
+/// Which step of an [`Append`] failed, as far as `transact` tells them apart:
+/// the `epoch` insert (any failure the database does not pin on another
+/// table's row, see `is_epoch_error`) is the one a retried delegation
+/// reconciles; a failed edge or event row and the row-count gate are plain.
 pub(crate) enum AppendError {
     Epoch(DbErr),
     Other(DbErr),
@@ -410,16 +411,23 @@ fn values(rows: impl IntoIterator<Item = Vec<Value>>, binds: &mut Vec<Value>) ->
         .join(",")
 }
 
-/// Whether a failed fused append failed on the `epoch` row, which is how
-/// [`Append::save_fused`] tells it apart: the duplicate primary key
-/// (`pk-epoch`) and the foreign key to `space` are errors of the `epoch` table.
+/// Whether a failed fused append is reported as the `epoch` insert failing,
+/// as the separate `epoch` insert's every error was (`TxError::EpochInsert`:
+/// the delegation path's reconcile and its classifier-miss metric, the "epoch
+/// insert failed" log). It is, unless the database names a row of another
+/// table as the one that failed: a lost connection, a statement timeout
+/// (57014) or a cancel cannot be told apart from the epoch insert failing and
+/// stay one, and so do the duplicate primary key (`pk-epoch`) and the foreign
+/// key to `space`. A failed `epoch_order` or `event_order` row, which was
+/// plain `TxError::Db`, still is.
 fn is_epoch_error(error: &DbErr) -> bool {
     let (DbErr::Exec(RuntimeErr::SqlxError(SqlxError::Database(error)))
     | DbErr::Query(RuntimeErr::SqlxError(SqlxError::Database(error)))) = error
     else {
-        return false;
+        return true;
     };
-    error.constraint() == Some("pk-epoch") || error.table() == Some("epoch")
+    error.constraint() == Some("pk-epoch")
+        || !matches!(error.table(), Some(table) if table != "epoch")
 }
 
 /// Record each `(space, id, seq)` as its space's only head: the epoch just
