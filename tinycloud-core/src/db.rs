@@ -2,6 +2,9 @@
 #[path = "db/cacao_terminal_mode_tests.rs"]
 mod cacao_terminal_mode_tests;
 #[cfg(test)]
+#[path = "db/epoch_append_tests.rs"]
+mod epoch_append_tests;
+#[cfg(test)]
 #[path = "db/preflight_tests.rs"]
 mod preflight_tests;
 #[cfg(test)]
@@ -5389,7 +5392,7 @@ fn delegation_guard_roots(retained_hash: Hash, parent_hashes: &[Hash]) -> Vec<Ha
     keys
 }
 
-fn is_pk_epoch_conflict(error: &DbErr) -> bool {
+pub(crate) fn is_pk_epoch_conflict(error: &DbErr) -> bool {
     match error {
         DbErr::Exec(RuntimeErr::SqlxError(SqlxError::Database(db_err)))
         | DbErr::Query(RuntimeErr::SqlxError(SqlxError::Database(db_err))) => {
@@ -6076,37 +6079,14 @@ pub(crate) async fn transact_verified<S: StorageSetup, K: Secrets>(
     // If all spaces were filtered out, we still process delegations below
     // but skip epoch/event ordering creation
     if !event_spaces.is_empty() {
-        // Next per-space sequence: one ungrouped MAX(seq) query per space
-        // (spaces per commit are ~1). A grouped `GROUP BY space` aggregate gets
-        // no min/max index shortcut and scans the index range per write; the
-        // ungrouped form gets the O(log n) backward index probe on
-        // `idx_event_order_space_seq`. Spaces with no events yield NULL and stay
-        // absent from the map, so the later `.remove().unwrap_or(0)` still starts
-        // them at sequence 0 — matching the grouped query's empty-group behavior.
-        let mut max_seqs: HashMap<SpaceIdWrap, i64> = HashMap::new();
-        for space in event_spaces.keys() {
-            let max_seq = event_order::Entity::find()
-                .filter(event_order::Column::Space.eq(SpaceIdWrap(space.clone())))
-                .select_only()
-                .column_as(event_order::Column::Seq.max(), "max_seq")
-                .into_tuple::<Option<i64>>()
-                .one(db)
-                .await?
-                .flatten();
-            if let Some(seq) = max_seq {
-                let next = seq.checked_add(1).ok_or_else(|| {
-                    DbErr::Custom(format!("event_order seq overflow in space {space}"))
-                })?;
-                max_seqs.insert(SpaceIdWrap(space.clone()), next);
-            }
-        }
-
-        // The current heads of each space (TC-1274): O(#heads) from the
-        // `epoch_head` cache, falling back to history only for a space whose
-        // cache is not provably current. The sequence locks taken above are
-        // held to commit.
+        // The next sequence of each space and its current heads (TC-1274):
+        // O(#heads) from the `epoch_head` cache, falling back to history only
+        // for a space whose cache is not provably current. Spaces with no
+        // events stay absent from `max_seqs`, so the later
+        // `.remove().unwrap_or(0)` still starts them at sequence 0. The
+        // sequence locks taken above are held to commit.
         let head_spaces: Vec<SpaceIdWrap> = event_spaces.keys().cloned().map(SpaceIdWrap).collect();
-        let mut heads = crate::epoch_head::current(db, &head_spaces, &max_seqs).await?;
+        let (mut max_seqs, mut heads) = crate::epoch_head::read(db, &head_spaces).await?;
 
         // get all the orderings and associated data
         let (epoch_order, space_order, event_order, epochs) = event_spaces
@@ -6128,8 +6108,7 @@ pub(crate) async fn transact_verified<S: StorageSetup, K: Secrets>(
                             child: epoch,
                             space: space.clone().into(),
                         })
-                        .map(epoch_order::ActiveModel::from)
-                        .collect::<Vec<epoch_order::ActiveModel>>(),
+                        .collect::<Vec<epoch_order::Model>>(),
                     (
                         space.clone(),
                         (
@@ -6153,8 +6132,7 @@ pub(crate) async fn transact_verified<S: StorageSetup, K: Secrets>(
                             epoch,
                             epoch_seq: es as i64,
                         })
-                        .map(event_order::ActiveModel::from)
-                        .collect::<Vec<event_order::ActiveModel>>(),
+                        .collect::<Vec<event_order::Model>>(),
                     epoch::Model {
                         seq,
                         id: epoch,
@@ -6164,56 +6142,94 @@ pub(crate) async fn transact_verified<S: StorageSetup, K: Secrets>(
             })
             .fold(
                 (
-                    Vec::<epoch_order::ActiveModel>::new(),
+                    Vec::<epoch_order::Model>::new(),
                     HashMap::<SpaceId, (i64, Hash, Vec<Hash>, HashMap<Hash, i64>)>::new(),
-                    Vec::<event_order::ActiveModel>::new(),
-                    Vec::<epoch::ActiveModel>::new(),
+                    Vec::<event_order::Model>::new(),
+                    Vec::<epoch::Model>::new(),
                 ),
                 |(mut eo, mut so, mut ev, mut ep), (eo2, order, ev2, ep2)| {
                     eo.extend(eo2);
                     ev.extend(ev2);
                     so.insert(order.0, order.1);
-                    ep.push(ep2.into());
+                    ep.push(ep2);
                     (eo, so, ev, ep)
                 },
             );
 
-        // save epochs
-        epoch::Entity::insert_many(epochs)
-            .exec(db)
-            .await
-            .map_err(|e| {
-                tracing::error!(
-                    operation = "epoch_insert",
-                    error_class = "database",
-                    "epoch insert failed"
-                );
-                TxError::EpochInsert(e)
-            })?;
+        let appended = crate::epoch_head::Append {
+            epochs,
+            epoch_orders: epoch_order,
+            event_orders: event_order,
+        };
+        if db.get_database_backend() == sea_orm::DatabaseBackend::Postgres
+            && appended.fits_one_statement()
+        {
+            // TC-4642: the epochs, each space's head, the epoch orderings and
+            // the event orderings are one statement on PostgreSQL. Each space's
+            // only head is now the epoch just appended: its parents were all of
+            // the previous heads.
+            appended
+                .save_fused(db, &heads)
+                .await
+                .map_err(|error| match error {
+                    crate::epoch_head::AppendError::Epoch(e) => {
+                        tracing::error!(
+                            operation = "epoch_insert",
+                            error_class = "database",
+                            "epoch insert failed"
+                        );
+                        TxError::EpochInsert(e)
+                    }
+                    crate::epoch_head::AppendError::Other(e) => TxError::Db(e),
+                })?;
+        } else {
+            // save epochs
+            epoch::Entity::insert_many(appended.epochs.into_iter().map(epoch::ActiveModel::from))
+                .exec(db)
+                .await
+                .map_err(|e| {
+                    tracing::error!(
+                        operation = "epoch_insert",
+                        error_class = "database",
+                        "epoch insert failed"
+                    );
+                    TxError::EpochInsert(e)
+                })?;
 
-        // Each space's only head is now the epoch just appended: its parents
-        // were all of the previous heads.
-        crate::epoch_head::advance(
-            db,
-            &heads,
-            space_order
-                .iter()
-                .map(|(space, (seq, epoch, _, _))| (SpaceIdWrap(space.clone()), *epoch, *seq))
-                .collect(),
-        )
-        .await?;
+            // Each space's only head is now the epoch just appended: its
+            // parents were all of the previous heads.
+            crate::epoch_head::advance(
+                db,
+                &heads,
+                space_order
+                    .iter()
+                    .map(|(space, (seq, epoch, _, _))| (SpaceIdWrap(space.clone()), *epoch, *seq))
+                    .collect(),
+            )
+            .await?;
 
-        // save epoch orderings
-        if !epoch_order.is_empty() {
-            epoch_order::Entity::insert_many(epoch_order)
+            // save epoch orderings
+            if !appended.epoch_orders.is_empty() {
+                epoch_order::Entity::insert_many(
+                    appended
+                        .epoch_orders
+                        .into_iter()
+                        .map(epoch_order::ActiveModel::from),
+                )
                 .exec(db)
                 .await?;
-        }
+            }
 
-        // save event orderings
-        event_order::Entity::insert_many(event_order)
+            // save event orderings
+            event_order::Entity::insert_many(
+                appended
+                    .event_orders
+                    .into_iter()
+                    .map(event_order::ActiveModel::from),
+            )
             .exec(db)
             .await?;
+        }
 
         let mut delegation_cids = Vec::new();
         for (hash, event) in event_hashes {

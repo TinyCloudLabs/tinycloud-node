@@ -109,6 +109,9 @@ pub const STATEMENT_TABLES: &[&str] = &[
 const STATEMENT_NS_MAX: u64 = 86_400_000_000_000;
 const STATEMENT_LABEL_BITS: u32 = 12;
 
+/// How `tinycloud-core`'s fused PostgreSQL epoch append starts.
+const FUSED_EPOCH_APPEND: &[u8] = b"WITH epoch_ins AS (INSERT INTO \"epoch\"";
+
 fn contains_ascii_case_insensitive(haystack: &[u8], needle: &[u8]) -> bool {
     haystack
         .windows(needle.len())
@@ -117,6 +120,17 @@ fn contains_ascii_case_insensitive(haystack: &[u8], needle: &[u8]) -> bool {
 
 fn statement_labels(sql: &str) -> (u8, u8) {
     let mut bytes = sql.trim_ascii_start().as_bytes();
+    // The fused epoch append (TC-4642) is several CTEs, which the single-CTE
+    // rule below would leave in `other/other`, the bucket for statements that
+    // are not classified. It is the epoch insert first and every other row
+    // depends on it, so it is labelled by that insert.
+    if bytes.starts_with(FUSED_EPOCH_APPEND) {
+        return (
+            u8::try_from(STATEMENT_OPS.iter().position(|label| *label == "insert").unwrap())
+                .unwrap(),
+            u8::try_from(STATEMENT_TABLES.binary_search(&"epoch").unwrap()).unwrap(),
+        );
+    }
     let mut first = bytes
         .split(|byte| !byte.is_ascii_alphabetic())
         .next()
@@ -568,6 +582,16 @@ mod statement_tests {
                 r#"WITH "q" AS (SELECT 1) SELECT * FROM "kv_write""#,
                 "select",
                 "kv_write",
+            ),
+            (
+                r#"WITH epoch_ins AS (INSERT INTO "epoch" ("seq","id","space") VALUES ($1,$2,$3) RETURNING "id"), epoch_done AS (SELECT count(*) AS n FROM epoch_ins), event_ins AS (INSERT INTO "event_order" ("seq") SELECT v.seq FROM epoch_done CROSS JOIN (VALUES ($4)) AS v(seq) WHERE epoch_done.n = 1) SELECT n FROM epoch_done"#,
+                "insert",
+                "epoch",
+            ),
+            (
+                r#"WITH "q" AS (SELECT 1), epoch_ins AS (INSERT INTO "epoch" ("id") VALUES ($1)) SELECT 1"#,
+                "other",
+                "other",
             ),
             ("SELECT * FROM secret_private", "select", "other"),
             ("PRAGMA busy_timeout = 1000", "other", "other"),

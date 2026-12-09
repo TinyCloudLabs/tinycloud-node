@@ -23,15 +23,19 @@
 
 use std::collections::HashMap;
 
+use sea_orm::error::SqlxError;
 use sea_orm::{
-    sea_query::Expr, ColumnTrait, ConnectionTrait, DbErr, EntityTrait, QueryFilter, QueryOrder,
-    QuerySelect,
+    sea_query::Expr, ColumnTrait, ConnectionTrait, DatabaseBackend, DbErr, EntityTrait,
+    QueryFilter, QueryOrder, QuerySelect, RuntimeErr, Statement, Value,
 };
 
 use crate::hash::Hash;
 use crate::models::{epoch, epoch_head};
 use crate::relationships::{epoch_order, event_order};
 use crate::types::SpaceIdWrap;
+
+#[cfg(test)]
+mod fused_tests;
 
 /// The next `seq` of `space`: one past its largest `event_order.seq`, or
 /// `None` for a space with no events yet. `transact` computes the same value.
@@ -109,6 +113,87 @@ pub(crate) struct Heads {
     cached_rows: HashMap<SpaceIdWrap, usize>,
 }
 
+type Cached = HashMap<SpaceIdWrap, Vec<(Hash, i64)>>;
+
+/// The next `seq` of each of `spaces` (absent for a space with no events) and
+/// the heads `transact` builds on, read under the sequence locks of `spaces`.
+///
+/// On PostgreSQL the largest `seq` of every space and its cached heads are one
+/// statement (TC-4642), where each was a statement of its own. It runs after
+/// the sequence locks, as a statement of its own: its snapshot is taken then,
+/// so it sees every commit of an earlier holder of a lock. Other backends read
+/// them one by one, as before.
+pub(crate) async fn read<C: ConnectionTrait>(
+    db: &C,
+    spaces: &[SpaceIdWrap],
+) -> Result<(HashMap<SpaceIdWrap, i64>, Heads), DbErr> {
+    if db.get_database_backend() == DatabaseBackend::Postgres {
+        let (next_seqs, cached) = read_fused(db, spaces).await?;
+        let heads = plan_heads(db, spaces, &next_seqs, cached).await?;
+        return Ok((next_seqs, heads));
+    }
+    // One ungrouped MAX(seq) query per space (spaces per commit are ~1). A
+    // grouped `GROUP BY space` aggregate gets no min/max index shortcut and
+    // scans the index range per write; the ungrouped form gets the O(log n)
+    // backward index probe on `idx_event_order_space_seq`.
+    let mut next_seqs = HashMap::new();
+    for space in spaces {
+        if let Some(next) = next_seq(db, space).await? {
+            next_seqs.insert(space.clone(), next);
+        }
+    }
+    let heads = current(db, spaces, &next_seqs).await?;
+    Ok((next_seqs, heads))
+}
+
+/// [`read`] on PostgreSQL: one row per cached head, or one row with no head
+/// for a space without any. `MAX(seq)` stays an ungrouped scalar subquery per
+/// space, which gets the same backward index probe as the standalone query.
+/// No cast and no `AS alias(columns)`, so the db pool still classifies it as
+/// read-only.
+async fn read_fused<C: ConnectionTrait>(
+    db: &C,
+    spaces: &[SpaceIdWrap],
+) -> Result<(HashMap<SpaceIdWrap, i64>, Cached), DbErr> {
+    let mut next_seqs = HashMap::new();
+    let mut cached = Cached::new();
+    if spaces.is_empty() {
+        return Ok((next_seqs, cached));
+    }
+    let values = (1..=spaces.len())
+        .map(|i| format!("(${i})"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let rows = db
+        .query_all(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            format!(
+                "SELECT v.column1 AS space, \
+                 (SELECT MAX(eo.seq) FROM event_order AS eo WHERE eo.space = v.column1) AS max_seq, \
+                 h.id AS head_id, h.seq AS head_seq \
+                 FROM (VALUES {values}) AS v \
+                 LEFT JOIN epoch_head AS h ON h.space = v.column1 \
+                 ORDER BY v.column1, h.id"
+            ),
+            spaces.iter().cloned().map(Value::from),
+        ))
+        .await?;
+    for row in rows {
+        let space = row.try_get_by_index::<SpaceIdWrap>(0)?;
+        if let Some(max) = row.try_get_by_index::<Option<i64>>(1)? {
+            let next = max.checked_add(1).ok_or_else(|| {
+                DbErr::Custom(format!("event_order seq overflow in space {}", space.0))
+            })?;
+            next_seqs.insert(space.clone(), next);
+        }
+        if let Some(id) = row.try_get_by_index::<Option<Hash>>(2)? {
+            let seq = row.try_get_by_index::<i64>(3)?;
+            cached.entry(space).or_default().push((id, seq));
+        }
+    }
+    Ok((next_seqs, cached))
+}
+
 /// The current heads of each of `spaces`. `next_seqs` holds each space's next
 /// seq as `transact` computed it (absent for a space with no events). The
 /// caller holds the sequence lock of every space and, after appending one
@@ -118,7 +203,18 @@ pub(crate) async fn current<C: ConnectionTrait>(
     spaces: &[SpaceIdWrap],
     next_seqs: &HashMap<SpaceIdWrap, i64>,
 ) -> Result<Heads, DbErr> {
-    let mut cached = cached_heads(db, spaces).await?;
+    let cached = cached_heads(db, spaces).await?;
+    plan_heads(db, spaces, next_seqs, cached).await
+}
+
+/// The heads of `spaces` given their `cached` rows: the cache where it is
+/// provably current, the anti-join for a space where it is not.
+async fn plan_heads<C: ConnectionTrait>(
+    db: &C,
+    spaces: &[SpaceIdWrap],
+    next_seqs: &HashMap<SpaceIdWrap, i64>,
+    mut cached: Cached,
+) -> Result<Heads, DbErr> {
     let mut parents = HashMap::new();
     let mut cached_rows = HashMap::new();
     let mut stale = Vec::new();
@@ -144,6 +240,194 @@ pub(crate) async fn current<C: ConnectionTrait>(
         parents,
         cached_rows,
     })
+}
+
+/// Everything `transact` appends to the epoch tables: one epoch per space, the
+/// edges from its parents, and an ordering row for each of its events.
+pub(crate) struct Append {
+    pub(crate) epochs: Vec<epoch::Model>,
+    pub(crate) epoch_orders: Vec<epoch_order::Model>,
+    pub(crate) event_orders: Vec<event_order::Model>,
+}
+
+/// Which step of an [`Append`] failed, as far as `transact` tells them apart:
+/// the `epoch` insert (any failure the database does not pin on another
+/// table's row, see `is_epoch_error`) is the one a retried delegation
+/// reconciles; a failed edge or event row and the row-count gate are plain.
+pub(crate) enum AppendError {
+    Epoch(DbErr),
+    Other(DbErr),
+}
+
+/// Most bind values one fused statement carries; PostgreSQL allows 65535.
+/// Larger appends take the per-table inserts, as before.
+const MAX_FUSED_BINDS: usize = 30_000;
+
+impl Append {
+    /// Whether one statement can carry every row: per space 3 binds for the
+    /// epoch and 3 for its head, 3 per edge, 5 per event.
+    pub(crate) fn fits_one_statement(&self) -> bool {
+        self.epochs.len() * 6 + self.epoch_orders.len() * 3 + self.event_orders.len() * 5
+            <= MAX_FUSED_BINDS
+    }
+
+    /// PostgreSQL: the `epoch` rows, each space's `epoch_head` row, the
+    /// `epoch_order` edges and the `event_order` rows in ONE statement
+    /// (TC-4642), where each was a statement of its own.
+    ///
+    /// The epoch insert comes first: `epoch_done` counts what it returned, and
+    /// every other insert selects from that one row, so none of them starts
+    /// before the epoch insert has finished and a duplicate epoch is the error
+    /// reported, as it was when the epoch was its own statement. They also
+    /// write only if it inserted every epoch asked for; otherwise the
+    /// statement writes nothing else and the append fails. Every foreign key
+    /// is checked at the end of the statement, after all rows are in.
+    /// The head follows `advance`: a space with no cached row inserts one, a
+    /// space with one cached row updates it. A space with several cached rows
+    /// (a fork) keeps `advance`'s delete-and-insert, after the statement.
+    /// The caller holds every space's sequence lock, and `heads` was read after
+    /// it, so the cached row counts are exact.
+    pub(crate) async fn save_fused<C: ConnectionTrait>(
+        self,
+        db: &C,
+        heads: &Heads,
+    ) -> Result<(), AppendError> {
+        let expected = self.epochs.len();
+        let mut binds: Vec<Value> = Vec::new();
+        let (mut fresh, mut moved, mut forked) = (Vec::new(), Vec::new(), Vec::new());
+        for epoch in &self.epochs {
+            let head = vec![
+                Value::from(epoch.space.clone()),
+                Value::from(epoch.id),
+                Value::from(epoch.seq),
+            ];
+            match heads.cached_rows.get(&epoch.space).copied().unwrap_or(0) {
+                0 => fresh.push(head),
+                1 => moved.push(head),
+                _ => forked.push((epoch.space.clone(), epoch.id, epoch.seq)),
+            }
+        }
+        let epoch_rows = values(
+            self.epochs.iter().map(|epoch| {
+                vec![
+                    Value::from(epoch.seq),
+                    Value::from(epoch.id),
+                    Value::from(epoch.space.clone()),
+                ]
+            }),
+            &mut binds,
+        );
+        let mut ctes = vec![
+            format!(
+                r#"epoch_ins AS (INSERT INTO "epoch" ("seq","id","space") VALUES {epoch_rows} RETURNING "id")"#
+            ),
+            "epoch_done AS (SELECT count(*) AS n FROM epoch_ins)".to_owned(),
+        ];
+        if !fresh.is_empty() {
+            let rows = values(fresh, &mut binds);
+            ctes.push(format!(
+                r#"head_ins AS (INSERT INTO "epoch_head" ("space","id","seq") SELECT v."space",v."id",v."seq" FROM epoch_done CROSS JOIN (VALUES {rows}) AS v("space","id","seq") WHERE epoch_done.n = {expected})"#
+            ));
+        }
+        if !moved.is_empty() {
+            let rows = values(moved, &mut binds);
+            ctes.push(format!(
+                r#"head_upd AS (UPDATE "epoch_head" AS h SET "id" = v."id", "seq" = v."seq" FROM epoch_done CROSS JOIN (VALUES {rows}) AS v("space","id","seq") WHERE h."space" = v."space" AND epoch_done.n = {expected})"#
+            ));
+        }
+        if !self.epoch_orders.is_empty() {
+            let rows = values(
+                self.epoch_orders.iter().map(|edge| {
+                    vec![
+                        Value::from(edge.parent),
+                        Value::from(edge.child),
+                        Value::from(edge.space.clone()),
+                    ]
+                }),
+                &mut binds,
+            );
+            ctes.push(format!(
+                r#"order_ins AS (INSERT INTO "epoch_order" ("parent","child","space") SELECT v."parent",v."child",v."space" FROM epoch_done CROSS JOIN (VALUES {rows}) AS v("parent","child","space") WHERE epoch_done.n = {expected})"#
+            ));
+        }
+        let rows = values(
+            self.event_orders.iter().map(|event| {
+                vec![
+                    Value::from(event.seq),
+                    Value::from(event.epoch),
+                    Value::from(event.epoch_seq),
+                    Value::from(event.event),
+                    Value::from(event.space.clone()),
+                ]
+            }),
+            &mut binds,
+        );
+        ctes.push(format!(
+            r#"event_ins AS (INSERT INTO "event_order" ("seq","epoch","epoch_seq","event","space") SELECT v."seq",v."epoch",v."epoch_seq",v."event",v."space" FROM epoch_done CROSS JOIN (VALUES {rows}) AS v("seq","epoch","epoch_seq","event","space") WHERE epoch_done.n = {expected})"#
+        ));
+        let row = db
+            .query_one(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                format!("WITH {} SELECT n FROM epoch_done", ctes.join(", ")),
+                binds,
+            ))
+            .await
+            .map_err(|error| {
+                if is_epoch_error(&error) {
+                    AppendError::Epoch(error)
+                } else {
+                    AppendError::Other(error)
+                }
+            })?;
+        let inserted = row
+            .ok_or_else(|| DbErr::Custom("a write statement returned no row".to_string()))
+            .and_then(|row| row.try_get_by_index::<i64>(0))
+            .map_err(AppendError::Other)?;
+        if usize::try_from(inserted) != Ok(expected) {
+            return Err(AppendError::Other(DbErr::Custom(format!(
+                "epoch insert wrote {inserted} of {expected} rows"
+            ))));
+        }
+        advance(db, heads, forked).await.map_err(AppendError::Other)
+    }
+}
+
+/// A `VALUES` list for `rows`, `($n,$n+1,..),..`, appending their values to
+/// `binds`.
+fn values(rows: impl IntoIterator<Item = Vec<Value>>, binds: &mut Vec<Value>) -> String {
+    rows.into_iter()
+        .map(|row| {
+            let placeholders = row
+                .into_iter()
+                .map(|value| {
+                    binds.push(value);
+                    format!("${}", binds.len())
+                })
+                .collect::<Vec<_>>()
+                .join(",");
+            format!("({placeholders})")
+        })
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// Whether a failed fused append is reported as the `epoch` insert failing,
+/// as the separate `epoch` insert's every error was (`TxError::EpochInsert`:
+/// the delegation path's reconcile and its classifier-miss metric, the "epoch
+/// insert failed" log). It is, unless the database names a row of another
+/// table as the one that failed: a lost connection, a statement timeout
+/// (57014) or a cancel cannot be told apart from the epoch insert failing and
+/// stay one, and so do the duplicate primary key (`pk-epoch`) and the foreign
+/// key to `space`. A failed `epoch_order` or `event_order` row, which was
+/// plain `TxError::Db`, still is.
+fn is_epoch_error(error: &DbErr) -> bool {
+    let (DbErr::Exec(RuntimeErr::SqlxError(SqlxError::Database(error)))
+    | DbErr::Query(RuntimeErr::SqlxError(SqlxError::Database(error)))) = error
+    else {
+        return true;
+    };
+    error.constraint() == Some("pk-epoch")
+        || !matches!(error.table(), Some(table) if table != "epoch")
 }
 
 /// Record each `(space, id, seq)` as its space's only head: the epoch just
