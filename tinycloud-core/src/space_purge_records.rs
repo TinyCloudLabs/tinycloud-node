@@ -52,6 +52,11 @@ pub async fn operation<C: ConnectionTrait>(db: &C) -> Result<(), DbErr> {
     Ok(())
 }
 
+/// The shared purge guard as a materialized CTE, for statements that must take
+/// it before their first signed-record write.
+pub(crate) const OPERATION_GUARD_CTE: &str =
+    "purge_guard AS MATERIALIZED (SELECT pg_advisory_xact_lock_shared(1413698384,2871))";
+
 /// The first signed-record write already ensures its actor FK prerequisites.
 /// Materializing the lock CTE makes it a prerequisite of that same INSERT,
 /// preserving the round-trip budget and ordering before any graph mutation.
@@ -89,7 +94,7 @@ pub(crate) async fn operation_actors_locking<C: ConnectionTrait>(
             ),
             None => (String::new(), ""),
         };
-        let sql=format!("WITH purge_guard AS MATERIALIZED (SELECT pg_advisory_xact_lock_shared(1413698384,2871)){extra_cte}
+        let sql=format!("WITH {OPERATION_GUARD_CTE}{extra_cte}
             INSERT INTO actor(id) SELECT actors.id FROM purge_guard{extra_join} CROSS JOIN (VALUES {placeholders}) AS actors(id) ON CONFLICT(id) DO NOTHING");
         db.execute(Statement::from_sql_and_values(
             DatabaseBackend::Postgres,
