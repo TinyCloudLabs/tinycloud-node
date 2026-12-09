@@ -383,7 +383,9 @@ impl SpacePurgeFence {
             // An active identity's row is not visible to the statement that
             // inserted it, or that waited for a concurrent insert: the
             // second statement locks what is there now, as the per-row path
-            // did. It runs the first time a space or owner is seen.
+            // did. It runs the first time a space or owner is seen. If it
+            // is short too, nothing is locked and the write is refused:
+            // a missing row never means "not fenced".
             for ctes in [&fence.ctes, &fence.lock_cte] {
                 let rows = tx
                     .query_all(Statement::from_sql_and_values(
@@ -405,10 +407,10 @@ impl SpacePurgeFence {
                     }
                 }
                 if fence.verdict(fenced, active)? {
-                    break;
+                    return Ok(());
                 }
             }
-            return Ok(());
+            return Err(FenceError::Unavailable);
         }
         for (kind, target) in self.identities(space) {
             self.ensure(tx, kind, &target).await?;

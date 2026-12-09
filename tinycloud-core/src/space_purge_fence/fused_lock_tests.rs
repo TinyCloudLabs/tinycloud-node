@@ -234,3 +234,28 @@ async fn live_lock_sees_a_fence_committed_while_it_waited() {
     purge.commit().await.unwrap();
     assert!(matches!(writer.await.unwrap(), Err(FenceError::Deleted)));
 }
+
+/// If the rows the live lock ensures are still not there for its second,
+/// lock-only statement, nothing is locked and the write is refused: a missing
+/// row never means "not fenced". A trigger that drops every fence insert
+/// forces that.
+#[tokio::test]
+async fn live_lock_fails_closed_when_its_rows_stay_invisible() {
+    let Some(h) = harness("live_lock_fails_closed_when_its_rows_stay_invisible").await else {
+        return;
+    };
+    h.conn
+        .execute_unprepared(
+            "CREATE FUNCTION skip_fence_insert() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$; \
+             CREATE TRIGGER skip_fence_insert BEFORE INSERT ON space_purge_fence FOR EACH ROW EXECUTE FUNCTION skip_fence_insert()",
+        )
+        .await
+        .unwrap();
+    let refused = h.lock_in_new_transaction().await;
+    assert!(
+        matches!(refused, Err(FenceError::Unavailable)),
+        "{refused:?}"
+    );
+    assert_eq!(h.take().len(), 2, "both statements ran before it refused");
+    assert!(h.rows().await.is_empty());
+}
