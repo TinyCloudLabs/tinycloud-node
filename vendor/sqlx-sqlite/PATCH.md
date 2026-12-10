@@ -38,3 +38,13 @@ The root-workspace regressions are in
 `tinycloud-core/tests/sqlx_request_telemetry.rs`. Remove this vendored crate and
 its patch override once upstream SQLx supplies equivalent request context and
 execution-boundary hooks.
+
+## Write-locking BEGIN (R3)
+
+`src/transaction.rs`: `SqliteTransactionManager::begin` with no custom
+statement, at transaction depth 0, while `sqlx_core::write_begin::requested()`
+is true, begins with `BEGIN IMMEDIATE` instead of `BEGIN`. Nested transactions
+(savepoints) and every other caller are unchanged. TinyCloud's
+`begin_write_transaction` uses it in place of the former no-op
+`UPDATE epoch` statement that took the write lock. Remove together with the
+`sqlx-core` `write_begin` module.

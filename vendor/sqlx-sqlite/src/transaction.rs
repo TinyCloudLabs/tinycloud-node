@@ -16,6 +16,21 @@ impl TransactionManager for SqliteTransactionManager {
         conn: &'conn mut SqliteConnection,
         statement: Option<Cow<'static, str>>,
     ) -> BoxFuture<'conn, Result<(), Error>> {
+        // TinyCloud patch: a caller about to write asks for the write lock at
+        // BEGIN (see `sqlx_core::write_begin`). Read synchronously, while the
+        // caller's scoped future is being polled; only an outermost BEGIN.
+        let statement = match statement {
+            None if sqlx_core::write_begin::requested()
+                && conn.worker.shared.get_transaction_depth() == 0 =>
+            {
+                return Box::pin(async {
+                    conn.worker
+                        .begin(Some(Cow::Borrowed("BEGIN IMMEDIATE")))
+                        .await
+                });
+            }
+            statement => statement,
+        };
         Box::pin(async {
             let is_custom_statement = statement.is_some();
             conn.worker.begin(statement).await?;

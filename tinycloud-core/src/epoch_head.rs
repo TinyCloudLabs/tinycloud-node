@@ -24,8 +24,8 @@
 use std::collections::HashMap;
 
 use sea_orm::{
-    sea_query::Expr, ColumnTrait, ConnectionTrait, DbErr, EntityTrait, QueryFilter, QueryOrder,
-    QuerySelect,
+    sea_query::{Alias, Expr, JoinType, Order, Query},
+    ColumnTrait, ConnectionTrait, DbErr, EntityTrait, QueryFilter, QueryOrder, QuerySelect,
 };
 
 use crate::hash::Hash;
@@ -100,6 +100,53 @@ async fn cached_heads<C: ConnectionTrait>(
     Ok(cached)
 }
 
+/// `space`'s next seq (as [`next_seq`]) and its cached heads (as
+/// [`cached_heads`]) in one statement (R3): the ungrouped `MAX` subquery keeps
+/// its backward index probe, and the outer `LEFT JOIN` yields one row even
+/// when nothing is cached.
+async fn next_seq_and_cached<C: ConnectionTrait>(
+    db: &C,
+    space: &SpaceIdWrap,
+) -> Result<(Option<i64>, Vec<(Hash, i64)>), DbErr> {
+    let max_seq = Alias::new("max_seq");
+    let newest = Alias::new("newest");
+    let mut max = Query::select();
+    max.expr_as(Expr::col(event_order::Column::Seq).max(), max_seq.clone())
+        .from(event_order::Entity)
+        .and_where(Expr::col(event_order::Column::Space).eq(space.clone()));
+    let mut query = Query::select();
+    query
+        .column((newest.clone(), max_seq.clone()))
+        .column((epoch_head::Entity, epoch_head::Column::Id))
+        .column((epoch_head::Entity, epoch_head::Column::Seq))
+        .from_subquery(max, newest)
+        .join(
+            JoinType::LeftJoin,
+            epoch_head::Entity,
+            Expr::col((epoch_head::Entity, epoch_head::Column::Space)).eq(space.clone()),
+        )
+        .order_by((epoch_head::Entity, epoch_head::Column::Id), Order::Asc);
+    let mut next = None;
+    let mut cached = Vec::new();
+    for row in db
+        .query_all(db.get_database_backend().build(&query))
+        .await?
+    {
+        if let Some(seq) = row.try_get::<Option<i64>>("", "max_seq")? {
+            next = Some(seq.checked_add(1).ok_or_else(|| {
+                DbErr::Custom(format!("event_order seq overflow in space {}", space.0))
+            })?);
+        }
+        if let (Some(id), Some(seq)) = (
+            row.try_get::<Option<Hash>>("", "id")?,
+            row.try_get::<Option<i64>>("", "seq")?,
+        ) {
+            cached.push((id, seq));
+        }
+    }
+    Ok((next, cached))
+}
+
 /// The heads `transact` builds on, read under the sequence locks of `spaces`.
 pub(crate) struct Heads {
     /// The current heads of each space, in `id` order; a space without
@@ -109,16 +156,26 @@ pub(crate) struct Heads {
     cached_rows: HashMap<SpaceIdWrap, usize>,
 }
 
-/// The current heads of each of `spaces`. `next_seqs` holds each space's next
-/// seq as `transact` computed it (absent for a space with no events). The
-/// caller holds the sequence lock of every space and, after appending one
-/// epoch per space, records them with [`advance`].
+/// Each of `spaces`' next seq (absent for a space with no events) and current
+/// heads, one statement per space. The caller holds the sequence lock of
+/// every space and, after appending one epoch per space, records them with
+/// [`advance`].
 pub(crate) async fn current<C: ConnectionTrait>(
     db: &C,
     spaces: &[SpaceIdWrap],
-    next_seqs: &HashMap<SpaceIdWrap, i64>,
-) -> Result<Heads, DbErr> {
-    let mut cached = cached_heads(db, spaces).await?;
+) -> Result<(HashMap<SpaceIdWrap, i64>, Heads), DbErr> {
+    let mut next_seqs = HashMap::new();
+    let mut cached = HashMap::new();
+    for space in spaces {
+        if cached.contains_key(space) {
+            continue;
+        }
+        let (next, rows) = next_seq_and_cached(db, space).await?;
+        if let Some(next) = next {
+            next_seqs.insert(space.clone(), next);
+        }
+        cached.insert(space.clone(), rows);
+    }
     let mut parents = HashMap::new();
     let mut cached_rows = HashMap::new();
     let mut stale = Vec::new();
@@ -140,10 +197,13 @@ pub(crate) async fn current<C: ConnectionTrait>(
             parents.entry(space).or_insert_with(Vec::new).push(id);
         }
     }
-    Ok(Heads {
-        parents,
-        cached_rows,
-    })
+    Ok((
+        next_seqs,
+        Heads {
+            parents,
+            cached_rows,
+        },
+    ))
 }
 
 /// Record each `(space, id, seq)` as its space's only head: the epoch just
@@ -407,9 +467,9 @@ mod tests {
         );
 
         let tx = conn.begin().await.unwrap();
-        let next = HashMap::from([(wrap(&owner.space), 4)]);
-        let heads = current(&tx, &[wrap(&owner.space)], &next).await.unwrap();
+        let (next, heads) = current(&tx, &[wrap(&owner.space)]).await.unwrap();
         tx.rollback().await.unwrap();
+        assert_eq!(next, HashMap::from([(wrap(&owner.space), 4)]));
         assert_eq!(
             heads.parents.get(&wrap(&owner.space)),
             Some(&fork),

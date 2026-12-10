@@ -453,9 +453,10 @@ pub struct KvInvokeOptions {
     /// the write's own transaction, so a write that rolls back releases it
     /// and the same signed request can be sent again; one that commits keeps
     /// it, and the same request is then a replay
-    /// ([`TxStoreError::InvocationReplayed`]). Ignored by an invocation with
-    /// no KV mutation (see [`kv_mutation_keys`]), which has no such
-    /// transaction.
+    /// ([`TxStoreError::InvocationReplayed`]). A read (no KV mutation, see
+    /// [`kv_mutation_keys`]) spends it in its read-audit transaction instead,
+    /// so a read waits for the SQLite writer once (R3, TC-321); a read that
+    /// fails before its audit leaves it unspent.
     pub replay: Option<invocation_replay::Model>,
     /// TC-3217: `Some` for a batch read (every capability a `kv/get`, or
     /// every one a `kv/metadata`), holding the batch states the client
@@ -488,7 +489,9 @@ impl Preflight {
         self
     }
 
-    /// Each invocation space's fence state, as the route probed it.
+    /// Each invocation space's fence state, as the route probed it. Pass it
+    /// only while holding the space purge leases that the route took after
+    /// the probe, so that a read can use it as its fence check.
     pub fn with_probes(
         mut self,
         probes: std::collections::BTreeMap<SpaceId, crate::space_purge_fence::SpaceProbe>,
@@ -739,13 +742,16 @@ async fn verify_invocation_authorization<C: ConnectionTrait>(
 }
 
 /// [`invocation_authorization_graph`] that keeps the loaded closure for reuse
-/// by the rest of the same request (see [`Preflight`]).
+/// by the rest of the same request (see [`Preflight`]). The same round trip
+/// checks which of `spaces` are hosted, which spares the pre-upload hosting
+/// COUNT on backends whose registration statement does not check it (R3).
 async fn invocation_preflight_graph<C: ConnectionTrait>(
     conn: &C,
     roots: &[Hash],
     identity: Option<&crate::renewal::RenewalNodeIdentity>,
     now: OffsetDateTime,
     encryption: Option<&ColumnEncryption>,
+    spaces: &[SpaceId],
 ) -> Result<crate::auth_graph::PreflightGraph, invocation::Error> {
     let identity = identity.map(|identity| {
         (
@@ -755,7 +761,7 @@ async fn invocation_preflight_graph<C: ConnectionTrait>(
             now.unix_timestamp(),
         )
     });
-    crate::auth_graph::PreflightGraph::load(conn, roots, identity, encryption)
+    crate::auth_graph::PreflightGraph::load_with_spaces(conn, roots, identity, encryption, spaces)
         .await
         .map_err(|error| match error {
             crate::auth_graph::ChainTraversalError::Db(error) => invocation::Error::Db(error),
@@ -1635,12 +1641,16 @@ where
             .copied()
             .map(Hash::from)
             .collect::<Vec<_>>();
+        let mut spaces = invocation_info.spaces().cloned().collect::<Vec<_>>();
+        spaces.sort_unstable();
+        spaces.dedup();
         let graph = invocation_preflight_graph(
             &self.conn,
             &roots,
             self.renewal_identity.as_ref(),
             now,
             self.encryption.as_ref(),
+            &spaces,
         )
         .await?;
         invocation::authorize_admitted(
@@ -4659,7 +4669,7 @@ where
             self.space_purge_fence.as_deref(),
             &invocation.0,
             mode,
-            None,
+            options.preflight.probes.as_ref(),
         )
         .await?;
         let now = OffsetDateTime::now_utc();
@@ -4689,20 +4699,43 @@ where
         let mut requested_spaces_vec = invocation.0.spaces().cloned().collect::<Vec<_>>();
         requested_spaces_vec.sort_unstable();
         requested_spaces_vec.dedup();
-        let auth_graph = invocation_authorization_graph_with_spaces(
+        // A replayed read is refused before it is authorized or answered. The
+        // replay row is looked up in the graph's own round trip; the spend in
+        // the read audit below still decides concurrent first uses.
+        let replay = options.replay.as_ref().map(|replay| replay.content_hash);
+        let (auth_graph, replayed) = crate::auth_graph::AuthGraphSnapshot::load_with_replay(
             &self.conn,
             &roots,
             self.renewal_identity.as_ref(),
-            now,
+            now.unix_timestamp(),
             self.encryption.as_ref(),
             if lifecycle.is_none() {
                 &requested_spaces_vec
             } else {
                 &[]
             },
+            replay,
         )
         .await
-        .map_err(TxError::<B, K>::from)?;
+        .map_err(|error| {
+            TxError::<B, K>::from(match error {
+                crate::auth_graph::ChainTraversalError::Db(error) => invocation::Error::Db(error),
+                crate::auth_graph::ChainTraversalError::LimitExceeded => {
+                    invocation::InvocationError::ChainTraversalLimitExceeded.into()
+                }
+            })
+        })?;
+        let replayed = match (replayed, replay) {
+            (Some(replayed), _) => replayed,
+            (None, Some(replay)) => invocation_replay::Entity::find_by_id(replay)
+                .one(&self.conn)
+                .await?
+                .is_some(),
+            (None, None) => false,
+        };
+        if replayed {
+            return Err(TxStoreError::InvocationReplayed);
+        }
         // The admitted path keeps its single signature verification at admission;
         // public envelopes were verified above. Both re-check time and authority.
         invocation::authorize_admitted(
@@ -4862,6 +4895,9 @@ where
         // A live row whose content can't be read is answered as not found,
         // which its state does not describe: that answer carries no state.
         let mut unreadable = false;
+        // A read refused as too large still reached its value, so it is
+        // audited and spends its replay row like any other read.
+        let mut too_large = None;
         for cap in caps {
             match cap {
                 (_, "kv", "tinycloud.kv/get" | "tinycloud.kv/metadata", _) if unchanged => {}
@@ -4883,8 +4919,9 @@ where
                         }
                         None => None,
                     };
-                    if let Some((size, limit)) = oversized_kv_response(&options, data.as_ref()) {
-                        return Err(TxStoreError::KvResponseTooLarge { size, limit });
+                    if let Some(oversized) = oversized_kv_response(&options, data.as_ref()) {
+                        too_large = Some(oversized);
+                        break;
                     }
                     results.push(InvocationOutcome::KvRead(data));
                 }
@@ -4974,14 +5011,19 @@ where
         let read_audit_start = Instant::now();
         let record_result = self
             .read_audit
-            .record(&invocation, self.encryption.as_ref())
+            .record_with_replay(&invocation, self.encryption.as_ref(), options.replay)
             .await;
         crate::telemetry::observe_stage(
             crate::telemetry::InvocationStage::ReadAuditWait,
             crate::telemetry::StageOutcome::from(record_result.is_ok()),
             read_audit_start.elapsed(),
         );
-        record_result.map_err(TxError::<B, K>::from)?;
+        if !record_result.map_err(TxError::<B, K>::from)? {
+            return Err(TxStoreError::InvocationReplayed);
+        }
+        if let Some((size, limit)) = too_large {
+            return Err(TxStoreError::KvResponseTooLarge { size, limit });
+        }
         Ok((
             TransactResult {
                 commits: HashMap::new(),
@@ -5162,31 +5204,23 @@ fn chain_isolation_level<C: ConnectionTrait>(db: &C) -> Option<sea_orm::Isolatio
     }
 }
 
-/// First statement of every SQLite write transaction. It changes no rows but
-/// takes the database write lock before the transaction reads anything, which
-/// is what `BEGIN IMMEDIATE` would do (sea-orm 1.1 cannot send a custom BEGIN).
-/// A deferred transaction pins its snapshot at its first read instead, and any
-/// other connection that commits before its first write then makes that write
-/// fail with SQLITE_BUSY_SNAPSHOT (517), which busy_timeout cannot retry
-/// (TC-899). `WHERE 0` is not valid PostgreSQL, so it can never run there
-/// unnoticed.
-const SQLITE_RESERVE_WRITE_LOCK: &str = "UPDATE epoch SET seq = seq WHERE 0";
-
 /// Begin a transaction that will write to the capability database.
 ///
-/// On SQLite the write lock is reserved before the first read, so a concurrent
-/// writer (gated or not, in this process or another) waits in SQLite's busy
-/// handler instead of invalidating the snapshot. Other backends get exactly
-/// `begin_with_config(isolation_level, None)`.
+/// On SQLite the transaction begins with `BEGIN IMMEDIATE`, which takes the
+/// database write lock before the transaction reads anything. A deferred
+/// transaction pins its snapshot at its first read instead, and any other
+/// connection that commits before its first write then makes that write fail
+/// with SQLITE_BUSY_SNAPSHOT (517), which busy_timeout cannot retry (TC-899).
+/// A concurrent writer (gated or not, in this process or another) waits in
+/// SQLite's busy handler instead. sea-orm 1.1 cannot send a custom BEGIN, so
+/// the vendored driver takes the hint from `sqlx_core::write_begin` (R3; it
+/// replaces the former no-op `UPDATE epoch SET seq = seq WHERE 0` statement).
+/// Other backends get exactly `begin_with_config(isolation_level, None)`.
 pub async fn begin_write_transaction<C: TransactionTrait>(
     conn: &C,
     isolation_level: Option<sea_orm::IsolationLevel>,
 ) -> Result<DatabaseTransaction, DbErr> {
-    let tx = conn.begin_with_config(isolation_level, None).await?;
-    if tx.get_database_backend() == DbBackend::Sqlite {
-        tx.execute_unprepared(SQLITE_RESERVE_WRITE_LOCK).await?;
-    }
-    Ok(tx)
+    sqlx_core::write_begin::scope(conn.begin_with_config(isolation_level, None)).await
 }
 
 /// Returns a `TransactResult` that acknowledges a delegation already durably
@@ -6076,37 +6110,16 @@ pub(crate) async fn transact_verified<S: StorageSetup, K: Secrets>(
     // If all spaces were filtered out, we still process delegations below
     // but skip epoch/event ordering creation
     if !event_spaces.is_empty() {
-        // Next per-space sequence: one ungrouped MAX(seq) query per space
-        // (spaces per commit are ~1). A grouped `GROUP BY space` aggregate gets
-        // no min/max index shortcut and scans the index range per write; the
-        // ungrouped form gets the O(log n) backward index probe on
-        // `idx_event_order_space_seq`. Spaces with no events yield NULL and stay
-        // absent from the map, so the later `.remove().unwrap_or(0)` still starts
-        // them at sequence 0 — matching the grouped query's empty-group behavior.
-        let mut max_seqs: HashMap<SpaceIdWrap, i64> = HashMap::new();
-        for space in event_spaces.keys() {
-            let max_seq = event_order::Entity::find()
-                .filter(event_order::Column::Space.eq(SpaceIdWrap(space.clone())))
-                .select_only()
-                .column_as(event_order::Column::Seq.max(), "max_seq")
-                .into_tuple::<Option<i64>>()
-                .one(db)
-                .await?
-                .flatten();
-            if let Some(seq) = max_seq {
-                let next = seq.checked_add(1).ok_or_else(|| {
-                    DbErr::Custom(format!("event_order seq overflow in space {space}"))
-                })?;
-                max_seqs.insert(SpaceIdWrap(space.clone()), next);
-            }
-        }
-
-        // The current heads of each space (TC-1274): O(#heads) from the
-        // `epoch_head` cache, falling back to history only for a space whose
-        // cache is not provably current. The sequence locks taken above are
-        // held to commit.
+        // Each space's next sequence and current heads (TC-1274), in one
+        // statement per space (spaces per commit are ~1; R3). The next seq is
+        // an ungrouped MAX(seq), which gets the O(log n) backward index probe
+        // on `idx_event_order_space_seq`; a space with no events is absent,
+        // so the later `.remove().unwrap_or(0)` starts it at sequence 0. The
+        // heads come from the `epoch_head` cache, falling back to history only
+        // for a space whose cache is not provably current. The sequence locks
+        // taken above are held to commit.
         let head_spaces: Vec<SpaceIdWrap> = event_spaces.keys().cloned().map(SpaceIdWrap).collect();
-        let mut heads = crate::epoch_head::current(db, &head_spaces, &max_seqs).await?;
+        let (mut max_seqs, mut heads) = crate::epoch_head::current(db, &head_spaces).await?;
 
         // get all the orderings and associated data
         let (epoch_order, space_order, event_order, epochs) = event_spaces
@@ -8824,7 +8837,8 @@ mod test {
             .await
             .expect_err("collector cannot invalidate the preparatory read snapshot");
         assert_eq!(sqlite_error_code(&error).as_deref(), Some("5"), "{error}");
-        prep.execute_unprepared(SQLITE_RESERVE_WRITE_LOCK)
+        test_actor("did:key:registration")
+            .insert(&prep)
             .await
             .expect("registration after authorization remains writable");
         prep.commit().await.unwrap();

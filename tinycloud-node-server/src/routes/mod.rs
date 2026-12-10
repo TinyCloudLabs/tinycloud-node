@@ -2164,7 +2164,8 @@ async fn prepare_space_purge_leases(
         }
         // Core loads the same state before grant evaluation and routes a
         // fenced target through its absent-space path; never reveal it here.
-        Err(tinycloud_core::space_purge_fence::FenceError::Deleted) => {}
+        // The probes above are stale now, so core reads the state again.
+        Err(tinycloud_core::space_purge_fence::FenceError::Deleted) => return Ok(None),
         Err(_) => {
             note_error_code(ErrorCode::Lifecycle);
             return Err((
@@ -2175,8 +2176,9 @@ async fn prepare_space_purge_leases(
         }
     }
     // Core reads each space's state for its own early rejections; handing it
-    // this one spares a second read per request. Its locked fence check in the
-    // write transaction is unchanged.
+    // this one spares a second read per request. The leases held above keep
+    // it current for a read; a write's locked fence check in its transaction
+    // is unchanged.
     Ok(Some(probes))
 }
 
@@ -2703,10 +2705,14 @@ async fn invoke_impl(
         }
         let inputs = inputs_result?;
         // TC-2375: a KV write spends its replay row in its own transaction,
-        // so a write that rolls back leaves the signed request retryable. A
-        // read has no such transaction and spends the row up front.
+        // so a write that rolls back leaves the signed request retryable. On
+        // SQLite a read spends it in its read-audit transaction (R3, TC-321),
+        // so it waits for the shared writer lock once instead of twice;
+        // elsewhere it spends the row up front.
         let write_spends_replay = !tinycloud_core::kv_mutation_keys(admitted.invocation()).is_empty();
-        if write_spends_replay {
+        let core_spends_replay =
+            write_spends_replay || tinycloud.sqlite_writer_lock().is_some();
+        if core_spends_replay {
             let reservation = if policy_session_invocation {
                 InvocationReplayCache::invoker_nonce_reservation(admitted.invocation(), 60)?
             } else {
@@ -2745,9 +2751,11 @@ async fn invoke_impl(
         // so a lost connection before that step is retried once by the retry
         // owner. A put or delete is never replayed: it fails once and the
         // client sends it again.
+        // A read's replay row is spent only with its read audit, which is
+        // never retried, so it does not stop the retry.
         let retryable_read = !kv_mutates
             && inputs.is_empty()
-            && kv_options.replay.is_none()
+            && !write_spends_replay
             && tinycloud_core::kv_mutation_keys(admitted.invocation()).is_empty();
         let (invoke_result, write_may_have_applied) = if retryable_read {
             retry_owner(
@@ -2781,7 +2789,7 @@ async fn invoke_impl(
         );
         let res = match invoke_result {
             Ok((tx_result, mut outcomes)) => {
-                if write_spends_replay {
+                if core_spends_replay {
                     crate::prometheus::observe_replay_insert(true);
                 }
                 // Server-side successful-validation site: the invocation passed
