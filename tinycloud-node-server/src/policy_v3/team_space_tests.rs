@@ -791,3 +791,116 @@ async fn v3_admission_binds_the_account_and_v4_is_refused() {
         )
     );
 }
+
+/// A team member writes into their own folder through `/invoke`, under a
+/// session narrowed to `shared/<address>` below a root that grants the whole
+/// `shared` prefix. The invocation carries the selector of the key it writes,
+/// so every chain row must contain it: the session's folder prefix and the
+/// root's wider prefix.
+#[tokio::test]
+async fn member_session_below_team_root_writes_own_folder_through_invoke() -> anyhow::Result<()> {
+    use super::test_harness::{session_cid, text, Backend, Harness, Shape, Signer};
+    use rocket::http::{ContentType, Header};
+    use tinycloud_auth::{
+        authorization::{HeaderEncode, TinyCloudDelegation},
+        ssi::{claims::jwt::NumericDate, jwk::Algorithm, ucan::Payload},
+    };
+    type Cid = tinycloud_auth::ipld_core::cid::Cid;
+
+    const VALUE: &str = "team member note";
+
+    let Some(h) = Harness::new(Backend::Sqlite, Shape::KeySession, "team-space-invoke-put").await?
+    else {
+        anyhow::bail!("the SQLite harness is always available");
+    };
+    let (_, member_folder) = account(0xab);
+    let shared = h
+        .content_space
+        .clone()
+        .to_resource("kv".parse()?, Some("shared".parse()?), None, None)
+        .to_string();
+    let folder = format!("{shared}/{member_folder}");
+    let key = format!("{folder}/note.txt");
+    let kv = |resource: &str, selector: &str, actions: &[&str]| json!({"kind": "kv", "resource": resource, "selector": selector, "actions": actions});
+    let attenuation = |capability: Value| -> anyhow::Result<_> {
+        Ok(serde_json::from_value(
+            attenuation_for_policy_capabilities(&[capability])
+                .map_err(|(_, error)| anyhow::anyhow!(error))?,
+        )?)
+    };
+    // One link of the chain: `signer` delegates `capability` to `audience`.
+    let delegate = |signer: &Signer, audience: &str, capability: Value, proofs: &[Cid]| {
+        let Signer::Key { jwk, vm, .. } = signer else {
+            anyhow::bail!("chain links are signed by keys");
+        };
+        let at = now();
+        Ok::<_, anyhow::Error>(
+            TinyCloudDelegation::Ucan(Box::new(
+                Payload {
+                    issuer: vm.parse()?,
+                    audience: audience.parse()?,
+                    not_before: Some(NumericDate::try_from_seconds(
+                        (at - Duration::seconds(30)).unix_timestamp() as f64,
+                    )?),
+                    expiration: NumericDate::try_from_seconds(
+                        (at + Duration::hours(1)).unix_timestamp() as f64,
+                    )?,
+                    nonce: Some(super::test_harness::unique("tc4659delegation")),
+                    facts: Some(vec![]),
+                    proof: proofs.to_vec(),
+                    attenuation: attenuation(capability)?,
+                }
+                .sign(Algorithm::EdDSA, jwk)?,
+            ))
+            .encode()?,
+        )
+    };
+    let cid = |imported: String| imported.parse::<Cid>();
+
+    // The team root (the space owner to the enforcer) grants the shared
+    // prefix; the member session (the enforcer to the holder) is narrowed to
+    // the member's own folder.
+    let all = ["tinycloud.kv/get", "tinycloud.kv/put"];
+    let root = cid(h
+        .import(delegate(
+            &h.space_owner,
+            h.enforcer.did(),
+            kv(&shared, "prefix", &all),
+            &[],
+        )?)
+        .await?)?;
+    let session = delegate(
+        &h.enforcer,
+        h.holder.did(),
+        kv(&folder, "prefix", &all),
+        &[root],
+    )?;
+    h.import(session.clone()).await?;
+    let session = session_cid(&session)?;
+
+    let invoke = |ability: &str| -> anyhow::Result<String> {
+        h.holder
+            .invoke(attenuation(kv(&key, "exact", &[ability]))?, session)
+    };
+    let put = h
+        .client
+        .post("/invoke")
+        .header(Header::new("Authorization", invoke("tinycloud.kv/put")?))
+        .header(ContentType::Plain)
+        .body(VALUE)
+        .dispatch()
+        .await;
+    let status = put.status();
+    let body = put.into_string().await.unwrap_or_default();
+    assert_eq!(status, Status::Ok, "put: {body}");
+
+    let get = h
+        .client
+        .post("/invoke")
+        .header(Header::new("Authorization", invoke("tinycloud.kv/get")?))
+        .dispatch()
+        .await;
+    assert_eq!(get.status(), Status::Ok);
+    assert_eq!(text(&get.into_bytes().await.unwrap_or_default()), VALUE);
+    Ok(())
+}
