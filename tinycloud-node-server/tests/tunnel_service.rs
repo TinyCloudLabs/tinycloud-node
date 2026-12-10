@@ -1403,8 +1403,12 @@ async fn tc1132_redirect_is_returned_without_requesting_target() {
             Ok(Err(err)) => panic!("target accept failed: {err}"),
         }
     });
-    let results =
-        proxy_local_requests(upstream_addr, vec!["/public/redirect"], Duration::from_secs(5)).await;
+    let results = proxy_local_requests(
+        upstream_addr,
+        vec!["/public/redirect"],
+        Duration::from_secs(5),
+    )
+    .await;
     upstream.abort();
     let redirected_request = target_server.await.unwrap();
     assert!(
