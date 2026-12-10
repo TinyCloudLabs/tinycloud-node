@@ -177,12 +177,8 @@ fn installed_or_current_paths() -> Result<ProfilePaths> {
         .unwrap_or_else(current_profile_paths))
 }
 
-fn effective_config(paths: &ProfilePaths) -> Result<Config> {
-    config_from_path(&paths.config_path)
-}
-
-fn config_from_path(path: &Path) -> Result<Config> {
-    let figment = runtime::serve_config_figment(path)?;
+fn effective_config(config_path: &Path) -> Result<Config> {
+    let figment = runtime::serve_config_figment(config_path)?;
     let mut config = figment.extract::<Config>()?;
     config.storage.resolve();
     Ok(config)
@@ -202,10 +198,10 @@ fn resolve_config_for_cli(config_override: Option<&Path>) -> Result<(Config, boo
         if !path.exists() {
             bail!("config file does not exist at {}", path.display());
         }
-        return Ok((config_from_path(&path)?, true));
+        return Ok((effective_config(&path)?, true));
     }
     let paths = installed_or_current_paths()?;
-    Ok((effective_config(&paths)?, false))
+    Ok((effective_config(&paths.config_path)?, false))
 }
 
 fn pid_is_alive(pid: u32) -> bool {
@@ -256,7 +252,7 @@ fn identity_source_warnings(paths: &ProfilePaths, control_config: Option<&Value>
             Some("static")
         ),
         None => {
-            let file_static = effective_config(paths)
+            let file_static = effective_config(&paths.config_path)
                 .ok()
                 .map(|config| matches!(config.keys.source, crate::config::Keys::Static(_)))
                 .unwrap_or(false);
@@ -364,7 +360,7 @@ pub fn node_logs_body(lines: Option<u32>) -> Result<String> {
 
 pub fn node_key_backup(passphrase: &[u8], output: Option<PathBuf>) -> Result<BackupResult> {
     let paths = installed_or_current_paths()?;
-    let config = effective_config(&paths)?;
+    let config = effective_config(&paths.config_path)?;
     key_provider::backup_identity(
         Some(&config.keys),
         &config.storage.datadir,
