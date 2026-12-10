@@ -765,7 +765,9 @@ Before any CVM mutation the workflow requires:
   is refused by the version guard);
 - the main compose, with its one node digest replaced by 64 zeros, to hash
   to the reviewed N0 template
-  **`31c14583d1d2e46cfc0506accdace710c2a59003f0f4ce8d0b33584d75f5e8dc`**
+  **`30faebbe4721704fd09f0d18aa2bcf84af66680bd757362c2ad457554db8316f`**
+  (raw `f227da869f29b325d0509233b9994fc8229ee45e82b69ae5467e950b6571a969` normalized). Before the TC-1491 P4.2b persistent `sql-data` named volume (`/data/sql`), the template was
+  `31c14583d1d2e46cfc0506accdace710c2a59003f0f4ce8d0b33584d75f5e8dc`
   (raw `1fdba2807461b0479186be25237696aba81a260c1b015635e4dae787df8e532e` normalized). Before the TC-2917 / TC-2930 chunked SQL artifacts env lines (`TINYCLOUD_STORAGE__SQL__CHUNKED_ARTIFACTS=true`, `CHUNKED_ARTIFACT_MAX_BYTES=320 MiB`, `CHUNKED_ACCOUNT_MAX_BYTES=4 GiB`), the template was
   `551c7026c8b1c2bc738bb35207078c7b13f70623885909e0df6102d2b5fa8f9f`
   (raw `da33998cc6b375c7090b72df96612e7ff1b1242867731ed54b6f342214f89c87` normalized). Before the TC-4519 `db_client_statement_timeout` diagnostic mapping and regenerated Vector config, the template was

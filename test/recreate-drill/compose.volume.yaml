@@ -1,8 +1,7 @@
-# The layout P4.2b proposes: the SQL datadir on a named volume that outlives
-# the container. The volume is created and given to uid 1000 by drill.sh,
-# which stands in for the pre-created, chown'd directory the image will need
-# (the deletion ledger does the same in the Dockerfile): the image is
-# FROM scratch and runs as 1000, and a new named volume is root-owned.
+# The layout P4.2b proposes: the SQL datadir on a Compose-managed named volume
+# that outlives the container. The image pre-creates /data/sql owned by
+# uid 1000 (`tinycloud`) and mode 0700, so Docker initializes the fresh named
+# volume writable by uid 1000 with no host-side chown step.
 services:
   tinycloud:
     volumes:
@@ -10,5 +9,3 @@ services:
 
 volumes:
   sql-data:
-    external: true
-    name: ${DRILL_SQL_VOLUME:?set by drill.sh}

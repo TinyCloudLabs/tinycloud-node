@@ -44,8 +44,6 @@ export DRILL_KEYS_SECRET DRILL_PG_PASSWORD
 summary="${DRILL_SUMMARY:-$work/summary.txt}"
 : >"$summary"
 project="tcdrill$$"
-export DRILL_SQL_VOLUME="${project}-sql-data"
-volume_made=0
 writer_pid=""
 failures=0
 
@@ -65,7 +63,6 @@ cleanup() {
   [[ -n "$writer_pid" ]] && kill "$writer_pid" 2>/dev/null || true
   layout=today dc down -v --remove-orphans >/dev/null 2>&1 || true
   layout=volume dc down -v --remove-orphans >/dev/null 2>&1 || true
-  if [[ "$volume_made" == 1 ]]; then docker volume rm -f "$DRILL_SQL_VOLUME" >/dev/null 2>&1 || true; fi
   # The summary is the artifact; keep it, drop the key and ledgers.
   rm -f "$DRILL_KEY_FILE" "$work"/ledger-*
 }
@@ -179,10 +176,6 @@ run_layout() {
     files) at_first=yes after_restart=yes ;;
     volume)
       at_first=yes after_recreate=yes after_restart=yes
-      docker volume create "$DRILL_SQL_VOLUME" >/dev/null
-      volume_made=1
-      # What the image's own mkdir+chown will do (see compose.volume.yaml).
-      docker run --rm -v "$DRILL_SQL_VOLUME:/d" busybox:1.36 chown 1000:1000 /d
       ;;
   esac
   dc up -d
@@ -217,10 +210,6 @@ run_layout() {
   verify "final"
 
   dc down -v --remove-orphans >/dev/null
-  if [[ "$volume_made" == 1 ]]; then
-    docker volume rm -f "$DRILL_SQL_VOLUME" >/dev/null
-    volume_made=0
-  fi
 }
 
 layout=today
