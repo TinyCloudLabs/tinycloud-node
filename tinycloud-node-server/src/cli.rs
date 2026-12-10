@@ -5,6 +5,7 @@ use std::{
     fs,
     future::Future,
     io::{self, Write},
+    num::NonZeroU16,
     path::PathBuf,
 };
 
@@ -170,12 +171,25 @@ struct ServiceArgs {
 
 #[derive(Debug, Subcommand)]
 enum ServiceCommand {
-    Install,
+    /// Install (or reinstall) the node as a per-user service.
+    Install(InstallArgs),
     Uninstall,
     Start,
     Stop,
     Restart,
     Status(JsonArgs),
+}
+
+#[derive(Debug, Args, Default)]
+struct InstallArgs {
+    /// Public API port to write into tinycloud.toml (the API stays on
+    /// 127.0.0.1 unless the config names another address).
+    #[arg(long)]
+    port: Option<NonZeroU16>,
+
+    /// Emit the installed service status as JSON.
+    #[command(flatten)]
+    json: JsonArgs,
 }
 
 #[derive(Debug, Args)]
@@ -266,8 +280,8 @@ struct LogsArgs {
     #[arg(long)]
     json: bool,
 
-    /// Number of log lines to tail.
-    #[arg(long)]
+    /// Number of log lines to tail (1-2000).
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..=2000))]
     lines: Option<u32>,
 }
 
@@ -405,7 +419,13 @@ fn run_key(command: KeyCommand) -> Result<()> {
 
 fn run_service(command: ServiceCommand) -> Result<()> {
     match command {
-        ServiceCommand::Install => service::install(),
+        ServiceCommand::Install(args) => {
+            let status = service::install(service::InstallOptions { port: args.port })?;
+            if args.json.json {
+                emit_json(&status, true)?;
+            }
+            Ok(())
+        }
         ServiceCommand::Uninstall => service::uninstall(),
         ServiceCommand::Start => service::start(),
         ServiceCommand::Stop => service::stop(),

@@ -2293,9 +2293,24 @@ fn cors_fairing() -> AdHoc {
                     "Access-Control-Max-Age",
                     CORS_PREFLIGHT_MAX_AGE_SECS.to_string(),
                 ));
+                // Private Network Access: an HTTPS page (tinycloud.one,
+                // openkey.so) reaching a personal node on 127.0.0.1 or
+                // `*.local.tinycloud.link` must be told the node opts in.
+                if requests_private_network_access(request) {
+                    resp.set_header(Header::new("Access-Control-Allow-Private-Network", "true"));
+                }
             }
         })
     })
+}
+
+/// Whether a preflight asks for Private Network Access
+/// (`Access-Control-Request-Private-Network: true`).
+fn requests_private_network_access(request: &rocket::Request<'_>) -> bool {
+    request
+        .headers()
+        .get_one("Access-Control-Request-Private-Network")
+        .is_some_and(|value| value.trim().eq_ignore_ascii_case("true"))
 }
 
 fn share_security_fairing() -> AdHoc {
@@ -3075,6 +3090,74 @@ mod cors_fairing_tests {
             response.headers().get_one("Access-Control-Max-Age"),
             Some("7200")
         );
+    }
+
+    #[tokio::test]
+    async fn private_network_preflight_is_allowed_only_when_requested() {
+        let client = client().await;
+
+        let response = client
+            .options("/invoke")
+            .header(Header::new("Origin", "https://tinycloud.one"))
+            .header(Header::new("Access-Control-Request-Method", "POST"))
+            .header(Header::new(
+                "Access-Control-Request-Private-Network",
+                "true",
+            ))
+            .dispatch()
+            .await;
+        assert_eq!(response.status(), Status::Ok);
+        assert_eq!(
+            response
+                .headers()
+                .get_one("Access-Control-Allow-Private-Network"),
+            Some("true")
+        );
+
+        // A preflight that does not ask gets no grant.
+        let response = client
+            .options("/invoke")
+            .header(Header::new("Origin", "https://openkey.so"))
+            .header(Header::new("Access-Control-Request-Method", "POST"))
+            .dispatch()
+            .await;
+        assert_eq!(response.status(), Status::Ok);
+        assert!(response
+            .headers()
+            .get_one("Access-Control-Allow-Private-Network")
+            .is_none());
+
+        // Only the literal `true` asks.
+        let response = client
+            .options("/invoke")
+            .header(Header::new("Origin", "https://openkey.so"))
+            .header(Header::new("Access-Control-Request-Method", "POST"))
+            .header(Header::new(
+                "Access-Control-Request-Private-Network",
+                "false",
+            ))
+            .dispatch()
+            .await;
+        assert!(response
+            .headers()
+            .get_one("Access-Control-Allow-Private-Network")
+            .is_none());
+
+        // The grant belongs to the preflight, never to the actual request.
+        let response = client
+            .post("/invoke")
+            .header(Header::new("Origin", "https://tinycloud.one"))
+            .header(Header::new(
+                "Access-Control-Request-Private-Network",
+                "true",
+            ))
+            .dispatch()
+            .await;
+        assert_eq!(response.status(), Status::Ok);
+        assert!(response
+            .headers()
+            .get_one("Access-Control-Allow-Private-Network")
+            .is_none());
     }
 
     #[post("/policy/v3/enforcer-bindings")]

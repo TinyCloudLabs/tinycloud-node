@@ -84,7 +84,7 @@ pub async fn launch_with_figment(
     tinycloud_config.storage.resolve();
     let control = control::spawn_control_plane(
         &tinycloud_config,
-        base_config_path,
+        base_config_path.clone(),
         Profile::default_for_host(),
     )
     .await?;
@@ -105,25 +105,25 @@ pub async fn launch_with_figment(
     let public_api_port = rocket.config().port;
     launch_rocket(
         rocket,
-        tinycloud_config.telemetry.enabled,
-        tinycloud_config.prometheus.port,
+        &tinycloud_config,
         control,
-        tinycloud_config.storage.datadir.clone(),
-        tinycloud_config.keys.clone(),
         public_api_port,
+        base_config_path,
     )
     .await
 }
 
 async fn launch_rocket(
     rocket: rocket::Rocket<rocket::Ignite>,
-    telemetry_enabled: bool,
-    prometheus_port: u16,
+    tinycloud_config: &config::Config,
     control: ControlPlaneServer,
-    data_root: PathBuf,
-    keys: config::KeysConfig,
     public_api_port: u16,
+    base_config_path: PathBuf,
 ) -> Result<()> {
+    let data_root = &tinycloud_config.storage.datadir;
+    let keys = &tinycloud_config.keys;
+    let telemetry_enabled = tinycloud_config.telemetry.enabled;
+    let prometheus_port = tinycloud_config.prometheus.port;
     let shutdown = rocket.shutdown();
     let control_for_signal = control.handle();
     let (link_shutdown_tx, link_shutdown_rx) = watch::channel(false);
@@ -135,12 +135,17 @@ async fn launch_rocket(
 
     // Spawn the LAN TLS terminator + auto-renew task if link is enabled.
     // Not enabled -> no listener bound, exactly as spec'd.
-    let link_task = spawn_link_task(&data_root, public_api_port, link_shutdown_rx);
+    let link_task = spawn_link_task(
+        data_root,
+        public_api_port,
+        base_config_path,
+        link_shutdown_rx,
+    );
 
     // Spawn the outbound tunnel task if it was enabled (TC-252). Not
     // enabled, or link itself not enabled -> no task, no outbound
     // connection — mirrors spawn_link_task's "not configured" early return.
-    let tunnel_task = spawn_tunnel_task(&data_root, &keys, public_api_port, tunnel_shutdown_rx);
+    let tunnel_task = spawn_tunnel_task(data_root, keys, public_api_port, tunnel_shutdown_rx);
 
     let launch_result = if telemetry_enabled {
         let prom_addr = (rocket.config().address, prometheus_port).into();
@@ -219,9 +224,12 @@ fn spawn_tunnel_task(
     Some(tokio::spawn(tunnel::connection::run(ctx, shutdown)))
 }
 
+/// `base_config_path` is the config `serve` started with; the renew loop
+/// reloads it for the node's keys.
 fn spawn_link_task(
     data_root: &Path,
     public_api_port: u16,
+    base_config_path: PathBuf,
     shutdown: watch::Receiver<bool>,
 ) -> Option<tokio::task::JoinHandle<()>> {
     let link_paths = link::state::LinkPaths::from_data_root(data_root);
@@ -302,7 +310,13 @@ fn spawn_link_task(
     let renew_data_root = data_root.to_path_buf();
     let renew_shutdown = shutdown.clone();
     tokio::spawn(async move {
-        run_link_renew_loop(renew_data_root, renew_shutdown, cert_resolver).await;
+        run_link_renew_loop(
+            renew_data_root,
+            base_config_path,
+            renew_shutdown,
+            cert_resolver,
+        )
+        .await;
     });
 
     Some(listener_task)
@@ -330,6 +344,7 @@ fn record_listener_bind_failure(
 
 async fn run_link_renew_loop(
     data_root: PathBuf,
+    base_config_path: PathBuf,
     mut shutdown: watch::Receiver<bool>,
     cert_resolver: Arc<link::proxy::LinkCertResolver>,
 ) {
@@ -346,16 +361,9 @@ async fn run_link_renew_loop(
                 if should_renew {
                     // Off the async runtime because commands::renew uses blocking reqwest.
                     let cloned = data_root.clone();
+                    let config_path = base_config_path.clone();
                     let renewed = tokio::task::spawn_blocking(move || {
-                        let paths = match crate::node_control::paths::Profile::discovery_order_for_host()
-                            .into_iter()
-                            .map(|p| p.paths())
-                            .find(|p| p.data_root == cloned)
-                        {
-                            Some(paths) => paths,
-                            None => crate::node_control::paths::Profile::default_for_host().paths(),
-                        };
-                        let config = match crate::runtime::serve_config_figment(&paths.config_path)
+                        let config = match crate::runtime::serve_config_figment(&config_path)
                             .and_then(|f| f.extract::<crate::config::Config>().map_err(Into::into))
                         {
                             Ok(cfg) => cfg,

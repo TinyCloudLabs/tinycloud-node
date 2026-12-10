@@ -5,9 +5,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
     fs,
+    io::{Read, Seek, SeekFrom},
+    num::NonZeroU16,
     path::{Path, PathBuf},
     process::Command,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use crate::{
@@ -242,9 +244,23 @@ pub fn default_service_status() -> ServiceStatus {
     }
 }
 
-pub fn install() -> Result<()> {
+/// Options for `node service install`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct InstallOptions {
+    /// Public API port to write into `tinycloud.toml`. `None` keeps the
+    /// configured port (or the default for a fresh install).
+    pub port: Option<NonZeroU16>,
+}
+
+/// Install the service for this host's profile and report its status.
+pub fn install(options: InstallOptions) -> Result<ServiceStatus> {
     let paths = current_profile_paths();
-    install_for_paths(&paths)
+    install_for_paths(&paths, options)?;
+    let manifest = read_service_manifest(&paths.service_manifest_path)?;
+    Ok(service_status_for_installed(DiscoveredService {
+        manifest,
+        paths,
+    }))
 }
 
 pub fn uninstall() -> Result<()> {
@@ -285,21 +301,123 @@ pub fn node_status_body() -> Result<String> {
 }
 
 pub fn node_logs(lines: Option<u32>) -> Result<Value> {
-    let session = discover_control_session()?;
-    let mut url = String::from("/v1/logs/tail");
-    if let Some(lines) = lines {
-        url.push_str(&format!("?lines={lines}"));
-    }
-    session.get_json(&url)
+    serde_json::from_str(&node_logs_body(lines)?).context("failed to decode node logs JSON")
 }
 
+/// The node's recent log lines.
+///
+/// Asks the running node's control API. When the node is stopped or has
+/// crashed, the control API is unreachable and the lines come from the log
+/// files on disk instead (`"offline": true`).
 pub fn node_logs_body(lines: Option<u32>) -> Result<String> {
-    let session = discover_control_session()?;
-    let mut url = String::from("/v1/logs/tail");
-    if let Some(lines) = lines {
-        url.push_str(&format!("?lines={lines}"));
+    let installed =
+        discover_installed_service()?.ok_or_else(|| anyhow!("service is not installed"))?;
+    node_logs_body_for_paths(&installed.paths, lines)
+}
+
+/// Lines returned when `--lines` is not given, matching the control API.
+const DEFAULT_LOG_LINES: u32 = 200;
+
+fn node_logs_body_for_paths(paths: &ProfilePaths, lines: Option<u32>) -> Result<String> {
+    if let Ok(session) = discover_control_session_for_paths(paths) {
+        let mut url = String::from("/v1/logs/tail");
+        if let Some(lines) = lines {
+            url.push_str(&format!("?lines={lines}"));
+        }
+        if let Some(body) = session.get_text_if_reachable(&url)? {
+            return Ok(body);
+        }
     }
-    session.get_text(&url)
+    let tail = offline_logs_tail(paths, lines.unwrap_or(DEFAULT_LOG_LINES))?;
+    Ok(serde_json::to_string(&tail)?)
+}
+
+/// `node logs` output read from disk while the node is not running.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct OfflineLogsTail {
+    pub contract_version: String,
+    pub source: String,
+    pub offline: bool,
+    pub entries: Vec<OfflineLogEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct OfflineLogEntry {
+    pub stream: LogStream,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum LogStream {
+    Stdout,
+    Stderr,
+}
+
+/// The last `lines` lines of the service's stdout and stderr log files.
+fn offline_logs_tail(paths: &ProfilePaths, lines: u32) -> Result<OfflineLogsTail> {
+    if matches!(paths.profile.log_mode(), LogMode::Journald) {
+        bail!(
+            "the node is not running; its logs are in the journal: journalctl -u {}",
+            service_unit_name()
+        );
+    }
+    let lines = usize::try_from(lines).unwrap_or(usize::MAX);
+    let mut entries = Vec::new();
+    for (stream, path) in [
+        (LogStream::Stdout, &paths.logs_file_path),
+        (LogStream::Stderr, &paths.logs_error_path),
+    ] {
+        entries.extend(
+            tail_lines(path, lines)?
+                .into_iter()
+                .map(|message| OfflineLogEntry { stream, message }),
+        );
+    }
+    Ok(OfflineLogsTail {
+        contract_version: CONTROL_CONTRACT_VERSION.to_string(),
+        source: "file".into(),
+        offline: true,
+        entries,
+    })
+}
+
+/// The last `count` lines of `path`, oldest first; none if the file does not
+/// exist. Reads backwards from the end, so large logs cost only the tail.
+fn tail_lines(path: &Path, count: usize) -> Result<Vec<String>> {
+    const CHUNK: u64 = 64 * 1024;
+    let mut file = match fs::File::open(path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => return Err(err).with_context(|| format!("failed to open {}", path.display())),
+    };
+    if count == 0 {
+        return Ok(Vec::new());
+    }
+    let mut position = file
+        .seek(SeekFrom::End(0))
+        .with_context(|| format!("failed to read {}", path.display()))?;
+    let mut buffer: Vec<u8> = Vec::new();
+    while position > 0 {
+        let read = CHUNK.min(position);
+        position -= read;
+        let mut chunk = vec![0u8; read as usize];
+        file.seek(SeekFrom::Start(position))
+            .and_then(|_| file.read_exact(&mut chunk))
+            .with_context(|| format!("failed to read {}", path.display()))?;
+        chunk.extend_from_slice(&buffer);
+        buffer = chunk;
+        // One extra newline guarantees the oldest kept line is complete.
+        if buffer.iter().filter(|byte| **byte == b'\n').count() > count {
+            break;
+        }
+    }
+    let text = String::from_utf8_lossy(&buffer);
+    let all: Vec<&str> = text.lines().collect();
+    let start = all.len().saturating_sub(count);
+    Ok(all[start..].iter().map(|line| line.to_string()).collect())
 }
 
 pub fn node_key_backup(passphrase: &[u8], output: Option<PathBuf>) -> Result<BackupResult> {
@@ -517,11 +635,14 @@ pub fn node_doctor() -> Result<DoctorReport> {
     })
 }
 
-pub fn install_for_paths(paths: &ProfilePaths) -> Result<()> {
+pub fn install_for_paths(paths: &ProfilePaths, options: InstallOptions) -> Result<()> {
     ensure_systemd_system_group(paths.profile)?;
     ensure_parent_dir(&paths.service_manifest_path)?;
     ensure_parent_dir(&paths.service_unit_path)?;
-    write_bootstrap_config_if_absent(paths)?;
+    let bootstrapped = write_bootstrap_config_if_absent(paths, options.port)?;
+    if let (false, Some(port)) = (bootstrapped, options.port) {
+        set_public_api_port(&paths.config_path, port)?;
+    }
     if !matches!(paths.profile.log_mode(), LogMode::Journald) {
         ensure_dir(&paths.logs_root)?;
     }
@@ -626,11 +747,17 @@ pub fn start_for_paths(paths: &ProfilePaths) -> Result<()> {
 
 pub fn stop_for_paths(paths: &ProfilePaths) -> Result<()> {
     match paths.manager {
-        Manager::LaunchdUser | Manager::HomebrewLaunchagent => run_launchctl(&[
-            "bootout",
-            &launchd_domain(paths),
-            &paths.service_unit_path.display().to_string(),
-        ]),
+        Manager::LaunchdUser | Manager::HomebrewLaunchagent => {
+            run_launchctl(&[
+                "bootout",
+                &launchd_domain(paths),
+                &paths.service_unit_path.display().to_string(),
+            ])?;
+            // `bootout` returns before launchd has finished removing the
+            // job; a `bootstrap` issued in that window fails. Return only
+            // once the job is gone.
+            wait_for_launchd_unload(paths, LAUNCHD_UNLOAD_TIMEOUT)
+        }
         Manager::SystemdUser => run_systemctl(&["--user", "stop", &service_unit_name()]),
         Manager::SystemdSystem => run_systemctl(&["stop", &service_unit_name()]),
     }
@@ -645,8 +772,15 @@ pub fn restart_for_paths(paths: &ProfilePaths) -> Result<()> {
                 start_for_paths(paths)
             }
         }
-        Manager::SystemdUser => run_systemctl(&["--user", "restart", &service_unit_name()]),
-        Manager::SystemdSystem => run_systemctl(&["restart", &service_unit_name()]),
+        // Reload first so a unit rewritten by a reinstall takes effect.
+        Manager::SystemdUser => {
+            run_systemctl(&["--user", "daemon-reload"])?;
+            run_systemctl(&["--user", "restart", &service_unit_name()])
+        }
+        Manager::SystemdSystem => {
+            run_systemctl(&["daemon-reload"])?;
+            run_systemctl(&["restart", &service_unit_name()])
+        }
     }
 }
 
@@ -1143,6 +1277,23 @@ fn control_base_url(host: &str, port: u16) -> String {
 }
 
 impl ControlSession {
+    /// Like [`Self::get_text`], but `None` when the control API cannot be
+    /// reached at all (node stopped or crashed). An error status from a
+    /// reachable control API is still an error.
+    fn get_text_if_reachable(&self, path: &str) -> Result<Option<String>> {
+        let url = format!("{}{}", self.base_url, path);
+        let Ok(response) = self.client.get(url).bearer_auth(&self.token).send() else {
+            return Ok(None);
+        };
+        if !response.status().is_success() {
+            bail!("control API returned {}", response.status());
+        }
+        response
+            .text()
+            .map(Some)
+            .context("failed to read control API body")
+    }
+
     fn get_text(&self, path: &str) -> Result<String> {
         let url = format!("{}{}", self.base_url, path);
         let response = self
@@ -1327,9 +1478,17 @@ fn read_control_manifest(path: &Path) -> Result<ControlManifest> {
     serde_json::from_str(&rendered).with_context(|| format!("failed to parse {}", path.display()))
 }
 
-fn write_bootstrap_config_if_absent(paths: &ProfilePaths) -> Result<()> {
+/// Write the first-run `tinycloud.toml` unless one exists. Returns whether a
+/// new file was written.
+///
+/// The public API binds loopback only. `cors = true` lets browser apps
+/// (tinycloud.one, openkey.so) reach the personal node straight away.
+fn write_bootstrap_config_if_absent(
+    paths: &ProfilePaths,
+    port: Option<NonZeroU16>,
+) -> Result<bool> {
     if paths.config_path.exists() {
-        return Ok(());
+        return Ok(false);
     }
 
     ensure_parent_dir(&paths.config_path)?;
@@ -1337,16 +1496,98 @@ fn write_bootstrap_config_if_absent(paths: &ProfilePaths) -> Result<()> {
     let address = serde_json::to_string(&public_api.address)?;
     let datadir = serde_json::to_string(&paths.data_root.display().to_string())?;
     let rendered = format!(
-        "# Generated by `tinycloud-node node service install`.\n[global]\naddress = {address}\nport = {port}\nlog_level = \"normal\"\n\n[global.storage]\ndatadir = {datadir}\n\n[global.keys]\ntype = \"provider\"\n",
-        port = public_api.port,
+        "# Generated by `tinycloud-node node service install`.\n[global]\naddress = {address}\nport = {port}\nlog_level = \"normal\"\ncors = true\n\n[global.storage]\ndatadir = {datadir}\n\n[global.keys]\ntype = \"provider\"\n",
+        port = port.map_or(public_api.port, NonZeroU16::get),
     );
 
     fs::write(&paths.config_path, rendered)
-        .with_context(|| format!("failed to write {}", paths.config_path.display()))
+        .with_context(|| format!("failed to write {}", paths.config_path.display()))?;
+    Ok(true)
+}
+
+/// Set `[global] port` in an existing `tinycloud.toml`.
+///
+/// The public API stays on loopback unless the file itself names another
+/// address: a config without an explicit `address` gets
+/// `address = "127.0.0.1"` pinned next to the new port, so neither the
+/// environment nor a later default can widen the bind.
+fn set_public_api_port(config_path: &Path, port: NonZeroU16) -> Result<()> {
+    let rendered = fs::read_to_string(config_path)
+        .with_context(|| format!("failed to read {}", config_path.display()))?;
+    let updated = with_public_api_port(&rendered, port)
+        .with_context(|| format!("failed to update {}", config_path.display()))?;
+    fs::write(config_path, updated)
+        .with_context(|| format!("failed to write {}", config_path.display()))
+}
+
+fn with_public_api_port(rendered: &str, port: NonZeroU16) -> Result<String> {
+    let mut document: toml::Table = rendered.parse().context("invalid TOML")?;
+    let explicit_address = ["global", "default"].iter().any(|profile| {
+        document
+            .get(*profile)
+            .and_then(toml::Value::as_table)
+            .is_some_and(|table| table.contains_key("address"))
+    });
+    let global = document
+        .entry("global")
+        .or_insert_with(|| toml::Value::Table(toml::Table::new()))
+        .as_table_mut()
+        .ok_or_else(|| anyhow!("`global` must be a table"))?;
+    global.insert("port".into(), toml::Value::Integer(port.get().into()));
+    if !explicit_address {
+        global.insert(
+            "address".into(),
+            toml::Value::String(default_public_api().address),
+        );
+    }
+    Ok(toml::to_string(&document)?)
+}
+
+/// The executable the service unit should launch.
+///
+/// A Homebrew install runs from a versioned Cellar path that `brew upgrade`
+/// removes. The unit points at Homebrew's stable link to the same binary
+/// instead, so upgrades never leave launchd or systemd with a missing
+/// program.
+fn service_executable() -> Result<PathBuf> {
+    let executable = std::env::current_exe().context("failed to resolve current executable")?;
+    Ok(homebrew_stable_executable(&executable).unwrap_or(executable))
+}
+
+const HOMEBREW_FORMULA: &str = "tinycloud-node";
+
+/// For `<prefix>/Cellar/tinycloud-node/<version>/bin/<exe>`, the first of
+/// `<prefix>/opt/tinycloud-node/bin/<exe>` and `<prefix>/bin/<exe>` that
+/// resolves to the same file. `None` outside a Cellar or when neither link
+/// points at this binary.
+fn homebrew_stable_executable(executable: &Path) -> Option<PathBuf> {
+    let file_name = executable.file_name()?;
+    let bin_dir = executable.parent()?;
+    let version_dir = bin_dir.parent()?;
+    let formula_dir = version_dir.parent()?;
+    let cellar = formula_dir.parent()?;
+    if bin_dir.file_name()? != "bin"
+        || formula_dir.file_name()? != HOMEBREW_FORMULA
+        || cellar.file_name()? != "Cellar"
+    {
+        return None;
+    }
+    let prefix = cellar.parent()?;
+    let target = fs::canonicalize(executable).ok()?;
+    [
+        prefix
+            .join("opt")
+            .join(HOMEBREW_FORMULA)
+            .join("bin")
+            .join(file_name),
+        prefix.join("bin").join(file_name),
+    ]
+    .into_iter()
+    .find(|candidate| fs::canonicalize(candidate).is_ok_and(|resolved| resolved == target))
 }
 
 fn write_service_unit(paths: &ProfilePaths) -> Result<()> {
-    let executable = std::env::current_exe().context("failed to resolve current executable")?;
+    let executable = service_executable()?;
     match paths.manager {
         Manager::LaunchdUser | Manager::HomebrewLaunchagent => {
             let xml = launchd_plist(
@@ -1389,6 +1630,19 @@ fn launchd_plist(executable: &Path, config_path: &Path, stdout: &Path, stderr: &
   </array>
   <key>RunAtLoad</key>
   <true/>
+  <key>KeepAlive</key>
+  <dict>
+    <key>SuccessfulExit</key>
+    <false/>
+  </dict>
+  <key>ThrottleInterval</key>
+  <integer>5</integer>
+  <key>Umask</key>
+  <integer>63</integer>
+  <key>AbandonProcessGroup</key>
+  <false/>
+  <key>ProcessType</key>
+  <string>Background</string>
   <key>StandardOutPath</key>
   <string>{stdout}</string>
   <key>StandardErrorPath</key>
@@ -1429,7 +1683,7 @@ fn systemd_unit(
         format!("StandardOutput=append:{stdout}\nStandardError=append:{stderr}\n")
     };
     format!(
-        "[Unit]\nDescription=TinyCloud Node\nAfter=network-online.target\n\n[Service]\nType=simple\nExecStart={} serve --config {}\nRestart=on-failure\n{}{}\n[Install]\nWantedBy={}\n",
+        "[Unit]\nDescription=TinyCloud Node\nWants=network-online.target\nAfter=network-online.target\n\n[Service]\nType=simple\nExecStart={} serve --config {}\nRestart=on-failure\nRestartSec=5\nTimeoutStopSec=15\nKillMode=control-group\nUMask=0077\n{}{}\n[Install]\nWantedBy={}\n",
         shell_quote(&executable.display().to_string()),
         shell_quote(&config_path.display().to_string()),
         credentials,
@@ -1466,8 +1720,14 @@ fn enable_service(paths: &ProfilePaths) -> Result<()> {
             "enable",
             &format!("{}/{}", launchd_domain(paths), service_label()),
         ]),
-        Manager::SystemdUser => run_systemctl(&["--user", "enable", &service_unit_name()]),
-        Manager::SystemdSystem => run_systemctl(&["enable", &service_unit_name()]),
+        Manager::SystemdUser => {
+            run_systemctl(&["--user", "daemon-reload"])?;
+            run_systemctl(&["--user", "enable", &service_unit_name()])
+        }
+        Manager::SystemdSystem => {
+            run_systemctl(&["daemon-reload"])?;
+            run_systemctl(&["enable", &service_unit_name()])
+        }
     }
 }
 
@@ -1520,6 +1780,30 @@ fn run_command_output(args: &[&str]) -> Result<std::process::Output> {
                 ))
             }
         })
+}
+
+/// How long `stop` waits for launchd to drop the job after `bootout`.
+const LAUNCHD_UNLOAD_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Poll `launchctl print` with a short backoff until the job is unloaded.
+fn wait_for_launchd_unload(paths: &ProfilePaths, timeout: Duration) -> Result<()> {
+    let deadline = Instant::now() + timeout;
+    let mut delay = Duration::from_millis(25);
+    loop {
+        if !is_launchd_loaded(paths)? {
+            return Ok(());
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            bail!(
+                "launchd still has {} loaded {}ms after bootout",
+                launchd_service_target(paths),
+                timeout.as_millis()
+            );
+        }
+        std::thread::sleep(delay.min(deadline - now));
+        delay = (delay * 2).min(Duration::from_millis(400));
+    }
 }
 
 fn is_launchd_loaded(paths: &ProfilePaths) -> Result<bool> {
@@ -1978,7 +2262,7 @@ esac
         let _path = prepend_path(&bin);
 
         let paths = ProfilePaths::resolve(Profile::MacosUser);
-        install_for_paths(&paths).unwrap();
+        install_for_paths(&paths, InstallOptions::default()).unwrap();
 
         assert!(paths.config_path.exists());
         let rendered = fs::read_to_string(&paths.config_path).unwrap();
@@ -1986,6 +2270,7 @@ esac
         assert!(rendered.contains("address = \"127.0.0.1\""));
         assert!(rendered.contains("port = 8081"));
         assert!(rendered.contains("log_level = \"normal\""));
+        assert!(rendered.contains("cors = true"));
         assert!(rendered.contains("[global.keys]"));
         assert!(rendered.contains("type = \"provider\""));
 
@@ -2034,7 +2319,7 @@ while [ "${{1#-}}" != "$1" ]; do
 done
 printf '%s\n' "$*" >> "{}"
 case "$1" in
-  restart)
+  daemon-reload|restart)
     exit 0
     ;;
   *)
@@ -2052,7 +2337,10 @@ esac
         restart_for_paths(&paths).unwrap();
 
         let rendered = fs::read_to_string(&calls).unwrap();
-        assert_eq!(rendered, format!("restart {}\n", service_unit_name()));
+        assert_eq!(
+            rendered,
+            format!("daemon-reload\nrestart {}\n", service_unit_name())
+        );
     }
 
     #[::core::prelude::v1::test]
@@ -2121,7 +2409,7 @@ esac
         let profile = Profile::LinuxUser;
         let paths = profile.paths();
 
-        write_bootstrap_config_if_absent(&paths).unwrap();
+        write_bootstrap_config_if_absent(&paths, None).unwrap();
         #[cfg(target_os = "macos")]
         let _keychain_cleanup = KeychainCleanup::for_paths(&paths);
         if !create_provider_identity(&paths) {
@@ -2165,7 +2453,7 @@ esac
         let profile = Profile::LinuxUser;
         let paths = profile.paths();
 
-        write_bootstrap_config_if_absent(&paths).unwrap();
+        write_bootstrap_config_if_absent(&paths, None).unwrap();
         #[cfg(target_os = "macos")]
         let _keychain_cleanup = KeychainCleanup::for_paths(&paths);
         if !create_provider_identity(&paths) {
@@ -2326,7 +2614,7 @@ esac
         let _rocket_profile = EnvGuard::unset("ROCKET_PROFILE");
 
         let paths = ProfilePaths::resolve(Profile::MacosUser);
-        write_bootstrap_config_if_absent(&paths).unwrap();
+        write_bootstrap_config_if_absent(&paths, None).unwrap();
 
         // The bootstrap config must be bootable from Rocket's perspective: it has to
         // survive the same figment + rocket::Config::try_from path used by
@@ -2339,6 +2627,10 @@ esac
             .extract::<crate::config::Config>()
             .unwrap();
         assert_eq!(config.keys.source, crate::config::Keys::Provider);
+        assert!(
+            config.cors,
+            "personal nodes serve browser apps from the start"
+        );
     }
 
     #[::core::prelude::v1::test]
@@ -2816,5 +3108,458 @@ disabled services = {
     fn systemd_enabled_at_login_parser_accepts_enabled_states() {
         assert!(systemd_enabled_at_login_from_stdout("enabled\n"));
         assert!(!systemd_enabled_at_login_from_stdout("disabled\n"));
+    }
+
+    #[::core::prelude::v1::test]
+    fn linux_user_paths_use_override_root() {
+        let _lock = env_lock();
+        let temp = tempdir().unwrap();
+        let home = tempdir().unwrap();
+        let _home = EnvGuard::set("HOME", home.path());
+        let _c = EnvGuard::set("XDG_CONFIG_HOME", home.path().join("xdg-config"));
+        let _d = EnvGuard::set("XDG_DATA_HOME", home.path().join("xdg-data"));
+        let _s = EnvGuard::set("XDG_STATE_HOME", home.path().join("xdg-state"));
+        let _guard = EnvGuard::set("TINYCLOUD_NODE_CONFIG_ROOT", temp.path());
+
+        let paths = ProfilePaths::resolve(Profile::LinuxUser);
+
+        assert_eq!(paths.config_root, temp.path());
+        assert_eq!(paths.data_root, temp.path());
+        assert_eq!(paths.logs_root, temp.path().join("logs"));
+        assert_eq!(paths.config_path, temp.path().join("tinycloud.toml"));
+        assert_eq!(
+            paths.service_manifest_path,
+            temp.path().join("service.json")
+        );
+        assert_eq!(
+            paths.service_unit_path,
+            home.path()
+                .join(".config/systemd/user")
+                .join("xyz.tinycloud.node.service")
+        );
+
+        // An empty override counts as unset.
+        let _empty = EnvGuard::set("TINYCLOUD_NODE_CONFIG_ROOT", "");
+        let paths = ProfilePaths::resolve(Profile::LinuxUser);
+        assert_eq!(
+            paths.config_root,
+            home.path().join("xdg-config").join("tinycloud-node")
+        );
+        assert_eq!(
+            paths.data_root,
+            home.path().join("xdg-data").join("tinycloud-node")
+        );
+    }
+
+    fn fake_launchctl(bin: &Path) {
+        write_script(
+            bin,
+            "launchctl",
+            r#"#!/bin/sh
+case "$1" in
+  print)
+    exit 1
+    ;;
+  print-disabled)
+    echo '"xyz.tinycloud.node" => false'
+    exit 0
+    ;;
+  *)
+    exit 0
+    ;;
+esac
+"#,
+        );
+    }
+
+    #[::core::prelude::v1::test]
+    fn install_with_port_writes_port_and_reports_status() {
+        let _lock = env_lock();
+        let temp = tempdir().unwrap();
+        let _config_root = EnvGuard::set("TINYCLOUD_NODE_CONFIG_ROOT", temp.path());
+        let _storage_legacy = EnvGuard::unset("TINYCLOUD_STORAGE_DATADIR");
+        let _storage_canonical = EnvGuard::unset("TINYCLOUD_STORAGE__DATADIR");
+        let _keys_env = clear_keys_env();
+        let _address = EnvGuard::unset("TINYCLOUD_ADDRESS");
+        let _port = EnvGuard::unset("TINYCLOUD_PORT");
+        let _rocket_address = EnvGuard::unset("ROCKET_ADDRESS");
+        let _rocket_port = EnvGuard::unset("ROCKET_PORT");
+        let _rocket_config = EnvGuard::unset("ROCKET_CONFIG");
+        let _rocket_profile = EnvGuard::unset("ROCKET_PROFILE");
+        let bin = temp.path().join("bin");
+        fs::create_dir(&bin).unwrap();
+        fake_launchctl(&bin);
+        let _path = prepend_path(&bin);
+
+        let paths = ProfilePaths::resolve(Profile::MacosUser);
+        let options = InstallOptions {
+            port: NonZeroU16::new(18123),
+        };
+        install_for_paths(&paths, options).unwrap();
+
+        let rendered = fs::read_to_string(&paths.config_path).unwrap();
+        assert!(rendered.contains("port = 18123"));
+        assert!(rendered.contains("address = \"127.0.0.1\""));
+        assert!(rendered.contains("cors = true"));
+
+        let status = service_status_for_installed(DiscoveredService {
+            manifest: read_service_manifest(&paths.service_manifest_path).unwrap(),
+            paths: paths.clone(),
+        });
+        let value = serde_json::to_value(&status).unwrap();
+        assert_eq!(value["publicApi"]["address"], "127.0.0.1");
+        assert_eq!(value["publicApi"]["port"], 18123);
+        assert_eq!(value["configPath"], paths.config_path_json());
+        assert_eq!(value["dataPath"], paths.data_root_json());
+        assert_eq!(value["keyBackend"], "macos-keychain");
+        assert_eq!(value["version"], env!("CARGO_PKG_VERSION"));
+        assert!(value["nodeDid"].is_null());
+
+        // Reinstalling with a new port updates the existing config in place.
+        install_for_paths(
+            &paths,
+            InstallOptions {
+                port: NonZeroU16::new(18124),
+            },
+        )
+        .unwrap();
+        assert_eq!(public_api_from_config(&paths.config_path).port, 18124);
+
+        // Reinstalling without `--port` keeps the configured port.
+        install_for_paths(&paths, InstallOptions::default()).unwrap();
+        assert_eq!(public_api_from_config(&paths.config_path).port, 18124);
+    }
+
+    #[::core::prelude::v1::test]
+    fn port_update_pins_loopback_unless_the_config_names_an_address() {
+        let port = NonZeroU16::new(9000).unwrap();
+
+        let updated: toml::Table = with_public_api_port("[global]\nport = 8081\n", port)
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert_eq!(updated["global"]["port"].as_integer(), Some(9000));
+        assert_eq!(updated["global"]["address"].as_str(), Some("127.0.0.1"));
+
+        let updated: toml::Table =
+            with_public_api_port("[global]\naddress = \"0.0.0.0\"\nport = 8081\n", port)
+                .unwrap()
+                .parse()
+                .unwrap();
+        assert_eq!(updated["global"]["address"].as_str(), Some("0.0.0.0"));
+        assert_eq!(updated["global"]["port"].as_integer(), Some(9000));
+
+        let updated: toml::Table = with_public_api_port(
+            "[default]\naddress = \"192.168.1.5\"\n\n[global.storage]\ndatadir = \"/data\"\n",
+            port,
+        )
+        .unwrap()
+        .parse()
+        .unwrap();
+        assert!(updated["global"].get("address").is_none());
+        assert_eq!(updated["global"]["port"].as_integer(), Some(9000));
+        assert_eq!(
+            updated["global"]["storage"]["datadir"].as_str(),
+            Some("/data")
+        );
+
+        assert!(with_public_api_port("global = 1\n", port).is_err());
+    }
+
+    #[::core::prelude::v1::test]
+    fn launchd_plist_restarts_on_failure_with_private_umask() {
+        let plist = launchd_plist(
+            Path::new("/opt/homebrew/opt/tinycloud-node/bin/tinycloud-node"),
+            Path::new("/Users/me/Library/Application Support/TinyCloud Node/tinycloud.toml"),
+            Path::new("/Users/me/Library/Logs/TinyCloud Node/tinycloud.log"),
+            Path::new("/Users/me/Library/Logs/TinyCloud Node/tinycloud.err.log"),
+        );
+        let compact: String = plist.split_whitespace().collect();
+
+        assert!(
+            compact.contains("<key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>")
+        );
+        assert!(compact.contains("<key>ThrottleInterval</key><integer>5</integer>"));
+        assert!(compact.contains("<key>Umask</key><integer>63</integer>"));
+        assert!(compact.contains("<key>AbandonProcessGroup</key><false/>"));
+        assert!(compact.contains("<key>ProcessType</key><string>Background</string>"));
+        assert!(compact.contains("<key>RunAtLoad</key><true/>"));
+    }
+
+    #[::core::prelude::v1::test]
+    fn systemd_unit_waits_for_network_and_stops_cleanly() {
+        let unit = systemd_unit(
+            Path::new("/home/linuxbrew/.linuxbrew/opt/tinycloud-node/bin/tinycloud-node"),
+            Path::new("/home/me/.config/tinycloud-node/tinycloud.toml"),
+            Path::new("/home/me/.local/state/tinycloud-node/tinycloud.log"),
+            Path::new("/home/me/.local/state/tinycloud-node/tinycloud.err.log"),
+            Manager::SystemdUser,
+        );
+        let lines: Vec<&str> = unit.lines().collect();
+
+        for directive in [
+            "Wants=network-online.target",
+            "After=network-online.target",
+            "Restart=on-failure",
+            "RestartSec=5",
+            "TimeoutStopSec=15",
+            "KillMode=control-group",
+            "UMask=0077",
+        ] {
+            assert!(lines.contains(&directive), "missing {directive}:\n{unit}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[::core::prelude::v1::test]
+    fn homebrew_cellar_executable_resolves_to_stable_link() {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempdir().unwrap();
+        let prefix = fs::canonicalize(temp.path()).unwrap();
+        let keg = prefix.join("Cellar/tinycloud-node/1.26.41");
+        fs::create_dir_all(keg.join("bin")).unwrap();
+        let cellar_exe = keg.join("bin/tinycloud-node");
+        fs::write(&cellar_exe, "").unwrap();
+
+        // No links yet: keep the Cellar path.
+        assert_eq!(homebrew_stable_executable(&cellar_exe), None);
+
+        // `<prefix>/bin/tinycloud-node` is the fallback.
+        fs::create_dir_all(prefix.join("bin")).unwrap();
+        symlink(
+            "../Cellar/tinycloud-node/1.26.41/bin/tinycloud-node",
+            prefix.join("bin/tinycloud-node"),
+        )
+        .unwrap();
+        assert_eq!(
+            homebrew_stable_executable(&cellar_exe),
+            Some(prefix.join("bin/tinycloud-node"))
+        );
+
+        // `<prefix>/opt/tinycloud-node` wins once it points at this keg.
+        fs::create_dir_all(prefix.join("opt")).unwrap();
+        symlink(
+            "../Cellar/tinycloud-node/1.26.41",
+            prefix.join("opt/tinycloud-node"),
+        )
+        .unwrap();
+        assert_eq!(
+            homebrew_stable_executable(&cellar_exe),
+            Some(prefix.join("opt/tinycloud-node/bin/tinycloud-node"))
+        );
+
+        // A link to another version is not the same binary.
+        let old_keg = prefix.join("Cellar/tinycloud-node/1.26.40");
+        fs::create_dir_all(old_keg.join("bin")).unwrap();
+        let old_exe = old_keg.join("bin/tinycloud-node");
+        fs::write(&old_exe, "").unwrap();
+        assert_eq!(homebrew_stable_executable(&old_exe), None);
+
+        // Outside a Cellar nothing changes.
+        assert_eq!(
+            homebrew_stable_executable(&prefix.join("bin/tinycloud-node")),
+            None
+        );
+        assert_eq!(
+            homebrew_stable_executable(Path::new("/usr/bin/tinycloud-node")),
+            None
+        );
+    }
+
+    #[::core::prelude::v1::test]
+    fn launchd_stop_waits_until_bootout_completes() {
+        let _lock = env_lock();
+        let temp = tempdir().unwrap();
+        let _config_root = EnvGuard::set("TINYCLOUD_NODE_CONFIG_ROOT", temp.path());
+        let bin = temp.path().join("bin");
+        fs::create_dir(&bin).unwrap();
+        let calls = temp.path().join("calls.log");
+        let prints = temp.path().join("prints");
+        // The job stays visible for two `print`s after `bootout`.
+        let launchctl_script = format!(
+            r#"#!/bin/sh
+printf '%s\n' "$1" >> "{calls}"
+case "$1" in
+  bootout)
+    exit 0
+    ;;
+  print)
+    count=$(cat "{prints}" 2>/dev/null || echo 0)
+    count=$((count + 1))
+    echo "$count" > "{prints}"
+    [ "$count" -gt 2 ] && exit 113
+    exit 0
+    ;;
+  *)
+    echo "unexpected launchctl command: $*" >&2
+    exit 1
+    ;;
+esac
+"#,
+            calls = calls.display(),
+            prints = prints.display(),
+        );
+        write_script(&bin, "launchctl", &launchctl_script);
+        let _path = prepend_path(&bin);
+
+        let paths = ProfilePaths::resolve(Profile::MacosUser);
+        stop_for_paths(&paths).unwrap();
+
+        let rendered = fs::read_to_string(&calls).unwrap();
+        assert_eq!(rendered, "bootout\nprint\nprint\nprint\n");
+    }
+
+    #[::core::prelude::v1::test]
+    fn launchd_unload_wait_gives_up_after_the_timeout() {
+        let _lock = env_lock();
+        let temp = tempdir().unwrap();
+        let _config_root = EnvGuard::set("TINYCLOUD_NODE_CONFIG_ROOT", temp.path());
+        let bin = temp.path().join("bin");
+        fs::create_dir(&bin).unwrap();
+        write_script(&bin, "launchctl", "#!/bin/sh\nexit 0\n");
+        let _path = prepend_path(&bin);
+
+        let paths = ProfilePaths::resolve(Profile::MacosUser);
+        let err = wait_for_launchd_unload(&paths, Duration::from_millis(100)).unwrap_err();
+        assert!(format!("{err:#}").contains("still has"), "{err:#}");
+    }
+
+    #[::core::prelude::v1::test]
+    fn systemd_enable_reloads_units_first() {
+        let _lock = env_lock();
+        let temp = tempdir().unwrap();
+        let home = temp.path().join("home");
+        fs::create_dir_all(&home).unwrap();
+        let _home = EnvGuard::set("HOME", &home);
+        let _override = EnvGuard::set("TINYCLOUD_NODE_CONFIG_ROOT", temp.path().join("node"));
+        let bin = temp.path().join("bin");
+        fs::create_dir(&bin).unwrap();
+        let calls = temp.path().join("calls.log");
+        let systemctl_script = format!(
+            r#"#!/bin/sh
+while [ "${{1#-}}" != "$1" ]; do
+  shift
+done
+printf '%s\n' "$*" >> "{}"
+exit 0
+"#,
+            calls.display(),
+        );
+        write_script(&bin, "systemctl", &systemctl_script);
+        let _path = prepend_path(&bin);
+
+        let paths = ProfilePaths::resolve(Profile::LinuxUser);
+        enable_service(&paths).unwrap();
+
+        let rendered = fs::read_to_string(&calls).unwrap();
+        assert_eq!(
+            rendered,
+            format!("daemon-reload\nenable {}\n", service_unit_name())
+        );
+    }
+
+    #[::core::prelude::v1::test]
+    fn tail_lines_returns_the_last_lines_of_large_files() {
+        let temp = tempdir().unwrap();
+        let path = temp.path().join("tinycloud.log");
+        let body: String = (0..20_000).map(|n| format!("line {n}\n")).collect();
+        fs::write(&path, body).unwrap();
+
+        assert_eq!(
+            tail_lines(&path, 3).unwrap(),
+            vec!["line 19997", "line 19998", "line 19999"]
+        );
+        assert_eq!(tail_lines(&path, 30_000).unwrap().len(), 20_000);
+        assert!(tail_lines(&temp.path().join("missing.log"), 5)
+            .unwrap()
+            .is_empty());
+
+        let unterminated = temp.path().join("partial.log");
+        fs::write(&unterminated, "a\nb\nc").unwrap();
+        assert_eq!(tail_lines(&unterminated, 2).unwrap(), vec!["b", "c"]);
+    }
+
+    #[::core::prelude::v1::test]
+    fn node_logs_fall_back_to_disk_when_control_is_unreachable() {
+        let _lock = env_lock();
+        let temp = tempdir().unwrap();
+        let _config_root = EnvGuard::set("TINYCLOUD_NODE_CONFIG_ROOT", temp.path());
+
+        let paths = ProfilePaths::resolve(Profile::MacosUser);
+        fs::create_dir_all(&paths.logs_root).unwrap();
+        fs::write(&paths.logs_file_path, "one\ntwo\nthree\n").unwrap();
+        fs::write(&paths.logs_error_path, "oops\n").unwrap();
+
+        // An installed node whose control discovery file is stale: nothing
+        // listens on the port it names.
+        let manifest = ServiceManifest {
+            contract_version: CONTROL_CONTRACT_VERSION.into(),
+            profile: Profile::MacosUser,
+            platform: Platform::Macos,
+            manager: Manager::LaunchdUser,
+            version: env!("CARGO_PKG_VERSION").into(),
+            config_path: paths.config_path_json(),
+            data_path: paths.data_root_json(),
+            log_mode: LogMode::File,
+            key_backend: KeyBackend::MacosKeychain,
+        };
+        write_service_manifest(&paths.service_manifest_path, &manifest).unwrap();
+        let closed_port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        fs::create_dir_all(&paths.runtime_dir).unwrap();
+        fs::write(&paths.control_token_path, "token").unwrap();
+        fs::write(
+            &paths.control_json_path,
+            serde_json::to_string(&ControlManifest {
+                contract_version: CONTROL_CONTRACT_VERSION.into(),
+                host: "127.0.0.1".into(),
+                port: closed_port,
+                pid: None,
+                token_path: paths.control_token_path.display().to_string(),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+
+        let body = node_logs_body_for_paths(&paths, Some(2)).unwrap();
+        let tail: OfflineLogsTail = serde_json::from_str(&body).unwrap();
+        assert!(tail.offline);
+        assert_eq!(tail.source, "file");
+        assert_eq!(
+            tail.entries,
+            vec![
+                OfflineLogEntry {
+                    stream: LogStream::Stdout,
+                    message: "two".into()
+                },
+                OfflineLogEntry {
+                    stream: LogStream::Stdout,
+                    message: "three".into()
+                },
+                OfflineLogEntry {
+                    stream: LogStream::Stderr,
+                    message: "oops".into()
+                },
+            ]
+        );
+
+        // Without any control discovery file the same fallback applies.
+        fs::remove_file(&paths.control_json_path).unwrap();
+        let body = node_logs_body_for_paths(&paths, None).unwrap();
+        let tail: OfflineLogsTail = serde_json::from_str(&body).unwrap();
+        assert_eq!(tail.entries.len(), 4);
+    }
+
+    #[::core::prelude::v1::test]
+    fn offline_logs_point_journald_installs_at_the_journal() {
+        let _lock = env_lock();
+        let _override = EnvGuard::unset("TINYCLOUD_NODE_CONFIG_ROOT");
+        let paths = ProfilePaths::resolve(Profile::LinuxSystem);
+        let err = offline_logs_tail(&paths, 10).unwrap_err();
+        assert!(format!("{err:#}").contains("journalctl -u xyz.tinycloud.node.service"));
     }
 }

@@ -226,34 +226,45 @@ pub fn current_platform() -> Platform {
     }
 }
 
-fn resolve_roots(profile: Profile) -> (PathBuf, PathBuf, PathBuf, PathBuf) {
-    if matches!(profile, Profile::MacosUser) {
-        if let Some(override_root) = env::var_os("TINYCLOUD_NODE_CONFIG_ROOT") {
-            let override_root = PathBuf::from(override_root);
-            let logs_root = override_root.join("logs");
-            let service_unit_root = override_root.join("LaunchAgents");
-            return (
-                override_root.clone(),
-                override_root,
-                logs_root,
-                service_unit_root,
-            );
-        }
-    }
+/// The per-user root override (`TINYCLOUD_NODE_CONFIG_ROOT`): config, data
+/// and logs all live under it. An empty value counts as unset.
+fn config_root_override() -> Option<PathBuf> {
+    env::var_os("TINYCLOUD_NODE_CONFIG_ROOT")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+}
 
+fn resolve_roots(profile: Profile) -> (PathBuf, PathBuf, PathBuf, PathBuf) {
     match profile {
-        Profile::MacosUser => {
-            let root = home_dir().join("Library/Application Support/TinyCloud Node");
-            let logs_root = home_dir().join("Library/Logs/TinyCloud Node");
-            let service_unit_root = home_dir().join("Library/LaunchAgents");
-            (root.clone(), root, logs_root, service_unit_root)
-        }
+        Profile::MacosUser => match config_root_override() {
+            Some(root) => {
+                let logs_root = root.join("logs");
+                let service_unit_root = root.join("LaunchAgents");
+                (root.clone(), root, logs_root, service_unit_root)
+            }
+            None => {
+                let root = home_dir().join("Library/Application Support/TinyCloud Node");
+                let logs_root = home_dir().join("Library/Logs/TinyCloud Node");
+                let service_unit_root = home_dir().join("Library/LaunchAgents");
+                (root.clone(), root, logs_root, service_unit_root)
+            }
+        },
         Profile::LinuxUser => {
-            let config_root = xdg_path("XDG_CONFIG_HOME", ".config", "tinycloud-node");
-            let data_root = xdg_path("XDG_DATA_HOME", ".local/share", "tinycloud-node");
-            let logs_root = xdg_path("XDG_STATE_HOME", ".local/state", "tinycloud-node");
+            // The unit stays in the systemd user search path either way:
+            // `systemctl --user` only finds units there.
             let service_unit_root = home_dir().join(".config/systemd/user");
-            (config_root, data_root, logs_root, service_unit_root)
+            match config_root_override() {
+                Some(root) => {
+                    let logs_root = root.join("logs");
+                    (root.clone(), root, logs_root, service_unit_root)
+                }
+                None => {
+                    let config_root = xdg_path("XDG_CONFIG_HOME", ".config", "tinycloud-node");
+                    let data_root = xdg_path("XDG_DATA_HOME", ".local/share", "tinycloud-node");
+                    let logs_root = xdg_path("XDG_STATE_HOME", ".local/state", "tinycloud-node");
+                    (config_root, data_root, logs_root, service_unit_root)
+                }
+            }
         }
         Profile::LinuxSystem => {
             let config_root = PathBuf::from("/etc/tinycloud-node");
