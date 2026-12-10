@@ -75,7 +75,7 @@ pub enum PurgeSqlObjects {
 }
 impl PurgeSqlObjects {
     /// The SQL object store of the configured block backend: the block bucket
-    /// on S3, `{datadir}/sql-store` on local storage. No write probe runs;
+    /// on S3, `{content_dir}/sql-store` on local storage. No write probe runs;
     /// the purge only lists and deletes.
     pub async fn open(storage: &crate::config::Storage) -> anyhow::Result<Self> {
         Ok(match &storage.blocks {
@@ -83,7 +83,7 @@ impl PurgeSqlObjects {
                 Self::S3(S3SqlObjectStore::open_with_mode(s3, WriteMode::Conditional).await)
             }
             Either::B(fs) => Self::FileSystem(
-                FsSqlObjectStore::open(storage.datadir.join("sql-store"), fs.path())
+                FsSqlObjectStore::open(storage.content_dir().join("sql-store"), fs.path())
                     .map_err(|error| anyhow::anyhow!("purge SQL object store: {error}"))?,
             ),
         })
