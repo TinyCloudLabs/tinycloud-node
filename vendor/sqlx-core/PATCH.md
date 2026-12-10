@@ -238,3 +238,28 @@ for raw driver poisoning without borrower bleed, cancellation close-on-drop
 check, and both release checks (before hooks and after ping). Remove when
 upstream offers an equivalent per-operation timeout cancellation hook with
 post-ping refusal to re-pool.
+
+## Write-locking BEGIN request (R3)
+
+### Why
+
+sea-orm 1.1 begins every SQLite transaction with a plain, deferred `BEGIN`
+and offers no way to pass a custom statement. A transaction that will write
+then takes the SQLite write lock only at its first write, after its reads, so
+TinyCloud ran a no-op `UPDATE epoch SET seq = seq WHERE 0` right after `BEGIN`
+to take it up front (TC-899). That is one statement per write transaction, two
+per KV put.
+
+### The delta
+
+`src/write_begin.rs` (new, exported from `src/lib.rs`): a thread-local flag
+and `scope(future)`, which sets the flag only while that future is polled
+(the same pattern as `request_telemetry::scope`). `requested()` reads it. The
+paired `sqlx-sqlite` patch begins an outermost transaction with
+`BEGIN IMMEDIATE` when it is set. Drivers that do not read the flag are
+unaffected.
+
+### Re-applying on a vendor bump
+
+Copy `src/write_begin.rs` and its `pub mod` line. Remove when sea-orm can pass
+a custom `BEGIN` statement for SQLite.

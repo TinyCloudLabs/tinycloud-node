@@ -170,20 +170,27 @@ pub async fn register_candidates_hosted<C: ConnectionTrait>(
             let row = conn
                 .query_one(Statement::from_sql_and_values(
                     DbBackend::Sqlite,
+                    // The database clock comes back with the generation, as
+                    // the same expression `database_now` reads, instead of
+                    // from a statement of its own (R3).
                     "INSERT INTO kv_blob_generation (space, value, generation)
                      VALUES (?, ?, 0)
                      ON CONFLICT (space, value) DO UPDATE
                        SET generation = kv_blob_generation.generation
-                     RETURNING generation",
+                     RETURNING generation,
+                       CAST(strftime('%s','now') AS INTEGER) AS now_epoch",
                     [key.clone().into(), (*value).into()],
                 ))
                 .await?
                 .ok_or_else(|| DbErr::Custom("KV generation ledger missing".into()))?;
             let generation: i64 = row.try_get("", "generation")?;
+            // One registration time for every blob of the attempt: the first's.
             let now = match registered_at {
                 Some(now) => now,
                 None => {
-                    let now = database_now(conn).await?;
+                    let epoch: i64 = row.try_get("", "now_epoch")?;
+                    let now = OffsetDateTime::from_unix_timestamp(epoch)
+                        .map_err(|e| DbErr::Custom(e.to_string()))?;
                     registered_at = Some(now);
                     now
                 }

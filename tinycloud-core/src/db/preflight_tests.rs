@@ -169,6 +169,7 @@ impl Fixture {
                 None,
                 OffsetDateTime::now_utc(),
                 None,
+                &[],
             )
             .await
             .map_err(|error| error.to_string())
@@ -281,6 +282,7 @@ async fn a_preflight_graph_for_other_roots_is_not_used() {
             None,
             OffsetDateTime::now_utc(),
             None,
+            &[],
         )
         .await
         .map_err(|error| error.to_string())

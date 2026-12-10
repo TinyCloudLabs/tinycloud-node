@@ -1240,14 +1240,29 @@ fn normalized_roots(roots: &[Hash]) -> Vec<Hash> {
 }
 
 impl PreflightGraph {
+    #[cfg(test)]
     pub(crate) async fn load<C: ConnectionTrait>(
         db: &C,
         roots: &[Hash],
         identity: Option<(&str, &str, u64, i64)>,
         encryption: Option<&ColumnEncryption>,
     ) -> Result<Self, ChainTraversalError> {
-        let (snapshot, lock_aliases) =
-            AuthGraphSnapshot::load_with_lock_aliases(db, roots, identity, encryption).await?;
+        Self::load_with_spaces(db, roots, identity, encryption, &[]).await
+    }
+
+    /// [`Self::load`] that also checks, in the same round trip, which of
+    /// `spaces` the node hosts (see [`AuthGraphSnapshot::all_spaces_present`]).
+    pub(crate) async fn load_with_spaces<C: ConnectionTrait>(
+        db: &C,
+        roots: &[Hash],
+        identity: Option<(&str, &str, u64, i64)>,
+        encryption: Option<&ColumnEncryption>,
+        spaces: &[tinycloud_auth::resource::SpaceId],
+    ) -> Result<Self, ChainTraversalError> {
+        let (snapshot, lock_aliases) = AuthGraphSnapshot::load_with_lock_aliases_and_spaces(
+            db, roots, identity, encryption, spaces,
+        )
+        .await?;
         Ok(Self {
             roots: normalized_roots(roots),
             snapshot: std::sync::Arc::new(snapshot),
@@ -1413,15 +1428,6 @@ impl AuthGraphSnapshot {
     /// [`Self::load_inner`] plus the canonical lock identity of every closure
     /// node whose stored id is not its canonical one, from the same single
     /// round trip (the `7` rows).
-    async fn load_with_lock_aliases<C: ConnectionTrait>(
-        db: &C,
-        roots: &[Hash],
-        identity: Option<(&str, &str, u64, i64)>,
-        encryption: Option<&ColumnEncryption>,
-    ) -> Result<(Self, HashMap<Hash, Hash>), ChainTraversalError> {
-        Self::load_with_lock_aliases_and_spaces(db, roots, identity, encryption, &[]).await
-    }
-
     async fn load_with_lock_aliases_and_spaces<C: ConnectionTrait>(
         db: &C,
         roots: &[Hash],
