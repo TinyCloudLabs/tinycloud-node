@@ -1,0 +1,54 @@
+{
+  "success_created": {
+    "level": "INFO",
+    "fields": {
+      "message": "deletion ledger at start",
+      "event": "deletion_ledger_start",
+      "ledger_file": "missing",
+      "bytes": 0,
+      "operations": 0,
+      "key_entries": 0,
+      "committed": 0,
+      "aborted": 0,
+      "newest_deleted_at": "none",
+      "torn_tail": false
+    },
+    "target": "tinycloud"
+  },
+  "success_empty": {
+    "level": "INFO",
+    "fields": {
+      "message": "deletion ledger at start",
+      "event": "deletion_ledger_start",
+      "ledger_file": "empty",
+      "bytes": 0,
+      "operations": 0,
+      "key_entries": 0,
+      "committed": 0,
+      "aborted": 0,
+      "newest_deleted_at": "none",
+      "torn_tail": false
+    },
+    "target": "tinycloud"
+  },
+  "failure_created": {
+    "level": "INFO",
+    "fields": {
+      "message": "deletion ledger counts unavailable at start",
+      "event": "deletion_ledger_start",
+      "ledger_file": "missing",
+      "error_kind": "io"
+    },
+    "target": "tinycloud"
+  },
+  "failure_existing": {
+    "level": "INFO",
+    "fields": {
+      "message": "deletion ledger counts unavailable at start",
+      "event": "deletion_ledger_start",
+      "ledger_file": "unread",
+      "error_kind": "io"
+    },
+    "target": "tinycloud"
+  }
+}

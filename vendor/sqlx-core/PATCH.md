@@ -145,6 +145,10 @@ released with a transaction open.
   Closing the session makes the server roll the transaction back, and a
   `warn!` ("closing a pooled connection released inside a transaction")
   records each such leak. The pool opens a replacement on the next acquire.
+  The `warn!` carries `target: "tinycloud_core::db_pool"` (TC-4464): the node
+  drops every `sqlx*` target before logging, so under the default target the
+  line was never written; the node's log shipper names it
+  `db_pool_closed_in_transaction`.
 
 ### Re-applying on a vendor bump
 
@@ -152,3 +156,110 @@ Re-apply both hunks. The regressions are `db_pool::release_tests` in
 `tinycloud-core`: `postgres_a_connection_released_inside_a_transaction_is_closed`
 for this backstop. Drop it if upstream refuses to pool a connection whose
 server status is not idle.
+
+## Pool acquisition counters (TC-4464)
+
+### Why
+
+The node ships one health line a minute to Better Stack. The pool's size and
+idle count were already readable, but not how many callers wait for a
+connection, how long they wait, or how often a wait times out or is
+cancelled by a request deadline. Those are what a saturated pool looks like.
+
+### The delta
+
+- `src/pool/acquire_stats.rs` (new): `PoolAcquireStats` (cumulative
+  `acquired`, `timed_out`, `cancelled`, `failed`, total `wait`, and the
+  `waiting` gauge) and the crate-private counters with an `AcquireAttempt`
+  drop guard. An attempt is counted as cancelled unless its result was seen;
+  its elapsed time goes to the total and to a running maximum.
+- `src/pool/inner.rs`: `PoolInner::acquire_counters`; `PoolInner::acquire`
+  arms an `AcquireAttempt` next to the request `PoolTimer` and records the
+  outcome (closed pool, timeout, other error, success) before returning.
+- `src/pool/mod.rs`: `Pool::acquire_stats()` and
+  `Pool::take_acquire_wait_max()` (the longest wait since the previous call,
+  which resets it; one periodic reader), and the `PoolAcquireStats` export.
+
+Counts and durations only: no SQL, options or error text. `try_acquire` does
+not wait and is not counted.
+
+`src/pool/inner.rs` also logs the slow-acquire warning ("acquired connection,
+but time to acquire exceeded slow threshold") under
+`target: "tinycloud_core::db_pool"` instead of `sqlx::pool::acquire`, for the
+same reason; the shipper names it `db_pool_acquire_slow`. The fast-acquire
+line keeps its sqlx target and stays dropped.
+
+### Re-applying on a vendor bump
+
+Re-apply the three hunks and the slow-acquire target. The regression is
+`pool_acquire_stats_count_each_outcome_and_the_waiters` in
+`tinycloud-core/tests/sqlx_request_telemetry.rs`.
+
+## Cancellation-safe release of timed-out pooled operations (TC-4519)
+
+`src/pool/close_on_cancel.rs` adds the opt-in
+`sqlx_core::pool::close_on_cancel(future)` wrapper. The caller wraps the
+SeaORM/SQLx operation *inside* its client-side timeout. A per-operation token
+is available only while polling that future, and is attached to each
+`PoolConnection` it acquires. PostgreSQL also records it on an already-borrowed
+connection when that connection starts work. Nested scopes link separate
+tokens to their parent: an inner timeout does not cancel the outer retry
+owner, but cancelling the owner poisons connections retained by its children.
+If the operation is cancelled, its wrapper
+poisons the token **before** its inner future (and any borrowed connection)
+is dropped. A successfully completed operation does not poison it. The
+poll-scoped context is restored before another task runs on the same thread;
+the token is not a pool-wide or thread-wide timeout flag.
+
+`src/pool/connection.rs` closes a poisoned borrowed connection instead of
+running its release ping, and carries the token into an already-started
+release task. It also checks the PostgreSQL driver's cancellation flag for
+work on a connection borrowed before this scope. It checks again after the
+release ping, before putting the
+connection in the idle queue: even a proxy that acknowledges the ping after
+the client deadline cannot return that cancelled operation's connection to
+another borrower. On a successful release it clears the PostgreSQL driver's
+prior operation tokens before pooling the connection, so a later cancellation
+cannot poison an unrelated borrower. Hard close is bounded by the existing
+close timeout and the pool permit is freed on every path. Ordinary operations
+still use the existing release/transaction checks unchanged.
+
+An existing SeaORM `DatabaseTransaction` holds a connection outside later
+statement scopes. The paired `sqlx-postgres` hook stamps the currently polled
+scope's token on that raw connection during query, BEGIN and awaited transaction
+controls, preventing its eventual re-pooling even if a statement times out
+before the transaction drops. Callers must still place client-side timeouts
+around those transaction operations (or the encompassing transaction):
+unwrapped work does not acquire a cancellation deadline automatically.
+
+On a vendor bump re-apply the scoped wrapper, connection token field at
+reattachment, `Connection::was_cancelled`/`clear_cancel_tokens_on_release`
+for raw driver poisoning without borrower bleed, cancellation close-on-drop
+check, and both release checks (before hooks and after ping). Remove when
+upstream offers an equivalent per-operation timeout cancellation hook with
+post-ping refusal to re-pool.
+
+## Write-locking BEGIN request (R3)
+
+### Why
+
+sea-orm 1.1 begins every SQLite transaction with a plain, deferred `BEGIN`
+and offers no way to pass a custom statement. A transaction that will write
+then takes the SQLite write lock only at its first write, after its reads, so
+TinyCloud ran a no-op `UPDATE epoch SET seq = seq WHERE 0` right after `BEGIN`
+to take it up front (TC-899). That is one statement per write transaction, two
+per KV put.
+
+### The delta
+
+`src/write_begin.rs` (new, exported from `src/lib.rs`): a thread-local flag
+and `scope(future)`, which sets the flag only while that future is polled
+(the same pattern as `request_telemetry::scope`). `requested()` reads it. The
+paired `sqlx-sqlite` patch begins an outermost transaction with
+`BEGIN IMMEDIATE` when it is set. Drivers that do not read the flag are
+unaffected.
+
+### Re-applying on a vendor bump
+
+Copy `src/write_begin.rs` and its `pub mod` line. Remove when sea-orm can pass
+a custom `BEGIN` statement for SQLite.

@@ -43,6 +43,7 @@ pub mod link;
 pub mod links_fetch;
 pub mod links_read_auth;
 pub mod node_control;
+mod node_health;
 pub mod policy_v3;
 pub mod prometheus;
 pub mod quota;
@@ -71,6 +72,8 @@ pub mod sql_restore_check;
 pub mod sql_store;
 pub mod storage;
 pub mod tee;
+pub mod threshold_member;
+pub mod threshold_share;
 mod tracing;
 pub mod tunnel;
 pub mod webhook_dispatcher;
@@ -420,9 +423,14 @@ pub async fn connect_database(tinycloud_config: &Config) -> Result<RecoveringCon
             .sqlx_logging_level(STATEMENT_LOG_LEVEL)
             .sqlx_slow_statements_logging_settings(STATEMENT_LOG_LEVEL, SLOW_STATEMENT_THRESHOLD);
         return Ok(
-            RecoveringConnection::new(Database::connect(connect_opts).await?).with_retry_window(
-                Duration::from_millis(tinycloud_config.database.retry_window_ms),
-            ),
+            RecoveringConnection::new(Database::connect(connect_opts).await?)
+                .with_retry_window(Duration::from_millis(
+                    tinycloud_config.database.retry_window_ms,
+                ))
+                .with_client_statement_timeout(
+                    Duration::from_millis(tinycloud_config.database.client_statement_timeout_ms),
+                    "main",
+                ),
         );
     }
     let mut connect_opts = ConnectOptions::from(database);
@@ -452,10 +460,56 @@ pub async fn connect_database(tinycloud_config: &Config) -> Result<RecoveringCon
         .sqlx_logging_level(STATEMENT_LOG_LEVEL)
         .sqlx_slow_statements_logging_settings(STATEMENT_LOG_LEVEL, SLOW_STATEMENT_THRESHOLD);
     Ok(
-        RecoveringConnection::new(Database::connect(connect_opts).await?).with_retry_window(
-            Duration::from_millis(tinycloud_config.database.retry_window_ms),
-        ),
+        RecoveringConnection::new(Database::connect(connect_opts).await?)
+            .with_retry_window(Duration::from_millis(
+                tinycloud_config.database.retry_window_ms,
+            ))
+            .with_client_statement_timeout(
+                Duration::from_millis(tinycloud_config.database.client_statement_timeout_ms),
+                "main",
+            ),
     )
+}
+
+/// The reserved pool the read-audit drain commits on (TC-4512), or `None` when
+/// the audit shares the main pool: SQLite and MySQL (their audit batches share
+/// the writer lock, or have no pool recovery hook here) and
+/// `database.read_audit_connections = 0`. It has the main pool's connection
+/// settings, timeouts and recovery hook, and its own, small `max_connections`.
+pub async fn connect_read_audit_pool(
+    tinycloud_config: &Config,
+) -> Result<Option<RecoveringConnection>> {
+    let database = tinycloud_config.storage.database();
+    let connections = tinycloud_config.database.read_audit_connections;
+    if connections == 0
+        || !(database.starts_with("postgres://") || database.starts_with("postgresql://"))
+    {
+        return Ok(None);
+    }
+    let mut connect_opts = ConnectOptions::from(database);
+    connect_opts
+        .max_connections(connections)
+        .idle_timeout(Duration::from_secs(
+            tinycloud_config.database.idle_timeout_secs,
+        ))
+        .max_lifetime(Duration::from_secs(
+            tinycloud_config.database.max_lifetime_secs,
+        ));
+    Ok(Some(
+        postgres_pool_with_recovery_named(
+            connect_opts,
+            tinycloud_config
+                .share_email
+                .postgres_tls
+                .root_cert_path
+                .as_deref(),
+            &tinycloud_config.database,
+            PoolRecovery::new(),
+            "audit",
+            tinycloud_config.database.read_audit_statement_timeout_ms,
+        )
+        .await?,
+    ))
 }
 
 static POSTGRES_CONNECTIONS_OPENED: AtomicU64 = AtomicU64::new(0);
@@ -481,6 +535,8 @@ pub fn postgres_connections_opened() -> u64 {
 ///   so a connection the network drops silently fails within tens of
 ///   seconds instead of hanging for up to ~15 min. A connect whose options
 ///   cannot be set fails;
+/// - a PostgreSQL driver client deadline for each statement, including
+///   statements and `COMMIT` inside an opaque SeaORM transaction; and
 /// - in [`tinycloud_core::db_pool::StatementTimeoutMode::Session`], `SET statement_timeout`, so a
 ///   statement stuck on a live connection fails server-side. Migrations
 ///   lift it for their own transaction ([`tinycloud_core::db::migrate`]).
@@ -494,7 +550,15 @@ pub async fn postgres_pool(
     root_cert_path: Option<&str>,
     database: &config::DatabaseConfig,
 ) -> Result<RecoveringConnection> {
-    postgres_pool_with_recovery(connect_opts, root_cert_path, database, PoolRecovery::new()).await
+    postgres_pool_with_recovery_named(
+        connect_opts,
+        root_cert_path,
+        database,
+        PoolRecovery::new(),
+        "main",
+        database.client_statement_timeout_ms,
+    )
+    .await
 }
 
 /// [`postgres_pool`] with a given recovery state. Production uses
@@ -505,6 +569,25 @@ pub async fn postgres_pool_with_recovery(
     root_cert_path: Option<&str>,
     database: &config::DatabaseConfig,
     recovery: Arc<PoolRecovery>,
+) -> Result<RecoveringConnection> {
+    postgres_pool_with_recovery_named(
+        connect_opts,
+        root_cert_path,
+        database,
+        recovery,
+        "main",
+        database.client_statement_timeout_ms,
+    )
+    .await
+}
+
+async fn postgres_pool_with_recovery_named(
+    connect_opts: ConnectOptions,
+    root_cert_path: Option<&str>,
+    database: &config::DatabaseConfig,
+    recovery: Arc<PoolRecovery>,
+    pool_name: &'static str,
+    client_statement_timeout_ms: u64,
 ) -> Result<RecoveringConnection> {
     use tinycloud_core::sea_orm::{
         sqlx::{postgres::PgConnectOptions, ConnectOptions as _, Executor as _, Postgres},
@@ -536,6 +619,8 @@ pub async fn postgres_pool_with_recovery(
     } else {
         0
     };
+    let driver_timeout = (client_statement_timeout_ms != 0)
+        .then(|| Duration::from_millis(client_statement_timeout_ms));
     let pool = recovery
         .install(
             connect_opts
@@ -553,6 +638,11 @@ pub async fn postgres_pool_with_recovery(
                 {
                     conn.execute(statement.as_str()).await?;
                 }
+                conn.set_client_statement_timeout(
+                    driver_timeout,
+                    pool_name,
+                    tinycloud_core::db_pool::observe_driver_client_timeout,
+                );
                 Ok(())
             })
         })
@@ -583,7 +673,11 @@ pub async fn postgres_pool_with_recovery(
         recovery,
     )
     .with_statement_timeouts(statement_timeouts)
-    .with_retry_window(Duration::from_millis(database.retry_window_ms)))
+    .with_retry_window(Duration::from_millis(database.retry_window_ms))
+    .with_client_statement_timeout(
+        Duration::from_millis(client_statement_timeout_ms),
+        pool_name,
+    ))
 }
 
 fn node_replay_cache(tinycloud: &TinyCloud) -> InvocationReplayCache {
@@ -699,15 +793,23 @@ pub async fn reconcile_purge_ledger(
         // The node holds the ledger's lock while it runs; this command is
         // run with the node stopped.
         deletions: match config.encryption_network.deletion_ledger_path.clone() {
-            Some(path) => Some(Arc::new(
-                tokio::task::spawn_blocking(move || {
+            Some(path) => {
+                let ledger = tokio::task::spawn_blocking(move || {
                     tinycloud_core::encryption_network::deletion_ledger::DeletionLedger::open(&path)
                 })
                 .await?
                 .map_err(|error| {
                     anyhow::anyhow!("deletion ledger could not be opened: {}", error.kind())
-                })?,
-            )),
+                })?;
+                // The next node start finds this file and reports it `empty`,
+                // not `missing` (TC-4177): say so here, where it can be seen.
+                if ledger.created() {
+                    eprintln!(
+                        "deletion ledger file did not exist and was created empty; the next node start will report ledger_file=empty, not missing"
+                    );
+                }
+                Some(Arc::new(ledger))
+            }
             None => None,
         },
     };
@@ -728,7 +830,30 @@ pub async fn app(config: &Figment) -> Result<Rocket<Build>> {
 pub fn resolve_runtime_config(tinycloud_config: &Config) -> Result<Config> {
     let mut resolved = tinycloud_config.clone();
     resolved.hooks.validate().map_err(anyhow::Error::msg)?;
+    if let Ok(mode) = std::env::var("TINYCLOUD_KV_ERASURE_MODE") {
+        resolved.kv_erasure.mode = match mode.as_str() {
+            "off" => config::KvErasureMode::Off,
+            "dry_run" => config::KvErasureMode::DryRun,
+            _ => anyhow::bail!(
+                "kv_erasure.mode={mode} is unavailable: this binary supports only off and dry_run; enforce cannot erase data"
+            ),
+        };
+    }
     resolved.database.validate().map_err(anyhow::Error::msg)?;
+    if resolved.invocation.deadline_ms != 0 && resolved.database.client_statement_timeout_ms != 0 {
+        anyhow::ensure!(
+            resolved.database.client_statement_timeout_ms < resolved.invocation.deadline_ms,
+            "database.client_statement_timeout_ms must be below invocation.deadline_ms when both are enabled"
+        );
+    }
+    if resolved.invocation.deadline_ms != 0
+        && resolved.database.read_audit_statement_timeout_ms != 0
+    {
+        anyhow::ensure!(
+            resolved.database.read_audit_statement_timeout_ms < resolved.invocation.deadline_ms,
+            "database.read_audit_statement_timeout_ms must be below invocation.deadline_ms when both are enabled"
+        );
+    }
     resolved
         .storage
         .sql
@@ -756,11 +881,13 @@ pub fn resolve_runtime_config(tinycloud_config: &Config) -> Result<Config> {
             resolved.storage.database().starts_with("postgres"),
             "chunked artifacts require PostgreSQL"
         );
+        let artifact_cap = resolved.storage.sql.chunked_artifact_max_bytes.as_u64();
+        let account_cap = resolved.storage.sql.chunked_account_max_bytes.as_u64();
         anyhow::ensure!(
-            resolved.storage.sql.chunked_artifact_max_bytes > 0
-                && resolved.storage.sql.chunked_account_max_bytes > 0
-                && resolved.storage.sql.chunked_artifact_max_bytes <= i64::MAX as u64
-                && resolved.storage.sql.chunked_account_max_bytes <= i64::MAX as u64,
+            artifact_cap > 0
+                && account_cap > 0
+                && artifact_cap <= i64::MAX as u64
+                && account_cap <= i64::MAX as u64,
             "chunked artifacts require explicit positive capacities within int64"
         );
         // A DuckDB write's reservation is its database's size when it starts.
@@ -768,11 +895,15 @@ pub fn resolve_runtime_config(tinycloud_config: &Config) -> Result<Config> {
         // larger, so the floor must hold one artifact ceiling for that copy.
         #[cfg(feature = "duckdb")]
         anyhow::ensure!(
-            resolved.storage.duckdb.effective_min_free_bytes(true)
-                >= resolved.storage.sql.chunked_artifact_max_bytes,
+            resolved.storage.duckdb.effective_min_free_bytes(true) >= artifact_cap,
             "storage.duckdb.min_free_bytes must be at least storage.sql.chunked_artifact_max_bytes when chunked artifacts are enabled"
         );
     }
+    anyhow::ensure!(
+        resolved.kv_erasure.mode != config::KvErasureMode::DryRun
+            || !resolved.storage.database().starts_with("mysql"),
+        "kv_erasure dry_run excludes MySQL"
+    );
 
     resolved
         .storage
@@ -904,6 +1035,44 @@ fn ledger_failure_consequence(named_keys_v1: bool) -> &'static str {
     }
 }
 
+/// The one line a node logs per start about its deletion ledger, after replay
+/// (TC-4177): the file's state (`missing` means this open created it), size,
+/// delete operations, key entries, `committed` and `aborted` lines, the newest
+/// `deletedAt` of any intent (`none` with no operation) and whether the final
+/// line is not a whole record. Counts and a timestamp only, so two starts can
+/// be compared across an OS move or deploy. It is info level: a missing or
+/// empty ledger is normal on a first start, so this line states a fact and
+/// does not alarm.
+fn log_deletion_ledger_start(
+    ledger: &tinycloud_core::encryption_network::deletion_ledger::DeletionLedger,
+) {
+    match ledger.start_summary() {
+        Ok(summary) => ::tracing::info!(
+            event = "deletion_ledger_start",
+            ledger_file = summary.file.as_str(),
+            bytes = summary.bytes,
+            operations = summary.operations,
+            key_entries = summary.key_entries,
+            committed = summary.committed,
+            aborted = summary.aborted,
+            newest_deleted_at = summary.newest_deleted_at.as_deref().unwrap_or("none"),
+            torn_tail = summary.torn_tail,
+            "deletion ledger at start"
+        ),
+        // The file's content could not be read: only `missing` is known.
+        Err(error) => ::tracing::info!(
+            event = "deletion_ledger_start",
+            ledger_file = if ledger.created() {
+                "missing"
+            } else {
+                "unread"
+            },
+            error_kind = error.kind(),
+            "deletion ledger counts unavailable at start"
+        ),
+    }
+}
+
 /// Settings the node no longer reads that a deployment may still set, in
 /// its file or environment. Configuration extraction ignores unknown keys,
 /// so each is named once at startup instead of being dropped silently.
@@ -929,6 +1098,22 @@ pub async fn app_with_control(
     control: Option<ControlPlaneHandle>,
 ) -> Result<Rocket<Build>> {
     let tinycloud_config = resolve_runtime_config(tinycloud_config)?;
+    // TC-2224: a configured threshold share dir means this node is a member.
+    // The member is made non-dumpable as early as the config is known -
+    // before any database connect or migration and long before routes - so
+    // nothing that touches a share ever runs dumpable. Unset: nothing runs.
+    if tinycloud_config
+        .encryption_network
+        .threshold_share_dir
+        .is_some()
+    {
+        if let Err(error) = threshold_share::set_process_nondumpable() {
+            anyhow::bail!(
+                "threshold_share_dir_rejected: {error} (error_kind {})",
+                error.kind()
+            );
+        }
+    }
     let request_id_origins =
         tracing::RequestIdOrigins::new(&tinycloud_config.log.request_id_first_party_origins)
             .map_err(anyhow::Error::msg)?;
@@ -1097,6 +1282,7 @@ pub async fn app_with_control(
     )
     .with_key_wrap_v2(tinycloud_config.encryption_network.key_wrap_v2)
     .with_key_wrap_require_v2(tinycloud_config.encryption_network.key_wrap_require_v2)
+    .with_network_kem(tinycloud_config.encryption_network.network_kem_v3)
     .with_key_cap_per_network(
         tinycloud_config
             .encryption_network
@@ -1166,6 +1352,13 @@ pub async fn app_with_control(
         Some((runtime, _)) => tinycloud.with_space_purge_fence(runtime.fence.clone()),
         None => tinycloud,
     };
+    let tinycloud = match connect_read_audit_pool(&tinycloud_config).await? {
+        Some(pool) => tinycloud.with_read_audit_pool(
+            pool,
+            tinycloud_config.database.read_audit_connections as usize,
+        ),
+        None => tinycloud,
+    };
     let renewer_epoch = tinycloud
         .renewal_identity()
         .map(|identity| identity.epoch)
@@ -1174,6 +1367,26 @@ pub async fn app_with_control(
     tinycloud.set_read_audit_wait(Duration::from_millis(
         tinycloud_config.database.read_audit_wait_ms,
     ));
+    // With `threshold_share_dir` set, the node is a threshold member and was
+    // already made non-dumpable at the top of startup. The share directory
+    // must still be a private, owned, lockable dir, or the start is refused
+    // before any route is served (TC-2224). The returned guard holds the
+    // directory's lock until Rocket drops it, so a second node on the same
+    // volume is refused for as long as this one runs. Unset, nothing runs.
+    let threshold_share_guard = match tinycloud_config
+        .encryption_network
+        .threshold_share_dir
+        .as_deref()
+    {
+        Some(dir) => match threshold_share::guard_threshold_share_dir(dir) {
+            Ok(guard) => Some(guard),
+            Err(error) => anyhow::bail!(
+                "threshold_share_dir_rejected: {error} (error_kind {})",
+                error.kind()
+            ),
+        },
+        None => None,
+    };
     // With `named_keys_v1` on, a deletion ledger that cannot be opened or
     // replayed stops the start: the node never serves with the gate quietly
     // off. With it off, the failure is logged and the rest of the node serves.
@@ -1228,6 +1441,7 @@ pub async fn app_with_control(
                         "deletion ledger replayed at start"
                     );
                 }
+                log_deletion_ledger_start(ledger);
             }
             Err(error) => {
                 ::tracing::error!(
@@ -1275,12 +1489,22 @@ pub async fn app_with_control(
                 .max_artifact_read_bytes
                 .as_u64(),
         )
-        .with_chunk_limits(tinycloud_config.storage.sql.chunked_artifacts.then_some(
-            tinycloud_core::database_artifacts::chunks::ChunkLimits {
-                artifact_bytes: tinycloud_config.storage.sql.chunked_artifact_max_bytes,
-                account_bytes: tinycloud_config.storage.sql.chunked_account_max_bytes,
-            },
-        ));
+        .with_chunk_limits(
+            tinycloud_config.storage.sql.chunked_artifacts.then_some(
+                tinycloud_core::database_artifacts::chunks::ChunkLimits {
+                    artifact_bytes: tinycloud_config
+                        .storage
+                        .sql
+                        .chunked_artifact_max_bytes
+                        .as_u64(),
+                    account_bytes: tinycloud_config
+                        .storage
+                        .sql
+                        .chunked_account_max_bytes
+                        .as_u64(),
+                },
+            ),
+        );
     raw_artifact_repository.configure_chunked_storage().await?;
     let artifact_collector = raw_artifact_repository
         .chunk_storage_active()
@@ -1321,6 +1545,9 @@ pub async fn app_with_control(
         database_artifact_repository.clone(),
     )
     .with_wait_bounds(tinycloud_config.storage.sql.wait_bounds())
+    .with_max_in_flight_exports_per_space(
+        tinycloud_config.storage.sql.max_in_flight_exports_per_space,
+    )
     .with_durability(sql_durability)
     .with_ddl_policy(tinycloud_config.storage.sql.ddl_requires_schema)
     .with_retry_policy(seed_conn.retry_policy());
@@ -1433,6 +1660,9 @@ pub async fn app_with_control(
     spawn_webhook_dispatcher(webhook_dispatcher);
 
     let orphan_conn = seed_conn.clone();
+    let erasure_mode = tinycloud_config.kv_erasure.mode;
+    let erasure_conn = seed_conn.clone();
+    let erasure_store = orphan_store.clone();
 
     // TC-326: capture handles for the telemetry DB sampler before `tinycloud`
     // is moved into Rocket-managed state below.
@@ -1453,7 +1683,11 @@ pub async fn app_with_control(
                         loop {
                             tokio::select! {
                                 _=interval.tick()=> {
-                                    if !matches!(tokio::time::timeout(Duration::from_secs(1), collector.reap_unused_parts(128)).await, Ok(Ok(()))) {
+                                    let pass = node_health::track(
+                                        node_health::Job::ArtifactParts,
+                                        node_health::bounded(Duration::from_secs(1), collector.reap_unused_parts(128)),
+                                    );
+                                    if !pass.await {
                                         ::tracing::warn!(event="artifact_part_collection_failed", "Artifact part collection deferred");
                                     }
                                 },
@@ -1500,7 +1734,12 @@ pub async fn app_with_control(
             Box::pin(async move {
                 tokio::spawn(async move {
                     let period = renewal::scheduler_interval();
-                    if let Err(error) = renewal::scheduler_tick(&tinycloud, &secret).await {
+                    if let Err(error) = node_health::track(
+                        node_health::Job::Renewal,
+                        renewal::scheduler_tick(&tinycloud, &secret),
+                    )
+                    .await
+                    {
                         ::tracing::warn!(
                             event = "renewal_scheduler_tick_failed",
                             code = renewal::tick_failure_code(&error),
@@ -1513,7 +1752,12 @@ pub async fn app_with_control(
                     loop {
                         tokio::select! {
                             _ = interval.tick() => {
-                                if let Err(error) = renewal::scheduler_tick(&tinycloud, &secret).await {
+                                if let Err(error) = node_health::track(
+                                    node_health::Job::Renewal,
+                                    renewal::scheduler_tick(&tinycloud, &secret),
+                                )
+                                .await
+                                {
                                     ::tracing::warn!(
                                         event = "renewal_scheduler_tick_failed",
                                         code = renewal::tick_failure_code(&error),
@@ -1535,11 +1779,8 @@ pub async fn app_with_control(
                 let shutdown = rocket.shutdown();
                 Box::pin(async move {
                     tokio::spawn(async move {
-                        let _ = replay_cleanup
-                            .cleanup(time::OffsetDateTime::now_utc(), replay_max_lifetime_secs)
+                        replay_cleanup_pass(&replay_cleanup, &retire_cleanup, replay_max_lifetime_secs)
                             .await;
-                        // TC-3443: expired session retires go on the same tick.
-                        let _ = retire_cleanup.prune_session_retires().await;
                         let period = std::time::Duration::from_secs(60);
                         let mut interval =
                             tokio::time::interval_at(tokio::time::Instant::now() + period, period);
@@ -1547,13 +1788,12 @@ pub async fn app_with_control(
                         loop {
                             tokio::select! {
                                 _ = interval.tick() => {
-                                    let _ = replay_cleanup
-                                        .cleanup(
-                                            time::OffsetDateTime::now_utc(),
-                                            replay_max_lifetime_secs,
-                                        )
-                                        .await;
-                                    let _ = retire_cleanup.prune_session_retires().await;
+                                    replay_cleanup_pass(
+                                        &replay_cleanup,
+                                        &retire_cleanup,
+                                        replay_max_lifetime_secs,
+                                    )
+                                    .await;
                                 }
                                 _ = &mut shutdown => break,
                             }
@@ -1562,6 +1802,61 @@ pub async fn app_with_control(
                 })
             },
         ))
+        .attach(AdHoc::on_liftoff("kv-erasure-dry-run", move |rocket| {
+            let conn = erasure_conn.clone();
+            let store = erasure_store.clone();
+            let shutdown = rocket.shutdown();
+            Box::pin(async move {
+                if erasure_mode == config::KvErasureMode::DryRun {
+                    tokio::spawn(async move {
+                        let mut interval = tokio::time::interval(Duration::from_secs(60));
+                        let mut cursor = None;
+                        tokio::pin!(shutdown);
+                        loop {
+                            tokio::select! {
+                                _ = interval.tick() => {
+                                    let started = std::time::Instant::now();
+                                    match tinycloud_core::kv_erasure::dry_run(&conn, &store, cursor.as_ref()).await {
+                                        Ok((counts, next)) => {
+                                            cursor = next;
+                                            ::tracing::info!(
+                                            target: "tinycloud::kv_erasure",
+                                            rows_due = counts.rows_due,
+                                            kv_write_rows = counts.writes,
+                                            blobs = counts.blobs,
+                                            bytes = counts.bytes,
+                                            kept_live = counts.kept_live,
+                                            kept_history = counts.kept_history,
+                                            tier_free = counts.tier_free,
+                                            tier_paid = counts.tier_paid,
+                                            tier_unknown = counts.tier_unknown,
+                                            elapsed_ms = started.elapsed().as_millis() as u64,
+                                                "kv erasure dry-run counts"
+                                            );
+                                        },
+                                        Err(_) => ::tracing::info!(
+                                            target: "tinycloud::kv_erasure",
+                                            rows_due = 0,
+                                            kv_write_rows = 0,
+                                            blobs = 0,
+                                            bytes = 0,
+                                            kept_live = 0,
+                                            kept_history = 0,
+                                            tier_free = 0,
+                                            tier_paid = 0,
+                                            tier_unknown = 0,
+                                            elapsed_ms = started.elapsed().as_millis() as u64,
+                                            "kv erasure dry-run counts unavailable"
+                                        ),
+                                    }
+                                }
+                                _ = &mut shutdown => break,
+                            }
+                        }
+                    });
+                }
+            })
+        }))
         .attach(AdHoc::on_liftoff("kv-orphan-cleanup", move |rocket| {
             let conn = orphan_conn.clone();
             let store = orphan_store.clone();
@@ -1577,7 +1872,7 @@ pub async fn app_with_control(
                         tokio::select! {
                             _ = interval.tick() => {
                                 let result = tokio::select! {
-                                    result = async {
+                                    result = node_health::track(node_health::Job::KvOrphans, async {
                                         let _collector = match &purge_fence {
                                             Some(fence) => Some(fence.collector_operation().await),
                                             None => None,
@@ -1585,7 +1880,7 @@ pub async fn app_with_control(
                                         tinycloud_core::kv_orphans::drain_candidates_for_interval(
                                             &conn, &store, tinycloud_core::kv_orphans::ORPHAN_GRACE,
                                         ).await
-                                    } => result,
+                                    }) => result,
                                     _ = &mut shutdown => break,
                                 };
                                 if let Err(error) = result {
@@ -1632,7 +1927,11 @@ pub async fn app_with_control(
             let shutdown = rocket.shutdown();
             Box::pin(async move {
                 tokio::spawn(async move {
-                    run_retention_sweep(&retention_conn, &retention_config).await;
+                    node_health::track(
+                        node_health::Job::Retention,
+                        run_retention_sweep(&retention_conn, &retention_config),
+                    )
+                    .await;
                     let period = std::time::Duration::from_secs(300);
                     let mut interval =
                         tokio::time::interval_at(tokio::time::Instant::now() + period, period);
@@ -1640,7 +1939,11 @@ pub async fn app_with_control(
                     loop {
                         tokio::select! {
                             _ = interval.tick() => {
-                                run_retention_sweep(&retention_conn, &retention_config).await;
+                                node_health::track(
+                                    node_health::Job::Retention,
+                                    run_retention_sweep(&retention_conn, &retention_config),
+                                )
+                                .await;
                             }
                             _ = &mut shutdown => break,
                         }
@@ -1769,13 +2072,56 @@ pub async fn app_with_control(
                 tokio::pin!(shutdown);
                 loop {
                     tokio::select! {
-                        _ = interval.tick() => report_storage_headroom(&stores),
+                        _ = interval.tick() => {
+                            // `statvfs` is a blocking syscall: keep it off the async
+                            // workers, which are few (one per CPU), so a slow disk
+                            // cannot stall request handling (TC-4519).
+                            let stores = stores.clone();
+                            let _ = tokio::task::spawn_blocking(move || {
+                                report_storage_headroom(&stores)
+                            })
+                            .await;
+                        }
                         _ = &mut shutdown => break,
                     }
                 }
             });
         })
     }));
+
+    // TC-4464: every minute, one `node health` line (CPU, memory, runtime,
+    // requests in flight, the main pool) and one line per background job,
+    // shipped by the log sidecar. Operators have no metrics port access.
+    let health_conn = seed_conn.clone();
+    let rocket = rocket.attach(AdHoc::on_liftoff("node-health", move |rocket| {
+        let conn = health_conn.clone();
+        let shutdown = rocket.shutdown();
+        Box::pin(async move {
+            tokio::spawn(async move {
+                let mut sampler = node_health::Sampler::new(&conn);
+                let period = node_health::NODE_HEALTH_PERIOD;
+                let mut interval =
+                    tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+                // A stalled runtime delays the next row instead of catching up
+                // with back-to-back rows of interval_ms near 0.
+                interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                tokio::pin!(shutdown);
+                loop {
+                    tokio::select! {
+                        _ = interval.tick() => sampler.report(&conn),
+                        _ = &mut shutdown => break,
+                    }
+                }
+            });
+        })
+    }));
+    // TC-2224: the member holds the share directory's lock for as long as
+    // Rocket lives; a second node on the same volume is refused at its own
+    // guard.
+    let rocket = match threshold_share_guard {
+        Some(guard) => rocket.manage(guard),
+        None => rocket,
+    };
 
     let rocket = if let Some(control) = control {
         let control_running = control.clone();
@@ -1873,21 +2219,27 @@ const CORS_PREFLIGHT_MAX_AGE_SECS: u32 = 7200;
 
 /// `Retry-After` on a failure that is safe to retry (TC-1054, TC-1274).
 ///
-/// Routes report these as plain-text `(Status, String)` `503`s whose body
-/// starts with [`routes::UNAVAILABLE_RETRYABLE`] or
-/// [`routes::REQUEST_TIMEOUT`] (`Retry-After: 1`), or [`routes::SQL_BUSY`]
-/// (`Retry-After: 5`). Other `503`s (cutover fence, missing configuration)
-/// and the `500` [`routes::OUTCOME_UNKNOWN`] get no header.
+/// Routes report retryable `503`s as plain-text bodies beginning with
+/// [`routes::UNAVAILABLE_RETRYABLE`] or [`routes::REQUEST_TIMEOUT`]
+/// (`Retry-After: 1`), or [`routes::SQL_BUSY`] (`Retry-After: 5`).
+/// Export capacity refusals are `429` with [`routes::SQL_EXPORT_BUSY`]
+/// (`Retry-After: 1`). Other `503`s and `429`s get no header.
 fn retry_after_fairing() -> AdHoc {
     AdHoc::on_response("Retry-After", |_, resp| {
         Box::pin(async move {
-            if resp.status() != rocket::http::Status::ServiceUnavailable {
+            let status = resp.status();
+            if status != rocket::http::Status::ServiceUnavailable
+                && status != rocket::http::Status::TooManyRequests
+            {
                 return;
             }
             let Ok(body) = resp.body_mut().to_string().await else {
                 return;
             };
-            let retry_after = if body.starts_with(routes::SQL_BUSY)
+            let retry_after = if status == rocket::http::Status::TooManyRequests {
+                body.starts_with(routes::SQL_EXPORT_BUSY)
+                    .then_some(routes::RETRY_AFTER_SECS)
+            } else if body.starts_with(routes::SQL_BUSY)
                 || body.starts_with(routes::READ_AUDIT_BUSY)
             {
                 Some(routes::SQL_BUSY_RETRY_AFTER_SECS)
@@ -2129,13 +2481,15 @@ fn report_storage_headroom(stores: &[(&'static str, PathBuf)]) {
 
 /// Run one retention sweep: prune terminal hook deliveries and expired signed
 /// KV tickets older than the configured windows, in bounded batches. Errors are
-/// logged (not fatal) — this is a periodic background maintenance pass.
+/// logged (not fatal) — this is a periodic background maintenance pass. True
+/// when every prune succeeded.
 async fn run_retention_sweep<C: tinycloud_core::sea_orm::ConnectionTrait>(
     conn: &C,
     retention: &config::RetentionConfig,
-) {
+) -> bool {
     use time::format_description::well_known::Rfc3339;
 
+    let mut succeeded = true;
     let now = time::OffsetDateTime::now_utc();
     let cutoff = |days: u32| {
         (now - time::Duration::days(days as i64))
@@ -2156,6 +2510,7 @@ async fn run_retention_sweep<C: tinycloud_core::sea_orm::ConnectionTrait>(
         }
         Ok(_) => {}
         Err(error) => {
+            succeeded = false;
             ::tracing::warn!(
                 error_class =
                     tinycloud_core::db_pool::transient_error_class(&error).unwrap_or("database"),
@@ -2177,6 +2532,7 @@ async fn run_retention_sweep<C: tinycloud_core::sea_orm::ConnectionTrait>(
         }
         Ok(_) => {}
         Err(error) => {
+            succeeded = false;
             ::tracing::warn!(
                 error_class =
                     tinycloud_core::db_pool::transient_error_class(&error).unwrap_or("database"),
@@ -2197,12 +2553,33 @@ async fn run_retention_sweep<C: tinycloud_core::sea_orm::ConnectionTrait>(
             ::tracing::info!(deleted, "retention: pruned expired signed KV tickets")
         }
         Ok(_) => {}
-        Err(error) => ::tracing::warn!(
-            error_class =
-                tinycloud_core::db_pool::transient_error_class(&error).unwrap_or("database"),
-            "retention: signed KV ticket prune failed"
-        ),
+        Err(error) => {
+            succeeded = false;
+            ::tracing::warn!(
+                error_class =
+                    tinycloud_core::db_pool::transient_error_class(&error).unwrap_or("database"),
+                "retention: signed KV ticket prune failed"
+            )
+        }
     }
+    succeeded
+}
+
+/// One invocation-replay cleanup pass, with expired session retires on the
+/// same tick (TC-3443). Either failing fails the pass.
+async fn replay_cleanup_pass(
+    replay: &InvocationReplayCache,
+    retire: &TinyCloud,
+    max_lifetime_secs: u64,
+) {
+    node_health::track(node_health::Job::ReplayCleanup, async {
+        let replay = replay
+            .cleanup(time::OffsetDateTime::now_utc(), max_lifetime_secs)
+            .await;
+        let retire = retire.prune_session_retires().await;
+        replay.is_ok() && retire.is_ok()
+    })
+    .await;
 }
 
 /// The node key from a Static or dstack key source. `None` means the key is
@@ -2918,6 +3295,96 @@ mod retry_after_fairing_tests {
         }
     }
 
+    #[get("/export/<other>")]
+    async fn export_sql(
+        other: bool,
+        sql: &rocket::State<tinycloud_core::sql::SqlService>,
+        spaces: &rocket::State<(
+            tinycloud_auth::resource::SpaceId,
+            tinycloud_auth::resource::SpaceId,
+        )>,
+    ) -> Result<crate::auth_guards::InvOut<futures::io::Cursor<Vec<u8>>>, (Status, String)> {
+        let space = if other { &spaces.1 } else { &spaces.0 };
+        let export = sql
+            .export_file(space, "main")
+            .await
+            .map_err(|error| (routes::sql_error_to_status(&error), error.to_string()))?;
+        Ok(crate::auth_guards::InvOut(
+            tinycloud_core::InvocationOutcome::SqlExport(export),
+        ))
+    }
+
+    #[tokio::test]
+    async fn unread_exports_are_limited_per_space_without_blocking_other_spaces() {
+        use tinycloud_auth::{
+            resolver::DID_METHODS,
+            ssi::{dids::DIDBuf, jwk::JWK},
+        };
+        use tinycloud_core::{
+            database_artifacts::SeaOrmDatabaseArtifactRepository,
+            migrations::Migrator,
+            sea_orm::Database,
+            sea_orm_migration::MigratorTrait,
+            sql::{SqlRequest, SqlService},
+        };
+
+        let db = Database::connect("sqlite::memory:").await.unwrap();
+        Migrator::up(&db, None).await.unwrap();
+        let repo = std::sync::Arc::new(SeaOrmDatabaseArtifactRepository::new(db));
+        let jwk = JWK::generate_ed25519().unwrap();
+        let did: DIDBuf = DID_METHODS.generate(&jwk, "key").unwrap();
+        let space =
+            tinycloud_auth::resource::SpaceId::new(did.clone(), "export-cap".parse().unwrap())
+                .unwrap();
+        let other = tinycloud_auth::resource::SpaceId::new(did, "other".parse().unwrap()).unwrap();
+        let cache = tempfile::TempDir::new().unwrap();
+        let sql = SqlService::new(cache.path().to_string_lossy().into_owned(), 0, repo);
+        for space in [&space, &other] {
+            sql.execute(
+                space,
+                "main",
+                SqlRequest::Execute {
+                    schema: None,
+                    sql: "CREATE TABLE items (id INTEGER)".into(),
+                    params: vec![],
+                },
+                None,
+                "tinycloud.sql/schema".into(),
+            )
+            .await
+            .unwrap();
+        }
+        let client = Client::tracked(
+            rocket::build()
+                .mount("/", routes![export_sql])
+                .manage(sql)
+                .manage((space, other))
+                .attach(retry_after_fairing()),
+        )
+        .await
+        .unwrap();
+
+        let mut held = Vec::new();
+        for _ in 0..2 {
+            let response = client.get("/export/false").dispatch().await;
+            assert_eq!(response.status(), Status::Ok);
+            held.push(response); // Deliberately leave both bodies unread.
+        }
+        let refused = client.get("/export/false").dispatch().await;
+        assert_eq!(refused.status(), Status::new(429));
+        assert_eq!(refused.headers().get_one("Retry-After"), Some("1"));
+        drop(refused);
+
+        let other_space = client.get("/export/true").dispatch().await;
+        assert_eq!(other_space.status(), Status::Ok);
+        drop(other_space);
+        drop(held.pop());
+        let resumed = client.get("/export/false").dispatch().await;
+        assert_eq!(resumed.status(), Status::Ok);
+        drop(resumed);
+        drop(held);
+    }
+
     /// An artifact store that never answers, so a cold SQL database never
     /// finishes hydrating.
     struct StalledArtifacts;
@@ -3388,6 +3855,121 @@ mod removed_settings_tests {
                 "still ignored, not refused"
             );
         }
+    }
+}
+
+/// TC-4497: the node's real `deletion_ledger_start` output is the shipper's test fixture. Vector's sanitizer admits
+/// the line only if its fields match exactly; the hand-built fixtures it first shipped with missed `torn_tail` and the
+/// failure variant's `ledger_file`, so production dropped the line. A field added to or removed from
+/// `log_deletion_ledger_start` fails this test until `log-shipper/fixtures/ledger-start-node-lines.json`, and so the
+/// sanitizer cases fed from it, are updated with it.
+#[cfg(test)]
+mod deletion_ledger_start_line_tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Clone, Default)]
+    struct Capture(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Capture {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Capture {
+        type Writer = Capture;
+        fn make_writer(&'a self) -> Capture {
+            self.clone()
+        }
+    }
+
+    /// The one JSON line `log_deletion_ledger_start` writes through the node's JSON log format, without its timestamp.
+    fn emitted(
+        ledger: &tinycloud_core::encryption_network::deletion_ledger::DeletionLedger,
+    ) -> serde_json::Value {
+        let capture = Capture::default();
+        let subscriber = tracing_subscriber::fmt()
+            .json()
+            .without_time()
+            .with_writer(capture.clone())
+            .finish();
+        ::tracing::subscriber::with_default(subscriber, || log_deletion_ledger_start(ledger));
+        let text = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+        assert_eq!(text.lines().count(), 1, "one line per start: {text}");
+        serde_json::from_str(text.lines().next().unwrap()).unwrap()
+    }
+
+    #[test]
+    fn the_start_line_is_what_the_shipper_fixture_says() {
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../log-shipper/fixtures/ledger-start-node-lines.json"
+        ))
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+
+        // A start that created the ledger file.
+        let created_path = dir.path().join("created.jsonl");
+        let created = open_deletion_ledger(&created_path).unwrap();
+        assert_eq!(emitted(&created), fixture["success_created"]);
+        // The file's content cannot be read (here: it is gone): `ledger_file` is `missing` for a created
+        // file and `unread` for one that existed.
+        std::fs::remove_file(&created_path).unwrap();
+        assert_eq!(emitted(&created), fixture["failure_created"]);
+        drop(created);
+
+        // A start over an existing, still empty ledger file.
+        let existing_path = dir.path().join("existing.jsonl");
+        drop(open_deletion_ledger(&existing_path).unwrap());
+        let existing = open_deletion_ledger(&existing_path).unwrap();
+        assert_eq!(emitted(&existing), fixture["success_empty"]);
+        std::fs::remove_file(&existing_path).unwrap();
+        assert_eq!(emitted(&existing), fixture["failure_existing"]);
+    }
+}
+
+#[cfg(test)]
+mod read_audit_pool_tests {
+    use super::*;
+
+    fn config(database: &str, connections: u32) -> Config {
+        let mut config = Config::default();
+        config.storage.database = Some(database.to_string());
+        config.database.read_audit_connections = connections;
+        config
+    }
+
+    /// TC-4512: only PostgreSQL gets a reserved audit pool, and 0 turns it off.
+    #[tokio::test]
+    async fn the_reserved_audit_pool_is_postgres_only_and_sized_by_config() {
+        assert!(connect_read_audit_pool(&config("sqlite::memory:", 2))
+            .await
+            .unwrap()
+            .is_none());
+        const TEST: &str = "the_reserved_audit_pool_is_postgres_only_and_sized_by_config";
+        let Some(url) = crate::test_support::postgres_test_url(TEST) else {
+            return;
+        };
+        assert!(connect_read_audit_pool(&config(&url, 0))
+            .await
+            .unwrap()
+            .is_none());
+        let pool = connect_read_audit_pool(&config(&url, 3))
+            .await
+            .unwrap()
+            .expect("a PostgreSQL URL with connections > 0 gets a pool");
+        assert_eq!(
+            pool.sea_orm_connection()
+                .get_postgres_connection_pool()
+                .options()
+                .get_max_connections(),
+            3
+        );
+        assert!(pool.recovery().is_some(), "the main pool's recovery hook");
     }
 }
 pub mod space_lifecycle;

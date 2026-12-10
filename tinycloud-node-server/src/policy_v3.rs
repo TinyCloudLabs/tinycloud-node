@@ -30,7 +30,7 @@ use tinycloud_core::{
     encryption_network::key_id::{self, EncryptionResource, KeyLocation},
     encryption_network::{EncryptionService, EncryptionServiceError, NetworkId},
     events::{Delegation, SerializedEvent},
-    hash::hash,
+    hash::{hash, Hash},
     keys::StaticSecret,
     models::{
         abilities, delegation as delegation_model, invocation as invocation_model,
@@ -39,10 +39,11 @@ use tinycloud_core::{
     },
     relationships::parent_delegations,
     sea_orm::{
-        sea_query::Expr, ActiveModelTrait, ColumnTrait, Condition, ConnectionTrait,
-        DatabaseTransaction, EntityTrait, QueryFilter, QueryOrder, QuerySelect, Set,
+        sea_query::{Alias, Expr, JoinType, Query},
+        ActiveModelTrait, ColumnTrait, Condition, ConnectionTrait, DatabaseTransaction,
+        EntityTrait, QueryFilter, QueryOrder, QuerySelect, Set,
     },
-    types::SpaceIdWrap,
+    types::{Facts, SpaceIdWrap},
     util::{DelegationInfo, InvocationInfo},
     RecoveringConnection,
 };
@@ -53,6 +54,156 @@ use crate::{
     delivery_link::{open_link_record, utc_millis, ShortLink},
     links_fetch::{LinkFetchError, LinkRecordFetcher},
 };
+use tinycloud_core::encryption::{maybe_decrypt_cow, RowBinding};
+
+#[derive(Deserialize)]
+struct UcanFactsPeek {
+    fct: Option<Vec<UcanFactItem>>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum UcanFactItem {
+    Object { profile: Option<String> },
+    Other(serde::de::IgnoredAny),
+}
+
+fn has_policy_facts(facts: Option<&Facts>) -> bool {
+    facts.is_some_and(|facts| {
+        facts.0.contains_key("xyz.tinycloud.policy/session-fact")
+            || facts.0.contains_key("xyz.tinycloud.policy/root-profile")
+    })
+}
+
+/// Fast plaintext check on delegation bytes so non-policy delegations skip full
+/// CBOR/UCAN decoding and SHA-256 content hashing on ordinary /invoke requests.
+fn may_be_policy_session_delegation(
+    tinycloud: &crate::TinyCloud,
+    id: Hash,
+    serialization: &[u8],
+    format: i16,
+) -> bool {
+    let Ok(plaintext) = maybe_decrypt_cow(
+        tinycloud.encryption(),
+        serialization,
+        RowBinding::new("delegation", "serialization", &[id.as_ref()]),
+        format,
+    ) else {
+        return false;
+    };
+    let Ok(token) = std::str::from_utf8(&plaintext) else {
+        return false;
+    };
+    let mut parts = token.split('.');
+    let (Some(header), Some(payload), Some(sig), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    if header.is_empty() || payload.is_empty() || sig.is_empty() {
+        return false;
+    }
+    if !header
+        .bytes()
+        .chain(payload.bytes())
+        .chain(sig.bytes())
+        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return false;
+    }
+    let Ok(decoded_payload) = decode_config(payload, URL_SAFE_NO_PAD) else {
+        return true;
+    };
+    let Ok(peek) = serde_json::from_slice::<UcanFactsPeek>(&decoded_payload) else {
+        return true;
+    };
+    peek.fct.is_some_and(|facts| {
+        facts.len() == 1
+            && matches!(
+                &facts[0],
+                UcanFactItem::Object {
+                    profile: Some(profile)
+                } if profile == POLICY_SESSION_PROFILE
+            )
+    })
+}
+
+struct ParentProbeRow {
+    id: Hash,
+    facts: Option<Facts>,
+    serialization: Vec<u8>,
+    serialization_format: i16,
+}
+
+async fn load_single_parent_probe<C: ConnectionTrait>(
+    conn: &C,
+    cid: tinycloud_auth::ipld_core::cid::Cid,
+) -> Result<(bool, bool, Option<ParentProbeRow>), AuthorizationError> {
+    let cid_string = stored_cid(cid);
+    let parent_hash = Hash::from(cid);
+    let root_subquery = Query::select()
+        .expr(Expr::cust("1"))
+        .from(policy_v3_root::Entity)
+        .and_where(Expr::col(policy_v3_root::Column::RootCid).eq(cid_string.as_str()))
+        .to_owned();
+    let session_subquery = Query::select()
+        .expr(Expr::cust("1"))
+        .from(policy_v3_session::Entity)
+        .and_where(Expr::col(policy_v3_session::Column::SessionCid).eq(cid_string.as_str()))
+        .to_owned();
+    let probe_subquery = Query::select()
+        .expr_as(Expr::cust("1"), Alias::new("_one"))
+        .to_owned();
+    let query = Query::select()
+        .expr_as(Expr::exists(root_subquery), Alias::new("is_root"))
+        .expr_as(Expr::exists(session_subquery), Alias::new("is_session"))
+        .expr_as(
+            Expr::col((delegation_model::Entity, delegation_model::Column::Id)),
+            Alias::new("del_id"),
+        )
+        .expr_as(
+            Expr::col((delegation_model::Entity, delegation_model::Column::Facts)),
+            Alias::new("del_facts"),
+        )
+        .expr_as(
+            Expr::col((
+                delegation_model::Entity,
+                delegation_model::Column::Serialization,
+            )),
+            Alias::new("del_serialization"),
+        )
+        .expr_as(
+            Expr::col((
+                delegation_model::Entity,
+                delegation_model::Column::SerializationFormat,
+            )),
+            Alias::new("del_format"),
+        )
+        .from_subquery(probe_subquery, Alias::new("_probe"))
+        .join(
+            JoinType::LeftJoin,
+            delegation_model::Entity,
+            Expr::col((delegation_model::Entity, delegation_model::Column::Id)).eq(parent_hash),
+        )
+        .to_owned();
+    let row = conn
+        .query_one(conn.get_database_backend().build(&query))
+        .await?
+        .ok_or("policy-parent-probe-missing")?;
+    let is_root: bool = row.try_get("", "is_root")?;
+    let is_session: bool = row.try_get("", "is_session")?;
+    let del_id: Option<Hash> = row.try_get("", "del_id")?;
+    let probe = match del_id {
+        Some(id) => Some(ParentProbeRow {
+            id,
+            facts: row.try_get("", "del_facts")?,
+            serialization: row.try_get("", "del_serialization")?,
+            serialization_format: row.try_get("", "del_format")?,
+        }),
+        None => None,
+    };
+    Ok((is_root, is_session, probe))
+}
 
 type AuthorizationError = Box<dyn std::error::Error + Send + Sync>;
 
@@ -220,6 +371,7 @@ impl PolicyV3Runtime {
         Ok(self)
     }
 
+    #[cfg(test)]
     async fn is_registered_policy_root(&self, cid: &str) -> Result<bool, AuthorizationError> {
         Ok(policy_v3_root::Entity::find_by_id(cid.to_owned())
             .one(&self.conn)
@@ -374,10 +526,22 @@ impl PolicyV3Runtime {
         if event.0.parents.is_empty() && is_policy_root(&event.0.delegation) {
             return Err("policy-root-requires-registration".into());
         }
-        for parent in &event.0.parents {
+        if !event.0.parents.is_empty() {
             // Unknown registration must fail closed, preserving database
             // failures as retryable rather than refusing valid authority.
-            if self.is_registered_policy_root(&stored_cid(*parent)).await? {
+            let parent_cids = event
+                .0
+                .parents
+                .iter()
+                .copied()
+                .map(stored_cid)
+                .collect::<Vec<_>>();
+            if policy_v3_root::Entity::find()
+                .filter(policy_v3_root::Column::RootCid.is_in(parent_cids))
+                .one(&self.conn)
+                .await?
+                .is_some()
+            {
                 return Err("policy-root-cannot-be-ordinary-parent".into());
             }
         }
@@ -392,10 +556,17 @@ impl PolicyV3Runtime {
         &self,
         parents: &[tinycloud_auth::ipld_core::cid::Cid],
     ) -> Result<(), AuthorizationError> {
-        for parent in parents {
-            if self.is_registered_policy_root(&stored_cid(*parent)).await? {
-                return Err("policy-root-cannot-authorize-invocation".into());
-            }
+        if parents.is_empty() {
+            return Ok(());
+        }
+        let parent_cids = parents.iter().copied().map(stored_cid).collect::<Vec<_>>();
+        if policy_v3_root::Entity::find()
+            .filter(policy_v3_root::Column::RootCid.is_in(parent_cids))
+            .one(&self.conn)
+            .await?
+            .is_some()
+        {
+            return Err("policy-root-cannot-authorize-invocation".into());
         }
         Ok(())
     }
@@ -409,19 +580,84 @@ impl PolicyV3Runtime {
         decrypt_body: Option<&Value>,
         now: OffsetDateTime,
     ) -> Result<bool, AuthorizationError> {
-        // Reject before ordinary fallback: D_enforce's audience is the
-        // enforcer, so an enforcer-signed invocation would otherwise collapse AND.
-        self.refuse_policy_root_proofs(&invocation.parents).await?;
+        if invocation.parents.is_empty() {
+            return Ok(false);
+        }
         if invocation.parents.len() != 1 {
+            // Reject before ordinary fallback: D_enforce's audience is the
+            // enforcer, so an enforcer-signed invocation would otherwise collapse AND.
+            self.refuse_policy_root_proofs(&invocation.parents).await?;
+            let parent_cids = invocation
+                .parents
+                .iter()
+                .copied()
+                .map(stored_cid)
+                .collect::<Vec<_>>();
+            let session_cids: std::collections::HashSet<String> = policy_v3_session::Entity::find()
+                .select_only()
+                .column(policy_v3_session::Column::SessionCid)
+                .filter(policy_v3_session::Column::SessionCid.is_in(parent_cids))
+                .into_tuple()
+                .all(&self.conn)
+                .await?
+                .into_iter()
+                .collect();
+            let parent_hashes = invocation
+                .parents
+                .iter()
+                .copied()
+                .map(Hash::from)
+                .collect::<Vec<_>>();
+            let probe_rows: std::collections::HashMap<Hash, ParentProbeRow> =
+                delegation_model::Entity::find()
+                    .select_only()
+                    .column(delegation_model::Column::Id)
+                    .column(delegation_model::Column::Facts)
+                    .column(delegation_model::Column::Serialization)
+                    .column(delegation_model::Column::SerializationFormat)
+                    .filter(delegation_model::Column::Id.is_in(parent_hashes))
+                    .into_tuple::<(Hash, Option<Facts>, Vec<u8>, i16)>()
+                    .all(&self.conn)
+                    .await?
+                    .into_iter()
+                    .map(|(id, facts, serialization, serialization_format)| {
+                        (
+                            id,
+                            ParentProbeRow {
+                                id,
+                                facts,
+                                serialization,
+                                serialization_format,
+                            },
+                        )
+                    })
+                    .collect();
+
             for parent in invocation.parents.iter().copied() {
+                let parent_hash = Hash::from(parent);
+                let is_session = session_cids.contains(&stored_cid(parent));
+                let row = probe_rows.get(&parent_hash);
+                let protected =
+                    is_session || row.is_some_and(|r| has_policy_facts(r.facts.as_ref()));
+                if !protected {
+                    let Some(row) = row else {
+                        continue;
+                    };
+                    if !may_be_policy_session_delegation(
+                        tinycloud,
+                        row.id,
+                        &row.serialization,
+                        row.serialization_format,
+                    ) {
+                        continue;
+                    }
+                }
                 let loaded = match tinycloud.load_signed_delegation(parent).await {
                     Ok(parent) => parent,
                     Err(error) if error.is::<tinycloud_core::sea_orm::DbErr>() => {
                         return Err(error)
                     }
-                    Err(_) if self.is_policy_protected_parent(parent).await? => {
-                        return Err("policy-session-invalid".into());
-                    }
+                    Err(_) if protected => return Err("policy-session-invalid".into()),
                     Err(_) => None,
                 };
                 if loaded.is_some_and(|(_, event)| is_policy_session(&event.0)) {
@@ -430,13 +666,33 @@ impl PolicyV3Runtime {
             }
             return Ok(false);
         }
+
         let parent_cid = invocation.parents[0];
+        let (is_root, is_session, probe) = load_single_parent_probe(&self.conn, parent_cid).await?;
+        if is_root {
+            return Err("policy-root-cannot-authorize-invocation".into());
+        }
+        let protected = is_session
+            || probe
+                .as_ref()
+                .is_some_and(|r| has_policy_facts(r.facts.as_ref()));
+        if !protected {
+            let Some(row) = probe else {
+                return Ok(false);
+            };
+            if !may_be_policy_session_delegation(
+                tinycloud,
+                row.id,
+                &row.serialization,
+                row.serialization_format,
+            ) {
+                return Ok(false);
+            }
+        }
         let loaded = match tinycloud.load_signed_delegation(parent_cid).await {
             Ok(parent) => parent,
             Err(error) if error.is::<tinycloud_core::sea_orm::DbErr>() => return Err(error),
-            Err(_) if self.is_policy_protected_parent(parent_cid).await? => {
-                return Err("policy-session-invalid".into());
-            }
+            Err(_) if protected => return Err("policy-session-invalid".into()),
             Err(_) => None,
         };
         let Some((immediate_row, immediate)) = loaded else {
@@ -564,31 +820,6 @@ impl PolicyV3Runtime {
         }
         validate_registered_decrypt_source(&policy, invocation, decrypt_body)?;
         Ok(true)
-    }
-
-    async fn is_policy_protected_parent(
-        &self,
-        cid: tinycloud_auth::ipld_core::cid::Cid,
-    ) -> Result<bool, AuthorizationError> {
-        let cid_string = stored_cid(cid);
-        if policy_v3_session::Entity::find_by_id(cid_string.clone())
-            .one(&self.conn)
-            .await?
-            .is_some()
-            || policy_v3_root::Entity::find_by_id(cid_string)
-                .one(&self.conn)
-                .await?
-                .is_some()
-        {
-            return Ok(true);
-        }
-        let row = delegation_model::Entity::find_by_id(tinycloud_core::hash::Hash::from(cid))
-            .one(&self.conn)
-            .await?;
-        Ok(row.and_then(|row| row.facts).is_some_and(|facts| {
-            facts.0.contains_key("xyz.tinycloud.policy/session-fact")
-                || facts.0.contains_key("xyz.tinycloud.policy/root-profile")
-        }))
     }
 
     /// Walk a policy chain from exact stored Authorization bytes. Every
@@ -9904,6 +10135,36 @@ mod tests {
         Ok(())
     }
 
+    /// `dispatch()` with the request future built and boxed in a frame of its
+    /// own. In a debug build, every `.dispatch().await` written inline keeps
+    /// stack slots for the dispatch future in its caller's poll frame. Across
+    /// the dozens of requests in [`run_policy_v2_flow`], those slots made its
+    /// frame nearly half of the 2 MiB test-thread stack. Each `/invoke` runs on
+    /// top of that frame, so the deepest one overflowed it under `duckdb`.
+    trait BoxedDispatch<'c> {
+        fn boxed_dispatch(
+            self,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = rocket::local::asynchronous::LocalResponse<'c>>
+                    + 'c,
+            >,
+        >;
+    }
+
+    impl<'c> BoxedDispatch<'c> for rocket::local::asynchronous::LocalRequest<'c> {
+        fn boxed_dispatch(
+            self,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = rocket::local::asynchronous::LocalResponse<'c>>
+                    + 'c,
+            >,
+        > {
+            Box::pin(self.dispatch())
+        }
+    }
+
     async fn run_policy_v2_flow(policy_owner: PolicyOwner) -> anyhow::Result<()> {
         use k256::ecdsa::SigningKey;
         use sha3::Keccak256;
@@ -10463,7 +10724,7 @@ mod tests {
                 "Authorization",
                 sender_authorization,
             ))
-            .dispatch()
+            .boxed_dispatch()
             .await;
         let sender_status = sender_response.status();
         let sender_body = sender_response.into_string().await.unwrap_or_default();
@@ -10503,7 +10764,7 @@ mod tests {
                 ))
                 .encode()?,
             ))
-            .dispatch()
+            .boxed_dispatch()
             .await;
         let second_sender_status = second_sender_response.status();
         let second_sender_body = second_sender_response
@@ -10556,7 +10817,7 @@ mod tests {
             let response = client
                 .post("/delegate")
                 .header(rocket::http::Header::new("Authorization", authorization))
-                .dispatch()
+                .boxed_dispatch()
                 .await;
             let status = response.status();
             let body = response.into_string().await.unwrap_or_default();
@@ -10618,7 +10879,7 @@ mod tests {
                 "Authorization",
                 account_authorization,
             ))
-            .dispatch()
+            .boxed_dispatch()
             .await;
         let account_status = account_response.status();
         let account_body = account_response.into_string().await.unwrap_or_default();
@@ -10678,7 +10939,7 @@ mod tests {
             .header(rocket::http::Header::new("Authorization", seed.encode()?))
             .header(ContentType::Plain)
             .body("tc-470-real-content")
-            .dispatch()
+            .boxed_dispatch()
             .await;
         assert_eq!(seed_response.status(), Status::Ok);
 
@@ -10692,7 +10953,7 @@ mod tests {
                 })
                 .to_string(),
             )
-            .dispatch()
+            .boxed_dispatch()
             .await;
         assert_eq!(binding_response.status(), Status::Ok);
         let live_binding: Value = binding_response.into_json().await.unwrap();
@@ -10718,7 +10979,7 @@ mod tests {
                     .post("/policy/v3/policies")
                     .header(ContentType::JSON)
                     .body(registration.to_string())
-                    .dispatch(),
+                    .boxed_dispatch(),
             )
             .await;
             (
@@ -10851,7 +11112,7 @@ mod tests {
                 delivery_authorization.clone(),
             ))
             .body(serde_json::to_string(&delivery_request)?)
-            .dispatch()
+            .boxed_dispatch()
             .await;
         let delivery_status = delivery_response.status();
         let delivery_body = delivery_response.into_string().await.unwrap_or_default();
@@ -10891,7 +11152,7 @@ mod tests {
                 delivery_authorization.clone(),
             ))
             .body(serde_json::to_string(&delivery_request)?)
-            .dispatch()
+            .boxed_dispatch()
             .await;
         let delivery_retry_status = delivery_retry.status();
         let delivery_retry_body = delivery_retry.into_string().await.unwrap_or_default();
@@ -10941,7 +11202,7 @@ mod tests {
                 delivery_authorization,
             ))
             .body(serde_json::to_string(&rebound_request)?)
-            .dispatch()
+            .boxed_dispatch()
             .await;
         assert_eq!(rebound_response.status(), Status::Conflict);
 
@@ -11003,7 +11264,7 @@ mod tests {
                 domain_delivery.encode()?,
             ))
             .body(serde_json::to_string(&domain_request)?)
-            .dispatch()
+            .boxed_dispatch()
             .await;
         assert_eq!(domain_response.status(), Status::Forbidden);
 
@@ -11082,7 +11343,7 @@ mod tests {
                 })
                 .to_string(),
             )
-            .dispatch()
+            .boxed_dispatch()
             .await;
         assert_eq!(challenge_response.status(), Status::Ok);
         let challenge_value: Value = challenge_response.into_json().await.unwrap();
@@ -11126,7 +11387,7 @@ mod tests {
                 })
                 .to_string(),
             )
-            .dispatch()
+            .boxed_dispatch()
             .await;
         let mint_status = mint_response.status();
         let mint_body = mint_response.into_string().await.unwrap_or_default();
@@ -11185,7 +11446,7 @@ mod tests {
                 "Authorization",
                 child_authorization,
             ))
-            .dispatch()
+            .boxed_dispatch()
             .await;
         let child_status = child_response.status();
         let child_body = child_response.into_string().await.unwrap_or_default();
@@ -11224,7 +11485,7 @@ mod tests {
         let read_response = client
             .post("/invoke")
             .header(rocket::http::Header::new("Authorization", read.encode()?))
-            .dispatch()
+            .boxed_dispatch()
             .await;
         let read_status = read_response.status();
         let read_body = read_response.into_bytes().await.unwrap_or_default();
@@ -11258,7 +11519,7 @@ mod tests {
                     }]})
                     .to_string(),
                 )
-                .dispatch()
+                .boxed_dispatch()
         };
         let hooks_expiry = (OffsetDateTime::now_utc() + Duration::seconds(30)).unix_timestamp();
         let reader_hooks = make_invocation(
@@ -11313,7 +11574,7 @@ mod tests {
                 })
                 .to_string(),
             )
-            .dispatch()
+            .boxed_dispatch()
             .await;
         assert_eq!(v4_challenge_response.status(), Status::Ok);
         let v4_challenge: Value = v4_challenge_response.into_json().await.unwrap();
@@ -11356,7 +11617,7 @@ mod tests {
                 .post("/policy/v3/delegations")
                 .header(ContentType::JSON)
                 .body(explicit_null.to_string())
-                .dispatch()
+                .boxed_dispatch()
                 .await;
             assert_eq!(
                 rejected.status(),
@@ -11369,7 +11630,7 @@ mod tests {
             .post("/policy/v3/delegations")
             .header(ContentType::JSON)
             .body(v4_request.clone())
-            .dispatch()
+            .boxed_dispatch()
             .await;
         let v4_mint_status = v4_mint_response.status();
         let v4_mint_body = v4_mint_response.into_string().await.unwrap_or_default();
@@ -11429,7 +11690,7 @@ mod tests {
                 "Authorization",
                 v4_authorization.to_owned(),
             ))
-            .dispatch()
+            .boxed_dispatch()
             .await;
         let v4_delegate_status = v4_delegate_response.status();
         let v4_delegate_body = v4_delegate_response.into_string().await.unwrap_or_default();
@@ -11464,7 +11725,7 @@ mod tests {
                 "Authorization",
                 v4_read.encode()?,
             ))
-            .dispatch()
+            .boxed_dispatch()
             .await;
         let v4_read_status = v4_read_response.status();
         let v4_read_body = v4_read_response.into_bytes().await.unwrap_or_default();
@@ -11537,7 +11798,7 @@ mod tests {
                     "Authorization",
                     authorization.clone(),
                 ))
-                .dispatch()
+                .boxed_dispatch()
                 .await;
             let status = response.status();
             let body = response.into_string().await.unwrap_or_default();
@@ -11576,7 +11837,7 @@ mod tests {
                 "Authorization",
                 reader_b_invocation(30, "tc529-grandchild-read")?,
             ))
-            .dispatch()
+            .boxed_dispatch()
             .await;
         assert_eq!(grandchild_read.status(), Status::Ok);
         assert_eq!(
@@ -11600,7 +11861,7 @@ mod tests {
                 reader_b_invocation(30, "tc529-grandchild-signed-url")?,
             ))
             .body(signed_request.clone())
-            .dispatch()
+            .boxed_dispatch()
             .await;
         let signed_status = signed.status();
         let signed_body = signed.into_string().await.unwrap_or_default();
@@ -11609,7 +11870,7 @@ mod tests {
             .as_str()
             .unwrap()
             .to_owned();
-        let signed_read = client.get(signed_url).dispatch().await;
+        let signed_read = client.get(signed_url).boxed_dispatch().await;
         assert_eq!(signed_read.status(), Status::Ok);
         assert_eq!(
             signed_read.into_bytes().await.unwrap_or_default(),
@@ -11623,7 +11884,7 @@ mod tests {
                 reader_b_invocation(90, "tc529-grandchild-long-signed-url")?,
             ))
             .body(signed_request)
-            .dispatch()
+            .boxed_dispatch()
             .await;
         assert_eq!(long_signed.status(), Status::Forbidden);
         assert_eq!(
@@ -11651,7 +11912,7 @@ mod tests {
             .post("/policy/v3/delegations")
             .header(ContentType::JSON)
             .body(v4_request)
-            .dispatch()
+            .boxed_dispatch()
             .await;
         assert_eq!(replay.status(), Status::Unauthorized);
 
@@ -11685,7 +11946,7 @@ mod tests {
                     "Authorization",
                     revocation.encode()?,
                 ))
-                .dispatch()
+                .boxed_dispatch()
                 .await;
             let revoked_status = revoked.status();
             let revoked_body = revoked.into_string().await.unwrap_or_default();
@@ -11706,7 +11967,7 @@ mod tests {
                     })
                     .to_string(),
                 )
-                .dispatch()
+                .boxed_dispatch()
                 .await;
             assert_eq!(challenge_response.status(), Status::Ok);
             let fresh_challenge: Value = challenge_response.into_json().await.unwrap();
@@ -11745,7 +12006,7 @@ mod tests {
                     })
                     .to_string(),
                 )
-                .dispatch()
+                .boxed_dispatch()
                 .await;
             let refused_status = refused.status();
             let refused_body = refused.into_string().await.unwrap_or_default();
@@ -11793,7 +12054,7 @@ mod tests {
                 "Authorization",
                 generic_revoke.encode()?,
             ))
-            .dispatch()
+            .boxed_dispatch()
             .await;
         let revoke_status = revoke_response.status();
         let revoke_body = revoke_response.into_string().await.unwrap_or_default();
@@ -11824,7 +12085,7 @@ mod tests {
                 "Authorization",
                 post_revoke_read.encode()?,
             ))
-            .dispatch()
+            .boxed_dispatch()
             .await;
         assert_eq!(post_revoke_invoke.status(), Status::Forbidden);
 
@@ -11839,7 +12100,7 @@ mod tests {
                 })
                 .to_string(),
             )
-            .dispatch()
+            .boxed_dispatch()
             .await;
         assert_eq!(post_revoke_challenge.status(), Status::Forbidden);
 
@@ -11865,7 +12126,7 @@ mod tests {
                 post_revoke_delivery.encode()?,
             ))
             .body(serde_json::to_string(&delivery_request)?)
-            .dispatch()
+            .boxed_dispatch()
             .await;
         assert_eq!(post_revoke_delivery_response.status(), Status::Forbidden);
         Ok(())

@@ -167,6 +167,8 @@ struct RequestTelemetry {
     method: Method,
     request_id_replaced: bool,
     context: Arc<RequestContext>,
+    /// TC-4464: counts the request in flight until the request drops.
+    _in_flight: crate::node_health::InFlight,
 }
 
 pub struct TracingFairing {
@@ -650,6 +652,7 @@ impl Fairing for TracingFairing {
                 method: req.method(),
                 request_id_replaced,
                 context: RequestContext::new(request_id, Arc::clone(&self.pseudonymizer)),
+                _in_flight: crate::node_health::InFlight::enter(),
             })
         });
     }
@@ -715,6 +718,11 @@ impl Fairing for TracingFairing {
             pool_wait_ms = database.pool_wait_ns as f64 / 1_000_000.0,
             query_time_ms = database.query_time_ns as f64 / 1_000_000.0,
             query_count = database.query_count,
+            lock_wait_ms = database.lock_wait_ns.min(86_400_000_000_000) as f64 / 1_000_000.0,
+            sql_queue_ms = database.sql_queue_ns.min(86_400_000_000_000) as f64 / 1_000_000.0,
+            slowest_stmt_ms = database.slowest_stmt_ns.map(|ns| ns as f64 / 1_000_000.0),
+            slowest_stmt_op = database.slowest_stmt_op,
+            slowest_stmt_table = database.slowest_stmt_table,
             account_hash,
             space_hash,
             error_code,

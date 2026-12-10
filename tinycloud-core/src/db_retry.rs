@@ -15,11 +15,13 @@
 //! 3. a [`RetryPolicy`] is configured and the budget has room for the backoff
 //!    and a second attempt;
 //! 4. the request deadline has not cut or latched the request and leaves room;
-//! 5. no [`OverloadSignal`] is active.
+//! 5. no [`OverloadSignal`] is active, except a client timeout of an explicitly
+//!    idempotent autocommit statement (one bounded replay remains safe).
 //!
-//! `request_timeout`, `pool_timeout`, `pool_closed`, `statement_timeout`,
+//! `request_timeout`, `pool_timeout`, `pool_closed`, server `statement_timeout`,
 //! serialization failures, uncertain commits and every other failure are
-//! returned as they are.
+//! returned as they are. A client timeout can replay only an explicitly
+//! idempotent autocommit statement; a transaction's COMMIT never qualifies.
 
 use std::{
     future::Future,
@@ -36,11 +38,17 @@ use sea_orm::DbErr;
 use tokio::time::Instant;
 
 use crate::{
-    db_pool::{connection_error_class, WriteState, WRITE_MAY_HAVE_APPLIED},
+    db_pool::{
+        connection_error_class, is_client_commit_timeout, is_client_statement_timeout, WriteState,
+        WRITE_MAY_HAVE_APPLIED,
+    },
     failure_diagnostic::{failure_kind, KIND_CONNECTION_LOST, KIND_IO},
     request_cancel::{self, RequestCancel},
     telemetry::{observe_db_connection_event, DbConnectionEvent},
 };
+
+#[cfg(test)]
+use crate::db_pool::{CLIENT_COMMIT_TIMEOUT, CLIENT_STATEMENT_TIMEOUT};
 
 /// How long every retry is suppressed after an overload signal.
 pub const OVERLOAD_SUPPRESS: Duration = Duration::from_secs(30);
@@ -380,7 +388,12 @@ where
         let result = Box::pin(attempt()).await;
         let applied = WRITE_MAY_HAVE_APPLIED
             .try_with(|state| state.applied())
-            .unwrap_or(false);
+            .unwrap_or(false)
+            || result
+                .as_ref()
+                .err()
+                .and_then(&db_error)
+                .is_some_and(is_client_commit_timeout);
         return (result, applied);
     }
     OWNER
@@ -390,13 +403,27 @@ where
             let result = WRITE_MAY_HAVE_APPLIED
                 .scope(Arc::clone(&first_state), Box::pin(attempt()))
                 .await;
-            let first_applied = first_state.applied();
+            let first_applied = first_state.applied()
+                || result
+                    .as_ref()
+                    .err()
+                    .and_then(&db_error)
+                    .is_some_and(is_client_commit_timeout);
 
             let error_class = match &result {
                 Err(error) => db_error(error).and_then(|error| {
                     note_failure_in(overload, error);
-                    matches!(failure_kind(error), KIND_CONNECTION_LOST | KIND_IO)
-                        .then(|| connection_error_class(error).unwrap_or("other"))
+                    let kind = failure_kind(error);
+                    let client_timeout = is_client_statement_timeout(error);
+                    (matches!(kind, KIND_CONNECTION_LOST | KIND_IO)
+                        || (client_timeout && replay == Replay::IdempotentStatement))
+                    .then(|| {
+                        if client_timeout {
+                            "client_statement_timeout"
+                        } else {
+                            connection_error_class(error).unwrap_or("other")
+                        }
+                    })
                 }),
                 Ok(_) => None,
             };
@@ -410,7 +437,7 @@ where
             let Some(policy) = policy.filter(|_| replayable) else {
                 return (result, first_applied);
             };
-            if overload.is_suppressing() {
+            if overload.is_suppressing() && error_class != "client_statement_timeout" {
                 observe_db_connection_event(DbConnectionEvent::OperationRetrySkippedOverload);
                 tracing::warn!(
                     operation,
@@ -448,9 +475,10 @@ where
             observe_db_connection_event(DbConnectionEvent::OperationRetried);
             // Never the statement text or its values (TC-961).
             tracing::warn!(
+                event = "db_operation_retried",
                 operation,
                 error_class,
-                "retrying operation after a lost database connection"
+                "retrying operation after a database connection failure or client timeout"
             );
             tokio::time::sleep(delay).await;
             if !deadline_allows(context.as_deref(), remaining) {
@@ -462,7 +490,7 @@ where
                 );
                 return (result, first_applied);
             }
-            if overload.is_suppressing() {
+            if overload.is_suppressing() && error_class != "client_statement_timeout" {
                 observe_db_connection_event(DbConnectionEvent::OperationRetrySkippedOverload);
                 tracing::warn!(
                     operation,
@@ -487,7 +515,13 @@ where
                             note_failure_in(overload, error);
                         }
                     }
-                    (second, second_state.applied())
+                    let applied = second_state.applied()
+                        || second
+                            .as_ref()
+                            .err()
+                            .and_then(&db_error)
+                            .is_some_and(is_client_commit_timeout);
+                    (second, applied)
                 }
                 Err(_) => {
                     // The attempt's future is dropped. A statement already
@@ -943,6 +977,57 @@ mod tests {
         .await;
         assert!(result.is_err());
         assert_eq!(attempts.load(Ordering::SeqCst), 1);
+    }
+
+    /// Only the audit-style, idempotent autocommit path retries a client
+    /// timeout; an ordinary write cannot replay a possibly committed result.
+    #[tokio::test(start_paused = true)]
+    async fn client_timeout_replays_only_an_idempotent_autocommit_statement() {
+        for replay in [Replay::Never, Replay::IdempotentStatement] {
+            let attempts = AtomicUsize::new(0);
+            let (result, _) = run(replay, policy(), &attempts, |n| {
+                if n == 0 {
+                    Err(DbErr::Custom(CLIENT_STATEMENT_TIMEOUT.into()))
+                } else {
+                    Ok(())
+                }
+            })
+            .await;
+            assert_eq!(result.is_ok(), replay == Replay::IdempotentStatement);
+            assert_eq!(
+                attempts.load(Ordering::SeqCst),
+                if replay == Replay::IdempotentStatement {
+                    2
+                } else {
+                    1
+                }
+            );
+        }
+    }
+
+    /// A direct SeaORM COMMIT can bypass the task-local write tracker. Its
+    /// distinct timeout marker must still prevent even idempotent replay.
+    #[tokio::test(start_paused = true)]
+    async fn commit_timeout_without_write_tracking_is_unknown_and_never_replayed() {
+        let makers: [fn() -> DbErr; 2] = [
+            || DbErr::Custom(CLIENT_COMMIT_TIMEOUT.into()),
+            || {
+                DbErr::Exec(RuntimeErr::SqlxError(SqlxError::Io(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    CLIENT_COMMIT_TIMEOUT,
+                ))))
+            },
+        ];
+        for make in makers {
+            let attempts = AtomicUsize::new(0);
+            let (result, applied) = run(Replay::IdempotentStatement, policy(), &attempts, |_| {
+                Err(make())
+            })
+            .await;
+            assert!(result.is_err());
+            assert!(applied, "an uncertain COMMIT must be reported as applied");
+            assert_eq!(attempts.load(Ordering::SeqCst), 1);
+        }
     }
 
     /// A lost `COMMIT` is never replayed, even on the idempotent path.

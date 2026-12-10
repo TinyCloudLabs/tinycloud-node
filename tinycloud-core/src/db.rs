@@ -2,6 +2,9 @@
 #[path = "db/cacao_terminal_mode_tests.rs"]
 mod cacao_terminal_mode_tests;
 #[cfg(test)]
+#[path = "db/preflight_tests.rs"]
+mod preflight_tests;
+#[cfg(test)]
 #[path = "db/purge_readmission_tests.rs"]
 mod purge_readmission_tests;
 #[cfg(test)]
@@ -17,6 +20,9 @@ mod space_purge;
 #[cfg(test)]
 #[path = "db/status_snapshot_tests.rs"]
 mod status_snapshot_tests;
+#[cfg(test)]
+#[path = "db/ucan_identity_tests.rs"]
+mod ucan_identity_tests;
 
 use crate::admission::{sealed, AdmittedInput, AdmittedInvocation};
 use crate::db_pool::RecoveringConnection;
@@ -100,6 +106,18 @@ type SpaceSequenceLockRegistry = Arc<tokio::sync::Mutex<HashMap<SpaceId, Weak<Sp
 /// Guards returned by [`SpaceDatabase::acquire_space_sequence_guards`]; hold
 /// them until the transaction commits or rolls back.
 pub type SpaceSequenceGuards = Vec<tokio::sync::OwnedMutexGuard<()>>;
+/// Per-delegatee in-process lock (TC-4519). On PostgreSQL the first write of
+/// storing a delegation to a `did:key` takes that key's session-retire
+/// advisory lock (`session_retire::lock_key`) and holds it to commit, so
+/// every delegation to one delegatee runs one transaction at a time. Taken
+/// BEFORE `BEGIN`, after the chain and space-sequence guards (the order the
+/// database locks are taken in), those waiters queue in memory instead of
+/// each holding a pool connection while blocked on the advisory lock.
+type DelegateeLock = tokio::sync::Mutex<()>;
+type DelegateeLockRegistry = Arc<tokio::sync::Mutex<HashMap<String, Weak<DelegateeLock>>>>;
+/// Guards returned by [`SpaceDatabase::acquire_delegatee_guards`]; hold them
+/// until the transaction commits or rolls back.
+pub type DelegateeGuards = Vec<tokio::sync::OwnedMutexGuard<()>>;
 
 /// Per-delegation guard protecting revocation ordering (TC-324).
 ///
@@ -113,36 +131,44 @@ type ExclusiveChainGuard = tokio::sync::OwnedRwLockWriteGuard<()>;
 /// Shared chain guard: held by invocations, which only read chain state.
 type SharedChainGuard = tokio::sync::OwnedRwLockReadGuard<()>;
 
-/// A chain-guard acquisition that waits longer than this is logged (TC-2075).
-const CHAIN_GUARD_SLOW_WAIT: std::time::Duration = std::time::Duration::from_millis(500);
-/// At most one slow-wait line per this interval per process.
-const CHAIN_GUARD_SLOW_WAIT_LOG_INTERVAL_MS: u64 = 1000;
-/// Target of the slow-wait line.
+/// A guard or permit acquisition that waits longer than this is logged
+/// (TC-2075, TC-4519).
+pub(crate) const SLOW_WAIT_THRESHOLD: std::time::Duration = std::time::Duration::from_millis(500);
+/// At most one slow-wait line per this interval per process and wait kind.
+const SLOW_WAIT_LOG_INTERVAL_MS: u64 = 1000;
+/// Target of the chain-guard slow-wait line.
 const CHAIN_GUARD_LOG_TARGET: &str = "tinycloud::chain_guard";
+/// Target of the space-sequence-guard slow-wait line (TC-4519).
+const SPACE_GUARD_LOG_TARGET: &str = "tinycloud::space_guard";
 
 /// Allows one slow-wait line per interval and counts the lines it withheld.
-struct SlowWaitLimiter {
+pub(crate) struct SlowWaitLimiter {
     /// Millisecond stamp of the last emitted line; `u64::MAX` before the first.
     last_emit_ms: AtomicU64,
     suppressed: AtomicU64,
 }
 
 impl SlowWaitLimiter {
-    const fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Self {
             last_emit_ms: AtomicU64::new(u64::MAX),
             suppressed: AtomicU64::new(0),
         }
     }
 
+    /// Forget the last emission, so a test sees the next line.
+    #[cfg(test)]
+    pub(crate) fn reset(&self) {
+        self.last_emit_ms.store(u64::MAX, Ordering::Relaxed);
+        self.suppressed.store(0, Ordering::Relaxed);
+    }
+
     /// `Some(n)`: emit now; `n` lines were withheld since the last emission.
     /// `None`: withhold this one.
-    fn admit(&self, now_ms: u64) -> Option<u64> {
+    pub(crate) fn admit(&self, now_ms: u64) -> Option<u64> {
         loop {
             let last = self.last_emit_ms.load(Ordering::Relaxed);
-            if last != u64::MAX
-                && now_ms.saturating_sub(last) < CHAIN_GUARD_SLOW_WAIT_LOG_INTERVAL_MS
-            {
+            if last != u64::MAX && now_ms.saturating_sub(last) < SLOW_WAIT_LOG_INTERVAL_MS {
                 self.suppressed.fetch_add(1, Ordering::Relaxed);
                 return None;
             }
@@ -158,18 +184,19 @@ impl SlowWaitLimiter {
 }
 
 static CHAIN_GUARD_SLOW_WAIT_LIMITER: SlowWaitLimiter = SlowWaitLimiter::new();
+static SPACE_GUARD_SLOW_WAIT_LIMITER: SlowWaitLimiter = SlowWaitLimiter::new();
 
 static PROCESS_START: std::sync::LazyLock<Instant> = std::sync::LazyLock::new(Instant::now);
 
-fn process_millis() -> u64 {
+pub(crate) fn process_millis() -> u64 {
     PROCESS_START.elapsed().as_millis() as u64
 }
 
 /// One warning per second per process for a chain-guard wait above
-/// [`CHAIN_GUARD_SLOW_WAIT`]. Fixed vocabulary only: no key, space, DID or
+/// [`SLOW_WAIT_THRESHOLD`]. Fixed vocabulary only: no key, space, DID or
 /// request data (TC-961, TC-1796, TC-2073).
 fn log_slow_chain_guard_wait(kind: &'static str, elapsed: std::time::Duration, guards: usize) {
-    if elapsed <= CHAIN_GUARD_SLOW_WAIT {
+    if elapsed <= SLOW_WAIT_THRESHOLD {
         return;
     }
     emit_slow_chain_guard_wait(
@@ -197,6 +224,39 @@ fn emit_slow_chain_guard_wait(
             guards = guards as u64,
             suppressed,
             "chain guard wait exceeded the slow-wait threshold"
+        );
+    }
+}
+
+/// One warning per second per process for a space-sequence-guard wait above
+/// [`SLOW_WAIT_THRESHOLD`] (TC-4519). Same data-free vocabulary as the chain
+/// guard line; the wait itself is already in the request's `lock_wait_ms`.
+fn log_slow_space_guard_wait(elapsed: std::time::Duration, guards: usize) {
+    if elapsed <= SLOW_WAIT_THRESHOLD {
+        return;
+    }
+    emit_slow_space_guard_wait(
+        &SPACE_GUARD_SLOW_WAIT_LIMITER,
+        process_millis(),
+        elapsed,
+        guards,
+    );
+}
+
+fn emit_slow_space_guard_wait(
+    limiter: &SlowWaitLimiter,
+    now_ms: u64,
+    elapsed: std::time::Duration,
+    guards: usize,
+) {
+    if let Some(suppressed) = limiter.admit(now_ms) {
+        tracing::warn!(
+            target: SPACE_GUARD_LOG_TARGET,
+            event = "space_guard_slow_wait",
+            elapsed_ms = elapsed.as_millis() as u64,
+            guards = guards as u64,
+            suppressed,
+            "space sequence guard wait exceeded the slow-wait threshold"
         );
     }
 }
@@ -351,6 +411,7 @@ pub struct SpaceDatabase<C, B, S> {
     revocation_chain_locks: ChainLockRegistry,
     kv_object_locks: KvObjectLockRegistry,
     space_sequence_locks: SpaceSequenceLockRegistry,
+    delegatee_locks: DelegateeLockRegistry,
     // SQLite lock order everywhere: per-space sequence guard, then writer
     // mutex, then BEGIN. Freeze takes only the writer mutex. PostgreSQL has no
     // writer mutex and takes its sequence guard after uploading.
@@ -392,9 +453,10 @@ pub struct KvInvokeOptions {
     /// the write's own transaction, so a write that rolls back releases it
     /// and the same signed request can be sent again; one that commits keeps
     /// it, and the same request is then a replay
-    /// ([`TxStoreError::InvocationReplayed`]). Ignored by an invocation with
-    /// no KV mutation (see [`kv_mutation_keys`]), which has no such
-    /// transaction.
+    /// ([`TxStoreError::InvocationReplayed`]). A read (no KV mutation, see
+    /// [`kv_mutation_keys`]) spends it in its read-audit transaction instead,
+    /// so a read waits for the SQLite writer once (R3, TC-321); a read that
+    /// fails before its audit leaves it unspent.
     pub replay: Option<invocation_replay::Model>,
     /// TC-3217: `Some` for a batch read (every capability a `kv/get`, or
     /// every one a `kv/metadata`), holding the batch states the client
@@ -404,6 +466,39 @@ pub struct KvInvokeOptions {
     /// it reads no value and answers [`InvocationOutcome::KvBatchUnchanged`]
     /// alone. Either way it is authorized and its read audited as usual.
     pub kv_batch_if_none_match: Option<Vec<[u8; 32]>>,
+    /// What the route read before the upload; see [`Preflight`].
+    pub preflight: Preflight,
+}
+
+/// What a write's route already read, carried into core so the pre-checks
+/// after the body upload need not read it again. Everything here is an early
+/// reject or a lock key; the commit transaction takes its own authorization
+/// graph and fence locks under the guards, and those stay authoritative.
+#[derive(Debug, Clone, Default)]
+pub struct Preflight {
+    pub(crate) graph: Option<crate::auth_graph::PreflightGraph>,
+    pub(crate) probes:
+        Option<std::collections::BTreeMap<SpaceId, crate::space_purge_fence::SpaceProbe>>,
+}
+
+impl Preflight {
+    /// The closure the route loaded when it authorized the invocation
+    /// ([`SpaceDatabase::authorize_admitted_preflight`]).
+    pub fn with_graph(mut self, graph: crate::auth_graph::PreflightGraph) -> Self {
+        self.graph = Some(graph);
+        self
+    }
+
+    /// Each invocation space's fence state, as the route probed it. Pass it
+    /// only while holding the space purge leases that the route took after
+    /// the probe, so that a read can use it as its fence check.
+    pub fn with_probes(
+        mut self,
+        probes: std::collections::BTreeMap<SpaceId, crate::space_purge_fence::SpaceProbe>,
+    ) -> Self {
+        self.probes = Some(probes);
+        self
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -598,24 +693,26 @@ async fn invocation_authorization_graph<C: ConnectionTrait>(
     now: OffsetDateTime,
     encryption: Option<&ColumnEncryption>,
 ) -> Result<crate::auth_graph::AuthGraphSnapshot, invocation::Error> {
-    let result = match identity {
-        Some(identity) => {
-            crate::auth_graph::AuthGraphSnapshot::load_with_renewal_identity_and_encryption(
-                conn,
-                roots,
-                &identity.stable_node_did,
-                &identity.renewer_did,
-                identity.epoch,
-                now.unix_timestamp(),
-                encryption,
-            )
-            .await
-        }
-        None => {
-            crate::auth_graph::AuthGraphSnapshot::load_with_encryption(conn, roots, encryption)
-                .await
-        }
-    };
+    invocation_authorization_graph_with_spaces(conn, roots, identity, now, encryption, &[]).await
+}
+
+async fn invocation_authorization_graph_with_spaces<C: ConnectionTrait>(
+    conn: &C,
+    roots: &[Hash],
+    identity: Option<&crate::renewal::RenewalNodeIdentity>,
+    now: OffsetDateTime,
+    encryption: Option<&ColumnEncryption>,
+    required_spaces: &[SpaceId],
+) -> Result<crate::auth_graph::AuthGraphSnapshot, invocation::Error> {
+    let result = crate::auth_graph::AuthGraphSnapshot::load_with_options(
+        conn,
+        roots,
+        identity,
+        now.unix_timestamp(),
+        encryption,
+        required_spaces,
+    )
+    .await;
     result.map_err(|error| match error {
         crate::auth_graph::ChainTraversalError::Db(error) => invocation::Error::Db(error),
         crate::auth_graph::ChainTraversalError::LimitExceeded => {
@@ -644,6 +741,36 @@ async fn verify_invocation_authorization<C: ConnectionTrait>(
     invocation::authorize_admitted(conn, invocation, now, Some(&graph), delegated_sql_caveats).await
 }
 
+/// [`invocation_authorization_graph`] that keeps the loaded closure for reuse
+/// by the rest of the same request (see [`Preflight`]). The same round trip
+/// checks which of `spaces` are hosted, which spares the pre-upload hosting
+/// COUNT on backends whose registration statement does not check it (R3).
+async fn invocation_preflight_graph<C: ConnectionTrait>(
+    conn: &C,
+    roots: &[Hash],
+    identity: Option<&crate::renewal::RenewalNodeIdentity>,
+    now: OffsetDateTime,
+    encryption: Option<&ColumnEncryption>,
+    spaces: &[SpaceId],
+) -> Result<crate::auth_graph::PreflightGraph, invocation::Error> {
+    let identity = identity.map(|identity| {
+        (
+            identity.stable_node_did.as_str(),
+            identity.renewer_did.as_str(),
+            identity.epoch,
+            now.unix_timestamp(),
+        )
+    });
+    crate::auth_graph::PreflightGraph::load_with_spaces(conn, roots, identity, encryption, spaces)
+        .await
+        .map_err(|error| match error {
+            crate::auth_graph::ChainTraversalError::Db(error) => invocation::Error::Db(error),
+            crate::auth_graph::ChainTraversalError::LimitExceeded => {
+                invocation::InvocationError::ChainTraversalLimitExceeded.into()
+            }
+        })
+}
+
 /// Reject unauthorized or unhosted mutations before any content upload.
 /// The commit transaction repeats authorization after the sequence lock.
 /// `check_hosted` is false only where the caller's registration statement
@@ -660,8 +787,12 @@ async fn authorize_mutation_preupload<C: ConnectionTrait, B: StorageSetup, K: Se
     check_hosted: bool,
     fence: Option<&crate::space_purge_fence::SpacePurgeFence>,
     encryption: Option<&ColumnEncryption>,
+    preflight: &Preflight,
 ) -> Result<(), TxError<B, K>> {
-    let (mode, lifecycle) = space_purge::probe::<B, K, _>(conn, fence, &invocation.0, mode).await?;
+    let (mode, lifecycle) =
+        space_purge::probe::<B, K, _>(conn, fence, &invocation.0, mode, preflight.probes.as_ref())
+            .await?;
+    let mut snapshot_spaces_present = None;
     match mode {
         InvokeMode::Admitted => {
             let roots = invocation
@@ -671,19 +802,44 @@ async fn authorize_mutation_preupload<C: ConnectionTrait, B: StorageSetup, K: Se
                 .copied()
                 .map(Hash::from)
                 .collect::<Vec<_>>();
-            let graph =
-                invocation_authorization_graph(conn, &roots, renewal_identity, now, encryption)
+            // The route's own load of this closure, when it ran one for these
+            // roots; the commit transaction loads its own under the guards.
+            let loaded;
+            let graph = match preflight
+                .graph
+                .as_ref()
+                .and_then(|graph| graph.snapshot_for(&roots))
+            {
+                Some(graph) => graph,
+                None => {
+                    let check_spaces = if check_hosted && lifecycle.is_none() {
+                        spaces
+                    } else {
+                        &[]
+                    };
+                    loaded = invocation_authorization_graph_with_spaces(
+                        conn,
+                        &roots,
+                        renewal_identity,
+                        now,
+                        encryption,
+                        check_spaces,
+                    )
                     .await
                     .map_err(TxError::<B, K>::from)?;
+                    &loaded
+                }
+            };
             invocation::authorize_admitted(
                 conn,
                 &invocation.0,
                 now,
-                Some(&graph),
+                Some(graph),
                 delegated_sql_caveats,
             )
             .await
             .map_err(TxError::<B, K>::from)?;
+            snapshot_spaces_present = graph.all_spaces_present(spaces);
         }
         InvokeMode::Public => verify_invocation_authorization(
             conn,
@@ -699,11 +855,17 @@ async fn authorize_mutation_preupload<C: ConnectionTrait, B: StorageSetup, K: Se
     }
     space_purge::refuse_absent::<B, K>(&lifecycle)?;
     if check_hosted && lifecycle.is_none() {
-        let hosted = space::Entity::find()
-            .filter(space::Column::Id.is_in(spaces.iter().cloned().map(SpaceIdWrap)))
-            .count(conn)
-            .await?;
-        if hosted != spaces.len() as u64 {
+        let all_hosted = match snapshot_spaces_present {
+            Some(present) => present,
+            None => {
+                space::Entity::find()
+                    .filter(space::Column::Id.is_in(spaces.iter().cloned().map(SpaceIdWrap)))
+                    .count(conn)
+                    .await?
+                    == spaces.len() as u64
+            }
+        };
+        if !all_hosted {
             return Err(TxError::SpaceNotFound);
         }
     }
@@ -713,8 +875,9 @@ async fn authorize_mutation_preupload<C: ConnectionTrait, B: StorageSetup, K: Se
 /// How long a boot migration on PostgreSQL waits for any one lock before it
 /// fails (TC-1176). Schema changes need strong table locks, which queue
 /// behind any open transaction on the table and, while queued, block every
-/// later query on it. Deploys run with the writer stopped, so a legitimate
-/// holder is a short transaction that 30s outlasts; a stuck session fails
+/// later query on it. A deploy can overlap the old and new containers (see the
+/// pool comment in the production compose), so a legitimate holder is a short
+/// transaction that 30s outlasts; a stuck session fails
 /// the boot with a clear error instead of hanging it. This bounds each lock
 /// wait, not how long a migration runs.
 const MIGRATION_LOCK_TIMEOUT: &str = "30s";
@@ -730,6 +893,11 @@ const MIGRATION_LOCK_TIMEOUT: &str = "30s";
 /// becomes a savepoint, so the migrations stay atomic as before: a lock-wait
 /// failure rolls them all back, records none, and is reported as a
 /// [`DbErr::Migration`].
+/// This deliberately uses the raw sea-orm connection and an explicit
+/// `DatabaseTransaction` with the migration exemption, not the ordinary 20s
+/// client statement bound.
+/// A legacy upload hold is likewise not one statement; neither path gets a
+/// whole-transaction deadline.
 pub async fn migrate(pool: &RecoveringConnection) -> Result<(), DbErr> {
     let conn = pool.sea_orm_connection();
     if conn.get_database_backend() != sea_orm::DatabaseBackend::Postgres {
@@ -807,6 +975,9 @@ where
                 .await?;
         }
         delegation_cid_alias::backfill(&tx, encryption.as_ref()).await?;
+        // Boxed: its page query would otherwise enlarge every caller's
+        // future (and, unoptimized, poll frame) that opens a database.
+        Box::pin(delegation_cid_alias::recompute(&tx, encryption.as_ref())).await?;
         tx.commit().await?;
         // TC-3810: backfill the `delegation_mode` side table from stored signed
         // bytes before returning, without rewriting any historical `delegation`
@@ -835,7 +1006,7 @@ where
         };
         let writer_lock = (pool.get_database_backend() == sea_orm::DatabaseBackend::Sqlite)
             .then(|| Arc::new(tokio::sync::Mutex::new(())));
-        let read_audit = ReadAuditPipeline::start(pool.clone(), writer_lock.clone());
+        let read_audit = ReadAuditPipeline::start(pool.clone(), writer_lock.clone(), 1);
         Ok(Self {
             candidate_conn: pool,
             conn,
@@ -851,6 +1022,7 @@ where
             revocation_chain_locks: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             kv_object_locks: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             space_sequence_locks: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            delegatee_locks: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             writer_lock,
             read_audit,
             database_fence_cache: Arc::new(
@@ -1151,6 +1323,18 @@ impl<C, B, K> SpaceDatabase<C, B, K> {
         self
     }
 
+    /// Commit read-audit batches on `pool` instead of the database's own
+    /// pool (TC-4512). The reserved PostgreSQL pool runs `worker_count`
+    /// independent batches concurrently; pass its connection limit so no
+    /// worker waits behind another worker's stalled connection. The shared
+    /// pool starts with one worker. The replaced pipeline's drain ends when
+    /// dropped here; call this before the first request. SQLite always uses
+    /// one worker and shares the writer lock with mutations.
+    pub fn with_read_audit_pool(mut self, pool: RecoveringConnection, worker_count: usize) -> Self {
+        self.read_audit = ReadAuditPipeline::start(pool, self.writer_lock.clone(), worker_count);
+        self
+    }
+
     pub fn space_purge_fence(&self) -> Option<&Arc<crate::space_purge_fence::SpacePurgeFence>> {
         self.space_purge_fence.as_ref()
     }
@@ -1159,6 +1343,11 @@ impl<C, B, K> SpaceDatabase<C, B, K> {
     /// committed alongside ordinary delegation/revocation writes.
     pub fn connection(&self) -> &C {
         &self.conn
+    }
+
+    /// Column encryption configuration, if enabled on this node.
+    pub fn encryption(&self) -> Option<&ColumnEncryption> {
+        self.encryption.as_ref()
     }
 
     /// Share the SQL/DuckDB cutover fence cache with all node data paths.
@@ -1197,9 +1386,59 @@ impl<C, B, K> SpaceDatabase<C, B, K> {
                 })
                 .collect::<Vec<_>>()
         };
+        let wait_start = Instant::now();
         let mut guards = Vec::with_capacity(locks.len());
         for lock in locks {
-            guards.push(lock.lock_owned().await);
+            let timer = sqlx_core::request_telemetry::LockTimer::new();
+            let guard = lock.lock_owned().await;
+            drop(timer);
+            guards.push(guard);
+        }
+        log_slow_space_guard_wait(wait_start.elapsed(), guards.len());
+        guards
+    }
+
+    /// Hold the in-process lock of each retirable (`did:key`) delegatee in
+    /// `dids`, in sorted order, until the transaction commits or rolls back
+    /// (TC-4519). Callers take these after any chain and space-sequence
+    /// guards and before the SQLite writer lock and `BEGIN`: the same order
+    /// the database takes the matching locks in, so no wait cycle can form.
+    /// Other DIDs take no lock.
+    pub async fn acquire_delegatee_guards<'a>(
+        &self,
+        dids: impl IntoIterator<Item = &'a str>,
+    ) -> DelegateeGuards {
+        let mut dids = dids
+            .into_iter()
+            .filter(|did| crate::models::session_retire::is_retirable(did))
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        dids.sort_unstable();
+        dids.dedup();
+        if dids.is_empty() {
+            return Vec::new();
+        }
+        let locks = {
+            let mut registry = self.delegatee_locks.lock().await;
+            registry.retain(|_, lock| lock.strong_count() > 0);
+            dids.into_iter()
+                .map(|did| {
+                    if let Some(lock) = registry.get(&did).and_then(Weak::upgrade) {
+                        lock
+                    } else {
+                        let lock = Arc::new(DelegateeLock::new(()));
+                        registry.insert(did, Arc::downgrade(&lock));
+                        lock
+                    }
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut guards = Vec::with_capacity(locks.len());
+        for lock in locks {
+            let timer = sqlx_core::request_telemetry::LockTimer::new();
+            let guard = lock.lock_owned().await;
+            drop(timer);
+            guards.push(guard);
         }
         guards
     }
@@ -1365,6 +1604,23 @@ where
     where
         K: Secrets,
     {
+        self.authorize_admitted_preflight(invocation, now)
+            .await
+            .map(|_| ())
+    }
+
+    /// [`Self::authorize_admitted`] that hands back the ancestor closure it
+    /// loaded. A write passes it in its [`KvInvokeOptions::preflight`] so the
+    /// pre-checks after the upload read that closure instead of loading it
+    /// again; the commit transaction still loads its own.
+    pub async fn authorize_admitted_preflight(
+        &self,
+        invocation: &crate::AdmittedInvocation,
+        now: OffsetDateTime,
+    ) -> Result<crate::auth_graph::PreflightGraph, crate::models::invocation::Error>
+    where
+        K: Secrets,
+    {
         let invocation_info = &invocation.invocation().0;
         if self.secrets.renewal_seed().is_some_and(|seed| {
             crate::renewal::renewal_identity_from_seed(seed).0 == invocation_info.invoker
@@ -1385,22 +1641,27 @@ where
             .copied()
             .map(Hash::from)
             .collect::<Vec<_>>();
-        let graph = invocation_authorization_graph(
+        let mut spaces = invocation_info.spaces().cloned().collect::<Vec<_>>();
+        spaces.sort_unstable();
+        spaces.dedup();
+        let graph = invocation_preflight_graph(
             &self.conn,
             &roots,
             self.renewal_identity.as_ref(),
             now,
             self.encryption.as_ref(),
+            &spaces,
         )
         .await?;
         invocation::authorize_admitted(
             &self.conn,
             invocation_info,
             now,
-            Some(&graph),
+            Some(graph.snapshot()),
             self.delegated_sql_caveats,
         )
-        .await
+        .await?;
+        Ok(graph)
     }
 
     /// Check the persisted revocation state for cited delegations and every
@@ -1420,8 +1681,9 @@ where
         // TC-4092: a cited delegation whose revocation a purge deleted (the
         // delegation is gone with it, so the walk below finds nothing) is
         // still revoked: signed-URL and hook tickets minted from it before the
-        // revocation must not work again.
-        if crate::models::revocation_tombstone::is_tombstoned(&self.conn, &roots).await? {
+        // revocation must not work again. TC-4366: so is a stored delegation
+        // whose other encoding was revoked and purged (its canonical hash).
+        if crate::models::revocation_tombstone::is_cited_tombstoned(&self.conn, &roots).await? {
             return Ok(Some(RevocationCode::DelegationRevoked));
         }
         // The shared traversal budget covers every cited root together.
@@ -1544,74 +1806,14 @@ where
             .await?
             .ok_or(AccountDelegationQueryError::Unauthorized)?;
         let account_dids = account_session_dids(&self.conn, &principal).await?;
-        let actors = account_dids.iter().cloned().collect::<Vec<_>>();
-        let rows = delegation::Entity::find()
-            .filter(
-                Condition::any()
-                    .add(delegation::Column::Delegator.is_in(actors.clone()))
-                    .add(delegation::Column::Delegatee.is_in(actors)),
-            )
-            .find_with_related(abilities::Entity)
-            .all(&self.conn)
-            .await?;
-        let (delegations, ability_rows): (Vec<_>, Vec<_>) = rows.into_iter().unzip();
-        let roots = delegations.iter().map(|row| row.id).collect::<Vec<_>>();
-        let ancestor_state = load_account_ancestor_state_with_renewal(
+        account_delegations_page_with_renewal(
             &self.conn,
-            &roots,
+            &account_dids,
+            query,
+            now,
             self.renewal_identity.as_ref(),
-            now.unix_timestamp(),
         )
-        .await?;
-        let mut records = Vec::new();
-
-        for (delegation, abilities) in delegations.into_iter().zip(ability_rows) {
-            let granted = account_dids.contains(&delegation.delegator);
-            let direction = if granted { "granted" } else { "received" };
-            if matches!(query.direction, DelegationQueryDirection::Granted) && !granted
-                || matches!(query.direction, DelegationQueryDirection::Received) && granted
-            {
-                continue;
-            }
-
-            let Some(record) = build_account_record(
-                delegation,
-                abilities,
-                &ancestor_state,
-                now,
-                direction,
-                query,
-            )?
-            else {
-                continue;
-            };
-            records.push(record);
-        }
-
-        records.sort_by(|left, right| {
-            right
-                .issued_at
-                .cmp(&left.issued_at)
-                .then_with(|| left.cid.cmp(&right.cid))
-        });
-        if let Some(cursor) = query
-            .decoded_cursor()
-            .map_err(|_| AccountDelegationQueryError::Unauthorized)?
-        {
-            let Some(position) = records.iter().position(|record| record.cid == cursor) else {
-                return Err(AccountDelegationQueryError::Unauthorized);
-            };
-            records.drain(..=position);
-        }
-        let limit = query.limit.unwrap_or(50) as usize;
-        let next_cursor = (records.len() > limit)
-            .then(|| DelegationQuery::encode_cursor(&records[limit - 1].cid));
-        records.truncate(limit);
-        Ok(DelegationQueryPage {
-            schema_version: 2,
-            items: records,
-            next_cursor,
-        })
+        .await
     }
 
     /// Claims up to `limit` due deliveries for `lease`. One conditional UPDATE
@@ -2406,7 +2608,10 @@ where
         let locks = self.chain_locks_for_keys(keys).await;
         let mut guards = Vec::with_capacity(locks.len());
         for lock in locks {
-            guards.push(lock.write_owned().await);
+            let timer = sqlx_core::request_telemetry::LockTimer::new();
+            let guard = lock.write_owned().await;
+            drop(timer);
+            guards.push(guard);
         }
         let elapsed = guard_wait_start.elapsed();
         crate::telemetry::observe_stage(
@@ -2451,7 +2656,10 @@ where
         let locks = self.chain_locks_for_keys(keys).await;
         let mut guards = Vec::with_capacity(locks.len());
         for lock in locks {
-            guards.push(lock.read_owned().await);
+            let timer = sqlx_core::request_telemetry::LockTimer::new();
+            let guard = lock.read_owned().await;
+            drop(timer);
+            guards.push(guard);
         }
         let elapsed = guard_wait_start.elapsed();
         crate::telemetry::observe_stage(
@@ -2494,7 +2702,10 @@ where
 
         let mut guards = Vec::with_capacity(locks.len());
         for lock in locks {
-            guards.push(lock.lock_owned().await);
+            let timer = sqlx_core::request_telemetry::LockTimer::new();
+            let guard = lock.lock_owned().await;
+            drop(timer);
+            guards.push(guard);
         }
         guards
     }
@@ -2515,6 +2726,9 @@ where
         let registry_spaces = self.registry_registration_spaces(&events).await?;
         let spaces = sequence_spaces(&self.conn, &events).await?;
         let _sequence_guards = self.acquire_space_sequence_guards(&spaces).await;
+        let _delegatee_guards = self
+            .acquire_delegatee_guards(delegation_delegatees(&events))
+            .await;
         let _writer = match &self.writer_lock {
             Some(lock) => Some(lock.lock().await),
             None => None,
@@ -3165,6 +3379,9 @@ where
             .await
             .map_err(|error| carried_refusal("delegations".to_owned(), error))?;
         let _sequence_guards = self.acquire_space_sequence_guards(&spaces).await;
+        let _delegatee_guards = self
+            .acquire_delegatee_guards(std::iter::once(did).chain(delegation_delegatees(&events)))
+            .await;
         let _writer = match &self.writer_lock {
             Some(lock) => Some(lock.lock().await),
             None => None,
@@ -3646,14 +3863,29 @@ where
         );
         let authz_start = Instant::now();
         let closure_start = Instant::now();
-        let closure = crate::auth_graph::load_chain_lock_ids_and_modes(&self.conn, &guard_roots)
-            .await
-            .map_err(|error| match error {
-                revocation::ChainTraversalError::Db(error) => TxError::Db(error),
-                revocation::ChainTraversalError::LimitExceeded => {
-                    TxError::ChainTraversalLimitExceeded
-                }
-            });
+        // A write's route loaded this closure for its first authorization;
+        // the lock keys and modes come from that load when it was for exactly
+        // these roots (an edge or alias never changes once stored). The
+        // commit transaction below still loads its own graph under the guards.
+        let shared = if guard_roots == roots {
+            options
+                .preflight
+                .graph
+                .as_ref()
+                .and_then(|graph| graph.closure_with_modes(&guard_roots))
+        } else {
+            None
+        };
+        let closure = match shared {
+            Some(closure) => closure,
+            None => {
+                crate::auth_graph::load_chain_lock_ids_and_modes(&self.conn, &guard_roots).await
+            }
+        }
+        .map_err(|error| match error {
+            revocation::ChainTraversalError::Db(error) => TxError::Db(error),
+            revocation::ChainTraversalError::LimitExceeded => TxError::ChainTraversalLimitExceeded,
+        });
         crate::telemetry::observe_stage(
             crate::telemetry::InvocationStage::ChainClosureQuery,
             crate::telemetry::StageOutcome::from(closure.is_ok()),
@@ -3815,6 +4047,7 @@ where
                 &sequence_spaces,
                 &blobs,
                 &attempt_id,
+                &options.preflight,
             ))
             .await;
             match prepared {
@@ -3995,28 +4228,15 @@ where
             // recorded as a failure; it is disarmed to `ok` right before commit.
             let tx_body_timer =
                 crate::telemetry::StageTimer::start(crate::telemetry::InvocationStage::DbTxBody);
-            let auth_graph_result = match self.renewal_identity.as_ref() {
-                Some(identity) => {
-                    crate::auth_graph::AuthGraphSnapshot::load_with_renewal_identity_and_encryption(
-                        &tx,
-                        &roots,
-                        &identity.stable_node_did,
-                        &identity.renewer_did,
-                        identity.epoch,
-                        now.unix_timestamp(),
-                        self.encryption.as_ref(),
-                    )
-                    .await
-                }
-                None => {
-                    crate::auth_graph::AuthGraphSnapshot::load_with_encryption(
-                        &tx,
-                        &roots,
-                        self.encryption.as_ref(),
-                    )
-                    .await
-                }
-            };
+            let auth_graph_result = crate::auth_graph::AuthGraphSnapshot::load_with_options(
+                &tx,
+                &roots,
+                self.renewal_identity.as_ref(),
+                now.unix_timestamp(),
+                self.encryption.as_ref(),
+                &sequence_spaces,
+            )
+            .await;
             let auth_graph = match auth_graph_result {
                 Ok(graph) => graph,
                 Err(error) => {
@@ -4038,10 +4258,18 @@ where
                 crate::telemetry::StageOutcome::Ok,
                 authz_start.elapsed(),
             );
+            // The current row is read only where it is used: to check a
+            // precondition, or to answer a `kv/del` with the hash it removed.
+            // A put with no precondition on its key needs no read.
+            let delete_keys = kv_delete_keys(&caps);
             let mut deleted_hashes = HashMap::new();
             for key @ (space, path) in &mutation_keys {
+                let precondition = options.preconditions.get(key);
+                if precondition.is_none() && !delete_keys.contains(key) {
+                    continue;
+                }
                 let current = get_kv_entity(&tx, space, path).await?;
-                if let Some(precondition) = options.preconditions.get(key) {
+                if let Some(precondition) = precondition {
                     let matches = kv_precondition_matches(
                         *precondition,
                         current.as_ref().map(|entry| entry.value),
@@ -4145,6 +4373,7 @@ where
     ///
     /// A separate function, not inline in the caller: see
     /// [`Self::persist_registered_blobs`].
+    #[allow(clippy::too_many_arguments)]
     async fn register_preupload(
         &self,
         invocation: &Invocation,
@@ -4153,6 +4382,7 @@ where
         spaces: &[SpaceId],
         blobs: &[(SpaceId, Hash)],
         attempt_id: &str,
+        preflight: &Preflight,
     ) -> Result<Vec<(SpaceId, Hash, i64)>, TxError<B, K>>
     where
         B: StorageSetup,
@@ -4171,6 +4401,7 @@ where
             !claim_checks_hosting,
             self.space_purge_fence.as_deref(),
             self.encryption.as_ref(),
+            preflight,
         )
         .await?;
         for space in spaces {
@@ -4438,6 +4669,7 @@ where
             self.space_purge_fence.as_deref(),
             &invocation.0,
             mode,
+            options.preflight.probes.as_ref(),
         )
         .await?;
         let now = OffsetDateTime::now_utc();
@@ -4464,15 +4696,46 @@ where
                     .and_then(|sync| sync.retention_grant),
             );
         }
-        let auth_graph = invocation_authorization_graph(
+        let mut requested_spaces_vec = invocation.0.spaces().cloned().collect::<Vec<_>>();
+        requested_spaces_vec.sort_unstable();
+        requested_spaces_vec.dedup();
+        // A replayed read is refused before it is authorized or answered. The
+        // replay row is looked up in the graph's own round trip; the spend in
+        // the read audit below still decides concurrent first uses.
+        let replay = options.replay.as_ref().map(|replay| replay.content_hash);
+        let (auth_graph, replayed) = crate::auth_graph::AuthGraphSnapshot::load_with_replay(
             &self.conn,
             &roots,
             self.renewal_identity.as_ref(),
-            now,
+            now.unix_timestamp(),
             self.encryption.as_ref(),
+            if lifecycle.is_none() {
+                &requested_spaces_vec
+            } else {
+                &[]
+            },
+            replay,
         )
         .await
-        .map_err(TxError::<B, K>::from)?;
+        .map_err(|error| {
+            TxError::<B, K>::from(match error {
+                crate::auth_graph::ChainTraversalError::Db(error) => invocation::Error::Db(error),
+                crate::auth_graph::ChainTraversalError::LimitExceeded => {
+                    invocation::InvocationError::ChainTraversalLimitExceeded.into()
+                }
+            })
+        })?;
+        let replayed = match (replayed, replay) {
+            (Some(replayed), _) => replayed,
+            (None, Some(replay)) => invocation_replay::Entity::find_by_id(replay)
+                .one(&self.conn)
+                .await?
+                .is_some(),
+            (None, None) => false,
+        };
+        if replayed {
+            return Err(TxStoreError::InvocationReplayed);
+        }
         // The admitted path keeps its single signature verification at admission;
         // public envelopes were verified above. Both re-check time and authority.
         invocation::authorize_admitted(
@@ -4486,13 +4749,21 @@ where
         .map_err(TxError::<B, K>::from)?;
 
         space_purge::refuse_absent::<B, K>(&lifecycle)?;
-        let requested_spaces = invocation.0.spaces().cloned().collect::<HashSet<_>>();
-        if lifecycle.is_none() && !requested_spaces.is_empty() {
-            let hosted = space::Entity::find()
-                .filter(space::Column::Id.is_in(requested_spaces.iter().cloned().map(SpaceIdWrap)))
-                .count(&self.conn)
-                .await?;
-            if hosted != requested_spaces.len() as u64 {
+        if lifecycle.is_none() && !requested_spaces_vec.is_empty() {
+            let all_hosted = match auth_graph.all_spaces_present(&requested_spaces_vec) {
+                Some(present) => present,
+                None => {
+                    space::Entity::find()
+                        .filter(
+                            space::Column::Id
+                                .is_in(requested_spaces_vec.iter().cloned().map(SpaceIdWrap)),
+                        )
+                        .count(&self.conn)
+                        .await?
+                        == requested_spaces_vec.len() as u64
+                }
+            };
+            if !all_hosted {
                 return Err(TxError::SpaceNotFound.into());
             }
         }
@@ -4624,6 +4895,9 @@ where
         // A live row whose content can't be read is answered as not found,
         // which its state does not describe: that answer carries no state.
         let mut unreadable = false;
+        // A read refused as too large still reached its value, so it is
+        // audited and spends its replay row like any other read.
+        let mut too_large = None;
         for cap in caps {
             match cap {
                 (_, "kv", "tinycloud.kv/get" | "tinycloud.kv/metadata", _) if unchanged => {}
@@ -4645,8 +4919,9 @@ where
                         }
                         None => None,
                     };
-                    if let Some((size, limit)) = oversized_kv_response(&options, data.as_ref()) {
-                        return Err(TxStoreError::KvResponseTooLarge { size, limit });
+                    if let Some(oversized) = oversized_kv_response(&options, data.as_ref()) {
+                        too_large = Some(oversized);
+                        break;
                     }
                     results.push(InvocationOutcome::KvRead(data));
                 }
@@ -4736,14 +5011,19 @@ where
         let read_audit_start = Instant::now();
         let record_result = self
             .read_audit
-            .record(&invocation, self.encryption.as_ref())
+            .record_with_replay(&invocation, self.encryption.as_ref(), options.replay)
             .await;
         crate::telemetry::observe_stage(
             crate::telemetry::InvocationStage::ReadAuditWait,
             crate::telemetry::StageOutcome::from(record_result.is_ok()),
             read_audit_start.elapsed(),
         );
-        record_result.map_err(TxError::<B, K>::from)?;
+        if !record_result.map_err(TxError::<B, K>::from)? {
+            return Err(TxStoreError::InvocationReplayed);
+        }
+        if let Some((size, limit)) = too_large {
+            return Err(TxStoreError::KvResponseTooLarge { size, limit });
+        }
         Ok((
             TransactResult {
                 commits: HashMap::new(),
@@ -4819,6 +5099,21 @@ pub fn kv_mutation_keys(invocation: &Invocation) -> Vec<(SpaceId, Path)> {
             if resource.service().as_str() != "kv"
                 || !matches!(ability, "tinycloud.kv/put" | "tinycloud.kv/del")
             {
+                return None;
+            }
+            Some((resource.space().clone(), resource.path()?.clone()))
+        })
+        .collect()
+}
+
+/// The `(space, path)` of every `kv/del` among `caps`, the keys whose current
+/// row [`SpaceDatabase::invocation_side_effects`] reports as deleted.
+fn kv_delete_keys(caps: &[crate::util::Capability]) -> HashSet<(SpaceId, Path)> {
+    caps.iter()
+        .filter_map(|cap| {
+            let resource = cap.resource.tinycloud_resource()?;
+            let ability = crate::policy_capability::resolve_alias(cap.ability.as_ref().as_ref());
+            if resource.service().as_str() != "kv" || ability != "tinycloud.kv/del" {
                 return None;
             }
             Some((resource.space().clone(), resource.path()?.clone()))
@@ -4909,31 +5204,23 @@ fn chain_isolation_level<C: ConnectionTrait>(db: &C) -> Option<sea_orm::Isolatio
     }
 }
 
-/// First statement of every SQLite write transaction. It changes no rows but
-/// takes the database write lock before the transaction reads anything, which
-/// is what `BEGIN IMMEDIATE` would do (sea-orm 1.1 cannot send a custom BEGIN).
-/// A deferred transaction pins its snapshot at its first read instead, and any
-/// other connection that commits before its first write then makes that write
-/// fail with SQLITE_BUSY_SNAPSHOT (517), which busy_timeout cannot retry
-/// (TC-899). `WHERE 0` is not valid PostgreSQL, so it can never run there
-/// unnoticed.
-const SQLITE_RESERVE_WRITE_LOCK: &str = "UPDATE epoch SET seq = seq WHERE 0";
-
 /// Begin a transaction that will write to the capability database.
 ///
-/// On SQLite the write lock is reserved before the first read, so a concurrent
-/// writer (gated or not, in this process or another) waits in SQLite's busy
-/// handler instead of invalidating the snapshot. Other backends get exactly
-/// `begin_with_config(isolation_level, None)`.
+/// On SQLite the transaction begins with `BEGIN IMMEDIATE`, which takes the
+/// database write lock before the transaction reads anything. A deferred
+/// transaction pins its snapshot at its first read instead, and any other
+/// connection that commits before its first write then makes that write fail
+/// with SQLITE_BUSY_SNAPSHOT (517), which busy_timeout cannot retry (TC-899).
+/// A concurrent writer (gated or not, in this process or another) waits in
+/// SQLite's busy handler instead. sea-orm 1.1 cannot send a custom BEGIN, so
+/// the vendored driver takes the hint from `sqlx_core::write_begin` (R3; it
+/// replaces the former no-op `UPDATE epoch SET seq = seq WHERE 0` statement).
+/// Other backends get exactly `begin_with_config(isolation_level, None)`.
 pub async fn begin_write_transaction<C: TransactionTrait>(
     conn: &C,
     isolation_level: Option<sea_orm::IsolationLevel>,
 ) -> Result<DatabaseTransaction, DbErr> {
-    let tx = conn.begin_with_config(isolation_level, None).await?;
-    if tx.get_database_backend() == DbBackend::Sqlite {
-        tx.execute_unprepared(SQLITE_RESERVE_WRITE_LOCK).await?;
-    }
-    Ok(tx)
+    sqlx_core::write_begin::scope(conn.begin_with_config(isolation_level, None)).await
 }
 
 /// Returns a `TransactResult` that acknowledges a delegation already durably
@@ -5205,7 +5492,7 @@ pub enum InvocationOutcome<R> {
     /// Ordered delegation chain from leaf to root, retaining exact signed bytes.
     DelegationChain(Vec<Delegation>),
     SqlResult(serde_json::Value),
-    SqlExport(Vec<u8>),
+    SqlExport(crate::sql::SqlExportFile),
     DuckDbResult(serde_json::Value),
     DuckDbExport(Vec<u8>),
     DuckDbArrow(Vec<u8>),
@@ -5274,6 +5561,16 @@ impl<S: StorageSetup, K: Secrets> From<revocation::Error> for TxError<S, K> {
             revocation::Error::Db(e) => Self::Db(e),
         }
     }
+}
+
+/// The delegatees of the delegations in `events`: the DIDs whose session-retire
+/// advisory lock storing them takes (TC-4519). Callers hold the matching
+/// in-process guards (`acquire_delegatee_guards`) before `BEGIN`.
+fn delegation_delegatees(events: &[Event]) -> impl Iterator<Item = &str> {
+    events.iter().filter_map(|event| match event {
+        Event::Delegation(delegation) => Some(delegation.0.delegate.as_str()),
+        _ => None,
+    })
 }
 
 /// Spaces whose `event_order` a transaction over `events` may append to: the
@@ -5737,6 +6034,10 @@ pub(crate) async fn transact_verified<S: StorageSetup, K: Secrets>(
 
         let existing: HashSet<SpaceId> = if all_space_ids.is_empty() {
             HashSet::new()
+        } else if let Some(present) =
+            auth_graph.and_then(|g| g.present_if_all_checked(&all_space_ids))
+        {
+            present
         } else {
             space::Entity::find()
                 .filter(space::Column::Id.is_in(all_space_ids))
@@ -5776,13 +6077,19 @@ pub(crate) async fn transact_verified<S: StorageSetup, K: Secrets>(
             .map(SpaceIdWrap)
             .collect();
         if !to_check.is_empty() {
-            let existing: HashSet<SpaceId> = space::Entity::find()
-                .filter(space::Column::Id.is_in(to_check))
-                .all(db)
-                .await?
-                .into_iter()
-                .map(|s| s.id.0)
-                .collect();
+            let existing: HashSet<SpaceId> = if let Some(present) =
+                auth_graph.and_then(|g| g.present_if_all_checked(&to_check))
+            {
+                present
+            } else {
+                space::Entity::find()
+                    .filter(space::Column::Id.is_in(to_check))
+                    .all(db)
+                    .await?
+                    .into_iter()
+                    .map(|s| s.id.0)
+                    .collect()
+            };
             if event_spaces
                 .keys()
                 .any(|s| !new_space_ids.contains(s) && !existing.contains(s))
@@ -5803,37 +6110,16 @@ pub(crate) async fn transact_verified<S: StorageSetup, K: Secrets>(
     // If all spaces were filtered out, we still process delegations below
     // but skip epoch/event ordering creation
     if !event_spaces.is_empty() {
-        // Next per-space sequence: one ungrouped MAX(seq) query per space
-        // (spaces per commit are ~1). A grouped `GROUP BY space` aggregate gets
-        // no min/max index shortcut and scans the index range per write; the
-        // ungrouped form gets the O(log n) backward index probe on
-        // `idx_event_order_space_seq`. Spaces with no events yield NULL and stay
-        // absent from the map, so the later `.remove().unwrap_or(0)` still starts
-        // them at sequence 0 — matching the grouped query's empty-group behavior.
-        let mut max_seqs: HashMap<SpaceIdWrap, i64> = HashMap::new();
-        for space in event_spaces.keys() {
-            let max_seq = event_order::Entity::find()
-                .filter(event_order::Column::Space.eq(SpaceIdWrap(space.clone())))
-                .select_only()
-                .column_as(event_order::Column::Seq.max(), "max_seq")
-                .into_tuple::<Option<i64>>()
-                .one(db)
-                .await?
-                .flatten();
-            if let Some(seq) = max_seq {
-                let next = seq.checked_add(1).ok_or_else(|| {
-                    DbErr::Custom(format!("event_order seq overflow in space {space}"))
-                })?;
-                max_seqs.insert(SpaceIdWrap(space.clone()), next);
-            }
-        }
-
-        // The current heads of each space (TC-1274): O(#heads) from the
-        // `epoch_head` cache, falling back to history only for a space whose
-        // cache is not provably current. The sequence locks taken above are
-        // held to commit.
+        // Each space's next sequence and current heads (TC-1274), in one
+        // statement per space (spaces per commit are ~1; R3). The next seq is
+        // an ungrouped MAX(seq), which gets the O(log n) backward index probe
+        // on `idx_event_order_space_seq`; a space with no events is absent,
+        // so the later `.remove().unwrap_or(0)` starts it at sequence 0. The
+        // heads come from the `epoch_head` cache, falling back to history only
+        // for a space whose cache is not provably current. The sequence locks
+        // taken above are held to commit.
         let head_spaces: Vec<SpaceIdWrap> = event_spaces.keys().cloned().map(SpaceIdWrap).collect();
-        let mut heads = crate::epoch_head::current(db, &head_spaces, &max_seqs).await?;
+        let (mut max_seqs, mut heads) = crate::epoch_head::current(db, &head_spaces).await?;
 
         // get all the orderings and associated data
         let (epoch_order, space_order, event_order, epochs) = event_spaces
@@ -7062,14 +7348,87 @@ fn issued_principal(
 }
 
 const MAX_ACCOUNT_SESSION_NODES: usize = 256;
+#[cfg(test)]
 const ACCOUNT_SESSION_DELEGATION_PAGE_SIZE: u64 = 512;
 const MAX_ACCOUNT_ANCESTOR_NODES: usize = 4096;
 
-/// Discover only session/control DIDs that were delegated the account's list
-/// capability. Ordinary recipients are deliberately not pulled into the
-/// account relationship graph. Delegations are keyset-paged independently of
-/// their abilities, so neither fan-out nor a large grant set truncates discovery.
-async fn account_session_dids<C: ConnectionTrait>(
+/// The v1.26.24 account-wide algorithm, retained only as an equivalence oracle.
+#[cfg(test)]
+async fn query_account_delegations_reference<C: ConnectionTrait>(
+    db: &C,
+    account_dids: &HashSet<String>,
+    query: &DelegationQuery,
+    now: OffsetDateTime,
+    renewal_identity: Option<&crate::renewal::RenewalNodeIdentity>,
+) -> Result<DelegationQueryPage, AccountDelegationQueryError> {
+    let actors = account_dids.iter().cloned().collect::<Vec<_>>();
+    let rows = delegation::Entity::find()
+        .filter(
+            Condition::any()
+                .add(delegation::Column::Delegator.is_in(actors.clone()))
+                .add(delegation::Column::Delegatee.is_in(actors)),
+        )
+        .find_with_related(abilities::Entity)
+        .all(db)
+        .await?;
+    let (delegations, ability_rows): (Vec<_>, Vec<_>) = rows.into_iter().unzip();
+    let roots = delegations.iter().map(|row| row.id).collect::<Vec<_>>();
+    let ancestor_state = load_account_ancestor_state_with_renewal(
+        db,
+        &roots,
+        renewal_identity,
+        now.unix_timestamp(),
+    )
+    .await?;
+    let mut records = Vec::new();
+    for (delegation, abilities) in delegations.into_iter().zip(ability_rows) {
+        let granted = account_dids.contains(&delegation.delegator);
+        let direction = if granted { "granted" } else { "received" };
+        if matches!(query.direction, DelegationQueryDirection::Granted) && !granted
+            || matches!(query.direction, DelegationQueryDirection::Received) && granted
+        {
+            continue;
+        }
+        if let Some(record) = build_account_record(
+            delegation,
+            abilities,
+            &ancestor_state,
+            now,
+            direction,
+            query,
+        )? {
+            records.push(record);
+        }
+    }
+    records.sort_by(|left, right| {
+        right
+            .issued_at
+            .cmp(&left.issued_at)
+            .then_with(|| left.cid.cmp(&right.cid))
+    });
+    if let Some(cursor) = query
+        .decoded_cursor()
+        .map_err(|_| AccountDelegationQueryError::Unauthorized)?
+    {
+        let Some(position) = records.iter().position(|record| record.cid == cursor) else {
+            return Err(AccountDelegationQueryError::Unauthorized);
+        };
+        records.drain(..=position);
+    }
+    let limit = query.limit.unwrap_or(50) as usize;
+    let next_cursor =
+        (records.len() > limit).then(|| DelegationQuery::encode_cursor(&records[limit - 1].cid));
+    records.truncate(limit);
+    Ok(DelegationQueryPage {
+        schema_version: 2,
+        items: records,
+        next_cursor,
+    })
+}
+
+/// Pre-filtering reference for testing session DID discovery.
+#[cfg(test)]
+async fn account_session_dids_legacy<C: ConnectionTrait>(
     db: &C,
     principal: &str,
 ) -> Result<HashSet<String>, DbErr> {
@@ -7126,6 +7485,67 @@ async fn account_session_dids<C: ConnectionTrait>(
                                 "account-session-graph-node-limit-exceeded".to_string(),
                             ));
                         }
+                    }
+                }
+            }
+        }
+        next.sort();
+        next.dedup();
+        frontier = next;
+    }
+    Err(DbErr::Custom(
+        "account-session-graph-depth-limit-exceeded".to_string(),
+    ))
+}
+
+/// Only list-capability rows can extend the session graph. Query them directly
+/// instead of loading every issued grant and its abilities.
+async fn account_session_dids<C: ConnectionTrait>(
+    db: &C,
+    principal: &str,
+) -> Result<HashSet<String>, DbErr> {
+    let mut account_dids = HashSet::from([principal.to_string()]);
+    let mut frontier = vec![principal.to_string()];
+    for _ in 0..revocation::MAX_CHAIN_TRAVERSAL_NODES {
+        if frontier.is_empty() {
+            return Ok(account_dids);
+        }
+        let mut next = Vec::new();
+        for delegator in &frontier {
+            let rows = abilities::Entity::find()
+                .filter(abilities::Column::Ability.eq("tinycloud.delegation/list"))
+                .find_also_related(delegation::Entity)
+                .filter(delegation::Column::Delegator.eq(delegator.as_str()))
+                .filter(delegation::Column::Delegatee.like("did:key:%"))
+                .all(db)
+                .await?;
+            for (ability, delegation) in rows {
+                let Some(delegation) = delegation else {
+                    continue;
+                };
+                let controls_account =
+                    ability
+                        .resource
+                        .tinycloud_resource()
+                        .is_some_and(|resource| {
+                            resource.service().as_str() == "delegation"
+                                && resource
+                                    .path()
+                                    .map(|path| path.as_str().is_empty())
+                                    .unwrap_or(true)
+                                && resource.query().is_none()
+                                && resource.fragment().is_none()
+                                && did_principal_matches(resource.space().did().as_str(), principal)
+                        });
+                if controls_account
+                    && delegation.delegatee.starts_with("did:key:")
+                    && account_dids.insert(delegation.delegatee.clone())
+                {
+                    next.push(delegation.delegatee);
+                    if account_dids.len() > MAX_ACCOUNT_SESSION_NODES {
+                        return Err(DbErr::Custom(
+                            "account-session-graph-node-limit-exceeded".to_string(),
+                        ));
                     }
                 }
             }
@@ -7246,6 +7666,162 @@ impl AccountAncestorState {
             revoked_ancestor_cid: None,
         })
     }
+}
+
+/// Read the account's four-column relationship list once, then hydrate only
+/// the page candidates. CID-string ties are sorted in Rust on every backend.
+async fn account_delegations_page_with_renewal<C: ConnectionTrait>(
+    db: &C,
+    account_dids: &HashSet<String>,
+    query: &DelegationQuery,
+    now: OffsetDateTime,
+    renewal_identity: Option<&crate::renewal::RenewalNodeIdentity>,
+) -> Result<DelegationQueryPage, AccountDelegationQueryError> {
+    let actors = account_dids.iter().cloned().collect::<Vec<_>>();
+    let mut candidates = delegation::Entity::find()
+        .select_only()
+        .columns([
+            delegation::Column::Id,
+            delegation::Column::IssuedAt,
+            delegation::Column::Delegator,
+            delegation::Column::Delegatee,
+        ])
+        .filter(
+            Condition::any()
+                .add(delegation::Column::Delegator.is_in(actors.clone()))
+                .add(delegation::Column::Delegatee.is_in(actors)),
+        )
+        .into_tuple::<(Hash, Option<OffsetDateTime>, String, String)>()
+        .all(db)
+        .await?
+        .into_iter()
+        .filter_map(|(id, issued_at, delegator, delegatee)| {
+            let granted = account_dids.contains(&delegator);
+            let received = !granted && account_dids.contains(&delegatee);
+            let selected = match query.direction {
+                DelegationQueryDirection::Granted => granted,
+                DelegationQueryDirection::Received => received,
+                _ => granted || received,
+            };
+            selected.then(|| (id, issued_at, id.to_cid(0x55).to_string()))
+        })
+        .collect::<Vec<_>>();
+    candidates.sort_unstable_by(|(_, left_at, left_cid), (_, right_at, right_cid)| {
+        right_at.cmp(left_at).then_with(|| left_cid.cmp(right_cid))
+    });
+    let after = if let Some(cursor) = query
+        .decoded_cursor()
+        .map_err(|_| AccountDelegationQueryError::Unauthorized)?
+    {
+        let position = candidates
+            .iter()
+            .position(|(_, _, cid)| cid == &cursor)
+            .ok_or(AccountDelegationQueryError::Unauthorized)?;
+        // A cursor excluded by either post-filter was not present in the old
+        // filtered list. Check it before scanning the following page.
+        if (query.status.is_some() || query.space.is_some())
+            && !hydrate_account_candidates(
+                db,
+                &[candidates[position].0],
+                account_dids,
+                query,
+                now,
+                renewal_identity,
+            )
+            .await?
+            .remove(&candidates[position].0)
+            .flatten()
+            .is_some()
+        {
+            return Err(AccountDelegationQueryError::Unauthorized);
+        }
+        position + 1
+    } else {
+        0
+    };
+    let limit = query.limit.unwrap_or(50) as usize;
+    // Phase 1 reads all account candidates, but heavy work stays in bounded
+    // batches. Sparse status/space filters may scan the whole account: double
+    // each batch up to 1000 to bound statement overhead without a result cap.
+    let filtered = query.status.is_some() || query.space.is_some();
+    let mut batch_size = if filtered {
+        (limit * 2).clamp(50, 200)
+    } else {
+        limit + 1
+    };
+    let mut offset = after;
+    let mut records = Vec::with_capacity(limit + 1);
+    while offset < candidates.len() {
+        let batch = &candidates[offset..(offset + batch_size).min(candidates.len())];
+        offset += batch.len();
+        let ids = batch.iter().map(|(id, _, _)| *id).collect::<Vec<_>>();
+        let mut hydrated =
+            hydrate_account_candidates(db, &ids, account_dids, query, now, renewal_identity)
+                .await?;
+        for (id, _, _) in batch {
+            if let Some(record) = hydrated.remove(id).flatten() {
+                records.push(record);
+                if records.len() > limit {
+                    let next_cursor = Some(DelegationQuery::encode_cursor(&records[limit - 1].cid));
+                    records.truncate(limit);
+                    return Ok(DelegationQueryPage {
+                        schema_version: 2,
+                        items: records,
+                        next_cursor,
+                    });
+                }
+            }
+        }
+        if filtered {
+            batch_size = (batch_size * 2).min(1000);
+        }
+    }
+    Ok(DelegationQueryPage {
+        schema_version: 2,
+        items: records,
+        next_cursor: None,
+    })
+}
+
+async fn hydrate_account_candidates<C: ConnectionTrait>(
+    db: &C,
+    ids: &[Hash],
+    account_dids: &HashSet<String>,
+    query: &DelegationQuery,
+    now: OffsetDateTime,
+    renewal_identity: Option<&crate::renewal::RenewalNodeIdentity>,
+) -> Result<HashMap<Hash, Option<AccountDelegationRecord>>, AccountDelegationQueryError> {
+    let rows = delegation::Entity::find()
+        .filter(delegation::Column::Id.is_in(ids.iter().copied()))
+        .all(db)
+        .await?;
+    let ability_rows = rows.load_many(abilities::Entity, db).await?;
+    // Invocation authorization and session DID discovery already ran. A
+    // candidate's status depends on its entire ancestor/renewal closure,
+    // including parents outside this account, but not on other account rows.
+    // Keep the same node/depth checks while walking these page roots in full.
+    let roots = rows.iter().map(|row| row.id).collect::<Vec<_>>();
+    let state = load_account_ancestor_state_with_renewal(
+        db,
+        &roots,
+        renewal_identity,
+        now.unix_timestamp(),
+    )
+    .await?;
+    let mut hydrated = HashMap::with_capacity(rows.len());
+    for (row, abilities) in rows.into_iter().zip(ability_rows) {
+        let direction = if account_dids.contains(&row.delegator) {
+            "granted"
+        } else {
+            "received"
+        };
+        let id = row.id;
+        hydrated.insert(
+            id,
+            build_account_record(row, abilities, &state, now, direction, query)?,
+        );
+    }
+    Ok(hydrated)
 }
 
 /// Rows of `invoker`'s own delegations after `after`, in `id` order: a seek on
@@ -7494,27 +8070,12 @@ async fn load_account_ancestor_state_with_renewal<C: ConnectionTrait>(
         .all(db)
         .await?;
     let revocation_rows = revocation::effective_rows(db, &ids).await?;
-    let policy_revocations = policy_v3_root::Entity::find()
-        .select_only()
-        .column(policy_v3_root::Column::RootCid)
-        .filter(
-            policy_v3_root::Column::RootCid.is_in(ids.iter().map(|id| id.to_cid(0x55).to_string())),
-        )
-        .filter(
-            Condition::any()
-                .add(policy_v3_root::Column::RevokedAt.is_not_null())
-                .add(policy_v3_root::Column::RevocationBytes.is_not_null()),
-        )
-        .into_tuple::<String>()
-        .all(db)
+    // A root revoked under any stored encoding is revoked (TC-4366).
+    let policy_revocations = revocation::policy_root_rows(db, &ids)
         .await?
         .into_iter()
-        .map(|cid| {
-            cid.parse::<tinycloud_auth::authorization::Cid>()
-                .map(Hash::from)
-                .map_err(|error| DbErr::Custom(error.to_string()))
-        })
-        .collect::<Result<HashSet<_>, _>>()?;
+        .filter_map(|(id, _, revoked)| revoked.then_some(id))
+        .collect::<HashSet<_>>();
     let delegations = delegation_rows
         .into_iter()
         .map(|row| (row.id, row))
@@ -7832,6 +8393,53 @@ mod test {
     #[tokio::test]
     async fn basic() {
         let _db = get_db().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn space_sequence_lock_wait_counts_only_acquisition() {
+        use std::time::Duration;
+
+        let db = Arc::new(get_db().await.unwrap());
+        let space = test_space_id("lock-telemetry");
+        let holder_metrics = Arc::new(crate::request_telemetry::Metrics::default());
+        let waiter_metrics = Arc::new(crate::request_telemetry::Metrics::default());
+        let (held_tx, held_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let holder = {
+            let db = Arc::clone(&db);
+            let space = space.clone();
+            let metrics = Arc::clone(&holder_metrics);
+            tokio::spawn(sqlx_core::request_telemetry::scope(metrics, async move {
+                let guards = db.acquire_space_sequence_guards(&[space]).await;
+                held_tx.send(()).unwrap();
+                release_rx.await.unwrap();
+                drop(guards);
+            }))
+        };
+        held_rx.await.unwrap();
+
+        let (waiting_tx, waiting_rx) = tokio::sync::oneshot::channel();
+        let waiter = {
+            let db = Arc::clone(&db);
+            let metrics = Arc::clone(&waiter_metrics);
+            tokio::spawn(sqlx_core::request_telemetry::scope(metrics, async move {
+                waiting_tx.send(()).unwrap();
+                db.acquire_space_sequence_guards(&[space]).await
+            }))
+        };
+        waiting_rx.await.unwrap();
+        let hold = Duration::from_millis(50);
+        tokio::time::sleep(hold).await;
+        release_tx.send(()).unwrap();
+        holder.await.unwrap();
+        drop(waiter.await.unwrap());
+
+        assert!(
+            waiter_metrics.snapshot().lock_wait_ns >= Duration::from_millis(40).as_nanos() as u64
+        );
+        assert!(
+            holder_metrics.snapshot().lock_wait_ns < Duration::from_millis(20).as_nanos() as u64
+        );
     }
 
     /// TC-2492: a put records its value's size, and head and list report it
@@ -8229,7 +8837,8 @@ mod test {
             .await
             .expect_err("collector cannot invalidate the preparatory read snapshot");
         assert_eq!(sqlite_error_code(&error).as_deref(), Some("5"), "{error}");
-        prep.execute_unprepared(SQLITE_RESERVE_WRITE_LOCK)
+        test_actor("did:key:registration")
+            .insert(&prep)
             .await
             .expect("registration after authorization remains writable");
         prep.commit().await.unwrap();
@@ -10209,6 +10818,142 @@ mod test {
         .unwrap();
     }
 
+    async fn assert_long_key_delete_records_row(
+        db: &SpaceDatabase<sea_orm::DbConn, MemoryStore, StaticSecret>,
+        label: &str,
+    ) {
+        use futures::io::AsyncWriteExt;
+        use sea_orm::ActiveValue::Set;
+        let space = test_space_id(label);
+        space::ActiveModel {
+            id: Set(SpaceIdWrap(space.clone())),
+        }
+        .insert(&db.conn)
+        .await
+        .unwrap();
+        let key = format!(
+            "xyz.tinycloud.tinychat/connectors/fireflies/snapshot/{}",
+            "a".repeat(300)
+        );
+        let path: Path = key.parse().unwrap();
+        let mut stage = HashBuffer::new(Vec::new());
+        stage.write_all(b"long key data").await.unwrap();
+        db.invoke_internal_meeting_snapshot_put::<crate::storage::memory::MemoryStaging>(
+            space.clone(),
+            path.clone(),
+            Metadata(Default::default()),
+            stage,
+            None,
+        )
+        .await
+        .map_err(|error| error.to_string())
+        .unwrap();
+        db.invoke_internal_meeting_snapshot_delete::<crate::storage::memory::MemoryStaging>(
+            space.clone(),
+            path,
+        )
+        .await
+        .map_err(|error| error.to_string())
+        .unwrap();
+        let backend = db.conn.get_database_backend();
+        let placeholder = if backend == DbBackend::Postgres {
+            "$1"
+        } else {
+            "?"
+        };
+        let row = db
+            .conn
+            .query_one(Statement::from_sql_and_values(
+                backend,
+                format!("SELECT key, key_hash FROM kv_erasure WHERE space={placeholder}"),
+                [space.to_string().into()],
+            ))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.try_get::<String>("", "key").unwrap(), key);
+        assert_eq!(row.try_get::<Vec<u8>>("", "key_hash").unwrap().len(), 32);
+    }
+
+    #[tokio::test]
+    async fn sqlite_delete_accepts_a_key_longer_than_255_characters() {
+        let db = get_db().await.unwrap();
+        assert_long_key_delete_records_row(&db, "erasure-long-key-sqlite").await;
+    }
+
+    #[tokio::test]
+    async fn postgres_delete_accepts_a_key_longer_than_255_characters() {
+        let Some(schema) = crate::test_support::PostgresTestSchema::new(
+            "postgres_delete_accepts_a_key_longer_than_255_characters",
+        )
+        .await
+        else {
+            return;
+        };
+        let db = SpaceDatabase::new(
+            schema.conn.clone(),
+            MemoryStore::default(),
+            StaticSecret::new(vec![0; 32]).unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_long_key_delete_records_row(&db, "erasure-long-key-postgres").await;
+    }
+
+    #[tokio::test]
+    async fn internal_delete_records_unknown_tier_while_erasure_is_off() {
+        use futures::io::AsyncWriteExt;
+        use sea_orm::ActiveValue::Set;
+        let db = get_db().await.unwrap();
+        let space = test_space_id("erasure-delete-off");
+        space::ActiveModel {
+            id: Set(SpaceIdWrap(space.clone())),
+        }
+        .insert(&db.conn)
+        .await
+        .unwrap();
+        let path: Path = "xyz.tinycloud.tinychat/connectors/fireflies/snapshot/one"
+            .parse()
+            .unwrap();
+        let mut stage = HashBuffer::new(Vec::new());
+        stage.write_all(b"retained while off").await.unwrap();
+        let value = db
+            .invoke_internal_meeting_snapshot_put::<crate::storage::memory::MemoryStaging>(
+                space.clone(),
+                path.clone(),
+                Metadata(Default::default()),
+                stage,
+                None,
+            )
+            .await
+            .map_err(|error| error.to_string())
+            .unwrap();
+        db.invoke_internal_meeting_snapshot_delete::<crate::storage::memory::MemoryStaging>(
+            space.clone(),
+            path,
+        )
+        .await
+        .map_err(|error| error.to_string())
+        .unwrap();
+        let row = db.conn.query_one(Statement::from_sql_and_values(
+            sea_orm::DbBackend::Sqlite,
+            "SELECT tier, tier_source, tier_reason, \
+             CAST(strftime('%s',deadline_at) AS INTEGER)-CAST(strftime('%s',accepted_at) AS INTEGER) AS window, \
+             CAST(strftime('%s',deadline_at) AS INTEGER)-CAST(strftime('%s',due_at) AS INTEGER) AS margin \
+             FROM kv_erasure WHERE space=?",
+            [space.to_string().into()],
+        )).await.unwrap().unwrap();
+        assert_eq!(row.try_get::<String>("", "tier").unwrap(), "unknown");
+        assert_eq!(row.try_get::<String>("", "tier_source").unwrap(), "none");
+        assert_eq!(
+            row.try_get::<String>("", "tier_reason").unwrap(),
+            "no_entry"
+        );
+        assert_eq!(row.try_get::<i64>("", "window").unwrap(), 7 * 86400);
+        assert_eq!(row.try_get::<i64>("", "margin").unwrap(), 86400);
+        assert!(db.storage.contains(&space, &value, 0).await.unwrap());
+    }
+
     #[test]
     fn kv_preconditions_require_the_expected_object_state() {
         let current = crate::hash::hash(b"current");
@@ -12087,6 +12832,1238 @@ mod test {
     }
 
     #[tokio::test]
+    async fn postgres_account_query_pages_match_reference_for_all_directions_and_filters() {
+        use sea_orm::{ActiveModelTrait, ActiveValue::Set};
+
+        let Some(schema) = crate::test_support::PostgresTestSchema::new(
+            "postgres_account_query_pages_match_reference_for_all_directions_and_filters",
+        )
+        .await
+        else {
+            return;
+        };
+        let db = &schema.conn;
+        let principal = "did:pkh:eip155:1:0x0000000000000000000000000000000000000001";
+        let sessions = (0..5)
+            .map(|n| format!("did:key:tc4491-session-{n}"))
+            .collect::<Vec<_>>();
+        let other = "did:key:tc4491-other";
+        let recipient = "did:key:tc2132-recipient";
+        let ids = seed_issued(db, principal, 300).await;
+        for did in sessions.iter().map(String::as_str).chain([other]) {
+            actor::ActiveModel {
+                id: Set(did.to_string()),
+            }
+            .insert(db)
+            .await
+            .unwrap();
+        }
+        let now = OffsetDateTime::now_utc();
+        let mut extra = Vec::new();
+        let mut controls = Vec::new();
+        for (n, session) in sessions.iter().enumerate() {
+            let control = crate::hash::hash(format!("tc4491-control-{n}").as_bytes());
+            controls.push(control);
+            extra.push((control, principal.to_string(), session.clone()));
+            extra.push((
+                crate::hash::hash(format!("tc4491-session-grant-{n}").as_bytes()),
+                session.clone(),
+                recipient.to_string(),
+            ));
+        }
+        extra.push((
+            crate::hash::hash(b"tc4491-received"),
+            other.to_string(),
+            principal.to_string(),
+        ));
+        let extra = extra
+            .into_iter()
+            .map(|(id, delegator, delegatee)| delegation::ActiveModel {
+                id: Set(id),
+                delegator: Set(delegator),
+                delegatee: Set(delegatee),
+                expiry: Set(Some(now + time::Duration::hours(1))),
+                issued_at: Set(Some(now)),
+                not_before: Set(None),
+                facts: Set(None),
+                serialization: Set(id.as_ref().to_vec()),
+                serialization_format: Set(0),
+                first_seen_at: Default::default(),
+            })
+            .collect::<Vec<_>>();
+        delegation::Entity::insert_many(extra)
+            .exec(db)
+            .await
+            .unwrap();
+        let resource =
+            "tinycloud:pkh:eip155:1:0x0000000000000000000000000000000000000001:default/delegation";
+        abilities::Entity::insert_many(controls.iter().map(|id| abilities::ActiveModel {
+            resource: Set(resource.parse().unwrap()),
+            ability: Set("tinycloud.delegation/list".to_string().try_into().unwrap()),
+            delegation: Set(*id),
+            caveats: Set(Default::default()),
+        }))
+        .exec(db)
+        .await
+        .unwrap();
+        parent_delegations::Entity::insert_many(ids[..11].windows(2).map(|link| {
+            parent_delegations::ActiveModel {
+                parent: Set(link[0]),
+                child: Set(link[1]),
+            }
+        }))
+        .exec(db)
+        .await
+        .unwrap();
+        for (id, expiry, not_before) in [
+            (ids[20], Some(now - time::Duration::hours(1)), None),
+            (
+                ids[21],
+                Some(now + time::Duration::hours(2)),
+                Some(now + time::Duration::hours(1)),
+            ),
+        ] {
+            delegation::ActiveModel {
+                id: Set(id),
+                expiry: Set(expiry),
+                not_before: Set(not_before),
+                ..Default::default()
+            }
+            .update(db)
+            .await
+            .unwrap();
+        }
+        for id in &ids[50..58] {
+            delegation::ActiveModel {
+                id: Set(*id),
+                issued_at: Set(None),
+                ..Default::default()
+            }
+            .update(db)
+            .await
+            .unwrap();
+        }
+        for id in [ids[0], ids[30]] {
+            revocation::ActiveModel {
+                id: Set(crate::hash::hash(
+                    format!("tc4491-revocation-{id:?}").as_bytes(),
+                )),
+                revoker: Set(principal.to_string()),
+                revoked: Set(id),
+                serialization: Set(id.as_ref().to_vec()),
+                revoked_at: Set(Some(now)),
+            }
+            .insert(db)
+            .await
+            .unwrap();
+        }
+        abilities::ActiveModel {
+            resource: Set(
+                "tinycloud:pkh:eip155:1:0x0000000000000000000000000000000000000001:other/kv/docs"
+                    .parse()
+                    .unwrap(),
+            ),
+            ability: Set("tinycloud.kv/get".to_string().try_into().unwrap()),
+            delegation: Set(ids[40]),
+            caveats: Set(Default::default()),
+        }
+        .insert(db)
+        .await
+        .unwrap();
+        // Without its renewal, this newest row is expired. The first page
+        // must report it active after verifying the signed stamp.
+        delegation::ActiveModel {
+            id: Set(ids[40]),
+            expiry: Set(Some(now - time::Duration::minutes(5))),
+            issued_at: Set(Some(now + time::Duration::minutes(10))),
+            ..Default::default()
+        }
+        .update(db)
+        .await
+        .unwrap();
+        let renewal_identity = crate::renewal::RenewalNodeIdentity {
+            stable_node_did: "did:key:tc4491-node".to_string(),
+            renewer_did: "did:key:tc4491-renewer".to_string(),
+            epoch: 1,
+        };
+        let lease = crate::hash::hash(b"tc4491-lease");
+        let signer = crate::renewal::RenewalSigner::from_seed(
+            [9u8; 32],
+            renewal_identity.stable_node_did.clone(),
+            renewal_identity.epoch,
+        );
+        let renewal_end = OffsetDateTime::from_unix_timestamp(now.unix_timestamp() + 1800).unwrap();
+        let renewal_end_text = renewal_end.format(&Rfc3339).unwrap();
+        let original_cid = ids[40].to_cid(0x55).to_string();
+        let lease_cid = lease.to_cid(0x55).to_string();
+        let (signed_bytes, signature, _) = signer
+            .sign_stamp(&original_cid, &lease_cid, 1, &lease_cid, &renewal_end_text)
+            .unwrap();
+        let stamp = crate::hash::hash(&signed_bytes);
+        db.execute(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "INSERT INTO delegation_cid_alias (id, canonical, encrypted) VALUES ($1,$1,FALSE)",
+            [Vec::<u8>::from(ids[40]).into()],
+        ))
+        .await
+        .unwrap();
+        db.execute(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "INSERT INTO renewal_lease (original_canonical, lease_cid, state, generation, grantor, renewer_did, renewer_epoch, lease_expiry, original_expiry, period_seconds, audience_public_key) SELECT id,$2,'active',1,$3,$4,1,now() + interval '2 hours',expiry,3600,$5 FROM delegation WHERE id=$1",
+            [
+                Vec::<u8>::from(ids[40]).into(),
+                Vec::<u8>::from(lease).into(),
+                principal.to_string().into(),
+                renewal_identity.renewer_did.clone().into(),
+                signer.public_key().to_vec().into(),
+            ],
+        ))
+        .await
+        .unwrap();
+        db.execute(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "INSERT INTO renewal_stamp (cid, original_canonical, lease_cid, generation, previous_stamp_cid, renewer_epoch, new_end, signed_bytes, signature, replay_hash) VALUES ($1,$2,$3,1,$3,1,$4::timestamptz,$5,$6,$7)",
+            [
+                Vec::<u8>::from(stamp).into(),
+                Vec::<u8>::from(ids[40]).into(),
+                Vec::<u8>::from(lease).into(),
+                renewal_end_text.into(),
+                signed_bytes.clone().into(),
+                signature.into(),
+                crate::hash::hash(&signed_bytes).as_ref().to_vec().into(),
+            ],
+        ))
+        .await
+        .unwrap();
+        let actors = account_session_dids(db, principal).await.unwrap();
+        assert_eq!(
+            actors,
+            account_session_dids_legacy(db, principal).await.unwrap()
+        );
+        assert_eq!(actors.len(), 6);
+        let query = DelegationQuery {
+            limit: Some(7),
+            ..Default::default()
+        };
+        let reference = RecordingConn::new(db);
+        let old_dids = account_session_dids_legacy(&reference, principal)
+            .await
+            .unwrap();
+        let old_page = query_account_delegations_reference(
+            &reference,
+            &old_dids,
+            &query,
+            now,
+            Some(&renewal_identity),
+        )
+        .await
+        .unwrap();
+        let old_log = reference.statements().await;
+        let bounded = RecordingConn::new(db);
+        let new_dids = account_session_dids(&bounded, principal).await.unwrap();
+        let new_page = account_delegations_page_with_renewal(
+            &bounded,
+            &new_dids,
+            &query,
+            now,
+            Some(&renewal_identity),
+        )
+        .await
+        .unwrap();
+        let new_log = bounded.statements().await;
+        assert_eq!(new_page.items[0].cid, original_cid);
+        assert_eq!(new_page.items[0].status, "active");
+        assert_eq!(
+            account_delegations_page_with_renewal(db, &actors, &query, now, None)
+                .await
+                .unwrap()
+                .items[0]
+                .status,
+            "expired"
+        );
+        assert_eq!(
+            serde_json::to_value(old_page).unwrap(),
+            serde_json::to_value(new_page).unwrap()
+        );
+        println!(
+            "TC-4491 300 delegations, 5 sessions, 10-depth chain: old statements/rows = {}/{}, new = {}/{}",
+            old_log.len(),
+            old_log.iter().map(|(_, n)| n).sum::<usize>(),
+            new_log.len(),
+            new_log.iter().map(|(_, n)| n).sum::<usize>()
+        );
+        for direction in [
+            DelegationQueryDirection::All,
+            DelegationQueryDirection::Granted,
+            DelegationQueryDirection::Received,
+        ] {
+            for status in [
+                None,
+                Some(DelegationQueryStatus::Active),
+                Some(DelegationQueryStatus::Expired),
+                Some(DelegationQueryStatus::Pending),
+                Some(DelegationQueryStatus::Revoked),
+                Some(DelegationQueryStatus::AncestorRevoked),
+            ] {
+                for space in [
+                    None,
+                    Some("files".to_string()),
+                    Some("other".to_string()),
+                    Some("missing".to_string()),
+                ] {
+                    for limit in [1, 2, 7, 50, 100] {
+                        if status.is_some() && (limit != 7 || space.as_deref() == Some("missing")) {
+                            continue;
+                        }
+                        let mut cursor = None;
+                        loop {
+                            let query = DelegationQuery {
+                                direction,
+                                status,
+                                space: space.clone(),
+                                limit: Some(limit),
+                                cursor: cursor.clone(),
+                            };
+                            let expected =
+                                query_account_delegations_reference(db, &actors, &query, now, None)
+                                    .await
+                                    .unwrap();
+                            let actual = account_delegations_page_with_renewal(
+                                db, &actors, &query, now, None,
+                            )
+                            .await
+                            .unwrap();
+                            assert_eq!(
+                                serde_json::to_value(&actual).unwrap(),
+                                serde_json::to_value(&expected).unwrap(),
+                                "{direction:?}, {status:?}, {space:?}, limit={limit}, cursor={cursor:?}"
+                            );
+                            cursor = expected.next_cursor;
+                            // Exercise every combination's first page, then walk
+                            // complete listings for each direction at limit seven.
+                            if status.is_some() || space.is_some() || limit != 7 {
+                                break;
+                            }
+                            if cursor.is_none() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for query in [
+            DelegationQuery {
+                cursor: Some("!".to_string()),
+                ..Default::default()
+            },
+            DelegationQuery {
+                cursor: Some(DelegationQuery::encode_cursor(
+                    &crate::hash::hash(b"tc4491-missing")
+                        .to_cid(0x55)
+                        .to_string(),
+                )),
+                ..Default::default()
+            },
+            DelegationQuery {
+                status: Some(DelegationQueryStatus::Active),
+                cursor: Some(DelegationQuery::encode_cursor(
+                    &ids[20].to_cid(0x55).to_string(),
+                )),
+                ..Default::default()
+            },
+            DelegationQuery {
+                direction: DelegationQueryDirection::Received,
+                cursor: Some(DelegationQuery::encode_cursor(
+                    &ids[40].to_cid(0x55).to_string(),
+                )),
+                ..Default::default()
+            },
+        ] {
+            assert!(matches!(
+                query_account_delegations_reference(db, &actors, &query, now, None).await,
+                Err(AccountDelegationQueryError::Unauthorized)
+            ));
+            assert!(matches!(
+                account_delegations_page_with_renewal(db, &actors, &query, now, None).await,
+                Err(AccountDelegationQueryError::Unauthorized)
+            ));
+        }
+        assert_eq!(ids.len(), 300);
+    }
+    #[tokio::test]
+    async fn postgres_account_query_page_reads_are_independent_of_account_size() {
+        let Some(schema) = crate::test_support::PostgresTestSchema::new(
+            "postgres_account_query_page_reads_are_independent_of_account_size",
+        )
+        .await
+        else {
+            return;
+        };
+        let db = &schema.conn;
+        let mut counts = Vec::new();
+        for (label, size) in [("small", 50), ("large", 600)] {
+            let principal = format!("did:key:tc4491-{label}");
+            seed_issued(db, &principal, size).await;
+            let query = DelegationQuery {
+                limit: Some(7),
+                ..Default::default()
+            };
+            let now = OffsetDateTime::now_utc();
+            let old = RecordingConn::new(db);
+            let actors = account_session_dids_legacy(&old, &principal).await.unwrap();
+            let expected = query_account_delegations_reference(&old, &actors, &query, now, None)
+                .await
+                .unwrap();
+            let old_log = old.statements().await;
+            let new = RecordingConn::new(db);
+            let actors = account_session_dids(&new, &principal).await.unwrap();
+            let actual = account_delegations_page_with_renewal(&new, &actors, &query, now, None)
+                .await
+                .unwrap();
+            let new_log = new.statements().await;
+            assert_eq!(
+                serde_json::to_value(actual).unwrap(),
+                serde_json::to_value(expected).unwrap()
+            );
+            let candidate_scans = new_log
+                .iter()
+                .filter(|(sql, _)| {
+                    sql.contains(
+                        "SELECT \"delegation\".\"id\", \"delegation\".\"issued_at\", \
+                         \"delegation\".\"delegator\", \"delegation\".\"delegatee\"",
+                    )
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(candidate_scans.len(), 1, "one narrow account scan");
+            assert_eq!(candidate_scans[0].1, size, "all light candidates are read");
+            let old_rows: usize = old_log.iter().map(|(_, rows)| rows).sum();
+            let new_rows: usize = new_log.iter().map(|(_, rows)| rows).sum();
+            let heavy_rows = new_rows - candidate_scans[0].1;
+            assert!(
+                heavy_rows <= 50,
+                "{size} delegations: {heavy_rows} non-candidate rows over {} statements",
+                new_log.len()
+            );
+            counts.push((old_log.len(), new_log.len(), old_rows, new_rows, heavy_rows));
+        }
+        assert_eq!(
+            counts[0].1, counts[1].1,
+            "new statement count must not grow with the account"
+        );
+        assert_eq!(
+            counts[0].4, counts[1].4,
+            "non-candidate rows must not grow with the account"
+        );
+        println!("TC-4491 statement/row counts at 50 and 600 delegations: {counts:?}");
+    }
+    #[tokio::test]
+    async fn postgres_account_query_sparse_filter_statement_growth_is_bounded() {
+        use sea_orm::{ActiveModelTrait, ActiveValue::Set};
+
+        let Some(schema) = crate::test_support::PostgresTestSchema::new(
+            "postgres_account_query_sparse_filter_statement_growth_is_bounded",
+        )
+        .await
+        else {
+            return;
+        };
+        let db = &schema.conn;
+        let mut counts = Vec::new();
+        for size in [600, 5000] {
+            let principal = format!("did:key:tc4491-geometric-{size}");
+            let ids = seed_issued(db, &principal, size).await;
+            let last = ids
+                .iter()
+                .copied()
+                .max_by_key(|id| id.to_cid(0x55).to_string())
+                .unwrap();
+            let now = OffsetDateTime::now_utc();
+            revocation::ActiveModel {
+                id: Set(crate::hash::hash(
+                    format!("tc4491-sparse-{size}").as_bytes(),
+                )),
+                revoker: Set(principal.clone()),
+                revoked: Set(last),
+                serialization: Set(last.as_ref().to_vec()),
+                revoked_at: Set(Some(now)),
+            }
+            .insert(db)
+            .await
+            .unwrap();
+            abilities::ActiveModel {
+                resource: Set(
+                    "tinycloud:pkh:eip155:1:0x0000000000000000000000000000000000000001:other/kv/docs"
+                        .parse()
+                        .unwrap(),
+                ),
+                ability: Set("tinycloud.kv/get".to_string().try_into().unwrap()),
+                delegation: Set(last),
+                caveats: Set(Default::default()),
+            }
+            .insert(db)
+            .await
+            .unwrap();
+            let actors = HashSet::from([principal.clone()]);
+            let query = DelegationQuery {
+                status: Some(DelegationQueryStatus::Revoked),
+                space: Some("other".to_string()),
+                limit: Some(1),
+                ..Default::default()
+            };
+            let recording = RecordingConn::new(db);
+            let page =
+                account_delegations_page_with_renewal(&recording, &actors, &query, now, None)
+                    .await
+                    .unwrap();
+            assert_eq!(page.items.len(), 1);
+            assert_eq!(page.items[0].cid, last.to_cid(0x55).to_string());
+            assert!(page.next_cursor.is_none());
+            let log = recording.statements().await;
+            let light_rows = log
+                .iter()
+                .filter(|(sql, _)| {
+                    sql.contains(
+                        "SELECT \"delegation\".\"id\", \"delegation\".\"issued_at\", \
+                         \"delegation\".\"delegator\", \"delegation\".\"delegatee\"",
+                    )
+                })
+                .map(|(_, rows)| *rows)
+                .collect::<Vec<_>>();
+            assert_eq!(light_rows, vec![size]);
+            let heavy_rows = log.iter().map(|(_, rows)| rows).sum::<usize>() - size;
+            let hydrate_queries = log
+                .iter()
+                .filter(|(sql, _)| {
+                    sql.contains("FROM \"delegation\"") && sql.contains("\"delegation\".\"id\" IN")
+                })
+                .count();
+            assert_eq!(hydrate_queries % 2, 0);
+            let batches = hydrate_queries / 2;
+            assert!(
+                log.len() <= 8 * batches + 2,
+                "constant statements per batch"
+            );
+            counts.push((size, log.len(), size, heavy_rows, batches));
+        }
+        println!("TC-4491 sparse status+space statements/light/heavy/batches: {counts:?}");
+        for (size, statements, _, _, _) in counts {
+            let doublings = (usize::BITS - (size.div_ceil(50) - 1).leading_zeros()) as usize;
+            let bound = 8 * (1 + doublings + size.div_ceil(1000));
+            assert!(
+                statements <= bound,
+                "{size} delegations required {statements} statements; bound {bound}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn postgres_account_query_sparse_status_scans_geometric_batches() {
+        use sea_orm::{ActiveModelTrait, ActiveValue::Set};
+
+        let Some(schema) = crate::test_support::PostgresTestSchema::new(
+            "postgres_account_query_sparse_status_scans_fixed_batches",
+        )
+        .await
+        else {
+            return;
+        };
+        let db = &schema.conn;
+        let principal = "did:key:tc4491-sparse-status";
+        let ids = seed_issued(db, principal, 120).await;
+        let last = ids
+            .iter()
+            .copied()
+            .max_by_key(|id| id.to_cid(0x55).to_string())
+            .unwrap();
+        revocation::ActiveModel {
+            id: Set(crate::hash::hash(b"tc4491-last-revocation")),
+            revoker: Set(principal.to_string()),
+            revoked: Set(last),
+            serialization: Set(last.as_ref().to_vec()),
+            revoked_at: Set(Some(OffsetDateTime::now_utc())),
+        }
+        .insert(db)
+        .await
+        .unwrap();
+        let actors = HashSet::from([principal.to_string()]);
+        let query = DelegationQuery {
+            status: Some(DelegationQueryStatus::Revoked),
+            limit: Some(1),
+            ..Default::default()
+        };
+        let now = OffsetDateTime::now_utc();
+        let expected = query_account_delegations_reference(db, &actors, &query, now, None)
+            .await
+            .unwrap();
+        let recording = RecordingConn::new(db);
+        let actual = account_delegations_page_with_renewal(&recording, &actors, &query, now, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::to_value(actual).unwrap(),
+            serde_json::to_value(expected).unwrap()
+        );
+        let statements = recording.statements().await;
+        let candidate_scan = statements
+            .iter()
+            .filter(|(sql, _)| {
+                sql.contains(
+                    "SELECT \"delegation\".\"id\", \"delegation\".\"issued_at\", \
+                     \"delegation\".\"delegator\", \"delegation\".\"delegatee\"",
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(candidate_scan.len(), 1);
+        assert_eq!(candidate_scan[0].1, 120);
+        let hydrated_batches = statements
+            .iter()
+            .filter(|(sql, _)| {
+                sql.contains("FROM \"delegation\"") && sql.contains("\"delegation\".\"id\" IN")
+            })
+            .map(|(_, rows)| *rows)
+            .collect::<Vec<_>>();
+        assert_eq!(hydrated_batches.first(), Some(&50));
+        assert!(hydrated_batches.iter().all(|rows| *rows <= 1000));
+    }
+    #[tokio::test]
+    async fn account_query_two_phase_matches_reference_on_sqlite() {
+        let db = get_db().await.unwrap();
+        let principal = "did:key:tc4491-sqlite-two-phase";
+        seed_issued(&db.conn, principal, 12).await;
+        let actors = HashSet::from([principal.to_string()]);
+        let now = OffsetDateTime::now_utc();
+        let mut cursor = None;
+        let mut seen = Vec::new();
+        for _ in 0..7 {
+            let query = DelegationQuery {
+                limit: Some(2),
+                cursor,
+                ..Default::default()
+            };
+            let expected =
+                query_account_delegations_reference(&db.conn, &actors, &query, now, None)
+                    .await
+                    .unwrap();
+            let actual =
+                account_delegations_page_with_renewal(&db.conn, &actors, &query, now, None)
+                    .await
+                    .unwrap();
+            assert_eq!(
+                serde_json::to_value(&actual).unwrap(),
+                serde_json::to_value(expected).unwrap()
+            );
+            seen.extend(actual.items.iter().map(|record| record.cid.clone()));
+            cursor = actual.next_cursor;
+            if cursor.is_none() {
+                break;
+            }
+        }
+        assert_eq!(seen.len(), 12);
+        assert!(cursor.is_none());
+    }
+    #[tokio::test]
+    async fn account_query_sqlite_off_page_revoked_ancestor_and_filtered_walk() {
+        use sea_orm::{ActiveModelTrait, ActiveValue::Set};
+
+        let db = get_db().await.unwrap();
+        let principal = "did:key:tc4491-sqlite-off-page";
+        let ids = seed_issued(&db.conn, principal, 70).await;
+        let now = OffsetDateTime::now_utc();
+        for (index, id) in ids[..4].iter().enumerate() {
+            delegation::ActiveModel {
+                id: Set(*id),
+                issued_at: Set(Some(if index == 3 {
+                    now + time::Duration::hours(1)
+                } else {
+                    now - time::Duration::hours(1)
+                })),
+                ..Default::default()
+            }
+            .update(&db.conn)
+            .await
+            .unwrap();
+        }
+        parent_delegations::Entity::insert_many(ids[..4].windows(2).map(|pair| {
+            parent_delegations::ActiveModel {
+                parent: Set(pair[0]),
+                child: Set(pair[1]),
+            }
+        }))
+        .exec(&db.conn)
+        .await
+        .unwrap();
+        revocation::ActiveModel {
+            id: Set(crate::hash::hash(b"tc4491-sqlite-ancestor-revocation")),
+            revoker: Set(principal.to_string()),
+            revoked: Set(ids[0]),
+            serialization: Set(ids[0].as_ref().to_vec()),
+            revoked_at: Set(Some(now)),
+        }
+        .insert(&db.conn)
+        .await
+        .unwrap();
+        for id in std::iter::once(&ids[3]).chain(ids[10..].iter().step_by(10)) {
+            abilities::ActiveModel {
+                resource: Set(
+                    "tinycloud:pkh:eip155:1:0x0000000000000000000000000000000000000001:other/kv/docs"
+                        .parse()
+                        .unwrap(),
+                ),
+                ability: Set("tinycloud.kv/get".to_string().try_into().unwrap()),
+                delegation: Set(*id),
+                caveats: Set(Default::default()),
+            }
+            .insert(&db.conn)
+            .await
+            .unwrap();
+        }
+        let actors = HashSet::from([principal.to_string()]);
+        let query = DelegationQuery {
+            limit: Some(2),
+            ..Default::default()
+        };
+        let expected = query_account_delegations_reference(&db.conn, &actors, &query, now, None)
+            .await
+            .unwrap();
+        let actual = account_delegations_page_with_renewal(&db.conn, &actors, &query, now, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::to_value(&actual).unwrap(),
+            serde_json::to_value(&expected).unwrap()
+        );
+        assert_eq!(actual.items[0].cid, ids[3].to_cid(0x55).to_string());
+        assert_eq!(actual.items[0].status, "ancestor_revoked");
+        assert_eq!(
+            actual.items[0].revoked_ancestor_cid.as_deref(),
+            Some(ids[0].to_cid(0x55).to_string().as_str())
+        );
+        assert!(actual.items[1].parents.is_empty());
+        assert!(actual
+            .items
+            .iter()
+            .all(|item| item.cid != ids[0].to_cid(0x55).to_string()));
+        for (status, space, minimum_pages) in [
+            (Some(DelegationQueryStatus::AncestorRevoked), None, 3),
+            (None, Some("other".to_string()), 4),
+            (
+                Some(DelegationQueryStatus::AncestorRevoked),
+                Some("other".to_string()),
+                1,
+            ),
+        ] {
+            let mut cursor = None;
+            let mut pages = 0;
+            let mut seen = HashSet::new();
+            loop {
+                let query = DelegationQuery {
+                    status,
+                    space: space.clone(),
+                    limit: Some(1),
+                    cursor: cursor.clone(),
+                    ..Default::default()
+                };
+                let expected =
+                    query_account_delegations_reference(&db.conn, &actors, &query, now, None)
+                        .await
+                        .unwrap();
+                let actual =
+                    account_delegations_page_with_renewal(&db.conn, &actors, &query, now, None)
+                        .await
+                        .unwrap();
+                assert_eq!(
+                    serde_json::to_value(&actual).unwrap(),
+                    serde_json::to_value(&expected).unwrap(),
+                    "status={status:?}, space={space:?}, cursor={cursor:?}"
+                );
+                for record in &actual.items {
+                    assert!(seen.insert(record.cid.clone()));
+                }
+                cursor = actual.next_cursor;
+                pages += 1;
+                if cursor.is_none() {
+                    break;
+                }
+                assert!(pages <= 70, "filtered cursor walk must terminate");
+            }
+            assert!(pages >= minimum_pages);
+        }
+    }
+
+    #[tokio::test]
+    async fn postgres_account_query_filtered_cursor_walk_matches_reference() {
+        use sea_orm::{ActiveModelTrait, ActiveValue::Set};
+
+        let Some(schema) = crate::test_support::PostgresTestSchema::new(
+            "postgres_account_query_filtered_cursor_walk_matches_reference",
+        )
+        .await
+        else {
+            return;
+        };
+        let db = &schema.conn;
+        let principal = "did:key:tc4491-filtered-walk";
+        let ids = seed_issued(db, principal, 40).await;
+        let now = OffsetDateTime::now_utc();
+        for id in ids.iter().step_by(4) {
+            abilities::ActiveModel {
+                resource: Set("tinycloud:pkh:eip155:1:0x0000000000000000000000000000000000000001:other/kv/docs"
+                    .parse()
+                    .unwrap()),
+                ability: Set("tinycloud.kv/get".to_string().try_into().unwrap()),
+                delegation: Set(*id),
+                caveats: Set(Default::default()),
+            }
+            .insert(db)
+            .await
+            .unwrap();
+        }
+        for id in ids.iter().step_by(10) {
+            revocation::ActiveModel {
+                id: Set(crate::hash::hash(
+                    format!("tc4491-filtered-{id:?}").as_bytes(),
+                )),
+                revoker: Set(principal.to_string()),
+                revoked: Set(*id),
+                serialization: Set(id.as_ref().to_vec()),
+                revoked_at: Set(Some(now)),
+            }
+            .insert(db)
+            .await
+            .unwrap();
+        }
+        let actors = HashSet::from([principal.to_string()]);
+        for status in [
+            None,
+            Some(DelegationQueryStatus::Active),
+            Some(DelegationQueryStatus::Revoked),
+        ] {
+            for space in [None, Some("other".to_string())] {
+                for limit in [1, 2, 7] {
+                    let mut cursor = None;
+                    let mut seen = HashSet::new();
+                    for _ in 0..=40 {
+                        let query = DelegationQuery {
+                            status,
+                            space: space.clone(),
+                            limit: Some(limit),
+                            cursor: cursor.clone(),
+                            ..Default::default()
+                        };
+                        let old =
+                            query_account_delegations_reference(db, &actors, &query, now, None)
+                                .await
+                                .unwrap();
+                        let new =
+                            account_delegations_page_with_renewal(db, &actors, &query, now, None)
+                                .await
+                                .unwrap();
+                        assert_eq!(
+                            serde_json::to_value(&new).unwrap(),
+                            serde_json::to_value(&old).unwrap(),
+                            "status={status:?}, space={space:?}, limit={limit}, cursor={cursor:?}"
+                        );
+                        for record in &new.items {
+                            assert!(seen.insert(record.cid.clone()), "repeated page item");
+                        }
+                        cursor = new.next_cursor;
+                        if cursor.is_none() {
+                            break;
+                        }
+                    }
+                    assert!(cursor.is_none(), "filtered listing did not terminate");
+                }
+            }
+        }
+    }
+    #[tokio::test]
+    async fn postgres_account_query_global_ancestor_node_limit_differs_from_page() {
+        use sea_orm::{ActiveModelTrait, ActiveValue::Set};
+
+        let Some(schema) = crate::test_support::PostgresTestSchema::new(
+            "postgres_account_query_global_ancestor_node_limit_differs_from_page",
+        )
+        .await
+        else {
+            return;
+        };
+        let db = &schema.conn;
+        let principal = "did:key:tc4491-limit-root";
+        let ids = seed_issued(db, principal, MAX_ACCOUNT_ANCESTOR_NODES + 1).await;
+        let outside = "did:key:tc4491-outside-ancestor";
+        actor::ActiveModel {
+            id: Set(outside.to_string()),
+        }
+        .insert(db)
+        .await
+        .unwrap();
+        let parent = crate::hash::hash(b"tc4491-outside-ancestor");
+        delegation::ActiveModel {
+            id: Set(parent),
+            delegator: Set(outside.to_string()),
+            delegatee: Set("did:key:tc2132-recipient".to_string()),
+            expiry: Set(None),
+            issued_at: Set(None),
+            not_before: Set(None),
+            facts: Set(None),
+            serialization: Set(parent.as_ref().to_vec()),
+            serialization_format: Set(0),
+            first_seen_at: Default::default(),
+        }
+        .insert(db)
+        .await
+        .unwrap();
+        parent_delegations::ActiveModel {
+            parent: Set(parent),
+            child: Set(ids[0]),
+        }
+        .insert(db)
+        .await
+        .unwrap();
+        let actors = HashSet::from([principal.to_string()]);
+        let query = DelegationQuery {
+            limit: Some(1),
+            ..Default::default()
+        };
+        let now = OffsetDateTime::now_utc();
+        let old = query_account_delegations_reference(db, &actors, &query, now, None)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                &old,
+                AccountDelegationQueryError::Db(DbErr::Custom(message))
+                    if message == "account-ancestor-graph-node-limit-exceeded"
+            ),
+            "{old:?}"
+        );
+        let page = account_delegations_page_with_renewal(db, &actors, &query, now, None)
+            .await
+            .unwrap();
+        assert_eq!(page.items.len(), 1);
+        assert!(page.next_cursor.is_some());
+    }
+
+    #[tokio::test]
+    async fn postgres_account_query_unrelated_overdepth_graph_does_not_fail_page() {
+        use sea_orm::{ActiveModelTrait, ActiveValue::Set};
+
+        let Some(schema) = crate::test_support::PostgresTestSchema::new(
+            "postgres_account_query_unrelated_overdepth_graph_does_not_fail_page",
+        )
+        .await
+        else {
+            return;
+        };
+        let db = &schema.conn;
+        let principal = "did:key:tc4491-unrelated-depth";
+        let ids = seed_issued(db, principal, 10).await;
+        let last = ids
+            .iter()
+            .copied()
+            .max_by_key(|id| id.to_cid(0x55).to_string())
+            .unwrap();
+        let outside = "did:key:tc4491-outside-depth";
+        actor::ActiveModel {
+            id: Set(outside.to_string()),
+        }
+        .insert(db)
+        .await
+        .unwrap();
+        let hidden = (0..=revocation::MAX_CHAIN_TRAVERSAL_NODES)
+            .map(|n| crate::hash::hash(format!("tc4491-hidden-depth-{n}").as_bytes()))
+            .collect::<Vec<_>>();
+        delegation::Entity::insert_many(hidden.iter().map(|id| delegation::ActiveModel {
+            id: Set(*id),
+            delegator: Set(outside.to_string()),
+            delegatee: Set("did:key:tc2132-recipient".to_string()),
+            expiry: Set(None),
+            issued_at: Set(None),
+            not_before: Set(None),
+            facts: Set(None),
+            serialization: Set(id.as_ref().to_vec()),
+            serialization_format: Set(0),
+            first_seen_at: Default::default(),
+        }))
+        .exec(db)
+        .await
+        .unwrap();
+        parent_delegations::Entity::insert_many(
+            std::iter::once((last, hidden[0]))
+                .chain(hidden.windows(2).map(|pair| (pair[0], pair[1])))
+                .map(|(child, parent)| parent_delegations::ActiveModel {
+                    parent: Set(parent),
+                    child: Set(child),
+                }),
+        )
+        .exec(db)
+        .await
+        .unwrap();
+        let actors = HashSet::from([principal.to_string()]);
+        let query = DelegationQuery {
+            limit: Some(1),
+            ..Default::default()
+        };
+        let now = OffsetDateTime::now_utc();
+        let old = query_account_delegations_reference(db, &actors, &query, now, None)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                &old,
+                AccountDelegationQueryError::Db(DbErr::Custom(message))
+                    if message == "account-ancestor-graph-depth-limit-exceeded"
+            ),
+            "{old:?}"
+        );
+        let page = account_delegations_page_with_renewal(db, &actors, &query, now, None)
+            .await
+            .unwrap();
+        assert_eq!(page.items.len(), 1);
+        assert!(page.next_cursor.is_some());
+    }
+    #[tokio::test]
+    async fn postgres_account_query_sparse_deep_match_and_no_match_equal_reference() {
+        use sea_orm::{ActiveModelTrait, ActiveValue::Set};
+
+        let Some(schema) = crate::test_support::PostgresTestSchema::new(
+            "postgres_account_query_sparse_deep_match_and_no_match_equal_reference",
+        )
+        .await
+        else {
+            return;
+        };
+        let db = &schema.conn;
+        let principal = "did:key:tc4491-sparse-deep";
+        let ids = seed_issued(db, principal, 120).await;
+        let last = ids
+            .iter()
+            .copied()
+            .max_by_key(|id| id.to_cid(0x55).to_string())
+            .unwrap();
+        let now = OffsetDateTime::now_utc();
+        revocation::ActiveModel {
+            id: Set(crate::hash::hash(b"tc4491-sparse-deep-revocation")),
+            revoker: Set(principal.to_string()),
+            revoked: Set(last),
+            serialization: Set(last.as_ref().to_vec()),
+            revoked_at: Set(Some(now)),
+        }
+        .insert(db)
+        .await
+        .unwrap();
+        abilities::ActiveModel {
+            resource: Set(
+                "tinycloud:pkh:eip155:1:0x0000000000000000000000000000000000000001:other/kv/docs"
+                    .parse()
+                    .unwrap(),
+            ),
+            ability: Set("tinycloud.kv/get".to_string().try_into().unwrap()),
+            delegation: Set(last),
+            caveats: Set(Default::default()),
+        }
+        .insert(db)
+        .await
+        .unwrap();
+        let actors = HashSet::from([principal.to_string()]);
+        for (status, space, matches) in [
+            (Some(DelegationQueryStatus::Revoked), Some("other"), 1),
+            (
+                Some(DelegationQueryStatus::AncestorRevoked),
+                Some("other"),
+                0,
+            ),
+            (None, Some("missing"), 0),
+        ] {
+            let query = DelegationQuery {
+                status,
+                space: space.map(str::to_string),
+                limit: Some(1),
+                ..Default::default()
+            };
+            let expected = query_account_delegations_reference(db, &actors, &query, now, None)
+                .await
+                .unwrap();
+            let recording = RecordingConn::new(db);
+            let actual =
+                account_delegations_page_with_renewal(&recording, &actors, &query, now, None)
+                    .await
+                    .unwrap();
+            assert_eq!(
+                serde_json::to_value(&actual).unwrap(),
+                serde_json::to_value(&expected).unwrap(),
+                "status={status:?}, space={space:?}"
+            );
+            assert_eq!(actual.items.len(), matches);
+            assert!(actual.next_cursor.is_none());
+            if matches == 1 {
+                assert_eq!(actual.items[0].cid, last.to_cid(0x55).to_string());
+            }
+            let hydrated_batches = recording
+                .statements()
+                .await
+                .iter()
+                .filter(|(sql, _)| {
+                    sql.contains("FROM \"delegation\"") && sql.contains("\"delegation\".\"id\" IN")
+                })
+                .map(|(_, rows)| *rows)
+                .collect::<Vec<_>>();
+            assert!(
+                hydrated_batches.contains(&70),
+                "scan reached the final batch"
+            );
+            assert!(hydrated_batches.iter().all(|rows| *rows <= 1000));
+        }
+    }
+    #[tokio::test]
+    async fn postgres_account_query_page_ancestor_node_limit_is_preserved() {
+        use sea_orm::ActiveValue::Set;
+
+        let Some(schema) = crate::test_support::PostgresTestSchema::new(
+            "postgres_account_query_page_ancestor_node_limit_is_preserved",
+        )
+        .await
+        else {
+            return;
+        };
+        let db = &schema.conn;
+        let principal = "did:key:tc4491-page-ancestor-limit";
+        let ids = seed_issued(db, principal, MAX_ACCOUNT_ANCESTOR_NODES + 1).await;
+        let root = ids
+            .iter()
+            .copied()
+            .min_by_key(|id| id.to_cid(0x55).to_string())
+            .unwrap();
+        let parents = ids.into_iter().filter(|id| *id != root).collect::<Vec<_>>();
+        for chunk in parents.chunks(100) {
+            parent_delegations::Entity::insert_many(chunk.iter().map(|parent| {
+                parent_delegations::ActiveModel {
+                    parent: Set(*parent),
+                    child: Set(root),
+                }
+            }))
+            .exec(db)
+            .await
+            .unwrap();
+        }
+        let actors = HashSet::from([principal.to_string()]);
+        let query = DelegationQuery {
+            limit: Some(1),
+            ..Default::default()
+        };
+        let now = OffsetDateTime::now_utc();
+        for result in [
+            query_account_delegations_reference(db, &actors, &query, now, None).await,
+            account_delegations_page_with_renewal(db, &actors, &query, now, None).await,
+        ] {
+            assert!(
+                matches!(
+                    &result,
+                    Err(AccountDelegationQueryError::Db(DbErr::Custom(message)))
+                        if message == "account-ancestor-graph-node-limit-exceeded"
+                ),
+                "page's own 4097-node ancestor closure must fail"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn postgres_account_query_deep_revoked_ancestor_on_mixed_page() {
+        use sea_orm::{ActiveModelTrait, ActiveValue::Set};
+
+        let Some(schema) = crate::test_support::PostgresTestSchema::new(
+            "postgres_account_query_deep_revoked_ancestor_on_mixed_page",
+        )
+        .await
+        else {
+            return;
+        };
+        let db = &schema.conn;
+        let principal = "did:key:tc4491-root-one";
+        let ids = seed_issued(db, principal, 3).await;
+        let child = ids[0];
+        let now = OffsetDateTime::now_utc();
+        delegation::ActiveModel {
+            id: Set(child),
+            issued_at: Set(Some(now + time::Duration::minutes(1))),
+            ..Default::default()
+        }
+        .update(db)
+        .await
+        .unwrap();
+        let outside = "did:key:tc4491-deep-outside";
+        actor::ActiveModel {
+            id: Set(outside.to_string()),
+        }
+        .insert(db)
+        .await
+        .unwrap();
+        let chain = (0..8)
+            .map(|n| crate::hash::hash(format!("tc4491-deep-parent-{n}").as_bytes()))
+            .collect::<Vec<_>>();
+        delegation::Entity::insert_many(chain.iter().map(|id| delegation::ActiveModel {
+            id: Set(*id),
+            delegator: Set(outside.to_string()),
+            delegatee: Set("did:key:tc2132-recipient".to_string()),
+            expiry: Set(Some(now + time::Duration::hours(1))),
+            issued_at: Set(None),
+            not_before: Set(None),
+            facts: Set(None),
+            serialization: Set(id.as_ref().to_vec()),
+            serialization_format: Set(0),
+            first_seen_at: Default::default(),
+        }))
+        .exec(db)
+        .await
+        .unwrap();
+        parent_delegations::Entity::insert_many(
+            std::iter::once((child, chain[0]))
+                .chain(chain.windows(2).map(|pair| (pair[0], pair[1])))
+                .map(|(child, parent)| parent_delegations::ActiveModel {
+                    parent: Set(parent),
+                    child: Set(child),
+                }),
+        )
+        .exec(db)
+        .await
+        .unwrap();
+        revocation::ActiveModel {
+            id: Set(crate::hash::hash(b"tc4491-deep-revoked-ancestor")),
+            revoker: Set(outside.to_string()),
+            revoked: Set(chain[6]),
+            serialization: Set(chain[6].as_ref().to_vec()),
+            revoked_at: Set(Some(now)),
+        }
+        .insert(db)
+        .await
+        .unwrap();
+        let actors = HashSet::from([principal.to_string()]);
+        let query = DelegationQuery {
+            limit: Some(2),
+            ..Default::default()
+        };
+        let expected = query_account_delegations_reference(db, &actors, &query, now, None)
+            .await
+            .unwrap();
+        let actual = account_delegations_page_with_renewal(db, &actors, &query, now, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::to_value(&actual).unwrap(),
+            serde_json::to_value(&expected).unwrap()
+        );
+        assert_eq!(actual.items[0].cid, child.to_cid(0x55).to_string());
+        assert_eq!(actual.items[0].status, "ancestor_revoked");
+        assert_eq!(
+            actual.items[0].revoked_ancestor_cid.as_deref(),
+            Some(chain[6].to_cid(0x55).to_string().as_str())
+        );
+        assert_eq!(actual.items[1].status, "active");
+        assert!(actual.next_cursor.is_some());
+    }
+
+    #[tokio::test]
     async fn account_query_groups_resources_and_distinguishes_ancestor_revocation() {
         use sea_orm::{ActiveModelTrait, ActiveValue::Set};
 
@@ -12731,7 +14708,10 @@ mod test {
         ) {
             // Migrations and other crates log on this thread too; the tests
             // read only the chain-guard target.
-            if event.metadata().target() != CHAIN_GUARD_LOG_TARGET {
+            if !matches!(
+                event.metadata().target(),
+                CHAIN_GUARD_LOG_TARGET | SPACE_GUARD_LOG_TARGET
+            ) {
                 return;
             }
             let mut fields = std::collections::BTreeMap::new();
@@ -12861,6 +14841,109 @@ mod test {
                     .await;
             assert!(events.is_empty(), "{events:?}");
         }
+    }
+
+    /// TC-4519: a space-sequence guard queued behind a held one for `hold`,
+    /// returning what was logged.
+    async fn contended_space_guard_wait(hold: std::time::Duration) -> Vec<CapturedEvent> {
+        let _serial = SLOW_WAIT_TEST_LOCK.lock().await;
+        SPACE_GUARD_SLOW_WAIT_LIMITER
+            .last_emit_ms
+            .store(u64::MAX, Ordering::Relaxed);
+        SPACE_GUARD_SLOW_WAIT_LIMITER
+            .suppressed
+            .store(0, Ordering::Relaxed);
+        let (capture, _subscriber) = capture_events();
+        let db = Arc::new(get_db().await.unwrap());
+        let space = test_space_id("tc4519-space-guard");
+        let held = db
+            .acquire_space_sequence_guards(std::slice::from_ref(&space))
+            .await;
+        let waiter = {
+            let db = Arc::clone(&db);
+            tokio::spawn(async move { drop(db.acquire_space_sequence_guards(&[space]).await) })
+        };
+        tokio::time::sleep(hold).await;
+        drop(held);
+        tokio::time::timeout(std::time::Duration::from_secs(5), waiter)
+            .await
+            .expect("the waiter is released with the guard")
+            .unwrap();
+        let events = std::mem::take(&mut *capture.0.lock().unwrap());
+        events
+    }
+
+    #[tokio::test]
+    async fn space_guard_slow_wait_logs_one_allowlisted_line() {
+        let events = contended_space_guard_wait(std::time::Duration::from_millis(600)).await;
+        assert_eq!(events.len(), 1, "{events:?}");
+        let event = &events[0];
+        assert_eq!(event.target, "tinycloud::space_guard");
+        assert_eq!(event.level, tracing::Level::WARN);
+        // Exactly this vocabulary: no key, space, DID, hash or request data.
+        let names: Vec<&str> = event.fields.keys().map(String::as_str).collect();
+        assert_eq!(
+            names,
+            ["elapsed_ms", "event", "guards", "message", "suppressed"]
+        );
+        assert_eq!(event.fields["event"], "space_guard_slow_wait");
+        assert_eq!(
+            event.fields["message"],
+            "space sequence guard wait exceeded the slow-wait threshold"
+        );
+        assert_eq!(event.fields["guards"], "1");
+        assert_eq!(event.fields["suppressed"], "0");
+        assert!(event.fields["elapsed_ms"].parse::<u64>().unwrap() >= 500);
+    }
+
+    #[tokio::test]
+    async fn space_guard_wait_below_the_threshold_logs_nothing() {
+        let events = contended_space_guard_wait(std::time::Duration::from_millis(150)).await;
+        assert!(events.is_empty(), "{events:?}");
+    }
+
+    /// TC-4519: poll a guard future once; `None` while it is queued.
+    fn poll_once<F: std::future::Future + Unpin>(future: &mut F) -> Option<F::Output> {
+        use std::task::Poll;
+        let waker = futures::task::noop_waker();
+        let mut cx = std::task::Context::from_waker(&waker);
+        match std::pin::Pin::new(future).poll(&mut cx) {
+            Poll::Ready(output) => Some(output),
+            Poll::Pending => None,
+        }
+    }
+
+    #[tokio::test]
+    async fn delegatee_guards_queue_same_did_key_and_release_in_order() {
+        let db = get_db().await.unwrap();
+        let held = db
+            .acquire_delegatee_guards(["did:key:z6MkA", "did:key:z6MkB"])
+            .await;
+        assert_eq!(held.len(), 2);
+        // Same delegatee, either argument order and with a duplicate: waits
+        // (sorted acquisition, so the opposite order cannot deadlock).
+        let mut same = Box::pin(db.acquire_delegatee_guards([
+            "did:key:z6MkB",
+            "did:key:z6MkA",
+            "did:key:z6MkB",
+        ]));
+        assert!(poll_once(&mut same).is_none(), "same delegatee must queue");
+        // Another delegatee is independent.
+        let mut other = Box::pin(db.acquire_delegatee_guards(["did:key:z6MkC"]));
+        assert_eq!(poll_once(&mut other).map(|g| g.len()), Some(1));
+        drop(held);
+        let released = poll_once(&mut same).expect("released with the first holder");
+        assert_eq!(released.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn delegatee_guards_ignore_dids_that_take_no_retire_lock() {
+        let db = get_db().await.unwrap();
+        let did = "did:pkh:eip155:1:0x0000000000000000000000000000000000000001";
+        let first = db.acquire_delegatee_guards([did]).await;
+        assert!(first.is_empty());
+        let mut second = Box::pin(db.acquire_delegatee_guards([did]));
+        assert_eq!(poll_once(&mut second).map(|g| g.len()), Some(0));
     }
 
     #[test]

@@ -146,17 +146,28 @@ use tokio::{
 /// flows also check the responses against the fixture, and the test fails if a
 /// batch reads `current_kv` in more than one statement.
 ///
-/// KV PUT is 42: 35 round trips for the put itself (31 statements and pings,
-/// with #302 and the `epoch_head` cache write) plus seven around the upload:
-/// the preparatory transaction's `BEGIN`, its authorization graph read, the
-/// candidate-and-attempt claim CTE (which also checks that every invocation
-/// space is hosted) and its `COMMIT`; the preparatory connection's release
-/// ping; the joined active-fence/own-attempt lock that excludes GC after
-/// upload; and the successful-commit CTE that retires the attempt and an
-/// already referenced last fence. A failed last attempt persists a deleting
-/// fence until physical absence is confirmed. SQLite and MySQL use the
-/// equivalent guarded multi-statement paths rather than the PostgreSQL-only
-/// CTEs.
+/// KV PUT is 28: the put itself plus the work around the upload: the
+/// preparatory transaction's `BEGIN`, the candidate-and-attempt claim CTE
+/// (which also checks that every invocation space is hosted) and its `COMMIT`;
+/// the preparatory connection's release ping; the joined active-fence/own-
+/// attempt lock that excludes GC after upload; and the successful-commit CTE
+/// that retires the attempt and an already referenced last fence. A failed
+/// last attempt persists a deleting fence until physical absence is confirmed.
+/// The ancestor closure is read twice, not four times: once for the route's
+/// authorization (which also keys the chain guards and the delegation-mode
+/// check, and is reused by the preparatory transaction) and once in the commit
+/// transaction, under the guards. A key with no precondition reads no
+/// `current_kv`, and the post-commit hook events are built from the committed
+/// capabilities, not read back (TC-4642). The commit transaction reads each
+/// space's next event sequence and its cached epoch heads in one statement.
+/// SQLite and MySQL use the equivalent
+/// guarded multi-statement paths rather than the PostgreSQL-only CTEs.
+///
+/// SQL write is 22 (20 when the asynchronous hook lookup falls outside the
+/// measured window): the artifact's compare-and-swap UPDATE carries the
+/// revision and checkpoint check and returns the new size, so a WAL-delta save
+/// reads no `database_artifact` row first (TC-4642). The flow runs against a
+/// file-backed database so it saves a WAL delta, as production does.
 ///
 /// Multi-write puts (a multipart `kv/put` of several keys, one invocation):
 /// the two-key rows use the same request shape, so they differ only in how
@@ -171,14 +182,15 @@ use tokio::{
 /// net round trip is included in the put ceilings. Renewal identity is loaded
 /// once at node startup and reused on requests, so it adds no per-request
 /// database round trips. Fusion follow-up: TC-2426.
-const BUDGETS: [(&str, u64); 7] = [
+const BUDGETS: [(&str, u64); 8] = [
     ("sign-in", 71),
-    ("kv put", 43),
+    ("sql write", 22),
+    ("kv put", 28),
     ("kv get", 16),
     ("kv batch get", 16),
     ("kv batch head", 16),
-    ("kv put 2 blobs", 49),
-    ("kv put 1 blob 2 keys", 46),
+    ("kv put 2 blobs", 32),
+    ("kv put 1 blob 2 keys", 29),
 ];
 
 /// Full sign-in plus put plus get rounds run before the measured one.
@@ -199,6 +211,10 @@ const ACCOUNT_INDEX_DDL: &str = "CREATE TABLE IF NOT EXISTS applications (
     updated_at TEXT,
     manifest_json TEXT NOT NULL
   )";
+/// A row the account index stores after its table exists.
+const ACCOUNT_INDEX_ROW: &str = "INSERT INTO applications
+    (app_id, name, description, updated_at, manifest_json)
+    VALUES ('app', 'App', 'an application', '2026-01-01T00:00:00Z', '{}')";
 /// The key the SDK writes when the account bootstrap completes.
 const KV_KEY: &str = "bootstrap/complete";
 const KV_VALUE: &[u8] = br#"{"version":1}"#;
@@ -968,6 +984,36 @@ async fn round(node: &Node, account: &Account, out: &mut Vec<Measured>) -> Resul
         .await?,
     )?;
 
+    // A second write on the same database lands as a WAL delta on the checkpoint
+    // the DDL above created (`save_delta`), not as another checkpoint.
+    let insert = SqlRequest::Execute {
+        sql: ACCOUNT_INDEX_ROW.to_owned(),
+        params: vec![],
+        schema: None,
+    };
+    expect_ok(
+        "account SQL insert /invoke",
+        node.measure(
+            "sql write",
+            "POST /invoke sql/write (insert)",
+            client
+                .post("/invoke")
+                .header(Header::new(
+                    "Authorization",
+                    invocation_with(
+                        &session,
+                        "sql",
+                        ACCOUNT_DATABASE,
+                        &["tinycloud.sql/write", "tinycloud.sql/schema"],
+                    )?,
+                ))
+                .header(ContentType::JSON)
+                .body(serde_json::to_string(&insert)?),
+            out,
+        )
+        .await?,
+    )?;
+
     expect_ok(
         "kv put",
         node.measure(
@@ -1381,6 +1427,10 @@ log_level = "critical"
 [storage]
 datadir = "{}"
 database = "{}"
+# A SQL database moves to a file after its first write, so the writes after it
+# persist a WAL delta (`save_delta`), as a database past the default 10 MiB does.
+[storage.sql]
+memory_threshold = "1B"
 [keys]
 type = "Static"
 secret = "{}"

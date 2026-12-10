@@ -56,7 +56,7 @@ pub fn enable(data_root: &Path, args: TunnelEnableArgs) -> Result<TunnelStatusRe
 
     let mut link_state = state::read_state(&paths)?.ok_or_else(|| {
         anyhow!(
-            "link is not enabled — run `tinycloud node link enable <name>` first; \
+            "link is not enabled — run `tinycloud-node node link enable <name>` first; \
              the tunnel reuses that claimed name and its sequence counter"
         )
     })?;

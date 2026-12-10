@@ -371,6 +371,9 @@ These bound how long one PostgreSQL round trip can block a request (TC-1054). Ea
 | database.tcp_user_timeout_ms | `30000` | `TCP_USER_TIMEOUT`: how long sent data may go unacknowledged before the connection is dropped. `0` keeps the kernel default. |
 | database.statement_timeout_mode | `session` | How PostgreSQL's `statement_timeout` is applied: `session` sets it once on each new connection (no per-request cost; covers every statement); `local` sets it with `SET LOCAL` in each explicit transaction (safe behind a transaction-pooling proxy, but one more round trip per transaction, and autocommit statements are not covered); `off` disables it. |
 | database.statement_timeout_ms | `30000` | `statement_timeout` for every statement, whole-checkpoint saves and hydration slices included. `0` disables it. At most 2147483647 (PostgreSQL's largest); the node refuses to start with more. |
+| database.client_statement_timeout_ms | `20000` | Client-side limit on each pooled capability-database statement and `BEGIN` (PostgreSQL, SQLite, MySQL); PostgreSQL also bounds statements and `COMMIT` inside direct SeaORM transactions in its driver. It does not bound the time between statements in a transaction. SQLite and MySQL direct transaction statements bypass the wrapper. `0` disables the client bound. When enabled alongside the server statement timeout or `/invoke` deadline, it must be shorter than each. A timed-out write or `COMMIT` may have an unknown outcome and is not replayed. Migrations using `SET LOCAL statement_timeout = 0` and the protected 240 s legacy upload hold remain exempt. |
+| database.read_audit_statement_timeout_ms | `4000` | Client-side limit on the reserved PostgreSQL read-audit pool's ordinary statements and direct `COMMIT`; `0` disables it. For the >65,535-bind transactional fallback, inserts instead have the 10 s whole-batch bound, not this per-statement bound. When enabled, it must be shorter than the read-audit wait and any enabled server statement timeout or `/invoke` deadline. |
+| database.read_audit_connections | `4` | Additional PostgreSQL connections and concurrent read-audit drain workers. `0` shares the main pool and uses one worker; SQLite and MySQL also share one worker. At most 16. |
 | database.idle_in_transaction_timeout_ms | `300000` | PostgreSQL `idle_in_transaction_session_timeout`, set once on each new PostgreSQL connection (env `TINYCLOUD_DATABASE__IDLE_IN_TRANSACTION_TIMEOUT_MS`): the server ends a session left idle inside a transaction this long, so a stalled or leaked transaction cannot keep holding its locks and pooled connection; the pool replaces the session. It must exceed the 240 s a protected legacy meeting write holds its transaction across its upload; the node refuses to start with a non-zero value of 240 s or less, or more than 2147483647. `0` disables it. Not set when `statement_timeout_mode` is `local`: behind a transaction-pooling proxy a session setting would reach the proxy's other clients. SQLite is unaffected; the operator tool `tinycloud-sql-identity` opens its own pool without it. |
 | database.retry_window_ms | `10000` | The time budget of one database operation's single retry. An operation (`/delegate`, the `/invoke` authorization step, a KV read, a read-audit batch, the metadata read that starts a SQL hydration) whose connection is lost is run once more only when nothing can have committed, and only if the first run leaves room in this budget for a short backoff and a second run; the second run is stopped when the budget ends. Statements, `BEGIN` and `COMMIT` are not retried on their own. A request timeout, pool timeout or statement timeout pauses all retries for 30 seconds. The budget does not bound the request or the per-database lock hold. |
 
@@ -388,6 +391,20 @@ Other `503`s (for example the identity-cutover fence) carry neither code.
 With `session`, behind a transaction-pooling proxy (PgBouncer, PlanetScale PSBouncer on port 6432) the per-connection `SET` lands on whichever server connection served it, so coverage becomes best-effort and the setting can reach other clients of the same proxy. The scoped limits (no limit for migrations, the bulk limit) use `SET LOCAL` and stay inside their transaction. Use `local` there if full coverage matters.
 
 The keepalive options are set by a vendored, patched sqlx-core 0.8.6 (`vendor/sqlx-core`, see its `PATCH.md`; TC-1061 tracks dropping it): sqlx 0.8 has no socket hook, so `connect_tcp` itself sets them on each new connection's socket as it connects, before TLS or any protocol byte, for the targets the node registers (its database host and port). No other socket is touched. The startup line `PostgreSQL pool connection limits` reports the values, `sockets_configured` and `connections_opened`. The public `GET /info` JSON carries the same two counts as `"postgres": {"sockets_configured": …, "connections_opened": …}`; nothing else, and the field is omitted when the database is not PostgreSQL. After a deploy, `postgres.sockets_configured >= postgres.connections_opened > 0` means every connection got its options (see `docs/releasing.md`).
+
+#### KV delete erasure counts (TC-2471)
+
+`[global.kv_erasure] mode = "off"` (default) records accepted KV deletes
+on PostgreSQL, SQLite and MySQL without erasing content. Set
+`mode = "dry_run"` or `TINYCLOUD_KV_ERASURE_MODE=dry_run` to emit one
+counts-only line per 60-second pass on PostgreSQL/SQLite; no stored data
+changes. MySQL refuses `dry_run` at startup. `enforce` is not available
+in this binary and is refused at startup on every backend.
+
+Production must keep `mode = "off"` until Naomi approves `dry_run` and Amos
+confirms the data bucket's metadata. A single deleted key can contain
+unbounded history, so a 64-delete count pass can make unbounded stat calls;
+a per-blob resume cursor is required before production `dry_run`.
 
 #### Migrations
 
@@ -449,7 +466,7 @@ The secret MUST contain at least 32 bytes of entropy (either randomly generated 
 TinyCloud Protocol instances can be started via command line, e.g.:
 
 ``` sh
-TINYCLOUD_PORT=8001 tinycloud
+TINYCLOUD_PORT=8001 tinycloud-node
 ```
 
 If the TinyCloud Protocol instance is not able to find or establish a connection to the configured storage, the instance will terminate.

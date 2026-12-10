@@ -51,7 +51,7 @@ The database is the only store that goes back in time. Every step below re-appli
    Data bucket `tinycloud-production-blocks`:
    - `aws s3api get-bucket-versioning --bucket tinycloud-production-blocks` returns no `Status`, meaning versioning has never been enabled.
    - `aws s3api get-bucket-lifecycle-configuration --bucket tinycloud-production-blocks` returns `NoSuchLifecycleConfiguration`.
-   - Together, these two results mean a purge's deletes are final and no old version of a purged object remains. That is the state Amos read on 11-19.
+   - Together, these two results mean a purge's deletes are final and no old version of a purged object remains. UNVERIFIED: nobody has read this state in production (the earlier 11-19 reference had no readback behind it); treat it as unknown until step 2 is done.
    - If `Status` is `Enabled` or `Suspended`, old versions of purged objects can still exist. The lifecycle configuration must then hold a rule that expires noncurrent versions 7 days after they become noncurrent and removes expired delete markers.
      - Without that rule, stop: purged bytes are still in the bucket.
      - With it, write in the restore record that old versions of purged objects last up to 7 days plus the provider's lifecycle lag.
@@ -67,11 +67,11 @@ If any check in steps 2-4 fails, stop. Keep the node fenced and alert with count
 
 ## Re-apply
 
-6. Replay the key-deletion log: `tinycloud node deletion-ledger replay --config <config>`. It is idempotent; the node also replays it at every start. Any `refused` count is an alert; every valid entry is still applied.
+6. Replay the key-deletion log: `tinycloud-node node deletion-ledger replay --config <config>`. It is idempotent; the node also replays it at every start. Any `refused` count is an alert; every valid entry is still applied.
 7. Reconcile the purge ledger against the restored database, with the node stopped:
 
    ```sh
-   tinycloud node purge-ledger reconcile --config <config>
+   tinycloud-node node purge-ledger reconcile --config <config>
    ```
 
    It reads `TINYCLOUD_HOST_ID` and `TINYCLOUD_PURGE_LEDGER_KEYS` from the environment, applies pending migrations, runs the node's startup reconciliation once, and prints counts only. Run it again until a run reports 0 for `repaired_copies`, `tombstones_created`, `purges_resumed`, `prefixes_purged`, `owners_erased_redeleted` and `owners_pruned`. `owner_retirements` and `space_fences` count every record on every run and never reach 0. How to read the report is in `space-purge-storage.md` section 5. It does the following:

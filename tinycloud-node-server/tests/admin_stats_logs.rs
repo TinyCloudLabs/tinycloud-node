@@ -141,7 +141,7 @@ fn assert_stats_data_stays_out_of_logs(extra_env: &[(&str, &str)]) {
     let wallet = uuid::Uuid::new_v4().simple().to_string() + "0000000a";
     let space = format!("tinycloud:pkh:eip155:1:0x{wallet}:default");
 
-    let mut command = Command::new(env!("CARGO_BIN_EXE_tinycloud"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_tinycloud-node"));
     // No inherited node configuration: only the settings below apply.
     for (name, _) in std::env::vars_os() {
         let name_str = name.to_string_lossy();

@@ -418,7 +418,17 @@ fn snapshot_branch<const N: usize>(kind: i32, fields: [SimpleExpr; N]) -> Select
     query
 }
 
+#[cfg(test)]
 fn snapshot_query(roots: &[Hash]) -> WithQuery {
+    snapshot_query_with_options(roots, &[], true, None)
+}
+
+fn snapshot_query_with_options(
+    roots: &[Hash],
+    required_spaces: &[tinycloud_auth::resource::SpaceId],
+    include_renewals: bool,
+    replay: Option<Hash>,
+) -> WithQuery {
     let roots_name = Alias::new("proof_roots");
     let edges_name = Alias::new("authorization_edges");
     let bounded_name = Alias::new("bounded_edges");
@@ -715,19 +725,21 @@ fn snapshot_query(roots: &[Hash]) -> WithQuery {
         )
         .and_where(within_budget());
     query.union(UnionType::All, aliased_revocations);
-    let mut renewal_rows = renewal_rows_query();
-    renewal_rows
-        .join(
-            JoinType::InnerJoin,
-            lookup_name.clone(),
-            Expr::col((
-                Alias::new("renewal_original_alias"),
-                delegation_cid_alias::Column::Id,
-            ))
-            .equals((lookup_name.clone(), id.clone())),
-        )
-        .and_where(within_budget());
-    query.union(UnionType::All, renewal_rows);
+    if include_renewals {
+        let mut renewal_rows = renewal_rows_query();
+        renewal_rows
+            .join(
+                JoinType::InnerJoin,
+                lookup_name.clone(),
+                Expr::col((
+                    Alias::new("renewal_original_alias"),
+                    delegation_cid_alias::Column::Id,
+                ))
+                .equals((lookup_name.clone(), id.clone())),
+            )
+            .and_where(within_budget());
+        query.union(UnionType::All, renewal_rows);
+    }
     // TC-3443: the retire row, if any, of every delegator and delegatee in
     // the closure. `delegator` carries the retired DID, `expiry` the retire
     // time and `issued_at` the row's expiry; Rust ignores expired rows. It
@@ -770,6 +782,84 @@ fn snapshot_query(roots: &[Hash]) -> WithQuery {
         )
         .and_where(within_budget());
     query.union(UnionType::All, retired_rows);
+    // The canonical lock identity of every closure node that stores a
+    // different one (`delegation_cid_alias`): what `load_chain_lock_ids`
+    // joins in its own statement, so the chain guards can be keyed from this
+    // snapshot. `node` is the stored id, `parent` its canonical id; no rows
+    // unless a delegation was stored under a second encoding.
+    let lock_alias = Alias::new("lock_alias");
+    let mut lock_alias_fields: [SimpleExpr; 13] = std::array::from_fn(|_| null());
+    lock_alias_fields[0] = node(lookup_name.clone());
+    lock_alias_fields[1] =
+        Expr::col((lock_alias.clone(), delegation_cid_alias::Column::Canonical)).into();
+    let mut lock_alias_rows = snapshot_branch(7, lock_alias_fields);
+    lock_alias_rows
+        .from(lookup_name.clone())
+        .join_as(
+            JoinType::InnerJoin,
+            delegation_cid_alias::Entity,
+            lock_alias.clone(),
+            Expr::col((lock_alias.clone(), delegation_cid_alias::Column::Id))
+                .equals((lookup_name.clone(), id.clone())),
+        )
+        .and_where(
+            Expr::col((lock_alias.clone(), delegation_cid_alias::Column::Canonical))
+                .ne(Expr::col((lock_alias, delegation_cid_alias::Column::Id))),
+        )
+        .and_where(within_budget());
+    query.union(UnionType::All, lock_alias_rows);
+    if !required_spaces.is_empty() {
+        let mut space_rows = snapshot_branch(
+            8,
+            [
+                null(),
+                null(),
+                Expr::col((
+                    crate::models::space::Entity,
+                    crate::models::space::Column::Id,
+                ))
+                .into(),
+                null(),
+                null(),
+                null(),
+                null(),
+                null(),
+                null(),
+                null(),
+                null(),
+                null(),
+                null(),
+            ],
+        );
+        space_rows.from(crate::models::space::Entity).and_where(
+            Expr::col((
+                crate::models::space::Entity,
+                crate::models::space::Column::Id,
+            ))
+            .is_in(
+                required_spaces
+                    .iter()
+                    .cloned()
+                    .map(crate::types::SpaceIdWrap),
+            ),
+        );
+        query.union(UnionType::All, space_rows);
+    }
+    if let Some(replay) = replay {
+        // One row when an invocation with these exact signed bytes was
+        // already spent (see `AuthGraphSnapshot::load_with_replay`).
+        let mut replay_rows = snapshot_branch(9, std::array::from_fn::<_, 13, _>(|_| null()));
+        replay_rows
+            .from(crate::models::invocation_replay::Entity)
+            .and_where(
+                Expr::col((
+                    crate::models::invocation_replay::Entity,
+                    crate::models::invocation_replay::Column::ContentHash,
+                ))
+                .eq(replay),
+            );
+        query.union(UnionType::All, replay_rows);
+    }
     query.with(
         WithClause::new()
             .recursive(true)
@@ -838,15 +928,14 @@ fn renewal_rows_query() -> SelectStatement {
                         .equals((lease.clone(), Alias::new("lease_cid"))),
                 ),
         )
+        // A lease names the stored id of the original it renews (the CID the
+        // lease cites), not its canonical hash.
         .join_as(
             JoinType::InnerJoin,
             delegation_cid_alias::Entity,
             original_alias.clone(),
-            Expr::col((
-                original_alias.clone(),
-                delegation_cid_alias::Column::Canonical,
-            ))
-            .equals((lease.clone(), Alias::new("original_canonical"))),
+            Expr::col((original_alias.clone(), delegation_cid_alias::Column::Id))
+                .equals((lease.clone(), Alias::new("original_canonical"))),
         )
         .and_where(Expr::cust(
             "renewal_lease.lease_cid = renewal_stamp.lease_cid",
@@ -1139,6 +1228,115 @@ fn resolve_effective_end(
     }
     result
 }
+
+/// The ancestor closure of one invocation's proofs, loaded once before a
+/// write's upload so that the pre-checks that follow (the chain guards' lock
+/// keys, the delegation-mode check and the prep transaction's authorization)
+/// read it from memory instead of repeating the closure statement.
+///
+/// This is only ever an early reject and a source of lock keys. A node's
+/// parent edges and canonical alias are immutable once stored, so keys derived
+/// from it equal the ones a fresh load would give; revocations and expiry are
+/// not, so the commit transaction loads its own snapshot under the guards and
+/// stays authoritative.
+#[derive(Clone, Debug)]
+pub struct PreflightGraph {
+    /// The proof roots this graph was loaded for, sorted and deduplicated.
+    roots: Vec<Hash>,
+    snapshot: std::sync::Arc<AuthGraphSnapshot>,
+    /// Stored delegation id -> canonical lock id, for nodes that differ.
+    lock_aliases: std::sync::Arc<HashMap<Hash, Hash>>,
+}
+
+fn normalized_roots(roots: &[Hash]) -> Vec<Hash> {
+    let mut roots = roots.to_vec();
+    roots.sort_by(|left, right| left.as_ref().cmp(right.as_ref()));
+    roots.dedup();
+    roots
+}
+
+impl PreflightGraph {
+    #[cfg(test)]
+    pub(crate) async fn load<C: ConnectionTrait>(
+        db: &C,
+        roots: &[Hash],
+        identity: Option<(&str, &str, u64, i64)>,
+        encryption: Option<&ColumnEncryption>,
+    ) -> Result<Self, ChainTraversalError> {
+        Self::load_with_spaces(db, roots, identity, encryption, &[]).await
+    }
+
+    /// [`Self::load`] that also checks, in the same round trip, which of
+    /// `spaces` the node hosts (see [`AuthGraphSnapshot::all_spaces_present`]).
+    pub(crate) async fn load_with_spaces<C: ConnectionTrait>(
+        db: &C,
+        roots: &[Hash],
+        identity: Option<(&str, &str, u64, i64)>,
+        encryption: Option<&ColumnEncryption>,
+        spaces: &[tinycloud_auth::resource::SpaceId],
+    ) -> Result<Self, ChainTraversalError> {
+        let (snapshot, lock_aliases) = AuthGraphSnapshot::load_with_lock_aliases_and_spaces(
+            db, roots, identity, encryption, spaces,
+        )
+        .await?;
+        Ok(Self {
+            roots: normalized_roots(roots),
+            snapshot: std::sync::Arc::new(snapshot),
+            lock_aliases: std::sync::Arc::new(lock_aliases),
+        })
+    }
+
+    pub(crate) fn snapshot(&self) -> &AuthGraphSnapshot {
+        &self.snapshot
+    }
+
+    /// The graph, when it was loaded for exactly these roots.
+    pub(crate) fn snapshot_for(&self, roots: &[Hash]) -> Option<&AuthGraphSnapshot> {
+        (normalized_roots(roots) == self.roots).then_some(&*self.snapshot)
+    }
+
+    /// What [`load_chain_lock_ids_and_modes`] returns for `roots`, derived
+    /// from this graph; `None` unless it was loaded for exactly these roots.
+    /// Same traversal, order and budget as [`load_closure`]. Modes come from
+    /// the snapshot, which derives an unmarked delegation's mode fail-closed
+    /// from its stored bytes, as the unmarked fallback does.
+    pub(crate) fn closure_with_modes(
+        &self,
+        roots: &[Hash],
+    ) -> Option<Result<ClosureWithModes, ChainTraversalError>> {
+        let mut nodes = normalized_roots(roots);
+        if nodes != self.roots {
+            return None;
+        }
+        if nodes.len() > MAX_CHAIN_TRAVERSAL_NODES {
+            return Some(Err(ChainTraversalError::LimitExceeded));
+        }
+        let parents = &self.snapshot.parents;
+        let mut visited = nodes.iter().copied().collect::<HashSet<_>>();
+        let mut frontier = nodes.clone();
+        while let Some(current) = frontier.pop() {
+            for parent in parents.get(&current).map(Vec::as_slice).unwrap_or(&[]) {
+                if visited.insert(*parent) {
+                    if visited.len() > MAX_CHAIN_TRAVERSAL_NODES {
+                        return Some(Err(ChainTraversalError::LimitExceeded));
+                    }
+                    nodes.push(*parent);
+                    frontier.push(*parent);
+                }
+            }
+        }
+        for id in &mut nodes {
+            if let Some(canonical) = self.lock_aliases.get(id) {
+                *id = *canonical;
+            }
+        }
+        Some(Ok(ClosureWithModes {
+            nodes,
+            edges: parents.clone(),
+            modes: self.snapshot.modes.clone(),
+        }))
+    }
+}
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct AuthGraphSnapshot {
     parents: HashMap<Hash, Vec<Hash>>,
@@ -1152,6 +1350,9 @@ pub(crate) struct AuthGraphSnapshot {
     /// TC-3810: delegation mode from `delegation_mode` (or fail-closed derived
     /// from stored signed bytes when unmarked).
     modes: HashMap<Hash, delegation_mode::StoredDelegationMode>,
+    /// Spaces checked within the same snapshot round trip and those present in `space`.
+    checked_spaces: HashSet<tinycloud_auth::resource::SpaceId>,
+    present_spaces: HashSet<tinycloud_auth::resource::SpaceId>,
 }
 
 impl AuthGraphSnapshot {
@@ -1161,7 +1362,7 @@ impl AuthGraphSnapshot {
         db: &C,
         roots: &[Hash],
     ) -> Result<Self, ChainTraversalError> {
-        Self::load_inner(db, roots, None, None).await
+        Self::load_inner(db, roots, None, None, &[]).await
     }
 
     pub(crate) async fn load_with_encryption<C: ConnectionTrait>(
@@ -1169,7 +1370,7 @@ impl AuthGraphSnapshot {
         roots: &[Hash],
         encryption: Option<&ColumnEncryption>,
     ) -> Result<Self, ChainTraversalError> {
-        Self::load_inner(db, roots, None, encryption).await
+        Self::load_inner(db, roots, None, encryption, &[]).await
     }
 
     pub(crate) async fn load_with_renewal_identity<C: ConnectionTrait>(
@@ -1185,6 +1386,7 @@ impl AuthGraphSnapshot {
             roots,
             Some((stable_node_did, renewer_did, epoch, verifier_now)),
             None,
+            &[],
         )
         .await
     }
@@ -1203,8 +1405,28 @@ impl AuthGraphSnapshot {
             roots,
             Some((stable_node_did, renewer_did, epoch, verifier_now)),
             encryption,
+            &[],
         )
         .await
+    }
+
+    pub(crate) async fn load_with_options<C: ConnectionTrait>(
+        db: &C,
+        roots: &[Hash],
+        identity: Option<&crate::renewal::RenewalNodeIdentity>,
+        verifier_now: i64,
+        encryption: Option<&ColumnEncryption>,
+        required_spaces: &[tinycloud_auth::resource::SpaceId],
+    ) -> Result<Self, ChainTraversalError> {
+        let identity = identity.map(|id| {
+            (
+                id.stable_node_did.as_str(),
+                id.renewer_did.as_str(),
+                id.epoch,
+                verifier_now,
+            )
+        });
+        Self::load_inner(db, roots, identity, encryption, required_spaces).await
     }
 
     async fn load_inner<C: ConnectionTrait>(
@@ -1212,26 +1434,98 @@ impl AuthGraphSnapshot {
         roots: &[Hash],
         identity: Option<(&str, &str, u64, i64)>,
         encryption: Option<&ColumnEncryption>,
+        required_spaces: &[tinycloud_auth::resource::SpaceId],
     ) -> Result<Self, ChainTraversalError> {
+        Self::load_with_lock_aliases_and_spaces(db, roots, identity, encryption, required_spaces)
+            .await
+            .map(|(snapshot, _)| snapshot)
+    }
+
+    /// [`Self::load_with_options`] that also reports, from the same round
+    /// trip, whether an `invocation_replay` row keyed by `replay` exists.
+    /// The flag is `None` when no statement ran (no roots).
+    pub(crate) async fn load_with_replay<C: ConnectionTrait>(
+        db: &C,
+        roots: &[Hash],
+        identity: Option<&crate::renewal::RenewalNodeIdentity>,
+        verifier_now: i64,
+        encryption: Option<&ColumnEncryption>,
+        required_spaces: &[tinycloud_auth::resource::SpaceId],
+        replay: Option<Hash>,
+    ) -> Result<(Self, Option<bool>), ChainTraversalError> {
+        let identity = identity.map(|id| {
+            (
+                id.stable_node_did.as_str(),
+                id.renewer_did.as_str(),
+                id.epoch,
+                verifier_now,
+            )
+        });
+        Self::load_rows(db, roots, identity, encryption, required_spaces, replay)
+            .await
+            .map(|(snapshot, _, replayed)| (snapshot, replayed))
+    }
+
+    /// [`Self::load_inner`] plus the canonical lock identity of every closure
+    /// node whose stored id is not its canonical one, from the same single
+    /// round trip (the `7` rows).
+    async fn load_with_lock_aliases_and_spaces<C: ConnectionTrait>(
+        db: &C,
+        roots: &[Hash],
+        identity: Option<(&str, &str, u64, i64)>,
+        encryption: Option<&ColumnEncryption>,
+        required_spaces: &[tinycloud_auth::resource::SpaceId],
+    ) -> Result<(Self, HashMap<Hash, Hash>), ChainTraversalError> {
+        Self::load_rows(db, roots, identity, encryption, required_spaces, None)
+            .await
+            .map(|(snapshot, lock_aliases, _)| (snapshot, lock_aliases))
+    }
+
+    /// The shared single round trip behind every load; with `replay`, also
+    /// whether that replay row exists (`None` when no statement ran).
+    async fn load_rows<C: ConnectionTrait>(
+        db: &C,
+        roots: &[Hash],
+        identity: Option<(&str, &str, u64, i64)>,
+        encryption: Option<&ColumnEncryption>,
+        required_spaces: &[tinycloud_auth::resource::SpaceId],
+        replay: Option<Hash>,
+    ) -> Result<(Self, HashMap<Hash, Hash>, Option<bool>), ChainTraversalError> {
         let mut nodes = roots.to_vec();
         nodes.dedup();
         if nodes.len() > MAX_CHAIN_TRAVERSAL_NODES {
             return Err(ChainTraversalError::LimitExceeded);
         }
         if nodes.is_empty() {
-            return Ok(Self {
-                parents: HashMap::new(),
-                delegations: HashMap::new(),
-                abilities: HashMap::new(),
-                revoked: HashSet::new(),
-                renewal_effective_ends: HashMap::new(),
-                retired: HashMap::new(),
-                modes: HashMap::new(),
-            });
+            return Ok((
+                Self {
+                    parents: HashMap::new(),
+                    delegations: HashMap::new(),
+                    abilities: HashMap::new(),
+                    revoked: HashSet::new(),
+                    renewal_effective_ends: HashMap::new(),
+                    retired: HashMap::new(),
+                    modes: HashMap::new(),
+                    checked_spaces: HashSet::new(),
+                    present_spaces: HashSet::new(),
+                },
+                HashMap::new(),
+                None,
+            ));
         }
 
+        let checked_spaces: HashSet<tinycloud_auth::resource::SpaceId> =
+            required_spaces.iter().cloned().collect();
         let rows = db
-            .query_all(db.get_database_backend().build(&snapshot_query(&nodes)))
+            .query_all(
+                db.get_database_backend()
+                    .build(&snapshot_query_with_options(
+                        &nodes,
+                        required_spaces,
+                        identity.is_some(),
+                        replay,
+                    )),
+            )
             .await?;
         let mut parents: HashMap<Hash, Vec<Hash>> = HashMap::new();
         let mut delegations = HashMap::new();
@@ -1240,10 +1534,23 @@ impl AuthGraphSnapshot {
         let mut renewal_candidates = Vec::new();
         let mut retired = HashMap::new();
         let mut modes = HashMap::new();
+        let mut lock_aliases = HashMap::new();
+        let mut present_spaces = HashSet::new();
+        let mut replayed = replay.map(|_| false);
         let mut edge_count = 0;
         for row in rows {
+            let kind: i32 = row.try_get("", "kind")?;
+            if kind == 9 {
+                replayed = Some(true);
+                continue;
+            }
+            if kind == 8 {
+                let id: crate::types::SpaceIdWrap = row.try_get("", "delegator")?;
+                present_spaces.insert(id.0);
+                continue;
+            }
             let node: Hash = row.try_get("", "node")?;
-            match row.try_get::<i32>("", "kind")? {
+            match kind {
                 0 => {
                     edge_count += 1;
                     if edge_count > MAX_CHAIN_TRAVERSAL_NODES * MAX_CHAIN_TRAVERSAL_NODES {
@@ -1308,6 +1615,9 @@ impl AuthGraphSnapshot {
                         (row.try_get("", "expiry")?, row.try_get("", "issued_at")?),
                     );
                 }
+                7 => {
+                    lock_aliases.insert(node, row.try_get("", "parent")?);
+                }
                 _ => return Err(DbErr::Type("unknown authorization graph row".into()).into()),
             }
         }
@@ -1332,15 +1642,63 @@ impl AuthGraphSnapshot {
 
         let renewal_effective_ends =
             effective_ends(&parents, &delegations, &revoked, renewal_candidates);
-        Ok(Self {
-            parents,
-            delegations,
-            abilities,
-            revoked,
-            renewal_effective_ends,
-            retired,
-            modes,
-        })
+        Ok((
+            Self {
+                parents,
+                delegations,
+                abilities,
+                revoked,
+                renewal_effective_ends,
+                retired,
+                modes,
+                checked_spaces,
+                present_spaces,
+            },
+            lock_aliases,
+            replayed,
+        ))
+    }
+
+    /// Returns the subset of `spaces` present in `space` if every requested
+    /// space was checked during this snapshot load, or `None` otherwise.
+    pub(crate) fn present_if_all_checked(
+        &self,
+        spaces: &[crate::types::SpaceIdWrap],
+    ) -> Option<HashSet<tinycloud_auth::resource::SpaceId>> {
+        if spaces
+            .iter()
+            .all(|space| self.checked_spaces.contains(&space.0))
+        {
+            Some(
+                spaces
+                    .iter()
+                    .filter(|space| self.present_spaces.contains(&space.0))
+                    .map(|space| space.0.clone())
+                    .collect(),
+            )
+        } else {
+            None
+        }
+    }
+
+    /// Returns `Some(true)` if all spaces were checked and present, `Some(false)`
+    /// if checked and at least one is missing, or `None` if not checked.
+    pub(crate) fn all_spaces_present(
+        &self,
+        spaces: &[tinycloud_auth::resource::SpaceId],
+    ) -> Option<bool> {
+        if spaces
+            .iter()
+            .all(|space| self.checked_spaces.contains(space))
+        {
+            Some(
+                spaces
+                    .iter()
+                    .all(|space| self.present_spaces.contains(space)),
+            )
+        } else {
+            None
+        }
     }
 
     /// TC-3810: side-table delegation mode for any delegation in the loaded
@@ -1928,6 +2286,43 @@ mod tests {
         assert_eq!(orphan.effective_expiry(&original), None);
     }
 
+    /// A lease and its stamps are keyed by the stored id of the original they
+    /// renew. When the original's canonical hash differs from its id (a high-S
+    /// ECDSA delegation), its renewal still extends it.
+    #[tokio::test]
+    async fn snapshot_renews_an_original_whose_canonical_differs_from_its_id() {
+        let (db, _) = counted_database().await;
+        let original = hash(b"snapshot-renewal-high-s-original");
+        let lease = hash(b"snapshot-renewal-high-s-lease");
+        let ancestor = hash(b"snapshot-renewal-high-s-ancestor");
+        let (stable_did, renewer_did, epoch) =
+            insert_snapshot_renewal(&db, original, lease, ancestor, 2_000, 2_250, 1_000, false)
+                .await;
+        db.execute(Statement::from_sql_and_values(
+            DbBackend::Sqlite,
+            "UPDATE delegation_cid_alias SET canonical = $1 WHERE id = $2",
+            [
+                Value::Bytes(Some(Box::new(Vec::<u8>::from(hash(
+                    b"snapshot-renewal-low-s-original",
+                ))))),
+                Value::Bytes(Some(Box::new(Vec::<u8>::from(original)))),
+            ],
+        ))
+        .await
+        .unwrap();
+        let snapshot = AuthGraphSnapshot::load_with_renewal_identity(
+            &db,
+            &[original],
+            &stable_did,
+            &renewer_did,
+            epoch,
+            2_150,
+        )
+        .await
+        .unwrap();
+        assert_eq!(snapshot.effective_expiry(&original), Some(2_200));
+    }
+
     #[tokio::test]
     async fn invocation_accepts_active_renewal_after_original_signed_expiry() {
         let (db, _) = counted_database().await;
@@ -2021,6 +2416,8 @@ mod tests {
                 renewal_effective_ends: HashMap::new(),
                 retired: HashMap::new(),
                 modes: HashMap::new(),
+                checked_spaces: HashSet::new(),
+                present_spaces: HashSet::new(),
             });
         }
         let delegations: HashMap<Hash, delegation::Model> = delegation::Entity::find()
@@ -2094,6 +2491,8 @@ mod tests {
             renewal_effective_ends: HashMap::new(),
             retired,
             modes,
+            checked_spaces: HashSet::new(),
+            present_spaces: HashSet::new(),
         })
     }
 
@@ -2755,6 +3154,61 @@ mod tests {
         let query = statement.lock().unwrap().take().unwrap();
         let rows = db.query_all(query).await.unwrap();
         assert_eq!(rows.len(), 1);
+    }
+
+    /// TC-4642: the lock keys, edges and modes a write needs for its chain
+    /// guards and mode check come out of the graph its route already loaded
+    /// exactly as the dedicated closure load returns them, aliases included.
+    #[tokio::test]
+    async fn preflight_closure_matches_the_lock_key_load() {
+        let (db, _) = counted_database().await;
+        assert_preflight_closure_matches(&db).await;
+        if let Some(fixture) =
+            crate::test_support::PostgresTestSchema::new("preflight_closure_matches").await
+        {
+            actor::ActiveModel {
+                id: Set("did:key:actor".to_owned()),
+            }
+            .insert(&fixture.conn)
+            .await
+            .unwrap();
+            assert_preflight_closure_matches(&fixture.conn).await;
+        }
+    }
+
+    async fn assert_preflight_closure_matches(db: &DatabaseConnection) {
+        let ids = insert_chain(db, "preflight-closure", 3).await;
+        // A mid-chain delegation stored under a second encoding: its lock
+        // identity is the canonical one.
+        let canonical = hash(b"preflight-closure-canonical");
+        insert_alias(db, ids[1], canonical).await;
+        delegation_mode::ActiveModel {
+            delegation_id: Set(ids[3]),
+            mode: Set("terminal".to_owned()),
+        }
+        .insert(db)
+        .await
+        .unwrap();
+
+        let roots = [ids[0]];
+        let expected = load_chain_lock_ids_and_modes(db, &roots).await.unwrap();
+        let graph = PreflightGraph::load(db, &roots, None, None).await.unwrap();
+        let actual = graph.closure_with_modes(&roots).unwrap().unwrap();
+        assert_eq!(actual.nodes, expected.nodes);
+        assert!(actual.nodes.contains(&canonical));
+        assert!(!actual.nodes.contains(&ids[1]));
+        assert_eq!(actual.edges, expected.edges);
+        for (id, mode) in &expected.modes {
+            assert_eq!(actual.modes.get(id), Some(mode));
+        }
+        // Unmarked delegations are derived, not left out.
+        assert!(ids.iter().all(|id| actual.modes.contains_key(id)));
+
+        // Roots are compared as a set, and a graph for other roots is not used.
+        assert!(graph.closure_with_modes(&[ids[0], ids[0]]).is_some());
+        assert!(graph.closure_with_modes(&[ids[1]]).is_none());
+        assert!(graph.snapshot_for(&[ids[1]]).is_none());
+        assert!(graph.snapshot_for(&roots).is_some());
     }
 
     #[tokio::test]

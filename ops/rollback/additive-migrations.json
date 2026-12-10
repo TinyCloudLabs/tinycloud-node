@@ -1,0 +1,15 @@
+{
+  "schema": 1,
+  "migrations": [
+    {
+      "name": "m20261204_000000_encryption_network_kem",
+      "sha256": "0304be91b84363750c210b482e35caa7ec7f65a96da28e5790da6fe0281d6fbb",
+      "reason": "Adds two NULLABLE blob columns to encryption_network; a node from before it never reads them, and up() is re-runnable (each column is added only when missing).",
+      "proof_test": "columns_are_nullable_rerunnable_and_down_refuses_while_a_seed_exists",
+      "requires_no_rows": {
+        "table": "encryption_network",
+        "column": "sealed_kem_seed"
+      }
+    }
+  ]
+}

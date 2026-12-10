@@ -6,6 +6,7 @@ from pathlib import Path
 import re
 import secrets
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -74,7 +75,7 @@ def enabled(condition, context):
 def step_enabled(name, context):
     block = SOURCE.split("      - name: " + name + "\n", 1)[1]
     prefix = block.split("        run:", 1)[0]
-    if not context["job.success"] and "always()" not in prefix:
+    if not context["job.success"] and "always()" not in prefix and "!cancelled()" not in prefix:
         return False
     if "        if: >-\n" in prefix:
         condition = prefix.split("        if: >-\n", 1)[1].split("\n        env:", 1)[0].strip()[3:-2]
@@ -85,6 +86,11 @@ def step_enabled(name, context):
     else:
         return context["job.success"]
     return enabled(condition, context)
+
+def step_id(name):
+    block = SOURCE.split("      - name: " + name + "\n", 1)[1].split("\n      - name:", 1)[0]
+    found = re.search(r"(?m)^        id: (\w+)$", block)
+    return found[1] if found else None
 
 def input_env_for_step(name, inputs):
     block = SOURCE.split("      - name: " + name + "\n", 1)[1].split("\n      - name:", 1)[0]
@@ -100,7 +106,7 @@ def input_env_for_step(name, inputs):
 
 
 CLI = r'''#!/usr/bin/env python3
-import json, os, sys
+import json, os, re, subprocess, sys
 from pathlib import Path
 args=sys.argv[1:]; name=Path(sys.argv[0]).name
 state=Path(os.environ['TEST_STATE'])
@@ -122,7 +128,10 @@ if name=='docker':
     else: raise SystemExit('Unexpected Docker boundary')
 elif name=='git':
     releases=json.loads(os.environ['TEST_RELEASES'])
-    if args==['rev-parse','HEAD']: print('f'*40)
+    if os.environ.get('TEST_GUARD_FIXTURE') and (args[0] in ('diff','ls-tree') or (args[0]=='show' and not args[1].endswith('Cargo.toml'))):
+        # Real git over a real fixture repository: the rollback migration guard reads actual diffs.
+        sys.exit(subprocess.run([os.environ['TEST_REAL_GIT'],'-C',os.environ['TEST_GUARD_FIXTURE'],*args]).returncode)
+    elif args==['rev-parse','HEAD']: print('f'*40)
     elif args[:2]==['merge-base','--is-ancestor'] and len(args)==4:
         order=json.loads(os.environ['TEST_ORDER'])
         ok=args[2] in order and args[3] in order and order.index(args[2])<=order.index(args[3])
@@ -140,11 +149,21 @@ elif name=='git':
         if not crates: sys.exit(128)
         print('[package]\nname = "tinycloud-node"\nversion = "'+crates[0]+'"')
     else: raise SystemExit('Unexpected git boundary')
+elif name=='psql':
+    sql=sys.stdin.read(); dsn=args[args.index('--dbname')+1]
+    assert dsn==os.environ['ROLLBACK_DATABASE_URL'] and os.environ['PGOPTIONS']=='-c default_transaction_read_only=on'
+    assert sql.startswith('BEGIN TRANSACTION READ ONLY;') and sql.rstrip().endswith('ROLLBACK;')
+    assert not re.search(r'\b(INSERT|UPDATE|DELETE|DROP|ALTER|CREATE|TRUNCATE|GRANT|COMMIT)\b', sql, re.I), 'psql boundary is read-only'
+    event('db-read')
+    if os.environ.get('TEST_DB_FAIL')=='true': print('connection to '+dsn+' failed', file=sys.stderr); sys.exit(2)
+    db=json.loads(os.environ['TEST_DB'])
+    for kind,migration in re.findall(r"SELECT '(precondition|registered)', '([a-z0-9_]+)', count", sql): print(kind+'|'+migration+'|'+str(db.get(kind,{}).get(migration,0)))
 elif name=='node':
     names=[line.split('=',1)[0] for line in Path('.phala-prod.env').read_text().splitlines()]
     assert 'BETTERSTACK_SOURCE_TOKEN' in names and 'QUOTA_BILLING_ADMIN_SECRET' not in names
     data=json.loads(state.read_text()); data['values']['env_names']=names; state.write_text(json.dumps(data))
     sealed=dict(row.split('=',1) for row in Path('.phala-prod.env').read_text().splitlines()); event('sealed-named-keys-v1='+sealed.get('NAMED_KEYS_V1','<absent>'))
+    data=json.loads(state.read_text()); data['values']['sealed_sql_identity_fence']=sealed.get('SQL_IDENTITY_FENCE','<absent>'); state.write_text(json.dumps(data))
     if args[-1]=='--check':
         event('whitelist-check')
         # What sync.mjs does when the CVM's allowed_envs names a variable the sealed file lacks.
@@ -219,6 +238,62 @@ class Connection:
 http.client.HTTPSConnection=Connection
 '''
 
+# Rollback across additive-only migrations (scripts/ci/rollback-migration-guard.py): real git over a
+# throwaway repository, a recording psql boundary, and a synthetic allowlist.
+GUARD_SCRIPT = ROOT / "scripts/ci/rollback-migration-guard.py"
+MIGRATIONS_DIR = "tinycloud-core/src/migrations"
+BASE_MIGRATION = "m20260101_000000_base"
+KEM_MIGRATION = "m20261204_000000_encryption_network_kem"
+OTHER_MIGRATION = "m20261205_000000_something_else"
+
+
+def migration_source(name):
+    return f"// {name}\n"
+
+
+def registry_source(names):
+    # Like the real mod.rs, a migration added after the base one carries a whole-line comment.
+    return ("".join(f"pub mod {name};\n" for name in names) + "pub struct Migrator;\nfn migrations() {\n    vec![\n"
+            + "".join(f"        Box::new({name}::Migration),\n" if name == BASE_MIGRATION else
+                      f"        // reversible, so listed early\n        Box::new({name}::Migration),\n" for name in names)
+            + "    ]\n}\n")
+
+
+def allowlist_json(names):
+    return json.dumps({"schema": 1, "migrations": [
+        {"name": name, "sha256": hashlib.sha256(migration_source(name).encode()).hexdigest(), "reason": "additive",
+         "proof_test": "a_test", "requires_no_rows": {"table": "encryption_network", "column": "sealed_kem_seed"}}
+        for name in names]}).encode()
+
+
+def build_guard_repo(directory, *, added=(KEM_MIGRATION,), listed=None, mutate=None):
+    """A target commit holding one migration and a running commit that adds `added`, then `mutate`s.
+
+    Returns (repo, target, running, allowlist bytes listing `listed`, default `added`)."""
+    repo = Path(directory) / "repo"
+    def git(*args):
+        done = subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false",
+                               "-C", str(repo), *args], check=True, capture_output=True, text=True)
+        return done.stdout.strip()
+    (repo / MIGRATIONS_DIR).mkdir(parents=True)
+    (repo / MIGRATIONS_DIR / f"{BASE_MIGRATION}.rs").write_text(migration_source(BASE_MIGRATION))
+    (repo / MIGRATIONS_DIR / "mod.rs").write_text(registry_source([BASE_MIGRATION]))
+    git("init", "-q")
+    git("add", "-A")
+    git("commit", "-q", "-m", "target")
+    target = git("rev-parse", "HEAD")
+    for name in added:
+        (repo / MIGRATIONS_DIR / f"{name}.rs").write_text(migration_source(name))
+    (repo / MIGRATIONS_DIR / "mod.rs").write_text(registry_source([BASE_MIGRATION, *added]))
+    allowlist = allowlist_json(added if listed is None else listed)
+    if mutate:
+        mutate(repo)
+    git("add", "-A")
+    git("commit", "-q", "-m", "running")
+    return repo, target, git("rev-parse", "HEAD"), allowlist
+
+
+
 
 class SafeResult(unittest.TextTestResult):
     def _exc_info_to_string(self, error, test):
@@ -231,7 +306,7 @@ class SafeResult(unittest.TextTestResult):
 class RecoveryTests(unittest.TestCase):
     def run_deploy(self, compose=CURRENT, changes=None, *, fail_at="", artifact_error="", authority="node-override",
                    missing_billing=False, missing_authorization=False, approved_privacy="", event="workflow_dispatch", stats_token=None,
-                   allowed_stats=False, migration_diff=False,
+                   allowed_stats=False, migration_diff=False, guard_fixture=None,
                    running_image="",  # test-ruling: TC-3765 scripts/ci/test-deploy-recovery.py additive running_image kwarg + new test only (2026-11-22)
                    ref="refs/heads/main", oci_label=None, oci_revision=None, build_digest="", releases=RELEASED, running=REVISION, order=None):
         inputs = {"deploy_phala": "true", "authorize_quota_values": "true", "image_version": "1.20.6",
@@ -246,7 +321,7 @@ class RecoveryTests(unittest.TestCase):
         CANARIES.append(canary)
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory); binaries = root / "bin"; binaries.mkdir()
-            for name in ("docker", "git", "node", "phala", "curl", "sleep"):
+            for name in ("docker", "git", "node", "phala", "curl", "sleep", "psql"):
                 binary = binaries / name; binary.write_text(CLI); binary.chmod(0o700)
             (root / "sitecustomize.py").write_text(HTTP)
             (root / "tinycloud-node-server").mkdir()
@@ -255,8 +330,10 @@ class RecoveryTests(unittest.TestCase):
             (root / "phala-env-sync").mkdir()
             (root / "scripts/ci").mkdir(parents=True)
             (root / "scripts/ci/reconcile-quota.py").write_bytes((ROOT / "scripts/ci/reconcile-quota.py").read_bytes())
+            (root / "scripts/ci/rollback-migration-guard.py").write_bytes((ROOT / "scripts/ci/rollback-migration-guard.py").read_bytes())
             (root / "ops/rollback").mkdir(parents=True)
-            for filename, content in (("pre-n0-compose.yaml", PRE_N0), ("pre-n0-stop-local-logs.yaml", STOP_LOGS)):
+            for filename, content in (("pre-n0-compose.yaml", PRE_N0), ("pre-n0-stop-local-logs.yaml", STOP_LOGS),
+                                      ("additive-migrations.json", (guard_fixture or {}).get("allowlist", (ROOT / "ops/rollback/additive-migrations.json").read_bytes()))):
                 (root / "ops/rollback" / filename).write_bytes(content)
             base_artifact = root / "ops/rollback/pre-n0-compose.yaml"
             if artifact_error == "drift": base_artifact.write_bytes(PRE_N0 + b"\n# drift\n")
@@ -295,7 +372,11 @@ class RecoveryTests(unittest.TestCase):
                         "QUOTA_BILLING_URL": BILLING_URL, "PHALA_ENV_TINYCLOUD_QUOTA_URL": BILLING_URL, "TEST_RELEASES": json.dumps(releases),
                         "TEST_GUARD_MESSAGE": GUARD_MESSAGE,
                         "TEST_ORDER": json.dumps(order or ORDER),
-                        "TEST_MIGRATION_DIFF": str(migration_diff).lower()})
+                        "TEST_MIGRATION_DIFF": str(migration_diff).lower(), "TEST_DB": json.dumps((guard_fixture or {}).get("db", {})),
+                        "TEST_DB_FAIL": str((guard_fixture or {}).get("db_fail", False)).lower(),
+                        "ROLLBACK_DATABASE_URL": "postgres://node:" + canary + "@db.invalid/prod",
+                        "TEST_REAL_GIT": shutil.which("git")})
+            if guard_fixture: env["TEST_GUARD_FIXTURE"] = str(guard_fixture["repo"])
             if running: env["RUNNING_REVISION"] = running
             if running_image: env["RUNNING_IMAGE"] = running_image
             if allowed_stats: env["TEST_ALLOWED_ENVS"] = "NODE_STATS_READ_TOKEN"
@@ -310,6 +391,7 @@ class RecoveryTests(unittest.TestCase):
                        **{"inputs." + key: (value == "true" if value in ("true", "false") else value) for key, value in inputs.items()}}
             logs = ""
             names = ["Validate image version against Cargo.toml", "Preflight quota authority", "Validate and pin deployment image",
+                     "Verify rollback database compatibility",
                      "Preflight sealed runtime configuration", "Prepare allowed_envs synchronization", "Deploy to Phala Cloud",
                      "Verify deployed version", "Verify deployed ingress health", "Restore storage quota overrides",
                      "Verify deployed Policy/v3 routes", "Report unverified storage overrides"]
@@ -319,21 +401,39 @@ class RecoveryTests(unittest.TestCase):
                 selected = dict(line.split("=", 1) for line in output.read_text().splitlines()) if output.exists() else {}
                 context.update({"steps.pin.outputs." + key: value for key, value in selected.items()})
                 context["steps.deploy.outputs.cvm_mutation_attempted"] = selected.get("cvm_mutation_attempted", "")
+                sid = step_id(name)
                 if not step_enabled(name, context):
-                    if name == "Restore storage quota overrides": context["steps.quotas.outcome"] = "skipped"
+                    if sid: context[f"steps.{sid}.outcome"] = "skipped"
                     continue
                 env.update({"EXPECTED": selected.get("version", inputs["image_version"]), "IMAGE_REVISION": selected.get("revision", REVISION)})
                 env.update(input_env_for_step(name, inputs))
                 result = subprocess.run(["bash", "--noprofile", "--norc", "-e", "-c", script], cwd=root, env=env, capture_output=True, text=True)
                 logs += result.stdout + result.stderr
-                if name == "Restore storage quota overrides": context["steps.quotas.outcome"] = "success" if result.returncode == 0 else "failure"
+                if sid: context[f"steps.{sid}.outcome"] = "success" if result.returncode == 0 else "failure"
                 if result.returncode != 0: context["job.success"] = False
             report = summary.read_text() if summary.exists() else ""
             self.assertNotIn(canary, logs + report, "Sealed canary leaked")
             self.assertFalse((root / ".phala-prod.env").exists(), "Sealed env was not cleaned")
             return {"success": context["job.success"], "events": json.loads(state.read_text())["events"],
                     "compose": compose_path.read_bytes(), "summary": report, "logs": logs,
-                    "env_names": json.loads(state.read_text())["values"].get("env_names", [])}
+                    "env_names": json.loads(state.read_text())["values"].get("env_names", []),
+                    "sealed_sql_identity_fence": json.loads(state.read_text())["values"].get("sealed_sql_identity_fence")}
+
+    def test_deploy_requires_explicit_sql_identity_fence(self):
+        # 2026-11-28: a deploy that omitted the fence got the old default (true) and fenced
+        # production SQL and writes. Without an explicit true/false nothing may run.
+        for value in ("unset", ""):
+            with self.subTest(value=value):
+                result = self.run_deploy(N0, {"sql_identity_fence": value})
+                self.assertFalse(result["success"])
+                self.assertEqual(result["events"], [])
+                self.assertIn("requires an explicit -f sql_identity_fence=false", result["logs"])
+        # An explicit choice reaches the sealed env unchanged.
+        for value in ("true", "false"):
+            with self.subTest(value=value):
+                result = self.run_deploy(N0, {"sql_identity_fence": value})
+                self.assertTrue(result["success"], result["logs"])
+                self.assertEqual(result["sealed_sql_identity_fence"], value)
 
     def test_recovery_current_pre_n0_and_reviewed_n0(self):
         for compose in (PRE_N0_TEMPLATE, PRE_N0, N0):
@@ -597,6 +697,58 @@ class RecoveryTests(unittest.TestCase):
         self.assertNotIn("cvm-deploy", migration_incompatible["events"])
         self.assertEqual(migration_incompatible["compose"], N0)
 
+    def additive_rollback(self, *, added=(KEM_MIGRATION,), listed=None, db=None, db_fail=False, mutate=None):
+        reason = "Incident: restore the last known-good node release"
+        with tempfile.TemporaryDirectory() as directory:
+            repo, target, running, allowlist = build_guard_repo(directory, added=added, listed=listed, mutate=mutate)
+            inputs = {"rollback_release": "true", "rollback_reason": reason, "image_version": "1.26.33",
+                      "deploy_image_digest": "sha256:" + "e" * 64, "rollback_image_version": "1.26.33",
+                      "rollback_image_revision": target}
+            return self.run_deploy(N0, inputs, running=running, releases={"1.26.33": (target, "1.26.33")}, order=[target, running],
+                                   guard_fixture={"repo": repo, "allowlist": allowlist, "db": db or {}, "db_fail": db_fail})
+
+    def test_rollback_across_an_allowlisted_additive_migration_checks_the_database_before_deploying(self):
+        accepted = self.additive_rollback()
+        self.assertTrue(accepted["success"], accepted["logs"])
+        self.assertIn(f"additive migrations {KEM_MIGRATION} are allowlisted", accepted["logs"])
+        self.assertIn("Authorized N0 release rollback", accepted["summary"])
+        self.assertLess(accepted["events"].index("db-read"), accepted["events"].index("cvm-deploy"))
+        # Identical migration sources behave as before: no database access.
+        identical = self.additive_rollback(added=(), mutate=lambda repo: (repo / "unrelated.txt").write_text("x"))
+        self.assertTrue(identical["success"], identical["logs"])
+        self.assertNotIn("db-read", identical["events"])
+
+    def test_rollback_refuses_before_any_database_read_unless_the_migration_diff_is_additive_and_allowlisted(self):
+        def modify(repo):
+            (repo / MIGRATIONS_DIR / f"{BASE_MIGRATION}.rs").write_text("// edited\n")
+        def delete(repo):
+            (repo / MIGRATIONS_DIR / f"{BASE_MIGRATION}.rs").unlink()
+        def stray(repo):
+            (repo / MIGRATIONS_DIR / "notes.txt").write_text("x")
+        for label, kwargs, message in (("not on the allowlist", {"listed": ()}, "not on the additive-migration allowlist"),
+                                       ("modified existing migration", {"mutate": modify}, "not an addition"),
+                                       ("deleted migration", {"mutate": delete}, "not an addition"),
+                                       ("extra file in the migrations tree", {"mutate": stray}, "not an addition")):
+            with self.subTest(label):
+                refused = self.additive_rollback(**kwargs)
+                self.assertFalse(refused["success"], refused["logs"])
+                self.assertIn("migration sources differ from the running image; database compatibility is not established", refused["logs"])
+                self.assertIn(message, refused["logs"])
+                self.assertNotIn("db-read", refused["events"])
+                self.assertNotIn("cvm-deploy", refused["events"])
+
+    def test_rollback_refuses_before_deploying_when_the_database_check_fails(self):
+        for label, kwargs, message in (
+                ("precondition fails", {"db": {"precondition": {KEM_MIGRATION: 3}}}, "does not hold"),
+                ("row still registered", {"db": {"registered": {KEM_MIGRATION: 1}}}, "still lists"),
+                ("query fails", {"db_fail": True}, "query failed")):
+            with self.subTest(label):
+                refused = self.additive_rollback(**kwargs)
+                self.assertFalse(refused["success"], refused["logs"])
+                self.assertIn(message, refused["logs"])
+                self.assertIn("db-read", refused["events"])
+                self.assertNotIn("cvm-deploy", refused["events"])
+
     def test_same_image_recovery_refuses_an_older_image_than_running(self):
         for compose in (PRE_N0_TEMPLATE, N0):
             with self.subTest(n0=compose == N0):
@@ -796,6 +948,33 @@ class RecoveryTests(unittest.TestCase):
         self.assertEqual(result["events"].count("quota-put"), 2)
         self.assertNotIn("OVERRIDES UNVERIFIED", result["summary"])
 
+    def test_quota_failure_does_not_skip_the_post_deploy_gates(self):
+        # TC-4534: a failed quota verification must not skip the read-only gates (and so the signing
+        # steps after them); the job still ends red and says the overrides are unverified.
+        result = self.run_deploy(N0, {"rollback_pre_n0": "true", "rollback_privacy_mode": "keep-json-file"},
+                                 fail_at="quota", approved_privacy="keep-json-file")
+        self.assertFalse(result["success"])
+        self.assertIn("policy-probe", result["events"])
+        self.assertIn("OVERRIDES UNVERIFIED", result["summary"])
+
+    def test_provenance_runs_only_after_a_verified_deploy(self):
+        def condition(name):
+            found = re.search(r"      - name: " + re.escape(name) + r"\n(?:        id: \w+\n)?        if: \$\{\{ (.*) \}\}\n", SOURCE)
+            return found[1]
+        gates = ("deploy", "version_check", "ingress_check", "policy_routes", "identity_root", "named_keys")
+        verified = {f"steps.{gate}.outcome": "success" for gate in gates}
+        capture = condition("Capture the deployed app-compose.json")
+        self.assertTrue(enabled(capture, {**verified, "steps.quotas.outcome": "failure"}))
+        self.assertTrue(enabled(capture, {**verified, "steps.named_keys.outcome": "skipped", "inputs.rollback_pre_n0": True}))
+        for gate in gates:
+            for outcome in ("failure", "skipped"):
+                with self.subTest(gate=gate, outcome=outcome):
+                    self.assertFalse(enabled(capture, {**verified, f"steps.{gate}.outcome": outcome}))
+        for name in ("Sign provenance for the deployed app-compose.json", "Keep the deployed app-compose.json"):
+            self.assertTrue(enabled(condition(name), {"steps.compose.outcome": "success", "steps.quotas.outcome": "failure"}))
+            for outcome in ("failure", "skipped"):
+                self.assertFalse(enabled(condition(name), {"steps.compose.outcome": outcome}))
+
     # TC-3881: post-deploy read-only verification retries one transient read; mutations are never retried.
     READ_STUB = textwrap.dedent(r"""\
         #!/usr/bin/env bash
@@ -900,6 +1079,8 @@ class RecoveryTests(unittest.TestCase):
                 self.assertEqual(tokens[:6], ["gh", "workflow", "run", "docker.yml", "-R", "TinyCloudLabs/tinycloud-node"])
                 self.assertEqual(tokens[tokens.index("--ref") + 1], "main")
                 inputs = dict(tokens[index + 1].split("=", 1) for index, value in enumerate(tokens) if value == "-f")
+                # Copy-paste commands must state the fence; run_deploy's default must not paper over an omission.
+                self.assertEqual(inputs.get("sql_identity_fence"), "false", f"{heading}: production commands state -f sql_identity_fence=false")
                 mode = inputs.get("rollback_privacy_mode", "")
                 rollback_args = {}
                 if heading == "### Audited rollback to a prior N0 release":
@@ -916,6 +1097,177 @@ class RecoveryTests(unittest.TestCase):
                                          approved_privacy=mode, **rollback_args)
                 self.assertFalse(denied["success"])
                 self.assertEqual(denied["events"], [])
+
+
+class RollbackMigrationGuardTests(unittest.TestCase):
+    """scripts/ci/rollback-migration-guard.py against real git history and a recording psql."""
+
+    def guard(self, built, *, database=True, db=None, db_fail=False, dsn=True, allowlist=None, drop_allowlist=False):
+        repo, target, running, listed = built
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory); binaries = root / "bin"; binaries.mkdir()
+            psql = binaries / "psql"; psql.write_text(CLI); psql.chmod(0o700)
+            state = root / "state"; state.write_text(json.dumps({"events": [], "values": {}}))
+            canary = secrets.token_urlsafe(32)
+            CANARIES.append(canary)
+            env = {"PATH": str(binaries) + ":" + str(Path(sys.executable).parent) + ":/usr/bin:/bin", "HOME": directory,
+                   "TEST_STATE": str(state), "TEST_DB": json.dumps(db or {}), "TEST_DB_FAIL": str(db_fail).lower()}
+            if dsn:
+                env["ROLLBACK_DATABASE_URL"] = "postgres://node:" + canary + "@db.invalid/prod"
+            allow = root / "allowlist.json"
+            if not drop_allowlist:
+                allow.write_bytes(listed if allowlist is None else allowlist)
+            result = subprocess.run([sys.executable, str(GUARD_SCRIPT), *(["--database"] if database else []),
+                                     target, running, "--allowlist", str(allow)],
+                                    cwd=repo, env=env, capture_output=True, text=True)
+            events = json.loads(state.read_text())["events"]
+        self.assertNotIn(canary, result.stdout + result.stderr, "database URL leaked")
+        return result, events
+
+    def assertRefused(self, built, message, *, reads_database=False, **kwargs):
+        result, events = self.guard(built, **kwargs)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn(message, result.stdout)
+        self.assertEqual("db-read" in events, reads_database)
+
+    def test_additive_allowlisted_migration_is_accepted_after_its_database_checks(self):
+        with tempfile.TemporaryDirectory() as directory:
+            result, events = self.guard(build_guard_repo(directory))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(events, ["db-read"])
+        # Without --database only the source half runs (the workflow's pin step).
+        with tempfile.TemporaryDirectory() as directory:
+            result, events = self.guard(build_guard_repo(directory), database=False, dsn=False)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(events, [])
+
+    def test_identical_migration_sources_are_accepted_without_a_database(self):
+        with tempfile.TemporaryDirectory() as directory:
+            built = build_guard_repo(directory, added=(), mutate=lambda repo: (repo / "unrelated.txt").write_text("x"))
+            result, events = self.guard(built, dsn=False, drop_allowlist=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(events, [])
+
+    def test_added_migration_not_on_the_allowlist_is_refused(self):
+        with tempfile.TemporaryDirectory() as directory:
+            self.assertRefused(build_guard_repo(directory, listed=()), "not on the additive-migration allowlist")
+        with tempfile.TemporaryDirectory() as directory:
+            # One listed, one not: the whole rollback is refused.
+            built = build_guard_repo(directory, added=(KEM_MIGRATION, OTHER_MIGRATION), listed=(KEM_MIGRATION,))
+            self.assertRefused(built, f"migration {OTHER_MIGRATION} is not on the additive-migration allowlist")
+
+    def test_modified_deleted_and_stray_files_are_refused_even_next_to_an_allowlisted_addition(self):
+        def modify(repo):
+            (repo / MIGRATIONS_DIR / f"{BASE_MIGRATION}.rs").write_text("// edited\n")
+        def delete(repo):
+            (repo / MIGRATIONS_DIR / f"{BASE_MIGRATION}.rs").unlink()
+        def rename(repo):
+            (repo / MIGRATIONS_DIR / f"{BASE_MIGRATION}.rs").rename(repo / MIGRATIONS_DIR / "m20260102_000000_renamed.rs")
+        def stray(repo):
+            (repo / MIGRATIONS_DIR / "notes.txt").write_text("x")
+        def nested(repo):
+            (repo / MIGRATIONS_DIR / "sub").mkdir()
+            (repo / MIGRATIONS_DIR / "sub" / f"{OTHER_MIGRATION}.rs").write_text("x")
+        for label, mutate in (("modified", modify), ("deleted", delete), ("renamed", rename), ("stray file", stray), ("nested", nested)):
+            with self.subTest(label), tempfile.TemporaryDirectory() as directory:
+                self.assertRefused(build_guard_repo(directory, mutate=mutate), "not an addition")
+
+    def test_allowlisted_migration_edited_after_review_is_refused(self):
+        def edit(repo):
+            (repo / MIGRATIONS_DIR / f"{KEM_MIGRATION}.rs").write_text("// not the reviewed content\n")
+        with tempfile.TemporaryDirectory() as directory:
+            self.assertRefused(build_guard_repo(directory, mutate=edit), "differs from the reviewed allowlisted content")
+
+    def test_registry_changes_beyond_registering_the_migration_are_refused(self):
+        for label, extra in (("extra registration", "pub mod m20270101_000000_unlisted;\n"),
+                             ("unrelated code", "pub fn backdoor() {}\n")):
+            def mutate(repo, extra=extra):
+                registry = repo / MIGRATIONS_DIR / "mod.rs"
+                registry.write_text(registry.read_text() + extra)
+            with self.subTest(label), tempfile.TemporaryDirectory() as directory:
+                self.assertRefused(build_guard_repo(directory, mutate=mutate), "registry changes more than registering")
+        def unregister(repo):
+            (repo / MIGRATIONS_DIR / "mod.rs").write_text(registry_source([BASE_MIGRATION]))
+        with self.subTest("added file never registered"), tempfile.TemporaryDirectory() as directory:
+            self.assertRefused(build_guard_repo(directory, mutate=unregister), "registry changes more than registering")
+
+    @staticmethod
+    def edit_registry(edit):
+        def mutate(repo):
+            registry = repo / MIGRATIONS_DIR / "mod.rs"
+            registry.write_bytes(edit(registry.read_bytes()))
+        return mutate
+
+    def test_registry_removals_rewrites_and_code_with_trailing_comments_are_refused(self):
+        box = f"Box::new({KEM_MIGRATION}::Migration),".encode()
+        for label, edit in (
+                ("removed existing line", lambda raw: raw.replace(b"pub struct Migrator;\n", b"")),
+                ("rewritten existing line", lambda raw: raw.replace(b"pub struct Migrator;", b"pub struct Migrator2;")),
+                ("extra code with a trailing comment", lambda raw: raw.replace(b"    ]\n", b"        Box::new(evil::Migration), // note\n    ]\n")),
+                ("registration with a trailing comment", lambda raw: raw.replace(box, box + b" // note"))):
+            with self.subTest(label), tempfile.TemporaryDirectory() as directory:
+                self.assertRefused(build_guard_repo(directory, mutate=self.edit_registry(edit)), "registry changes more than registering")
+
+    def test_characters_rustc_treats_as_whitespace_inside_one_line_cannot_hide_code(self):
+        # str.splitlines() would split at these and skip the fragment; rustc compiles it as one line.
+        box = f"Box::new({KEM_MIGRATION}::Migration),".encode()
+        for label, char in (("vertical tab", b"\x0b"), ("form feed", b"\x0c"), ("carriage return", b"\r"),
+                            ("next line U+0085", "\u0085".encode()), ("line separator U+2028", "\u2028".encode()),
+                            ("plain non-ASCII", "é".encode()), ("file separator", b"\x1c"), ("delete", b"\x7f")):
+            edit = lambda raw, char=char: raw.replace(box, box + char + b"Box::new(evil::Migration),")
+            with self.subTest(label), tempfile.TemporaryDirectory() as directory:
+                self.assertRefused(build_guard_repo(directory, mutate=self.edit_registry(edit)), "control or non-ASCII")
+
+    def test_allowlisted_migration_whose_precondition_fails_is_refused(self):
+        with tempfile.TemporaryDirectory() as directory:
+            self.assertRefused(build_guard_repo(directory), "does not hold",
+                               db={"precondition": {KEM_MIGRATION: 2}}, reads_database=True)
+
+    def test_allowlisted_migration_still_registered_is_refused(self):
+        with tempfile.TemporaryDirectory() as directory:
+            self.assertRefused(build_guard_repo(directory), "seaql_migrations still lists",
+                               db={"registered": {KEM_MIGRATION: 1}}, reads_database=True)
+
+    def test_database_unavailable_or_failing_is_refused_without_leaking_the_url(self):
+        with tempfile.TemporaryDirectory() as directory:
+            self.assertRefused(build_guard_repo(directory), "database access is unavailable", dsn=False)
+        with tempfile.TemporaryDirectory() as directory:
+            self.assertRefused(build_guard_repo(directory), "query failed", db_fail=True, reads_database=True)
+
+    def test_missing_or_malformed_allowlist_is_refused(self):
+        good = json.loads(allowlist_json((KEM_MIGRATION,)))
+        entry = good["migrations"][0]
+        for label, content in (("not json", b"{"), ("wrong schema", json.dumps({**good, "schema": 2}).encode()),
+                               ("extra key", json.dumps({**good, "extra": 1}).encode()),
+                               ("extra entry key", json.dumps({**good, "migrations": [{**entry, "extra": 1}]}).encode()),
+                               ("bad sql identifier", json.dumps({**good, "migrations": [{**entry, "requires_no_rows": {
+                                   "table": "encryption_network; DROP TABLE x", "column": "c"}}]}).encode()),
+                               ("duplicate name", json.dumps({**good, "migrations": [entry, entry]}).encode()),
+                               ("bad name", json.dumps({**good, "migrations": [{**entry, "name": "x' OR '1'='1"}]}).encode())):
+            with self.subTest(label), tempfile.TemporaryDirectory() as directory:
+                self.assertRefused(build_guard_repo(directory), "allowlist", allowlist=content)
+        with self.subTest("missing file"), tempfile.TemporaryDirectory() as directory:
+            self.assertRefused(build_guard_repo(directory), "allowlist is missing", drop_allowlist=True)
+
+    def test_unknown_or_malformed_revisions_are_refused(self):
+        with tempfile.TemporaryDirectory() as directory:
+            repo, target, running, listed = build_guard_repo(directory)
+            self.assertRefused((repo, "HEAD~1", running, listed), "full commit hashes")
+            self.assertRefused((repo, target, "d" * 40, listed), "git could not compare")
+
+    def test_the_committed_allowlist_matches_the_migration_sources_it_vouches_for(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("rollback_migration_guard", GUARD_SCRIPT)
+        guard = importlib.util.module_from_spec(spec); spec.loader.exec_module(guard)
+        entries = guard.load_allowlist(ROOT / "ops/rollback/additive-migrations.json")
+        self.assertIn(KEM_MIGRATION, entries)
+        registry = (ROOT / MIGRATIONS_DIR / "mod.rs").read_text()
+        for name, entry in entries.items():
+            source = (ROOT / MIGRATIONS_DIR / f"{name}.rs").read_bytes()
+            self.assertEqual(hashlib.sha256(source).hexdigest(), entry["sha256"],
+                             f"{name} changed: re-review it and update ops/rollback/additive-migrations.json")
+            self.assertIn(f"fn {entry['proof_test']}(", source.decode(), f"{name}: proof test is missing")
+            self.assertIn(f"Box::new({name}::Migration),", registry)
 
 
 if __name__ == "__main__":

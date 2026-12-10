@@ -2,10 +2,14 @@
 """TC-4194 P1: the cloudflared connector's sealed credential and compose shape.
 
 Runs the real "Deploy to Phala Cloud" workflow Bash through the offline harness of
-test-deploy-recovery.py (no network, no Docker), adding only the new optional secret.
+test-deploy-recovery.py (no network, no Docker daemon), adding only the new optional
+secret. The TC-4466 restart policy is read from `docker compose config`, which needs
+the compose CLI but no daemon.
 """
 import importlib.util
 import copy
+import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -41,6 +45,17 @@ def deploy(value):
     return result
 
 
+def rendered_connector(token, compose_path=ROOT / "docker-compose.dstack-postgres.yaml"):
+    """The connector as `docker compose config` interpolates it; token None leaves the variable unset."""
+    required = sorted(set(re.findall(r"\$\{([A-Z0-9_]+):\?", Path(compose_path).read_text())))
+    env = {"PATH": os.environ["PATH"], "HOME": os.environ.get("HOME", "/tmp"), **{name: "placeholder" for name in required}}
+    if token is not None:
+        env["CLOUDFLARE_TUNNEL_TOKEN"] = token
+    result = subprocess.run(["docker", "compose", "--env-file", os.devnull, "-f", str(compose_path), "config", "--format", "json"],
+                            env=env, capture_output=True, text=True, check=True)
+    return json.loads(result.stdout)["services"]["cloudflared"]
+
+
 def network_violations(compose):
     """Defence-in-depth network scope (it does not bound remote-managed ingress rules aimed at the host gateway
     or the internet): the connector must be on exactly one network, cf-edge (never `default`, never `logship`,
@@ -69,6 +84,20 @@ class CloudflaredConnectorTests(unittest.TestCase):
                 result = deploy(value)
                 self.assertTrue(result["success"], "A deploy without the tunnel must still work")
                 self.assertNotIn("CLOUDFLARE_TUNNEL_TOKEN", result["env_names"])
+
+    def test_empty_or_unset_token_stays_down_and_set_token_keeps_restarting(self):
+        # TC-4466: without a credential `tunnel run` exits 255 (cloudflared usage error). `unless-stopped`
+        # restarted it about once a minute in production; the policy must render Docker's default `no`.
+        command = ["tunnel", "--no-autoupdate", "--metrics", "127.0.0.1:20241", "run"]
+        for value in (None, ""):
+            with self.subTest(value=value):
+                connector = rendered_connector(value)
+                self.assertIn(connector.get("restart"), (None, "", "no"), "an empty tunnel token must not restart")
+                self.assertEqual(connector["environment"]["TUNNEL_TOKEN"], "")
+                self.assertEqual(connector["command"], command)
+        connector = rendered_connector(TOKEN)
+        self.assertEqual(connector["restart"], "unless-stopped", "a set tunnel token keeps restarting the connector")
+        self.assertEqual(connector["command"], command)
 
     def test_set_secret_is_sealed_once_and_never_logged(self):
         result = deploy(TOKEN)

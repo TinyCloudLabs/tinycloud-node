@@ -175,7 +175,7 @@ fn free_port() -> Result<u16> {
 }
 
 fn child_command(root: &FsPath, port: u16, metrics_port: u16) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_tinycloud"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_tinycloud-node"));
     command
         .env_clear()
         .current_dir(root)

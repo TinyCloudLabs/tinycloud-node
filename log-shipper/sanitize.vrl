@@ -59,6 +59,40 @@ if label == "tinycloud-node" {
       }
     }
   }
+  # TC-4519: a cold SQL database load whose artifact read, or a write's durable artifact save, ran past the
+  # node's slow threshold ships one data-free warn event with its duration. Exactly the target's message, the
+  # constant `event`, `elapsed_ms` and `suppressed` (the withheld count), both bounded integers; the save line
+  # also carries `bytes` (a bounded integer, the uploaded size rounded up to a KiB) and `save_mode` (`wal` or
+  # `full`). Anything else leaves slow_load null and the line falls to the generic path below.
+  slow_load = null
+  slow_code = null
+  if level == "warn" {
+    if length(f) == 4 && target == "tinycloud::hydration" && msg == "database hydration artifact read exceeded the slow-load threshold" && f.event == "hydration_slow_load" {
+      slow_code = "hydration_slow_load"
+    } else if length(f) == 6 && target == "tinycloud::artifact_save" && msg == "database artifact save exceeded the slow-save threshold" && f.event == "artifact_save_slow" {
+      slow_code = "artifact_save_slow"
+    }
+  }
+  if is_string(slow_code) {
+    sl_elapsed = f.elapsed_ms
+    sl_suppressed = f.suppressed
+    if is_integer(sl_elapsed) && is_integer(sl_suppressed) {
+      sl_elapsed = int!(sl_elapsed)
+      sl_suppressed = int!(sl_suppressed)
+      if sl_elapsed >= 0 && sl_elapsed <= 9007199254740991 && sl_suppressed >= 0 && sl_suppressed <= 100000 {
+        slow_load = {"event": "node_warning", "svc": "api", "level": "warn", "event_code": slow_code, "elapsed_ms": sl_elapsed, "suppressed": sl_suppressed}
+        if slow_code == "artifact_save_slow" {
+          sl_bytes = f.bytes
+          sl_mode = f.save_mode
+          if is_integer(sl_bytes) && (sl_mode == "wal" || sl_mode == "full") && int!(sl_bytes) >= 0 && int!(sl_bytes) <= 9007199254740991 {
+            slow_load = merge(slow_load, {"bytes": int!(sl_bytes), "save_mode": sl_mode})
+          } else {
+            slow_load = null
+          }
+        }
+      }
+    }
+  }
   # TC-3973: ship the boot summary with exactly the seven bounded counters.
   backfill = null
   if target == "tinycloud_core::models::delegation_mode" && level == "info" && length(f) == 8 {
@@ -73,6 +107,67 @@ if label == "tinycloud-node" {
       }
       if length(counters) == 7 {
         backfill = merge(counters, {"event": "delegation_mode_boot_reindex", "svc": "api", "level": "info", "event_code": backfill_code})
+      }
+    }
+  }
+  # TC-4177: the deletion ledger's one line per start (target `tinycloud`, info) ships as an individual event. Either the
+  # message plus exactly `event`, `ledger_file` (a declared state), five bounded integer counts, `newest_deleted_at`
+  # (`none` or an RFC 3339 instant: digits, `T`, `:`, `.`, `Z`, `+`, `-` only) and the node's boolean `torn_tail`
+  # (TC-4497: the node always emits it; it is checked and not shipped), or the failure message plus `event`, an
+  # `error_kind` from the ledger's fixed kinds and the node's `ledger_file` (`missing` or `unread`; checked, not
+  # shipped). The message is never copied. Anything else leaves ledger_start null and the info line is dropped below.
+  ledger_start = null
+  if target == __LEDGER_START_TARGET__ && level == "info" && (string(f.event) ?? "") == __LEDGER_START_EVENT__ {
+    if msg == __LEDGER_START_MESSAGE__ && (length(f) == 9 || (length(f) == 10 && is_boolean(f.torn_tail))) {
+      ls_file = string(f.ledger_file) ?? ""
+      ls_newest = string(f.newest_deleted_at) ?? ""
+      if includes(__LEDGER_START_FILES__, ls_file) && match(ls_newest, r'^(none|\d{4}-\d{2}-\d{2}[Tt]\d{2}:\d{2}:\d{2}(\.\d{1,9})?([Zz]|[+-]\d{2}:\d{2}))$') {
+        ls_counts = {}
+        for_each(__LEDGER_START_COUNTERS__) -> |_index, field| {
+          value = int(get(f, [field]) ?? null) ?? -1
+          if value >= 0 && value <= 9007199254740991 {
+            ls_counts = set!(ls_counts, [field], value)
+          }
+        }
+        if length(ls_counts) == 5 {
+          ledger_start = merge(ls_counts, {"event": __LEDGER_START_EVENT__, "svc": "api", "level": "info", "ledger_file": ls_file, "newest_deleted_at": ls_newest})
+        }
+      }
+    } else if msg == __LEDGER_START_FAILED_MESSAGE__ && (length(f) == 3 || (length(f) == 4 && includes(["missing", "unread"], string(f.ledger_file) ?? ""))) {
+      ls_kind = string(f.error_kind) ?? ""
+      if includes(__LEDGER_ERROR_KINDS__, ls_kind) {
+        ledger_start = {"event": __LEDGER_START_EVENT__, "svc": "api", "level": "info", "error_kind": ls_kind}
+      }
+    }
+  }
+  # TC-4464: the node's once-a-minute health lines (target `tinycloud::node_health`, info) ship as individual events:
+  # `node health` with exactly the message plus the declared integer counters, `node job health` with exactly the
+  # message, a declared `job` and its integer counters. Each counter is a bounded non-negative integer. The message is
+  # never copied. Anything else leaves health null and the info line is dropped below.
+  health = null
+  if target == __NODE_HEALTH_TARGET__ && level == "info" {
+    h_counters = []
+    h_base = null
+    if msg == __NODE_HEALTH_MESSAGE__ && length(f) == length(__NODE_HEALTH_COUNTERS__) + 1 {
+      h_counters = __NODE_HEALTH_COUNTERS__
+      h_base = {"event": __NODE_HEALTH_EVENT__, "svc": "api", "level": "info"}
+    } else if msg == __NODE_HOST_MESSAGE__ && length(f) == length(__NODE_HOST_COUNTERS__) + 1 {
+      h_counters = __NODE_HOST_COUNTERS__
+      h_base = {"event": __NODE_HOST_EVENT__, "svc": "api", "level": "info"}
+    } else if msg == __NODE_JOB_MESSAGE__ && length(f) == length(__NODE_JOB_COUNTERS__) + 2 && includes(__NODE_JOBS__, string(f.job) ?? "") {
+      h_counters = __NODE_JOB_COUNTERS__
+      h_base = {"event": __NODE_JOB_EVENT__, "svc": "api", "level": "info", "job": string!(f.job)}
+    }
+    if is_object(h_base) {
+      h_values = {}
+      for_each(h_counters) -> |_index, field| {
+        value = int(get(f, [field]) ?? null) ?? -1
+        if value >= 0 && value <= 9007199254740991 {
+          h_values = set!(h_values, [field], value)
+        }
+      }
+      if length(h_values) == length(h_counters) {
+        health = merge(h_values, object!(h_base))
       }
     }
   }
@@ -120,10 +215,11 @@ if label == "tinycloud-node" {
       error_code = string(f.error_code) ?? ""
       if includes(__ERROR_CODES__, error_code) { out.error_code = error_code }
     }
-    # TC-3739: per-request DB accounting, on status below 400 only (4xx/5xx are the capped classes; DB-caused 5xx
-    # already carry elapsed_ms on db_failure_5xx). Copied only as plain numbers inside the canonical bounds; anything
-    # else is dropped (the event still ships). They are driver wall times and an attempt count, never identifiers.
-    if status < 400 {
+    # TC-3739/TC-4308: per-request DB accounting, on status below 400 and on 500 and above (4xx is the only band without
+    # it). On a 5xx the pool wait and query time include a cut or failed acquisition/execution (the node's timers
+    # accumulate on drop). Copied only as plain numbers inside the canonical bounds; anything else is dropped (the
+    # event still ships). They are driver wall times and an attempt count, never identifiers.
+    if status < 400 || status >= 500 {
       pool_wait = f.pool_wait_ms
       if is_float(pool_wait) || is_integer(pool_wait) {
         pool_wait = to_float!(pool_wait)
@@ -140,12 +236,44 @@ if label == "tinycloud-node" {
         if query_count >= 0 && query_count <= 9007199254740991 { out.query_count = query_count }
       }
     }
+    # TC-4519: where a slow request's time went beyond the pool and query totals, on status below 400 only (the capped
+    # 5xx class has no byte headroom for it). The wait on in-process locks, the wait in a SQL database's operation-lock or
+    # hydration queue, and the slowest single statement (its time,
+    # and a closed verb and table label the node picked from fixed lists; never SQL text). Plain bounded numbers or
+    # exact members of the declared sets; anything else is dropped (the event still ships).
+    if status < 400 {
+      lock_wait = f.lock_wait_ms
+      if is_float(lock_wait) || is_integer(lock_wait) {
+        lock_wait = to_float!(lock_wait)
+        if lock_wait >= 0.0 && lock_wait <= 86400000.0 { out.lock_wait_ms = lock_wait }
+      }
+      sql_queue = f.sql_queue_ms
+      if is_float(sql_queue) || is_integer(sql_queue) {
+        sql_queue = to_float!(sql_queue)
+        if sql_queue >= 0.0 && sql_queue <= 86400000.0 { out.sql_queue_ms = sql_queue }
+      }
+      slowest_ms = f.slowest_stmt_ms
+      if is_float(slowest_ms) || is_integer(slowest_ms) {
+        slowest_ms = to_float!(slowest_ms)
+        if slowest_ms >= 0.0 && slowest_ms <= 86400000.0 { out.slowest_stmt_ms = slowest_ms }
+      }
+      stmt_op = string(f.slowest_stmt_op) ?? ""
+      if includes(__STMT_OPS__, stmt_op) { out.slowest_stmt_op = stmt_op }
+      stmt_table = string(f.slowest_stmt_table) ?? ""
+      if includes(__STMT_TABLES__, stmt_table) { out.slowest_stmt_table = stmt_table }
+    }
   } else if is_object(db_event) {
     out = db_event
   } else if is_object(headroom) {
     out = headroom
+  } else if is_object(slow_load) {
+    out = slow_load
   } else if is_object(backfill) {
     out = backfill
+  } else if is_object(ledger_start) {
+    out = ledger_start
+  } else if is_object(health) {
+    out = health
   } else if is_object(ledger) {
     out = ledger
   } else {

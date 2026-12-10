@@ -52,7 +52,7 @@ use super::protocol::{
 };
 use super::types::{
     KeyBackendKind, NetworkDescriptor, NetworkMemberDescriptor, NetworkState, Threshold,
-    ALG_X25519_AES256GCM, ALG_X25519_HKDF_AES256GCM,
+    ALG_X25519_AES256GCM, ALG_X25519_HKDF_AES256GCM, ALG_X25519_MLKEM768_HKDF_AES256GCM,
 };
 
 const DEFAULT_INVOCATION_TTL_SECONDS: i64 = 300;
@@ -155,11 +155,17 @@ fn check_alg_and_version(
     body: &DecryptRequestBody,
     facts: &DecryptFacts,
 ) -> Result<(), EncryptionServiceError> {
+    // v3 (hybrid) is accepted only for the network key of a network that
+    // has an ML-KEM half. Named keys have none.
+    let v3_allowed =
+        matches!(target, DecryptTarget::Root(_)) && descriptor.public_kem_key.is_some();
+    let alg_allowed = match body.alg.as_str() {
+        ALG_X25519_AES256GCM | ALG_X25519_HKDF_AES256GCM => true,
+        ALG_X25519_MLKEM768_HKDF_AES256GCM => v3_allowed,
+        _ => false,
+    };
     if descriptor.alg != ALG_X25519_AES256GCM
-        || !matches!(
-            body.alg.as_str(),
-            ALG_X25519_AES256GCM | ALG_X25519_HKDF_AES256GCM
-        )
+        || !alg_allowed
         || body.alg != facts.alg
         || body.key_version <= 0
         || body.key_version != facts.key_version
@@ -279,6 +285,7 @@ pub struct EncryptionService {
     invocation_ttl_seconds: i64,
     key_wrap_version: KeyWrapVersion,
     key_wrap_require_v2: bool,
+    network_kem: bool,
     pub(super) sqlite_writer_lock: Option<Arc<tokio::sync::Mutex<()>>>,
     pub(super) key_cap_per_network: u64,
     pub(super) deletion_ledger: Option<Arc<DeletionLedger>>,
@@ -326,6 +333,7 @@ impl EncryptionService {
             invocation_ttl_seconds: DEFAULT_INVOCATION_TTL_SECONDS,
             key_wrap_version: KeyWrapVersion::V1,
             key_wrap_require_v2: false,
+            network_kem: false,
             sqlite_writer_lock: None,
             key_cap_per_network: DEFAULT_KEY_CAP_PER_NETWORK,
             deletion_ledger: None,
@@ -352,6 +360,7 @@ impl EncryptionService {
             invocation_ttl_seconds: DEFAULT_INVOCATION_TTL_SECONDS,
             key_wrap_version: KeyWrapVersion::V1,
             key_wrap_require_v2: false,
+            network_kem: false,
             sqlite_writer_lock: None,
             key_cap_per_network: DEFAULT_KEY_CAP_PER_NETWORK,
             deletion_ledger: None,
@@ -380,8 +389,18 @@ impl EncryptionService {
         self
     }
 
+    /// Give each network created from now on an ML-KEM-768 half (key wrap
+    /// v3) and advertise it as `publicKemKey`. Existing networks are never
+    /// changed. A network that has a half opens v3 wraps whether or not this
+    /// is on.
+    pub fn with_network_kem(mut self, enabled: bool) -> Self {
+        self.network_kem = enabled;
+        self
+    }
+
+    /// v2 or later: requiring v2 refuses v1, and v3 binds the same context.
     fn check_key_wrap_policy(&self, wrapped: &[u8]) -> Result<(), EncryptionServiceError> {
-        if self.key_wrap_require_v2 && wrapped_key_version(wrapped) != KeyWrapVersion::V2 {
+        if self.key_wrap_require_v2 && wrapped_key_version(wrapped) == KeyWrapVersion::V1 {
             return Err(EncryptionServiceError::KeyUnwrapFailed(
                 KeyBackendError::InvalidWrappedKey,
             ));
@@ -449,12 +468,17 @@ impl EncryptionService {
         // Key generation touches no database row and may call the key
         // backend, so it runs before the transaction opens.
         let generated = self.backend.generate()?;
+        let kem = if self.network_kem {
+            Some(self.backend.generate_kem()?)
+        } else {
+            None
+        };
 
         let tx = begin_write_transaction(&self.db, None).await?;
         // Every outcome ends the transaction here, so the locks it holds are
         // released before this call returns.
         let result = match self
-            .create_network_in(&tx, &network_id, &req, generated)
+            .create_network_in(&tx, &network_id, &req, generated, kem)
             .await
         {
             Ok(descriptor) => {
@@ -539,6 +563,7 @@ impl EncryptionService {
         network_id: &NetworkId,
         req: &CreateNetworkRequest,
         generated: super::backend::GeneratedKey,
+        kem: Option<super::backend::GeneratedKem>,
     ) -> Result<NetworkDescriptor, EncryptionServiceError> {
         // Reject duplicates up-front so callers see a clear error instead of a
         // generic unique-constraint failure.
@@ -567,6 +592,10 @@ impl EncryptionService {
         self.create_fault_point(1)?;
 
         let transcript = hash_hex(&generated.public_key);
+        let (public_kem_key, sealed_kem_seed) = match kem {
+            Some(kem) => (Some(kem.public_kem_key), Some(kem.sealed_kem_seed)),
+            None => (None, None),
+        };
 
         encryption_network::ActiveModel {
             network_id: Set(network_id.to_string()),
@@ -580,6 +609,8 @@ impl EncryptionService {
             threshold_t: Set(req.threshold.t),
             key_backend: Set(self.backend.kind().as_str().to_string()),
             sealed_private_key: Set(Some(generated.sealed_private_key)),
+            public_kem_key: Set(public_kem_key.clone()),
+            sealed_kem_seed: Set(sealed_kem_seed),
             created_at: Set(now.clone()),
             updated_at: Set(now.clone()),
         }
@@ -620,6 +651,7 @@ impl EncryptionService {
             threshold: req.threshold,
             state: NetworkState::Active,
             public_encryption_key: generated.public_key,
+            public_kem_key,
             alg: generated.alg,
             key_version: 1,
             key_backend: self.backend.kind(),
@@ -686,6 +718,7 @@ impl EncryptionService {
             },
             state: NetworkState::Active,
             public_encryption_key: existing.public_key,
+            public_kem_key: existing.public_kem_key,
             alg: existing.alg,
             key_version: existing.key_version,
             key_backend: self.backend.kind(),
@@ -768,6 +801,7 @@ impl EncryptionService {
             },
             state,
             public_encryption_key: model.public_key,
+            public_kem_key: model.public_kem_key,
             alg: model.alg,
             key_version: model.key_version,
             key_backend: backend,
@@ -775,6 +809,43 @@ impl EncryptionService {
             updated_at: model.updated_at,
         };
         Ok((descriptor, sealed_private_key))
+    }
+
+    /// The sealed ML-KEM seed of a network's hybrid half, read only for a v3
+    /// wrap.
+    async fn load_sealed_kem_seed(
+        &self,
+        network_id: &NetworkId,
+    ) -> Result<Option<Vec<u8>>, EncryptionServiceError> {
+        Ok(
+            encryption_network::Entity::find_by_id(network_id.to_string())
+                .one(&self.db)
+                .await?
+                .ok_or(EncryptionServiceError::NetworkNotFound)?
+                .sealed_kem_seed,
+        )
+    }
+
+    /// Opens a wrap to a network key. A network with an ML-KEM half opens all
+    /// three formats; one without opens v1 and v2, and a v3 wrap to it fails
+    /// as a missing key.
+    fn unwrap_network_key(
+        &self,
+        sealed_private_key: &[u8],
+        sealed_kem_seed: Option<&[u8]>,
+        wrapped: &[u8],
+        context: &KeyWrapContext<'_>,
+    ) -> Result<Vec<u8>, KeyBackendError> {
+        match sealed_kem_seed {
+            Some(sealed_kem_seed) => {
+                self.backend
+                    .unwrap_hybrid(sealed_private_key, sealed_kem_seed, wrapped, context)
+            }
+            None if wrapped_key_version(wrapped) == KeyWrapVersion::V3 => {
+                Err(KeyBackendError::SealedKeyMissing)
+            }
+            None => self.backend.unwrap(sealed_private_key, wrapped, context),
+        }
     }
 
     pub async fn get_network_by_name(
@@ -1163,8 +1234,9 @@ impl EncryptionService {
             key_version: descriptor.key_version,
             metadata: None,
         };
-        let symmetric = Zeroizing::new(self.backend.unwrap(
+        let symmetric = Zeroizing::new(self.unwrap_network_key(
             sealed_private_key,
+            network_row.sealed_kem_seed.as_deref(),
             &wrapped_key_bytes,
             &context,
         )?);
@@ -1384,9 +1456,19 @@ impl EncryptionService {
                         .ok_or(EncryptionServiceError::Backend(
                             KeyBackendError::SealedKeyMissing,
                         ))?;
+                let sealed_kem_seed =
+                    if wrapped_key_version(&wrapped_key_bytes) == KeyWrapVersion::V3 {
+                        self.load_sealed_kem_seed(network_id).await?
+                    } else {
+                        None
+                    };
                 let symmetric = self
-                    .backend
-                    .unwrap(sealed_private_key, &wrapped_key_bytes, &context)
+                    .unwrap_network_key(
+                        sealed_private_key,
+                        sealed_kem_seed.as_deref(),
+                        &wrapped_key_bytes,
+                        &context,
+                    )
                     .map_err(|err| {
                         if matches!(
                             err,
@@ -1539,6 +1621,24 @@ impl EncryptionService {
         exp: i64,
     ) -> Result<(), EncryptionServiceError> {
         self.consume_nonce_until(requester_did, nonce, exp).await
+    }
+
+    /// Consumes the nonce of a node-bound invocation for a caller outside
+    /// this crate (the threshold-member admission). Refuses an invocation
+    /// whose expiry is not after `now` before anything is written, then
+    /// records `(invoker, nonce)` until `expires_at` (unix seconds). A second
+    /// use of the same pair is `NonceReplay`.
+    pub async fn consume_unexpired_invocation_nonce(
+        &self,
+        invoker: &str,
+        nonce: &str,
+        expires_at: i64,
+        now: OffsetDateTime,
+    ) -> Result<(), EncryptionServiceError> {
+        if expires_at <= now.unix_timestamp() {
+            return Err(EncryptionServiceError::Expired);
+        }
+        self.consume_nonce_until(invoker, nonce, expires_at).await
     }
 
     /// Records `(requester_did, nonce)` as used until `expires_at` (unix
@@ -1733,6 +1833,12 @@ pub struct WellKnownRecord {
     pub key_version: i64,
     #[serde(rename = "publicEncryptionKey")]
     pub public_encryption_key: String,
+    #[serde(
+        rename = "publicKemKey",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub public_kem_key: Option<String>,
     pub state: String,
     pub key_backend: String,
 }
@@ -1746,6 +1852,7 @@ impl From<&NetworkDescriptor> for WellKnownRecord {
             alg: d.alg.clone(),
             key_version: d.key_version,
             public_encryption_key: encode_base64(&d.public_encryption_key),
+            public_kem_key: d.public_kem_key.as_deref().map(encode_base64),
             state: d.state.as_str().to_string(),
             key_backend: d.key_backend.as_str().to_string(),
         }

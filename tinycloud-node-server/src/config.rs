@@ -57,6 +57,8 @@ pub struct Config {
     #[serde(default)]
     pub retention: RetentionConfig,
     #[serde(default)]
+    pub kv_erasure: KvErasureConfig,
+    #[serde(default)]
     pub epoch_head_backfill: EpochHeadBackfillConfig,
     #[serde(default)]
     pub sql_store: SqlStoreConfig,
@@ -175,8 +177,21 @@ pub struct EncryptionNetworkConfig {
     /// Require v2 incoming network-key wraps.
     #[serde(default)]
     pub key_wrap_require_v2: bool,
+    /// Give each network created from now on an ML-KEM-768 half (key wrap
+    /// v3) and advertise it as `publicKemKey`. Existing networks are never
+    /// changed, and a network that has a half opens v3 wraps either way.
+    #[serde(default)]
+    pub network_kem_v3: bool,
     #[serde(default)]
     pub deletion_ledger_path: Option<std::path::PathBuf>,
+    /// A threshold member's share directory: an absolute path on a private
+    /// volume that only this node's container mounts. When set, the node is
+    /// made non-dumpable and the directory must exist with mode 0700, be
+    /// owned by the process and take an exclusive lock, or the start is
+    /// refused (TC-2224). Unset: the node is not a threshold member and no
+    /// check runs.
+    #[serde(default)]
+    pub threshold_share_dir: Option<std::path::PathBuf>,
     #[serde(default)]
     pub key_cap_per_network: Option<u64>,
     #[serde(default)]
@@ -1328,6 +1343,42 @@ impl HooksConfig {
     }
 }
 
+/// `[kv_erasure] mode`, also `TINYCLOUD_KV_ERASURE_MODE`. No mode in
+/// this binary may release history or remove bytes.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, Hash, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum KvErasureMode {
+    #[default]
+    Off,
+    DryRun,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Hash, PartialEq, Eq, Default)]
+pub struct KvErasureConfig {
+    #[serde(default)]
+    pub mode: KvErasureMode,
+}
+
+#[cfg(test)]
+mod kv_erasure_config_tests {
+    use super::*;
+
+    #[test]
+    fn default_is_off_and_enforce_is_refused() {
+        assert_eq!(KvErasureConfig::default().mode, KvErasureMode::Off);
+        assert_eq!(
+            serde_json::from_str::<KvErasureConfig>(r#"{"mode":"dry_run"}"#)
+                .unwrap()
+                .mode,
+            KvErasureMode::DryRun
+        );
+        let error = serde_json::from_str::<KvErasureConfig>(r#"{"mode":"enforce"}"#)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("enforce"), "{error}");
+    }
+}
+
 /// Retention sweep policy for terminal `hook_delivery` rows and expired
 /// `signed_kv_ticket` rows (TC-287).
 ///
@@ -1859,10 +1910,10 @@ pub struct SqlStorageConfig {
     /// Opt-in PostgreSQL checkpoint parts (TC-2917); requires explicit capacities.
     #[serde(default)]
     pub chunked_artifacts: bool,
-    #[serde(default)]
-    pub chunked_artifact_max_bytes: u64,
-    #[serde(default)]
-    pub chunked_account_max_bytes: u64,
+    #[serde(default = "default_sql_chunked_bytes")]
+    pub chunked_artifact_max_bytes: ByteUnit,
+    #[serde(default = "default_sql_chunked_bytes")]
+    pub chunked_account_max_bytes: ByteUnit,
     #[serde(default)]
     pub path: Option<String>,
     #[serde(default = "default_sql_memory_threshold")]
@@ -1885,6 +1936,11 @@ pub struct SqlStorageConfig {
     /// callers that gave up on it, so the database still warms.
     #[serde(default = "default_sql_hydration_max_ms")]
     pub hydration_max_ms: u64,
+    /// How long an idle database actor stays resident before it exits; the
+    /// next request then hydrates the database again from its artifact
+    /// (TC-4519). Default 300 seconds.
+    #[serde(default = "default_sql_actor_idle_timeout_secs")]
+    pub actor_idle_timeout_secs: u64,
     /// `PRAGMA synchronous` of file-backed databases (TC-1491): `full` makes
     /// every local COMMIT fsync the WAL before it returns, `normal` fsyncs
     /// only at checkpoints. `normal` is the rollback flag.
@@ -1925,6 +1981,15 @@ pub struct SqlStorageConfig {
     /// it below `max_artifact_write_bytes`, or with that off.
     #[serde(default = "default_sql_max_artifact_read_bytes")]
     pub max_artifact_read_bytes: ByteUnit,
+    /// Per-space cap on SQL exports still being prepared or downloaded.
+    /// Default 2; 0 and values above 64 are refused at startup. A full
+    /// cap answers `429 sql_export_busy` with `Retry-After`.
+    #[serde(default = "default_sql_max_in_flight_exports_per_space")]
+    pub max_in_flight_exports_per_space: usize,
+}
+
+fn default_sql_chunked_bytes() -> ByteUnit {
+    ByteUnit::Byte(0)
 }
 
 fn default_sql_max_database_bytes() -> ByteUnit {
@@ -1941,6 +2006,10 @@ fn default_sql_max_artifact_write_bytes() -> ByteUnit {
 
 fn default_sql_max_artifact_read_bytes() -> ByteUnit {
     ByteUnit::Byte(tinycloud_core::database_artifacts::DEFAULT_MAX_ARTIFACT_READ_BYTES)
+}
+
+fn default_sql_max_in_flight_exports_per_space() -> usize {
+    tinycloud_core::sql::DEFAULT_MAX_IN_FLIGHT_EXPORTS_PER_SPACE
 }
 
 fn default_sql_memory_threshold() -> ByteUnit {
@@ -1963,6 +2032,10 @@ fn default_sql_hydration_max_ms() -> u64 {
     600_000
 }
 
+fn default_sql_actor_idle_timeout_secs() -> u64 {
+    tinycloud_core::sql::durability::DEFAULT_ACTOR_IDLE_TIMEOUT.as_secs()
+}
+
 impl SqlStorageConfig {
     /// The local durability policy the SQL actors run under.
     pub fn durability(&self) -> tinycloud_core::sql::durability::DurabilityPolicy {
@@ -1970,6 +2043,7 @@ impl SqlStorageConfig {
             synchronous: self.synchronous,
             max_database_bytes: self.max_database_bytes.as_u64(),
             min_free_bytes: self.min_free_bytes.as_u64(),
+            idle_timeout: Duration::from_secs(self.actor_idle_timeout_secs),
             ..Default::default()
         }
     }
@@ -1986,6 +2060,12 @@ impl SqlStorageConfig {
     /// Refuse an artifact read limit below the write limit (TC-2961): the
     /// databases between the two would be saved, then refused on every load.
     pub fn validate(&self) -> Result<(), &'static str> {
+        if self.actor_idle_timeout_secs == 0 {
+            return Err("storage.sql.actor_idle_timeout_secs must be at least 1");
+        }
+        if !(1..=64).contains(&self.max_in_flight_exports_per_space) {
+            return Err("storage.sql.max_in_flight_exports_per_space must be between 1 and 64");
+        }
         let read = self.max_artifact_read_bytes.as_u64();
         let write = self.max_artifact_write_bytes.as_u64();
         if read != 0 && (write == 0 || read < write) {
@@ -2001,20 +2081,22 @@ impl Default for SqlStorageConfig {
     fn default() -> Self {
         Self {
             chunked_artifacts: false,
-            chunked_artifact_max_bytes: 0,
-            chunked_account_max_bytes: 0,
+            chunked_artifact_max_bytes: default_sql_chunked_bytes(),
+            chunked_account_max_bytes: default_sql_chunked_bytes(),
             path: None,
             memory_threshold: default_sql_memory_threshold(),
             lock_wait_timeout_ms: default_sql_lock_wait_timeout_ms(),
             hydration_wait_timeout_ms: default_sql_hydration_wait_timeout_ms(),
             artifact_transfer_timeout_ms: default_sql_artifact_transfer_timeout_ms(),
             hydration_max_ms: default_sql_hydration_max_ms(),
+            actor_idle_timeout_secs: default_sql_actor_idle_timeout_secs(),
             synchronous: Default::default(),
             max_database_bytes: default_sql_max_database_bytes(),
             min_free_bytes: default_sql_min_free_bytes(),
             ddl_requires_schema: DdlPolicy::default(),
             max_artifact_write_bytes: default_sql_max_artifact_write_bytes(),
             max_artifact_read_bytes: default_sql_max_artifact_read_bytes(),
+            max_in_flight_exports_per_space: default_sql_max_in_flight_exports_per_space(),
         }
     }
 }
@@ -2293,6 +2375,17 @@ pub struct DatabaseConfig {
     /// Zero disables it.
     #[serde(default = "default_database_statement_timeout_ms")]
     pub statement_timeout_ms: u64,
+    /// Client-side bound on each pooled capability-database statement and
+    /// `BEGIN`, in milliseconds. On PostgreSQL the driver also bounds direct
+    /// SeaORM transaction statements and `COMMIT` (an uncertain commit is
+    /// never replayed). SQLite and MySQL direct transaction statements
+    /// bypass the pooled wrapper. Zero disables the client bound.
+    #[serde(default = "default_database_client_statement_timeout_ms")]
+    pub client_statement_timeout_ms: u64,
+    /// Client-side bound on each reserved read-audit pool statement. Zero
+    /// disables it.
+    #[serde(default = "default_database_read_audit_statement_timeout_ms")]
+    pub read_audit_statement_timeout_ms: u64,
     /// PostgreSQL `idle_in_transaction_session_timeout`, in milliseconds, set
     /// once on every pooled connection (TC-2954): the server ends a session
     /// that sits idle inside a transaction this long, so a leaked or stalled
@@ -2346,6 +2439,13 @@ pub struct DatabaseConfig {
     /// and the `/invoke` deadline, so the typed answer comes first.
     #[serde(default = "default_database_read_audit_wait_ms")]
     pub read_audit_wait_ms: u64,
+    /// PostgreSQL connections reserved for committing read-audit batches
+    /// (TC-4512), a separate pool of this size next to the `max_connections`
+    /// pool, so a saturated main pool cannot time out audit batches. Every
+    /// container then holds `max_connections` + this many. 0 shares the main
+    /// pool. PostgreSQL only; SQLite audit batches share the writer lock.
+    #[serde(default = "default_database_read_audit_connections")]
+    pub read_audit_connections: u32,
 }
 
 fn default_database_max_connections() -> u32 {
@@ -2366,6 +2466,14 @@ fn default_database_max_lifetime_secs() -> u64 {
 
 fn default_database_statement_timeout_ms() -> u64 {
     30_000
+}
+
+fn default_database_client_statement_timeout_ms() -> u64 {
+    20_000
+}
+
+fn default_database_read_audit_statement_timeout_ms() -> u64 {
+    4_000
 }
 
 fn default_database_idle_in_transaction_timeout_ms() -> u64 {
@@ -2399,6 +2507,10 @@ fn default_database_read_audit_wait_ms() -> u64 {
     tinycloud_core::DEFAULT_READ_AUDIT_WAIT.as_millis() as u64
 }
 
+fn default_database_read_audit_connections() -> u32 {
+    4
+}
+
 impl Default for DatabaseConfig {
     fn default() -> Self {
         Self {
@@ -2408,6 +2520,8 @@ impl Default for DatabaseConfig {
             max_lifetime_secs: default_database_max_lifetime_secs(),
             statement_timeout_mode: StatementTimeoutMode::default(),
             statement_timeout_ms: default_database_statement_timeout_ms(),
+            client_statement_timeout_ms: default_database_client_statement_timeout_ms(),
+            read_audit_statement_timeout_ms: default_database_read_audit_statement_timeout_ms(),
             idle_in_transaction_timeout_ms: default_database_idle_in_transaction_timeout_ms(),
             tcp_keepalive: true,
             tcp_keepalive_idle_secs: default_database_tcp_keepalive_idle_secs(),
@@ -2416,6 +2530,7 @@ impl Default for DatabaseConfig {
             tcp_user_timeout_ms: default_database_tcp_user_timeout_ms(),
             retry_window_ms: default_database_retry_window_ms(),
             read_audit_wait_ms: default_database_read_audit_wait_ms(),
+            read_audit_connections: default_database_read_audit_connections(),
         }
     }
 }
@@ -2429,6 +2544,28 @@ impl DatabaseConfig {
     pub fn validate(&self) -> Result<(), &'static str> {
         if self.read_audit_wait_ms == 0 {
             return Err("database.read_audit_wait_ms must be greater than zero");
+        }
+        if self.read_audit_connections > 16 {
+            return Err("database.read_audit_connections must be at most 16");
+        }
+        if self.client_statement_timeout_ms != 0
+            && self.statement_timeout_mode != StatementTimeoutMode::Off
+            && self.statement_timeout_ms != 0
+            && self.client_statement_timeout_ms >= self.statement_timeout_ms
+        {
+            return Err("database.client_statement_timeout_ms must be below database.statement_timeout_ms when both are enabled");
+        }
+        if self.read_audit_statement_timeout_ms != 0
+            && self.statement_timeout_mode != StatementTimeoutMode::Off
+            && self.statement_timeout_ms != 0
+            && self.read_audit_statement_timeout_ms >= self.statement_timeout_ms
+        {
+            return Err("database.read_audit_statement_timeout_ms must be below database.statement_timeout_ms when both are enabled");
+        }
+        if self.read_audit_statement_timeout_ms != 0
+            && self.read_audit_statement_timeout_ms >= self.read_audit_wait_ms
+        {
+            return Err("database.read_audit_statement_timeout_ms must be below database.read_audit_wait_ms");
         }
         if self.idle_in_transaction_timeout_ms != 0
             && u128::from(self.idle_in_transaction_timeout_ms)
@@ -2580,6 +2717,23 @@ mod tests {
     use std::io::Write;
     use tempfile::NamedTempFile;
 
+    /// TC-4519: the wait for a cold load is the `hydration_wait_timeout_ms`
+    /// key (env `TINYCLOUD_STORAGE__SQL__HYDRATION_WAIT_TIMEOUT_MS`), 30 s
+    /// when unset; the other bounds do not move with it.
+    #[test]
+    fn the_hydration_wait_follows_its_config_key() {
+        let unset = SqlStorageConfig::default().wait_bounds();
+        assert_eq!(unset.hydration_wait, Duration::from_secs(30));
+
+        let set: SqlStorageConfig =
+            serde_json::from_str(r#"{"hydration_wait_timeout_ms": 45000}"#).unwrap();
+        let bounds = set.wait_bounds();
+        assert_eq!(bounds.hydration_wait, Duration::from_secs(45));
+        assert_eq!(bounds.lock_wait, unset.lock_wait);
+        assert_eq!(bounds.artifact_transfer, unset.artifact_transfer);
+        assert_eq!(bounds.hydration_max, unset.hydration_max);
+    }
+
     #[cfg(feature = "duckdb")]
     #[test]
     fn duckdb_disk_bounds_default_on_only_with_chunked_storage() {
@@ -2616,8 +2770,8 @@ mod tests {
             let mut config = Config::default();
             config.storage.database = Some("postgres://test@localhost/test".into());
             config.storage.sql.chunked_artifacts = true;
-            config.storage.sql.chunked_artifact_max_bytes = ceiling;
-            config.storage.sql.chunked_account_max_bytes = ceiling * 4;
+            config.storage.sql.chunked_artifact_max_bytes = ByteUnit::Byte(ceiling);
+            config.storage.sql.chunked_account_max_bytes = ByteUnit::Byte(ceiling * 4);
             config.storage.duckdb.min_free_bytes = floor.map(ByteUnit::Byte);
             config
         };
@@ -2765,7 +2919,7 @@ mod tests {
     /// node refuses to start with it.
     #[test]
     fn tc1317_startup_rejects_a_zero_read_audit_wait() {
-        for (wait_ms, ok) in [(0, false), (1, true), (20_000, true)] {
+        for (wait_ms, ok) in [(0, false), (1, false), (20_000, true)] {
             let mut config = Config::default();
             config.database.read_audit_wait_ms = wait_ms;
             assert_eq!(
@@ -2774,6 +2928,44 @@ mod tests {
                 "{wait_ms}"
             );
         }
+    }
+
+    #[test]
+    fn client_statement_bounds_default_parse_and_validate() {
+        let defaults = DatabaseConfig::default();
+        assert_eq!(defaults.read_audit_connections, 4);
+        let parsed: DatabaseConfig = serde_json::from_str(
+            r#"{"client_statement_timeout_ms":0,"read_audit_statement_timeout_ms":0,"read_audit_connections":0}"#,
+        )
+        .unwrap();
+        assert!(parsed.validate().is_ok());
+        for (client_ms, audit_ms, wait_ms) in [
+            (30_000, defaults.read_audit_statement_timeout_ms, 20_000),
+            (defaults.client_statement_timeout_ms, 30_000, 20_000),
+            (defaults.client_statement_timeout_ms, 20_000, 20_000),
+        ] {
+            let mut config = defaults.clone();
+            config.client_statement_timeout_ms = client_ms;
+            config.read_audit_statement_timeout_ms = audit_ms;
+            config.read_audit_wait_ms = wait_ms;
+            assert!(config.validate().is_err());
+        }
+        let mut config = Config::default();
+        config.invocation.deadline_ms = defaults.client_statement_timeout_ms;
+        assert!(crate::resolve_runtime_config(&config)
+            .unwrap_err()
+            .to_string()
+            .contains("database.client_statement_timeout_ms must be below invocation.deadline_ms"));
+        config.database.client_statement_timeout_ms = 0;
+        config.invocation.deadline_ms = defaults.read_audit_statement_timeout_ms;
+        assert!(crate::resolve_runtime_config(&config)
+            .unwrap_err()
+            .to_string()
+            .contains(
+                "database.read_audit_statement_timeout_ms must be below invocation.deadline_ms"
+            ));
+        config.invocation.deadline_ms = 0;
+        assert!(crate::resolve_runtime_config(&config).is_ok());
     }
 
     /// TC-3443: a zero session-retire TTL refuses to start.
@@ -2845,6 +3037,38 @@ mod tests {
         }
     }
 
+    #[test]
+    fn chunked_artifact_limits_parse_byte_units_and_raw_integers() {
+        let from_units: SqlStorageConfig = toml::from_str(
+            r#"
+            chunked_artifacts = true
+            chunked_artifact_max_bytes = "320 MiB"
+            chunked_account_max_bytes = "4 GiB"
+            "#,
+        )
+        .unwrap();
+        assert!(from_units.chunked_artifacts);
+        assert_eq!(
+            from_units.chunked_artifact_max_bytes.as_u64(),
+            320 * 1024 * 1024
+        );
+        assert_eq!(
+            from_units.chunked_account_max_bytes.as_u64(),
+            4 * 1024 * 1024 * 1024
+        );
+
+        let from_raw: SqlStorageConfig = toml::from_str(
+            r#"
+            chunked_artifacts = true
+            chunked_artifact_max_bytes = 335544320
+            chunked_account_max_bytes = 4294967296
+            "#,
+        )
+        .unwrap();
+        assert_eq!(from_raw.chunked_artifact_max_bytes.as_u64(), 335_544_320);
+        assert_eq!(from_raw.chunked_account_max_bytes.as_u64(), 4_294_967_296);
+    }
+
     /// TC-2954: a statement timeout above PostgreSQL's largest is refused at
     /// startup instead of failing every connection after the old node has
     /// stopped.
@@ -2905,6 +3129,18 @@ mod tests {
         assert!(!default.key_wrap_v2);
         let enabled: EncryptionNetworkConfig = toml::from_str("key_wrap_v2 = true").unwrap();
         assert!(enabled.key_wrap_v2);
+        assert!(enabled.validate().is_ok());
+    }
+
+    #[test]
+    fn encryption_network_kem_v3_is_default_off_and_opt_in() {
+        assert!(!Config::default().encryption_network.network_kem_v3);
+        let default: EncryptionNetworkConfig = toml::from_str("").unwrap();
+        assert!(!default.network_kem_v3);
+        let enabled: EncryptionNetworkConfig = toml::from_str("network_kem_v3 = true").unwrap();
+        assert!(enabled.network_kem_v3);
+        assert!(!enabled.key_wrap_v2);
+        assert!(!enabled.key_wrap_require_v2);
         assert!(enabled.validate().is_ok());
     }
 
@@ -2978,12 +3214,44 @@ mod tests {
     }
 
     #[test]
+    fn threshold_share_dir_is_unset_by_default_and_parses() {
+        let default: EncryptionNetworkConfig = toml::from_str("").unwrap();
+        assert_eq!(default.threshold_share_dir, None);
+        let set: EncryptionNetworkConfig =
+            toml::from_str("threshold_share_dir = \"/var/lib/tinycloud/threshold\"").unwrap();
+        assert_eq!(
+            set.threshold_share_dir,
+            Some("/var/lib/tinycloud/threshold".into())
+        );
+    }
+
+    #[test]
     fn sql_delegated_caveats_is_off_by_default_and_parses_from_toml() {
         assert!(!Config::default().sql.delegated_caveats_enforced);
         let config: SqlConfig = toml::from_str("").unwrap();
         assert!(!config.delegated_caveats_enforced);
         let config: SqlConfig = toml::from_str("delegated_caveats_enforced = true").unwrap();
         assert!(config.delegated_caveats_enforced);
+    }
+
+    #[test]
+    fn sql_export_capacity_defaults_to_2_per_space_and_refuses_invalid_limits() {
+        assert_eq!(
+            SqlStorageConfig::default().max_in_flight_exports_per_space,
+            2
+        );
+        let parsed: SqlStorageConfig =
+            toml::from_str("max_in_flight_exports_per_space = 64").unwrap();
+        assert_eq!(parsed.max_in_flight_exports_per_space, 64);
+        for (limit, valid) in [(0, false), (1, true), (2, true), (64, true), (65, false)] {
+            let mut config = Config::default();
+            config.storage.sql.max_in_flight_exports_per_space = limit;
+            assert_eq!(
+                crate::resolve_runtime_config(&config).is_ok(),
+                valid,
+                "{limit}"
+            );
+        }
     }
 
     /// A space ID in the canonical form that `validate_for_database` accepts.
@@ -4187,5 +4455,20 @@ mod tests {
         config.share_email.links_origin = "https://127.0.0.1".into();
         config.share_email.links_origin_allow_private = true;
         assert!(crate::resolve_runtime_config(&config).is_ok());
+    }
+
+    #[test]
+    fn mysql_accepts_delete_recording_but_refuses_the_count_worker_at_boot() {
+        let mut config = Config::default();
+        config.storage.database = Some("mysql://localhost/unused".into());
+        assert!(crate::resolve_runtime_config(&config).is_ok());
+        config.kv_erasure.mode = KvErasureMode::DryRun;
+        let error = crate::resolve_runtime_config(&config).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("kv_erasure dry_run excludes MySQL"),
+            "{error}"
+        );
     }
 }

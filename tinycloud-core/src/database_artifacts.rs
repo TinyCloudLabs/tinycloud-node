@@ -1,5 +1,7 @@
 use std::future::Future;
 pub mod chunks;
+#[cfg(test)]
+mod fenced_delta_tests;
 
 use async_trait::async_trait;
 use sea_orm::{
@@ -712,6 +714,26 @@ pub trait DatabaseArtifactRepository: Send + Sync {
         DEFAULT_MAX_ARTIFACT_WRITE_BYTES
     }
 
+    /// Largest checkpoint size permitted for saves to `(service, space, name)`;
+    /// zero disables the pre-execution save limit.
+    ///
+    /// Legacy single-statement saves are bounded by [`Self::max_write_bytes`].
+    /// Chunked saves split the checkpoint into 1 MiB statements, so their
+    /// ceiling is the configured chunked artifact limit rather than the
+    /// single-statement cap (TC-2930 / TC-2917).
+    fn effective_max_write_bytes(&self, service: &str, space: &str, name: &str) -> u64 {
+        if self.chunked_checkpoints(service, space, name) {
+            0
+        } else {
+            self.max_write_bytes()
+        }
+    }
+
+    /// Largest stored part or export payload permitted; zero disables the limit.
+    fn max_read_bytes(&self) -> u64 {
+        DEFAULT_MAX_ARTIFACT_READ_BYTES
+    }
+
     /// The artifact's stored metadata, with no payload bytes read.
     ///
     /// One cheap statement whatever the artifact's size: use it for existence
@@ -885,6 +907,42 @@ pub const DEFAULT_MAX_ARTIFACT_READ_BYTES: u64 = 64 * 1024 * 1024;
 /// at once (TC-2961), so several large databases cannot stack their memory
 /// on the shared primary. Further ones wait, holding no database connection.
 pub const MAX_CONCURRENT_LARGE_TRANSFERS: usize = 2;
+
+/// Target of the large-transfer slow-wait line (TC-4519).
+const LARGE_TRANSFER_LOG_TARGET: &str = "tinycloud::large_transfer";
+
+static LARGE_TRANSFER_SLOW_WAIT_LIMITER: crate::db::SlowWaitLimiter =
+    crate::db::SlowWaitLimiter::new();
+
+/// One warning per second per process for a wait on the large-transfer
+/// permits above [`crate::db::SLOW_WAIT_THRESHOLD`]. Fixed vocabulary only:
+/// no key, space, database or request data.
+fn log_slow_large_transfer_wait(elapsed: std::time::Duration) {
+    if elapsed <= crate::db::SLOW_WAIT_THRESHOLD {
+        return;
+    }
+    emit_slow_large_transfer_wait(
+        &LARGE_TRANSFER_SLOW_WAIT_LIMITER,
+        crate::db::process_millis(),
+        elapsed,
+    );
+}
+
+fn emit_slow_large_transfer_wait(
+    limiter: &crate::db::SlowWaitLimiter,
+    now_ms: u64,
+    elapsed: std::time::Duration,
+) {
+    if let Some(suppressed) = limiter.admit(now_ms) {
+        tracing::warn!(
+            target: LARGE_TRANSFER_LOG_TARGET,
+            event = "large_transfer_slow_wait",
+            elapsed_ms = elapsed.as_millis() as u64,
+            suppressed,
+            "large transfer permit wait exceeded the slow-wait threshold"
+        );
+    }
+}
 
 tokio::task_local! {
     /// Set once a save has its large-transfer slot (or needs none); see
@@ -1125,6 +1183,176 @@ impl SeaOrmDatabaseArtifactRepository {
         .await
     }
 
+    /// The mark of a WAL delta: where the stored WAL ends at `revision`, and
+    /// the SHA-256 of its bytes. Written in the transaction of the delta.
+    async fn insert_wal_mark(
+        scope: &FencedWrite,
+        key: (&str, &str, &str),
+        revision: i64,
+        checkpoint_content_hash: &str,
+        delta: &[u8],
+    ) -> Result<(), DbErr> {
+        let (service, space, name) = key;
+        sql_wal_mark::Entity::insert(sql_wal_mark::ActiveModel {
+            service: Set(service.to_string()),
+            space: Set(space.to_string()),
+            name: Set(name.to_string()),
+            revision: Set(revision),
+            checkpoint_content_hash: Set(checkpoint_content_hash.to_string()),
+            wal_end_bytes: Set(i64::try_from(delta.len()).unwrap_or(i64::MAX)),
+            wal_prefix_sha256: Set(sha256_hex(delta)),
+        })
+        .on_conflict(
+            OnConflict::columns([
+                sql_wal_mark::Column::Service,
+                sql_wal_mark::Column::Space,
+                sql_wal_mark::Column::Name,
+                sql_wal_mark::Column::Revision,
+            ])
+            .update_columns([
+                sql_wal_mark::Column::CheckpointContentHash,
+                sql_wal_mark::Column::WalEndBytes,
+                sql_wal_mark::Column::WalPrefixSha256,
+            ])
+            .to_owned(),
+        )
+        .exec_without_returning(scope)
+        .await
+        .map(|_| ())
+    }
+
+    /// PostgreSQL `save_delta` for a caller that derives from exactly
+    /// `base` = (revision, checkpoint hash). The compare-and-swap UPDATE
+    /// computes the new size from the row's own checkpoint size and returns
+    /// it, so the row is not read first (one round trip fewer than read, then
+    /// write). The next revision and the logical hash follow from `base`: the
+    /// update only matches a row that has exactly that revision and checkpoint.
+    ///
+    /// The artifact write and its WAL mark are ONE autocommit statement.
+    /// With a purge fence the statement also ensures and `FOR SHARE`-locks
+    /// the fence rows (TC-2871) and the UPDATE only matches while none is
+    /// fenced, so the lock is taken before the write and held until the
+    /// statement's transaction commits (TC-4642: this was a transaction of
+    /// `BEGIN`, the lock statements, the UPDATE, the mark and `COMMIT`).
+    /// A fence row the statement could not see yet (first use of an owner or
+    /// space) makes it write nothing; it is run once more, when the rows its
+    /// first run inserted are visible.
+    ///
+    /// A miss says why from the statement's own snapshot of the row, taken
+    /// before it waited on any concurrent writer: a row that differs from
+    /// `base` is a stale lineage; one that matches it was changed in between,
+    /// which is the concurrent-update conflict. A fenced space is reported
+    /// before either.
+    async fn save_delta_cas(
+        &self,
+        key: (&str, &str, &str),
+        base: (i64, &str),
+        payload: &[u8],
+    ) -> Result<DeltaSave, DatabaseArtifactError> {
+        use sea_orm::ConnectionTrait;
+        let (service, space, name) = key;
+        let delta_size_bytes = i64::try_from(payload.len())
+            .map_err(|_| DatabaseArtifactError::PayloadTooLarge(payload.len() as u64))?;
+        let delta_content_hash = hash(payload).to_cid(0x55).to_string();
+        let logical_content_hash = hash(format!("{}:{}", base.1, delta_content_hash).as_bytes())
+            .to_cid(0x55)
+            .to_string();
+        let revision = base.0 + 1;
+        let now = OffsetDateTime::now_utc()
+            .format(&Rfc3339)
+            .expect("current timestamps should format as RFC3339");
+        let fence = match &self.purge_fence {
+            Some(fence) => {
+                let space = space
+                    .parse()
+                    .map_err(|_| DatabaseArtifactError::LifecycleUnavailable)?;
+                Some(
+                    fence
+                        .lock_live_ctes(&space, 13)
+                        .map_err(artifact_fence_error)?,
+                )
+            }
+            None => None,
+        };
+        let (fence_ctes, fence_guard, fence_columns) = match &fence {
+            Some(fence) => (
+                format!(", {}", fence.ctes),
+                format!(" AND {}", fence.clear_condition()),
+                format!(
+                    ", {}",
+                    crate::space_purge_fence::FenceLockCtes::SEEN_COLUMNS
+                ),
+            ),
+            None => Default::default(),
+        };
+        let sql = format!(
+            r#"WITH "current" AS (SELECT "revision", "checkpoint_content_hash" FROM "database_artifact" WHERE "service" = $1 AND "space" = $2 AND "name" = $3){fence_ctes}, "written" AS (UPDATE "database_artifact" SET "revision" = $4, "content_hash" = $5, "delta_payload" = $6, "delta_content_hash" = $7, "delta_size_bytes" = $8, "size_bytes" = "checkpoint_size_bytes" + $8, "storage_mode" = 'checkpoint+wal', "updated_at" = $9 WHERE "service" = $1 AND "space" = $2 AND "name" = $3 AND "revision" = $10 AND "checkpoint_content_hash" = $11{fence_guard} RETURNING "size_bytes"), "marked" AS (INSERT INTO "sql_wal_mark" ("service", "space", "name", "revision", "checkpoint_content_hash", "wal_end_bytes", "wal_prefix_sha256") SELECT $1::text, $2::text, $3::text, $4::bigint, $11::text, $8::bigint, $12::text FROM "written" ON CONFLICT ("service", "space", "name", "revision") DO UPDATE SET "checkpoint_content_hash" = EXCLUDED."checkpoint_content_hash", "wal_end_bytes" = EXCLUDED."wal_end_bytes", "wal_prefix_sha256" = EXCLUDED."wal_prefix_sha256" RETURNING 1) SELECT (SELECT count(*) FROM "written")::bigint, (SELECT "size_bytes" FROM "written"), (SELECT "revision" FROM "current"), (SELECT "checkpoint_content_hash" FROM "current"){fence_columns}"#
+        );
+        let mut binds: Vec<sea_orm::Value> = vec![
+            service.into(),
+            space.into(),
+            name.into(),
+            revision.into(),
+            logical_content_hash.into(),
+            payload.to_vec().into(),
+            delta_content_hash.into(),
+            delta_size_bytes.into(),
+            now.into(),
+            base.0.into(),
+            base.1.into(),
+            sha256_hex(payload).into(),
+        ];
+        if let Some(fence) = &fence {
+            binds.extend(fence.binds.iter().cloned());
+        }
+        let statement =
+            sea_orm::Statement::from_sql_and_values(sea_orm::DatabaseBackend::Postgres, sql, binds);
+        let mut runs = 0;
+        let row = loop {
+            let row = self
+                .conn
+                .query_one(statement.clone())
+                .await?
+                .ok_or_else(|| DbErr::Custom("a write statement returned no row".to_string()))?;
+            let Some(fence) = &fence else {
+                break row;
+            };
+            runs += 1;
+            let complete = fence
+                .verdict(row.try_get_by_index(4)?, row.try_get_by_index(5)?)
+                .map_err(artifact_fence_error)?;
+            if complete {
+                break row;
+            }
+            if runs == 2 {
+                return Err(DatabaseArtifactError::LifecycleUnavailable);
+            }
+        };
+        if row.try_get_by_index::<i64>(0)? != 1 {
+            let current = (
+                row.try_get_by_index::<Option<i64>>(2)?,
+                row.try_get_by_index::<Option<String>>(3)?,
+            );
+            return Err(match current {
+                (Some(revision), Some(hash)) if revision == base.0 && hash == base.1 => {
+                    DatabaseArtifactError::Backend(
+                        "concurrent database artifact update".to_string(),
+                    )
+                }
+                (Some(_), Some(_)) => DatabaseArtifactError::StaleLineage,
+                _ => DatabaseArtifactError::MissingCheckpoint,
+            });
+        }
+        let size_bytes = row
+            .try_get_by_index::<Option<i64>>(1)?
+            .ok_or_else(|| DbErr::Custom("a written artifact returned no size".to_string()))?;
+        Ok(DeltaSave {
+            revision,
+            size_bytes,
+            delta_size_bytes,
+        })
+    }
+
     /// Share the node's SQLite gate: artifact writes use the capability DB and
     /// must not advance its WAL beneath a delegation transaction's snapshot.
     pub fn with_sqlite_writer_lock(
@@ -1154,12 +1382,18 @@ impl SeaOrmDatabaseArtifactRepository {
         if bytes <= BASE_TIMEOUT_PAYLOAD_BYTES as u64 {
             return None;
         }
-        Some(
-            self.large_transfers
-                .acquire()
-                .await
-                .expect("the large-transfer semaphore is never closed"),
-        )
+        // TC-4519: the wait for one of the node-wide permits is in the
+        // request's `lock_wait_ms` and, past the threshold, in a slow-wait line.
+        let wait_start = std::time::Instant::now();
+        let timer = sqlx_core::request_telemetry::LockTimer::new();
+        let permit = self
+            .large_transfers
+            .acquire()
+            .await
+            .expect("the large-transfer semaphore is never closed");
+        drop(timer);
+        log_slow_large_transfer_wait(wait_start.elapsed());
+        Some(permit)
     }
 
     fn check_write(&self, bytes: usize) -> Result<(), DatabaseArtifactError> {
@@ -1574,6 +1808,18 @@ impl DatabaseArtifactRepository for SeaOrmDatabaseArtifactRepository {
         self.max_write_bytes
     }
 
+    fn effective_max_write_bytes(&self, service: &str, space: &str, name: &str) -> u64 {
+        if self.chunked_checkpoints(service, space, name) {
+            self.chunk_limits.map_or(0, |limits| limits.artifact_bytes)
+        } else {
+            self.max_write_bytes
+        }
+    }
+
+    fn max_read_bytes(&self) -> u64 {
+        self.max_read_bytes
+    }
+
     async fn save_snapshot(
         &self,
         service: &str,
@@ -1878,6 +2124,26 @@ impl DatabaseArtifactRepository for SeaOrmDatabaseArtifactRepository {
             Some(lock) => Some(lock.lock().await),
             None => None,
         };
+        // PostgreSQL, a caller that derives from a known checkpoint: the
+        // lineage check, the size and the write are one statement; no read
+        // of the row first.
+        if sea_orm::ConnectionTrait::get_database_backend(&self.conn)
+            == sea_orm::DatabaseBackend::Postgres
+        {
+            if let ArtifactExpectation::Derived {
+                revision,
+                checkpoint_content_hash,
+            } = &expected
+            {
+                return self
+                    .save_delta_cas(
+                        (service, space, name),
+                        (*revision, checkpoint_content_hash),
+                        &payload,
+                    )
+                    .await;
+            }
+        }
         let existing = database_artifact::Entity::find_by_id((
             service.to_string(),
             space.to_string(),
@@ -1981,30 +2247,13 @@ impl DatabaseArtifactRepository for SeaOrmDatabaseArtifactRepository {
 
         // The mark commits with the WAL it describes: where the stored WAL
         // ends at this revision, and the SHA-256 of its bytes.
-        sql_wal_mark::Entity::insert(sql_wal_mark::ActiveModel {
-            service: Set(service.to_string()),
-            space: Set(space.to_string()),
-            name: Set(name.to_string()),
-            revision: Set(revision),
-            checkpoint_content_hash: Set(existing.2.clone()),
-            wal_end_bytes: Set(delta_size_bytes),
-            wal_prefix_sha256: Set(sha256_hex(&payload)),
-        })
-        .on_conflict(
-            OnConflict::columns([
-                sql_wal_mark::Column::Service,
-                sql_wal_mark::Column::Space,
-                sql_wal_mark::Column::Name,
-                sql_wal_mark::Column::Revision,
-            ])
-            .update_columns([
-                sql_wal_mark::Column::CheckpointContentHash,
-                sql_wal_mark::Column::WalEndBytes,
-                sql_wal_mark::Column::WalPrefixSha256,
-            ])
-            .to_owned(),
+        Self::insert_wal_mark(
+            &scope,
+            (service, space, name),
+            revision,
+            &existing.2,
+            &payload,
         )
-        .exec_without_returning(&scope)
         .await?;
 
         scope.commit().await?;
@@ -2557,6 +2806,109 @@ mod tests {
             reader.await.unwrap().unwrap();
         }
         assert_eq!(entered.load(Ordering::SeqCst), 4);
+    }
+
+    /// Collects the large-transfer slow-wait lines of the current thread.
+    #[derive(Clone, Default)]
+    struct LargeTransferLines(
+        Arc<std::sync::Mutex<Vec<std::collections::BTreeMap<String, String>>>>,
+    );
+
+    struct LineFields<'a>(&'a mut std::collections::BTreeMap<String, String>);
+
+    impl tracing::field::Visit for LineFields<'_> {
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            self.0
+                .insert(field.name().to_string(), format!("{value:?}"));
+        }
+        fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
+            self.0.insert(field.name().to_string(), value.to_string());
+        }
+        fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+            self.0.insert(field.name().to_string(), value.to_string());
+        }
+    }
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for LargeTransferLines {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _ctx: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            if event.metadata().target() != LARGE_TRANSFER_LOG_TARGET {
+                return;
+            }
+            let mut fields = std::collections::BTreeMap::new();
+            event.record(&mut LineFields(&mut fields));
+            self.0.lock().unwrap().push(fields);
+        }
+    }
+
+    /// TC-4519: a large transfer queued on the node-wide permits is timed in
+    /// the request's `lock_wait_ns` and, past the threshold, logged once with
+    /// a data-free line; an immediate permit adds neither.
+    #[tokio::test]
+    async fn a_large_transfer_waiting_for_a_permit_is_timed_and_logged() {
+        use tracing_subscriber::layer::SubscriberExt;
+
+        let conn = Database::connect(ConnectOptions::new("sqlite::memory:".to_string()))
+            .await
+            .unwrap();
+        Migrator::up(&conn, None).await.unwrap();
+        let repo = SeaOrmDatabaseArtifactRepository::new(conn);
+        let large = (BASE_TIMEOUT_PAYLOAD_BYTES + 1) as u64;
+        LARGE_TRANSFER_SLOW_WAIT_LIMITER.reset();
+        let lines = LargeTransferLines::default();
+        let _subscriber =
+            tracing::subscriber::set_default(tracing_subscriber::registry().with(lines.clone()));
+
+        // Free permits: no wait recorded, nothing logged.
+        let free = Arc::new(sqlx_core::request_telemetry::Metrics::default());
+        {
+            let repo = repo.clone();
+            let free = Arc::clone(&free);
+            tokio::spawn(sqlx_core::request_telemetry::scope(free, async move {
+                let _permit = repo.large_transfer_permit(large).await;
+            }))
+            .await
+            .unwrap();
+        }
+        assert!(free.snapshot().lock_wait_ns < 100_000_000);
+        assert!(lines.0.lock().unwrap().is_empty());
+
+        // Both permits held for 600 ms: the waiter's wait is recorded.
+        let held = repo
+            .large_transfers
+            .acquire_many(MAX_CONCURRENT_LARGE_TRANSFERS as u32)
+            .await
+            .unwrap();
+        let waited = Arc::new(sqlx_core::request_telemetry::Metrics::default());
+        let waiter = {
+            let repo = repo.clone();
+            let waited = Arc::clone(&waited);
+            tokio::spawn(sqlx_core::request_telemetry::scope(waited, async move {
+                let _permit = repo.large_transfer_permit(large).await;
+            }))
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+        drop(held);
+        tokio::time::timeout(std::time::Duration::from_secs(5), waiter)
+            .await
+            .expect("the waiter is released with the permits")
+            .unwrap();
+
+        assert!(waited.snapshot().lock_wait_ns >= 500_000_000);
+        let lines = lines.0.lock().unwrap();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        let names: Vec<&str> = lines[0].keys().map(String::as_str).collect();
+        assert_eq!(names, ["elapsed_ms", "event", "message", "suppressed"]);
+        assert_eq!(lines[0]["event"], "large_transfer_slow_wait");
+        assert_eq!(
+            lines[0]["message"],
+            "large transfer permit wait exceeded the slow-wait threshold"
+        );
+        assert_eq!(lines[0]["suppressed"], "0");
+        assert!(lines[0]["elapsed_ms"].parse::<u64>().unwrap() >= 500);
     }
 
     /// The node's statement timeouts (TC-1054), as a save on PostgreSQL runs
@@ -4057,6 +4409,132 @@ mod tests {
                 wal_prefix_sha256: wal_sha256(wal),
             }]
         );
+    }
+
+    /// TC-4642: a PostgreSQL WAL-delta save for a caller that derives from a
+    /// known checkpoint does not read the row first; the compare-and-swap
+    /// UPDATE returns the new size. A base that is not the stored one is still
+    /// refused with the lineage error and writes nothing, and a row that is not
+    /// there is still a missing checkpoint. Run for the single-statement pool
+    /// path and for the purge-fence transaction path.
+    #[tokio::test]
+    async fn postgres_delta_save_checks_its_base_in_the_update() {
+        let Some(fixture) = crate::test_support::PostgresTestSchema::new(
+            "postgres_delta_save_checks_its_base_in_the_update",
+        )
+        .await
+        else {
+            return;
+        };
+        let space = "tinycloud:pkh:eip155:1:0x0000000000000000000000000000000000000002:delta-cas";
+        let keys = std::sync::Arc::new(
+            crate::space_purge_ledger::LedgerKeys::new(
+                "test".into(),
+                std::collections::BTreeMap::from([("test".into(), vec![7; 32])]),
+            )
+            .unwrap(),
+        );
+        let fence =
+            std::sync::Arc::new(crate::space_purge_fence::SpacePurgeFence::new(keys.clone()));
+        fence.set_serving_ready(true);
+        let pool = SeaOrmDatabaseArtifactRepository::new(fixture.conn.clone());
+        let fenced = SeaOrmDatabaseArtifactRepository::new(fixture.conn.clone())
+            .with_space_purge_fence(Some(fence));
+        for (label, repo) in [("pool", pool), ("fence", fenced)] {
+            let name = label;
+            let base = repo
+                .save(
+                    "sql",
+                    space,
+                    name,
+                    b"checkpoint".to_vec().into(),
+                    ArtifactExpectation::Absent,
+                )
+                .await
+                .unwrap();
+            let derived = |revision: i64, checkpoint: &str| ArtifactExpectation::Derived {
+                revision,
+                checkpoint_content_hash: checkpoint.to_string(),
+            };
+            let saved = repo
+                .save_delta(
+                    "sql",
+                    space,
+                    name,
+                    b"first-wal".to_vec().into(),
+                    derived(base.revision, &base.checkpoint_content_hash),
+                )
+                .await
+                .unwrap();
+            assert_eq!(saved.revision, base.revision + 1, "{label}");
+            assert_eq!(saved.delta_size_bytes, 9, "{label}");
+            assert_eq!(saved.size_bytes, 10 + 9, "{label}: checkpoint plus the WAL");
+            let row = |name: &'static str| {
+                let conn = fixture.conn.clone();
+                async move {
+                    database_artifact::Entity::find_by_id((
+                        "sql".to_string(),
+                        space.to_string(),
+                        name.to_string(),
+                    ))
+                    .one(&conn)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                }
+            };
+            let stored = row(name).await;
+            assert_eq!(stored.revision, saved.revision, "{label}");
+            assert_eq!(stored.size_bytes, saved.size_bytes, "{label}");
+            assert_eq!(stored.delta_payload.as_deref(), Some(&b"first-wal"[..]));
+
+            // The revision the caller read is no longer current.
+            let err = repo
+                .save_delta(
+                    "sql",
+                    space,
+                    name,
+                    b"stale-revision".to_vec().into(),
+                    derived(base.revision, &base.checkpoint_content_hash),
+                )
+                .await
+                .expect_err("a delta on a superseded revision must not attach");
+            assert!(
+                matches!(err, DatabaseArtifactError::StaleLineage),
+                "{label}: {err:?}"
+            );
+            // The revision is current but the checkpoint it hydrated is not.
+            let err = repo
+                .save_delta(
+                    "sql",
+                    space,
+                    name,
+                    b"stale-checkpoint".to_vec().into(),
+                    derived(saved.revision, "another-checkpoint"),
+                )
+                .await
+                .expect_err("a delta on another checkpoint must not attach");
+            assert!(
+                matches!(err, DatabaseArtifactError::StaleLineage),
+                "{label}: {err:?}"
+            );
+            assert_eq!(row(name).await, stored, "{label}: nothing was written");
+
+            let err = repo
+                .save_delta(
+                    "sql",
+                    space,
+                    "never-saved",
+                    b"wal".to_vec().into(),
+                    derived(1, "checkpoint"),
+                )
+                .await
+                .expect_err("a delta needs a checkpoint to attach to");
+            assert!(
+                matches!(err, DatabaseArtifactError::MissingCheckpoint),
+                "{label}: {err:?}"
+            );
+        }
     }
 
     #[tokio::test]

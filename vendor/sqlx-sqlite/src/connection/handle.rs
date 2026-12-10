@@ -58,9 +58,11 @@ impl ConnectionHandle {
     }
 
     pub(crate) fn exec(&mut self, query: impl Into<String>) -> Result<(), Error> {
-        let _query_timer = sqlx_core::request_telemetry::QueryTimer::new();
-        let query = query.into();
-        let query = CString::new(query).map_err(|_| err_protocol!("query contains nul bytes"))?;
+        let query =
+            CString::new(query.into()).map_err(|_| err_protocol!("query contains nul bytes"))?;
+        let _query_timer = sqlx_core::request_telemetry::QueryTimer::new_with_sql(
+            query.to_str().expect("query came from UTF-8 String"),
+        );
 
         // SAFETY: we have exclusive access to the database handle
         unsafe {

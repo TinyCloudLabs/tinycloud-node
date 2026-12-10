@@ -27,6 +27,11 @@ mod operation_actor_tests;
 pub mod policy;
 
 const PAGE: usize = 64;
+/// The completed purge whose residue sweep is due. Read bare to probe for work,
+/// and with `FOR UPDATE SKIP LOCKED` to claim it under the purge guard.
+const DUE_SWEEP: &str = "SELECT purge_id FROM space_purge_job j WHERE phase='complete' AND next_attempt_at<=clock_timestamp()
+         AND EXISTS(SELECT 1 FROM space_purge_shared_residue r WHERE r.purge_id=j.purge_id)
+         ORDER BY next_attempt_at,purge_id LIMIT 1";
 pub const SWEEP_INTERVAL_SECONDS: i64 = 24 * 60 * 60;
 
 pub async fn lock<C: ConnectionTrait>(db: &C) -> Result<(), DbErr> {
@@ -46,6 +51,11 @@ pub async fn operation<C: ConnectionTrait>(db: &C) -> Result<(), DbErr> {
     }
     Ok(())
 }
+
+/// The shared purge guard as a materialized CTE, for statements that must take
+/// it before their first signed-record write.
+pub(crate) const OPERATION_GUARD_CTE: &str =
+    "purge_guard AS MATERIALIZED (SELECT pg_advisory_xact_lock_shared(1413698384,2871))";
 
 /// The first signed-record write already ensures its actor FK prerequisites.
 /// Materializing the lock CTE makes it a prerequisite of that same INSERT,
@@ -84,7 +94,7 @@ pub(crate) async fn operation_actors_locking<C: ConnectionTrait>(
             ),
             None => (String::new(), ""),
         };
-        let sql=format!("WITH purge_guard AS MATERIALIZED (SELECT pg_advisory_xact_lock_shared(1413698384,2871)){extra_cte}
+        let sql=format!("WITH {OPERATION_GUARD_CTE}{extra_cte}
             INSERT INTO actor(id) SELECT actors.id FROM purge_guard{extra_join} CROSS JOIN (VALUES {placeholders}) AS actors(id) ON CONFLICT(id) DO NOTHING");
         db.execute(Statement::from_sql_and_values(
             DatabaseBackend::Postgres,
@@ -730,10 +740,10 @@ async fn accounting(
 /// TC-4092: remember every revocation this page is about to delete. The
 /// `revocation` row names the revoker and carries the signed bytes, so it goes
 /// with the delegation; without a trace, posting the same signed bytes again
-/// would register a revoked delegation as new. Keyed by canonical hash (read
-/// from the alias row, so before the alias delete). A revocation of a target
-/// outside `page` is included: the foreign key forbids deleting a target that
-/// still has one, so that set is empty unless the key changes.
+/// would register a revoked delegation as new. Keyed as [`insert_tombstones`]
+/// says (read from the alias rows, so before the alias delete). A revocation
+/// of a target outside `page` is included: the foreign key forbids deleting a
+/// target that still has one, so that set is empty unless the key changes.
 async fn write_tombstones(
     tx: &DatabaseTransaction,
     page: &[Hash],
@@ -756,10 +766,15 @@ async fn write_tombstones(
     .await
 }
 
-/// One tombstone per revoked delegation, keyed by canonical hash; `revoked`
-/// holds the stored id and, when known, the revocation time. Shared by the
-/// `revocation` rows and the Policy/v3 revocation stores (`policy::remove`'s
-/// caller). Must run while the delegation and alias rows still exist.
+/// Tombstones for each revoked delegation, keyed by its canonical hash, by
+/// the revoked id, and by the stored id of every encoding with that canonical
+/// hash (a high-S or low-S ECDSA UCAN twin, a historical CACAO encoding).
+/// Registration checks the canonical hash; signed-URL and hook tickets cite
+/// stored ids, and purge deletes the alias rows that would link them.
+/// `revoked` holds the revoked ids and, when known, the revocation time.
+/// Shared by the `revocation` rows and the Policy/v3 revocation stores
+/// (`policy::remove`'s caller). Must run while the delegation and alias rows
+/// still exist.
 pub(super) async fn insert_tombstones(
     tx: &DatabaseTransaction,
     revoked: Vec<(Hash, Option<OffsetDateTime>)>,
@@ -768,13 +783,34 @@ pub(super) async fn insert_tombstones(
         return Ok(());
     }
     let targets: Vec<Hash> = revoked.iter().map(|(id, _)| *id).collect();
-    let canonical: HashMap<Hash, Hash> = delegation_cid_alias::Entity::find()
-        .filter(delegation_cid_alias::Column::Id.is_in(targets.iter().copied()))
+    // The targets' alias rows and every alias row sharing a canonical hash
+    // with one, or naming a target as its canonical hash (a revocation of a
+    // canonical id), in one indexed read.
+    let family = delegation_cid_alias::Entity::find()
+        .filter(
+            Condition::any()
+                .add(delegation_cid_alias::Column::Id.is_in(targets.iter().copied()))
+                .add(delegation_cid_alias::Column::Canonical.is_in(targets.iter().copied()))
+                .add(
+                    delegation_cid_alias::Column::Canonical.in_subquery(
+                        sea_orm::sea_query::Query::select()
+                            .column(delegation_cid_alias::Column::Canonical)
+                            .from(delegation_cid_alias::Entity)
+                            .and_where(
+                                delegation_cid_alias::Column::Id.is_in(targets.iter().copied()),
+                            )
+                            .to_owned(),
+                    ),
+                ),
+        )
         .all(tx)
-        .await?
-        .into_iter()
-        .map(|alias| (alias.id, alias.canonical))
-        .collect();
+        .await?;
+    let mut canonical = HashMap::with_capacity(family.len());
+    let mut encodings: HashMap<Hash, Vec<Hash>> = HashMap::new();
+    for alias in family {
+        canonical.insert(alias.id, alias.canonical);
+        encodings.entry(alias.canonical).or_default().push(alias.id);
+    }
     let expiry: HashMap<Hash, Option<OffsetDateTime>> = delegation::Entity::find()
         .select_only()
         .columns([delegation::Column::Id, delegation::Column::Expiry])
@@ -788,14 +824,17 @@ pub(super) async fn insert_tombstones(
     let mut tombstones = HashMap::new();
     for (target, revoked_at) in revoked {
         let key = canonical.get(&target).copied().unwrap_or(target);
-        tombstones
-            .entry(key)
-            .or_insert_with(|| models::revocation_tombstone::ActiveModel {
-                delegation_canonical: Set(key),
-                delegation_expiry: Set(expiry.get(&target).copied().flatten()),
-                revoked_at: Set(revoked_at),
-                recorded_at: Set(recorded_at),
-            });
+        let stored = encodings.get(&key).into_iter().flatten().copied();
+        for key in [key, target].into_iter().chain(stored) {
+            tombstones
+                .entry(key)
+                .or_insert_with(|| models::revocation_tombstone::ActiveModel {
+                    delegation_canonical: Set(key),
+                    delegation_expiry: Set(expiry.get(&target).copied().flatten()),
+                    revoked_at: Set(revoked_at),
+                    recorded_at: Set(recorded_at),
+                });
+        }
     }
     match models::revocation_tombstone::Entity::insert_many(tombstones.into_values())
         .on_conflict(
@@ -814,10 +853,11 @@ pub(super) async fn insert_tombstones(
 }
 
 /// TC-4092: a deleted delegation takes its renewal rows with it. A lease row
-/// is keyed by the lease delegation's id and the original's canonical hash; a
-/// revocation left it `active`, so after the revocation row went a surviving
-/// row would be a live lease for revoked or deleted records. Stamps first:
-/// `renewal_stamp.lease_cid` has a foreign key to `renewal_lease`.
+/// is keyed by the lease delegation's id and the stored id of its original
+/// (the id the lease names); the original's canonical hash is matched as
+/// well. A revocation left it `active`, so after the revocation row went a
+/// surviving row would be a live lease for revoked or deleted records. Stamps
+/// first: `renewal_stamp.lease_cid` has a foreign key to `renewal_lease`.
 async fn remove_renewal_rows(
     tx: &DatabaseTransaction,
     page: &[Hash],
@@ -951,6 +991,24 @@ async fn remove_records(
             )
             .exec(tx)
             .await?;
+        if tx.get_database_backend() == DatabaseBackend::Postgres {
+            let placeholders = (1..=page.len())
+                .map(|index| format!("${index}"))
+                .collect::<Vec<_>>()
+                .join(",");
+            tx.execute(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                format!("DELETE FROM kv_erasure_release WHERE invocation IN ({placeholders})"),
+                page.iter().copied().map(Into::into),
+            ))
+            .await?;
+            tx.execute(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                format!("DELETE FROM kv_erasure WHERE delete_invocation IN ({placeholders})"),
+                page.iter().copied().map(Into::into),
+            ))
+            .await?;
+        }
         models::kv_write::Entity::delete_many()
             .filter(models::kv_write::Column::Invocation.is_in(page.iter().copied()))
             .exec(tx)
@@ -1062,11 +1120,12 @@ pub async fn terminate_space_leases<C: ConnectionTrait>(db: &C, space: &str) -> 
             "({column} = CAST($1 AS TEXT) OR substr({column}, 1, length(CAST($1 AS TEXT)) + 1) = CAST($1 AS TEXT) || '/')"
         )
     };
+    // A lease names the stored id of its original (the CID the lease cites),
+    // not its canonical hash.
     let sql = format!(
         "UPDATE renewal_lease SET state = 'revoked' WHERE state <> 'revoked' AND EXISTS (
             SELECT 1 FROM ability a
-            WHERE COALESCE((SELECT x.canonical FROM delegation_cid_alias x WHERE x.id = a.delegation), a.delegation)
-                  = renewal_lease.original_canonical
+            WHERE a.delegation = renewal_lease.original_canonical
               AND {named}
               AND NOT EXISTS (SELECT 1 FROM ability b WHERE b.delegation = a.delegation AND NOT {other}))",
         named = names("a.resource"),
@@ -1123,6 +1182,8 @@ pub(crate) async fn complete_space(
     for sql in [
         "DELETE FROM current_kv WHERE space=$1",
         "DELETE FROM kv_delete WHERE space=$1",
+        "DELETE FROM kv_erasure WHERE space=$1",
+        "DELETE FROM kv_erasure_release WHERE space=$1",
         "DELETE FROM kv_write WHERE space=$1",
         "DELETE FROM event_order WHERE space=$1",
         "DELETE FROM epoch_order WHERE space=$1",
@@ -1235,12 +1296,46 @@ pub async fn sweep_next(
     keys: &LedgerKeys,
     encryption: Option<&ColumnEncryption>,
 ) -> Result<bool, DbErr> {
+    // TC-4519: the worker runs this every 10 s, and the guard is the exclusive
+    // key every write transaction takes shared as its first statement. A
+    // blocking exclusive request queues behind the slowest open writer and
+    // holds every NEW writer behind itself, so an idle tick must never ask for
+    // it. Look for due work first, without the guard (a plain read), and
+    // return when there is none.
+    if db
+        .query_one(Statement::from_string(
+            DatabaseBackend::Postgres,
+            DUE_SWEEP.to_owned(),
+        ))
+        .await?
+        .is_none()
+    {
+        return Ok(false);
+    }
     let tx = db.begin().await?;
-    lock(&tx).await?;
-    let row=tx.query_one(Statement::from_string(DatabaseBackend::Postgres,
-        "SELECT purge_id FROM space_purge_job j WHERE phase='complete' AND next_attempt_at<=clock_timestamp()
-         AND EXISTS(SELECT 1 FROM space_purge_shared_residue r WHERE r.purge_id=j.purge_id)
-         ORDER BY next_attempt_at,purge_id LIMIT 1 FOR UPDATE SKIP LOCKED".to_owned())).await?;
+    // Work is due: take the guard only if it is free right now. An open writer
+    // holds it shared; skipping leaves the job due, and the next tick retries.
+    let free = tx
+        .query_one(Statement::from_string(
+            DatabaseBackend::Postgres,
+            "SELECT pg_try_advisory_xact_lock(1413698384,2871) AS free".to_owned(),
+        ))
+        .await?
+        .map(|row| row.try_get::<bool>("", "free"))
+        .transpose()?
+        .unwrap_or(false);
+    if !free {
+        tx.rollback().await?;
+        tracing::debug!("space purge residue sweep deferred: purge guard is held");
+        return Ok(false);
+    }
+    // Claim the job again under the guard: the probe above ran without it.
+    let row = tx
+        .query_one(Statement::from_string(
+            DatabaseBackend::Postgres,
+            format!("{DUE_SWEEP} FOR UPDATE SKIP LOCKED"),
+        ))
+        .await?;
     let Some(row) = row else {
         tx.rollback().await?;
         return Ok(false);
@@ -1337,4 +1432,92 @@ pub fn metric(purge_hash: &[u8], retained: u64) {
             .set(retained.min(i64::MAX as u64) as i64);
     }
     tracing::info!(target:"tinycloud::space_purge",purge_hash=%hash,retained_signed_records=retained,"Purge signed-record accounting");
+}
+
+#[cfg(test)]
+mod erasure_residue_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn postgres_record_sweep_removes_erasure_for_deleted_invocation_only() {
+        let Some(fixture) = crate::test_support::PostgresTestSchema::new(
+            "postgres_record_sweep_removes_erasure_for_deleted_invocation_only",
+        )
+        .await
+        else {
+            return;
+        };
+        let db = &fixture.conn;
+
+        let purged = hash(b"purged delete invocation");
+        let kept = hash(b"unrelated delete invocation");
+        for (space, invocation) in [
+            ("other-space", purged),
+            ("other-space", kept),
+            ("third-space", kept),
+        ] {
+            db.execute(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "INSERT INTO kv_erasure (space,delete_invocation,key,key_hash,delete_seq,delete_epoch,delete_epoch_seq,tier,tier_source,tier_reason,deadline_at,due_at)
+                 VALUES ($1,$2,'test-key',decode(repeat('00',32),'hex'),1,$2,1,'unknown','none','no_entry',now()+interval '7 days',now()+interval '6 days')",
+                [space.into(), invocation.into()],
+            ))
+            .await
+            .unwrap();
+        }
+        for (space, invocation) in [
+            ("other-space", purged),
+            ("other-space", kept),
+            ("third-space", kept),
+        ] {
+            db.execute(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "INSERT INTO kv_erasure_release (space,invocation,key_hash,key,released_at)
+                 VALUES ($1,$2,decode(repeat('00',32),'hex'),'test-key',now())",
+                [space.into(), invocation.into()],
+            ))
+            .await
+            .unwrap();
+        }
+
+        let tx = db.begin().await.unwrap();
+        remove_records_for_test(&tx, &HashSet::from([purged]))
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        let remaining = db
+            .query_all(Statement::from_string(
+                DatabaseBackend::Postgres,
+                "SELECT space, delete_invocation FROM kv_erasure ORDER BY space".to_owned(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            remaining
+                .iter()
+                .map(|row| (
+                    row.try_get::<String>("", "space").unwrap(),
+                    row.try_get::<Hash>("", "delete_invocation").unwrap()
+                ))
+                .collect::<Vec<_>>(),
+            vec![("other-space".into(), kept), ("third-space".into(), kept)]
+        );
+        let remaining_release = db
+            .query_all(Statement::from_string(
+                DatabaseBackend::Postgres,
+                "SELECT space, invocation FROM kv_erasure_release ORDER BY space".to_owned(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            remaining_release
+                .iter()
+                .map(|row| (
+                    row.try_get::<String>("", "space").unwrap(),
+                    row.try_get::<Hash>("", "invocation").unwrap()
+                ))
+                .collect::<Vec<_>>(),
+            vec![("other-space".into(), kept), ("third-space".into(), kept)]
+        );
+    }
 }

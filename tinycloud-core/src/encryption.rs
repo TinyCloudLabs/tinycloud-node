@@ -268,17 +268,17 @@ impl ColumnEncryption {
         self.open(data, kid, 2, &aad)
     }
 
-    /// Select compatibility by stored metadata, independently of the value prefix.
-    /// Format 2 requires v2; strict mode also refuses plaintext in format 0.
-    pub fn decrypt_recorded(
+    /// Select compatibility by stored metadata, borrowing `data` directly when
+    /// it is stored as unencrypted legacy bytes under non-strict mode.
+    pub fn decrypt_recorded_cow<'a>(
         &self,
-        data: &[u8],
+        data: &'a [u8],
         binding: RowBinding<'_>,
         format: i16,
-    ) -> Result<Vec<u8>, EncryptionError> {
+    ) -> Result<std::borrow::Cow<'a, [u8]>, EncryptionError> {
         match format {
             FORMAT_V2 if data.first().copied() == Some(VERSION_KEYRING) => {
-                self.decrypt(data, binding)
+                self.decrypt(data, binding).map(std::borrow::Cow::Owned)
             }
             FORMAT_LEGACY => {
                 if !self.strict
@@ -287,13 +287,25 @@ impl ColumnEncryption {
                         Some(VERSION_LEGACY | VERSION_KEYRING)
                     )
                 {
-                    Ok(data.to_vec())
+                    Ok(std::borrow::Cow::Borrowed(data))
                 } else {
-                    self.decrypt(data, binding)
+                    self.decrypt(data, binding).map(std::borrow::Cow::Owned)
                 }
             }
             _ => Err(EncryptionError::UnsupportedVersion),
         }
+    }
+
+    /// Select compatibility by stored metadata, independently of the value prefix.
+    /// Format 2 requires v2; strict mode also refuses plaintext in format 0.
+    pub fn decrypt_recorded(
+        &self,
+        data: &[u8],
+        binding: RowBinding<'_>,
+        format: i16,
+    ) -> Result<Vec<u8>, EncryptionError> {
+        self.decrypt_recorded_cow(data, binding, format)
+            .map(std::borrow::Cow::into_owned)
     }
 
     fn open(
@@ -342,6 +354,22 @@ pub fn maybe_encrypt(
     }
 }
 
+/// Decode with the recorded format, borrowing `data` without copying when
+/// plaintext legacy storage applies.
+pub fn maybe_decrypt_cow<'a>(
+    enc: Option<&ColumnEncryption>,
+    data: &'a [u8],
+    binding: RowBinding<'_>,
+    format: i16,
+) -> Result<std::borrow::Cow<'a, [u8]>, EncryptionError> {
+    match enc {
+        Some(e) => e.decrypt_recorded_cow(data, binding, format),
+        None if format == FORMAT_LEGACY => Ok(std::borrow::Cow::Borrowed(data)),
+        None if format == FORMAT_V2 => Err(EncryptionError::EncryptionRequired),
+        None => Err(EncryptionError::UnsupportedVersion),
+    }
+}
+
 /// Decode with the recorded format, requiring a key for recorded v2 values.
 pub fn maybe_decrypt(
     enc: Option<&ColumnEncryption>,
@@ -349,12 +377,7 @@ pub fn maybe_decrypt(
     binding: RowBinding<'_>,
     format: i16,
 ) -> Result<Vec<u8>, EncryptionError> {
-    match enc {
-        Some(e) => e.decrypt_recorded(data, binding, format),
-        None if format == FORMAT_LEGACY => Ok(data.to_vec()),
-        None if format == FORMAT_V2 => Err(EncryptionError::EncryptionRequired),
-        None => Err(EncryptionError::UnsupportedVersion),
-    }
+    maybe_decrypt_cow(enc, data, binding, format).map(std::borrow::Cow::into_owned)
 }
 
 #[cfg(test)]

@@ -14,9 +14,10 @@ use crate::{hash::Hash, types::Ability};
 use sea_orm::{
     entity::prelude::*,
     sea_query::{Alias, Expr, OnConflict},
-    Condition, ConnectionTrait, DatabaseBackend, QueryFilter, QueryOrder,
+    Condition, ConnectionTrait, DatabaseBackend, QueryFilter, QueryOrder, Statement,
 };
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 use tinycloud_auth::{
@@ -183,7 +184,9 @@ pub(crate) async fn process<C: ConnectionTrait>(
     let now = OffsetDateTime::now_utc();
     validate(db, &i, Some(now), auth_graph, delegated_sql_caveats).await?;
 
-    save(db, i, Some(now), serialized, ops, encryption).await
+    // Public mode currently dispatches through process_admitted; keep this
+    // save boxed if a future entry point dispatches directly to process.
+    Box::pin(save(db, i, Some(now), serialized, ops, encryption)).await
 }
 
 /// Persist a mutation whose authorization was completed by a trusted
@@ -200,14 +203,14 @@ pub(crate) async fn process_internal<C: ConnectionTrait>(
     for space in i.spaces() {
         crate::request_telemetry::observe_space(space);
     }
-    save(
+    Box::pin(save(
         db,
         i,
         Some(OffsetDateTime::now_utc()),
         serialized,
         ops,
         encryption,
-    )
+    ))
     .await
 }
 
@@ -242,7 +245,7 @@ pub(crate) async fn process_admitted<C: ConnectionTrait>(
     let now = OffsetDateTime::now_utc();
     validate(db, &i, Some(now), auth_graph, delegated_sql_caveats).await?;
 
-    save(db, i, Some(now), serialized, ops, encryption).await
+    Box::pin(save(db, i, Some(now), serialized, ops, encryption)).await
 }
 
 /// TC-409: authorize an already-admitted, non-mutating invocation without
@@ -757,7 +760,7 @@ async fn validate_capabilities<C: ConnectionTrait>(
             // are NOT trusted on their own — they are only authorized when
             // the persisted chain ability row already has a matching or
             // stricter caveat.
-            let mut terminal_cids = std::collections::HashSet::new();
+            let mut terminal_ids = std::collections::HashSet::new();
             for id in root_ids.iter().flat_map(|id| graph.chain_ids_from(id)) {
                 if graph.is_parentless(&id)
                     && graph.delegation(&id).is_some_and(|row| {
@@ -766,13 +769,13 @@ async fn validate_capabilities<C: ConnectionTrait>(
                             .any(|cap| !is_root_authority(cap, &row.delegator))
                     })
                 {
-                    terminal_cids.insert(id.to_cid(0x55).to_string());
+                    terminal_ids.insert(id);
                 }
             }
-            let registered_policy_roots = if terminal_cids.is_empty() {
+            let registered_policy_roots = if terminal_ids.is_empty() {
                 std::collections::HashSet::new()
             } else {
-                Box::pin(live_policy_roots(db, terminal_cids)).await?
+                Box::pin(live_policy_roots(db, terminal_ids)).await?
             };
             for c in &dependant_caps {
                 // TC-119: ability containment is registry-aware. A parent
@@ -876,22 +879,27 @@ async fn validate_capabilities<C: ConnectionTrait>(
     }
 }
 
-/// The live registered policy roots among `root_cids`. Its own function and
-/// boxed at the call site: the sea-orm select held across this await is 1.7 KB
-/// that every `validate_capabilities` caller's future (and, unoptimized, every
-/// poll frame up to the request handler) would otherwise carry.
+/// The CIDs of the live registered policy roots among `roots`: each has its
+/// own registry row, and no stored encoding of it has a revoked row
+/// (TC-4366). Its own function and boxed at the call site: the sea-orm select
+/// held across this await is 1.7 KB that every `validate_capabilities`
+/// caller's future (and, unoptimized, every poll frame up to the request
+/// handler) would otherwise carry.
 async fn live_policy_roots<C: ConnectionTrait>(
     db: &C,
-    root_cids: std::collections::HashSet<String>,
+    roots: std::collections::HashSet<Hash>,
 ) -> Result<std::collections::HashSet<String>, DbErr> {
-    Ok(policy_v3_root::Entity::find()
-        .filter(policy_v3_root::Column::RootCid.is_in(root_cids))
-        .filter(policy_v3_root::Column::RevokedAt.is_null())
-        .filter(policy_v3_root::Column::RevocationBytes.is_null())
-        .all(db)
-        .await?
+    let rows =
+        crate::models::revocation::policy_root_rows(db, &roots.into_iter().collect::<Vec<_>>())
+            .await?;
+    let revoked = rows
+        .iter()
+        .filter_map(|(id, _, revoked)| revoked.then_some(*id))
+        .collect::<std::collections::HashSet<_>>();
+    Ok(rows
         .into_iter()
-        .map(|row| row.root_cid)
+        .filter(|(id, cid, _)| !revoked.contains(id) && *cid == id.to_cid(0x55).to_string())
+        .map(|(_, cid, _)| cid)
         .collect())
 }
 
@@ -1008,52 +1016,126 @@ async fn save<C: ConnectionTrait>(
         ),
     );
 
-    // Ensure the invoker actor exists before inserting the invocation
-    crate::space_purge_records::operation_actors(db, &[&invocation.invoker]).await?;
-
-    match Entity::insert(ActiveModel::from(Model {
-        id: hash,
-        issued_at,
-        serialization: stored_serialization,
-        serialization_format: if encryption.is_some() { 2 } else { 0 },
-        facts: None,
-        invoker,
-    }))
-    .on_conflict(OnConflict::column(Column::Id).do_nothing().to_owned())
-    .exec(db)
-    .await
-    {
-        Err(DbErr::RecordNotInserted) => return Ok(hash),
-        r => {
-            r?;
-        }
-    };
-
-    // save invoked abilities
-    if !invocation.capabilities.is_empty() {
-        invoked_abilities::Entity::insert_many(invocation.capabilities.into_iter().map(|c| {
-            invoked_abilities::ActiveModel::from(invoked_abilities::Model {
+    // Ensure the invoker actor exists before inserting the invocation. On
+    // PostgreSQL the actor, the invocation, its abilities and parents and
+    // the leading `kv/put` writes are one statement.
+    let mut fused_writes = 0;
+    if db.get_database_backend() == DatabaseBackend::Postgres {
+        let writes: Vec<kv_write::Model> = parameters
+            .iter()
+            .map_while(|param| match param {
+                VersionedOperation::KvWrite {
+                    key,
+                    value,
+                    generation,
+                    metadata,
+                    size,
+                    space,
+                    seq,
+                    epoch,
+                    epoch_seq,
+                } => Some(kv_write::Model {
+                    invocation: hash,
+                    key: key.clone().into(),
+                    value: *value,
+                    generation: *generation,
+                    space: space.clone().into(),
+                    metadata: metadata.clone(),
+                    size: Some(*size),
+                    seq: *seq,
+                    epoch: *epoch,
+                    epoch_seq: *epoch_seq,
+                }),
+                VersionedOperation::KvDelete { .. } => None,
+            })
+            .take(MAX_FUSED_KV_WRITES)
+            .collect();
+        let abilities: Vec<invoked_abilities::Model> = invocation
+            .capabilities
+            .into_iter()
+            .map(|c| invoked_abilities::Model {
                 invocation: hash,
                 resource: c.resource,
                 ability: c.ability,
             })
-        }))
-        .exec(db)
-        .await?;
-    }
-    // save parent relationships
-    if !invocation.parents.is_empty() {
-        parent_delegations::Entity::insert_many(invocation.parents.into_iter().map(|p| {
-            parent_delegations::ActiveModel::from(parent_delegations::Model {
+            .collect();
+        let parents: Vec<parent_delegations::Model> = invocation
+            .parents
+            .into_iter()
+            .map(|p| parent_delegations::Model {
                 child: hash,
                 parent: p.into(),
             })
-        }))
-        .exec(db)
+            .collect();
+        let inserted = insert_signed_records_postgres(
+            db,
+            Model {
+                id: hash,
+                issued_at,
+                serialization: stored_serialization,
+                serialization_format: if encryption.is_some() { 2 } else { 0 },
+                facts: None,
+                invoker,
+            },
+            abilities,
+            parents,
+            &writes,
+        )
         .await?;
+        if !inserted {
+            return Ok(hash);
+        }
+        for write in &writes {
+            upsert_current_kv(db, write.clone()).await?;
+        }
+        fused_writes = writes.len();
+    } else {
+        crate::space_purge_records::operation_actors(db, &[&invocation.invoker]).await?;
+
+        match Entity::insert(ActiveModel::from(Model {
+            id: hash,
+            issued_at,
+            serialization: stored_serialization,
+            serialization_format: if encryption.is_some() { 2 } else { 0 },
+            facts: None,
+            invoker,
+        }))
+        .on_conflict(OnConflict::column(Column::Id).do_nothing().to_owned())
+        .exec(db)
+        .await
+        {
+            Err(DbErr::RecordNotInserted) => return Ok(hash),
+            r => {
+                r?;
+            }
+        };
+
+        // save invoked abilities
+        if !invocation.capabilities.is_empty() {
+            invoked_abilities::Entity::insert_many(invocation.capabilities.into_iter().map(|c| {
+                invoked_abilities::ActiveModel::from(invoked_abilities::Model {
+                    invocation: hash,
+                    resource: c.resource,
+                    ability: c.ability,
+                })
+            }))
+            .exec(db)
+            .await?;
+        }
+        // save parent relationships
+        if !invocation.parents.is_empty() {
+            parent_delegations::Entity::insert_many(invocation.parents.into_iter().map(|p| {
+                parent_delegations::ActiveModel::from(parent_delegations::Model {
+                    child: hash,
+                    parent: p.into(),
+                })
+            }))
+            .exec(db)
+            .await?;
+        }
     }
 
-    for param in &parameters {
+    for param in parameters.iter().skip(fused_writes) {
         match param {
             VersionedOperation::KvWrite {
                 key,
@@ -1120,6 +1202,51 @@ async fn save<C: ConnectionTrait>(
                 }))
                 .exec(db)
                 .await?;
+                // The DB clock, not the signed invocation time, starts the
+                // seven-day unknown-tier window. No billing read occurs here.
+                let backend = db.get_database_backend();
+                let (p, deadline, due) = match backend {
+                    DatabaseBackend::Postgres => (
+                        "$1,$2,$3,$4,$5,$6,$7",
+                        "CURRENT_TIMESTAMP + INTERVAL '7 days'",
+                        "CURRENT_TIMESTAMP + INTERVAL '6 days'",
+                    ),
+                    DatabaseBackend::Sqlite => (
+                        "?,?,?,?,?,?,?",
+                        "datetime('now','+7 days')",
+                        "datetime('now','+6 days')",
+                    ),
+                    DatabaseBackend::MySql => (
+                        "?,?,?,?,?,?,?",
+                        "DATE_ADD(CURRENT_TIMESTAMP, INTERVAL 7 DAY)",
+                        "DATE_ADD(CURRENT_TIMESTAMP, INTERVAL 6 DAY)",
+                    ),
+                };
+                // KEY is reserved on MySQL; quote the column on every backend.
+                let key_column = if backend == DatabaseBackend::MySql {
+                    "`key`"
+                } else {
+                    "\"key\""
+                };
+                db.execute(Statement::from_sql_and_values(
+                    backend,
+                    format!(
+                        "INSERT INTO kv_erasure
+                         (space, delete_invocation, {key_column}, key_hash, delete_seq, delete_epoch, delete_epoch_seq,
+                          accepted_at, tier, tier_source, tier_reason, deadline_at, due_at)
+                         VALUES ({p}, CURRENT_TIMESTAMP, 'unknown', 'none', 'no_entry', {deadline}, {due})"
+                    ),
+                    [
+                        space.to_string().into(),
+                        Vec::<u8>::from(hash).into(),
+                        key.as_str().to_owned().into(),
+                        Sha256::digest(key.as_str().as_bytes()).to_vec().into(),
+                        (*seq).into(),
+                        Vec::<u8>::from(*epoch).into(),
+                        (*epoch_seq).into(),
+                    ],
+                ))
+                .await?;
                 // TC-732: the tombstone records the delete's own position, so
                 // `current_kv.(seq, epoch, epoch_seq)` stays the position of
                 // the key's last visible change and the change feed delivers
@@ -1139,6 +1266,127 @@ async fn save<C: ConnectionTrait>(
     enqueue_kv_webhook_deliveries(db, hash, &invocation.invoker, issued_at, &parameters).await?;
 
     Ok(hash)
+}
+
+/// Most `kv/put` rows one fused insert statement carries: 10 bind values each,
+/// far below PostgreSQL's limit of 65535 binds per statement.
+const MAX_FUSED_KV_WRITES: usize = 2_000;
+
+/// One `INSERT ... SELECT` CTE named `cte` for `models`: a row of the
+/// `A` table per model, selected from `source` so that it inserts nothing
+/// when `source` returns no row. `tail` follows the select. Bind values are
+/// appended to `binds`.
+fn insert_cte<A, M>(
+    cte: &str,
+    source: &str,
+    tail: &str,
+    models: Vec<M>,
+    binds: &mut Vec<Value>,
+) -> String
+where
+    A: ActiveModelTrait + From<M>,
+{
+    use sea_orm::{sea_query::Iden, Iterable};
+    type Col<A> = <<A as ActiveModelTrait>::Entity as EntityTrait>::Column;
+    let table = <A::Entity as Default>::default().table_name().to_owned();
+    let columns: Vec<String> = Col::<A>::iter()
+        .map(|column| format!("\"{}\"", Iden::to_string(&column)))
+        .collect();
+    let column_list = columns.join(",");
+    let selected = columns
+        .iter()
+        .map(|column| format!("v.{column}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let rows = models
+        .into_iter()
+        .map(|model| {
+            let active = A::from(model);
+            let placeholders = Col::<A>::iter()
+                .map(|column| {
+                    binds.push(active.get(column).unwrap());
+                    format!("${}", binds.len())
+                })
+                .collect::<Vec<_>>()
+                .join(",");
+            format!("({placeholders})")
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    format!(
+        "{cte} AS (INSERT INTO \"{table}\" ({column_list}) SELECT {selected} FROM {source} CROSS JOIN (VALUES {rows}) AS v({column_list}){tail})"
+    )
+}
+
+/// PostgreSQL: the invoker's `actor`, the `invocation`, its
+/// `invoked_abilities`, its `parent_delegation` links and the leading
+/// `kv_write` rows in ONE statement (TC-4642). Returns whether the
+/// invocation row was inserted; `false` is a replay, which, as before, stores
+/// nothing but the (idempotent) actor.
+///
+/// The shared purge guard is read by the actor and invocation inserts, so it
+/// is taken before any of them writes, where the unfused path took it. The
+/// invocation insert returns its id; abilities, parents and writes select
+/// from that, so they are written exactly when the invocation was. Every
+/// foreign key is checked at the end of the statement, after all of them.
+async fn insert_signed_records_postgres<C: ConnectionTrait>(
+    db: &C,
+    invocation: Model,
+    abilities: Vec<invoked_abilities::Model>,
+    parents: Vec<parent_delegations::Model>,
+    writes: &[kv_write::Model],
+) -> Result<bool, DbErr> {
+    let mut binds: Vec<Value> = vec![invocation.invoker.clone().into()];
+    let mut ctes = vec![
+        crate::space_purge_records::OPERATION_GUARD_CTE.to_owned(),
+        "actor_ins AS (INSERT INTO actor(id) SELECT actors.id FROM purge_guard CROSS JOIN (VALUES ($1)) AS actors(id) ON CONFLICT(id) DO NOTHING)".to_owned(),
+        insert_cte::<ActiveModel, _>(
+            "inv",
+            "purge_guard",
+            " ON CONFLICT (\"id\") DO NOTHING RETURNING \"id\"",
+            vec![invocation],
+            &mut binds,
+        ),
+    ];
+    if !abilities.is_empty() {
+        ctes.push(insert_cte::<invoked_abilities::ActiveModel, _>(
+            "abilities_ins",
+            "inv",
+            "",
+            abilities,
+            &mut binds,
+        ));
+    }
+    if !parents.is_empty() {
+        ctes.push(insert_cte::<parent_delegations::ActiveModel, _>(
+            "parents_ins",
+            "inv",
+            "",
+            parents,
+            &mut binds,
+        ));
+    }
+    if !writes.is_empty() {
+        ctes.push(insert_cte::<kv_write::ActiveModel, _>(
+            "writes_ins",
+            "inv",
+            "",
+            writes.to_vec(),
+            &mut binds,
+        ));
+    }
+    let row = db
+        .query_one(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            format!(
+                "WITH {} SELECT (SELECT count(*) FROM inv)::bigint",
+                ctes.join(", ")
+            ),
+            binds,
+        ))
+        .await?
+        .ok_or_else(|| DbErr::Custom("a write statement returned no row".to_string()))?;
+    Ok(row.try_get_by_index::<i64>(0)? > 0)
 }
 
 /// Whether the `incoming` row should replace the `existing` `current_kv` row:
@@ -1438,6 +1686,9 @@ async fn enqueue_kv_webhook_deliveries<C: ConnectionTrait>(
     let _ = invocation_hash;
     Ok(())
 }
+
+#[cfg(test)]
+mod fused_save_tests;
 
 #[cfg(test)]
 mod tests {
@@ -2751,6 +3002,121 @@ mod tests {
             ),
             "unexpected rejection: {err:?}"
         );
+    }
+
+    /// TC-4322: an owner grant of decrypt + key.create on exactly the
+    /// TinyChat bot-history secret key admits that key and refuses the network
+    /// root, a string-prefix sibling, a sibling, a child, and the same path on
+    /// another owner's network.
+    #[tokio::test]
+    async fn tc4322_bot_history_key_grant_is_exact() {
+        const OTHER_OWNER: &str = "did:pkh:eip155:1:0x0000000000000000000000000000000000000001";
+        let db = empty_db().await;
+        for actor_id in [KEY_OWNER, KEY_OTHER] {
+            actor::ActiveModel {
+                id: Set(actor_id.to_string()),
+            }
+            .insert(&db)
+            .await
+            .unwrap();
+        }
+        let base = format!("urn:tinycloud:encryption:{KEY_OWNER}:default");
+        let key = format!("{base}/secrets/scoped/tinychat-bot-history/bot-history");
+        let abilities_granted = [
+            "tinycloud.encryption/decrypt",
+            "tinycloud.encryption/key.create",
+        ];
+
+        let grant = crate::hash::hash(b"tc4322-owner-bot-history-grant");
+        delegation::ActiveModel {
+            id: Set(grant),
+            delegator: Set(KEY_OWNER.to_string()),
+            delegatee: Set(KEY_OTHER.to_string()),
+            expiry: Set(None),
+            issued_at: Set(None),
+            not_before: Set(None),
+            facts: Set(None),
+            serialization: Set(grant.as_ref().to_vec()),
+            serialization_format: Set(0),
+            first_seen_at: Default::default(),
+        }
+        .insert(&db)
+        .await
+        .unwrap();
+        delegation_mode::ActiveModel {
+            delegation_id: Set(grant),
+            mode: Set("attenuable".to_string()),
+        }
+        .insert(&db)
+        .await
+        .unwrap();
+        for ability in abilities_granted {
+            abilities::ActiveModel {
+                delegation: Set(grant),
+                resource: Set(key.parse().unwrap()),
+                ability: Set(ability.to_string().try_into().unwrap()),
+                caveats: Set(Caveats::default()),
+            }
+            .insert(&db)
+            .await
+            .unwrap();
+        }
+
+        let refused = [
+            ("root", base.clone()),
+            (
+                "string-prefix sibling",
+                format!("{base}/secrets/scoped/tinychat-bot-history/bot-history2"),
+            ),
+            (
+                "sibling",
+                format!("{base}/secrets/scoped/tinychat-bot-history/other"),
+            ),
+            (
+                "child",
+                format!("{base}/secrets/scoped/tinychat-bot-history/bot-history/x"),
+            ),
+            (
+                "other owner network",
+                format!(
+                    "urn:tinycloud:encryption:{OTHER_OWNER}:default/secrets/scoped/tinychat-bot-history/bot-history"
+                ),
+            ),
+        ];
+
+        for ability in abilities_granted {
+            crate::models::invocation::authorize_holder(
+                &db,
+                KEY_OTHER,
+                &[caveat_capability(&key, ability, Caveats::default())],
+                &[grant.to_cid(0x55)],
+                OffsetDateTime::now_utc(),
+            )
+            .await
+            .expect("exact bot-history key is admitted");
+
+            for (case, resource) in &refused {
+                let result = crate::models::invocation::authorize_holder(
+                    &db,
+                    KEY_OTHER,
+                    &[caveat_capability(resource, ability, Caveats::default())],
+                    &[grant.to_cid(0x55)],
+                    OffsetDateTime::now_utc(),
+                )
+                .await;
+                let err = match result {
+                    Ok(()) => panic!("{ability} {case} {resource} was ALLOWED"),
+                    Err(err) => err,
+                };
+                assert!(
+                    matches!(
+                        &err,
+                        Error::InvalidInvocation(InvocationError::UnauthorizedAction(_, _))
+                    ),
+                    "unexpected rejection for {ability} {case}: {err:?}"
+                );
+            }
+        }
     }
 
     /// The owner invoking an `apps/` key under its own namespace needs no parents.

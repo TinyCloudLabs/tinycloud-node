@@ -57,11 +57,12 @@ use tinycloud_core::{
     },
     keys::Secrets,
     models::{
-        hook_delivery, hook_subscription, invocation as invocation_model, kv_delete, kv_write,
+        hook_delivery, hook_subscription, invocation as invocation_model,
         revocation::RevocationCode,
     },
     request_cancel,
-    sea_orm::{ColumnTrait, DbErr, EntityTrait, QueryFilter, QueryOrder},
+    sea_orm::{ColumnTrait, DbErr, EntityTrait, QueryFilter},
+    space_purge_fence::SpaceProbe,
     sql::{CaveatArm, SqlAuthority, SqlCaveats, SqlError, SqlRequest, SqlService},
     storage::{HashBuffer, ImmutableReadStore, ImmutableStaging, StorageSetup},
     types::{Ability, DelegationQuery, DelegationQueryPage, Metadata, Resource},
@@ -70,7 +71,7 @@ use tinycloud_core::{
         database_subscription_matches_event, db_table_path, hook_delivery_id, TouchedTables,
     },
     AdmittedInvocation, DelegationStatus, InvocationOutcome, KvBatchReadItem, KvBatchReadValue,
-    KvInvokeOptions, KvPrecondition, TransactResult, TxError, TxStoreError,
+    KvInvokeOptions, KvPrecondition, Preflight, TransactResult, TxError, TxStoreError,
 };
 
 pub mod admin;
@@ -150,6 +151,8 @@ pub const SQL_BUSY: &str = "sql_busy";
 /// retryable one: the request already waited its bound on a database that is
 /// still busy, and an immediate retry only lengthens the queue.
 pub const SQL_BUSY_RETRY_AFTER_SECS: u32 = 5;
+/// Body prefix of a `429` when a space's SQL export body slots are held.
+pub const SQL_EXPORT_BUSY: &str = "sql_export_busy";
 /// Body prefix of a `503` whose `/invoke` deadline was reached before any
 /// write began (TC-1274).
 pub const REQUEST_TIMEOUT: &str = "request_timeout";
@@ -1724,6 +1727,7 @@ fn kv_invoke_options_for_capabilities_with_cursor(
         kv_sync: None,
         replay: None,
         kv_batch_if_none_match,
+        preflight: Default::default(),
     })
 }
 
@@ -2127,11 +2131,12 @@ async fn prepare_space_purge_leases(
     tinycloud: &TinyCloud,
     invocation: &AdmittedInvocation,
     leases: &crate::space_lifecycle::leases::PurgeLeases,
-) -> Result<(), InvokeError> {
+) -> Result<Option<BTreeMap<SpaceId, SpaceProbe>>, InvokeError> {
     let Some(fence) = tinycloud.space_purge_fence() else {
-        return Ok(());
+        return Ok(None);
     };
     let mut live = Vec::new();
+    let mut probes = BTreeMap::new();
     for space in invocation.invocation().0.spaces() {
         let state = fence
             .probe(tinycloud.connection(), space)
@@ -2146,8 +2151,12 @@ async fn prepare_space_purge_leases(
         if state.exists && !state.fenced {
             live.push(space.clone());
         }
+        probes.insert(space.clone(), state);
     }
-    match fence.admit_many(tinycloud.connection(), &live).await {
+    // TC-4527: the probe above is the fail-fast fence read, so admission does
+    // not repeat it (`admit_many` would); the fence check under the locks,
+    // which orders this request against a purge, still runs.
+    match fence.admit_unfenced(tinycloud.connection(), &live).await {
         Ok(operations) => {
             for operation in operations {
                 leases.hold_space(operation);
@@ -2155,7 +2164,8 @@ async fn prepare_space_purge_leases(
         }
         // Core loads the same state before grant evaluation and routes a
         // fenced target through its absent-space path; never reveal it here.
-        Err(tinycloud_core::space_purge_fence::FenceError::Deleted) => {}
+        // The probes above are stale now, so core reads the state again.
+        Err(tinycloud_core::space_purge_fence::FenceError::Deleted) => return Ok(None),
         Err(_) => {
             note_error_code(ErrorCode::Lifecycle);
             return Err((
@@ -2165,7 +2175,11 @@ async fn prepare_space_purge_leases(
                 .into());
         }
     }
-    Ok(())
+    // Core reads each space's state for its own early rejections; handing it
+    // this one spares a second read per request. The leases held above keep
+    // it current for a read; a write's locked fence check in its transaction
+    // is unchanged.
+    Ok(Some(probes))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2271,7 +2285,7 @@ async fn invoke_impl(
         // before another capability runs.
         kv_sync_target(&admitted.invocation().0.capabilities)?;
 
-        prepare_space_purge_leases(tinycloud, &admitted, &purge_leases).await?;
+        let space_probes = prepare_space_purge_leases(tinycloud, &admitted, &purge_leases).await?;
 
         let decrypt_network = admitted
             .invocation()
@@ -2556,6 +2570,9 @@ async fn invoke_impl(
             &tinycloud.kv_cursor_key(),
             &tinycloud.kv_sync_cursor_key(),
         )?;
+        if let Some(probes) = space_probes {
+            kv_options.preflight = Preflight::default().with_probes(probes);
+        }
         let expected_batch_inputs = if is_multipart_request && !put_caps.is_empty() {
             Some(validate_kv_batch_capabilities(&admitted.invocation().0, &put_caps)?)
         } else {
@@ -2572,8 +2589,10 @@ async fn invoke_impl(
         // response does not depend on the target's state or quota. A failure
         // takes the node's existing authorization-failure response.
         if !put_caps.is_empty() {
-            tinycloud
-                .authorize_admitted(&admitted, OffsetDateTime::now_utc())
+            // The ancestor closure this loads goes on to the write's later
+            // pre-checks (see `Preflight`).
+            let graph = tinycloud
+                .authorize_admitted_preflight(&admitted, OffsetDateTime::now_utc())
                 .await
                 .map_err(|error| {
                     authorization_refusal(
@@ -2582,6 +2601,7 @@ async fn invoke_impl(
                         false,
                     )
                 })?;
+            kv_options.preflight = std::mem::take(&mut kv_options.preflight).with_graph(graph);
         }
 
         let stage_inputs_start = Instant::now();
@@ -2685,10 +2705,14 @@ async fn invoke_impl(
         }
         let inputs = inputs_result?;
         // TC-2375: a KV write spends its replay row in its own transaction,
-        // so a write that rolls back leaves the signed request retryable. A
-        // read has no such transaction and spends the row up front.
+        // so a write that rolls back leaves the signed request retryable. On
+        // SQLite a read spends it in its read-audit transaction (R3, TC-321),
+        // so it waits for the shared writer lock once instead of twice;
+        // elsewhere it spends the row up front.
         let write_spends_replay = !tinycloud_core::kv_mutation_keys(admitted.invocation()).is_empty();
-        if write_spends_replay {
+        let core_spends_replay =
+            write_spends_replay || tinycloud.sqlite_writer_lock().is_some();
+        if core_spends_replay {
             let reservation = if policy_session_invocation {
                 InvocationReplayCache::invoker_nonce_reservation(admitted.invocation(), 60)?
             } else {
@@ -2727,9 +2751,11 @@ async fn invoke_impl(
         // so a lost connection before that step is retried once by the retry
         // owner. A put or delete is never replayed: it fails once and the
         // client sends it again.
+        // A read's replay row is spent only with its read audit, which is
+        // never retried, so it does not stop the retry.
         let retryable_read = !kv_mutates
             && inputs.is_empty()
-            && kv_options.replay.is_none()
+            && !write_spends_replay
             && tinycloud_core::kv_mutation_keys(admitted.invocation()).is_empty();
         let (invoke_result, write_may_have_applied) = if retryable_read {
             retry_owner(
@@ -2763,7 +2789,7 @@ async fn invoke_impl(
         );
         let res = match invoke_result {
             Ok((tx_result, mut outcomes)) => {
-                if write_spends_replay {
+                if core_spends_replay {
                     crate::prometheus::observe_replay_insert(true);
                 }
                 // Server-side successful-validation site: the invocation passed
@@ -2772,7 +2798,7 @@ async fn invoke_impl(
                 crate::prometheus::observe_invocation_validity_slack(
                     invocation_validity_slack_seconds(&invocation_info, OffsetDateTime::now_utc()),
                 );
-                emit_kv_hook_events(hook_runtime, tinycloud, &invocation_info, &tx_result).await;
+                emit_kv_hook_events(hook_runtime, &invocation_info, &tx_result).await;
                 for outcome in &mut outcomes {
                     if let InvocationOutcome::KvSync(page) = outcome {
                         page.node_did = Some(encryption.node_did().to_string());
@@ -2995,81 +3021,33 @@ async fn invoke_impl(
     }
 }
 
+/// Publish the live-bus event of every KV put and delete `invocation` carried,
+/// after its commit.
+///
+/// The events come from the invocation's own capabilities, not from re-reading
+/// the committed `kv_write` / `kv_delete` rows: `invoke_with_options_mode`
+/// builds one write or delete operation per `kv/put` / `kv/del` capability and
+/// the commit persists each of them or fails as a whole (a delete of a missing
+/// key is `MissingKvWrite`), so a committed invocation has a row for exactly
+/// the capabilities iterated here.
 async fn emit_kv_hook_events(
     hook_runtime: &HookRuntime,
-    tinycloud: &State<TinyCloud>,
     invocation: &InvocationInfo,
     tx_result: &TransactResult,
 ) {
-    let Some(commit_hash) = tx_result
+    if tx_result
         .commits
         .values()
         .find_map(|commit| commit.committed_events.first().copied())
-    else {
+        .is_none()
+    {
         return;
-    };
+    }
 
     let timestamp = match OffsetDateTime::now_utc().format(&Rfc3339) {
         Ok(timestamp) => timestamp,
         Err(_) => return,
     };
-
-    let tx = match tinycloud.readable().await {
-        Ok(tx) => tx,
-        Err(_) => {
-            tracing::warn!(
-                operation = "hook_read",
-                error_class = "database",
-                "failed to read committed hook events"
-            );
-            return;
-        }
-    };
-
-    let write_rows = match kv_write::Entity::find()
-        .filter(kv_write::Column::Invocation.eq(commit_hash))
-        .order_by_asc(kv_write::Column::Seq)
-        .order_by_asc(kv_write::Column::Epoch)
-        .order_by_asc(kv_write::Column::EpochSeq)
-        .all(&tx)
-        .await
-    {
-        Ok(rows) => rows,
-        Err(_) => {
-            tracing::warn!(
-                operation = "hook_write_rows",
-                error_class = "database",
-                "failed to load kv write hook rows"
-            );
-            return;
-        }
-    };
-
-    let delete_rows = match kv_delete::Entity::find()
-        .filter(kv_delete::Column::InvocationId.eq(commit_hash))
-        .all(&tx)
-        .await
-    {
-        Ok(rows) => rows,
-        Err(_) => {
-            tracing::warn!(
-                operation = "hook_delete_rows",
-                error_class = "database",
-                "failed to load kv delete hook rows"
-            );
-            return;
-        }
-    };
-
-    let mut writes = HashMap::new();
-    for row in write_rows {
-        writes.insert((row.space.as_ref().to_string(), row.key.to_string()), row);
-    }
-
-    let mut deletes = HashMap::new();
-    for row in delete_rows {
-        deletes.insert((row.space.as_ref().to_string(), row.key.to_string()), row);
-    }
 
     let mut per_space_index = HashMap::<String, u32>::new();
     let mut emitted = HashSet::<(String, String, String)>::new();
@@ -3107,47 +3085,20 @@ async fn emit_kv_hook_events(
         let event_index = per_space_index.entry(space_id.clone()).or_insert(0);
         let current_index = *event_index;
 
-        let key = (space_id.clone(), path.to_string());
-        let event = match ability {
-            "tinycloud.kv/put" => writes.get(&key).map(|row| WriteEvent {
-                event_type: "write".to_string(),
-                id: format!("{}:{current_index}", commit.rev.to_cid(0x55)),
-                space: space_id.clone(),
-                service: "kv".to_string(),
-                ability: "tinycloud.kv/put".to_string(),
-                path: Some(row.key.to_string()),
-                database_path: None,
-                table_name: None,
-                row_id: None,
-                actor: invocation.invoker.clone(),
-                epoch: commit.rev.to_cid(0x55).to_string(),
-                event_index: current_index,
-                timestamp: timestamp.clone(),
-            }),
-            "tinycloud.kv/del" => deletes.get(&key).map(|row| WriteEvent {
-                event_type: "write".to_string(),
-                id: format!("{}:{current_index}", commit.rev.to_cid(0x55)),
-                space: space_id.clone(),
-                service: "kv".to_string(),
-                ability: "tinycloud.kv/del".to_string(),
-                path: Some(row.key.to_string()),
-                database_path: None,
-                table_name: None,
-                row_id: None,
-                actor: invocation.invoker.clone(),
-                epoch: commit.rev.to_cid(0x55).to_string(),
-                event_index: current_index,
-                timestamp: timestamp.clone(),
-            }),
-            _ => None,
-        };
-
-        let Some(event) = event else {
-            tracing::warn!(
-                ability = %ability,
-                "missing committed kv hook row for invocation"
-            );
-            continue;
+        let event = WriteEvent {
+            event_type: "write".to_string(),
+            id: format!("{}:{current_index}", commit.rev.to_cid(0x55)),
+            space: space_id.clone(),
+            service: "kv".to_string(),
+            ability: ability.to_string(),
+            path: Some(path.to_string()),
+            database_path: None,
+            table_name: None,
+            row_id: None,
+            actor: invocation.invoker.clone(),
+            epoch: commit.rev.to_cid(0x55).to_string(),
+            event_index: current_index,
+            timestamp: timestamp.clone(),
         };
 
         let emitted_key = (space_id, path.to_string(), ability.to_string());
@@ -3388,14 +3339,14 @@ async fn handle_sql_invoke(
 
     if matches!(sql_request, SqlRequest::Export) {
         let export_start = Instant::now();
-        let export_result = sql_service.export(space, &db_name).await;
+        let export_result = sql_service.export_file(space, &db_name).await;
         crate::prometheus::observe_span(
             "server.sql.export",
             if export_result.is_ok() { "ok" } else { "error" },
             export_start.elapsed(),
         );
-        let data = export_result.map_err(|e| (sql_error_to_status(&e), e.to_string()))?;
-        return Ok(DataOut::One(InvOut(InvocationOutcome::SqlExport(data))));
+        let export = export_result.map_err(|e| (sql_error_to_status(&e), e.to_string()))?;
+        return Ok(DataOut::One(InvOut(InvocationOutcome::SqlExport(export))));
     }
 
     // SQL storage gate — same limit resolution as the KV path. Reads never
@@ -3987,6 +3938,7 @@ pub(crate) fn sql_error_to_status(err: &SqlError) -> Status {
         SqlError::DatabaseNotFound => Status::NotFound,
         SqlError::ResponseTooLarge(..) | SqlError::RowLimitExceeded(_) => Status::new(413),
         SqlError::QuotaExceeded => Status::new(429),
+        SqlError::ExportCapacityExceeded => Status::new(429),
         SqlError::StorageWouldGrow => Status::new(402),
         // 507, not 413: the SQL client reads 413 as `SQL_RESPONSE_TOO_LARGE`
         // and the KV and quota clients as an exhausted storage plan, and
@@ -4972,6 +4924,8 @@ mod tests {
     mod revocation_codes;
     mod revocation_scope;
     mod space_purge_privacy;
+    mod threshold_member_network;
+    mod ucan_identity;
 
     use super::*;
     use crate::{
@@ -5842,6 +5796,127 @@ mod tests {
             active: true,
             created_at: "2026-04-09T00:00:00Z".to_string(),
         }
+    }
+
+    /// TC-4642: the live-bus events of a committed write come from the
+    /// invocation's own put and delete capabilities, with no read of the
+    /// committed rows. Puts, deletes and an aliased delete are all published,
+    /// reads are not, each once and numbered in order within the space; a
+    /// request that committed nothing publishes nothing.
+    #[tokio::test]
+    async fn kv_hook_events_come_from_the_invocation_capabilities() -> Result<()> {
+        use std::collections::BTreeMap;
+        use tinycloud_auth::{
+            authorization::TinyCloudInvocation,
+            ssi::{dids::DIDURLBuf, ucan::Payload},
+            ucan_capabilities_object::Capabilities,
+        };
+        use tinycloud_core::{db::Commit, events::Invocation};
+
+        let signer = JWK::generate_ed25519()?;
+        let did = DID_METHODS.generate(&signer, "key")?.to_string();
+        let vm = format!("{did}#{}", did.rsplit(':').next().unwrap());
+        let space = SpaceId::new(did.parse::<DIDBuf>()?, "files".parse()?)?;
+        let mut caps = Capabilities::new();
+        for (path, ability) in [
+            ("doc/a", "tinycloud.kv/put"),
+            ("doc/b", "tinycloud.kv/del"),
+            ("doc/c", "tinycloud.kv/delete"),
+            ("doc/d", "tinycloud.kv/get"),
+        ] {
+            let resource = space.clone().to_resource(
+                "kv".parse::<Service>()?,
+                Some(path.parse::<AuthPath>()?),
+                None,
+                None,
+            );
+            caps.with_action(
+                resource.as_uri(),
+                ability.parse::<UcanAbility>()?,
+                [BTreeMap::<String, serde_json::Value>::new()],
+            );
+        }
+        let token = Payload {
+            issuer: vm.parse::<DIDURLBuf>()?,
+            audience: did.parse::<DIDBuf>()?,
+            not_before: None,
+            expiration: tinycloud_auth::ssi::claims::jwt::NumericDate::try_from_seconds(
+                (time::OffsetDateTime::now_utc().unix_timestamp() + 300) as f64,
+            )?,
+            nonce: Some("tc4642-hook-events".to_string()),
+            facts: Some(Vec::<serde_json::Value>::new()),
+            proof: vec![],
+            attenuation: caps,
+        }
+        .sign(signer.get_algorithm().unwrap_or_default(), &signer)?
+        .encode()?;
+        let invocation = Invocation::from_header_ser::<TinyCloudInvocation>(&token)
+            .map_err(|error| anyhow::anyhow!("{error:?}"))?
+            .0;
+
+        let rev = tinycloud_core::hash::hash(b"tc4642-epoch");
+        let committed = TransactResult {
+            commits: HashMap::from([(
+                space.clone(),
+                Commit {
+                    rev,
+                    seq: 1,
+                    committed_events: vec![tinycloud_core::hash::hash(b"tc4642-invocation")],
+                    consumed_epochs: vec![],
+                },
+            )]),
+            skipped_spaces: vec![],
+            delegation_cids: vec![],
+            proof_abilities: None,
+        };
+        let hook_runtime = HookRuntime::new(HooksConfig::default(), [7u8; 32]);
+        let mut receiver = hook_runtime.bus().subscribe();
+        emit_kv_hook_events(&hook_runtime, &invocation, &committed).await;
+        let mut events = Vec::new();
+        while let Ok(event) = receiver.try_recv() {
+            events.push(event);
+        }
+
+        let mut published = events
+            .iter()
+            .map(|event| {
+                (
+                    event.ability.clone(),
+                    event.path.clone().unwrap_or_default(),
+                )
+            })
+            .collect::<Vec<_>>();
+        published.sort();
+        assert_eq!(
+            published,
+            [
+                ("tinycloud.kv/del", "doc/b"),
+                ("tinycloud.kv/del", "doc/c"),
+                ("tinycloud.kv/put", "doc/a"),
+            ]
+            .map(|(ability, path)| (ability.to_string(), path.to_string())),
+            "{events:?}"
+        );
+        let epoch = rev.to_cid(0x55).to_string();
+        for (index, event) in events.iter().enumerate() {
+            assert_eq!(event.event_index as usize, index);
+            assert_eq!(event.id, format!("{epoch}:{index}"));
+            assert_eq!(event.epoch, epoch);
+            assert_eq!(event.space, space.to_string());
+            assert_eq!(event.service, "kv");
+            assert_eq!(event.actor, invocation.invoker);
+        }
+
+        // Nothing committed (every space skipped): nothing published.
+        let skipped = TransactResult {
+            commits: HashMap::new(),
+            skipped_spaces: vec![space],
+            delegation_cids: vec![],
+            proof_abilities: None,
+        };
+        emit_kv_hook_events(&hook_runtime, &invocation, &skipped).await;
+        assert!(receiver.try_recv().is_err());
+        Ok(())
     }
 
     #[tokio::test]

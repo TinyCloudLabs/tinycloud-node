@@ -31,6 +31,37 @@ async fn pool(max_connections: u32) -> SqlitePool {
 }
 
 #[test]
+fn statement_labels_match_canonical_shipper_enums() {
+    let fields: serde_json::Value =
+        serde_json::from_str(include_str!("../../log-shipper/fields.json")).unwrap();
+    let tables = sqlx_core::request_telemetry::STATEMENT_TABLES;
+    assert!(tables.windows(2).all(|pair| pair[0] < pair[1]));
+    let schema = &fields["services"]["tinycloud-node"]["fields"];
+    for (field, labels) in [
+        (
+            "slowest_stmt_op",
+            sqlx_core::request_telemetry::STATEMENT_OPS,
+        ),
+        (
+            "slowest_stmt_table",
+            sqlx_core::request_telemetry::STATEMENT_TABLES,
+        ),
+    ] {
+        let expected = schema[field]["values"]
+            .as_array()
+            .unwrap_or_else(|| panic!("missing shipper enum {field}"));
+        assert_eq!(
+            expected
+                .iter()
+                .map(|value| value.as_str().unwrap())
+                .collect::<Vec<_>>(),
+            labels,
+            "{field} schema drift"
+        );
+    }
+}
+
+#[test]
 fn scope_restores_nested_and_pending_context() {
     run(async {
         let outer = Arc::new(Metrics::default());
@@ -159,6 +190,33 @@ fn real_pooled_success_and_failures_count_at_execution_boundary() {
         assert!(snapshot.pool_wait_ns > 0);
         pool.execute("SELECT 2").await.unwrap();
         assert_eq!(metrics.snapshot().query_count, 3);
+        pool.close().await;
+    });
+}
+
+#[test]
+fn sqlite_slowest_statement_reports_its_closed_label_and_driver_time() {
+    run(async {
+        let pool = pool(1).await;
+        let metrics = Arc::new(Metrics::default());
+        scope(Arc::clone(&metrics), async {
+            pool.execute("CREATE TABLE kv_write (id INTEGER)")
+                .await
+                .unwrap();
+            pool.execute("INSERT INTO kv_write VALUES (1)")
+                .await
+                .unwrap();
+            sqlx::query("SELECT randomblob(8000000) FROM kv_write")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        })
+        .await;
+        let snapshot = metrics.snapshot();
+        assert_eq!(snapshot.slowest_stmt_op, Some("select"));
+        assert_eq!(snapshot.slowest_stmt_table, Some("kv_write"));
+        assert!(snapshot.slowest_stmt_ns.unwrap() > 0);
+        assert!(snapshot.slowest_stmt_ns.unwrap() <= snapshot.query_time_ns);
         pool.close().await;
     });
 }
@@ -314,6 +372,57 @@ fn cancelled_and_failed_acquisitions_record_wait_without_queries() {
         })
         .await;
         assert_eq!(metrics.snapshot().query_count, 0);
+    });
+}
+
+/// TC-4464: the pool's own acquisition counters see every outcome, the
+/// waiters in progress and the longest wait, whatever the request scope.
+#[test]
+fn pool_acquire_stats_count_each_outcome_and_the_waiters() {
+    run(async {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .acquire_timeout(Duration::from_millis(40))
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        let start = pool.acquire_stats();
+        let held = pool.acquire().await.unwrap();
+
+        let mut acquire = Box::pin(pool.acquire());
+        poll_fn(|cx| {
+            assert!(acquire.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        assert_eq!(pool.acquire_stats().waiting, 1);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        drop(acquire);
+        assert_eq!(pool.acquire_stats().waiting, 0);
+
+        assert!(matches!(
+            pool.acquire().await,
+            Err(sqlx::Error::PoolTimedOut)
+        ));
+        drop(held);
+        drop(pool.acquire().await.unwrap());
+        pool.close().await;
+        assert!(pool.acquire().await.is_err());
+
+        let end = pool.acquire_stats();
+        assert_eq!(end.acquired - start.acquired, 2);
+        assert_eq!(end.cancelled - start.cancelled, 1);
+        assert_eq!(end.timed_out - start.timed_out, 1);
+        assert_eq!(end.failed - start.failed, 1);
+        assert_eq!(end.waiting, 0);
+        assert!(end.wait - start.wait >= Duration::from_millis(60));
+        let longest = pool.take_acquire_wait_max();
+        assert!(longest >= Duration::from_millis(40), "{longest:?}");
+        assert_eq!(
+            pool.take_acquire_wait_max(),
+            Duration::ZERO,
+            "taking it resets it"
+        );
     });
 }
 

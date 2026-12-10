@@ -13,7 +13,9 @@ use sea_orm::{
     DbErr,
 };
 
-use crate::db_pool::is_connection_error;
+use crate::db_pool::{is_client_commit_timeout, is_client_statement_timeout, is_connection_error};
+#[cfg(test)]
+use crate::db_pool::{CLIENT_COMMIT_TIMEOUT, CLIENT_STATEMENT_TIMEOUT};
 
 /// Which service the failed request belongs to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -238,6 +240,9 @@ impl ErrorCode {
 /// A fixed class of a database failure, from the error's variant and, for a
 /// server error, its SQLSTATE. Never any text of the error.
 pub fn failure_kind(error: &DbErr) -> &'static str {
+    if is_client_statement_timeout(error) || is_client_commit_timeout(error) {
+        return "statement_timeout";
+    }
     match error {
         DbErr::ConnectionAcquire(ConnAcquireErr::Timeout) => "pool_timeout",
         DbErr::ConnectionAcquire(ConnAcquireErr::ConnectionClosed) => "pool_closed",
@@ -336,6 +341,17 @@ mod tests {
             (server_error("57P01"), "connection_lost"),
             (server_error("08006"), "connection_lost"),
             (server_error("57014"), "statement_timeout"),
+            (
+                DbErr::Custom(CLIENT_STATEMENT_TIMEOUT.into()),
+                "statement_timeout",
+            ),
+            (
+                DbErr::Exec(RuntimeErr::SqlxError(SqlxError::Io(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    CLIENT_COMMIT_TIMEOUT,
+                )))),
+                "statement_timeout",
+            ),
             (server_error("40001"), "serialization"),
             (server_error("40P01"), "serialization"),
             (server_error("23505"), "other"),

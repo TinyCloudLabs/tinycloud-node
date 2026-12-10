@@ -31,7 +31,8 @@ impl TransactionManager for PgTransactionManager {
 
             // Both SQLx and SeaORM enter this driver directly. Acquisition has
             // already completed; count the actual raw BEGIN/SAVEPOINT attempt.
-            let _query_timer = sqlx_core::request_telemetry::QueryTimer::new();
+            let _query_timer = sqlx_core::request_telemetry::QueryTimer::new_with_sql(&statement);
+            let deadline = conn.client_statement_deadline(&statement, true);
             let rollback = Rollback::new(conn);
             rollback.conn.queue_simple_query(&statement)?;
             // TC-2954 (upstream sqlx #4394): claim the depth before the round
@@ -42,7 +43,11 @@ impl TransactionManager for PgTransactionManager {
             // the pool would hand that connection to the next borrower.
             // Unwound just below if the BEGIN did not take.
             rollback.conn.inner.transaction_depth += 1;
-            rollback.conn.wait_until_ready().await?;
+            crate::connection::with_statement_deadline(
+                deadline.as_ref(),
+                rollback.conn.wait_until_ready(),
+            )
+            .await?;
             if !rollback.conn.in_transaction() {
                 rollback.conn.inner.transaction_depth -= 1;
                 return Err(Error::BeginFailed);

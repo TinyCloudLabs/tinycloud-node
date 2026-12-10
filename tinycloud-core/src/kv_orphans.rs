@@ -166,6 +166,84 @@ pub async fn register_candidates_hosted<C: ConnectionTrait>(
     let mut generations = Vec::with_capacity(blobs.len());
     for (space, value) in ordered_unique(blobs).iter() {
         let key = SpaceIdWrap(space.clone());
+        if conn.get_database_backend() == DbBackend::Sqlite {
+            let row = conn
+                .query_one(Statement::from_sql_and_values(
+                    DbBackend::Sqlite,
+                    // The database clock comes back with the generation, as
+                    // the same expression `database_now` reads, instead of
+                    // from a statement of its own (R3).
+                    "INSERT INTO kv_blob_generation (space, value, generation)
+                     VALUES (?, ?, 0)
+                     ON CONFLICT (space, value) DO UPDATE
+                       SET generation = kv_blob_generation.generation
+                     RETURNING generation,
+                       CAST(strftime('%s','now') AS INTEGER) AS now_epoch",
+                    [key.clone().into(), (*value).into()],
+                ))
+                .await?
+                .ok_or_else(|| DbErr::Custom("KV generation ledger missing".into()))?;
+            let generation: i64 = row.try_get("", "generation")?;
+            // One registration time for every blob of the attempt: the first's.
+            let now = match registered_at {
+                Some(now) => now,
+                None => {
+                    let epoch: i64 = row.try_get("", "now_epoch")?;
+                    let now = OffsetDateTime::from_unix_timestamp(epoch)
+                        .map_err(|e| DbErr::Custom(e.to_string()))?;
+                    registered_at = Some(now);
+                    now
+                }
+            };
+            let active = conn
+                .query_one(Statement::from_sql_and_values(
+                    DbBackend::Sqlite,
+                    "INSERT INTO kv_orphan_candidate
+                        (space, value, generation, created_at, deleting_at, deletion_bytes)
+                     VALUES (?, ?, ?, ?, NULL, NULL)
+                     ON CONFLICT (space, value) DO UPDATE
+                       SET created_at = excluded.created_at
+                     WHERE kv_orphan_candidate.deleting_at IS NULL
+                       AND kv_orphan_candidate.generation = excluded.generation
+                     RETURNING 1 AS ok",
+                    [
+                        key.clone().into(),
+                        (*value).into(),
+                        generation.into(),
+                        now.into(),
+                    ],
+                ))
+                .await?
+                .is_some();
+            if !active {
+                return Err(DbErr::Custom(UNAVAILABLE_DELETING.into()));
+            }
+            let inserted = attempt::Entity::insert(attempt::ActiveModel {
+                space: sea_orm::ActiveValue::Set(key),
+                value: sea_orm::ActiveValue::Set(*value),
+                attempt_id: sea_orm::ActiveValue::Set(attempt_id.to_owned()),
+                generation: sea_orm::ActiveValue::Set(generation),
+                created_at: sea_orm::ActiveValue::Set(now),
+                retry_after: sea_orm::ActiveValue::Set(None),
+            })
+            .on_conflict(
+                OnConflict::columns([
+                    attempt::Column::Space,
+                    attempt::Column::Value,
+                    attempt::Column::AttemptId,
+                ])
+                .do_nothing()
+                .to_owned(),
+            )
+            .exec(conn)
+            .await;
+            match inserted {
+                Ok(_) | Err(DbErr::RecordNotInserted) => {}
+                Err(error) => return Err(error),
+            }
+            generations.push((space.clone(), *value, generation));
+            continue;
+        }
         if conn.get_database_backend() == DbBackend::MySql {
             conn.execute(Statement::from_sql_and_values(
                 DbBackend::MySql,
@@ -357,6 +435,35 @@ pub async fn lock_candidates(
             }
             continue;
         }
+        if tx.get_database_backend() == DbBackend::Sqlite {
+            let owned = tx
+                .execute(Statement::from_sql_and_values(
+                    DbBackend::Sqlite,
+                    "UPDATE kv_orphan_candidate
+                     SET created_at = created_at
+                     WHERE space = ? AND value = ? AND generation = ? AND deleting_at IS NULL
+                       AND EXISTS (
+                           SELECT 1 FROM kv_orphan_attempt AS claim
+                           WHERE claim.space = kv_orphan_candidate.space
+                             AND claim.value = kv_orphan_candidate.value
+                             AND claim.generation = kv_orphan_candidate.generation
+                             AND claim.attempt_id = ?
+                       )",
+                    [
+                        key.into(),
+                        (*value).into(),
+                        (*generation).into(),
+                        attempt_id.to_owned().into(),
+                    ],
+                ))
+                .await?
+                .rows_affected()
+                == 1;
+            if !owned {
+                return Err(DbErr::Custom(UNAVAILABLE_MISSING.into()));
+            }
+            continue;
+        }
         let active = if tx.get_database_backend() == DbBackend::Sqlite {
             candidate::Entity::update_many()
                 .col_expr(
@@ -422,9 +529,15 @@ pub async fn finish_candidates(
                         FOR UPDATE
                     ), refs AS MATERIALIZED (
                         SELECT EXISTS(
-                            SELECT 1 FROM kv_write WHERE space = $1 AND value = $2 AND generation = $4
+                            SELECT 1 FROM kv_write AS w WHERE w.space = $1 AND w.value = $2 AND w.generation = $4
+                              AND NOT EXISTS (
+                                  SELECT 1 FROM kv_erasure_release AS r
+                                  WHERE r.space = w.space AND r.invocation = w.invocation
+                                    AND r.key = w.key AND r.released_at IS NOT NULL
+                              )
                         ) OR EXISTS(
                             SELECT 1 FROM current_kv WHERE space = $1 AND value = $2 AND generation = $4
+                              AND deleted = false
                         ) AS present
                     ), removed AS (
                         DELETE FROM kv_orphan_attempt
@@ -485,6 +598,49 @@ pub async fn finish_candidates(
             return Err(DbErr::Custom(
                 "KV blob attempt disappeared before commit".into(),
             ));
+        }
+        if tx.get_database_backend() == DbBackend::Sqlite {
+            let retired = tx
+                .execute(Statement::from_sql_and_values(
+                    DbBackend::Sqlite,
+                    "DELETE FROM kv_orphan_candidate
+                     WHERE space = ? AND value = ? AND generation = ?
+                       AND NOT EXISTS (
+                           SELECT 1 FROM kv_orphan_attempt AS other
+                           WHERE other.space = kv_orphan_candidate.space
+                             AND other.value = kv_orphan_candidate.value
+                             AND other.generation = kv_orphan_candidate.generation
+                       )
+                       AND (
+                           EXISTS (
+                               SELECT 1 FROM kv_write AS w
+                               WHERE w.space = kv_orphan_candidate.space
+                                 AND w.value = kv_orphan_candidate.value
+                                 AND w.generation = kv_orphan_candidate.generation
+                                 AND NOT EXISTS (
+                                     SELECT 1 FROM kv_erasure_release AS r
+                                     WHERE r.space = w.space
+                                       AND r.invocation = w.invocation
+                                       AND r.key = w.key
+                                       AND r.released_at IS NOT NULL
+                                 )
+                           )
+                           OR EXISTS (
+                               SELECT 1 FROM current_kv
+                               WHERE space = kv_orphan_candidate.space
+                                 AND value = kv_orphan_candidate.value
+                                 AND generation = kv_orphan_candidate.generation
+                                 AND deleted = 0
+                           )
+                       )",
+                    [key.clone().into(), (*value).into(), (*generation).into()],
+                ))
+                .await?
+                .rows_affected();
+            if retired == 0 && has_attempts(tx, &key, *value, *generation).await? {
+                wake_attempts(tx, &key, *value, *generation, attempt_id).await?;
+            }
+            continue;
         }
         if has_attempts(tx, &key, *value, *generation).await? {
             wake_attempts(tx, &key, *value, *generation, attempt_id).await?;
@@ -559,16 +715,22 @@ async fn has_references<C: ConnectionTrait>(
     value: Hash,
     generation: i64,
 ) -> Result<bool, DbErr> {
+    let unreleased = match conn.get_database_backend() {
+        DbBackend::MySql => "NOT EXISTS (SELECT 1 FROM kv_erasure_release AS r WHERE r.space = `kv_write`.`space` AND r.invocation = `kv_write`.`invocation` AND r.`key` = `kv_write`.`key` AND r.released_at IS NOT NULL)",
+        DbBackend::Postgres | DbBackend::Sqlite => "NOT EXISTS (SELECT 1 FROM kv_erasure_release AS r WHERE r.space = \"kv_write\".\"space\" AND r.invocation = \"kv_write\".\"invocation\" AND r.\"key\" = \"kv_write\".\"key\" AND r.released_at IS NOT NULL)",
+    };
     let historical = kv_write::Entity::find()
         .filter(kv_write::Column::Space.eq(space.clone()))
         .filter(kv_write::Column::Value.eq(value))
         .filter(kv_write::Column::Generation.eq(generation))
+        .filter(Expr::cust(unreleased))
         .select_only()
         .column(kv_write::Column::Seq);
     let current = current_kv::Entity::find()
         .filter(current_kv::Column::Space.eq(space.clone()))
         .filter(current_kv::Column::Value.eq(value))
         .filter(current_kv::Column::Generation.eq(generation))
+        .filter(current_kv::Column::Deleted.eq(false))
         .select_only()
         .column(current_kv::Column::Seq);
     // MySQL's repeatable-read snapshot could precede the writer whose fence
@@ -1194,6 +1356,7 @@ mod tests {
         EntityTrait, QueryFilter, Statement, TransactionTrait,
     };
     use sea_orm_migration::MigratorTrait;
+    use sha2::{Digest, Sha256};
     use std::sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
@@ -1455,6 +1618,229 @@ mod tests {
         ))
         .await
         .unwrap();
+    }
+
+    async fn reference_rule_matrix(db: &DatabaseConnection) {
+        let backend = db.get_database_backend();
+        let space = space();
+        let value = hash(b"reference-matrix");
+        let space_key = SpaceIdWrap(space.clone());
+        if backend == DbBackend::Postgres {
+            use sea_orm::ActiveValue::Set;
+            actor::Entity::insert(actor::ActiveModel {
+                id: Set("did:key:reference-matrix".to_owned()),
+            })
+            .exec(db)
+            .await
+            .unwrap();
+            space_model::Entity::insert(space_model::ActiveModel {
+                id: Set(space_key.clone()),
+            })
+            .exec(db)
+            .await
+            .unwrap();
+            for table in ["kv_write", "current_kv"] {
+                invocation::Entity::insert(invocation::ActiveModel {
+                    id: Set(hash(table.as_bytes())),
+                    invoker: Set("did:key:reference-matrix".to_owned()),
+                    issued_at: Set(OffsetDateTime::now_utc()),
+                    facts: Set(None),
+                    serialization: Set(table.as_bytes().to_vec()),
+                    serialization_format: Default::default(),
+                })
+                .exec(db)
+                .await
+                .unwrap();
+            }
+            epoch::Entity::insert(epoch::ActiveModel {
+                seq: Set(1),
+                id: Set(hash(b"matrix-epoch")),
+                space: Set(space_key.clone()),
+            })
+            .exec(db)
+            .await
+            .unwrap();
+            crate::relationships::event_order::Entity::insert(
+                crate::relationships::event_order::ActiveModel {
+                    seq: Set(1),
+                    epoch: Set(hash(b"matrix-epoch")),
+                    epoch_seq: Set(1),
+                    event: Set(hash(b"kv_write")),
+                    space: Set(space_key.clone()),
+                },
+            )
+            .exec(db)
+            .await
+            .unwrap();
+        }
+        let insert = |table: &str, deleted: bool| {
+            let columns = if table == "kv_write" {
+                "space, key, invocation, seq, epoch, epoch_seq, value, metadata"
+            } else {
+                "space, key, invocation, seq, epoch, epoch_seq, value, metadata, deleted"
+            };
+            let slots = if backend == DbBackend::Postgres {
+                if table == "kv_write" {
+                    "($1,$2,$3,1,$4,1,$5,'{}')"
+                } else {
+                    "($1,$2,$3,1,$4,1,$5,'{}',$6)"
+                }
+            } else if table == "kv_write" {
+                "(?,?,?,1,?,1,?,'{}')"
+            } else {
+                "(?,?,?,1,?,1,?,'{}',?)"
+            };
+            let mut values: Vec<sea_orm::Value> = vec![
+                space.to_string().into(),
+                table.into(),
+                Vec::<u8>::from(hash(table.as_bytes())).into(),
+                Vec::<u8>::from(hash(b"matrix-epoch")).into(),
+                Vec::<u8>::from(value).into(),
+            ];
+            if table == "current_kv" {
+                values.push(deleted.into());
+            }
+            Statement::from_sql_and_values(
+                backend,
+                format!("INSERT INTO {table} ({columns}) VALUES {slots}"),
+                values,
+            )
+        };
+        assert!(!has_references(db, &space_key, value, 0).await.unwrap());
+        db.execute(insert("kv_write", false)).await.unwrap();
+        assert!(has_references(db, &space_key, value, 0).await.unwrap());
+        if backend == DbBackend::Postgres {
+            assert_pg_finish_reference(db, &space, value, true, "unreleased").await;
+        }
+        let marker_sql = if backend == DbBackend::Postgres {
+            "INSERT INTO kv_erasure_release (space, invocation, key_hash, key, released_at) VALUES ($1,$2,$3,$4,NULL)"
+        } else {
+            "INSERT INTO kv_erasure_release (space, invocation, key_hash, key, released_at) VALUES (?,?,?,?,NULL)"
+        };
+        db.execute(Statement::from_sql_and_values(
+            backend,
+            marker_sql,
+            [
+                space.to_string().into(),
+                Vec::<u8>::from(hash(b"kv_write")).into(),
+                Sha256::digest(b"kv_write").to_vec().into(),
+                "kv_write".into(),
+            ],
+        ))
+        .await
+        .unwrap();
+        assert!(has_references(db, &space_key, value, 0).await.unwrap());
+        db.execute(Statement::from_sql_and_values(
+            backend,
+            if backend == DbBackend::Postgres {
+                "UPDATE kv_erasure_release SET released_at = CURRENT_TIMESTAMP WHERE space = $1 AND key = 'kv_write'"
+            } else {
+                "UPDATE kv_erasure_release SET released_at = CURRENT_TIMESTAMP WHERE space = ? AND key = 'kv_write'"
+            },
+            [space.to_string().into()],
+        ))
+        .await
+        .unwrap();
+        assert!(!has_references(db, &space_key, value, 0).await.unwrap());
+        if backend == DbBackend::Postgres {
+            assert_pg_finish_reference(db, &space, value, false, "released-only").await;
+        }
+        db.execute(Statement::from_sql_and_values(
+            backend,
+            if backend == DbBackend::Postgres {
+                "INSERT INTO kv_write (space,key,invocation,seq,epoch,epoch_seq,value,metadata) VALUES ($1,'other',$2,1,$3,1,$4,'{}')"
+            } else {
+                "INSERT INTO kv_write (space,key,invocation,seq,epoch,epoch_seq,value,metadata) VALUES (?,'other',?,1,?,1,?,'{}')"
+            },
+            [
+                space.to_string().into(),
+                Vec::<u8>::from(hash(b"kv_write")).into(),
+                Vec::<u8>::from(hash(b"matrix-epoch")).into(),
+                Vec::<u8>::from(value).into(),
+            ],
+        ))
+        .await
+        .unwrap();
+        assert!(has_references(db, &space_key, value, 0).await.unwrap());
+        if backend == DbBackend::Postgres {
+            assert_pg_finish_reference(db, &space, value, true, "other-key-history").await;
+        }
+        db.execute(Statement::from_sql_and_values(
+            backend,
+            marker_sql,
+            [
+                space.to_string().into(),
+                Vec::<u8>::from(hash(b"kv_write")).into(),
+                Vec::<u8>::from(hash(b"other")).into(),
+                "other".into(),
+            ],
+        ))
+        .await
+        .unwrap();
+        db.execute(Statement::from_sql_and_values(
+            backend,
+            if backend == DbBackend::Postgres {
+                "UPDATE kv_erasure_release SET released_at = CURRENT_TIMESTAMP WHERE space = $1 AND key = 'other'"
+            } else {
+                "UPDATE kv_erasure_release SET released_at = CURRENT_TIMESTAMP WHERE space = ? AND key = 'other'"
+            },
+            [space.to_string().into()],
+        ))
+        .await
+        .unwrap();
+        db.execute(insert("current_kv", true)).await.unwrap();
+        assert!(!has_references(db, &space_key, value, 0).await.unwrap());
+        if backend == DbBackend::Postgres {
+            assert_pg_finish_reference(db, &space, value, false, "tombstone-only").await;
+        }
+        db.execute(Statement::from_sql_and_values(
+            backend,
+            if backend == DbBackend::Postgres {
+                "UPDATE current_kv SET deleted = false WHERE space = $1"
+            } else {
+                "UPDATE current_kv SET deleted = false WHERE space = ?"
+            },
+            [space.to_string().into()],
+        ))
+        .await
+        .unwrap();
+        assert!(
+            has_references(db, &space_key, value, 0).await.unwrap(),
+            "a released history row cannot make a live value collectible"
+        );
+        if backend == DbBackend::Postgres {
+            assert_pg_finish_reference(db, &space, value, true, "live-even-when-released").await;
+        }
+    }
+
+    async fn assert_pg_finish_reference(
+        db: &DatabaseConnection,
+        space: &SpaceId,
+        value: Hash,
+        expected: bool,
+        attempt: &str,
+    ) {
+        let blobs = register(db, &[(space.clone(), value)], attempt).await;
+        let tx = db.begin().await.unwrap();
+        lock_candidates(&tx, &blobs, attempt).await.unwrap();
+        let result = finish_candidates(&tx, &blobs, attempt).await;
+        assert_eq!(result.is_ok(), expected, "{attempt}");
+        tx.rollback().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn sqlite_reference_rule_matrix() {
+        reference_rule_matrix(&database().await).await;
+    }
+
+    #[tokio::test]
+    async fn postgres_reference_rule_matrix() {
+        let Some(fixture) =
+            crate::test_support::PostgresTestSchema::new("postgres_reference_rule_matrix").await
+        else {
+            return;
+        };
+        reference_rule_matrix(&fixture.conn).await;
     }
 
     #[tokio::test]

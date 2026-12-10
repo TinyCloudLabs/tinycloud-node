@@ -1,5 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
+import { NODE_HEALTH_EVENT, NODE_HEALTH_COUNTERS, NODE_JOB_EVENT, NODE_JOB_COUNTERS, NODE_HOST_EVENT, NODE_HOST_COUNTERS } from './health.mjs';
 
 const schema = JSON.parse(readFileSync(new URL('./fields.json', import.meta.url), 'utf8')).services['tinycloud-node'];
 const longest = values => values.reduce((chosen, value) => Buffer.byteLength(value) > Buffer.byteLength(chosen) ? value : chosen, '');
@@ -28,21 +29,23 @@ export const CAPPED_ALLOCATION_BYTES = 600_000_000;
  * worst-valid event in representativeEvents used for the size arithmetic (its status is three digits, as in 4xx).
  * The 4xx cap is the largest whole number that keeps the worst case, including one dropped-count event per class
  * per minute, within CAPPED_ALLOCATION_BYTES: 3. A node 5xx line also carries its `error_code` (TC-3834), at most
- * MAX_ERROR_CODE_LEN bytes; with it the worst case is 597,931,200 bytes NDJSON and 599,702,400 bytes json-array (a
- * 4xx cap of 4 gives 626,529,600 bytes NDJSON).
+ * MAX_ERROR_CODE_LEN bytes, and the three DB accounting fields (TC-4308, +112 bytes). With the DB accounting the
+ * node_request_5xx cap is 8 (TC-4308; it was 10): the worst case is 596,203,200 bytes NDJSON and 597,888,000 bytes
+ * json-array (a node_request_5xx cap of 9 gives 622,987,200 bytes json-array, and the former 10 gives 648,086,400).
  */
 export const CAPPED_CLASSES = Object.freeze({
   db_failure_5xx: Object.freeze({ capPerMinute: 10, representative: 'dbFailure' }),
-  node_request_5xx: Object.freeze({ capPerMinute: 10, representative: 'nodeCapped5xx' }),
+  node_request_5xx: Object.freeze({ capPerMinute: 8, representative: 'nodeCapped5xx' }),
   ingress_request_5xx: Object.freeze({ capPerMinute: 10, representative: 'ingress' }),
   node_request_4xx: Object.freeze({ capPerMinute: 3, representative: 'nodeCapped' }),
   ingress_request_4xx: Object.freeze({ capPerMinute: 3, representative: 'ingress' }),
 });
 
 /**
- * The longest `error_code` a node 5xx line may carry (TC-3834), in bytes. The capped reserve above fits a longest code
- * of 13 bytes and no more under json-array framing (one byte more per 5xx line is 600,134,400 bytes); the node holds
- * its codes to the same bound (tinycloud-core `MAX_ERROR_CODE_LEN`).
+ * The longest `error_code` a node 5xx line may carry (TC-3834), in bytes. It is the node's own bound (tinycloud-core
+ * `MAX_ERROR_CODE_LEN`), not derived here, and a FLOOR under the budget, not its exact maximum: the capped reserve above
+ * has room for a longest code of up to 19 bytes under json-array framing and 23 under NDJSON (TC-4308 cap of 8). A longer
+ * code is a node change, not a budget one.
  */
 export const MAX_ERROR_CODE_LEN = 13;
 
@@ -53,11 +56,19 @@ const correlation = {
   account_hash: 'f'.repeat(64), space_hash: 'f'.repeat(64),
 };
 // Worst-valid per-request DB accounting (TC-3739): two long round-trippable fractional timings and the widest
-// attempt count. The shipper copies them onto node_request lines with status below 400 only, so they count against
-// the request allocation and never against the capped classes.
+// attempt count. The shipper copies them onto node_request lines with status below 400 (the request allocation) and
+// from 500 (the capped 5xx class, TC-4308); 4xx lines never carry them.
 const dbAccounting = {
   pool_wait_ms: 0.0000010000000000000002, query_time_ms: 0.0000010000000000000002,
   query_count: schema.fields.query_count.max,
+};
+// Worst-valid statement timing (TC-4519): the in-process lock wait, the wait in a SQL database's operation-lock or
+// hydration queue, the slowest statement's time and its longest verb
+// and table labels. Only node_request lines with status below 400 carry them (the request allocation); the capped 5xx
+// class stays as sized, because its 600 MB reserve has under 4 MB of headroom.
+const stmtTiming = {
+  lock_wait_ms: 0.0000010000000000000002, sql_queue_ms: 0.0000010000000000000002, slowest_stmt_ms: 0.0000010000000000000002,
+  slowest_stmt_op: longest(schema.fields.slowest_stmt_op.values), slowest_stmt_table: longest(schema.fields.slowest_stmt_table.values),
 };
 const request = {
   method: longest(schema.fields.method.values), route: longest(schema.fields.route.values),
@@ -73,15 +84,15 @@ const request = {
  * shipper's dropped-count event (errorsDropped) is emitted by the shipper itself, one per capped class per window. The
  * disk headroom event (storageHeadroom, TC-2917) ships once per local store every 5 minutes. `node` is the request
  * allocation's node line (status below 400, so it also carries the TC-3739 DB accounting); `nodeCapped` is the
- * capped classes' node line (status 400 and above), which the shipper never gives DB accounting; `nodeCapped5xx` is
- * the same line for a 5xx, which also carries the longest declared `error_code` (TC-3834).
+ * capped 4xx node line, which the shipper never gives DB accounting; `nodeCapped5xx` is the same line for a 5xx,
+ * which also carries the longest declared `error_code` (TC-3834) and, since TC-4308, the DB accounting.
  * Bytes below are exact for these records, not a proven Vector float-serializer
  * upper bound or a fixed event-size guard. Actual ingestion/billing can differ.
  */
 export const representativeEvents = Object.freeze({
-  node: Object.freeze({ ...common, event: 'node_request', svc: 'api', ...request, status: 399, latency_us: schema.fields.latency_us.max, ...correlation, ...dbAccounting }),
+  node: Object.freeze({ ...common, event: 'node_request', svc: 'api', ...request, status: 399, latency_us: schema.fields.latency_us.max, ...correlation, ...dbAccounting, ...stmtTiming }),
   nodeCapped: Object.freeze({ ...common, event: 'node_request', svc: 'api', ...request, latency_us: schema.fields.latency_us.max, ...correlation }),
-  nodeCapped5xx: Object.freeze({ ...common, event: 'node_request', svc: 'api', ...request, latency_us: schema.fields.latency_us.max, ...correlation, error_code: longest(schema.fields.error_code.values) }),
+  nodeCapped5xx: Object.freeze({ ...common, event: 'node_request', svc: 'api', ...request, latency_us: schema.fields.latency_us.max, ...correlation, ...dbAccounting, error_code: longest(schema.fields.error_code.values) }),
   ingress: Object.freeze({ ...common, event: 'ingress_request', svc: 'ingress', ...request, request_time_seconds: 0.0000010000000000000002 }),
   diagnostic: Object.freeze({ level: 'warn', ts: common.ts, event: 'node_warning', svc: 'api', event_code: longest(aggregatedCodes), event_count: schema.fields.event_count.max }),
   dbFailure: Object.freeze({
@@ -96,6 +107,20 @@ export const representativeEvents = Object.freeze({
   storageHeadroom: Object.freeze({
     level: 'info', ts: common.ts, event: 'node_storage_headroom', svc: 'api',
     store: longest(schema.fields.store.values), free_bytes: schema.fields.free_bytes.max,
+  }),
+  // TC-4464: the once-a-minute node health line and one job health line per started job, at their widest.
+  nodeHealth: Object.freeze({
+    level: 'info', ts: common.ts, event: NODE_HEALTH_EVENT, svc: 'api',
+    ...Object.fromEntries(NODE_HEALTH_COUNTERS.map(name => [name, schema.fields[name].max])),
+  }),
+  nodeJobHealth: Object.freeze({
+    level: 'info', ts: common.ts, event: NODE_JOB_EVENT, svc: 'api', job: longest(schema.fields.job.values),
+    ...Object.fromEntries(NODE_JOB_COUNTERS.map(name => [name, schema.fields[name].max])),
+  }),
+  // TC-4519: the once-a-minute host CPU and run-queue line, at its widest.
+  nodeHostHealth: Object.freeze({
+    level: 'info', ts: common.ts, event: NODE_HOST_EVENT, svc: 'api',
+    ...Object.fromEntries(NODE_HOST_COUNTERS.map(name => [name, schema.fields[name].max])),
   }),
   gate: Object.freeze({ level: 'warn', ts: common.ts, event: 'logship_gate_summary_total', svc: 'logship', reason: longest(schema.fields.reason.values), count: schema.fields.count.max }),
 });
@@ -140,6 +165,9 @@ export function calculateBudget({
   // TC-2917: a fixed rate, one event per store every 5 minutes, whatever the traffic; reported on its own.
   const headroomEventsPerMinute = schema.fields.store.values.length / 5;
   const headroomBytes30Days = headroomEventsPerMinute * eventBytes.storageHeadroom * MINUTES_30_DAYS;
+  // TC-4464: also fixed, one node health line and at most one line per background job each minute; reported on its own.
+  const healthEventsPerMinute = 2 + schema.fields.job.values.length;
+  const healthBytes30Days = (eventBytes.nodeHealth + eventBytes.nodeHostHealth + schema.fields.job.values.length * eventBytes.nodeJobHealth) * MINUTES_30_DAYS;
   const sustainableRequestsPerMinute = allocationBytes / (requestPairBytes * MINUTES_30_DAYS);
   const cappedClasses = Object.fromEntries(Object.entries(CAPPED_CLASSES).map(([name, { capPerMinute, representative }]) => [name, {
     capPerMinute, eventBytes: eventBytes[representative], bytes30Days: capPerMinute * eventBytes[representative] * MINUTES_30_DAYS,
@@ -157,7 +185,7 @@ export function calculateBudget({
     sustainableRequestsPerMinute,
     sustainableWholeRequestsPerMinute: Math.floor(sustainableRequestsPerMinute),
     withinRequestAllocation: requestBytes30Days <= allocationBytes,
-    diagnosticEventsPerMinute, gateEventsPerMinute, headroomEventsPerMinute, headroomBytes30Days,
+    diagnosticEventsPerMinute, gateEventsPerMinute, headroomEventsPerMinute, headroomBytes30Days, healthEventsPerMinute, healthBytes30Days,
     cappedWindowSeconds: CAP_WINDOW_SECONDS, cappedClasses,
     cappedEventBytes30Days, droppedCountBytes30Days, cappedReserveBytes30Days,
     cappedAllocationBytes: CAPPED_ALLOCATION_BYTES,

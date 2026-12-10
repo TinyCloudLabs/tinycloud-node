@@ -18,6 +18,7 @@ pub mod events;
 pub mod failure_diagnostic;
 pub mod hash;
 pub mod keys;
+pub mod kv_erasure;
 pub mod kv_orphans;
 pub mod kv_sync;
 pub mod manifest;
@@ -46,9 +47,10 @@ pub mod util;
 pub mod write_hooks;
 
 pub use admission::{AdmissionError, AdmittedInput, AdmittedInvocation};
+pub use auth_graph::PreflightGraph;
 pub use db::{
     kv_mixes_writes_and_reads, kv_mutation_keys, Commit, DelegationStatus, InvocationOutcome,
-    KvBatchReadItem, KvBatchReadValue, KvInvokeOptions, KvPrecondition, KvValueDetails,
+    KvBatchReadItem, KvBatchReadValue, KvInvokeOptions, KvPrecondition, KvValueDetails, Preflight,
     SpaceDatabase, TransactResult, TxError, TxStoreError,
 };
 pub use db_pool::RecoveringConnection;
