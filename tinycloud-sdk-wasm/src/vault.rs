@@ -3,7 +3,6 @@ use aes_gcm::{
     Aes256Gcm, Nonce,
 };
 use curve25519_dalek::edwards::CompressedEdwardsY;
-use hkdf::Hkdf;
 use sha2::{Digest, Sha256, Sha512};
 use wasm_bindgen::prelude::*;
 use x25519_dalek::{PublicKey, StaticSecret};
@@ -62,17 +61,6 @@ pub fn vault_decrypt(key: &[u8], blob: &[u8]) -> Result<Vec<u8>, JsValue> {
         .map_err(|e| JsValue::from_str(&e.to_string()))?;
 
     Ok(plaintext)
-}
-
-/// HKDF-SHA256 key derivation.
-/// Returns a 32-byte derived key.
-#[wasm_bindgen]
-pub fn vault_derive_key(salt: &[u8], signature: &[u8], info: &[u8]) -> Result<Vec<u8>, JsValue> {
-    let hk = Hkdf::<Sha256>::new(Some(salt), signature);
-    let mut output = [0u8; 32];
-    hk.expand(info, &mut output)
-        .map_err(|e| JsValue::from_str(&e.to_string()))?;
-    Ok(output.to_vec())
 }
 
 #[derive(serde::Serialize)]
