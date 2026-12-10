@@ -171,7 +171,7 @@ pub struct ColumnEncryptionConfig {
 /// the live (not deleted) named keys of one network: outside `secrets`,
 /// under one `apps/<app id>/` prefix, and at or under `secrets`. Unset means
 /// the node's default (1000, 100, 1000); a set value must be above 0.
-#[derive(Serialize, Deserialize, Debug, Default, Clone, Hash, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Debug, Clone, Hash, PartialEq, Eq)]
 pub struct EncryptionNetworkConfig {
     #[serde(default)]
     pub named_keys_v1: bool,
@@ -182,10 +182,17 @@ pub struct EncryptionNetworkConfig {
     #[serde(default)]
     pub key_wrap_require_v2: bool,
     /// Give each network created from now on an ML-KEM-768 half (key wrap
-    /// v3) and advertise it as `publicKemKey`. Existing networks are never
-    /// changed, and a network that has a half opens v3 wraps either way.
-    #[serde(default)]
+    /// v3) and advertise it as `publicKemKey` with its hash and a signed key
+    /// attestation. On by default. A network that has a half opens v3 wraps
+    /// either way.
+    #[serde(default = "default_true")]
     pub network_kem_v3: bool,
+    /// Give existing active networks without an ML-KEM-768 half one, in a
+    /// resumable background job that starts after launch. Each network is
+    /// updated by an atomic conditional write, so the job is idempotent and
+    /// safe to restart.
+    #[serde(default)]
+    pub network_kem_backfill: bool,
     #[serde(default)]
     pub deletion_ledger_path: Option<std::path::PathBuf>,
     /// A threshold member's share directory: an absolute path on a private
@@ -202,6 +209,23 @@ pub struct EncryptionNetworkConfig {
     pub key_cap_per_app_prefix: Option<u64>,
     #[serde(default)]
     pub key_cap_secrets: Option<u64>,
+}
+
+impl Default for EncryptionNetworkConfig {
+    fn default() -> Self {
+        Self {
+            named_keys_v1: false,
+            key_wrap_v2: false,
+            key_wrap_require_v2: false,
+            network_kem_v3: true,
+            network_kem_backfill: false,
+            deletion_ledger_path: None,
+            threshold_share_dir: None,
+            key_cap_per_network: None,
+            key_cap_per_app_prefix: None,
+            key_cap_secrets: None,
+        }
+    }
 }
 
 impl EncryptionNetworkConfig {
@@ -3209,15 +3233,21 @@ mod tests {
     }
 
     #[test]
-    fn encryption_network_kem_v3_is_default_off_and_opt_in() {
-        assert!(!Config::default().encryption_network.network_kem_v3);
+    fn encryption_network_kem_v3_is_default_on_and_the_backfill_opt_in() {
+        assert!(Config::default().encryption_network.network_kem_v3);
+        assert!(!Config::default().encryption_network.network_kem_backfill);
         let default: EncryptionNetworkConfig = toml::from_str("").unwrap();
-        assert!(!default.network_kem_v3);
-        let enabled: EncryptionNetworkConfig = toml::from_str("network_kem_v3 = true").unwrap();
-        assert!(enabled.network_kem_v3);
-        assert!(!enabled.key_wrap_v2);
-        assert!(!enabled.key_wrap_require_v2);
-        assert!(enabled.validate().is_ok());
+        assert!(default.network_kem_v3);
+        assert!(!default.network_kem_backfill);
+        assert_eq!(default, EncryptionNetworkConfig::default());
+        let disabled: EncryptionNetworkConfig = toml::from_str("network_kem_v3 = false").unwrap();
+        assert!(!disabled.network_kem_v3);
+        let backfill: EncryptionNetworkConfig =
+            toml::from_str("network_kem_backfill = true").unwrap();
+        assert!(backfill.network_kem_backfill && backfill.network_kem_v3);
+        assert!(!backfill.key_wrap_v2);
+        assert!(!backfill.key_wrap_require_v2);
+        assert!(backfill.validate().is_ok());
     }
 
     #[test]

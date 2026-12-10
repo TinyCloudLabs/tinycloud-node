@@ -395,6 +395,12 @@ pub struct KeyDescriptorView {
     alg: String,
     key_version: i64,
     public_encryption_key: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    public_kem_key: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    public_kem_key_hash: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    key_attestation: Option<tinycloud_core::encryption_network::NetworkKeyAttestation>,
     kind: String,
     state: &'static str,
     created_at: String,
@@ -409,6 +415,9 @@ impl From<KeyDescriptor> for KeyDescriptorView {
             alg: descriptor.alg,
             key_version: descriptor.key_version,
             public_encryption_key: base64::encode(&descriptor.public_encryption_key),
+            public_kem_key: descriptor.public_kem_key.as_deref().map(base64::encode),
+            public_kem_key_hash: descriptor.public_kem_key_hash,
+            key_attestation: descriptor.key_attestation,
             kind: descriptor.kind,
             state: descriptor.state.as_str(),
             created_at: descriptor.created_at,
@@ -426,6 +435,12 @@ pub struct KeyPublicView {
     alg: String,
     key_version: i64,
     public_encryption_key: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    public_kem_key: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    public_kem_key_hash: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    key_attestation: Option<tinycloud_core::encryption_network::NetworkKeyAttestation>,
 }
 
 impl From<KeyPublic> for KeyPublicView {
@@ -436,6 +451,9 @@ impl From<KeyPublic> for KeyPublicView {
             alg: public.alg,
             key_version: public.key_version,
             public_encryption_key: base64::encode(&public.public_encryption_key),
+            public_kem_key: public.public_kem_key.as_deref().map(base64::encode),
+            public_kem_key_hash: public.public_kem_key_hash,
+            key_attestation: public.key_attestation,
         }
     }
 }

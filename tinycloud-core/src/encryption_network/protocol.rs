@@ -53,6 +53,15 @@ pub struct DecryptRequestBody {
     pub receiver_public_key: String,
     #[serde(rename = "receiverPublicKeyHash")]
     pub receiver_public_key_hash: String,
+    /// Base64-encoded ML-KEM-768 encapsulation key of the receiver
+    /// (per-request). With it, the node answers with a v3 (hybrid) wrap to
+    /// `receiverPublicKey` and this key.
+    #[serde(
+        rename = "receiverKemPublicKey",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub receiver_kem_public_key: Option<String>,
     /// Named-key path; present iff the capability names a key (`/invoke` only).
     #[serde(rename = "keyPath", default, skip_serializing_if = "Option::is_none")]
     pub key_path: Option<String>,
@@ -72,6 +81,14 @@ pub struct DecryptResponseBody {
     pub encrypted_symmetric_key_hash: String,
     #[serde(rename = "receiverPublicKeyHash")]
     pub receiver_public_key_hash: String,
+    /// Canonical hash of `receiverKemPublicKey`, present when the request
+    /// carried one.
+    #[serde(
+        rename = "receiverKemPublicKeyHash",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub receiver_kem_public_key_hash: Option<String>,
     /// Base64-encoded symmetric key wrapped to the receiver public key.
     #[serde(rename = "wrappedKey")]
     pub wrapped_key: String,
@@ -332,6 +349,7 @@ mod tests {
             encrypted_symmetric_key_hash: "aa".repeat(32),
             receiver_public_key: "BAUG".to_string(),
             receiver_public_key_hash: "bb".repeat(32),
+            receiver_kem_public_key: None,
             key_path: None,
         };
         let json = serde_json::to_value(&body).unwrap();
@@ -354,6 +372,7 @@ mod tests {
             encrypted_symmetric_key_hash: "aa".repeat(32),
             receiver_public_key: "BAUG".to_string(),
             receiver_public_key_hash: "bb".repeat(32),
+            receiver_kem_public_key: None,
             key_path: None,
         };
         let mut body_json = serde_json::to_value(body).unwrap();

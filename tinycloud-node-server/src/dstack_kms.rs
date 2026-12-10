@@ -722,12 +722,10 @@ fn tls_config(
     roots
         .add(kms_ca.clone())
         .context("keys.legacy.kms_ca_cert is not a usable CA certificate")?;
-    let builder = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .context("configuring TLS")?
-    .with_root_certificates(roots);
+    let builder = rustls::ClientConfig::builder_with_provider(crate::tls_provider::provider())
+        .with_safe_default_protocol_versions()
+        .context("configuring TLS")?
+        .with_root_certificates(roots);
     let config = match client {
         Some((chain, key)) => builder
             .with_client_auth_cert(chain, key)
