@@ -145,7 +145,7 @@ struct RestoreCheckArgs {
     #[arg(long)]
     seed: Option<u64>,
 
-    /// Scratch directory; defaults to `{storage.datadir}/sql-store-restore-check`.
+    /// Scratch directory; defaults to `{content_dir}/sql-store-restore-check`.
     #[arg(long = "scratch-dir")]
     scratch_dir: Option<PathBuf>,
 
@@ -482,7 +482,7 @@ async fn sql_store_restore_check(args: RestoreCheckArgs) -> Result<()> {
         seed: args.seed,
         scratch_dir: args
             .scratch_dir
-            .unwrap_or_else(|| config.storage.datadir.join("sql-store-restore-check")),
+            .unwrap_or_else(|| config.storage.content_dir().join("sql-store-restore-check")),
         scratch_bytes: args
             .scratch_bytes
             .unwrap_or_else(|| config.sql_store.spool_cap.as_u64()),

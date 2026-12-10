@@ -15,7 +15,11 @@ use serde_with::{
     formats::Unpadded,
     serde_as, FromInto,
 };
-use std::{fs, path::PathBuf, time::Duration};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 use time::OffsetDateTime;
 use tinycloud_core::db_pool::{StatementTimeoutMode, StatementTimeouts};
 use tinycloud_core::keys::StaticSecret;
@@ -2228,12 +2232,36 @@ fn default_datadir() -> PathBuf {
     PathBuf::from("./data")
 }
 
+/// The folder that holds space content on macOS (TC-1445). Spotlight skips
+/// any folder whose name ends in `.noindex`, the same convention Xcode uses
+/// for its caches, so space data stays out of the Spotlight index.
+pub const MACOS_CONTENT_DIR: &str = "Storage.noindex";
+
+/// Where space content lives under `datadir` on the given platform.
+pub fn content_dir_for(datadir: &Path, macos: bool) -> PathBuf {
+    if macos {
+        datadir.join(MACOS_CONTENT_DIR)
+    } else {
+        datadir.to_path_buf()
+    }
+}
+
 impl Storage {
-    /// Resolve all unset paths relative to `datadir`.
+    /// The folder that holds space content: the metadata database, blocks,
+    /// SQL, DuckDB and the purge ledger. On macOS it is
+    /// `{datadir}/Storage.noindex`, elsewhere `datadir` itself. The node
+    /// identity, link and tunnel state stay keyed to `datadir`.
+    pub fn content_dir(&self) -> PathBuf {
+        content_dir_for(&self.datadir, cfg!(target_os = "macos"))
+    }
+
+    /// Resolve all unset paths relative to the content folder (see
+    /// [`Storage::content_dir`]).
     /// Call this after config extraction so that overrides from
     /// tinycloud.toml or TINYCLOUD_ env vars take precedence.
     pub fn resolve(&mut self) {
-        let dir = &self.datadir;
+        let content = self.content_dir();
+        let dir = &content;
 
         if self.database.is_none() {
             self.database = Some(format!("sqlite:{}", dir.join("caps.db").display()));
@@ -2716,6 +2744,54 @@ mod tests {
     use super::*;
     use std::io::Write;
     use tempfile::NamedTempFile;
+
+    /// TC-1445: on macOS space content goes under `Storage.noindex`, which
+    /// Spotlight skips; elsewhere it stays directly under `datadir`.
+    #[test]
+    fn content_dir_is_a_noindex_folder_only_on_macos() {
+        let datadir = Path::new("/srv/node");
+        assert_eq!(
+            content_dir_for(datadir, true),
+            Path::new("/srv/node/Storage.noindex")
+        );
+        assert_eq!(content_dir_for(datadir, false), datadir);
+        assert!(MACOS_CONTENT_DIR.ends_with(".noindex"));
+    }
+
+    /// TC-1445: every derived storage path sits under the content folder,
+    /// while `datadir` itself (which keys the node identity) is unchanged.
+    #[test]
+    fn resolve_puts_every_derived_path_under_the_content_dir() {
+        let mut storage = Storage {
+            datadir: PathBuf::from("/srv/node"),
+            ..Storage::default()
+        };
+        storage.resolve();
+        let content = storage.content_dir();
+        assert_eq!(storage.datadir, Path::new("/srv/node"));
+        assert_eq!(
+            storage.database(),
+            format!("sqlite:{}", content.join("caps.db").display())
+        );
+        assert_eq!(
+            storage.sql.path.as_deref(),
+            Some(content.join("sql").to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            storage.duckdb.path.as_deref(),
+            Some(content.join("duckdb").to_string_lossy().as_ref())
+        );
+        let BlockConfig::B(ref fs) = storage.blocks else {
+            panic!("default block storage is local");
+        };
+        assert_eq!(fs.path(), content.join("blocks"));
+        assert_eq!(
+            storage.purge_ledger,
+            Some(PurgeLedgerConfig::Local {
+                path: content.join("purge-ledger"),
+            })
+        );
+    }
 
     /// TC-4519: the wait for a cold load is the `hydration_wait_timeout_ms`
     /// key (env `TINYCLOUD_STORAGE__SQL__HYDRATION_WAIT_TIMEOUT_MS`), 30 s
