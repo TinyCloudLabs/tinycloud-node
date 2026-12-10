@@ -166,7 +166,8 @@ fn decode_safe_pass(value: &str) -> String {
                 j += 3;
             }
             if j > i {
-                if let Ok(decoded) = percent_encoding::percent_decode_str(&value[i..j]).decode_utf8()
+                if let Ok(decoded) =
+                    percent_encoding::percent_decode_str(&value[i..j]).decode_utf8()
                 {
                     out.push_str(&decoded);
                 } else {

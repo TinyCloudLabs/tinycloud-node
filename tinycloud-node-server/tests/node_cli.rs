@@ -277,7 +277,11 @@ fn link_and_tunnel_help_expose_config_and_optional_name() {
     let link_help = run_tinycloud(&["node", "link", "enable", "--help"], &[]);
     assert_cli_handled(&["node", "link", "enable", "--help"], &link_help);
     assert_eq!(link_help.code, Some(0), "stderr: {}", link_help.stderr);
-    assert!(link_help.stdout.contains("--config"), "{}", link_help.stdout);
+    assert!(
+        link_help.stdout.contains("--config"),
+        "{}",
+        link_help.stdout
+    );
     assert!(link_help.stdout.contains("[NAME]"), "{}", link_help.stdout);
 
     let tunnel_help = run_tinycloud(&["node", "tunnel", "status", "--help"], &[]);
