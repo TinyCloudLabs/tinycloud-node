@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.26.41](https://github.com/TinyCloudLabs/tinycloud-node/compare/v1.26.40...v1.26.41) - 2026-12-10
+
+### Changed
+
+- *(core, node)* Fewer SQL statements per `/invoke` and SQLite read-only `/invoke` no longer waits for the writer lock: folds the replay lookup into the authorization-graph round trip, uses a drop-guarded `BEGIN IMMEDIATE` for write transactions, and records/spends replay rows on `413` responses ([#847](https://github.com/TinyCloudLabs/tinycloud-node/pull/847))
+- *(sdk-wasm, sdk-rs)* Trims `tinycloud-sdk-wasm` by removing the `vault_*` bindings and their crypto crates (moved to JS in `js-sdk#1320`), replacing `chrono` with standard/`js_sys` timestamps, enabling wasm32-only `ssi` `ed25519` features, dropping unused `tinycloud-sdk-rs` dependencies, and refreshing `test/load/signer/Cargo.lock` ([#845](https://github.com/TinyCloudLabs/tinycloud-node/pull/845))
+
+### Fixed
+
+- *(test)* Made the statement-timeout modes test deterministic ([#848](https://github.com/TinyCloudLabs/tinycloud-node/pull/848))
+
 ## [1.26.40](https://github.com/TinyCloudLabs/tinycloud-node/compare/v1.26.39...v1.26.40) - 2026-12-10
 
 ### Changed
