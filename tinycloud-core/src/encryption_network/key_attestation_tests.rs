@@ -12,6 +12,7 @@ use sea_orm::{ConnectOptions, Database};
 use sea_orm_migration::MigratorTrait;
 use serde_json::{json, Value};
 use x25519_dalek::{PublicKey, StaticSecret};
+use zeroize::Zeroizing;
 
 use super::backend::{
     named_kem_seed, named_key_secret, open_wrapped_key_v3, wrap_v3_with_material, KemSeed, KeySeed,
@@ -135,7 +136,7 @@ async fn generate() -> Value {
 
     let network_secret = [NETWORK_SECRET_FILL; 32];
     let network_public = PublicKey::from(&StaticSecret::from(network_secret));
-    let network_kem_seed = KemSeed::from_bytes([NETWORK_KEM_SEED_FILL; 64]);
+    let network_kem_seed = KemSeed::from_zeroizing(Zeroizing::new([NETWORK_KEM_SEED_FILL; 64]));
     let network_kem_public = network_kem_seed.public_key();
     let network_attestation = service
         .sign_key_attestation(
@@ -155,7 +156,7 @@ async fn generate() -> Value {
     ];
     for (index, (path, seed, key_version)) in keys.into_iter().enumerate() {
         let urn = format!("{NETWORK}/{path}");
-        let key_seed = seed.map(KeySeed::from_bytes);
+        let key_seed = seed.map(|s| KeySeed::from_zeroizing(Zeroizing::new(s)));
         let secret = named_key_secret(&network_secret, &urn, key_seed.as_ref());
         let public = PublicKey::from(&secret);
         let kem_public = named_kem_seed(&network_kem_seed, &urn, key_seed.as_ref()).public_key();
@@ -202,7 +203,8 @@ async fn generate() -> Value {
     let receiver_secret = [RECEIVER_SECRET_FILL; 32];
     let receiver_public = PublicKey::from(&StaticSecret::from(receiver_secret));
     let receiver_kem_seed = [RECEIVER_KEM_SEED_FILL; 64];
-    let receiver_kem_public = KemSeed::from_bytes(receiver_kem_seed).public_key();
+    let receiver_kem_public =
+        KemSeed::from_zeroizing(Zeroizing::new(receiver_kem_seed)).public_key();
     let receiver_kem_public_b64 = b64(&receiver_kem_public);
     let mut responses = Vec::new();
     for (index, (path, key_version)) in [("", 1i64), ("secrets/api-token", 2)]
@@ -304,15 +306,18 @@ fn key_attestation_fixture_attestations_and_named_keys_open() {
     assert!(network["keyAttestation"].get("keyPath").is_none());
 
     let network_secret: [u8; 32] = unb64(&network["networkSecret"]).try_into().unwrap();
-    let network_kem_seed =
-        KemSeed::from_bytes(unb64(&network["networkKemSeed"]).try_into().unwrap());
+    let network_kem_seed = KemSeed::from_zeroizing(Zeroizing::new(
+        unb64(&network["networkKemSeed"]).try_into().unwrap(),
+    ));
     for named in fixture["namedKeys"].as_array().unwrap() {
         verify_attestation(&fixture, &named["keyAttestation"]);
         assert_eq!(named["keyAttestation"]["keyPath"], named["keyPath"]);
         let urn = named["keyUrn"].as_str().unwrap();
-        let seed = named["deletableSeed"]
-            .as_str()
-            .map(|seed| KeySeed::from_bytes(STANDARD.decode(seed).unwrap().try_into().unwrap()));
+        let seed = named["deletableSeed"].as_str().map(|seed| {
+            KeySeed::from_zeroizing(Zeroizing::new(
+                STANDARD.decode(seed).unwrap().try_into().unwrap(),
+            ))
+        });
         let secret = named_key_secret(&network_secret, urn, seed.as_ref());
         let kem_seed = named_kem_seed(&network_kem_seed, urn, seed.as_ref());
         assert_eq!(kem_seed.public_key(), unb64(&named["publicKemKey"]));

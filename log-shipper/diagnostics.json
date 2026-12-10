@@ -135,6 +135,8 @@
     "deletion ledger: could not tell whether a delete committed; the operation stays open": "deletion_ledger_commit_unknown",
     "deletion ledger: the settling line was not written": "deletion_ledger_settle_unwritten",
     "could not record losing network create ceremony as failed": "network_create_ceremony_mark_failed",
+    "a stored network ML-KEM public key does not match its sealed seed": "network_kem_key_mismatch",
+    "network ML-KEM backfill stopped; the next run resumes it": "network_kem_backfill_failed",
     "share scope validation failed": "share_scope_validation_failed",
     "delivery authorization refused": "delivery_authorization_refused",
     "delivery authorizations refused by the rate limit": "delivery_rate_limited",

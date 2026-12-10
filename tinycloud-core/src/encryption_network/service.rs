@@ -280,6 +280,8 @@ pub enum EncryptionServiceError {
     StraySecretKeyRows(u64),
 }
 
+const VERIFIED_KEM_KEYS_CAP: usize = 4096;
+
 pub struct EncryptionService {
     pub(super) db: RecoveringConnection,
     pub(super) node_did: String,
@@ -289,8 +291,9 @@ pub struct EncryptionService {
     key_wrap_version: KeyWrapVersion,
     key_wrap_require_v2: bool,
     network_kem: bool,
-    /// `network_id`/key-hash pairs whose stored ML-KEM public key has been
-    /// checked against its sealed seed.
+    /// `(network_id, public_kem_key hash, sealed_kem_seed hash)` entries
+    /// whose stored ML-KEM public key has been checked against its sealed
+    /// seed, capped at [`VERIFIED_KEM_KEYS_CAP`] entries.
     verified_kem_keys: std::sync::Mutex<std::collections::HashSet<String>>,
     pub(super) sqlite_writer_lock: Option<Arc<tokio::sync::Mutex<()>>>,
     pub(super) key_cap_per_network: u64,
@@ -704,6 +707,11 @@ impl EncryptionService {
         if has_member || existing.state != NetworkState::Active.as_str() || !ours {
             return Err(EncryptionServiceError::NetworkAlreadyExists);
         }
+        self.verify_network_kem_key(
+            &existing.network_id,
+            existing.public_kem_key.as_deref(),
+            existing.sealed_kem_seed.as_deref(),
+        )?;
 
         let now = now_rfc3339();
         encryption_network_member::ActiveModel {
@@ -862,7 +870,11 @@ impl EncryptionService {
             (Some(public), Some(sealed)) => (public, sealed),
             _ => return Err(self.kem_key_mismatch()),
         };
-        let checked = format!("{network_id}\n{}", hash_hex(public_kem_key));
+        let checked = format!(
+            "{network_id}\n{}\n{}",
+            hash_hex(public_kem_key),
+            hash_hex(sealed_kem_seed)
+        );
         if self
             .verified_kem_keys
             .lock()
@@ -879,6 +891,9 @@ impl EncryptionService {
             return Err(self.kem_key_mismatch());
         }
         if let Ok(mut set) = self.verified_kem_keys.lock() {
+            if set.len() >= VERIFIED_KEM_KEYS_CAP && !set.contains(&checked) {
+                set.clear();
+            }
             set.insert(checked);
         }
         Ok(())
@@ -891,6 +906,14 @@ impl EncryptionService {
             "a stored network ML-KEM public key does not match its sealed seed"
         );
         EncryptionServiceError::Backend(KeyBackendError::KemKeyMismatch)
+    }
+
+    #[cfg(test)]
+    pub(super) fn verified_kem_keys_len(&self) -> usize {
+        self.verified_kem_keys
+            .lock()
+            .map(|set| set.len())
+            .unwrap_or(0)
     }
 
     /// This node's signed [`NetworkKeyAttestation`] for a network with an

@@ -16,6 +16,7 @@ use sea_orm_migration::MigratorTrait;
 use serde_json::Value;
 use time::OffsetDateTime;
 use x25519_dalek::{PublicKey, StaticSecret as X25519StaticSecret};
+use zeroize::Zeroizing;
 
 use tinycloud_auth::{
     authorization::Cid,
@@ -3629,7 +3630,7 @@ async fn a_network_whose_stored_kem_key_does_not_match_its_seed_is_refused_on_lo
         .await
         .unwrap()
         .unwrap();
-    let other = super::backend::KemSeed::from_bytes([9u8; 64]).public_key();
+    let other = super::backend::KemSeed::from_zeroizing(Zeroizing::new([9u8; 64])).public_key();
     assert_ne!(Some(other.clone()), row.public_kem_key);
     let mut active: encryption_network::ActiveModel = row.into();
     active.public_kem_key = Set(Some(other));
@@ -3930,7 +3931,7 @@ async fn named_keys_get_a_kem_half_and_v3_opens_to_a_hybrid_receiver() {
             // A hybrid receiver gets a v3 response it opens with both halves.
             let mut seed = [0u8; 64];
             rand::rngs::OsRng.fill_bytes(&mut seed);
-            let receiver_kem = KemSeed::from_bytes(seed);
+            let receiver_kem = KemSeed::from_zeroizing(Zeroizing::new(seed));
             let receiver_kem_b64 = STANDARD.encode(receiver_kem.public_key());
             body.receiver_kem_public_key = Some(receiver_kem_b64.clone());
             let response = decrypt_via(&svc, native, &net, path, &ctx, &body)
@@ -3987,7 +3988,7 @@ fn wrap_v3_to_public_keys_round_trips_with_fresh_randomness() {
     use super::backend::{open_wrapped_key_v3, wrap_v3_to_public_keys, KemSeed, KeyWrapPurpose};
     let secret = X25519StaticSecret::random_from_rng(rand::rngs::OsRng);
     let public = PublicKey::from(&secret).as_bytes().to_vec();
-    let kem = KemSeed::from_bytes([5u8; 64]);
+    let kem = KemSeed::from_zeroizing(Zeroizing::new([5u8; 64]));
     let empty = BTreeMap::new();
     let network = network_id().to_string();
     let context = KeyWrapContext {
@@ -4007,7 +4008,7 @@ fn wrap_v3_to_public_keys_round_trips_with_fresh_randomness() {
             symmetric
         );
     }
-    let wrong = KemSeed::from_bytes([6u8; 64]);
+    let wrong = KemSeed::from_zeroizing(Zeroizing::new([6u8; 64]));
     assert!(open_wrapped_key_v3(&secret, &wrong, &a, &context).is_err());
     assert!(wrap_v3_to_public_keys(&public, &[0u8; 10], &symmetric, &context).is_err());
 }
@@ -4030,7 +4031,7 @@ async fn v3_is_refused_without_a_kem_half_and_under_a_wrong_alg() {
         let kem_public = descriptor
             .public_kem_key
             .clone()
-            .unwrap_or_else(|| KemSeed::from_bytes([3u8; 64]).public_key());
+            .unwrap_or_else(|| KemSeed::from_zeroizing(Zeroizing::new([3u8; 64])).public_key());
         let path = if case == "named" { "docs/alpha" } else { "" };
         let public = if case == "named" {
             svc.create_key(&key_loc(path), false)
@@ -4097,5 +4098,193 @@ async fn v3_is_refused_without_a_kem_half_and_under_a_wrong_alg() {
             "{case}: {:?}",
             result.map(|_| ())
         );
+    }
+}
+
+#[tokio::test]
+async fn altering_sealed_kem_seed_after_cache_warm_fails_with_kem_key_mismatch() {
+    use crate::models::encryption_network;
+    let db = fresh_db().await;
+    let svc = make_service(db.clone());
+    create_network(&svc).await;
+    let net = network_id();
+
+    // Warm `verified_kem_keys` on this service instance via `get_network`.
+    let before = svc.get_network(&net).await.unwrap();
+    assert!(before.public_kem_key.is_some());
+    assert_eq!(svc.verified_kem_keys_len(), 1);
+
+    // Replace `sealed_kem_seed` in the DB with another valid sealed seed while
+    // keeping `public_kem_key` unchanged.
+    let other_kem = svc.backend.generate_kem().unwrap();
+    assert_ne!(
+        Some(other_kem.public_kem_key),
+        before.public_kem_key,
+        "freshly generated KEM pair must differ"
+    );
+    let row = encryption_network::Entity::find_by_id(net.to_string())
+        .one(&db)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut active: encryption_network::ActiveModel = row.into();
+    active.sealed_kem_seed = Set(Some(other_kem.sealed_kem_seed));
+    active.update(&db).await.unwrap();
+
+    // The same cached service instance detects the changed sealed seed.
+    assert!(matches!(
+        svc.get_network(&net).await,
+        Err(EncryptionServiceError::Backend(
+            KeyBackendError::KemKeyMismatch
+        ))
+    ));
+}
+
+#[tokio::test]
+async fn verified_kem_keys_cache_clears_when_reaching_cap() {
+    let db = fresh_db().await;
+    let svc = make_service(db);
+    let kem = svc.backend.generate_kem().unwrap();
+    for i in 0..4096 {
+        svc.verify_network_kem_key(
+            &format!("urn:tinycloud:encryption:did:key:z6Mk:net-{i}"),
+            Some(&kem.public_kem_key),
+            Some(&kem.sealed_kem_seed),
+        )
+        .unwrap();
+    }
+    assert_eq!(svc.verified_kem_keys_len(), 4096);
+    svc.verify_network_kem_key(
+        "urn:tinycloud:encryption:did:key:z6Mk:net-4096",
+        Some(&kem.public_kem_key),
+        Some(&kem.sealed_kem_seed),
+    )
+    .unwrap();
+    assert_eq!(svc.verified_kem_keys_len(), 1);
+}
+
+#[tokio::test]
+async fn half_column_kem_corruption_fails_named_keys_and_network_repair() {
+    use crate::models::{encryption_network, encryption_network_member};
+    use sea_orm::PaginatorTrait;
+
+    let db = fresh_db().await;
+    let svc = make_service(db.clone());
+    create_network(&svc).await;
+    let net = network_id();
+    let loc = key_loc("docs/alpha");
+    let created = svc.create_key(&loc, false).await.unwrap();
+    let wrapped = wrap_to_public_key(&created.public_encryption_key, &[0x42; 32]).unwrap();
+
+    let original = encryption_network::Entity::find_by_id(net.to_string())
+        .one(&db)
+        .await
+        .unwrap()
+        .unwrap();
+    let orig_pub = original.public_kem_key.clone().unwrap();
+    let orig_seed = original.sealed_kem_seed.clone().unwrap();
+
+    for (pub_col, seed_col) in [
+        (Some(orig_pub.clone()), None),
+        (None, Some(orig_seed.clone())),
+    ] {
+        let row = encryption_network::Entity::find_by_id(net.to_string())
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut active: encryption_network::ActiveModel = row.into();
+        active.public_kem_key = Set(pub_col);
+        active.sealed_kem_seed = Set(seed_col);
+        active.update(&db).await.unwrap();
+
+        assert!(matches!(
+            svc.describe_key(&loc).await,
+            Err(EncryptionServiceError::Backend(
+                KeyBackendError::KemKeyMismatch
+            ))
+        ));
+        assert!(matches!(
+            svc.public_key(&loc).await,
+            Err(EncryptionServiceError::Backend(
+                KeyBackendError::KemKeyMismatch
+            ))
+        ));
+        assert!(matches!(
+            svc.unwrap_named_key(&loc, &wrapped, 1).await,
+            Err(EncryptionServiceError::Backend(
+                KeyBackendError::KemKeyMismatch
+            ))
+        ));
+    }
+
+    // Half-created network row (no member) with half-column KEM corruption
+    // must fail `repair_network_in` without inserting a member or completing
+    // the ceremony.
+    for (pub_col, seed_col) in [(Some(orig_pub), None), (None, Some(orig_seed))] {
+        let db = fresh_db().await;
+        let svc = make_service(db.clone());
+        let generated = svc.backend.generate().unwrap();
+        let net = network_id();
+        encryption_network::ActiveModel {
+            network_id: Set(net.to_string()),
+            owner_did: Set(owner_did()),
+            name: Set(NETWORK_NAME.to_string()),
+            alg: Set(generated.alg),
+            key_version: Set(1),
+            public_key: Set(generated.public_key),
+            state: Set("active".to_string()),
+            threshold_n: Set(1),
+            threshold_t: Set(1),
+            key_backend: Set(svc.backend.kind().as_str().to_string()),
+            sealed_private_key: Set(Some(generated.sealed_private_key)),
+            public_kem_key: Set(pub_col),
+            sealed_kem_seed: Set(seed_col),
+            created_at: Set("2026-01-01T00:00:00Z".to_string()),
+            updated_at: Set("2026-01-01T00:00:00Z".to_string()),
+        }
+        .insert(&db)
+        .await
+        .unwrap();
+        encryption_ceremony::ActiveModel {
+            ceremony_id: Set("ceremony:half".to_string()),
+            network_id: Set(net.to_string()),
+            kind: Set("initial".to_string()),
+            state: Set("started".to_string()),
+            transcript_hash: Set(None),
+            started_at: Set("2026-01-01T00:00:00Z".to_string()),
+            completed_at: Set(None),
+            failure: Set(None),
+        }
+        .insert(&db)
+        .await
+        .unwrap();
+
+        let err = svc
+            .create_one_of_one_network(CreateNetworkRequest {
+                name: NETWORK_NAME.to_string(),
+                owner_did: owner_did(),
+                threshold: Threshold::one_of_one(),
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            EncryptionServiceError::Backend(KeyBackendError::KemKeyMismatch)
+        ));
+        assert_eq!(
+            encryption_network_member::Entity::find()
+                .count(&db)
+                .await
+                .unwrap(),
+            0
+        );
+        let ceremony = encryption_ceremony::Entity::find_by_id("ceremony:half")
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(ceremony.state, "started");
+        assert!(ceremony.completed_at.is_none());
     }
 }

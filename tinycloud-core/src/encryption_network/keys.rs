@@ -619,14 +619,14 @@ impl EncryptionService {
         else {
             return Ok(descriptor);
         };
-        let Some(sealed_kem_seed) = net.sealed_kem_seed.as_deref() else {
-            return Ok(descriptor);
-        };
         self.verify_network_kem_key(
             &net.network_id,
             net.public_kem_key.as_deref(),
-            Some(sealed_kem_seed),
+            net.sealed_kem_seed.as_deref(),
         )?;
+        let Some(sealed_kem_seed) = net.sealed_kem_seed.as_deref() else {
+            return Ok(descriptor);
+        };
         let seed = match loc.kind() {
             KeyKind::Deterministic => None,
             KeyKind::Deletable => {
@@ -688,19 +688,17 @@ impl EncryptionService {
         let public =
             self.backend
                 .derive_named_public_key(&network_secret, &canonical_key_urn(loc), None)?;
+        self.verify_network_kem_key(
+            &net.network_id,
+            net.public_kem_key.as_deref(),
+            net.sealed_kem_seed.as_deref(),
+        )?;
         let public_kem_key = match net.sealed_kem_seed.as_deref() {
-            Some(sealed_kem_seed) => {
-                self.verify_network_kem_key(
-                    &net.network_id,
-                    net.public_kem_key.as_deref(),
-                    Some(sealed_kem_seed),
-                )?;
-                Some(self.backend.derive_named_kem_public_key(
-                    sealed_kem_seed,
-                    &canonical_key_urn(loc),
-                    None,
-                )?)
-            }
+            Some(sealed_kem_seed) => Some(self.backend.derive_named_kem_public_key(
+                sealed_kem_seed,
+                &canonical_key_urn(loc),
+                None,
+            )?),
             None => None,
         };
         let key_attestation = public_kem_key.as_deref().and_then(|kem| {
@@ -778,22 +776,20 @@ impl EncryptionService {
             key_version: row.key_version,
             metadata: None,
         };
+        self.verify_network_kem_key(
+            &net.network_id,
+            net.public_kem_key.as_deref(),
+            net.sealed_kem_seed.as_deref(),
+        )?;
         let symmetric = match net.sealed_kem_seed.as_deref() {
-            Some(sealed_kem_seed) => {
-                self.verify_network_kem_key(
-                    &net.network_id,
-                    net.public_kem_key.as_deref(),
-                    Some(sealed_kem_seed),
-                )?;
-                self.backend.unwrap_named_hybrid(
-                    &network_secret,
-                    sealed_kem_seed,
-                    &canonical_key_urn(loc),
-                    seed.as_ref(),
-                    wrapped_key,
-                    &context,
-                )
-            }
+            Some(sealed_kem_seed) => self.backend.unwrap_named_hybrid(
+                &network_secret,
+                sealed_kem_seed,
+                &canonical_key_urn(loc),
+                seed.as_ref(),
+                wrapped_key,
+                &context,
+            ),
             None => self.backend.unwrap_named(
                 &network_secret,
                 &canonical_key_urn(loc),

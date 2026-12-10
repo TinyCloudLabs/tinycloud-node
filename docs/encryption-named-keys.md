@@ -60,11 +60,13 @@ v3 wrap. On every load the node re-derives the ML-KEM key from the sealed seed
 and refuses a network whose stored key does not match.
 
 Each named key of a network with a half has its own ML-KEM-768 key, derived
-from the network seed with HKDF-SHA256 (salt
-`tinycloud.encryption.named-kem-key/v1`, info `deterministic\n<urn>` or
-`seeded\n<urn>`; a deletable key first extracts with its own seed, so deleting
-that seed removes both halves). Key descriptors and `GET` key public views
-carry `publicKemKey`, `publicKemKeyHash` and a `keyAttestation` with `keyPath`.
+per key path (and per-key seed for deletable keys) from the network seed with
+HKDF-SHA256 (salt `tinycloud.encryption.named-kem-key/v1`, info
+`deterministic\n<urn>` or `seeded\n<urn>`; deterministic keys stay at version 1,
+while a deletable key first extracts with its own seed and rotates by issuing a
+fresh seed, so deleting that seed removes both halves). Key descriptors and `GET`
+key public views carry `publicKemKey`, `publicKemKeyHash` and a `keyAttestation`
+with `keyPath`.
 
 Root and named keys of a network with a half open v1, v2 and v3 wraps. A v3
 request to a network without a half is refused as an algorithm mismatch.
