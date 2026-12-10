@@ -975,7 +975,7 @@ fn handle_message_without_growth_ctx(
     }
     let end_result = {
         let _timer = QueryTimer::new();
-        if end == GUARD_KEEP && injected_commit_failure(&ctx.file) {
+        if end == GUARD_KEEP && injected_commit_failure(ctx.file) {
             Err(rusqlite::Error::SqliteFailure(
                 rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_IOERR),
                 Some("injected local SQL commit failure".into()),
@@ -1480,7 +1480,7 @@ fn run_transaction(
     // RELEASE of the outermost savepoint is the COMMIT.
     let commit = {
         let _timer = QueryTimer::new();
-        if injected_commit_failure(&ctx.file) {
+        if injected_commit_failure(ctx.file) {
             Err(rusqlite::Error::SqliteFailure(
                 rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_IOERR),
                 Some("injected local SQL commit failure".into()),

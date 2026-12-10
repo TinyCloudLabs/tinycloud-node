@@ -1464,7 +1464,8 @@ async fn reset_failure_retire_reopens_working_copy_with_acknowledged_writes() {
     assert_eq!(count(&service, &rig.space).await, 1);
     insert(&service, &rig.space, "after-retire").await.unwrap();
     assert_eq!(count(&service, &rig.space).await, 2);
-    assert_eq!(validate_working_copy(&rig.main_path()).unwrap(), 42);
+    // 40 init -> 41 (`before-retire`) -> 42 (`PRAGMA user_version = 7` write before reset-retire) -> 43 (`after-retire`).
+    assert_eq!(validate_working_copy(&rig.main_path()).unwrap(), 43);
 }
 
 #[tokio::test]

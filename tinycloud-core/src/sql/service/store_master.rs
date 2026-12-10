@@ -148,7 +148,8 @@ impl SqlService {
                     return Err(SqlError::Unavailable);
                 }
             }
-            let conn = open_store_master_connection(&StorageMode::File(main))?;
+            let conn = open_store_master_connection(&StorageMode::File(main))
+                .map_err(|_| SqlError::Unavailable)?;
             let mut stmt = conn
                 .prepare("PRAGMA quick_check")
                 .map_err(|_| SqlError::Unavailable)?;
@@ -172,7 +173,7 @@ impl SqlService {
                 Ok(seq)
             }
             Err(error) => {
-                tracing::warn!(%error, "suspect store-master working copy failed verification");
+                tracing::info!(%error, "suspect store-master working copy failed verification");
                 Err(error)
             }
         }
