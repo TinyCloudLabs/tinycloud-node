@@ -6236,7 +6236,6 @@ dependencies = [
  "curve25519-dalek",
  "getrandom 0.2.16",
  "hex",
- "hkdf",
  "http 1.3.1",
  "js-sys",
  "k256 0.13.4",
