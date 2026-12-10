@@ -1292,5 +1292,16 @@ async fn minted_team_session_writes_own_folder_through_invoke() -> anyhow::Resul
     let (status, body) = holder_invoke(&h, session, &key, GET, None).await?;
     assert_eq!(status, Status::Ok, "get: {body}");
     assert_eq!(body, VALUE);
+
+    // The minted session is the member's own folder only: another member's
+    // folder is refused (a policy session's invocation may not widen its
+    // grant), and nothing is written there.
+    let (_, other) = account(0x5c);
+    let other_key = format!("{shared}/{other}/x");
+    let (status, body) = holder_invoke(&h, session, &other_key, PUT, Some("outside")).await?;
+    assert_eq!(status, Status::Forbidden, "put {other_key}");
+    assert_eq!(body, "policy-invocation-capability-widening");
+    let (status, body) = holder_invoke(&h, session, &other_key, GET, None).await?;
+    assert_eq!(status, Status::NotFound, "get {other_key}: {body}");
     Ok(())
 }
