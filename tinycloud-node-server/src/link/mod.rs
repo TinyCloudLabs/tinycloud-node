@@ -26,6 +26,22 @@ pub mod state;
 pub mod commands;
 pub mod proxy;
 
+use rand::{rngs::OsRng, RngCore};
+
+const GENERATED_NAME_ALPHABET: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";
+
+/// Generate a random DNS-safe node label (`tc-<12 lowercase base32 chars>`).
+pub fn generate_name_label() -> String {
+    let mut bytes = [0u8; 12];
+    OsRng.fill_bytes(&mut bytes);
+    let mut out = String::with_capacity(15);
+    out.push_str("tc-");
+    for byte in bytes {
+        out.push(GENERATED_NAME_ALPHABET[(byte & 31) as usize] as char);
+    }
+    out
+}
+
 /// Domain the link service issues certs under.
 pub const DOMAIN_SUFFIX: &str = "local.tinycloud.link";
 
@@ -179,5 +195,21 @@ mod tests {
     #[::core::prelude::v1::test]
     fn normalize_name_label_rejects_punycode_prefix() {
         assert!(normalize_name_label("xn--abc").is_err());
+    }
+
+    #[::core::prelude::v1::test]
+    fn generate_name_label_produces_valid_base32_labels() {
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..16 {
+            let label = generate_name_label();
+            assert_eq!(label.len(), 15);
+            assert!(label.starts_with("tc-"));
+            assert!(label[3..]
+                .bytes()
+                .all(|b| matches!(b, b'a'..=b'z' | b'2'..=b'7')));
+            assert_eq!(normalize_name_label(&label).unwrap(), label);
+            seen.insert(label);
+        }
+        assert_eq!(seen.len(), 16);
     }
 }

@@ -8,8 +8,8 @@
 //   1. Full framing roundtrip: a >256KB request body is chunked across
 //      multiple `requestBody` frames, forwarded to the loopback upstream,
 //      and a >256KB response is chunked back across `responseBody` frames.
-//   2. Duplicate `Set-Cookie` response headers survive the round trip as
-//      distinct ordered pairs, not collapsed onto one header.
+//   2. Duplicate non-cookie response headers survive the round trip as
+//      distinct ordered pairs while Cookie/Set-Cookie headers are stripped.
 //   3. A stale-sequence (4409) close on the first connection attempt is
 //      recovered by resyncing the local sequence forward and retrying,
 //      landing a second, higher-sequence auth attempt that succeeds.
@@ -81,14 +81,19 @@ fn seed_enabled_tunnel_state(data_root: &std::path::Path, name: &str, relay_base
 }
 
 /// A minimal loopback "public API" upstream: echoes the request body back,
-/// and additionally appends two `Set-Cookie` headers for `/cookies` so
-/// duplicate-header preservation can be exercised end-to-end.
+/// and additionally appends two `x-multi` headers plus a dropped `set-cookie`
+/// header for `/public/multi` so duplicate-header preservation and cookie
+/// stripping can be exercised end-to-end.
 async fn spawn_upstream() -> SocketAddr {
     async fn upstream_handler(uri: Uri, body: Bytes) -> impl IntoResponse {
-        if uri.path() == "/cookies" {
+        if uri.path() == "/public/multi" {
             return (
                 StatusCode::OK,
-                AppendHeaders([("set-cookie", "a=1"), ("set-cookie", "b=2")]),
+                AppendHeaders([
+                    ("x-multi", "a=1"),
+                    ("x-multi", "b=2"),
+                    ("set-cookie", "dropped=1"),
+                ]),
                 body,
             )
                 .into_response();
@@ -206,7 +211,7 @@ async fn framing_roundtrip_reassembles_chunked_request_and_response_bodies() {
                         TunnelFrame::Request {
                             id: id.clone(),
                             method: "POST".to_string(),
-                            path: "/echo".to_string(),
+                            path: "/public/echo".to_string(),
                             headers: vec![("x-custom".to_string(), "hello".to_string())],
                         }
                         .encode(),
@@ -307,7 +312,7 @@ async fn framing_roundtrip_reassembles_chunked_request_and_response_bodies() {
 }
 
 #[tokio::test]
-async fn duplicate_set_cookie_response_headers_survive_the_round_trip() {
+async fn duplicate_response_headers_survive_and_set_cookie_is_stripped() {
     let _env_lock = env_lock().await;
     install_env_secret(32);
 
@@ -331,7 +336,7 @@ async fn duplicate_set_cookie_response_headers_survive_the_round_trip() {
                         TunnelFrame::Request {
                             id: id.clone(),
                             method: "GET".to_string(),
-                            path: "/cookies".to_string(),
+                            path: "/public/multi".to_string(),
                             headers: vec![],
                         }
                         .encode(),
@@ -392,15 +397,21 @@ async fn duplicate_set_cookie_response_headers_survive_the_round_trip() {
         .expect("relay-side assertions timed out")
         .expect("relay task dropped its result sender");
 
-    let set_cookie_values: Vec<&str> = headers
+    let multi_values: Vec<&str> = headers
         .iter()
-        .filter(|(k, _)| k.eq_ignore_ascii_case("set-cookie"))
+        .filter(|(k, _)| k.eq_ignore_ascii_case("x-multi"))
         .map(|(_, v)| v.as_str())
         .collect();
     assert_eq!(
-        set_cookie_values,
+        multi_values,
         vec!["a=1", "b=2"],
-        "both Set-Cookie headers must survive as distinct ordered entries, not collapse onto one"
+        "both x-multi headers must survive as distinct ordered entries, not collapse onto one"
+    );
+    assert!(
+        !headers
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("set-cookie")),
+        "Set-Cookie must be stripped from tunnel responses, got {headers:?}"
     );
 
     stop_and_join(shutdown_tx, handle).await;
@@ -926,7 +937,11 @@ async fn hop_by_hop_and_framing_headers_are_stripped_in_both_directions() {
             // body, which is exactly what we assert gets stripped below.
             (
                 StatusCode::OK,
-                [("connection", "close"), ("content-type", "text/plain")],
+                [
+                    ("connection", "close"),
+                    ("set-cookie", "sid=456"),
+                    ("content-type", "text/plain"),
+                ],
                 "ok",
             )
                 .into_response()
@@ -956,12 +971,13 @@ async fn hop_by_hop_and_framing_headers_are_stripped_in_both_directions() {
                         TunnelFrame::Request {
                             id: "req-1".to_string(),
                             method: "GET".to_string(),
-                            path: "/echo".to_string(),
+                            path: "/public/echo".to_string(),
                             headers: vec![
                                 ("connection".to_string(), "keep-alive".to_string()),
                                 ("keep-alive".to_string(), "timeout=5".to_string()),
                                 ("transfer-encoding".to_string(), "chunked".to_string()),
                                 ("content-length".to_string(), "999".to_string()),
+                                ("cookie".to_string(), "sid=123".to_string()),
                                 ("x-custom".to_string(), "hello".to_string()),
                             ],
                         }
@@ -1037,6 +1053,7 @@ async fn hop_by_hop_and_framing_headers_are_stripped_in_both_directions() {
         "keep-alive",
         "transfer-encoding",
         "content-length",
+        "cookie",
     ] {
         assert!(
             !upstream_headers.contains_key(stripped),
@@ -1055,7 +1072,7 @@ async fn hop_by_hop_and_framing_headers_are_stripped_in_both_directions() {
     // did. `content-length` here is axum's own accurately-computed value
     // (not an artificial one) — its absence confirms the strip is
     // unconditional, not merely a no-op on an already-missing header.
-    for stripped in ["connection", "content-length"] {
+    for stripped in ["connection", "content-length", "set-cookie"] {
         assert!(
             !response_headers
                 .iter()
@@ -1160,7 +1177,7 @@ async fn requests_beyond_the_pending_cap_get_an_immediate_error_frame() {
                             TunnelFrame::Request {
                                 id: format!("req-{i}"),
                                 method: "GET".to_string(),
-                                path: "/never-finishes".to_string(),
+                                path: "/public/never-finishes".to_string(),
                                 headers: vec![],
                             }
                             .encode(),
@@ -1387,7 +1404,7 @@ async fn tc1132_redirect_is_returned_without_requesting_target() {
         }
     });
     let results =
-        proxy_local_requests(upstream_addr, vec!["/redirect"], Duration::from_secs(5)).await;
+        proxy_local_requests(upstream_addr, vec!["/public/redirect"], Duration::from_secs(5)).await;
     upstream.abort();
     let redirected_request = target_server.await.unwrap();
     assert!(
@@ -1412,7 +1429,7 @@ async fn stalled_upstream_times_out_and_socket_survives(send_headers: bool) {
     let server = tokio::spawn(async move {
         let (mut stalled, _) = listener.accept().await.unwrap();
         let request = read_upstream_request(&mut stalled).await;
-        assert_eq!(request.lines().next(), Some("GET /stall HTTP/1.1"));
+        assert_eq!(request.lines().next(), Some("GET /public/stall HTTP/1.1"));
         if send_headers {
             stalled
                 .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\na")
@@ -1431,7 +1448,7 @@ async fn stalled_upstream_times_out_and_socket_survives(send_headers: bool) {
         );
         let (mut healthy, _) = listener.accept().await.unwrap();
         let request = read_upstream_request(&mut healthy).await;
-        assert_eq!(request.lines().next(), Some("GET /healthy HTTP/1.1"));
+        assert_eq!(request.lines().next(), Some("GET /public/healthy HTTP/1.1"));
         healthy
             .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
             .await
@@ -1440,7 +1457,7 @@ async fn stalled_upstream_times_out_and_socket_survives(send_headers: bool) {
     let start = Instant::now();
     let results = proxy_local_requests(
         upstream_addr,
-        vec!["/stall", "/healthy"],
+        vec!["/public/stall", "/public/healthy"],
         Duration::from_secs(35),
     )
     .await;
@@ -1492,4 +1509,40 @@ async fn tc1132_stalled_upstream_body_time_out_without_closing_tunnel() {
         &base64::encode_config([43; 32], base64::URL_SAFE_NO_PAD),
     );
     stalled_upstream_times_out_and_socket_survives(true).await;
+}
+
+#[tokio::test]
+async fn non_protocol_admin_paths_return_403_without_reaching_upstream() {
+    let _env_lock = env_lock().await;
+    let _secret = EnvVarGuard::set(
+        "TINYCLOUD_KEYS_SECRET",
+        &base64::encode_config([44; 32], base64::URL_SAFE_NO_PAD),
+    );
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_for_upstream = hits.clone();
+    let app = Router::new().fallback(any(move || {
+        hits_for_upstream.fetch_add(1, Ordering::SeqCst);
+        async move { StatusCode::OK }
+    }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = listener.local_addr().unwrap();
+    let upstream = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let results = proxy_local_requests(
+        upstream_addr,
+        vec!["/admin/stats", "/metrics"],
+        Duration::from_secs(5),
+    )
+    .await;
+    upstream.abort();
+
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+    assert!(matches!(
+        &results[0][0],
+        TunnelFrame::Response { id, status: 403, .. } if id == "req-0"
+    ));
+    assert!(matches!(
+        &results[1][0],
+        TunnelFrame::Response { id, status: 403, .. } if id == "req-1"
+    ));
 }

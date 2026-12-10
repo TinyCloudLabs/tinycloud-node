@@ -324,7 +324,7 @@ async fn enable_happy_path_claims_and_issues_cert() {
     let (base_url, service) = start_mock_service(Behavior::Ok).await;
 
     let args = EnableArgs {
-        name: "mynode".to_string(),
+        name: Some("mynode".to_string()),
         service_url: Some(base_url),
         bind: Some("127.0.0.1:0".to_string()),
     };
@@ -376,7 +376,7 @@ async fn enable_surfaces_409_name_conflict_with_named_error() {
     let (base_url, _service) = start_mock_service(Behavior::ClaimConflict).await;
 
     let args = EnableArgs {
-        name: "takenname".to_string(),
+        name: Some("takenname".to_string()),
         service_url: Some(base_url),
         bind: Some("127.0.0.1:0".to_string()),
     };
@@ -407,7 +407,7 @@ async fn enable_surfaces_429_rate_limited_with_retry_after() {
     let (base_url, _service) = start_mock_service(Behavior::RateLimited).await;
 
     let args = EnableArgs {
-        name: "throttlednode".to_string(),
+        name: Some("throttlednode".to_string()),
         service_url: Some(base_url),
         bind: Some("127.0.0.1:0".to_string()),
     };
@@ -513,7 +513,7 @@ async fn failed_cert_then_disable_succeeds_despite_bumped_service_sequence() {
     service.lock().unwrap().cert_should_fail = true;
 
     let args = EnableArgs {
-        name: "certfail".to_string(),
+        name: Some("certfail".to_string()),
         service_url: Some(base_url),
         bind: Some("127.0.0.1:0".to_string()),
     };
@@ -580,7 +580,7 @@ async fn disable_recovers_from_desynced_local_sequence_via_resync_retry() {
     let (base_url, service) = start_mock_service(Behavior::Ok).await;
 
     let args = EnableArgs {
-        name: "desyncnode".to_string(),
+        name: Some("desyncnode".to_string()),
         service_url: Some(base_url),
         bind: Some("127.0.0.1:0".to_string()),
     };
@@ -685,6 +685,46 @@ async fn tls_proxy_round_trips_bytes_to_the_upstream_echo() {
     std::env::remove_var("TINYCLOUD_KEYS_SECRET");
     let _ = StaticSecret::new(vec![0u8; 32]);
     let _ = SocketAddr::from(([127, 0, 0, 1], 0));
+}
+
+#[tokio::test]
+async fn enable_generates_tc_label_when_name_is_omitted() {
+    let _env_lock = env_lock().await;
+    let _ = install_env_secret();
+    let keys = Keys::Auto;
+
+    let data_root = tempdir().unwrap();
+    let data_root_path = data_root.path().to_path_buf();
+    let (base_url, service) = start_mock_service(Behavior::Ok).await;
+
+    let args = EnableArgs {
+        name: None,
+        service_url: Some(base_url),
+        bind: Some("127.0.0.1:0".to_string()),
+    };
+
+    let report = match run_enable(data_root_path.clone(), keys.clone(), args.clone()).await {
+        Ok(report) => report,
+        Err(err)
+            if format!("{err:#}").contains("no private-range LAN IPs were found on this host") =>
+        {
+            eprintln!("skipping: host has no private LAN interface");
+            return;
+        }
+        Err(err) => panic!("enable failed: {err:#}"),
+    };
+
+    let generated = report.link_name.expect("link_name should be present");
+    assert!(generated.starts_with("tc-"));
+    assert_eq!(generated.len(), 15);
+    assert!(generated[3..]
+        .bytes()
+        .all(|b| matches!(b, b'a'..=b'z' | b'2'..=b'7')));
+
+    // Re-running with name: None reuses the existing name instead of generating another.
+    let second = run_enable(data_root_path, keys, args).await.unwrap();
+    assert_eq!(second.link_name.as_deref(), Some(generated.as_str()));
+    assert_eq!(service.lock().unwrap().seen_claims.len(), 2);
 }
 
 fn insecure_client_config() -> rustls::ClientConfig {
