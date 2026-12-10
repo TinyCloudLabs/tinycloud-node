@@ -904,3 +904,393 @@ async fn member_session_below_team_root_writes_own_folder_through_invoke() -> an
     assert_eq!(text(&get.into_bytes().await.unwrap_or_default()), VALUE);
     Ok(())
 }
+
+use rocket::http::{ContentType, Header};
+use tinycloud_auth::{
+    authorization::{HeaderEncode, TinyCloudDelegation},
+    ssi::{claims::jwt::NumericDate, jwk::Algorithm, ucan::Payload},
+    ucan_capabilities_object::Capabilities,
+};
+use tinycloud_core::encryption_network::{CreateNetworkRequest, EncryptionService, Threshold};
+
+use super::test_harness::{
+    policy_window, session_cid, text, unique, Backend, Harness, Shape, Signer, Window,
+};
+
+type Cid = tinycloud_auth::ipld_core::cid::Cid;
+
+const GET: &str = "tinycloud.kv/get";
+const PUT: &str = "tinycloud.kv/put";
+
+fn kv_capability(resource: &str, selector: &str, actions: &[&str]) -> Value {
+    json!({"kind": "kv", "resource": resource, "selector": selector, "actions": actions})
+}
+
+fn kv_attenuation(
+    resource: &str,
+    selector: &str,
+    action: &str,
+) -> anyhow::Result<Capabilities<Value>> {
+    Ok(serde_json::from_value(
+        attenuation_for_policy_capabilities(&[kv_capability(resource, selector, &[action])])
+            .map_err(|(_, error)| anyhow::anyhow!(error))?,
+    )?)
+}
+
+/// `/invoke` with `authorization`, and `body` when it writes.
+async fn post_invoke(
+    h: &Harness,
+    authorization: String,
+    body: Option<&'static str>,
+) -> (Status, String) {
+    let mut request = h
+        .client
+        .post("/invoke")
+        .header(Header::new("Authorization", authorization));
+    if let Some(body) = body {
+        request = request.header(ContentType::Plain).body(body);
+    }
+    let response = request.dispatch().await;
+    let status = response.status();
+    (
+        status,
+        text(&response.into_bytes().await.unwrap_or_default()),
+    )
+}
+
+/// The holder's `/invoke` of `ability` on the exact key `resource` under
+/// `session`.
+async fn holder_invoke(
+    h: &Harness,
+    session: Cid,
+    resource: &str,
+    ability: &str,
+    body: Option<&'static str>,
+) -> anyhow::Result<(Status, String)> {
+    let authorization = h
+        .holder
+        .invoke(kv_attenuation(resource, "exact", ability)?, session)?;
+    Ok(post_invoke(h, authorization, body).await)
+}
+
+/// A did:key-owned space's `shared` prefix as a team space holds it: the
+/// space owner's root grants every holder the prefix, and the holder's
+/// session reads all of `shared` but writes only its own `shared/<address>`.
+struct MemberChain {
+    shared: String,
+    session: Cid,
+}
+
+async fn member_chain(h: &Harness) -> anyhow::Result<MemberChain> {
+    let (_, address) = account(0xab);
+    let shared = h
+        .content_space
+        .clone()
+        .to_resource("kv".parse()?, Some("shared".parse()?), None, None)
+        .to_string();
+    let folder = format!("{shared}/{address}");
+    // One link of the chain: `signer` delegates `capabilities` to `audience`.
+    let delegate = |signer: &Signer, audience: &str, capabilities: &[Value], proofs: &[Cid]| {
+        let Signer::Key { jwk, vm, .. } = signer else {
+            anyhow::bail!("chain links are signed by keys");
+        };
+        let at = now();
+        Ok::<_, anyhow::Error>(
+            TinyCloudDelegation::Ucan(Box::new(
+                Payload {
+                    issuer: vm.parse()?,
+                    audience: audience.parse()?,
+                    not_before: Some(NumericDate::try_from_seconds(
+                        (at - Duration::seconds(30)).unix_timestamp() as f64,
+                    )?),
+                    expiration: NumericDate::try_from_seconds(
+                        (at + Duration::hours(1)).unix_timestamp() as f64,
+                    )?,
+                    nonce: Some(unique("tc4659delegation")),
+                    facts: Some(vec![]),
+                    proof: proofs.to_vec(),
+                    attenuation: serde_json::from_value(
+                        attenuation_for_policy_capabilities(capabilities)
+                            .map_err(|(_, error)| anyhow::anyhow!(error))?,
+                    )?,
+                }
+                .sign(Algorithm::EdDSA, jwk)?,
+            ))
+            .encode()?,
+        )
+    };
+    let root = h
+        .import(delegate(
+            &h.space_owner,
+            h.enforcer.did(),
+            &[kv_capability(&shared, "prefix", &[GET, PUT])],
+            &[],
+        )?)
+        .await?
+        .parse::<Cid>()?;
+    let session = delegate(
+        &h.enforcer,
+        h.holder.did(),
+        &[
+            kv_capability(&shared, "prefix", &[GET]),
+            kv_capability(&folder, "prefix", &[PUT]),
+        ],
+        &[root],
+    )?;
+    h.import(session.clone()).await?;
+    Ok(MemberChain {
+        shared,
+        session: session_cid(&session)?,
+    })
+}
+
+/// Under a session narrowed to `shared/<address>` for writes, a put on
+/// another member's folder and a put on the shared root itself are refused,
+/// and neither key exists afterwards.
+#[tokio::test]
+async fn member_session_cannot_write_outside_own_folder_through_invoke() -> anyhow::Result<()> {
+    let Some(h) = Harness::new(Backend::Sqlite, Shape::KeySession, "team-space-confine").await?
+    else {
+        anyhow::bail!("the SQLite harness is always available");
+    };
+    let chain = member_chain(&h).await?;
+    let (_, other) = account(0x5c);
+    let other_folder_key = format!("{}/{other}/x", chain.shared);
+    let shared_key = format!("{}/x", chain.shared);
+    for key in [&other_folder_key, &shared_key] {
+        let (status, body) = holder_invoke(&h, chain.session, key, PUT, Some("outside")).await?;
+        assert_eq!(status, Status::Unauthorized, "put {key}");
+        assert_eq!(body, format!("Unauthorized Action: {key} / {PUT}"));
+    }
+    // The session reads all of `shared`, so a missing key answers 404 rather
+    // than a refusal.
+    for key in [&other_folder_key, &shared_key] {
+        let (status, body) = holder_invoke(&h, chain.session, key, GET, None).await?;
+        assert_eq!(status, Status::NotFound, "get {key}: {body}");
+    }
+    Ok(())
+}
+
+/// A team space as production builds it: the policy owner registers a
+/// prefix team policy (reads on `shared`, writer-prefix writes) through
+/// `/policy/v3/policies`; a member holding an org-membership credential
+/// mints a session through `/policy/v3/delegations`, bound to their
+/// SIWE-signed account; the session writes the member's own folder through
+/// `/invoke` and reads the value back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn minted_team_session_writes_own_folder_through_invoke() -> anyhow::Result<()> {
+    const VALUE: &str = "minted member note";
+
+    let org = Org::new(ORG_A);
+    let ledger = tempfile::tempdir()?;
+    let Some(mut h) = Harness::new_with(
+        Backend::Sqlite,
+        Shape::PkhSession,
+        "team-space-minted",
+        |config| {
+            config.encryption_network.named_keys_v1 = true;
+            config.encryption_network.deletion_ledger_path =
+                Some(ledger.path().join("deletion-ledger.jsonl"));
+            config.share_email.credential_issuers.push(issuer_config(
+                ORG_A,
+                &org.key,
+                &[ORG_MEMBERSHIP_PROFILE, ORG_MEMBERSHIP_FREE_PROFILE],
+            ));
+        },
+    )
+    .await?
+    else {
+        anyhow::bail!("the SQLite harness is always available");
+    };
+    h.network = format!("urn:tinycloud:encryption:{}:default", h.space_owner.did());
+    h.client
+        .rocket()
+        .state::<EncryptionService>()
+        .unwrap()
+        .create_one_of_one_network(CreateNetworkRequest {
+            name: "default".into(),
+            owner_did: h.space_owner.did().into(),
+            threshold: Threshold::one_of_one(),
+        })
+        .await?;
+
+    // The policy owner holds what the roots grant: the shared prefix and
+    // decrypt on the share key.
+    let shared = h
+        .content_space
+        .clone()
+        .to_resource("kv".parse()?, Some("shared".parse()?), None, None)
+        .to_string();
+    let leaf = format!("{}/share/team-1", h.network);
+    let mut grants: Vec<(String, &str)> = [
+        "tinycloud.kv/del",
+        GET,
+        "tinycloud.kv/list",
+        "tinycloud.kv/metadata",
+        PUT,
+    ]
+    .into_iter()
+    .map(|ability| (shared.clone(), ability))
+    .collect();
+    grants.push((
+        format!("{}/share/", h.network),
+        "tinycloud.encryption/decrypt",
+    ));
+    h.grant_owner_with(&grants, Window::until(now() + Duration::days(2)))
+        .await?;
+
+    let requirement = requirement(json!({}));
+    let (status, body, registered) = h
+        .register_with(policy_window(), |policy| {
+            policy["contentSource"] = json!({
+                "shareId": "team-1",
+                "kvResource": shared,
+                "selector": "prefix",
+                "encryptionNetwork": h.network,
+                "encryptionKeyPath": "share/team-1",
+                "encryptedSymmetricKeyDigestHex": "aa".repeat(32),
+                "keyVersion": 1,
+                "mode": "mutable"
+            });
+            policy["capabilityCeiling"] = json!([
+                {"kind": "kv", "resource": shared, "selector": "prefix",
+                 "actions": ["tinycloud.kv/get", "tinycloud.kv/list", "tinycloud.kv/metadata"]},
+                {"kind": "kv", "resource": shared, "selector": "writer-prefix",
+                 "actions": ["tinycloud.kv/del", "tinycloud.kv/put"]},
+                {"kind": "encryption", "resource": leaf,
+                 "action": "tinycloud.encryption/decrypt"},
+            ]);
+            policy["credentialRequirement"] = projection(&requirement, ORG_A);
+        })
+        .await?;
+    assert_eq!(status, Status::Ok, "register: {body}");
+
+    // The member: an account whose credentials space the holder key may act
+    // for, holding an org-membership credential.
+    let member = Signer::pkh();
+    let member_did = member.did().to_owned();
+    let address = member_did
+        .strip_prefix("did:pkh:eip155:1:")
+        .unwrap()
+        .to_owned();
+    let credentials: SpaceId = format!("tinycloud:pkh:eip155:1:{address}:credentials").parse()?;
+    let account_authorization = h
+        .import(
+            member.delegate(
+                h.holder.did(),
+                &[(
+                    credentials
+                        .clone()
+                        .to_resource("space".parse()?, None, None, None)
+                        .to_string(),
+                    "tinycloud.space/host",
+                )],
+                Window::until(now() + Duration::hours(1)),
+                &[],
+            )?,
+        )
+        .await?;
+    let credential = issue(
+        &org,
+        now() - Duration::seconds(10),
+        Issue::paid(&member_did),
+    );
+
+    let folder = format!("{shared}/{address}");
+    let requested = vec![
+        kv_capability(&shared, "prefix", &[GET]),
+        kv_capability(&folder, "prefix", &[PUT]),
+    ];
+    let challenge = h
+        .client
+        .post("/policy/v3/challenges")
+        .header(ContentType::JSON)
+        .body(
+            json!({
+                "policyCid": registered.policy_cid,
+                "recipientDid": h.holder.did(),
+                "requestedCapabilities": requested,
+            })
+            .to_string(),
+        )
+        .dispatch()
+        .await;
+    let (challenge_status, challenge_body) = (
+        challenge.status(),
+        challenge.into_string().await.unwrap_or_default(),
+    );
+    assert_eq!(challenge_status, Status::Ok, "challenge: {challenge_body}");
+    let challenge: Value = serde_json::from_str(&challenge_body)?;
+
+    let issued = now();
+    let Signer::Key { keypair, .. } = &h.holder else {
+        unreachable!()
+    };
+    let mut presentation = json!({
+        "schema": CREDENTIAL_PRESENTATION_V3_SCHEMA,
+        "jti": unique("presentation-team-"),
+        "challengeId": challenge["challengeId"],
+        "nonce": challenge["nonce"],
+        "policyCid": registered.policy_cid,
+        "nodeAudience": h.node_did(),
+        "holderDid": h.holder.did(),
+        "subjectDid": h.holder.did(),
+        "credentialSpaceOwnerDid": member_did,
+        "credentialDigest": encode_config(
+            Sha256::digest(credential["credential"].as_str().unwrap().as_bytes()),
+            URL_SAFE_NO_PAD
+        ),
+        "requirementDigest": canonical_digest_base64url(&requirement),
+        "descriptorDigest": digest("paid"),
+        "requestedCapabilities": requested,
+        "issuedAt": format_time(issued),
+        "expiresAt": format_time(issued + Duration::seconds(60)),
+        "signature": {"suite": "Ed25519", "signerDid": h.holder.did(), "value": ""}
+    });
+    let mut unsigned = presentation.clone();
+    unsigned.as_object_mut().unwrap().remove("signature");
+    let mut preimage = CREDENTIAL_PRESENTATION_V3_DOMAIN.to_vec();
+    preimage.extend_from_slice(&canonical_json_value(&unsigned));
+    presentation["signature"]["value"] = json!(encode_config(
+        keypair.sign(&Sha256::digest(preimage)),
+        URL_SAFE_NO_PAD
+    ));
+    let minted = h
+        .client
+        .post("/policy/v3/delegations")
+        .header(ContentType::JSON)
+        .body(
+            json!({
+                "policyCid": registered.policy_cid,
+                "challengeId": challenge["challengeId"],
+                "nonce": challenge["nonce"],
+                "requirement": requirement,
+                "credential": credential,
+                "presentation": presentation,
+                "accountAuthorizationCid": account_authorization,
+                "credentialSpaceId": credentials.to_string(),
+                "requestedExpiresAt": format_time(issued + Duration::seconds(300)),
+            })
+            .to_string(),
+        )
+        .dispatch()
+        .await;
+    let (minted_status, minted_body) = (
+        minted.status(),
+        minted.into_string().await.unwrap_or_default(),
+    );
+    assert_eq!(minted_status, Status::Ok, "mint: {minted_body}");
+    let session = session_cid(
+        serde_json::from_str::<Value>(&minted_body)?["authorization"]
+            .as_str()
+            .unwrap(),
+    )?;
+
+    let key = format!("{folder}/note.txt");
+    let (status, body) = holder_invoke(&h, session, &key, PUT, Some(VALUE)).await?;
+    assert_eq!(status, Status::Ok, "put: {body}");
+    let (status, body) = holder_invoke(&h, session, &key, GET, None).await?;
+    assert_eq!(status, Status::Ok, "get: {body}");
+    assert_eq!(body, VALUE);
+    Ok(())
+}
