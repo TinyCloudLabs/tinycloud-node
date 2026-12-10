@@ -1,13 +1,9 @@
 mod definitions;
 pub mod host;
 pub mod session;
-pub mod vault;
 
 use hex::FromHex;
-use tinycloud_auth::{
-    ipld_core::cid::Cid,
-    multihash_codetable::{Code, MultihashDigest},
-};
+use tinycloud_auth::ipld_core::cid::{multihash::Multihash, Cid};
 use tinycloud_sdk_rs::{authorization::InvocationHeaders, util};
 use wasm_bindgen::prelude::*;
 
@@ -237,7 +233,19 @@ pub fn parseRecapFromSiwe(siweString: &str) -> Result<JsValue, JsValue> {
 #[wasm_bindgen]
 #[allow(non_snake_case)]
 pub fn computeCid(data: &[u8], codec: u64) -> String {
-    let hash = Code::Blake3_256.digest(data);
-    let cid = Cid::new_v1(codec, hash);
-    cid.to_string()
+    blake3_cid(codec, data).to_string()
+}
+
+/// Multicodec code of the BLAKE3 hash with a 256-bit digest
+/// (`multihash_codetable::Code::Blake3_256`).
+const BLAKE3_256: u64 = 0x1e;
+
+/// CIDv1 over a BLAKE3-256 multihash. Same bytes as
+/// `Cid::new_v1(codec, Code::Blake3_256.digest(data))`, without linking the
+/// other hashers that `Code::digest` dispatches to.
+pub(crate) fn blake3_cid(codec: u64, data: &[u8]) -> Cid {
+    let digest = blake3::hash(data);
+    let hash = Multihash::wrap(BLAKE3_256, digest.as_bytes())
+        .expect("a 32-byte digest fits a 64-byte multihash");
+    Cid::new_v1(codec, hash)
 }

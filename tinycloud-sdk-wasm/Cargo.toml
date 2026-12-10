@@ -9,11 +9,6 @@ crate-type = ["cdylib", "rlib"]
 [dependencies]
 wasm-bindgen = "0.2.100"
 js-sys = "0.3.61"
-wasm-bindgen-futures = "0.4.34"
-console_error_panic_hook = "0.1.7"
-chrono = { version = "0.4.24", features = ["wasmbind"] }
-siwe = { version = "1.0.0", path = "../dependencies/siwe", features = ["serde"] }
-siwe-recap = { version = "1.0.0", path = "../dependencies/siwe-recap"}
 tinycloud-auth = { version = "1.0", path = "../tinycloud-auth" }
 tinycloud-sdk-rs = { version = "1.0", path = "../tinycloud-sdk-rs" }
 serde.workspace = true
@@ -24,22 +19,8 @@ serde_ipld_dagcbor.workspace = true
 thiserror.workspace = true
 hex.workspace = true
 http.workspace = true
-lazy_static = "1.4.0"
-k256 = { version = "0.13.1", features = ["ecdsa-core", "ecdsa", "std"]}
-web-sys = { version = "0.3", features = [
-  "Headers",
-  "Request",
-  "RequestInit",
-  "RequestMode",
-  "Response",
-  "Window",
-  "console"
-] }
 uuid = { version = "1.3.4", features = ["v4", "js"] }
 getrandom = { version = "0.2", features = ["js"] }
-aes-gcm = "0.10"
-hkdf = "0.12"
-sha2 = "0.10"
-x25519-dalek = { version = "2.0", features = ["static_secrets"] }
-curve25519-dalek = "4"
-serde_bytes = "0.11"
+# Delegation CIDs are blake3; hash directly instead of through the
+# multihash-codetable `Code` enum, whose dispatch links every enabled hasher.
+blake3 = { version = "1.8", default-features = false }

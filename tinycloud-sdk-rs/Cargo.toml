@@ -7,14 +7,8 @@ edition = "2021"
 tinycloud-auth.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-serde_with.workspace = true
-serde_ipld_dagcbor.workspace = true
 hex.workspace = true
 thiserror.workspace = true
-async-trait.workspace = true
-reqwest = { version = "0.11", features = ["json"] }
-time.workspace = true
-http.workspace = true
 
 [dev-dependencies]
 tokio = { version = "1", features = ["macros"]}

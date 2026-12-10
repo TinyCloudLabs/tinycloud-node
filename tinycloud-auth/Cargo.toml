@@ -19,14 +19,19 @@ cacaos.workspace = true
 siwe-recap.workspace = true
 ed25519-dalek = { version = "2", default-features = false, features = ["std"] }
 lazy_static = "1.4"
-ssi = { git = "https://github.com/tinycloudlabs/ssi", features = ["ethereum"] }
 ucan-capabilities-object.workspace = true
 
+# The browser/Node SDK WASM only signs with Ed25519 session keys and derives
+# did:key DIDs; wallet (secp256k1) signatures are checked by `cacaos` with
+# `k256` directly. Leave the umbrella's default suites (RSA, P-256, W3C/EIP-712
+# Data Integrity, did:pkh/tz/ethr/ion/web methods) out of the WASM build.
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 uuid = { version = "1", features = ["v4", "js"] }
+ssi = { git = "https://github.com/tinycloudlabs/ssi", default-features = false, features = ["ed25519"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 uuid = { version = "1", features = ["v4"] }
+ssi = { git = "https://github.com/tinycloudlabs/ssi", features = ["ethereum"] }
 
 [dev-dependencies]
 tokio.workspace = true
