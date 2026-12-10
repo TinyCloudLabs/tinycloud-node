@@ -67,7 +67,7 @@ questions.
   Docker host you own.** The script refuses to run unless `CI=true` or
   `DRILL_ALLOW_LOCAL=1`. We do not run it on the shared dev machine (no Docker there).
 * Docker with compose v2, `curl`, `openssl`, node 20+, and network access to pull
-  `localstack`, `postgres:16`, `busybox:1.36` and the npm packages.
+  `localstack`, `postgres:16` and the npm packages.
 * The node image built from the checkout under test: `docker build -t tinycloud-node:drill .`
   (about 15 to 30 minutes cold; the workflow does this), then `DRILL_NODE_IMAGE=tinycloud-node:drill`.
 * `npm ci` in this directory.
@@ -105,11 +105,10 @@ node names a file `<did>:<space name>/v2<hash>.db`; the DID is cut off (`sql_nam
   Postgres stale) needs the P4.4 cutover and is run again then. The same ledger client
   and script are reused.
 * **The volume needs the directory to exist and be owned by uid 1000.** The image is
-  `FROM scratch` and runs as `tinycloud` (1000); a new named volume is root-owned, so
-  the node could not write to it. The Dockerfile already does this for the deletion
-  ledger (`mkdir` + `chown` at `/var/lib/tinycloud/ledger`). The P4.2b production change
-  must do the same for `/data/sql`. The drill stands in for that with a `chown` on the
-  volume before the node starts. Naomi/Amos: this is part of the compose/Dockerfile change.
+  `FROM scratch` and runs as `tinycloud` (1000); a new named volume is root-owned
+  unless the mountpoint in the image already exists with uid 1000 and mode `0700`.
+  The Dockerfile sets this for both `/var/lib/tinycloud/ledger` and `/data/sql`,
+  so Docker initializes `sql-data` writable by `tinycloud` with no host `chown`.
 * **This is not the staging drill.** Staging deploy, a CVM restart and an OS-image
   upgrade (P4.2b part 2) need a real CVM and are separate.
 * **`docker kill` may be followed by Docker's own restart** (`restart: unless-stopped`

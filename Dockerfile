@@ -64,6 +64,9 @@ RUN mkdir -p /var/lib/tinycloud/ledger && chown 1000:1000 /var/lib/tinycloud/led
 # owned by the runtime user and private to it so a named volume mounted here
 # inherits both (TC-2224).
 RUN mkdir -p /var/lib/tinycloud/threshold && chown 1000:1000 /var/lib/tinycloud/threshold && chmod 700 /var/lib/tinycloud/threshold
+# Directory for SQLite working copies (`/data/sql`), owned by the runtime user
+# and private to it so a named volume mounted here inherits both (TC-1491 P4.2b).
+RUN chown 1000:1000 /app/data/sql && chmod 700 /app/data/sql
 
 # Runtime stage
 FROM ${RUNTIME_BASE} AS runtime
@@ -75,6 +78,7 @@ COPY --from=builder /etc/group /etc/group
 # dereferencing it (a dangling link in the builder stage).
 COPY --from=builder --chown=tinycloud:tinycloud /app/runtime-bin/ /
 COPY --from=builder --chown=tinycloud:tinycloud /app/data ./data
+COPY --from=builder --chown=tinycloud:tinycloud --chmod=0700 /app/data/sql /data/sql
 COPY --from=builder --chown=tinycloud:tinycloud /var/lib/tinycloud/ledger /var/lib/tinycloud/ledger
 COPY --from=builder --chown=tinycloud:tinycloud --chmod=0700 /var/lib/tinycloud/threshold /var/lib/tinycloud/threshold
 COPY ./tinycloud.toml ./

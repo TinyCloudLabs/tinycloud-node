@@ -34,6 +34,7 @@ services:
     volumes:
       - /var/run/dstack.sock:/var/run/dstack.sock
       - deletion-ledger:/var/lib/tinycloud/ledger
+      - sql-data:/data/sql
     environment:
       # TC-3554: the node keeps its pre-move root and identity (KMS root epoch
       # 0, docs/tc-3554-kms-epoch-fetch.md). It opens that root from the
@@ -318,6 +319,7 @@ services:
 volumes:
   cert-data:
   deletion-ledger:
+  sql-data:
 
 networks:
   logship:
