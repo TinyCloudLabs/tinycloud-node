@@ -18,9 +18,10 @@ use rocket::{
 use serde_json::json;
 use sha3::{Digest, Keccak256};
 use tinycloud_auth::{
+    authorization::{HeaderEncode, TinyCloudRevocation},
     cacaos::{
-        siwe::{encode_eip55, Message},
-        siwe_cacao::Signature,
+        siwe::{encode_eip55, Message, Version},
+        siwe_cacao::{Eip191, Payload as CacaoPayload, Signature},
     },
     resource::{Path, Service, SpaceId},
     siwe_recap::Ability,
@@ -77,12 +78,53 @@ async fn register(client: &Client, headers: &impl serde::Serialize) -> Result<()
     Ok(())
 }
 
-/// A space and a session that may put, get, delete and read the metadata of
-/// any key in it.
-async fn sign_in(client: &Client) -> Result<Session> {
+/// The wallet that owns the test space, and its address.
+fn wallet() -> Result<(SigningKey, [u8; 20])> {
     let key = SigningKey::from_bytes(&[109; 32].into())?;
     let public = key.verifying_key().to_encoded_point(false);
     let address: [u8; 20] = Keccak256::digest(&public.as_bytes()[1..])[12..].try_into()?;
+    Ok((key, address))
+}
+
+/// The wallet revokes the session's delegation.
+async fn revoke_session(client: &Client, session: &Session) -> Result<()> {
+    let (key, address) = wallet()?;
+    let now = time::OffsetDateTime::now_utc();
+    let message = Message {
+        scheme: Some("https".parse()?),
+        domain: "localhost".parse()?,
+        address,
+        statement: None,
+        uri: format!("ucan:{}", session.delegation_cid).parse()?,
+        version: Version::V1,
+        chain_id: 1,
+        nonce: "replayrevoke".into(),
+        issued_at: (now - time::Duration::seconds(1)).into(),
+        expiration_time: Some((now + time::Duration::minutes(1)).into()),
+        not_before: None,
+        request_id: None,
+        resources: vec![],
+    };
+    let signature = Signature::from(sign(&key, &message)?);
+    let revocation = TinyCloudRevocation::Cacao(Box::new(
+        CacaoPayload::from(message).sign::<Eip191>(signature),
+    ))
+    .encode()?;
+    let response = client
+        .post("/revoke")
+        .header(Header::new("Authorization", revocation))
+        .dispatch()
+        .await;
+    let status = response.status();
+    let body = response.into_string().await.unwrap_or_default();
+    ensure!(status == Status::Ok, "revoke: {status} {body}");
+    Ok(())
+}
+
+/// A space and a session that may put, get, delete and read the metadata of
+/// any key in it.
+async fn sign_in(client: &Client) -> Result<Session> {
+    let (key, address) = wallet()?;
     let space: SpaceId = format!(
         "tinycloud:pkh:eip155:1:0x{}:replay-row",
         encode_eip55(&address)
@@ -237,6 +279,84 @@ async fn replay_row_follows_the_write(client: &Client) -> Result<()> {
     ensure!(
         status == Status::Conflict || status == Status::NotFound,
         "delete replay: {status} {body}"
+    );
+
+    // A read spends its signed request too: the same read again is refused
+    // and answers no data.
+    let read = signed(&session, "tinycloud.kv/get", "replay/a")?;
+    let (status, body) = send(client, &read, b"", &[]).await?;
+    ensure!(
+        status == Status::Ok && body == "one",
+        "first read: {status} {body}"
+    );
+    let (status, body) = send(client, &read, b"", &[]).await?;
+    ensure!(
+        status == Status::Conflict && !body.contains("one"),
+        "replayed read: {status} {body}"
+    );
+
+    // Identical reads racing each other answer exactly once.
+    let racing = signed(&session, "tinycloud.kv/get", "replay/a")?;
+    let replies = futures::future::join_all((0..8).map(|_| send(client, &racing, b"", &[]))).await;
+    let mut ok = 0;
+    for reply in replies {
+        let (status, body) = reply?;
+        if status == Status::Ok {
+            ensure!(body == "one", "racing read: {body}");
+            ok += 1;
+        } else {
+            ensure!(
+                status == Status::Conflict && !body.contains("one"),
+                "racing read: {status} {body}"
+            );
+        }
+    }
+    ensure!(ok == 1, "{ok} of 8 identical racing reads answered");
+
+    // A used read is refused before its response size is considered.
+    let (status, body) = send(
+        client,
+        &read,
+        b"",
+        &[("x-tinycloud-max-response-bytes", "1")],
+    )
+    .await?;
+    ensure!(
+        status == Status::Conflict && !body.contains("one"),
+        "replayed read with a response limit: {status} {body}"
+    );
+
+    // A read refused as too large is spent like any other read.
+    let large = signed(&session, "tinycloud.kv/get", "replay/a")?;
+    let (status, body) = send(
+        client,
+        &large,
+        b"",
+        &[("x-tinycloud-max-response-bytes", "1")],
+    )
+    .await?;
+    ensure!(
+        status == Status::PayloadTooLarge,
+        "read over its response limit: {status} {body}"
+    );
+    let (status, body) = send(client, &large, b"", &[]).await?;
+    ensure!(
+        status == Status::Conflict && !body.contains("one"),
+        "the same read after it was too large: {status} {body}"
+    );
+
+    // A used read is refused as a replay even once its authority is revoked.
+    revoke_session(client, &session).await?;
+    let (status, body) = send(client, &read, b"", &[]).await?;
+    ensure!(
+        status == Status::Conflict && !body.contains("one"),
+        "replayed read after revocation: {status} {body}"
+    );
+    let fresh = signed(&session, "tinycloud.kv/get", "replay/a")?;
+    let (status, body) = send(client, &fresh, b"", &[]).await?;
+    ensure!(
+        status == Status::Unauthorized || status == Status::Forbidden,
+        "a fresh read after revocation: {status} {body}"
     );
     Ok(())
 }

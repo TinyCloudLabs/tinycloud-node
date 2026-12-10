@@ -420,13 +420,14 @@ fn snapshot_branch<const N: usize>(kind: i32, fields: [SimpleExpr; N]) -> Select
 
 #[cfg(test)]
 fn snapshot_query(roots: &[Hash]) -> WithQuery {
-    snapshot_query_with_options(roots, &[], true)
+    snapshot_query_with_options(roots, &[], true, None)
 }
 
 fn snapshot_query_with_options(
     roots: &[Hash],
     required_spaces: &[tinycloud_auth::resource::SpaceId],
     include_renewals: bool,
+    replay: Option<Hash>,
 ) -> WithQuery {
     let roots_name = Alias::new("proof_roots");
     let edges_name = Alias::new("authorization_edges");
@@ -844,6 +845,21 @@ fn snapshot_query_with_options(
         );
         query.union(UnionType::All, space_rows);
     }
+    if let Some(replay) = replay {
+        // One row when an invocation with these exact signed bytes was
+        // already spent (see `AuthGraphSnapshot::load_with_replay`).
+        let mut replay_rows = snapshot_branch(9, std::array::from_fn::<_, 13, _>(|_| null()));
+        replay_rows
+            .from(crate::models::invocation_replay::Entity)
+            .and_where(
+                Expr::col((
+                    crate::models::invocation_replay::Entity,
+                    crate::models::invocation_replay::Column::ContentHash,
+                ))
+                .eq(replay),
+            );
+        query.union(UnionType::All, replay_rows);
+    }
     query.with(
         WithClause::new()
             .recursive(true)
@@ -1240,14 +1256,29 @@ fn normalized_roots(roots: &[Hash]) -> Vec<Hash> {
 }
 
 impl PreflightGraph {
+    #[cfg(test)]
     pub(crate) async fn load<C: ConnectionTrait>(
         db: &C,
         roots: &[Hash],
         identity: Option<(&str, &str, u64, i64)>,
         encryption: Option<&ColumnEncryption>,
     ) -> Result<Self, ChainTraversalError> {
-        let (snapshot, lock_aliases) =
-            AuthGraphSnapshot::load_with_lock_aliases(db, roots, identity, encryption).await?;
+        Self::load_with_spaces(db, roots, identity, encryption, &[]).await
+    }
+
+    /// [`Self::load`] that also checks, in the same round trip, which of
+    /// `spaces` the node hosts (see [`AuthGraphSnapshot::all_spaces_present`]).
+    pub(crate) async fn load_with_spaces<C: ConnectionTrait>(
+        db: &C,
+        roots: &[Hash],
+        identity: Option<(&str, &str, u64, i64)>,
+        encryption: Option<&ColumnEncryption>,
+        spaces: &[tinycloud_auth::resource::SpaceId],
+    ) -> Result<Self, ChainTraversalError> {
+        let (snapshot, lock_aliases) = AuthGraphSnapshot::load_with_lock_aliases_and_spaces(
+            db, roots, identity, encryption, spaces,
+        )
+        .await?;
         Ok(Self {
             roots: normalized_roots(roots),
             snapshot: std::sync::Arc::new(snapshot),
@@ -1410,18 +1441,34 @@ impl AuthGraphSnapshot {
             .map(|(snapshot, _)| snapshot)
     }
 
+    /// [`Self::load_with_options`] that also reports, from the same round
+    /// trip, whether an `invocation_replay` row keyed by `replay` exists.
+    /// The flag is `None` when no statement ran (no roots).
+    pub(crate) async fn load_with_replay<C: ConnectionTrait>(
+        db: &C,
+        roots: &[Hash],
+        identity: Option<&crate::renewal::RenewalNodeIdentity>,
+        verifier_now: i64,
+        encryption: Option<&ColumnEncryption>,
+        required_spaces: &[tinycloud_auth::resource::SpaceId],
+        replay: Option<Hash>,
+    ) -> Result<(Self, Option<bool>), ChainTraversalError> {
+        let identity = identity.map(|id| {
+            (
+                id.stable_node_did.as_str(),
+                id.renewer_did.as_str(),
+                id.epoch,
+                verifier_now,
+            )
+        });
+        Self::load_rows(db, roots, identity, encryption, required_spaces, replay)
+            .await
+            .map(|(snapshot, _, replayed)| (snapshot, replayed))
+    }
+
     /// [`Self::load_inner`] plus the canonical lock identity of every closure
     /// node whose stored id is not its canonical one, from the same single
     /// round trip (the `7` rows).
-    async fn load_with_lock_aliases<C: ConnectionTrait>(
-        db: &C,
-        roots: &[Hash],
-        identity: Option<(&str, &str, u64, i64)>,
-        encryption: Option<&ColumnEncryption>,
-    ) -> Result<(Self, HashMap<Hash, Hash>), ChainTraversalError> {
-        Self::load_with_lock_aliases_and_spaces(db, roots, identity, encryption, &[]).await
-    }
-
     async fn load_with_lock_aliases_and_spaces<C: ConnectionTrait>(
         db: &C,
         roots: &[Hash],
@@ -1429,6 +1476,21 @@ impl AuthGraphSnapshot {
         encryption: Option<&ColumnEncryption>,
         required_spaces: &[tinycloud_auth::resource::SpaceId],
     ) -> Result<(Self, HashMap<Hash, Hash>), ChainTraversalError> {
+        Self::load_rows(db, roots, identity, encryption, required_spaces, None)
+            .await
+            .map(|(snapshot, lock_aliases, _)| (snapshot, lock_aliases))
+    }
+
+    /// The shared single round trip behind every load; with `replay`, also
+    /// whether that replay row exists (`None` when no statement ran).
+    async fn load_rows<C: ConnectionTrait>(
+        db: &C,
+        roots: &[Hash],
+        identity: Option<(&str, &str, u64, i64)>,
+        encryption: Option<&ColumnEncryption>,
+        required_spaces: &[tinycloud_auth::resource::SpaceId],
+        replay: Option<Hash>,
+    ) -> Result<(Self, HashMap<Hash, Hash>, Option<bool>), ChainTraversalError> {
         let mut nodes = roots.to_vec();
         nodes.dedup();
         if nodes.len() > MAX_CHAIN_TRAVERSAL_NODES {
@@ -1448,6 +1510,7 @@ impl AuthGraphSnapshot {
                     present_spaces: HashSet::new(),
                 },
                 HashMap::new(),
+                None,
             ));
         }
 
@@ -1460,6 +1523,7 @@ impl AuthGraphSnapshot {
                         &nodes,
                         required_spaces,
                         identity.is_some(),
+                        replay,
                     )),
             )
             .await?;
@@ -1472,9 +1536,14 @@ impl AuthGraphSnapshot {
         let mut modes = HashMap::new();
         let mut lock_aliases = HashMap::new();
         let mut present_spaces = HashSet::new();
+        let mut replayed = replay.map(|_| false);
         let mut edge_count = 0;
         for row in rows {
             let kind: i32 = row.try_get("", "kind")?;
+            if kind == 9 {
+                replayed = Some(true);
+                continue;
+            }
             if kind == 8 {
                 let id: crate::types::SpaceIdWrap = row.try_get("", "delegator")?;
                 present_spaces.insert(id.0);
@@ -1586,6 +1655,7 @@ impl AuthGraphSnapshot {
                 present_spaces,
             },
             lock_aliases,
+            replayed,
         ))
     }
 

@@ -146,7 +146,7 @@ use tokio::{
 /// flows also check the responses against the fixture, and the test fails if a
 /// batch reads `current_kv` in more than one statement.
 ///
-/// KV PUT is 29: the put itself plus the work around the upload: the
+/// KV PUT is 28: the put itself plus the work around the upload: the
 /// preparatory transaction's `BEGIN`, the candidate-and-attempt claim CTE
 /// (which also checks that every invocation space is hosted) and its `COMMIT`;
 /// the preparatory connection's release ping; the joined active-fence/own-
@@ -158,7 +158,9 @@ use tokio::{
 /// check, and is reused by the preparatory transaction) and once in the commit
 /// transaction, under the guards. A key with no precondition reads no
 /// `current_kv`, and the post-commit hook events are built from the committed
-/// capabilities, not read back (TC-4642). SQLite and MySQL use the equivalent
+/// capabilities, not read back (TC-4642). The commit transaction reads each
+/// space's next event sequence and its cached epoch heads in one statement.
+/// SQLite and MySQL use the equivalent
 /// guarded multi-statement paths rather than the PostgreSQL-only CTEs.
 ///
 /// SQL write is 22 (20 when the asynchronous hook lookup falls outside the
@@ -183,12 +185,12 @@ use tokio::{
 const BUDGETS: [(&str, u64); 8] = [
     ("sign-in", 71),
     ("sql write", 22),
-    ("kv put", 29),
+    ("kv put", 28),
     ("kv get", 16),
     ("kv batch get", 16),
     ("kv batch head", 16),
-    ("kv put 2 blobs", 33),
-    ("kv put 1 blob 2 keys", 30),
+    ("kv put 2 blobs", 32),
+    ("kv put 1 blob 2 keys", 29),
 ];
 
 /// Full sign-in plus put plus get rounds run before the measured one.
