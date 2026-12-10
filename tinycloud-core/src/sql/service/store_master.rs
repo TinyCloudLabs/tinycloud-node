@@ -19,7 +19,10 @@ use tinycloud_auth::resource::SpaceId;
 use tokio::sync::OwnedMutexGuard;
 
 use super::{begin_write, sql_wal_path, ReservationGuard, SqlService};
+use crate::failure_diagnostic::Service;
+use crate::request_telemetry;
 use crate::sql::database::{spawn_store_master_actor, DatabaseHandle, GrowthPolicy};
+use crate::sql::storage::{open_store_master_connection, StorageMode};
 use crate::sql::store::key::DbRef;
 use crate::sql::store::local::{
     validate_working_copy, LocalFiles, StoreMasterGate, WAL_BACKSTOP_BYTES,
@@ -115,6 +118,67 @@ impl SqlService {
         }
     }
 
+    /// Whether `db_name` is currently fenced because a local `CommitFailed`
+    /// left its working copy suspect pending an explicit integrity check.
+    pub fn is_suspect_working_copy(&self, space: &SpaceId, db_name: &str) -> bool {
+        self.suspect_working_copies
+            .contains_key(&(space.to_string(), db_name.to_string()))
+    }
+
+    /// Close, reopen on a fresh SQLite handle, and verify a suspect working copy
+    /// via `validate_working_copy` + optional `manifest_frontier_seq` +
+    /// `PRAGMA quick_check` (design §5.2). Never modifies or deletes files.
+    pub async fn verify_suspect_working_copy(
+        &self,
+        space: &SpaceId,
+        db_name: &str,
+        manifest_frontier_seq: Option<i64>,
+    ) -> Result<u64, SqlError> {
+        let guard = self.acquire_operation(space, db_name).await?;
+        let key = (space.to_string(), db_name.to_string());
+        if let Some((_, handle)) = self.databases.remove(&key) {
+            let _ = handle.shutdown().await;
+        }
+        let (main, _) = self.local_paths(space, db_name);
+        let verified = tokio::task::spawn_blocking(move || -> Result<u64, SqlError> {
+            let seq = validate_working_copy(&main)?;
+            let seq_i64 = i64::try_from(seq).map_err(|_| SqlError::Unavailable)?;
+            if let Some(frontier) = manifest_frontier_seq {
+                if seq_i64 < frontier {
+                    return Err(SqlError::Unavailable);
+                }
+            }
+            let conn = open_store_master_connection(&StorageMode::File(main))
+                .map_err(|_| SqlError::Unavailable)?;
+            let mut stmt = conn
+                .prepare("PRAGMA quick_check")
+                .map_err(|_| SqlError::Unavailable)?;
+            let rows = stmt
+                .query_map([], |row| row.get::<_, String>(0))
+                .map_err(|_| SqlError::Unavailable)?
+                .collect::<Result<Vec<String>, _>>()
+                .map_err(|_| SqlError::Unavailable)?;
+            if rows.len() != 1 || rows[0] != "ok" {
+                return Err(SqlError::Unavailable);
+            }
+            Ok(seq)
+        })
+        .await
+        .map_err(|error| SqlError::Internal(error.to_string()))?;
+        drop(guard);
+        match verified {
+            Ok(seq) => {
+                self.suspect_working_copies.remove(&key);
+                self.local.invalidate(&key);
+                Ok(seq)
+            }
+            Err(error) => {
+                tracing::info!(%error, "suspect store-master working copy failed verification");
+                Err(error)
+            }
+        }
+    }
+
     /// The actor of a store-master working copy, started on the existing
     /// local file. Never creates, hydrates or seeds the file. The caller
     /// holds the operation lock.
@@ -124,6 +188,9 @@ impl SqlService {
         db_name: &str,
     ) -> Result<DatabaseHandle, SqlError> {
         let key = (space.to_string(), db_name.to_string());
+        if self.suspect_working_copies.contains_key(&key) {
+            return Err(SqlError::Unavailable);
+        }
         let mut replaced = false;
         if let Some(handle) = self.databases.get(&key).map(|h| h.clone()) {
             if handle.is_store_master() {
@@ -184,6 +251,9 @@ impl SqlService {
         growth: GrowthPolicy,
     ) -> Result<SqlExecutionResult, SqlError> {
         let key = (space.to_string(), db_name.to_string());
+        if self.suspect_working_copies.contains_key(&key) {
+            return Err(SqlError::Unavailable);
+        }
         let _reservation = ReservationGuard::new(
             self.durability.budget.clone(),
             format!("{}/{}", key.0, key.1),
@@ -204,6 +274,21 @@ impl SqlService {
             }
             other => other,
         };
+        if matches!(outcome, Err(SqlError::CommitFailed)) {
+            // Design §5.1 / §5.2: never discard or touch the working copy after
+            // CommitFailed; close the handle, mark the working copy suspect
+            // pending close+reopen+quick_check, and answer OutcomeUnknown.
+            if let Some((_, stale)) = self.databases.remove(&key) {
+                let _ = stale.shutdown().await;
+            }
+            self.suspect_working_copies
+                .insert(key, "commit_failed".to_string());
+            request_telemetry::note_outcome_unknown(
+                Service::Sql,
+                request_telemetry::db_hash("sql", space, db_name),
+            );
+            return Err(SqlError::OutcomeUnknown);
+        }
         // A write refused for the WAL bound moved the counter (the actor
         // rotated to clear the bound): the uploader is told, like after a
         // commit, or it would keep a stale view of a database it has not

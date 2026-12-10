@@ -1360,3 +1360,236 @@ async fn a_write_refused_at_the_bound_clears_the_bound_itself_and_the_retry_succ
     insert(&service, &rig.space, "retry").await.unwrap();
     assert_eq!(count(&service, &rig.space).await, 3);
 }
+
+// ---- P4.2: local working copy is never discarded or overwritten (design §5.2) ------
+
+#[tokio::test]
+async fn idle_exit_reopens_existing_working_copy_without_touching_postgres() {
+    let rig = Rig::new("p42-idle-exit").await;
+    rig.create_working_copy(10);
+    rig.make_store_master().await;
+    let policy = DurabilityPolicy {
+        idle_timeout: std::time::Duration::from_millis(50),
+        ..DurabilityPolicy::default()
+    };
+    let service = rig.service(Arc::new(ProbeSink::default()), policy);
+
+    insert(&service, &rig.space, "before-idle").await.unwrap();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+    while service.databases.contains_key(&key(&rig)) {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "idle actor did not exit"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+
+    insert(&service, &rig.space, "after-idle").await.unwrap();
+    assert_eq!(count(&service, &rig.space).await, 2);
+    assert_eq!(validate_working_copy(&rig.main_path()).unwrap(), 12);
+    assert!(
+        crate::database_artifacts::DatabaseArtifactRepository::load_meta(
+            rig.repo.as_ref(),
+            "sql",
+            &rig.space.to_string(),
+            DB,
+        )
+        .await
+        .unwrap()
+        .is_none(),
+        "Postgres artifact was never created or read"
+    );
+}
+
+#[tokio::test]
+async fn restart_reopens_existing_working_copy_with_acknowledged_writes() {
+    let rig = Rig::new("p42-restart").await;
+    rig.create_working_copy(20);
+    rig.make_store_master().await;
+
+    {
+        let first = rig.service(Arc::new(ProbeSink::default()), plain());
+        insert(&first, &rig.space, "persisted-1").await.unwrap();
+        insert(&first, &rig.space, "persisted-2").await.unwrap();
+        first.stop_actor(&rig.space, DB).await;
+    }
+
+    let restarted = rig.service(Arc::new(ProbeSink::default()), plain());
+    assert_eq!(count(&restarted, &rig.space).await, 2);
+    insert(&restarted, &rig.space, "persisted-3").await.unwrap();
+    assert_eq!(count(&restarted, &rig.space).await, 3);
+    assert_eq!(validate_working_copy(&rig.main_path()).unwrap(), 23);
+}
+
+#[tokio::test]
+async fn dead_worker_respawn_reopens_working_copy_without_seed_cache() {
+    let rig = Rig::new("p42-dead-respawn").await;
+    rig.create_working_copy(30);
+    rig.make_store_master().await;
+    let service = rig.service(Arc::new(ProbeSink::default()), plain());
+
+    insert(&service, &rig.space, "alive").await.unwrap();
+    let dead = service.databases.get(&key(&rig)).unwrap().clone();
+    dead.shutdown().await.unwrap();
+    // Re-insert the shut-down handle so `execute_store_master` hits the
+    // dead-actor respawn branch on the next request.
+    service.databases.insert(key(&rig), dead);
+
+    insert(&service, &rig.space, "after-respawn").await.unwrap();
+    assert_eq!(count(&service, &rig.space).await, 2);
+    assert_eq!(validate_working_copy(&rig.main_path()).unwrap(), 32);
+}
+
+#[tokio::test]
+async fn reset_failure_retire_reopens_working_copy_with_acknowledged_writes() {
+    let rig = Rig::new("p42-reset-retire").await;
+    rig.create_working_copy(40);
+    rig.make_store_master().await;
+    let service = rig.service(Arc::new(ProbeSink::default()), plain());
+
+    insert(&service, &rig.space, "before-retire").await.unwrap();
+    let k = key(&rig);
+    crate::sql::database::RESET_FAILURES
+        .lock()
+        .unwrap()
+        .push(k.clone());
+    let retired = run(&service, &rig.space, "PRAGMA user_version = 7;").await;
+    crate::sql::database::RESET_FAILURES
+        .lock()
+        .unwrap()
+        .retain(|entry| entry != &k);
+    assert!(matches!(retired, Err(SqlError::Internal(_))), "{retired:?}");
+    assert!(!service.databases.contains_key(&k));
+
+    assert_eq!(count(&service, &rig.space).await, 1);
+    insert(&service, &rig.space, "after-retire").await.unwrap();
+    assert_eq!(count(&service, &rig.space).await, 2);
+    // 40 init -> 41 (`before-retire`) -> 42 (`PRAGMA user_version = 7` write before reset-retire) -> 43 (`after-retire`).
+    assert_eq!(validate_working_copy(&rig.main_path()).unwrap(), 43);
+}
+
+#[tokio::test]
+async fn commit_failed_returns_outcome_unknown_keeps_file_marks_suspect_and_recovers_after_quick_check(
+) {
+    let rig = Rig::new("p42-commit-failed").await;
+    rig.create_working_copy(50);
+    rig.make_store_master().await;
+    let service = rig.service(Arc::new(ProbeSink::default()), plain());
+
+    insert(&service, &rig.space, "prior-row").await.unwrap();
+    let main = rig.main_path();
+    crate::sql::database::COMMIT_FAILURES
+        .lock()
+        .unwrap()
+        .push(main.clone());
+
+    let err = insert(&service, &rig.space, "commit-failed-row")
+        .await
+        .unwrap_err();
+    assert!(matches!(err, SqlError::OutcomeUnknown), "{err:?}");
+    assert!(main.is_file(), "working copy must never be deleted");
+    assert!(service.is_suspect_working_copy(&rig.space, DB));
+    assert!(!service.databases.contains_key(&key(&rig)));
+
+    // Both reads and writes are fenced while the working copy is suspect.
+    assert!(matches!(
+        query(&service, &rig.space, "SELECT count(*) FROM items").await,
+        Err(SqlError::Unavailable)
+    ));
+    assert!(matches!(
+        insert(&service, &rig.space, "blocked-while-suspect").await,
+        Err(SqlError::Unavailable)
+    ));
+
+    // Verification refuses when the seq is behind the published frontier.
+    let seq = validate_working_copy(&main).unwrap();
+    assert!(matches!(
+        service
+            .verify_suspect_working_copy(&rig.space, DB, Some((seq + 1) as i64))
+            .await,
+        Err(SqlError::Unavailable)
+    ));
+    assert!(service.is_suspect_working_copy(&rig.space, DB));
+
+    // Close + reopen + PRAGMA quick_check with valid frontier clears the fence.
+    let verified_seq = service
+        .verify_suspect_working_copy(&rig.space, DB, Some(seq as i64))
+        .await
+        .unwrap();
+    assert_eq!(verified_seq, seq);
+    assert!(!service.is_suspect_working_copy(&rig.space, DB));
+
+    assert_eq!(count(&service, &rig.space).await, 1);
+    insert(&service, &rig.space, "resumed").await.unwrap();
+    assert_eq!(count(&service, &rig.space).await, 2);
+}
+
+#[tokio::test]
+async fn suspect_working_copy_with_corrupt_file_fails_quick_check_and_stays_fenced() {
+    let rig = Rig::new("p42-corrupt-suspect").await;
+    rig.create_working_copy(60);
+    rig.make_store_master().await;
+    let service = rig.service(Arc::new(ProbeSink::default()), plain());
+
+    insert(&service, &rig.space, "seed").await.unwrap();
+    let main = rig.main_path();
+    crate::sql::database::COMMIT_FAILURES
+        .lock()
+        .unwrap()
+        .push(main.clone());
+    assert!(matches!(
+        insert(&service, &rig.space, "fails").await,
+        Err(SqlError::OutcomeUnknown)
+    ));
+    assert!(service.is_suspect_working_copy(&rig.space, DB));
+
+    // Corrupt the main SQLite database header bytes; quick_check must fail
+    // without deleting or modifying the file, keeping the fence active.
+    {
+        use std::io::{Seek, SeekFrom, Write};
+        let mut f = std::fs::OpenOptions::new().write(true).open(&main).unwrap();
+        f.seek(SeekFrom::Start(0)).unwrap();
+        f.write_all(b"NOT_A_VALID_SQLITE_HEADER_BYTES!").unwrap();
+        f.sync_all().unwrap();
+    }
+    let check = service
+        .verify_suspect_working_copy(&rig.space, DB, None)
+        .await;
+    assert!(matches!(check, Err(SqlError::Unavailable)), "{check:?}");
+    assert!(service.is_suspect_working_copy(&rig.space, DB));
+    assert!(main.is_file());
+}
+
+#[tokio::test]
+async fn export_on_store_master_reads_local_working_copy_not_frozen_postgres() {
+    let rig = Rig::new("p42-export").await;
+    rig.create_working_copy(70);
+    rig.make_store_master().await;
+    let service = rig.service(Arc::new(ProbeSink::default()), plain());
+
+    insert(&service, &rig.space, "exported-local-only")
+        .await
+        .unwrap();
+    let bytes = service.export(&rig.space, DB).await.unwrap();
+    let tmp = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(tmp.path(), &bytes).unwrap();
+    let conn = Connection::open(tmp.path()).unwrap();
+    let val: String = conn
+        .query_row("SELECT v FROM items", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(val, "exported-local-only");
+}
+
+#[tokio::test]
+async fn discard_local_state_refuses_to_delete_store_master_working_copy() {
+    let rig = Rig::new("p42-no-discard").await;
+    rig.create_working_copy(80);
+    rig.make_store_master().await;
+    let service = rig.service(Arc::new(ProbeSink::default()), plain());
+
+    insert(&service, &rig.space, "keep-me").await.unwrap();
+    let err = service.discard_local_state(&key(&rig)).await.unwrap_err();
+    assert!(matches!(err, SqlError::Unavailable), "{err:?}");
+    assert!(rig.main_path().is_file());
+    assert_eq!(count(&service, &rig.space).await, 1);
+}

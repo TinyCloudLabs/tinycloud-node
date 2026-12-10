@@ -436,6 +436,11 @@ pub struct SqlService {
     /// What the local working copies of store-master databases are known to
     /// be: checkpoint hash by file identity, WAL marks, last publish.
     local: Arc<crate::sql::store::local::LocalFiles>,
+    /// Working copies of store-master databases that suffered a local
+    /// `CommitFailed` (fsync/I/O error after WAL frames may have reached disk),
+    /// keyed by `(space, db_name)`. Refused until an explicit integrity check
+    /// (`verify_suspect_working_copy`) closes, reopens, and verifies them.
+    suspect_working_copies: Arc<DashMap<(String, String), String>>,
 }
 
 impl SqlService {
@@ -463,6 +468,7 @@ impl SqlService {
             shadow: Arc::new(crate::sql::store::NoopSink),
             store_gate: None,
             local: Arc::new(crate::sql::store::local::LocalFiles::default()),
+            suspect_working_copies: Arc::new(DashMap::new()),
         }
     }
 
@@ -1349,8 +1355,16 @@ impl SqlService {
         meta: Option<ArtifactMeta>,
         mut sink: CacheFileSink,
     ) -> Result<(), SqlError> {
-        let cache_path = self.cache_path(space, db_name);
         let key = (space.to_string(), db_name.to_string());
+        if self
+            .databases
+            .get(&key)
+            .is_some_and(|h| h.is_store_master())
+            || self.is_store_master(space, db_name).await?
+        {
+            return Err(SqlError::Unavailable);
+        }
+        let cache_path = self.cache_path(space, db_name);
         match meta {
             Some(meta) => {
                 tracing::info!(
@@ -1405,6 +1419,20 @@ impl SqlService {
     }
 
     async fn discard_local_state(&self, key: &(String, String)) -> Result<(), SqlError> {
+        // Store-master working copies hold the freshest acknowledged writes
+        // and are never overwritten or deleted on discard paths (design §5.2).
+        if self.databases.get(key).is_some_and(|h| h.is_store_master()) {
+            return Err(SqlError::Unavailable);
+        }
+        if let Some(gate) = &self.store_gate {
+            let db_ref = crate::sql::store::key::DbRef {
+                space: &key.0,
+                db_id: &key.1,
+            };
+            if gate.is_store_master(&db_ref).await.unwrap_or(true) {
+                return Err(SqlError::Unavailable);
+            }
+        }
         // The actor and its lineage leave together: both entries are dropped
         // before shutdown is awaited, so a failing shutdown cannot leave a
         // lineage without an actor (or an actor without a lineage).

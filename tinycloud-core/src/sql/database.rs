@@ -975,7 +975,14 @@ fn handle_message_without_growth_ctx(
     }
     let end_result = {
         let _timer = QueryTimer::new();
-        conn.execute_batch(end)
+        if end == GUARD_KEEP && injected_commit_failure(ctx.file) {
+            Err(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_IOERR),
+                Some("injected local SQL commit failure".into()),
+            ))
+        } else {
+            conn.execute_batch(end)
+        }
     };
     if let Err(error) = end_result {
         // RELEASE is also the commit for the outermost savepoint. Deferred
@@ -1473,7 +1480,14 @@ fn run_transaction(
     // RELEASE of the outermost savepoint is the COMMIT.
     let commit = {
         let _timer = QueryTimer::new();
-        conn.execute_batch(REQUEST_KEEP)
+        if injected_commit_failure(ctx.file) {
+            Err(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_IOERR),
+                Some("injected local SQL commit failure".into()),
+            ))
+        } else {
+            conn.execute_batch(REQUEST_KEEP)
+        }
     };
     if let Err(error) = commit {
         if !conn.is_autocommit() {
@@ -1839,6 +1853,26 @@ fn inject_open_transaction(conn: &rusqlite::Connection, space_id: &str, db_name:
 
 #[cfg(not(test))]
 fn inject_open_transaction(_conn: &rusqlite::Connection, _space_id: &str, _db_name: &str) {}
+
+#[cfg(test)]
+pub(crate) static COMMIT_FAILURES: std::sync::Mutex<Vec<PathBuf>> =
+    std::sync::Mutex::new(Vec::new());
+
+#[cfg(test)]
+fn injected_commit_failure(file: &Path) -> bool {
+    let mut paths = COMMIT_FAILURES.lock().unwrap();
+    if let Some(pos) = paths.iter().position(|p| p == file) {
+        paths.remove(pos);
+        true
+    } else {
+        false
+    }
+}
+
+#[cfg(not(test))]
+fn injected_commit_failure(_file: &Path) -> bool {
+    false
+}
 
 fn is_insert_statement(parsed: &parser::ParsedQuery) -> bool {
     matches!(

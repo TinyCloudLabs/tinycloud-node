@@ -66,6 +66,7 @@ impl SqlService {
             handle.shutdown().await?;
         }
         self.lineage.retain(|key, _| key.0 != target);
+        self.suspect_working_copies.retain(|key, _| key.0 != target);
         // A store-master database's working copy is its only copy, and a
         // purge deletes it on purpose (below), under the caller's exclusive
         // lifetime guard and after its durable fence. What the uploader's
