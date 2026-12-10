@@ -15,3 +15,14 @@ description = "did:key public-key identifiers"
 targetRules = ["generic-api-key"]
 regexTarget = "match"
 regexes = ['''^key:z[1-9A-HJ-NP-Za-km-z]+(["`\s]|\\n)?$''']
+
+# Key attestation test vectors (TC-2518) hold only public values: X25519 and
+# ML-KEM-768 public keys, their SHA-256 hashes, and data keys wrapped to those
+# public keys. The vectors are shared with js-sdk to check both sides agree.
+[[allowlists]]
+description = "Key attestation fixtures: public keys, key hashes and wrapped keys"
+targetRules = ["generic-api-key"]
+condition = "AND"
+paths = ['''(^|/)tests/fixtures/key-attestation-v[0-9]+\.json$''']
+regexTarget = "line"
+regexes = ['''^\s*"(publicEncryptionKey|publicKemKey|publicEncryptionKeyHash|publicKemKeyHash|wrappedKey)"\s*:''']
