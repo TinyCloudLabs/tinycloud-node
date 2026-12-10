@@ -271,6 +271,27 @@ async fn show_statement_timeout<C: ConnectionTrait>(conn: &C) -> String {
         .unwrap()
 }
 
+/// `SHOW statement_timeout` on a pool whose limit is 1 ms, where the SHOW
+/// itself can be cancelled (SQLSTATE 57014) under load. Retries only that
+/// error, at most `TRIES` times; any other error, or running out of tries,
+/// fails the test.
+async fn show_statement_timeout_retrying_cancel<C: ConnectionTrait>(conn: &C) -> String {
+    const TRIES: usize = 20;
+    for attempt in 1..=TRIES {
+        match conn.query_one(statement("SHOW statement_timeout")).await {
+            Ok(row) => {
+                return row.unwrap().try_get_by_index::<String>(0).unwrap();
+            }
+            Err(error)
+                if attempt < TRIES && transient_error_class(&error) == Some("sqlstate_57014") => {}
+            Err(error) => {
+                panic!("SHOW statement_timeout failed on try {attempt}/{TRIES}: {error:?}")
+            }
+        }
+    }
+    unreachable!("the last try returns or panics")
+}
+
 async fn show<C: ConnectionTrait>(conn: &C, setting: &str) -> String {
     conn.query_one(statement(&format!("SHOW {setting}")))
         .await
@@ -471,7 +492,7 @@ async fn postgres_statement_timeout_modes_scopes_and_migrations() {
         config.database.statement_timeout_ms = 1;
     })
     .await;
-    assert_eq!(show_statement_timeout(&strict).await, "1ms");
+    assert_eq!(show_statement_timeout_retrying_cancel(&strict).await, "1ms");
     tinycloud_core::db::migrate(&strict)
         .await
         .expect("migrations run without a statement timeout");
