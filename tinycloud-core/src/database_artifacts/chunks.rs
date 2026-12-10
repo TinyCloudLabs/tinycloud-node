@@ -3048,4 +3048,217 @@ CREATE TRIGGER reject_legacy_part_update BEFORE UPDATE ON artifact_part
             "23505: duplicate key value violates unique constraint".into()
         )));
     }
+
+    #[tokio::test]
+    async fn postgres_chunked_ceiling_65_128_320_mib_and_inventory_reconciles() {
+        let Some(fixture) =
+            crate::test_support::PostgresTestSchema::new("postgres_chunked_ceiling_65_128_320_mib")
+                .await
+        else {
+            return;
+        };
+
+        fn streamed_pattern_file(len: usize, seed: u8) -> (tempfile::NamedTempFile, String) {
+            let mut file = tempfile::NamedTempFile::new().unwrap();
+            let mut hasher = Blake3Hasher::new();
+            let mut block = vec![0u8; CHUNK_BYTES];
+            let mut written = 0usize;
+            let mut idx = 0usize;
+            while written < len {
+                let take = (len - written).min(block.len());
+                block[..take].fill(seed.wrapping_add(idx as u8));
+                file.write_all(&block[..take]).unwrap();
+                hasher.update(&block[..take]);
+                written += take;
+                idx += 1;
+            }
+            file.as_file().sync_data().unwrap();
+            (file, hasher.finalize().to_cid(0x55).to_string())
+        }
+
+        #[derive(Default)]
+        struct HashingSink {
+            bytes: u64,
+            hasher: Blake3Hasher,
+        }
+
+        #[async_trait]
+        impl ArtifactSink for HashingSink {
+            fn buffers_in_memory(&self) -> bool {
+                false
+            }
+            async fn reset(&mut self) -> Result<(), DatabaseArtifactError> {
+                self.bytes = 0;
+                self.hasher = Blake3Hasher::new();
+                Ok(())
+            }
+            async fn begin_part(
+                &mut self,
+                _part: ArtifactPart,
+            ) -> Result<(), DatabaseArtifactError> {
+                Ok(())
+            }
+            async fn write(&mut self, bytes: &[u8]) -> Result<(), DatabaseArtifactError> {
+                self.bytes += bytes.len() as u64;
+                self.hasher.update(bytes);
+                Ok(())
+            }
+            async fn finish_part(&mut self) -> Result<(), DatabaseArtifactError> {
+                Ok(())
+            }
+        }
+
+        let space = "tinycloud:pkh:eip155:1:0x0000000000000000000000000000000000000001:ceiling";
+        let owner = "did:pkh:eip155:1:0x0000000000000000000000000000000000000001";
+        let repo = SeaOrmDatabaseArtifactRepository::new(fixture.conn.clone())
+            .with_max_write_bytes(DEFAULT_MAX_ARTIFACT_WRITE_BYTES)
+            .with_max_read_bytes(320 * 1024 * 1024)
+            .with_chunk_limits(Some(ChunkLimits {
+                artifact_bytes: 320 * 1024 * 1024,
+                account_bytes: 4 * 1024 * 1024 * 1024,
+            }));
+
+        // 65 MiB checkpoint (crosses legacy 64 MiB single-statement cap).
+        let t65 = std::time::Instant::now();
+        let (f65, _cid65) = streamed_pattern_file(65 * 1024 * 1024, 1);
+        let m65 = repo
+            .save_snapshot("sql", space, "main", f65, ArtifactExpectation::Absent)
+            .await
+            .unwrap();
+        let d65 = t65.elapsed();
+        assert_eq!(m65.size_bytes, 65 * 1024 * 1024);
+        assert_eq!(m65.storage_mode, "checkpoint-parts-v1");
+
+        // 128 MiB checkpoint + 2 MiB WAL delta.
+        let t128 = std::time::Instant::now();
+        let (f128, _cid128) = streamed_pattern_file(128 * 1024 * 1024, 2);
+        let m128 = repo
+            .save_snapshot(
+                "sql",
+                space,
+                "main",
+                f128,
+                ArtifactExpectation::Derived {
+                    revision: m65.revision,
+                    checkpoint_content_hash: m65.checkpoint_content_hash.clone(),
+                },
+            )
+            .await
+            .unwrap();
+        let d128 = t128.elapsed();
+        assert_eq!(m128.size_bytes, 128 * 1024 * 1024);
+        assert_eq!(m128.storage_mode, "checkpoint-parts-v1");
+
+        repo.reap_unused_parts_after_lock_timeouts(2048)
+            .await
+            .unwrap();
+
+        let twal = std::time::Instant::now();
+        let (fwal, _cidwal) = streamed_pattern_file(2 * 1024 * 1024, 3);
+        let mwal = repo
+            .save_wal_snapshot(
+                "sql",
+                space,
+                "main",
+                fwal,
+                ArtifactExpectation::Derived {
+                    revision: m128.revision,
+                    checkpoint_content_hash: m128.checkpoint_content_hash.clone(),
+                },
+            )
+            .await
+            .unwrap();
+        let dwal = twal.elapsed();
+        assert_eq!(mwal.size_bytes, 130 * 1024 * 1024);
+        assert_eq!(mwal.storage_mode, "checkpoint-parts-v1");
+
+        // 320 MiB checkpoint (exact production artifact ceiling).
+        let t320 = std::time::Instant::now();
+        let (f320, cid320) = streamed_pattern_file(320 * 1024 * 1024, 4);
+        let m320 = repo
+            .save_snapshot(
+                "sql",
+                space,
+                "main",
+                f320,
+                ArtifactExpectation::Derived {
+                    revision: mwal.revision,
+                    checkpoint_content_hash: mwal.checkpoint_content_hash.clone(),
+                },
+            )
+            .await
+            .unwrap();
+        let d320 = t320.elapsed();
+        assert_eq!(m320.size_bytes, 320 * 1024 * 1024);
+        assert_eq!(m320.storage_mode, "checkpoint-parts-v1");
+        assert_eq!(m320.checkpoint_content_hash, cid320);
+
+        // Streamed read-back of the full 320 MiB artifact.
+        let tread = std::time::Instant::now();
+        let mut sink = HashingSink::default();
+        repo.read_chunks("sql", space, "main", &m320, &mut sink)
+            .await
+            .unwrap();
+        let dread = tread.elapsed();
+        assert_eq!(sink.bytes, 320 * 1024 * 1024);
+        assert_eq!(sink.hasher.finalize().to_cid(0x55).to_string(), cid320);
+
+        // Reap all retired parts and reconcile metadata-only inventory.
+        repo.reap_unused_parts_after_lock_timeouts(2048)
+            .await
+            .unwrap();
+        let inv = fixture
+            .conn
+            .query_one(statement(
+                "SELECT a.legacy_bytes::bigint AS legacy_bytes, \
+                 (a.reserved_bytes - a.credit_bytes)::bigint AS quota_bytes, \
+                 (SELECT COALESCE(sum(octet_length(c.payload)),0)::bigint \
+                  FROM artifact_chunk c JOIN artifact_part stored \
+                  USING (service,space,name,part_id) WHERE stored.owner=a.owner) AS stored_chunk_bytes, \
+                 COALESCE(sum(p.size_bytes) FILTER (WHERE p.state='uploading'),0)::bigint AS uploading_bytes, \
+                 COALESCE(sum(p.size_bytes) FILTER ( \
+                   WHERE p.state IN ('sealed','deleting') AND NOT EXISTS ( \
+                     SELECT 1 FROM database_artifact d WHERE d.service=p.service \
+                       AND d.space=p.space AND d.name=p.name \
+                       AND (d.checkpoint_part_id=p.part_id OR d.delta_part_id=p.part_id) \
+                   )),0)::bigint AS retained_bytes \
+                 FROM artifact_account a LEFT JOIN artifact_part p ON p.owner=a.owner \
+                 WHERE a.owner=$1 \
+                 GROUP BY a.owner,a.legacy_bytes,a.reserved_bytes,a.credit_bytes",
+                vec![owner.into()],
+            ))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(inv.try_get::<i64>("", "legacy_bytes").unwrap(), 0);
+        assert_eq!(inv.try_get::<i64>("", "quota_bytes").unwrap(), 335_544_320);
+        assert_eq!(
+            inv.try_get::<i64>("", "stored_chunk_bytes").unwrap(),
+            335_544_320
+        );
+        assert_eq!(inv.try_get::<i64>("", "uploading_bytes").unwrap(), 0);
+        assert_eq!(inv.try_get::<i64>("", "retained_bytes").unwrap(), 0);
+
+        eprintln!(
+            "TC-2917 ceiling timings: 65MiB={}ms 128MiB={}ms wal2MiB={}ms 320MiB={}ms read320MiB={}ms",
+            d65.as_millis(),
+            d128.as_millis(),
+            dwal.as_millis(),
+            d320.as_millis(),
+            dread.as_millis()
+        );
+
+        // Clean up the large test row and reap its chunks so CI Postgres stays light.
+        fixture
+            .conn
+            .execute(statement(
+                "DELETE FROM database_artifact WHERE service='sql' AND space=$1 AND name='main'",
+                vec![space.into()],
+            ))
+            .await
+            .unwrap();
+        repo.reap_unused_parts_after_lock_timeouts(2048)
+            .await
+            .unwrap();
+    }
 }

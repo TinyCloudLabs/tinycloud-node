@@ -89,6 +89,14 @@ services:
       # 507 sql_disk_headroom.
       TINYCLOUD_STORAGE__SQL__MAX_DATABASE_BYTES: "320 MiB"
       TINYCLOUD_STORAGE__SQL__MIN_FREE_BYTES: "1 GiB"
+      # TC-2917 / TC-2930: persist SQL checkpoints and cumulative WAL in 1 MiB
+      # PostgreSQL parts so databases up to 320 MiB stay writable without
+      # single-statement bytea spikes (max_artifact_write_bytes stays 64 MiB).
+      # Sized from 2026-12-10 production readout: largest owner 394.19 MiB
+      # (10.4x headroom at 4 GiB), max database 294.74 MiB, 0 over 320 MiB.
+      TINYCLOUD_STORAGE__SQL__CHUNKED_ARTIFACTS: "true"
+      TINYCLOUD_STORAGE__SQL__CHUNKED_ARTIFACT_MAX_BYTES: "320 MiB"
+      TINYCLOUD_STORAGE__SQL__CHUNKED_ACCOUNT_MAX_BYTES: "4 GiB"
       # TC-4519: keep an idle SQL database actor resident 30 minutes (was the
       # built-in 5), so a database used every 10-15 minutes is not re-streamed
       # whole from the artifact store, with every same-database request queued
