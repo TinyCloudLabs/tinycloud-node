@@ -13,17 +13,14 @@ use tinycloud_auth::{
         siwe_cacao::{Header as SiweHeader, Signature, SiweCacao},
     },
     ipld_core::cid::Cid,
-    multihash_codetable::{Code, MultihashDigest},
-    resolver::DID_METHODS,
     resource::{
         iri_string::types::{UriFragmentString, UriQueryString, UriString},
         Path, ResourceId, Service, SpaceId,
     },
     siwe_recap::{Ability, Capability},
     ssi::{
-        claims::chrono::Timelike,
         claims::jwt::NumericDate,
-        dids::{DIDBuf, DIDURLBuf},
+        dids::{DIDBuf, DIDKey, DIDURLBuf},
         jwk::JWK,
         ucan::Payload,
     },
@@ -232,6 +229,27 @@ const MIN_INVOCATION_TTL_SECS: u64 = 30;
 /// Upper clamp for a session-configured invocation TTL (footgun guard).
 const MAX_INVOCATION_TTL_SECS: u64 = 3600;
 
+/// Current time as whole seconds and sub-second nanoseconds since the Unix
+/// epoch. In the browser this reads `Date.now()` (millisecond precision), as
+/// `chrono`'s `wasmbind` clock did, without linking `chrono`.
+pub(crate) fn now_unix() -> (i64, u32) {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let millis = js_sys::Date::now() as i64;
+        (
+            millis.div_euclid(1000),
+            (millis.rem_euclid(1000) as u32) * 1_000_000,
+        )
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system clock is after the Unix epoch");
+        (now.as_secs() as i64, now.subsec_nanos())
+    }
+}
+
 impl Session {
     /// Effective invocation TTL in seconds: the session's configured value
     /// clamped to `[MIN_INVOCATION_TTL_SECS, MAX_INVOCATION_TTL_SECS]`, or
@@ -243,19 +261,22 @@ impl Session {
             .clamp(MIN_INVOCATION_TTL_SECS, MAX_INVOCATION_TTL_SECS)
     }
 
+    /// `now + ttl` as fractional seconds since the Unix epoch, computed with
+    /// the same arithmetic `chrono::Utc::now()` gave the old code.
+    fn invocation_expiry(&self) -> f64 {
+        let (secs, nanos) = now_unix();
+        let ttl = self.effective_invocation_ttl_secs();
+        ((secs + ttl as i64) as f64) + (nanos as f64 / 1_000_000_000.0)
+    }
+
     /// Allows invoking ResourceId's with any SpaceId
     pub fn invoke_any<A: IntoIterator<Item = Ability>>(
         &self,
         actions: impl IntoIterator<Item = (ResourceId, A)>,
         facts: Option<Vec<serde_json::Value>>,
     ) -> Result<TinyCloudInvocation, InvocationError> {
-        use tinycloud_auth::ssi::claims::chrono;
-        // we have to use chrono here because the time crate doesnt support "now_utc" in wasm
-        let now = chrono::Utc::now();
         // Expire `ttl` seconds in the future (session-configurable, default 120).
-        let ttl = self.effective_invocation_ttl_secs();
-        let exp =
-            ((now.timestamp() + ttl as i64) as f64) + (now.nanosecond() as f64 / 1_000_000_000.0);
+        let exp = self.invocation_expiry();
         make_invocation(
             actions,
             &self.delegation_cid,
@@ -274,11 +295,7 @@ impl Session {
         actions: impl IntoIterator<Item = (UriString, A)>,
         facts: Option<Vec<serde_json::Value>>,
     ) -> Result<TinyCloudInvocation, InvocationError> {
-        use tinycloud_auth::ssi::claims::chrono;
-        let now = chrono::Utc::now();
-        let ttl = self.effective_invocation_ttl_secs();
-        let exp =
-            ((now.timestamp() + ttl as i64) as f64) + (now.nanosecond() as f64 / 1_000_000_000.0);
+        let exp = self.invocation_expiry();
         make_invocation_from_uris(
             actions,
             &self.delegation_cid,
@@ -463,8 +480,7 @@ impl Session {
         let delegation_str = ucan.encode().map_err(DelegationError::EncodingError)?;
 
         // Calculate CID (using raw codec for JWT bytes, like invocations)
-        let hash = Code::Blake3_256.digest(delegation_str.as_bytes());
-        let cid = Cid::new_v1(0x55, hash); // 0x55 = raw codec
+        let cid = crate::blake3_cid(0x55, delegation_str.as_bytes()); // 0x55 = raw codec
 
         Ok(DelegationResult {
             delegation: delegation_str,
@@ -668,7 +684,9 @@ pub fn prepare_session(config: SessionConfig) -> Result<PreparedSession, Error> 
         // HACK bit of a hack here, because we know exactly how did:key works
         // ideally we should use the did resolver to resolve the DID and find the
         // right verification method, to support any arbitrary method.
-        let mut vm = DID_METHODS.generate(&jwk, "key")?.to_string();
+        let mut vm = DIDKey::generate(&jwk)
+            .map_err(tinycloud_auth::ssi::dids::GenerateError::Key)?
+            .to_string();
         let fragment = vm
             .rsplit_once(':')
             .ok_or_else(|| Error::UnableToGenerateSIWEMessage("Failed to calculate DID VM".into()))?
@@ -711,10 +729,9 @@ pub fn complete_session_setup(signed_session: SignedSession) -> Result<Session, 
     let signature = Signature::decode(*signed_session.signature)?;
     let delegation = SiweCacao::new(signed_session.session.siwe.into(), signature, SiweHeader);
     let serialised = serde_ipld_dagcbor::to_vec(&delegation)?;
-    let hash = Code::Blake3_256.digest(&serialised);
     // Use raw codec 0x55 to match server behavior
     // Server always returns CIDs with raw codec for consistency
-    let delegation_cid = Cid::new_v1(0x55, hash);
+    let delegation_cid = crate::blake3_cid(0x55, &serialised);
     let delegation_header =
         DelegationHeaders::new(TinyCloudDelegation::Cacao(Box::new(delegation)));
 
@@ -791,8 +808,6 @@ pub mod test {
 
     #[test]
     fn invocation_ttl_defaults_is_configurable_and_clamped() {
-        use tinycloud_auth::ssi::claims::chrono;
-
         let service: Service = "kv".parse().unwrap();
         let path: Path = "path".parse().unwrap();
         let action: Ability = "tinycloud.kv/get".parse().unwrap();
@@ -823,14 +838,14 @@ pub mod test {
         // Assert the effective TTL through BOTH invoke paths, since each mints
         // its own expiration from the shared helper.
         let assert_ttl = |session: &Session, expected_ttl: i64| {
-            let before = chrono::Utc::now().timestamp();
+            let before = now_unix().0;
             let via_invoke = session
                 .invoke(
                     [(service.clone(), path.clone(), None, None, [action.clone()])],
                     None,
                 )
                 .expect("invoke should mint");
-            let after = chrono::Utc::now().timestamp();
+            let after = now_unix().0;
             assert_exp(before, after, expected_ttl, &via_invoke);
 
             let uri = session
@@ -838,11 +853,11 @@ pub mod test {
                 .clone()
                 .to_resource(service.clone(), Some(path.clone()), None, None)
                 .as_uri();
-            let before = chrono::Utc::now().timestamp();
+            let before = now_unix().0;
             let via_uri = session
                 .invoke_any_uri([(uri, [action.clone()])], None)
                 .expect("invoke_any_uri should mint");
-            let after = chrono::Utc::now().timestamp();
+            let after = now_unix().0;
             assert_exp(before, after, expected_ttl, &via_uri);
         };
 
