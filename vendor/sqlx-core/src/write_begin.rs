@@ -45,9 +45,82 @@ impl<F: Future> Future for Scope<F> {
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.project();
+        let _guard = Requested::enter();
+        this.future.poll(cx)
+    }
+}
+
+/// Sets the flag for one poll and restores the previous value when dropped,
+/// including when the inner poll unwinds.
+struct Requested {
+    previous: bool,
+}
+
+impl Requested {
+    fn enter() -> Self {
         let previous = REQUESTED.with(|requested| requested.replace(true));
-        let result = this.future.poll(cx);
-        REQUESTED.with(|requested| requested.set(previous));
-        result
+        Self { previous }
+    }
+}
+
+impl Drop for Requested {
+    fn drop(&mut self) {
+        REQUESTED.with(|requested| requested.set(self.previous));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+    use std::task::Waker;
+
+    struct Probe<'a>(&'a Cell<Option<bool>>);
+
+    impl Future for Probe<'_> {
+        type Output = ();
+
+        fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<()> {
+            self.0.set(Some(requested()));
+            Poll::Ready(())
+        }
+    }
+
+    struct Panics;
+
+    impl Future for Panics {
+        type Output = ();
+
+        fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<()> {
+            assert!(requested());
+            panic!("poll panicked");
+        }
+    }
+
+    fn poll_once<F: Future>(future: F) -> Poll<F::Output> {
+        let mut future = std::pin::pin!(future);
+        let mut cx = Context::from_waker(Waker::noop());
+        future.as_mut().poll(&mut cx)
+    }
+
+    #[test]
+    fn flag_is_set_only_while_polled() {
+        let seen = Cell::new(None);
+        assert!(!requested());
+        assert!(poll_once(scope(Probe(&seen))).is_ready());
+        assert_eq!(seen.get(), Some(true));
+        assert!(!requested());
+    }
+
+    #[test]
+    fn flag_is_restored_when_a_poll_panics() {
+        assert!(!requested());
+        let result = catch_unwind(AssertUnwindSafe(|| poll_once(scope(Panics))));
+        assert!(result.is_err());
+        assert!(!requested());
+
+        let seen = Cell::new(None);
+        assert!(poll_once(Probe(&seen)).is_ready());
+        assert_eq!(seen.get(), Some(false));
     }
 }

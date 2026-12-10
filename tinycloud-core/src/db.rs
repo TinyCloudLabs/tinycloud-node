@@ -4699,20 +4699,43 @@ where
         let mut requested_spaces_vec = invocation.0.spaces().cloned().collect::<Vec<_>>();
         requested_spaces_vec.sort_unstable();
         requested_spaces_vec.dedup();
-        let auth_graph = invocation_authorization_graph_with_spaces(
+        // A replayed read is refused before it is authorized or answered. The
+        // replay row is looked up in the graph's own round trip; the spend in
+        // the read audit below still decides concurrent first uses.
+        let replay = options.replay.as_ref().map(|replay| replay.content_hash);
+        let (auth_graph, replayed) = crate::auth_graph::AuthGraphSnapshot::load_with_replay(
             &self.conn,
             &roots,
             self.renewal_identity.as_ref(),
-            now,
+            now.unix_timestamp(),
             self.encryption.as_ref(),
             if lifecycle.is_none() {
                 &requested_spaces_vec
             } else {
                 &[]
             },
+            replay,
         )
         .await
-        .map_err(TxError::<B, K>::from)?;
+        .map_err(|error| {
+            TxError::<B, K>::from(match error {
+                crate::auth_graph::ChainTraversalError::Db(error) => invocation::Error::Db(error),
+                crate::auth_graph::ChainTraversalError::LimitExceeded => {
+                    invocation::InvocationError::ChainTraversalLimitExceeded.into()
+                }
+            })
+        })?;
+        let replayed = match (replayed, replay) {
+            (Some(replayed), _) => replayed,
+            (None, Some(replay)) => invocation_replay::Entity::find_by_id(replay)
+                .one(&self.conn)
+                .await?
+                .is_some(),
+            (None, None) => false,
+        };
+        if replayed {
+            return Err(TxStoreError::InvocationReplayed);
+        }
         // The admitted path keeps its single signature verification at admission;
         // public envelopes were verified above. Both re-check time and authority.
         invocation::authorize_admitted(
@@ -4872,6 +4895,9 @@ where
         // A live row whose content can't be read is answered as not found,
         // which its state does not describe: that answer carries no state.
         let mut unreadable = false;
+        // A read refused as too large still reached its value, so it is
+        // audited and spends its replay row like any other read.
+        let mut too_large = None;
         for cap in caps {
             match cap {
                 (_, "kv", "tinycloud.kv/get" | "tinycloud.kv/metadata", _) if unchanged => {}
@@ -4893,8 +4919,9 @@ where
                         }
                         None => None,
                     };
-                    if let Some((size, limit)) = oversized_kv_response(&options, data.as_ref()) {
-                        return Err(TxStoreError::KvResponseTooLarge { size, limit });
+                    if let Some(oversized) = oversized_kv_response(&options, data.as_ref()) {
+                        too_large = Some(oversized);
+                        break;
                     }
                     results.push(InvocationOutcome::KvRead(data));
                 }
@@ -4993,6 +5020,9 @@ where
         );
         if !record_result.map_err(TxError::<B, K>::from)? {
             return Err(TxStoreError::InvocationReplayed);
+        }
+        if let Some((size, limit)) = too_large {
+            return Err(TxStoreError::KvResponseTooLarge { size, limit });
         }
         Ok((
             TransactResult {
