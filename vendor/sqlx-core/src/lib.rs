@@ -84,6 +84,7 @@ pub mod sync;
 pub mod type_checking;
 pub mod type_info;
 pub mod value;
+pub mod write_begin;
 
 #[cfg(feature = "migrate")]
 pub mod migrate;

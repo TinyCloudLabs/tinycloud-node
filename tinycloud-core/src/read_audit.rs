@@ -22,7 +22,7 @@ use crate::{
     encryption::{maybe_encrypt, ColumnEncryption, RowBinding},
     events::Invocation,
     hash::Hash,
-    models::{actor, invocation},
+    models::{actor, invocation, invocation_replay},
     relationships::invoked_abilities,
     request_telemetry::{self, Metrics, RequestContext, Snapshot},
     types::{Ability, Resource},
@@ -33,7 +33,7 @@ use sea_orm::{
     ConnectionTrait, DbBackend, DbErr, EntityTrait, Insert, QueryTrait, Statement,
     TransactionTrait,
 };
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::{
     atomic::{AtomicU64, Ordering},
     Arc,
@@ -56,10 +56,17 @@ struct ReadAuditRecord {
     serialization: Vec<u8>,
     serialization_format: i16,
     abilities: Vec<(Resource, Ability)>,
+    /// The read's invocation-replay row, spent in the same transaction as
+    /// its record (R3): a read waits for the SQLite writer once, not twice.
+    replay: Option<invocation_replay::Model>,
 }
 
 impl ReadAuditRecord {
-    fn from_invocation(invocation: &Invocation, encryption: Option<&ColumnEncryption>) -> Self {
+    fn from_invocation(
+        invocation: &Invocation,
+        encryption: Option<&ColumnEncryption>,
+        replay: Option<invocation_replay::Model>,
+    ) -> Self {
         let id = invocation.content_hash();
         Self {
             id,
@@ -77,6 +84,7 @@ impl ReadAuditRecord {
                 .iter()
                 .map(|capability| (capability.resource.clone(), capability.ability.clone()))
                 .collect(),
+            replay,
         }
     }
 }
@@ -104,7 +112,9 @@ pub enum ReadAuditError {
 
 struct Command {
     record: ReadAuditRecord,
-    committed: oneshot::Sender<Result<(), ReadAuditError>>,
+    /// `Ok(false)`: the record's replay row was already spent, so nothing
+    /// of it was recorded.
+    committed: oneshot::Sender<Result<bool, ReadAuditError>>,
     context: Option<Arc<RequestContext>>,
     enqueued: Instant,
 }
@@ -328,13 +338,36 @@ impl ReadAuditPipeline {
         self.gate.clone().lock_owned().await
     }
 
+    #[cfg(test)]
     pub(crate) async fn record(
         &self,
         invocation: &Invocation,
         encryption: Option<&ColumnEncryption>,
     ) -> Result<(), ReadAuditError> {
-        self.enqueue(ReadAuditRecord::from_invocation(invocation, encryption))
-            .await
+        self.enqueue(ReadAuditRecord::from_invocation(
+            invocation, encryption, None,
+        ))
+        .await
+    }
+
+    /// Record a read and, in the same transaction, spend its invocation-replay
+    /// row if it has one. `Ok(false)`: that row was already spent (a replay),
+    /// and nothing was recorded.
+    pub(crate) async fn record_with_replay(
+        &self,
+        invocation: &Invocation,
+        encryption: Option<&ColumnEncryption>,
+        replay: Option<invocation_replay::Model>,
+    ) -> Result<bool, ReadAuditError> {
+        self.submit(ReadAuditRecord::from_invocation(
+            invocation, encryption, replay,
+        ))
+        .await
+    }
+
+    #[cfg(test)]
+    async fn enqueue(&self, record: ReadAuditRecord) -> Result<(), ReadAuditError> {
+        self.submit(record).await.map(|_| ())
     }
 
     /// Queue `record` and wait for its commit, at most the wait bound.
@@ -342,7 +375,7 @@ impl ReadAuditPipeline {
     /// Giving up drops the receipt. The drain then skips the record if its
     /// batch has not formed yet, and commits it otherwise; either way nothing
     /// is confirmed to a caller whose record is not committed.
-    async fn enqueue(&self, record: ReadAuditRecord) -> Result<(), ReadAuditError> {
+    async fn submit(&self, record: ReadAuditRecord) -> Result<bool, ReadAuditError> {
         let bound = Duration::from_millis(self.wait_ms.load(Ordering::Relaxed));
         crate::request_cancel::set_stage(crate::request_cancel::Stage::ReadAudit);
         let waited = tokio::time::timeout(bound, async {
@@ -617,7 +650,7 @@ async fn commit_batch(
     )
     .await
     {
-        Ok(Ok(Ok(()))) => Ok(()),
+        Ok(Ok(Ok(recorded))) => Ok(recorded),
         Ok(Ok(Err(error))) => {
             let class = transient_error_class(&error).unwrap_or("other");
             *stats
@@ -665,23 +698,49 @@ async fn commit_batch(
             }
         }
     }
-    if result.is_ok() {
-        stats
-            .records
-            .fetch_add(batch.len() as u64, Ordering::Relaxed);
-        stats.batches.fetch_add(1, Ordering::Relaxed);
-    } else {
-        stats.failed_batches.fetch_add(1, Ordering::Relaxed);
-    }
-    for command in batch {
-        let _ = command.committed.send(result.clone());
+    match result {
+        Ok(recorded) => {
+            stats.records.fetch_add(
+                recorded.iter().filter(|recorded| **recorded).count() as u64,
+                Ordering::Relaxed,
+            );
+            stats.batches.fetch_add(1, Ordering::Relaxed);
+            for (command, recorded) in batch.into_iter().zip(recorded) {
+                let _ = command.committed.send(Ok(recorded));
+            }
+        }
+        Err(error) => {
+            stats.failed_batches.fetch_add(1, Ordering::Relaxed);
+            for command in batch {
+                let _ = command.committed.send(Err(error.clone()));
+            }
+        }
     }
     snapshot
 }
 
-async fn persist_batch(conn: &RecoveringConnection, batch: &[Command]) -> Result<(), DbErr> {
+/// Which of `batch`'s commands were recorded, in order: `false` for one whose
+/// replay row was already spent.
+async fn persist_batch(conn: &RecoveringConnection, batch: &[Command]) -> Result<Vec<bool>, DbErr> {
+    if batch.iter().any(|command| command.record.replay.is_some()) {
+        // The replay rows and the records of the reads that spent them
+        // commit together, so a failed batch spends no replay row.
+        let tx = conn.begin().await?;
+        let recorded = spend_replays(&tx, batch).await?;
+        let kept = batch
+            .iter()
+            .zip(&recorded)
+            .filter(|(_, recorded)| **recorded)
+            .map(|(command, _)| &command.record);
+        if let Some(inserts) = audit_inserts_for(kept) {
+            persist_inserts(&tx, inserts).await?;
+        }
+        conn.commit_transaction(tx).await?;
+        return Ok(recorded);
+    }
+    let recorded = vec![true; batch.len()];
     let Some(inserts) = audit_inserts(batch) else {
-        return Ok(());
+        return Ok(recorded);
     };
     if conn.get_database_backend() == DbBackend::Postgres {
         if let Some(statement) = postgres_single_statement(&inserts) {
@@ -697,12 +756,63 @@ async fn persist_batch(conn: &RecoveringConnection, batch: &[Command]) -> Result
                 |error: &DbErr| Some(error),
             )
             .await;
-            return result.map(|_| ());
+            return result.map(|_| recorded);
         }
     }
     let tx = conn.begin().await?;
     persist_inserts(&tx, inserts).await?;
-    conn.commit_transaction(tx).await
+    conn.commit_transaction(tx).await?;
+    Ok(recorded)
+}
+
+/// Spend the replay rows of `batch` in one statement, as the route's
+/// `check_and_insert` would one at a time: whichever command of a key comes
+/// first in the batch spends it, and a key already in the table is a replay.
+/// Which commands may be recorded, in order; a command without a replay row
+/// always may.
+async fn spend_replays<C: ConnectionTrait>(db: &C, batch: &[Command]) -> Result<Vec<bool>, DbErr> {
+    let mut first: HashMap<Hash, usize> = HashMap::new();
+    let mut rows = Vec::new();
+    for (index, command) in batch.iter().enumerate() {
+        if let Some(replay) = &command.record.replay {
+            if let std::collections::hash_map::Entry::Vacant(entry) =
+                first.entry(replay.content_hash)
+            {
+                entry.insert(index);
+                rows.push(replay.clone());
+            }
+        }
+    }
+    // Key order, so concurrent writers lock rows in one order.
+    rows.sort_unstable_by_key(|row| row.content_hash);
+    let mut statement = invocation_replay::Entity::insert_many(
+        rows.into_iter()
+            .map(invocation_replay::ActiveModel::from)
+            .collect::<Vec<_>>(),
+    )
+    .on_conflict(
+        OnConflict::column(invocation_replay::Column::ContentHash)
+            .do_nothing()
+            .to_owned(),
+    )
+    .into_query();
+    statement.returning_col(invocation_replay::Column::ContentHash);
+    let statement = db.get_database_backend().build(&statement);
+    let mut spent = HashSet::new();
+    for row in db.query_all(statement).await? {
+        spent.insert(row.try_get::<Hash>("", "content_hash")?);
+    }
+    Ok(batch
+        .iter()
+        .enumerate()
+        .map(|(index, command)| match &command.record.replay {
+            None => true,
+            Some(replay) => {
+                first.get(&replay.content_hash) == Some(&index)
+                    && spent.contains(&replay.content_hash)
+            }
+        })
+        .collect())
 }
 
 /// PostgreSQL commits the batch's INSERTs as one statement instead of
@@ -763,13 +873,18 @@ struct AuditInserts {
 
 /// `None` for a batch with no records.
 fn audit_inserts(batch: &[Command]) -> Option<AuditInserts> {
+    audit_inserts_for(batch.iter().map(|command| &command.record))
+}
+
+fn audit_inserts_for<'a>(
+    records: impl IntoIterator<Item = &'a ReadAuditRecord>,
+) -> Option<AuditInserts> {
     // Collapse repeated invocations (identical concurrent reads hash to the
     // same id) to their first occurrence so every downstream VALUES list is
     // duplicate-free at the invocation level.
     let mut seen_invocations = HashSet::new();
-    let mut records: Vec<&ReadAuditRecord> = batch
-        .iter()
-        .map(|command| &command.record)
+    let mut records: Vec<&ReadAuditRecord> = records
+        .into_iter()
         .filter(|record| seen_invocations.insert(record.id))
         .collect();
     records.sort_unstable_by_key(|record| record.id);
@@ -903,6 +1018,7 @@ mod tests {
             serialization: format!("serialized-{index}").into_bytes(),
             serialization_format: 0,
             abilities: Vec::new(),
+            replay: None,
         }
     }
 
@@ -1083,6 +1199,7 @@ mod tests {
                 resource(&format!("tinycloud:did:key:read-audit:files/kv/{seed}")),
                 ability("tinycloud.kv/get"),
             )],
+            replay: None,
         }
     }
 
@@ -1170,7 +1287,7 @@ mod tests {
         for encrypted in [false, true] {
             let conn = database("sqlite::memory:".to_string(), 1).await;
             let encryption = encrypted.then(|| ColumnEncryption::new([0x42; 32]));
-            let record = ReadAuditRecord::from_invocation(&invocation, encryption.as_ref());
+            let record = ReadAuditRecord::from_invocation(&invocation, encryption.as_ref(), None);
             persist_batch_boxed(&conn, &[command(record)])
                 .await
                 .unwrap();
@@ -1241,7 +1358,7 @@ mod tests {
         Box::pin(async move {
             let pool = RecoveringConnection::new(conn.clone())
                 .with_retry_window(std::time::Duration::from_secs(10));
-            persist_batch(&pool, batch).await
+            persist_batch(&pool, batch).await.map(|_| ())
         })
     }
 
@@ -2688,6 +2805,7 @@ mod tests {
             serialization: record.serialization.clone(),
             serialization_format: record.serialization_format,
             abilities: record.abilities.clone(),
+            replay: None,
         };
 
         let pipeline = ReadAuditPipeline::start(conn.clone(), None, 1);
@@ -2793,7 +2911,7 @@ mod tests {
         let id = read.content_hash();
         persist_in_transaction(
             conn,
-            &[command(ReadAuditRecord::from_invocation(read, None))],
+            &[command(ReadAuditRecord::from_invocation(read, None, None))],
         )
         .await
         .unwrap();
@@ -3016,5 +3134,64 @@ mod tests {
             "only the reserved-pool read committed"
         );
         held.rollback().await.unwrap();
+    }
+
+    /// R3: a read's replay row is spent in its audit transaction. The first
+    /// command of a key spends it; a later one in the batch, or one whose key
+    /// is already spent, is a replay and records nothing; a read without a
+    /// replay row is recorded as before.
+    #[tokio::test]
+    async fn replay_rows_are_spent_with_the_batch_and_replays_record_nothing() {
+        let conn = database("sqlite::memory:".to_string(), 1).await;
+        let expires_at = OffsetDateTime::now_utc() + time::Duration::minutes(5);
+        let key = |seed: &str| invocation_replay::Model {
+            content_hash: crate::hash::hash(seed.as_bytes()),
+            expires_at,
+        };
+        invocation_replay::Entity::insert(invocation_replay::ActiveModel::from(key("spent")))
+            .exec(&conn)
+            .await
+            .unwrap();
+        let with_replay = |seed: &str, replay: &str| ReadAuditRecord {
+            replay: Some(key(replay)),
+            ..rich_record(seed, "did:key:replay")
+        };
+        let batch = vec![
+            command(with_replay("first", "fresh")),
+            command(with_replay("again", "fresh")),
+            command(with_replay("replayed", "spent")),
+            command(rich_record("plain", "did:key:replay")),
+        ];
+        let recording = RecoveringConnection::new(conn.clone());
+        assert_eq!(
+            persist_batch(&recording, &batch).await.unwrap(),
+            vec![true, false, false, true]
+        );
+        let recorded: HashSet<Hash> = invocation::Entity::find()
+            .all(&conn)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|row| row.id)
+            .collect();
+        assert_eq!(
+            recorded,
+            HashSet::from([crate::hash::hash(b"first"), crate::hash::hash(b"plain")])
+        );
+        assert_eq!(
+            invocation_replay::Entity::find()
+                .count(&conn)
+                .await
+                .unwrap(),
+            2
+        );
+
+        // Through the pipeline: the answer reaches the waiter.
+        let pipeline = ReadAuditPipeline::start(conn.clone(), None, 1);
+        assert_eq!(
+            pipeline.submit(with_replay("late", "fresh")).await,
+            Ok(false)
+        );
+        assert_eq!(pipeline.submit(with_replay("new", "newer")).await, Ok(true));
     }
 }
