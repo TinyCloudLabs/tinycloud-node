@@ -63,7 +63,7 @@ The `deploy-phala` job in `docker.yml` refuses to deploy, and fails after a
 deploy, unless the `tinycloud-node` CVM reports one of:
 
 - the production image: `.os.is_dev == false` with the name and hash pinned in
-  `PHALA_OS_IMAGE` / `PHALA_OS_IMAGE_HASH` (`dstack-0.5.15`); or
+  `PHALA_OS_IMAGE` / `PHALA_OS_IMAGE_HASH` (`dstack-0.6.6`); or
 - a dev image whose `.os.os_image_hash` is listed in
   `scripts/ci/phala-dev-os-allowlist.txt` (`dstack-dev-0.5.12`, and
   `dstack-dev-0.5.15`, which the node CVM runs since the TC-3554 KMS move), and
@@ -78,15 +78,73 @@ The CVM is read through `scripts/ci/phala-cvm-json.sh` (tested by
 `scripts/ci/test-phala-cvm-json.sh`), which retries an empty or non-JSON Phala
 read up to 4 times. The check after the deploy runs last, after the quota
 restore, so a failed read there fails the run without skipping the restore.
-CI never changes the OS. If the check fails, set it by hand, then re-run:
+A normal deploy never changes the OS. If the check fails, set it by hand, then
+re-run:
 
 ```sh
 phala cvms get tinycloud-node --json | jq .os
-phala api -X PATCH /cvms/<id>/os-image -F os_image_name=dstack-0.5.15
+phala api -X PATCH /cvms/tinycloud-node/os-image -F os_image_name=dstack-0.6.6
 ```
 
 The deploy does not pass `--image`/`--no-dev-os` (they are ignored for an
-existing CVM anyway); the PATCH is what changes the OS.
+existing CVM anyway); the PATCH is what changes the OS. Phala moves an OS
+forward only: a CVM on dstack 0.6 cannot go back to 0.5.
+
+### Pre-launch script
+
+Every deploy passes `--pre-launch-script scripts/ci/phala-prelaunch.sh`. The
+file is Phala's official pre-launch script v0.0.22, byte for byte, from
+`Dstack-TEE/dstack-examples` (`phala-cloud-prelaunch-script/prelaunch.sh`). It
+works on dstack 0.5 and 0.6 (0.6 runs it in strict mode on a read-only root
+filesystem) and keeps installing `DSTACK_AUTHORIZED_KEYS`. The `version-guard`
+job fails unless its sha256 equals `PHALA_PRELAUNCH_SHA256`
+(`c452d7122315255914858880fa3d7931f965f57d04631ead4b7164736bcd0765`). To update
+it, copy the new official file unchanged and update the hash in the same PR.
+A new script changes the app's compose hash; the deploy records the new hash.
+
+### Moving the node to dstack 0.6.6 (TC-962)
+
+The node runs `dstack-dev-0.5.15` until this one-time move. dstack 0.6 has no
+dev image, so it moves to the production image `dstack-0.6.6`. It runs through
+the normal deploy, dispatched with `deploy_phala` and `switch_os_image` on:
+
+1. The check before the deploy also requires the CVM to be on exactly
+   `PHALA_OS_SWITCH_FROM` / `PHALA_OS_SWITCH_FROM_HASH` (then it moves) or on
+   `PHALA_OS_IMAGE` already (nothing to move). Anything else fails before any
+   change. A rollback dispatch cannot move the OS.
+2. The deploy runs as usual and installs the pre-launch script while the CVM
+   is still on 0.5.
+3. "Move the CVM to the pinned OS image" sends the PATCH above and waits up to
+   about 20 minutes until Phala reports `dstack-0.6.6`, its pinned hash and a
+   running CVM. It fails on timeout.
+4. The usual version, ingress, identity and OS checks then run on the new OS.
+
+Order and backups:
+
+- Run it last, after every other server is on 0.6.6 and after TC-963 has
+  landed and deployed.
+- Back up first, the same day:
+  - Postgres: take a named full database backup (a PlanetScale backup or
+    branch), as in `docs/kv-sync.md`.
+  - `deletions.jsonl` has no other copy. While the node still runs the dev
+    image (SSH works), copy it off and check the line count matches:
+
+    ```sh
+    phala ssh tinycloud-node -- \
+      'docker exec $(docker ps -qf label=com.docker.compose.service=tinycloud) cat /var/lib/tinycloud/ledger/deletions.jsonl' \
+      > deletions-$(date +%F).jsonl
+    wc -l deletions-$(date +%F).jsonl
+    ```
+
+  - The blocks bucket and the purge ledger bucket are not touched by the move.
+    The CVM's data disk carries over; the backups cover the case where it
+    does not.
+- Production `dstack-0.6.6` has no guest SSH server, so `phala ssh` and the
+  `ssh-gateway` relay stop working after the move. Restoring SSH needs a Phala
+  dev-box container in the compose (a separate, reviewed change).
+
+After the node runs `dstack-0.6.6`, remove `PHALA_OS_SWITCH_FROM`,
+`PHALA_OS_SWITCH_FROM_HASH` and the `dstack-dev-0.5.15` allowlist entry.
 
 Other post-deploy reads (the `/info` identity-root check and the compose-file GET)
 go through `scripts/ci/retry-read.sh`, which reruns a read that exits non-zero once

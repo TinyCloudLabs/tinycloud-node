@@ -48,6 +48,11 @@ on:
         required: false
         type: boolean
         default: false
+      switch_os_image:
+        description: 'TC-962, one way: after the deploy, move the CVM from PHALA_OS_SWITCH_FROM to PHALA_OS_IMAGE. Take the backups in docs/releasing.md first.'
+        required: false
+        type: boolean
+        default: false
       authorize_quota_values:
         description: 'Fresh authorization of the reviewed quota values/authority for this deployment; required on every deploy_phala path.'
         required: false
@@ -114,11 +119,20 @@ on:
 env:
   REGISTRY: ghcr.io
   IMAGE_NAME: tinycloudlabs/tinycloud-node
-  # Production dstack OS the tinycloud-node CVM must run (the Phala KMS only releases app keys to this image).
-  # TC-3554: Phala's KMS move put its CVMs on dstack 0.5.15 (prod and dev classes); 0.5.12 would be a downgrade.
-  # Hash from Phala /os-images (name dstack-0.5.15). The node CVM itself runs dstack-dev-0.5.15 (allowlist).
-  PHALA_OS_IMAGE: dstack-0.5.15
-  PHALA_OS_IMAGE_HASH: 4597735f1a38ad8ec9f781356b88737fc052062deb7c9aaa4be89bf1b35643ca
+  # Production dstack OS the tinycloud-node CVM must run. Phala moves a CVM forward only: once on dstack 0.6.x it
+  # can't return to 0.5.x, so never pin an older image here. TC-962: dstack 0.6 has no separate dev image, so the
+  # node moves from dstack-dev-0.5.15 to this production image. Hash from dstack's mkosi-os-v0.6.6 release notes.
+  PHALA_OS_IMAGE: dstack-0.6.6
+  PHALA_OS_IMAGE_HASH: 5aa762ee7cddc62174c13e1081d56f7ab2a9aebc513973a1d63b3775fda250ec
+  # TC-962: the one image a deploy dispatched with switch_os_image may move the CVM from, onto PHALA_OS_IMAGE.
+  # This is the dev image the node runs today (scripts/ci/phala-dev-os-allowlist.txt). Remove both lines, and that
+  # allowlist entry, once the node runs dstack-0.6.6.
+  PHALA_OS_SWITCH_FROM: dstack-dev-0.5.15
+  PHALA_OS_SWITCH_FROM_HASH: 432b8a1e82ec8a90b3d30bb201e5d20a8bc5c05b69f1d8ba13687232dda5aebd
+  # scripts/ci/phala-prelaunch.sh is Phala's official pre-launch script v0.0.22, byte for byte, from
+  # Dstack-TEE/dstack-examples phala-cloud-prelaunch-script/prelaunch.sh. It is safe on dstack 0.6 (strict mode,
+  # read-only root filesystem) and on 0.5. CI refuses any other content.
+  PHALA_PRELAUNCH_SHA256: c452d7122315255914858880fa3d7931f965f57d04631ead4b7164736bcd0765
 
 jobs:
   rollback-audit:
@@ -167,6 +181,8 @@ jobs:
         run: python3 scripts/ci/test-cloudflared-connector.py
       - name: Test the Phala OS image guard
         run: bash scripts/ci/test-phala-os-guard.sh
+      - name: Check the vendored Phala pre-launch script
+        run: echo "${PHALA_PRELAUNCH_SHA256}  scripts/ci/phala-prelaunch.sh" | sha256sum --check --strict
       - name: Test the Phala CVM read retry
         run: bash scripts/ci/test-phala-cvm-json.sh
 
@@ -667,10 +683,16 @@ jobs:
 
       # Fail closed before any production change unless the CVM runs the pinned production OS, or the one pinned dev OS
       # in scripts/ci/phala-dev-os-allowlist.txt after a fresh integrity check (scripts/ci/phala-os-guard.sh).
-      # To fix it, set the OS by hand: `phala api -X PATCH /cvms/<id>/os-image -F os_image_name=dstack-0.5.15`.
+      # To fix it, set the OS by hand: `phala api -X PATCH /cvms/<id>/os-image -F os_image_name=dstack-0.6.6`.
+      # TC-962: with switch_os_image, the CVM must also be on exactly PHALA_OS_SWITCH_FROM (it then moves after the
+      # deploy) or already on PHALA_OS_IMAGE (nothing to move). A rollback never moves the OS.
       - name: Require a permitted OS image on the CVM
+        id: os_before
         env:
           PHALA_CLOUD_API_KEY: ${{ secrets.PHALA_CLOUD_API_KEY }}
+          SWITCH_OS_IMAGE: ${{ inputs.switch_os_image }}
+          ROLLBACK_PRE_N0: ${{ inputs.rollback_pre_n0 }}
+          ROLLBACK_RELEASE: ${{ inputs.rollback_release }}
         run: |
           set -euo pipefail
           if ! cvm="$(bash scripts/ci/phala-cvm-json.sh tinycloud-node)"; then
@@ -678,6 +700,23 @@ jobs:
             exit 1
           fi
           bash scripts/ci/phala-os-guard.sh <<<"${cvm}"
+          if [ "${SWITCH_OS_IMAGE}" != "true" ]; then
+            exit 0
+          fi
+          if [ "${ROLLBACK_PRE_N0}" = "true" ] || [ "${ROLLBACK_RELEASE}" = "true" ]; then
+            echo "::error::switch_os_image cannot be combined with a rollback; deploy forward first."
+            exit 1
+          fi
+          on() { jq -e --arg name "$1" --arg hash "$2" '.os.name == $name and .os.os_image_hash == $hash' >/dev/null <<<"${cvm}"; }
+          if on "${PHALA_OS_IMAGE}" "${PHALA_OS_IMAGE_HASH}"; then
+            echo "::notice::tinycloud-node already runs ${PHALA_OS_IMAGE}; there is no OS image to move."
+          elif [ -n "${PHALA_OS_SWITCH_FROM:-}" ] && on "${PHALA_OS_SWITCH_FROM}" "${PHALA_OS_SWITCH_FROM_HASH}"; then
+            echo "switch=true" >> "$GITHUB_OUTPUT"
+            echo "tinycloud-node will move from ${PHALA_OS_SWITCH_FROM} to ${PHALA_OS_IMAGE} after the deploy."
+          else
+            echo "::error::switch_os_image needs the CVM on ${PHALA_OS_SWITCH_FROM:-<unset>} or ${PHALA_OS_IMAGE}. Found: $(jq -c .os <<<"${cvm}")"
+            exit 1
+          fi
 
       - name: Guard production ancestry
         env:
@@ -1039,6 +1078,7 @@ jobs:
       # docker-compose_git.bb PV). Its schema refuses e.g. long-form `devices`
       # ("services.key-recovery.devices.0 must be a string"), which stopped the witness boot.
       # Validate the exact spliced compose sent to Phala with that version, before any CVM change.
+      # TC-962: keep this older, stricter version until the node runs dstack-0.6.6, then re-read the guest's version.
       # `config -q` needs no Docker daemon. Required `${NAME:?}` inputs get placeholders here; the
       # sealed values are checked by the existing validation in the deploy step.
       - name: Validate the compose with the guest's docker compose version
@@ -1352,7 +1392,9 @@ jobs:
             # SSH public keys authorized on the CVM (checked into the repo,
             # see dstack-authorized-keys). The Phala Cloud pre-launch script
             # writes DSTACK_AUTHORIZED_KEYS to /home/root/.ssh/authorized_keys
-            # at boot, enabling `phala ssh tinycloud-node`.
+            # at boot, enabling `phala ssh tinycloud-node`. Production dstack
+            # 0.6 images have no guest SSH server (TC-962), so after the OS
+            # move SSH needs a Phala dev-box container instead.
             printf 'DSTACK_AUTHORIZED_KEYS=%s\n' "$(cat dstack-authorized-keys)"
           } > .phala-prod.env
 
@@ -1371,10 +1413,13 @@ jobs:
           # The CLI/SDK can include request details in errors. Never forward
           # those responses into Actions logs, even when deployment fails.
           # A failing CLI/update can still have restarted the CVM.
-          # No --image/--no-dev-os: the CVM keeps its OS class (TC-3554: it runs
-          # dstack-dev-0.5.15); the guards before and after check the OS.
+          # No --image/--no-dev-os: they are ignored for an existing CVM; the guards before and after
+          # check the OS, and "Move the CVM to the pinned OS image" changes it (TC-962).
+          # --pre-launch-script: Phala's official script, pinned by PHALA_PRELAUNCH_SHA256. It is
+          # installed here, while the CVM still runs its current OS, so the first boot on dstack 0.6
+          # already runs a script that works there (read-only root filesystem, strict mode).
           echo "cvm_mutation_attempted=true" >> "$GITHUB_OUTPUT"
-          if ! phala deploy --cvm-id tinycloud-node -c docker-compose.dstack-postgres.yaml -e .phala-prod.env --no-public-logs --no-public-sysinfo --wait >/dev/null 2>&1; then
+          if ! phala deploy --cvm-id tinycloud-node -c docker-compose.dstack-postgres.yaml -e .phala-prod.env --pre-launch-script scripts/ci/phala-prelaunch.sh --no-public-logs --no-public-sysinfo --wait >/dev/null 2>&1; then
             echo "::error::Phala deployment failed; inspect the private control plane"
             exit 1
           fi
@@ -1385,6 +1430,35 @@ jobs:
       - name: Remove sealed deployment environment
         if: always()
         run: rm -f .phala-prod.env
+
+      # TC-962: one way. Runs only after a successful deploy installed the 0.6-safe pre-launch script, and before the
+      # version, ingress and identity checks below, so they check the node on its new OS. Phala shuts the CVM down,
+      # swaps the image and restarts it; this waits until Phala reports the pinned image and a running CVM.
+      - name: Move the CVM to the pinned OS image
+        if: ${{ steps.deploy.outcome == 'success' && steps.os_before.outputs.switch == 'true' }}
+        env:
+          PHALA_CLOUD_API_KEY: ${{ secrets.PHALA_CLOUD_API_KEY }}
+        run: |
+          set -euo pipefail
+          # The API takes the CVM name in the path (as the Phala SDK's updateOsImage does).
+          # Never forward the response: CLI errors can carry request details.
+          if ! phala api -X PATCH "/cvms/tinycloud-node/os-image" -F "os_image_name=${PHALA_OS_IMAGE}" >/dev/null 2>&1; then
+            echo "::error::Phala refused the OS image move to ${PHALA_OS_IMAGE}; the CVM may still be on its old OS. Inspect the private control plane."
+            exit 1
+          fi
+          # Bounded wait: 40 reads, 30 s apart (about 20 minutes).
+          for attempt in $(seq 1 40); do
+            sleep 30
+            if cvm="$(PHALA_READ_ATTEMPTS=2 bash scripts/ci/phala-cvm-json.sh tinycloud-node 2>/dev/null)" \
+              && jq -e --arg name "${PHALA_OS_IMAGE}" --arg hash "${PHALA_OS_IMAGE_HASH}" \
+                '.os.name == $name and .os.os_image_hash == $hash and .status == "running"' >/dev/null <<<"${cvm}"; then
+              echo "tinycloud-node runs ${PHALA_OS_IMAGE} (read ${attempt})."
+              exit 0
+            fi
+            echo "read ${attempt}/40: not yet on ${PHALA_OS_IMAGE} and running"
+          done
+          echo "::error::tinycloud-node did not report ${PHALA_OS_IMAGE} and running within about 20 minutes."
+          exit 1
 
       # TC-312: prove the deploy actually converged. The image tag matching the
       # crate version is enforced at build time by version-guard, but nothing
