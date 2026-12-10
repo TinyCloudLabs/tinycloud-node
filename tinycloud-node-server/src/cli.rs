@@ -201,17 +201,17 @@ enum LinkCommand {
     /// Claim `<name>.local.tinycloud.link` and provision a real TLS cert.
     Enable(LinkEnableArgs),
     /// Delete the claim and remove local link state.
-    Disable(JsonArgs),
+    Disable(ConfigJsonArgs),
     /// Show the current link state.
-    Status(JsonArgs),
+    Status(ConfigJsonArgs),
     /// Renew the cert (and re-claim on IP change).
-    Renew(JsonArgs),
+    Renew(ConfigJsonArgs),
 }
 
 #[derive(Debug, Args, Default)]
 struct LinkEnableArgs {
-    /// The name label to claim under `local.tinycloud.link`.
-    name: String,
+    /// Name label to claim under `local.tinycloud.link` (defaults to a generated `tc-<12 base32>` label).
+    name: Option<String>,
 
     /// Override the link service base URL (default: https://api.tinycloud.link).
     #[arg(long = "service-url")]
@@ -220,6 +220,10 @@ struct LinkEnableArgs {
     /// Bind address for the LAN TLS listener (default: 0.0.0.0:8443).
     #[arg(long)]
     bind: Option<String>,
+
+    /// Base config file to load (defaults to the installed node service config).
+    #[arg(long)]
+    config: Option<PathBuf>,
 
     #[command(flatten)]
     json: JsonArgs,
@@ -237,9 +241,9 @@ enum TunnelCommand {
     /// enable`.
     Enable(TunnelEnableCliArgs),
     /// Disable the tunnel (the `link` name claim itself is untouched).
-    Disable(JsonArgs),
+    Disable(ConfigJsonArgs),
     /// Show the current tunnel state.
-    Status(JsonArgs),
+    Status(ConfigJsonArgs),
 }
 
 #[derive(Debug, Args, Default)]
@@ -248,6 +252,20 @@ struct TunnelEnableCliArgs {
     /// `--service-url`, usually https://api.tinycloud.link).
     #[arg(long = "service-url")]
     service_url: Option<String>,
+
+    /// Base config file to load (defaults to the installed node service config).
+    #[arg(long)]
+    config: Option<PathBuf>,
+
+    #[command(flatten)]
+    json: JsonArgs,
+}
+
+#[derive(Debug, Args, Default)]
+struct ConfigJsonArgs {
+    /// Base config file to load (defaults to the installed node service config).
+    #[arg(long)]
+    config: Option<PathBuf>,
 
     #[command(flatten)]
     json: JsonArgs,
@@ -339,24 +357,27 @@ fn run_node(args: NodeArgs) -> Result<()> {
 fn run_link(command: LinkCommand) -> Result<()> {
     match command {
         LinkCommand::Enable(args) => {
-            let report = service::node_link_enable(EnableArgs {
-                name: args.name,
-                service_url: args.service_url,
-                bind: args.bind,
-            })?;
+            let report = service::node_link_enable(
+                EnableArgs {
+                    name: args.name,
+                    service_url: args.service_url,
+                    bind: args.bind,
+                },
+                args.config.as_deref(),
+            )?;
             emit_link_status(&report, args.json.json)
         }
         LinkCommand::Disable(args) => {
-            let report = service::node_link_disable()?;
-            emit_link_status(&report, args.json)
+            let report = service::node_link_disable(args.config.as_deref())?;
+            emit_link_status(&report, args.json.json)
         }
         LinkCommand::Status(args) => {
-            let report = service::node_link_status()?;
-            emit_link_status(&report, args.json)
+            let report = service::node_link_status(args.config.as_deref())?;
+            emit_link_status(&report, args.json.json)
         }
         LinkCommand::Renew(args) => {
-            let report = service::node_link_renew()?;
-            emit_link_status(&report, args.json)
+            let report = service::node_link_renew(args.config.as_deref())?;
+            emit_link_status(&report, args.json.json)
         }
     }
 }
@@ -372,18 +393,21 @@ fn emit_link_status(report: &LinkStatusReport, json: bool) -> Result<()> {
 fn run_tunnel(command: TunnelCommand) -> Result<()> {
     match command {
         TunnelCommand::Enable(args) => {
-            let report = service::node_tunnel_enable(TunnelEnableArgs {
-                service_url: args.service_url,
-            })?;
+            let report = service::node_tunnel_enable(
+                TunnelEnableArgs {
+                    service_url: args.service_url,
+                },
+                args.config.as_deref(),
+            )?;
             emit_tunnel_status(&report, args.json.json)
         }
         TunnelCommand::Disable(args) => {
-            let report = service::node_tunnel_disable()?;
-            emit_tunnel_status(&report, args.json)
+            let report = service::node_tunnel_disable(args.config.as_deref())?;
+            emit_tunnel_status(&report, args.json.json)
         }
         TunnelCommand::Status(args) => {
-            let report = service::node_tunnel_status()?;
-            emit_tunnel_status(&report, args.json)
+            let report = service::node_tunnel_status(args.config.as_deref())?;
+            emit_tunnel_status(&report, args.json.json)
         }
     }
 }

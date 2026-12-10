@@ -178,10 +178,70 @@ fn installed_or_current_paths() -> Result<ProfilePaths> {
 }
 
 fn effective_config(paths: &ProfilePaths) -> Result<Config> {
-    let figment = runtime::serve_config_figment(&paths.config_path)?;
+    config_from_path(&paths.config_path)
+}
+
+fn config_from_path(path: &Path) -> Result<Config> {
+    let figment = runtime::serve_config_figment(path)?;
     let mut config = figment.extract::<Config>()?;
     config.storage.resolve();
     Ok(config)
+}
+
+fn resolve_explicit_config_path(config_override: Option<&Path>) -> Option<PathBuf> {
+    if let Some(path) = config_override {
+        return Some(path.to_path_buf());
+    }
+    std::env::var_os("TINYCLOUD_CONFIG_FILE")
+        .filter(|val| !val.is_empty())
+        .map(PathBuf::from)
+}
+
+fn resolve_config_for_cli(config_override: Option<&Path>) -> Result<(Config, bool)> {
+    if let Some(path) = resolve_explicit_config_path(config_override) {
+        if !path.exists() {
+            bail!("config file does not exist at {}", path.display());
+        }
+        return Ok((config_from_path(&path)?, true));
+    }
+    let paths = installed_or_current_paths()?;
+    Ok((effective_config(&paths)?, false))
+}
+
+fn pid_is_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) {
+            if let Some(rparen) = stat.rfind(')') {
+                if let Some(state) = stat[rparen + 1..].trim_start().chars().next() {
+                    if state == 'Z' || state == 'X' {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+    #[cfg(unix)]
+    {
+        let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
+        rc == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+        true
+    }
+}
+
+fn runtime_control_process_is_alive(data_root: &Path) -> bool {
+    let control_path = data_root.join("runtime").join("control.json");
+    let Ok(control) = read_control_manifest(&control_path) else {
+        return false;
+    };
+    control.pid.is_some_and(pid_is_alive)
 }
 
 fn identity_source_warnings(paths: &ProfilePaths, control_config: Option<&Value>) -> Vec<String> {
@@ -313,61 +373,87 @@ pub fn node_key_backup(passphrase: &[u8], output: Option<PathBuf>) -> Result<Bac
     )
 }
 
-/// Enable link for this installed node — claim the name, request a cert, and
-/// persist state. Signs canonical service payloads with the node's Ed25519
-/// identity (same trust boundary as `node_key_backup`).
+/// Enable link for this installed or `--config`-targeted node — claim the
+/// name, request a cert, and persist state. Signs canonical service payloads
+/// with the node's Ed25519 identity (same trust boundary as `node_key_backup`).
 pub fn node_link_enable(
     args: crate::link::commands::EnableArgs,
+    config_path: Option<&Path>,
 ) -> Result<crate::link::commands::LinkStatusReport> {
-    let paths = installed_or_current_paths()?;
-    let config = effective_config(&paths)?;
+    let (config, _) = resolve_config_for_cli(config_path)?;
     crate::link::commands::enable(&config.storage.datadir, Some(&config.keys), args)
 }
 
-pub fn node_link_disable() -> Result<crate::link::commands::LinkStatusReport> {
-    let paths = installed_or_current_paths()?;
-    let config = effective_config(&paths)?;
+pub fn node_link_disable(
+    config_path: Option<&Path>,
+) -> Result<crate::link::commands::LinkStatusReport> {
+    let (config, _) = resolve_config_for_cli(config_path)?;
     crate::link::commands::disable(&config.storage.datadir, Some(&config.keys))
 }
 
-pub fn node_link_status() -> Result<crate::link::commands::LinkStatusReport> {
-    let paths = installed_or_current_paths()?;
-    let config = effective_config(&paths)?;
-    crate::link::commands::status(&config.storage.datadir)
+pub fn node_link_status(
+    config_path: Option<&Path>,
+) -> Result<crate::link::commands::LinkStatusReport> {
+    let (config, is_explicit) = resolve_config_for_cli(config_path)?;
+    let mut report = crate::link::commands::status(&config.storage.datadir)?;
+    if report.enabled {
+        let alive = if is_explicit {
+            runtime_control_process_is_alive(&config.storage.datadir)
+        } else {
+            installed_service_process_is_alive()?
+        };
+        if alive {
+            let link_paths = crate::link::state::LinkPaths::from_data_root(&config.storage.datadir);
+            if let Ok(Some(listener_state)) = crate::link::state::read_listener_state(&link_paths) {
+                if listener_state.bound {
+                    report.link_listener = crate::link::commands::LinkListenerState::Running;
+                }
+            }
+        }
+    }
+    Ok(report)
 }
 
-pub fn node_link_renew() -> Result<crate::link::commands::LinkStatusReport> {
-    let paths = installed_or_current_paths()?;
-    let config = effective_config(&paths)?;
+pub fn node_link_renew(
+    config_path: Option<&Path>,
+) -> Result<crate::link::commands::LinkStatusReport> {
+    let (config, _) = resolve_config_for_cli(config_path)?;
     crate::link::commands::renew(&config.storage.datadir, Some(&config.keys))
 }
 
-/// Enable the tunnel for this installed node. Requires an existing `link
-/// enable`d name claim — see `tunnel::commands::enable`.
+/// Enable the tunnel for this installed or `--config`-targeted node. Requires
+/// an existing `link enable`d name claim — see `tunnel::commands::enable`.
 pub fn node_tunnel_enable(
     args: crate::tunnel::commands::TunnelEnableArgs,
+    config_path: Option<&Path>,
 ) -> Result<crate::tunnel::commands::TunnelStatusReport> {
-    let paths = installed_or_current_paths()?;
-    let config = effective_config(&paths)?;
+    let (config, _) = resolve_config_for_cli(config_path)?;
     crate::tunnel::commands::enable(&config.storage.datadir, args)
 }
 
-pub fn node_tunnel_disable() -> Result<crate::tunnel::commands::TunnelStatusReport> {
-    let paths = installed_or_current_paths()?;
-    let config = effective_config(&paths)?;
+pub fn node_tunnel_disable(
+    config_path: Option<&Path>,
+) -> Result<crate::tunnel::commands::TunnelStatusReport> {
+    let (config, _) = resolve_config_for_cli(config_path)?;
     crate::tunnel::commands::disable(&config.storage.datadir)
 }
 
-pub fn node_tunnel_status() -> Result<crate::tunnel::commands::TunnelStatusReport> {
-    let paths = installed_or_current_paths()?;
-    let config = effective_config(&paths)?;
+pub fn node_tunnel_status(
+    config_path: Option<&Path>,
+) -> Result<crate::tunnel::commands::TunnelStatusReport> {
+    let (config, is_explicit) = resolve_config_for_cli(config_path)?;
     let mut report = crate::tunnel::commands::status(&config.storage.datadir)?;
     // Mirror the `tunnelConnected` pid-gate in `service_status_for_installed`
     // (see docs/specs/node-control-plane-v1.md §3.10): this standalone
     // invocation reads the same on-disk marker a possibly-dead `serve`
     // process last wrote, so an unclean exit must not be reported as
     // connected just because the marker predates the crash.
-    if report.connected && !installed_service_process_is_alive()? {
+    let alive = if is_explicit {
+        runtime_control_process_is_alive(&config.storage.datadir)
+    } else {
+        installed_service_process_is_alive()?
+    };
+    if report.connected && !alive {
         report.connected = false;
     }
     Ok(report)
@@ -2816,5 +2902,92 @@ disabled services = {
     fn systemd_enabled_at_login_parser_accepts_enabled_states() {
         assert!(systemd_enabled_at_login_from_stdout("enabled\n"));
         assert!(!systemd_enabled_at_login_from_stdout("disabled\n"));
+    }
+
+    #[::core::prelude::v1::test]
+    fn node_link_and_tunnel_status_support_explicit_config_and_runtime_pid() {
+        let _lock = env_lock();
+        let temp = tempdir().unwrap();
+        let config_path = temp.path().join("tinycloud.toml");
+        let data_dir = temp.path().join("data");
+        fs::create_dir_all(data_dir.join("runtime")).unwrap();
+        let _storage_legacy = EnvGuard::unset("TINYCLOUD_STORAGE_DATADIR");
+        let _storage_canonical = EnvGuard::unset("TINYCLOUD_STORAGE__DATADIR");
+        let _keys_env = clear_keys_env();
+        let _cfg_env = EnvGuard::unset("TINYCLOUD_CONFIG_FILE");
+
+        fs::write(
+            &config_path,
+            format!(
+                "[global]\nport = 18099\n\n[global.storage]\ndatadir = \"{}\"\n",
+                data_dir.display()
+            ),
+        )
+        .unwrap();
+
+        let link_paths = crate::link::state::LinkPaths::from_data_root(&data_dir);
+        let mut link_state = crate::link::state::LinkState::new(
+            "tc-abcd23456789".to_string(),
+            "https://api.tinycloud.link".to_string(),
+            Some("127.0.0.1:8443".to_string()),
+        );
+        link_state.tunnel_enabled = true;
+        crate::link::state::write_state(&link_paths, &link_state).unwrap();
+        crate::link::state::write_listener_state(
+            &link_paths,
+            &crate::link::state::ListenerState {
+                bound: true,
+                bind_addr: Some("127.0.0.1:8443".to_string()),
+                error: None,
+            },
+        )
+        .unwrap();
+        crate::link::state::write_tunnel_runtime_state(
+            &link_paths,
+            &crate::link::state::TunnelRuntimeState {
+                connected: true,
+                last_error: None,
+            },
+        )
+        .unwrap();
+
+        // Without runtime/control.json, connected must report false and listener Stopped.
+        let link_stopped = node_link_status(Some(&config_path)).unwrap();
+        assert_eq!(
+            link_stopped.link_listener,
+            crate::link::commands::LinkListenerState::Stopped
+        );
+        let tunnel_stopped = node_tunnel_status(Some(&config_path)).unwrap();
+        assert!(!tunnel_stopped.connected);
+
+        // With runtime/control.json pointing at a live PID (our own test process), both report active.
+        let control = ControlManifest {
+            contract_version: CONTROL_CONTRACT_VERSION.to_string(),
+            host: "127.0.0.1".to_string(),
+            port: 19999,
+            pid: Some(std::process::id()),
+            token_path: data_dir
+                .join("runtime")
+                .join("control.token")
+                .display()
+                .to_string(),
+        };
+        fs::write(
+            data_dir.join("runtime").join("control.json"),
+            serde_json::to_string(&control).unwrap(),
+        )
+        .unwrap();
+
+        let link_running = node_link_status(Some(&config_path)).unwrap();
+        assert_eq!(
+            link_running.link_listener,
+            crate::link::commands::LinkListenerState::Running
+        );
+        let tunnel_running = node_tunnel_status(Some(&config_path)).unwrap();
+        assert!(tunnel_running.connected);
+        assert_eq!(
+            tunnel_running.remote_url.as_deref(),
+            Some("https://tc-abcd23456789.tinycloud.link")
+        );
     }
 }

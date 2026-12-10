@@ -36,7 +36,7 @@ use crate::node_control::key_provider::{self, IdentityPurpose};
 /// Args for `link enable`.
 #[derive(Debug, Clone)]
 pub struct EnableArgs {
-    pub name: String,
+    pub name: Option<String>,
     pub service_url: Option<String>,
     pub bind: Option<String>,
 }
@@ -82,9 +82,18 @@ pub fn enable(
     let paths = LinkPaths::from_data_root(data_root);
     let _lock = StateLock::acquire(&paths)?;
 
+    let existing_state = state::read_state(&paths)?;
+    let raw_name = match args.name {
+        Some(name) => name,
+        None => existing_state
+            .as_ref()
+            .map(|s| s.name.clone())
+            .unwrap_or_else(crate::link::generate_name_label),
+    };
+
     // 0. Normalize the name the same way the service does before it's used
     // in anything we sign or embed in the CSR — see `normalize_name_label`.
-    let name = crate::link::normalize_name_label(&args.name).map_err(anyhow::Error::from)?;
+    let name = crate::link::normalize_name_label(&raw_name).map_err(anyhow::Error::from)?;
 
     // 1. Trust boundary: derive the node identity in-process.
     let identity_state =
@@ -105,7 +114,7 @@ pub fn enable(
     let service_url = args.service_url.unwrap_or_else(state::default_service_url);
     let bind = args.bind.unwrap_or_else(|| DEFAULT_BIND_ADDR.to_string());
 
-    let mut link_state = state::read_state(&paths)?
+    let mut link_state = existing_state
         .unwrap_or_else(|| LinkState::new(name.clone(), service_url.clone(), Some(bind.clone())));
     link_state.name = name.clone();
     link_state.service_url = service_url.clone();
