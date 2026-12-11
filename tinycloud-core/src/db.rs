@@ -2313,6 +2313,111 @@ pub async fn prune_expired_signed_kv_tickets<C: ConnectionTrait>(
     Ok(deleted)
 }
 
+const UNREFERENCED_PARENT_DELEGATION_FILTER: &str = "\
+NOT EXISTS (SELECT 1 FROM delegation d WHERE d.id = parent_delegation.child) \
+AND NOT EXISTS (SELECT 1 FROM revocation r WHERE r.id = parent_delegation.child) \
+AND NOT EXISTS (SELECT 1 FROM kv_write w WHERE w.invocation = parent_delegation.child) \
+AND NOT EXISTS (SELECT 1 FROM kv_delete kd WHERE kd.invocation_id = parent_delegation.child) \
+AND NOT EXISTS (SELECT 1 FROM kv_delete kd2 WHERE kd2.deleted_invocation_id = parent_delegation.child) \
+AND NOT EXISTS (SELECT 1 FROM current_kv ck WHERE ck.invocation = parent_delegation.child) \
+AND NOT EXISTS (SELECT 1 FROM event_order e WHERE e.event = parent_delegation.child) \
+AND NOT EXISTS (SELECT 1 FROM kv_erasure ke WHERE ke.delete_invocation = parent_delegation.child) \
+AND NOT EXISTS (SELECT 1 FROM kv_erasure_release kr WHERE kr.invocation = parent_delegation.child) \
+AND NOT EXISTS (SELECT 1 FROM space_purge_shared_residue sr WHERE sr.record_kind = 'invocation' AND sr.record_id = parent_delegation.child)";
+
+/// Delete `parent_delegation` edges whose `child` is not referenced by any
+/// delegation, revocation, KV write/delete (`invocation_id` or
+/// `deleted_invocation_id`), `current_kv`, `event_order`, `kv_erasure`,
+/// `kv_erasure_release`, or `space_purge_shared_residue` (`record_kind =
+/// 'invocation'`) row — i.e., unreferenced legacy read-invocation edges left
+/// behind before TC-3259 — in bounded batches under the shared TC-2871 purge
+/// guard (`space_purge_records::operation`).
+///
+/// Delegation, revocation, `current_kv`, `kv_write`/`kv_delete`,
+/// `event_order`, erasure, and purge-residue edges are NEVER deleted here
+/// because authorization, KV history, erasure tracking, and space-purge
+/// proof-closure traversal depend on them.
+pub async fn prune_invocation_parent_delegations<C: ConnectionTrait + TransactionTrait>(
+    conn: &C,
+    batch_rows: u64,
+    max_batches: u32,
+) -> Result<u64, DbErr> {
+    if batch_rows == 0 || max_batches == 0 {
+        return Ok(0);
+    }
+    let backend = conn.get_database_backend();
+    let mut deleted = 0u64;
+    for _ in 0..max_batches {
+        let tx = conn.begin().await?;
+        crate::space_purge_records::operation(&tx).await?;
+        let batch_deleted = if backend == DbBackend::Postgres {
+            let limit = i64::try_from(batch_rows).unwrap_or(i64::MAX);
+            tx.execute(Statement::from_sql_and_values(
+                DbBackend::Postgres,
+                format!(
+                    "WITH doomed AS (
+                        SELECT parent, child
+                        FROM parent_delegation
+                        WHERE {UNREFERENCED_PARENT_DELEGATION_FILTER}
+                        LIMIT $1
+                    )
+                    DELETE FROM parent_delegation p
+                    USING doomed
+                    WHERE p.parent = doomed.parent AND p.child = doomed.child"
+                ),
+                [limit.into()],
+            ))
+            .await?
+            .rows_affected()
+        } else {
+            let pairs: Vec<(Hash, Hash)> = parent_delegations::Entity::find()
+                .select_only()
+                .columns([
+                    parent_delegations::Column::Parent,
+                    parent_delegations::Column::Child,
+                ])
+                .filter(Expr::cust(UNREFERENCED_PARENT_DELEGATION_FILTER))
+                .limit(batch_rows)
+                .into_tuple::<(Hash, Hash)>()
+                .all(&tx)
+                .await?;
+            if pairs.is_empty() {
+                tx.commit().await?;
+                break;
+            }
+            let fetched = pairs.len() as u64;
+            let mut batch_count = 0u64;
+            for chunk in pairs.chunks(400) {
+                let mut condition = Condition::any();
+                for (parent, child) in chunk {
+                    condition = condition.add(
+                        Condition::all()
+                            .add(parent_delegations::Column::Parent.eq(*parent))
+                            .add(parent_delegations::Column::Child.eq(*child)),
+                    );
+                }
+                batch_count += parent_delegations::Entity::delete_many()
+                    .filter(condition)
+                    .exec(&tx)
+                    .await?
+                    .rows_affected;
+            }
+            tx.commit().await?;
+            deleted += batch_count;
+            if fetched < batch_rows {
+                break;
+            }
+            continue;
+        };
+        tx.commit().await?;
+        deleted += batch_deleted;
+        if batch_deleted < batch_rows {
+            break;
+        }
+    }
+    Ok(deleted)
+}
+
 impl<C, B, K> SpaceDatabase<C, B, K>
 where
     B: StoreSize,
@@ -16275,6 +16380,418 @@ mod test {
                 .is_empty(),
             "all aged delivered rows should be gone after a batched sweep"
         );
+    }
+
+    async fn insert_test_invocation<C: ConnectionTrait>(
+        conn: &C,
+        id: Hash,
+        actor_id: &str,
+        tag: u8,
+    ) {
+        invocation::ActiveModel {
+            id: Set(id),
+            invoker: Set(actor_id.to_string()),
+            issued_at: Set(OffsetDateTime::now_utc()),
+            facts: Set(None),
+            serialization: Set(vec![tag]),
+            serialization_format: Set(0),
+        }
+        .insert(conn)
+        .await
+        .unwrap();
+    }
+
+    async fn assert_prune_invocation_parent_delegations_behavior<
+        C: ConnectionTrait + TransactionTrait,
+    >(
+        conn: &C,
+    ) {
+        use crate::models::{current_kv, kv_delete, kv_write, space_purge_shared_residue};
+        use crate::relationships::{event_order, invoked_abilities};
+        use crate::types::{Ability, Resource};
+        use std::str::FromStr;
+
+        let backend = conn.get_database_backend();
+        let actor_id = "did:key:parent-prune-test".to_string();
+        actor::Entity::insert(actor::ActiveModel {
+            id: Set(actor_id.clone()),
+        })
+        .on_conflict(
+            sea_orm::sea_query::OnConflict::column(actor::Column::Id)
+                .do_nothing()
+                .to_owned(),
+        )
+        .exec(conn)
+        .await
+        .unwrap();
+
+        let sp = test_space_id("prune-parents");
+        let sp_str = sp.to_string();
+        space::ActiveModel {
+            id: Set(SpaceIdWrap(sp.clone())),
+        }
+        .insert(conn)
+        .await
+        .unwrap();
+
+        let epoch_id = crate::hash::hash(b"prune-parents-epoch");
+        epoch::ActiveModel {
+            seq: Set(1),
+            id: Set(epoch_id),
+            space: Set(SpaceIdWrap(sp.clone())),
+        }
+        .insert(conn)
+        .await
+        .unwrap();
+
+        let d_root = crate::hash::hash(b"prune-parents-root");
+        let d_child = crate::hash::hash(b"prune-parents-child");
+        for id in [d_root, d_child] {
+            delegation::ActiveModel {
+                id: Set(id),
+                delegator: Set(actor_id.clone()),
+                delegatee: Set(actor_id.clone()),
+                expiry: Set(None),
+                issued_at: Set(None),
+                not_before: Set(None),
+                facts: Set(None),
+                serialization: Set(id.as_ref().to_vec()),
+                serialization_format: Set(0),
+                first_seen_at: Default::default(),
+            }
+            .insert(conn)
+            .await
+            .unwrap();
+        }
+        let rev_id = crate::hash::hash(b"prune-parents-revocation");
+        revocation::ActiveModel {
+            id: Set(rev_id),
+            revoker: Set(actor_id.clone()),
+            revoked: Set(d_child),
+            serialization: Set(b"rev".to_vec()),
+            revoked_at: Set(Some(OffsetDateTime::now_utc())),
+        }
+        .insert(conn)
+        .await
+        .unwrap();
+
+        let inv_event_order = crate::hash::hash(b"prune-parents-inv-event-order");
+        let inv_kv_write = crate::hash::hash(b"prune-parents-inv-kv-write");
+        let inv_kv_delete = crate::hash::hash(b"prune-parents-inv-kv-delete");
+        let inv_kv_deleted_target = crate::hash::hash(b"prune-parents-inv-kv-deleted-target");
+        let inv_current_kv = crate::hash::hash(b"prune-parents-inv-current-kv");
+        let inv_kv_erasure = crate::hash::hash(b"prune-parents-inv-kv-erasure");
+        let inv_kv_erasure_release = crate::hash::hash(b"prune-parents-inv-kv-erasure-release");
+        let inv_residue = crate::hash::hash(b"prune-parents-inv-residue");
+
+        for (idx, inv_id) in [
+            inv_event_order,
+            inv_kv_write,
+            inv_kv_delete,
+            inv_kv_deleted_target,
+            inv_current_kv,
+            inv_kv_erasure,
+            inv_kv_erasure_release,
+            inv_residue,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            insert_test_invocation(conn, inv_id, &actor_id, idx as u8).await;
+        }
+
+        // event_order (e.event = parent_delegation.child)
+        event_order::ActiveModel {
+            seq: Set(1),
+            epoch: Set(epoch_id),
+            epoch_seq: Set(1),
+            event: Set(inv_event_order),
+            space: Set(SpaceIdWrap(sp.clone())),
+        }
+        .insert(conn)
+        .await
+        .unwrap();
+
+        // kv_write (w.invocation = parent_delegation.child)
+        kv_write::ActiveModel {
+            space: Set(SpaceIdWrap(sp.clone())),
+            key: Set("k-write".parse::<Path>().unwrap().into()),
+            invocation: Set(inv_kv_write),
+            seq: Set(1),
+            epoch: Set(epoch_id),
+            epoch_seq: Set(1),
+            value: Set(crate::hash::hash(b"val-write")),
+            generation: Set(0),
+            metadata: Set(Metadata(std::collections::BTreeMap::new())),
+            size: Set(None),
+        }
+        .insert(conn)
+        .await
+        .unwrap();
+
+        // kv_delete target write + kv_delete (invocation_id and deleted_invocation_id)
+        kv_write::ActiveModel {
+            space: Set(SpaceIdWrap(sp.clone())),
+            key: Set("k-deleted".parse::<Path>().unwrap().into()),
+            invocation: Set(inv_kv_deleted_target),
+            seq: Set(1),
+            epoch: Set(epoch_id),
+            epoch_seq: Set(1),
+            value: Set(crate::hash::hash(b"val-deleted")),
+            generation: Set(0),
+            metadata: Set(Metadata(std::collections::BTreeMap::new())),
+            size: Set(None),
+        }
+        .insert(conn)
+        .await
+        .unwrap();
+        kv_delete::ActiveModel {
+            invocation_id: Set(inv_kv_delete),
+            space: Set(SpaceIdWrap(sp.clone())),
+            key: Set("k-deleted".parse::<Path>().unwrap().into()),
+            deleted_invocation_id: Set(inv_kv_deleted_target),
+        }
+        .insert(conn)
+        .await
+        .unwrap();
+
+        // current_kv (ck.invocation = parent_delegation.child)
+        current_kv::ActiveModel {
+            space: Set(SpaceIdWrap(sp.clone())),
+            key: Set("k-current".parse::<Path>().unwrap().into()),
+            invocation: Set(inv_current_kv),
+            seq: Set(1),
+            epoch: Set(epoch_id),
+            epoch_seq: Set(1),
+            value: Set(crate::hash::hash(b"val-current")),
+            generation: Set(0),
+            metadata: Set(Metadata(std::collections::BTreeMap::new())),
+            size: Set(None),
+            deleted: Set(false),
+        }
+        .insert(conn)
+        .await
+        .unwrap();
+
+        // kv_erasure (ke.delete_invocation = parent_delegation.child)
+        let erasure_sql = if backend == DbBackend::Postgres {
+            "INSERT INTO kv_erasure (space,delete_invocation,key,key_hash,delete_seq,delete_epoch,delete_epoch_seq,tier,tier_source,tier_reason,deadline_at,due_at) \
+             VALUES ($1,$2,'k-erasure',$3,1,$4,1,'unknown','none','no_entry',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)"
+        } else {
+            "INSERT INTO kv_erasure (space,delete_invocation,key,key_hash,delete_seq,delete_epoch,delete_epoch_seq,tier,tier_source,tier_reason,deadline_at,due_at) \
+             VALUES (?,?,'k-erasure',?,1,?,1,'unknown','none','no_entry',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)"
+        };
+        conn.execute(Statement::from_sql_and_values(
+            backend,
+            erasure_sql,
+            [
+                sp_str.clone().into(),
+                inv_kv_erasure.into(),
+                vec![0u8; 32].into(),
+                epoch_id.into(),
+            ],
+        ))
+        .await
+        .unwrap();
+
+        // kv_erasure_release (kr.invocation = parent_delegation.child)
+        let release_sql = if backend == DbBackend::Postgres {
+            "INSERT INTO kv_erasure_release (space,invocation,key_hash,key,released_at) VALUES ($1,$2,$3,'k-release',CURRENT_TIMESTAMP)"
+        } else {
+            "INSERT INTO kv_erasure_release (space,invocation,key_hash,key,released_at) VALUES (?,?,?,'k-release',CURRENT_TIMESTAMP)"
+        };
+        conn.execute(Statement::from_sql_and_values(
+            backend,
+            release_sql,
+            [
+                sp_str.clone().into(),
+                inv_kv_erasure_release.into(),
+                vec![1u8; 32].into(),
+            ],
+        ))
+        .await
+        .unwrap();
+
+        // space_purge_shared_residue (r.record_kind = 'invocation' AND r.record_id = parent_delegation.child)
+        space_purge_shared_residue::ActiveModel {
+            purge_id: Set("purge-residue-test".to_string()),
+            record_kind: Set("invocation".to_string()),
+            record_id: Set(inv_residue),
+        }
+        .insert(conn)
+        .await
+        .unwrap();
+
+        // Seed all 10 protected edges (MUST be preserved).
+        let mut expected = vec![
+            (d_child, d_root),
+            (rev_id, d_root),
+            (inv_event_order, d_child),
+            (inv_kv_write, d_child),
+            (inv_kv_delete, d_child),
+            (inv_kv_deleted_target, d_child),
+            (inv_current_kv, d_child),
+            (inv_kv_erasure, d_child),
+            (inv_kv_erasure_release, d_child),
+            (inv_residue, d_child),
+        ];
+        for (child, parent) in &expected {
+            parent_delegations::ActiveModel {
+                child: Set(*child),
+                parent: Set(*parent),
+            }
+            .insert(conn)
+            .await
+            .unwrap();
+        }
+
+        // Seed 5 unreferenced legacy read-invocation parent edges (including
+        // invoked_abilities rows; all MUST be deleted in bounded batches).
+        let read_resource = Resource::from_str(&format!("{sp_str}/kv/notes")).unwrap();
+        let read_ability =
+            <Ability as TryFrom<String>>::try_from("tinycloud.kv/get".to_string()).unwrap();
+        for index in 0..5u8 {
+            let inv_id = crate::hash::hash(&[b"prune-parents-inv-".as_slice(), &[index]].concat());
+            insert_test_invocation(conn, inv_id, &actor_id, 100 + index).await;
+            invoked_abilities::ActiveModel {
+                invocation: Set(inv_id),
+                resource: Set(read_resource.clone()),
+                ability: Set(read_ability.clone()),
+            }
+            .insert(conn)
+            .await
+            .unwrap();
+            parent_delegations::ActiveModel {
+                child: Set(inv_id),
+                parent: Set(d_child),
+            }
+            .insert(conn)
+            .await
+            .unwrap();
+        }
+
+        // Zero batch_rows or zero max_batches are guarded no-ops.
+        assert_eq!(
+            prune_invocation_parent_delegations(conn, 0, 10)
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            prune_invocation_parent_delegations(conn, 2, 0)
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            parent_delegations::Entity::find()
+                .count(conn)
+                .await
+                .unwrap(),
+            15
+        );
+
+        // Bounded run: 2 batches of 2 deletes 4 unreferenced read edges, leaving 11.
+        assert_eq!(
+            prune_invocation_parent_delegations(conn, 2, 2)
+                .await
+                .unwrap(),
+            4
+        );
+        assert_eq!(
+            parent_delegations::Entity::find()
+                .count(conn)
+                .await
+                .unwrap(),
+            11
+        );
+
+        // Second sweep cleans the last unreferenced read edge and preserves all 10 protected edges.
+        assert_eq!(
+            prune_invocation_parent_delegations(conn, 2, 10)
+                .await
+                .unwrap(),
+            1
+        );
+        let mut remaining: Vec<(Hash, Hash)> = parent_delegations::Entity::find()
+            .all(conn)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|row| (row.child, row.parent))
+            .collect();
+        remaining.sort();
+        expected.sort();
+        assert_eq!(remaining, expected);
+
+        // Idempotent when only protected edges remain.
+        assert_eq!(
+            prune_invocation_parent_delegations(conn, 2, 10)
+                .await
+                .unwrap(),
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn retention_prune_invocation_parent_delegations_preserves_protected_edges() {
+        let sqlite = fresh_retention_db().await;
+        assert_prune_invocation_parent_delegations_behavior(&sqlite).await;
+
+        // Also verify kv_delete.deleted_invocation_id protection in isolation
+        // (without a companion kv_write row) via SQLite with FKs disabled.
+        let isolated = fresh_retention_db().await;
+        isolated
+            .execute_unprepared("PRAGMA foreign_keys = OFF")
+            .await
+            .unwrap();
+        let d_root = crate::hash::hash(b"isolated-root");
+        let inv_del = crate::hash::hash(b"isolated-kv-delete");
+        let inv_target = crate::hash::hash(b"isolated-kv-deleted-target");
+        let inv_read = crate::hash::hash(b"isolated-unreferenced-read");
+        crate::models::kv_delete::ActiveModel {
+            invocation_id: Set(inv_del),
+            space: Set(SpaceIdWrap(test_space_id("isolated-kv-delete"))),
+            key: Set("k".parse::<Path>().unwrap().into()),
+            deleted_invocation_id: Set(inv_target),
+        }
+        .insert(&isolated)
+        .await
+        .unwrap();
+        for child in [inv_del, inv_target, inv_read] {
+            parent_delegations::ActiveModel {
+                child: Set(child),
+                parent: Set(d_root),
+            }
+            .insert(&isolated)
+            .await
+            .unwrap();
+        }
+        assert_eq!(
+            prune_invocation_parent_delegations(&isolated, 10, 10)
+                .await
+                .unwrap(),
+            1
+        );
+        let mut remaining: Vec<Hash> = parent_delegations::Entity::find()
+            .all(&isolated)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|row| row.child)
+            .collect();
+        remaining.sort();
+        let mut expected = vec![inv_del, inv_target];
+        expected.sort();
+        assert_eq!(remaining, expected);
+
+        if let Some(pg) = crate::test_support::PostgresTestSchema::new(
+            "retention_prune_invocation_parent_delegations",
+        )
+        .await
+        {
+            assert_prune_invocation_parent_delegations_behavior(&pg.conn).await;
+        }
     }
 
     // ---------------------------------------------------------------------

@@ -1,8 +1,8 @@
 //! Database-side R1-R6 lifecycle proofs; HTTP authority/fence coverage belongs to the API suite.
 use sea_orm::{
     ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectOptions, ConnectionTrait, Database,
-    DatabaseConnection, DbBackend, EntityTrait, IntoActiveModel, QueryFilter, Statement,
-    TransactionTrait,
+    DatabaseConnection, DbBackend, EntityTrait, IntoActiveModel, PaginatorTrait, QueryFilter,
+    Statement, TransactionTrait,
 };
 use std::{collections::BTreeMap, time::Duration};
 use time::OffsetDateTime;
@@ -1392,6 +1392,151 @@ async fn postgres_due_sweep_skips_while_a_writer_holds_the_guard_then_runs() {
         .unwrap()
         .is_none());
     assert!(delegation::Entity::find_by_id(grant.id)
+        .one(&f.db)
+        .await
+        .unwrap()
+        .is_none());
+    f.dispose().await;
+}
+
+#[tokio::test]
+async fn postgres_parent_edge_prune_retains_cross_space_current_kv_proof_closure() {
+    let Some(f) = Fixture::new(true).await else {
+        return;
+    };
+    let d_root = f.stored("delegation", &scopes(&[A, B]), -60, &[]).await;
+    let d_child = f
+        .stored("delegation", &scopes(&[A, B]), -60, &[d_root.id])
+        .await;
+    let canonical_child = hash(b"canonical-child-for-current-kv");
+    models::delegation_cid_alias::ActiveModel {
+        id: Set(d_child.id),
+        canonical: Set(canonical_child),
+        encrypted: Set(true),
+    }
+    .insert(&f.db)
+    .await
+    .unwrap();
+
+    // Invocation `i` writes ONLY to live space `B` (not `A`), citing
+    // `canonical_child` so its stored `parent_delegation` edge resolves to
+    // `d_child.id` via `delegation_cid_alias`, and backs a `current_kv` row in `B`.
+    let i = f
+        .stored("invocation", &scopes(&[B]), -60, &[canonical_child])
+        .await;
+    models::current_kv::ActiveModel {
+        space: Set(tinycloud_core::types::SpaceIdWrap(B.parse().unwrap())),
+        key: Set(tinycloud_core::types::Path("key".parse().unwrap())),
+        invocation: Set(i.id),
+        seq: Set(1),
+        epoch: Set(hash(b"epoch-cross-space")),
+        epoch_seq: Set(1),
+        value: Set(hash(b"live-bytes-cross-space")),
+        size: Set(None),
+        generation: Set(0),
+        metadata: Set(tinycloud_core::types::Metadata(BTreeMap::new())),
+        deleted: Set(false),
+    }
+    .insert(&f.db)
+    .await
+    .unwrap();
+
+    // Unreferenced legacy read invocation `r` with a `parent_delegation` edge
+    // `r -> d_child` and no references in any protected table.
+    let r = f
+        .stored("invocation", &scopes(&[A]), -60, &[d_child.id])
+        .await;
+
+    assert_eq!(
+        tinycloud_core::db::prune_invocation_parent_delegations(&f.db, 100, 10)
+            .await
+            .unwrap(),
+        1,
+        "only the unreferenced legacy read edge should be pruned"
+    );
+    assert_eq!(
+        parent_delegations::Entity::find()
+            .filter(parent_delegations::Column::Child.eq(r.id))
+            .count(&f.db)
+            .await
+            .unwrap(),
+        0,
+        "unreferenced legacy read edge must be deleted"
+    );
+    assert_eq!(
+        parent_delegations::Entity::find()
+            .filter(parent_delegations::Column::Child.eq(i.id))
+            .count(&f.db)
+            .await
+            .unwrap(),
+        1,
+        "current_kv invocation parent edge must survive pruning"
+    );
+
+    // Purging space `A` only seeds `d_root`, `d_child`, and `r` from `A`;
+    // `d_root` and `d_child` must still discover `i` in `B` via its surviving
+    // `parent_delegation` edge and remain retained.
+    let a = f.accept(A).await;
+    assert!(f.finish(&a).await);
+    assert!(
+        invocation::Entity::find_by_id(r.id)
+            .one(&f.db)
+            .await
+            .unwrap()
+            .is_none(),
+        "unreferenced expired read in purged space A should be removed"
+    );
+    assert!(
+        invocation::Entity::find_by_id(i.id)
+            .one(&f.db)
+            .await
+            .unwrap()
+            .is_some(),
+        "current_kv invocation in live space B must survive A purge"
+    );
+    assert!(
+        delegation::Entity::find_by_id(d_child.id)
+            .one(&f.db)
+            .await
+            .unwrap()
+            .is_some(),
+        "expired child delegation must remain retained across spaces via surviving i edge"
+    );
+    assert!(
+        delegation::Entity::find_by_id(d_root.id)
+            .one(&f.db)
+            .await
+            .unwrap()
+            .is_some(),
+        "expired root delegation in proof closure must remain retained across A purge"
+    );
+
+    // Once current_kv is deleted, a residue sweep deletes `i` and its entire
+    // now-unneeded expired proof chain cleanly.
+    let tx = f.db.begin().await.unwrap();
+    records::operation(&tx).await.unwrap();
+    models::current_kv::Entity::delete_many()
+        .exec(&tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(
+        records::sweep(&f.db, &a.job.purge_id, &f.keys, f.encryption.as_ref())
+            .await
+            .unwrap(),
+        0
+    );
+    assert!(invocation::Entity::find_by_id(i.id)
+        .one(&f.db)
+        .await
+        .unwrap()
+        .is_none());
+    assert!(delegation::Entity::find_by_id(d_child.id)
+        .one(&f.db)
+        .await
+        .unwrap()
+        .is_none());
+    assert!(delegation::Entity::find_by_id(d_root.id)
         .one(&f.db)
         .await
         .unwrap()

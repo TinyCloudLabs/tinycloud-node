@@ -1407,13 +1407,19 @@ mod kv_erasure_config_tests {
     }
 }
 
-/// Retention sweep policy for terminal `hook_delivery` rows and expired
-/// `signed_kv_ticket` rows (TC-287).
+/// Retention sweep policy for terminal `hook_delivery` rows, expired
+/// `signed_kv_ticket` rows (TC-287), and unreferenced legacy read-invocation
+/// `parent_delegation` edges.
 ///
 /// Disabled by default: no data is deleted unless an operator opts in. When
 /// `enabled`, a background sweeper prunes rows older than the per-category
-/// windows in bounded batches. All fields are `TINYCLOUD_RETENTION_*`
-/// env-overridable through the same Figment mechanism as the other sections.
+/// windows in bounded batches. When `prune_invocation_parent_edges` is also
+/// enabled, it prunes up to `max_batches_per_sweep` batches of `batch_rows`
+/// unreferenced legacy read-invocation `parent_delegation` edges per sweep
+/// while preserving all delegation, revocation, `current_kv`,
+/// `kv_write`/`kv_delete`, `event_order`, erasure, and purge-residue edges.
+/// All fields are `TINYCLOUD_RETENTION_*` env-overridable through the same
+/// Figment mechanism as the other sections.
 #[derive(Serialize, Deserialize, Debug, Clone, Hash, PartialEq, Eq)]
 pub struct RetentionConfig {
     #[serde(default)]
@@ -1426,6 +1432,18 @@ pub struct RetentionConfig {
     pub ticket_expired_days: u32,
     #[serde(default = "default_retention_batch_rows")]
     pub batch_rows: u64,
+    /// When `true` (default `false`), prune `parent_delegation` rows whose
+    /// `child` is not referenced by `delegation`, `revocation`, `kv_write`,
+    /// `kv_delete` (`invocation_id` or `deleted_invocation_id`), `current_kv`,
+    /// `event_order`, `kv_erasure`, `kv_erasure_release`, or
+    /// `space_purge_shared_residue` (`record_kind = 'invocation'`) — i.e.,
+    /// unreferenced legacy read-invocation edges left from before TC-3259.
+    #[serde(default)]
+    pub prune_invocation_parent_edges: bool,
+    /// Maximum number of `batch_rows` batches deleted per retention sweep when
+    /// `prune_invocation_parent_edges` is `true` (default `10`).
+    #[serde(default = "default_retention_max_batches_per_sweep")]
+    pub max_batches_per_sweep: u32,
 }
 
 fn default_retention_hook_delivered_days() -> u32 {
@@ -1444,6 +1462,10 @@ fn default_retention_batch_rows() -> u64 {
     5000
 }
 
+fn default_retention_max_batches_per_sweep() -> u32 {
+    10
+}
+
 impl Default for RetentionConfig {
     fn default() -> Self {
         Self {
@@ -1452,6 +1474,8 @@ impl Default for RetentionConfig {
             hook_dead_letter_days: default_retention_hook_dead_letter_days(),
             ticket_expired_days: default_retention_ticket_expired_days(),
             batch_rows: default_retention_batch_rows(),
+            prune_invocation_parent_edges: false,
+            max_batches_per_sweep: default_retention_max_batches_per_sweep(),
         }
     }
 }
