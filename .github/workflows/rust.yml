@@ -135,6 +135,18 @@ jobs:
       with:
         components: clippy, rustfmt
 
+    # The DuckDB leg builds the core, node binaries and node lib test targets
+    # with bundled DuckDB into one target dir; linking the node lib test
+    # binary ran the runner out of disk (ld bus error / ENOSPC). Drop the
+    # preinstalled SDKs this job never uses before building.
+    - name: Free runner disk for the DuckDB leg
+      if: matrix.group == 'duckdb'
+      run: |
+        set -euo pipefail
+        df -h /
+        sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+        df -h /
+
     # TC-381: this job used to run `cargo test -p tinycloud-core postgres_`.
     # libtest exits 0 when a name filter matches zero tests, and all four
     # targets returned early when TINYCLOUD_TEST_POSTGRES_URL was unset — so

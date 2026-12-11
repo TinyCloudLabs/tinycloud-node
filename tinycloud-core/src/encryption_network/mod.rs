@@ -27,6 +27,8 @@ mod deletion_ledger_summary_tests;
 #[cfg(test)]
 mod deletion_ledger_tests;
 #[cfg(test)]
+mod key_attestation_tests;
+#[cfg(test)]
 mod key_delete_tests;
 #[cfg(test)]
 mod key_wrap_v3_tests;
@@ -49,6 +51,7 @@ pub use service::{
     VerifiedDecrypt, WellKnownRecord,
 };
 pub use types::{
-    InlineEnvelope, KeyBackendKind, NetworkDescriptor, NetworkState, Threshold,
-    ALG_X25519_AES256GCM, ALG_X25519_HKDF_AES256GCM, ALG_X25519_MLKEM768_HKDF_AES256GCM,
+    InlineEnvelope, KeyBackendKind, NetworkDescriptor, NetworkKeyAttestation, NetworkState,
+    Threshold, ALG_X25519_AES256GCM, ALG_X25519_HKDF_AES256GCM, ALG_X25519_MLKEM768_HKDF_AES256GCM,
+    NETWORK_KEY_ATTESTATION_TYPE,
 };

@@ -124,11 +124,17 @@ cors = true
     ## Env: TINYCLOUD_ENCRYPTION_NETWORK__KEY_WRAP_REQUIRE_V2
     key_wrap_require_v2 = false
     ## Give each network created from now on an ML-KEM-768 half (key wrap v3,
-    ## hybrid X25519 + ML-KEM) and advertise it as `publicKemKey`. Existing
-    ## networks are never changed. A network that has a half opens v3 wraps
-    ## whether or not this is on.
+    ## hybrid X25519 + ML-KEM) and advertise it as `publicKemKey`, with its
+    ## hash and a node-signed key attestation. Named keys derive their own
+    ## half from it. A network that has a half opens v3 wraps whether or not
+    ## this is on.
     ## Env: TINYCLOUD_ENCRYPTION_NETWORK__NETWORK_KEM_V3
-    network_kem_v3 = false
+    network_kem_v3 = true
+    ## Give existing active networks without an ML-KEM-768 half one, in a
+    ## resumable background job started after launch. Idempotent and safe
+    ## to restart.
+    ## Env: TINYCLOUD_ENCRYPTION_NETWORK__NETWORK_KEM_BACKFILL
+    network_kem_backfill = false
     ## Serve named keys and advertise the `encryption-named-keys-v1` feature in
     ## GET /info. Only while on are the key routes mounted, key and key-prefix
     ## resources accepted in delegations and named-key decrypt served on

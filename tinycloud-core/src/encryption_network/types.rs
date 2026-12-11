@@ -10,6 +10,44 @@ pub const ALG_X25519_HKDF_AES256GCM: &str = "x25519-hkdf-aes256gcm/v2";
 /// Key wrap v3: hybrid X25519 + ML-KEM-768 (FIPS 203), HKDF-SHA256, AES-256-GCM.
 pub const ALG_X25519_MLKEM768_HKDF_AES256GCM: &str = "x25519-mlkem768-hkdf-aes256gcm/v3";
 
+/// `type` of a [`NetworkKeyAttestation`].
+pub const NETWORK_KEY_ATTESTATION_TYPE: &str = "tinycloud.encryption.network-key-attestation/v1";
+/// `type` of the ceremony transcript of a network with an ML-KEM-768 half.
+pub const NETWORK_KEY_TRANSCRIPT_TYPE: &str = "tinycloud.encryption.network-key-transcript/v1";
+
+/// A member node's signed statement of the public keys of a network, or of
+/// one named key in it (`keyPath`). Clients
+/// check it before sealing a v3 wrap: `publicKemKeyHash` must equal the
+/// SHA-256 of `publicKemKey`, and `nodeSignature` must verify for `nodeId`
+/// (an Ed25519 `did:key` that is a member of the network) over the canonical
+/// JSON of this object without `nodeSignature`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NetworkKeyAttestation {
+    #[serde(rename = "type")]
+    pub ty: String,
+    #[serde(rename = "networkId")]
+    pub network_id: String,
+    /// The named key's path; absent for the network key.
+    #[serde(rename = "keyPath", default, skip_serializing_if = "Option::is_none")]
+    pub key_path: Option<String>,
+    #[serde(rename = "keyVersion")]
+    pub key_version: i64,
+    /// The key wrap format sealed to these keys.
+    pub alg: String,
+    /// Hex SHA-256 of the X25519 public key.
+    #[serde(rename = "publicEncryptionKeyHash")]
+    pub public_encryption_key_hash: String,
+    /// Hex SHA-256 of the ML-KEM-768 encapsulation key.
+    #[serde(rename = "publicKemKeyHash")]
+    pub public_kem_key_hash: String,
+    #[serde(rename = "nodeId")]
+    pub node_id: String,
+    /// Base64 Ed25519 signature by `nodeId`.
+    #[serde(rename = "nodeSignature")]
+    pub node_signature: String,
+}
+
 /// Lifecycle state of a network. V1 transitions: Pending → Generating → Active.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -118,6 +156,22 @@ pub struct NetworkDescriptor {
         with = "base64_bytes_opt"
     )]
     pub public_kem_key: Option<Vec<u8>>,
+    /// Hex SHA-256 of `publicKemKey`, as recorded in the network's ceremony
+    /// transcript. Present exactly when `publicKemKey` is.
+    #[serde(
+        rename = "publicKemKeyHash",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub public_kem_key_hash: Option<String>,
+    /// The serving node's signed statement of both network public key hashes.
+    /// Present exactly when `publicKemKey` is.
+    #[serde(
+        rename = "keyAttestation",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub key_attestation: Option<NetworkKeyAttestation>,
     pub alg: String,
     #[serde(rename = "keyVersion")]
     pub key_version: i64,

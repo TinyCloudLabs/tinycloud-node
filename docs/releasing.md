@@ -990,7 +990,9 @@ dispatch. For `m20261204_000000_encryption_network_kem` (1.26.34, two nullable
    WHERE version = 'm20261204_000000_encryption_network_kem';
    ```
 
-3. Keep `network_kem_v3` off, then dispatch the rollback below. The step
+3. Keep `network_kem_v3` off (since TC-2518 it defaults on, so set
+   `TINYCLOUD_ENCRYPTION_NETWORK__NETWORK_KEM_V3=false` and leave
+   `network_kem_backfill` off), then dispatch the rollback below. The step
    `Verify rollback database compatibility` repeats both checks read-only and
    fails before any deployment if the count is not `0` or the row is still
    present.

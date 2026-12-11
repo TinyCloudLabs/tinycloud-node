@@ -74,6 +74,7 @@ pub mod storage;
 pub mod tee;
 pub mod threshold_member;
 pub mod threshold_share;
+pub mod tls_provider;
 mod tracing;
 pub mod tunnel;
 pub mod webhook_dispatcher;
@@ -1275,6 +1276,7 @@ pub async fn app_with_control(
         ColumnEncryption::new(key_setup.derive_key(b"tinycloud/encryption/network-seal"));
     let encryption_backend = std::sync::Arc::new(LocalOneOfOneBackend::new(encryption_seal));
     let node_keypair = key_setup.node_keypair();
+    let kem_backfill_backend = encryption_backend.clone();
     let encryption_service = EncryptionService::new_with_node_keypair(
         database_connection.clone(),
         node_keypair,
@@ -1419,6 +1421,21 @@ pub async fn app_with_control(
     let encryption_service = encryption_service
         .with_sqlite_writer_lock(tinycloud.sqlite_writer_lock())
         .with_deletion_ledger(deletion_ledger.clone());
+    // The ML-KEM backfill job uses its own service on the same database,
+    // backend and writer lock; it needs no node keypair.
+    let kem_backfill = tinycloud_config
+        .encryption_network
+        .network_kem_backfill
+        .then(|| {
+            std::sync::Arc::new(
+                EncryptionService::new(
+                    seed_conn.clone(),
+                    encryption_service.node_did().to_owned(),
+                    kem_backfill_backend,
+                )
+                .with_sqlite_writer_lock(tinycloud.sqlite_writer_lock()),
+            )
+        });
     // Runs after the migrations: a key row under `apps/` or `secrets/` that
     // is not a deletable key stops the node from starting.
     tinycloud_core::encryption_network::keys::ensure_no_deterministic_app_keys(&seed_conn).await?;
@@ -1694,6 +1711,18 @@ pub async fn app_with_control(
                                 _=&mut shutdown=>break,
                             }
                         }
+                    });
+                }
+            })
+        }))
+        .attach(AdHoc::on_liftoff("network-kem-backfill", move |_rocket| {
+            let service = kem_backfill.clone();
+            Box::pin(async move {
+                if let Some(service) = service {
+                    tokio::spawn(async move {
+                        service
+                            .run_network_kem_backfill(64, Duration::from_millis(250))
+                            .await;
                     });
                 }
             })

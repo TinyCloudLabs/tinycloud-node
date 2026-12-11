@@ -23,7 +23,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 use x25519_dalek::{PublicKey, StaticSecret};
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroizing;
 
 use crate::encryption::{ColumnEncryption, EncryptionError};
 
@@ -49,6 +49,9 @@ pub enum KeyBackendError {
     /// A v3 (hybrid) wrap reached a path or network without an ML-KEM key.
     #[error("ML-KEM key material unavailable")]
     KemUnavailable,
+    /// The stored ML-KEM-768 public key is not the key of the sealed seed.
+    #[error("ML-KEM public key does not match its sealed seed")]
+    KemKeyMismatch,
     #[error("aead error: {0}")]
     Aead(String),
     #[error(transparent)]
@@ -417,12 +420,17 @@ struct WrapHeaderV3 {
 pub struct KemSeed(Zeroizing<[u8; ML_KEM_768_SEED_BYTES]>);
 
 impl KemSeed {
-    pub fn from_bytes(bytes: [u8; ML_KEM_768_SEED_BYTES]) -> Self {
-        Self(Zeroizing::new(bytes))
+    pub fn from_zeroizing(bytes: Zeroizing<[u8; ML_KEM_768_SEED_BYTES]>) -> Self {
+        Self(bytes)
     }
 
     fn decapsulation_key(&self) -> ml_kem_768::DecapsulationKey {
-        ml_kem_768::DecapsulationKey::from_seed(Seed::from(*self.0))
+        // `ml-kem` 0.3.4 exposes `KeyInit::new(&Seed)` (which delegates to
+        // `from_seed(*seed)`) and `from_seed(Seed)` by value; passing `&Seed`
+        // avoids a copy in this frame, while one internal `Seed` parameter
+        // frame remains inside the crate.
+        let seed_ref: &[u8; ML_KEM_768_SEED_BYTES] = &self.0;
+        <ml_kem_768::DecapsulationKey as ml_kem::KeyInit>::new(<&Seed>::from(seed_ref))
     }
 
     /// The encapsulation (public) key this seed generates.
@@ -552,7 +560,7 @@ pub fn open_wrapped_key_v3(
         .map_err(|_| KeyBackendError::InvalidWrappedKey)?;
     // Implicit rejection: a changed ML-KEM ciphertext gives an unrelated
     // secret, so the AEAD below fails.
-    let ss_m = Zeroizing::new(<[u8; 32]>::from(decapsulation_key.decapsulate(&ciphertext)));
+    let ss_m = Zeroizing::new(decapsulation_key.decapsulate(&ciphertext));
     let ss_x = secret.diffie_hellman(&PublicKey::from(ephemeral));
     if !ss_x.was_contributory() {
         return Err(KeyBackendError::NonContributory);
@@ -580,9 +588,9 @@ pub fn open_wrapped_key_v3(
         .map_err(|e| KeyBackendError::Aead(e.to_string()))
 }
 
-/// Test-only v3 seal with caller-supplied randomness, for round trips and the
-/// shared vectors. The node never seals v3 itself: clients seal to a network.
-#[cfg(test)]
+/// The per-seal randomness of a v3 wrap. Production seals draw every field
+/// fresh from the OS CSPRNG (see [`wrap_v3_to_public_keys`]); fixed values are
+/// used only by the shared known-answer vectors.
 pub(crate) struct V3SealMaterial<'a> {
     pub ephemeral: &'a StaticSecret,
     pub salt: &'a [u8; 32],
@@ -590,7 +598,35 @@ pub(crate) struct V3SealMaterial<'a> {
     pub kem_message: &'a [u8; 32],
 }
 
-#[cfg(test)]
+/// Seals one 32-byte key as a v3 wrap (X25519 + ML-KEM-768) to a recipient's
+/// X25519 public key and ML-KEM-768 encapsulation key, with fresh randomness.
+pub fn wrap_v3_to_public_keys(
+    recipient_public_key: &[u8],
+    recipient_kem_key: &[u8],
+    plaintext: &[u8],
+    context: &KeyWrapContext<'_>,
+) -> Result<Vec<u8>, KeyBackendError> {
+    let ephemeral = StaticSecret::random_from_rng(OsRng);
+    let mut salt = Zeroizing::new([0u8; 32]);
+    let mut nonce = [0u8; 12];
+    let mut kem_message = Zeroizing::new([0u8; 32]);
+    OsRng.fill_bytes(salt.as_mut());
+    OsRng.fill_bytes(&mut nonce);
+    OsRng.fill_bytes(kem_message.as_mut());
+    wrap_v3_with_material(
+        recipient_public_key,
+        recipient_kem_key,
+        plaintext,
+        context,
+        &V3SealMaterial {
+            ephemeral: &ephemeral,
+            salt: &salt,
+            nonce: &nonce,
+            kem_message: &kem_message,
+        },
+    )
+}
+
 pub(crate) fn wrap_v3_with_material(
     recipient_public_key: &[u8],
     recipient_kem_key: &[u8],
@@ -613,8 +649,8 @@ pub(crate) fn wrap_v3_with_material(
     let encapsulation_key = <ml_kem_768::EncapsulationKey as TryKeyInit>::new(&encoded)
         .map_err(|_| KeyBackendError::InvalidPublicKey)?;
     let (kem_ciphertext, ss_m) =
-        encapsulation_key.encapsulate_deterministic(&ml_kem::B32::from(*material.kem_message));
-    let ss_m = Zeroizing::new(<[u8; 32]>::from(ss_m));
+        encapsulation_key.encapsulate_deterministic(<&ml_kem::B32>::from(material.kem_message));
+    let ss_m = Zeroizing::new(ss_m);
     let ephemeral_public = PublicKey::from(material.ephemeral);
     let ss_x = material
         .ephemeral
@@ -759,6 +795,61 @@ pub trait KeyBackend: Send + Sync {
         }
         self.unwrap(sealed_private_key, wrapped_key, context)
     }
+
+    /// The ML-KEM-768 encapsulation key of the named key at `canonical_urn`,
+    /// derived from the network's sealed ML-KEM seed and the key's `seed`.
+    fn derive_named_kem_public_key(
+        &self,
+        sealed_kem_seed: &[u8],
+        canonical_urn: &str,
+        seed: Option<&KeySeed>,
+    ) -> Result<Vec<u8>, KeyBackendError> {
+        let _ = (sealed_kem_seed, canonical_urn, seed);
+        Err(KeyBackendError::KemUnavailable)
+    }
+
+    /// `unwrap_named` for a network with an ML-KEM half: a v3 wrap opens with
+    /// both named halves, a v1 or v2 wrap with the X25519 half alone.
+    fn unwrap_named_hybrid(
+        &self,
+        network_secret: &StaticSecret,
+        sealed_kem_seed: &[u8],
+        canonical_urn: &str,
+        seed: Option<&KeySeed>,
+        wrapped_key: &[u8],
+        context: &KeyWrapContext<'_>,
+    ) -> Result<Vec<u8>, KeyBackendError> {
+        let _ = sealed_kem_seed;
+        if wrapped_key_version(wrapped_key) == KeyWrapVersion::V3 {
+            return Err(KeyBackendError::KemUnavailable);
+        }
+        self.unwrap_named(network_secret, canonical_urn, seed, wrapped_key, context)
+    }
+
+    /// The ML-KEM-768 encapsulation key held by a sealed seed. Used to check a
+    /// stored network public key against its sealed seed.
+    fn kem_public_key(&self, sealed_kem_seed: &[u8]) -> Result<Vec<u8>, KeyBackendError> {
+        let _ = sealed_kem_seed;
+        Err(KeyBackendError::KemUnavailable)
+    }
+
+    /// Seals `symmetric_key` to a hybrid receiver (X25519 + ML-KEM-768) as a
+    /// v3 wrap with fresh randomness.
+    fn rewrap_hybrid(
+        &self,
+        symmetric_key: &[u8],
+        receiver_public_key: &[u8],
+        receiver_kem_public_key: &[u8],
+        context: &KeyWrapContext<'_>,
+    ) -> Result<Vec<u8>, KeyBackendError> {
+        validate_receiver_public_key(receiver_public_key)?;
+        wrap_v3_to_public_keys(
+            receiver_public_key,
+            receiver_kem_public_key,
+            symmetric_key,
+            context,
+        )
+    }
 }
 
 fn valid_v1_ephemeral_prefix(public: &[u8]) -> bool {
@@ -834,8 +925,8 @@ const SEEDED_INFO_PREFIX: &[u8] = b"seeded\n";
 pub struct KeySeed(Zeroizing<[u8; 32]>);
 
 impl KeySeed {
-    pub fn from_bytes(bytes: [u8; 32]) -> Self {
-        Self(Zeroizing::new(bytes))
+    pub fn from_zeroizing(bytes: Zeroizing<[u8; 32]>) -> Self {
+        Self(bytes)
     }
 
     fn as_bytes(&self) -> &[u8; 32] {
@@ -847,7 +938,7 @@ impl KeySeed {
 /// network secret, salt = fixed label, info = `deterministic\n` || canonical
 /// key URN). With a seed (deletable key): the same with ikm = HKDF-Extract(
 /// salt = seed, ikm = raw network secret) and info = `seeded\n` || URN.
-fn named_key_secret(
+pub(super) fn named_key_secret(
     network_secret: &[u8; 32],
     canonical_urn: &str,
     seed: Option<&KeySeed>,
@@ -860,26 +951,67 @@ fn named_key_secret(
     let mut info = Vec::with_capacity(prefix.len() + canonical_urn.len());
     info.extend_from_slice(prefix);
     info.extend_from_slice(canonical_urn.as_bytes());
-    let mut okm = [0u8; 32];
+    let mut okm = Zeroizing::new([0u8; 32]);
     match seed {
         None => {
             Hkdf::<Sha256>::new(Some(NAMED_KEY_SALT), network_secret)
-                .expand(&info, &mut okm)
+                .expand(&info, okm.as_mut_slice())
                 .expect("32 bytes is a valid HKDF-SHA256 output length");
         }
         Some(seed) => {
             let (extracted, _) =
                 Hkdf::<Sha256>::extract(Some(seed.as_bytes().as_slice()), network_secret);
-            let mut prk: [u8; 32] = extracted.into();
-            Hkdf::<Sha256>::new(Some(NAMED_KEY_SALT), &prk)
-                .expand(&info, &mut okm)
+            let extracted = Zeroizing::new(extracted);
+            Hkdf::<Sha256>::new(Some(NAMED_KEY_SALT), &extracted)
+                .expand(&info, okm.as_mut_slice())
                 .expect("32 bytes is a valid HKDF-SHA256 output length");
-            prk.zeroize();
         }
     }
-    let secret = StaticSecret::from(okm);
-    okm.zeroize();
-    secret
+    StaticSecret::from(*okm)
+}
+
+const NAMED_KEM_SALT: &[u8] = b"tinycloud.encryption.named-kem-key/v1";
+
+/// Named-key ML-KEM-768 seed, derived per key path (and per-key seed for
+/// deletable keys) from the network's ML-KEM seed exactly as
+/// [`named_key_secret`] derives from the X25519 secret: with no seed
+/// (deterministic keys stay at version 1), HKDF-SHA256(ikm = network ML-KEM
+/// seed, salt = fixed label, info = `deterministic\n` || URN); with a deletable
+/// key's seed (deletable keys rotate via a fresh per-key seed), ikm =
+/// HKDF-Extract(salt = seed, ikm = network ML-KEM seed) and info =
+/// `seeded\n` || URN. Output: a 64-byte FIPS 203 seed.
+pub(super) fn named_kem_seed(
+    network_kem_seed: &KemSeed,
+    canonical_urn: &str,
+    seed: Option<&KeySeed>,
+) -> KemSeed {
+    let prefix = if seed.is_some() {
+        SEEDED_INFO_PREFIX
+    } else {
+        DETERMINISTIC_INFO_PREFIX
+    };
+    let mut info = Vec::with_capacity(prefix.len() + canonical_urn.len());
+    info.extend_from_slice(prefix);
+    info.extend_from_slice(canonical_urn.as_bytes());
+    let mut okm = Zeroizing::new([0u8; ML_KEM_768_SEED_BYTES]);
+    match seed {
+        None => {
+            Hkdf::<Sha256>::new(Some(NAMED_KEM_SALT), network_kem_seed.0.as_slice())
+                .expand(&info, okm.as_mut_slice())
+                .expect("64 bytes is a valid HKDF-SHA256 output length");
+        }
+        Some(seed) => {
+            let (extracted, _) = Hkdf::<Sha256>::extract(
+                Some(seed.as_bytes().as_slice()),
+                network_kem_seed.0.as_slice(),
+            );
+            let extracted = Zeroizing::new(extracted);
+            Hkdf::<Sha256>::new(Some(NAMED_KEM_SALT), &extracted)
+                .expand(&info, okm.as_mut_slice())
+                .expect("64 bytes is a valid HKDF-SHA256 output length");
+        }
+    }
+    KemSeed::from_zeroizing(okm)
 }
 
 /// Local one-of-one backend. The DB encryption key is reused to seal the
@@ -898,11 +1030,12 @@ impl LocalOneOfOneBackend {
     /// exactly 64 bytes is refused.
     fn open_kem_seed(&self, sealed_kem_seed: &[u8]) -> Result<KemSeed, KeyBackendError> {
         let opened = Zeroizing::new(self.seal.decrypt_legacy(sealed_kem_seed)?);
-        let bytes: [u8; ML_KEM_768_SEED_BYTES] = opened
-            .as_slice()
-            .try_into()
-            .map_err(|_| KeyBackendError::InvalidSealedKey)?;
-        Ok(KemSeed::from_bytes(bytes))
+        if opened.len() != ML_KEM_768_SEED_BYTES {
+            return Err(KeyBackendError::InvalidSealedKey);
+        }
+        let mut bytes = Zeroizing::new([0u8; ML_KEM_768_SEED_BYTES]);
+        bytes.copy_from_slice(&opened);
+        Ok(KemSeed::from_zeroizing(bytes))
     }
 }
 
@@ -919,11 +1052,9 @@ impl KeyBackend for LocalOneOfOneBackend {
         if opened.len() != 32 {
             return Err(KeyBackendError::InvalidSealedKey);
         }
-        let mut arr = [0u8; 32];
+        let mut arr = Zeroizing::new([0u8; 32]);
         arr.copy_from_slice(&opened);
-        let secret = StaticSecret::from(arr);
-        arr.zeroize();
-        Ok(secret)
+        Ok(StaticSecret::from(*arr))
     }
 
     fn generate(&self) -> Result<GeneratedKey, KeyBackendError> {
@@ -975,27 +1106,62 @@ impl KeyBackend for LocalOneOfOneBackend {
         let mut bytes = Zeroizing::new([0u8; 32]);
         OsRng.fill_bytes(bytes.as_mut_slice());
         let sealed = self.seal.encrypt_legacy(bytes.as_slice());
-        Ok((KeySeed::from_bytes(*bytes), sealed))
+        Ok((KeySeed::from_zeroizing(bytes), sealed))
     }
 
     fn open_seed(&self, sealed_seed: &[u8]) -> Result<KeySeed, KeyBackendError> {
         let opened = Zeroizing::new(self.seal.decrypt_legacy(sealed_seed)?);
-        let bytes: [u8; 32] = opened
-            .as_slice()
-            .try_into()
-            .map_err(|_| KeyBackendError::InvalidSealedKey)?;
-        Ok(KeySeed::from_bytes(bytes))
+        if opened.len() != 32 {
+            return Err(KeyBackendError::InvalidSealedKey);
+        }
+        let mut bytes = Zeroizing::new([0u8; 32]);
+        bytes.copy_from_slice(&opened);
+        Ok(KeySeed::from_zeroizing(bytes))
     }
 
     fn generate_kem(&self) -> Result<GeneratedKem, KeyBackendError> {
         let mut bytes = Zeroizing::new([0u8; ML_KEM_768_SEED_BYTES]);
         OsRng.fill_bytes(bytes.as_mut_slice());
         let sealed_kem_seed = self.seal.encrypt_legacy(bytes.as_slice());
-        let public_kem_key = KemSeed::from_bytes(*bytes).public_key();
+        let public_kem_key = KemSeed::from_zeroizing(bytes).public_key();
         Ok(GeneratedKem {
             public_kem_key,
             sealed_kem_seed,
         })
+    }
+
+    fn kem_public_key(&self, sealed_kem_seed: &[u8]) -> Result<Vec<u8>, KeyBackendError> {
+        Ok(self.open_kem_seed(sealed_kem_seed)?.public_key())
+    }
+
+    fn derive_named_kem_public_key(
+        &self,
+        sealed_kem_seed: &[u8],
+        canonical_urn: &str,
+        seed: Option<&KeySeed>,
+    ) -> Result<Vec<u8>, KeyBackendError> {
+        let network_kem_seed = self.open_kem_seed(sealed_kem_seed)?;
+        Ok(named_kem_seed(&network_kem_seed, canonical_urn, seed).public_key())
+    }
+
+    fn unwrap_named_hybrid(
+        &self,
+        network_secret: &StaticSecret,
+        sealed_kem_seed: &[u8],
+        canonical_urn: &str,
+        seed: Option<&KeySeed>,
+        wrapped_key: &[u8],
+        context: &KeyWrapContext<'_>,
+    ) -> Result<Vec<u8>, KeyBackendError> {
+        if wrapped_key_version(wrapped_key) != KeyWrapVersion::V3 {
+            return self.unwrap_named(network_secret, canonical_urn, seed, wrapped_key, context);
+        }
+        let network_kem_seed = self
+            .open_kem_seed(sealed_kem_seed)
+            .map_err(|_| KeyBackendError::SealedKeyUnreadable)?;
+        let secret = named_key_secret(network_secret.as_bytes(), canonical_urn, seed);
+        let kem_seed = named_kem_seed(&network_kem_seed, canonical_urn, seed);
+        open_wrapped_key_v3(&secret, &kem_seed, wrapped_key, context)
     }
 
     fn unwrap_hybrid(
@@ -1541,11 +1707,11 @@ mod tests {
 
     /// Seed bytes 0x20..=0x3f, used by the seeded known-answer vectors.
     fn kat_seed() -> KeySeed {
-        let mut s = [0u8; 32];
+        let mut s = Zeroizing::new([0u8; 32]);
         for (i, b) in s.iter_mut().enumerate() {
             *b = 0x20 + i as u8;
         }
-        KeySeed::from_bytes(s)
+        KeySeed::from_zeroizing(s)
     }
 
     /// Known-answer vectors generated independently with Python `cryptography`:

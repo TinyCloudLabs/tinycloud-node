@@ -340,13 +340,30 @@ async fn key_lifecycle_round_trips_through_every_route() -> Result<()> {
         field_names(&public),
         vec![
             "alg",
+            "keyAttestation",
             "keyPath",
             "keyVersion",
             "networkId",
-            "publicEncryptionKey"
+            "publicEncryptionKey",
+            "publicKemKey",
+            "publicKemKeyHash"
         ]
     );
     assert_eq!(public["publicEncryptionKey"], public_key);
+    // The named key has its own ML-KEM-768 half, attested by this node.
+    assert_eq!(
+        public["keyAttestation"]["alg"],
+        "x25519-mlkem768-hkdf-aes256gcm/v3"
+    );
+    assert_eq!(public["keyAttestation"]["keyPath"], key);
+    assert_eq!(
+        public["keyAttestation"]["nodeId"],
+        fixture.node_did.as_str()
+    );
+    assert_eq!(
+        public["keyAttestation"]["publicKemKeyHash"],
+        public["publicKemKeyHash"]
+    );
 
     let auth = describe_auth(&fixture, &network, key, KEY_CREATE_ACTION)?;
     let (status, text) = describe_get(&fixture, &network, key, &auth).await;
@@ -1031,10 +1048,13 @@ async fn describe_without_an_authorization_header_returns_the_public_shape() -> 
         field_names(&body),
         vec![
             "alg",
+            "keyAttestation",
             "keyPath",
             "keyVersion",
             "networkId",
-            "publicEncryptionKey"
+            "publicEncryptionKey",
+            "publicKemKey",
+            "publicKemKeyHash"
         ]
     );
     Ok(())

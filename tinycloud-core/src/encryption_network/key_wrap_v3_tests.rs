@@ -10,6 +10,7 @@ use ml_kem::{ml_kem_768, B32};
 use rand::{rngs::OsRng, RngCore};
 use serde_json::Value;
 use x25519_dalek::{PublicKey, StaticSecret};
+use zeroize::Zeroizing;
 
 use super::backend::{
     kem_key_id, ml_kem_768_public_key_is_reduced, open_wrapped_key, open_wrapped_key_v3,
@@ -90,7 +91,8 @@ fn shared_v3_vectors_open_and_reemit_byte_for_byte() {
         let name = vector["name"].as_str().unwrap();
         assert_eq!(vector["version"], 3, "{name}");
         let secret = StaticSecret::from(array::<32>(&vector["recipientX25519PrivateKey"]));
-        let kem_seed = KemSeed::from_bytes(array::<64>(&vector["recipientKemSeed"]));
+        let kem_seed =
+            KemSeed::from_zeroizing(Zeroizing::new(array::<64>(&vector["recipientKemSeed"])));
         let kem_public = b64(&vector["recipientKemPublicKey"]);
         assert_eq!(
             PublicKey::from(&secret).as_bytes().to_vec(),
@@ -192,7 +194,13 @@ fn shared_v3_negative_vectors_are_refused() {
         let context = context_of(KeyWrapPurpose::NetworkKey, context_value, &metadata);
         let wrapped = b64(&negative["wrappedKey"]);
         assert!(
-            open_wrapped_key_v3(secret, &KemSeed::from_bytes(kem), &wrapped, &context).is_err(),
+            open_wrapped_key_v3(
+                secret,
+                &KemSeed::from_zeroizing(Zeroizing::new(kem)),
+                &wrapped,
+                &context,
+            )
+            .is_err(),
             "{name} must be refused"
         );
     }
@@ -210,7 +218,7 @@ fn pinned_ml_kem_matches_nist_acvp_vectors() {
         seed.extend(b64(&vector["z"]));
         let seed: [u8; 64] = seed.try_into().unwrap();
         assert_eq!(
-            KemSeed::from_bytes(seed).public_key(),
+            KemSeed::from_zeroizing(Zeroizing::new(seed)).public_key(),
             b64(&vector["ek"]),
             "keyGen {}",
             vector["tcId"]
@@ -367,7 +375,7 @@ fn backend_refuses_a_kem_seed_that_is_not_a_sealed_64_byte_seed() {
 #[test]
 fn v3_checks_every_context_field_before_opening() {
     let secret = StaticSecret::random_from_rng(OsRng);
-    let kem_seed = KemSeed::from_bytes(random());
+    let kem_seed = KemSeed::from_zeroizing(Zeroizing::new(random()));
     let metadata = BTreeMap::from([("app".to_string(), "notes".to_string())]);
     let context = KeyWrapContext {
         purpose: KeyWrapPurpose::NetworkKey,
@@ -473,7 +481,7 @@ fn v3_seal_refuses_a_malformed_kem_key() {
         key_version: 1,
         metadata: None,
     };
-    let good = KemSeed::from_bytes(random()).public_key();
+    let good = KemSeed::from_zeroizing(Zeroizing::new(random())).public_key();
     let mut unreduced = good.clone();
     unreduced[0] = 0xff;
     unreduced[1] |= 0x0f;
@@ -497,7 +505,7 @@ fn v3_seal_refuses_a_malformed_kem_key() {
         ));
     }
     // The encapsulation key a seed generates round-trips through export.
-    let seed = KemSeed::from_bytes(random());
+    let seed = KemSeed::from_zeroizing(Zeroizing::new(random()));
     let encoded =
         ml_kem::Key::<ml_kem_768::EncapsulationKey>::try_from(seed.public_key().as_slice())
             .unwrap();
@@ -513,7 +521,7 @@ fn v3_seal_refuses_a_malformed_kem_key() {
 #[test]
 fn v3_carries_exactly_one_32_byte_key() {
     let secret = StaticSecret::random_from_rng(OsRng);
-    let kem_seed = KemSeed::from_bytes(random());
+    let kem_seed = KemSeed::from_zeroizing(Zeroizing::new(random()));
     let context = KeyWrapContext {
         purpose: KeyWrapPurpose::NetworkKey,
         network_id: NETWORK,
