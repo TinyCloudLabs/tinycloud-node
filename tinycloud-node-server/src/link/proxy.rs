@@ -71,10 +71,7 @@ fn parse_certified_key(key_pem: &str, cert_chain_pem: &str) -> Result<CertifiedK
         .context("failed to parse private key PEM")?
         .context("no private key found in PEM")?;
 
-    // ring backend is enabled via the crate features.
-    let provider = rustls::crypto::CryptoProvider::get_default()
-        .cloned()
-        .unwrap_or_else(|| Arc::new(rustls::crypto::ring::default_provider()));
+    let provider = crate::tls_provider::provider();
     CertifiedKey::from_der(certs, key, &provider)
         .map_err(|err| anyhow::anyhow!("failed to build certified key: {err}"))
 }
@@ -89,9 +86,7 @@ pub fn build_rustls_config(
     let certified_key = parse_certified_key(key_pem, cert_chain_pem)?;
     let resolver = LinkCertResolver::new(certified_key);
 
-    let provider = rustls::crypto::CryptoProvider::get_default()
-        .cloned()
-        .unwrap_or_else(|| Arc::new(rustls::crypto::ring::default_provider()));
+    let provider = crate::tls_provider::provider();
     let config = ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .context("failed to select rustls protocol versions")?

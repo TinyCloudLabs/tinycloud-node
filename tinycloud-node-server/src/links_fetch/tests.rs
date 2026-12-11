@@ -39,7 +39,9 @@ async fn serve(
     let generated = rcgen::generate_simple_self_signed(vec![HOST.to_owned()]).unwrap();
     let certificate = reqwest::Certificate::from_pem(generated.cert.pem().as_bytes()).unwrap();
     let key = rustls::pki_types::PrivatePkcs8KeyDer::from(generated.key_pair.serialize_der());
-    let tls = rustls::ServerConfig::builder()
+    let tls = rustls::ServerConfig::builder_with_provider(crate::tls_provider::provider())
+        .with_safe_default_protocol_versions()
+        .unwrap()
         .with_no_client_auth()
         .with_single_cert(vec![generated.cert.der().clone()], key.into())
         .unwrap();

@@ -856,7 +856,8 @@ jobs:
           # and the TC-4519 db_client_statement_timeout diagnostic mapping in the Vector config
           # and the TC-2917 / TC-2930 chunked SQL artifacts env lines (320 MiB artifact, 4 GiB account)
           # and the TC-1491 P4.2b persistent sql-data named volume at /data/sql
-          # (raw f227da86… / 30faebbe… is that template; raw 1fdba280… / 31c14583… was before sql-data volume; raw da33998c… / 551c7026… was before chunked SQL artifacts; raw 0539c3a0… / cab152dc… was before the client timeout diagnostic; raw 59d7c2f4… / d4b15add… was the hydration_slow_load one; raw 120812e4… / 0e08af98… was the ROCKET_MAX_BLOCKING one; raw 3ebd7e85… / cda5f515… was the hydration wait one; raw a332170a… / 0ec47aa9… was the slow-wait codes one; raw d26dfc47… / a8bd6a79… was the sql_queue_ms one; raw 50fbb7ed… / 4d019769… was the statement timing fields one
+          # and the TC-2518 network_kem_key_mismatch / network_kem_backfill_failed codes in the Vector config
+          # (raw 76450951… / a0f66216… is that template; raw f227da86… / 30faebbe… was before the network KEM codes; raw 1fdba280… / 31c14583… was before sql-data volume; raw da33998c… / 551c7026… was before chunked SQL artifacts; raw 0539c3a0… / cab152dc… was before the client timeout diagnostic; raw 59d7c2f4… / d4b15add… was the hydration_slow_load one; raw 120812e4… / 0e08af98… was the ROCKET_MAX_BLOCKING one; raw 3ebd7e85… / cda5f515… was the hydration wait one; raw a332170a… / 0ec47aa9… was the slow-wait codes one; raw d26dfc47… / a8bd6a79… was the sql_queue_ms one; raw 50fbb7ed… / 4d019769… was the statement timing fields one
           # (TC-4519), and raw 643f972c… / 146ee91f… the host health one; the line below lists the earlier ones)
           # (raw c196d21f… / 1a6a090e… with the TC-4497 deletion ledger start shape in the Vector config; 53a78d72… / 86ffe6b3… with TC-4464; 867b6da2… / 0391bb7d… with the TC-4466 cloudflared restart policy conditional on the tunnel token; cb780f0b… / b7cd7a5b… with the database pool of 20; 763caa5b… / 5323f626… with the TC-4308 5xx node_request DB timing fields and the node_request_5xx cap of 8; ef81b59f… / 693f06e8… with TC-4177, TC-4190 and the four TC-1491 P4.2a codes; a52a126d… / a6902dd5… before them; 68f00873… / 91802e6c… before the TC-4249 ingress pin; 7cc95bde… / 8c8785fb… before TC-4194; e0f99bcc… / a8fb25f7… before TC-3973; 97a180a4… / bced82d3… before the named diagnostics, db348152… / 27287a38… before TC-3284, cc219eb5… / 02d90755… before TC-3834, c6d05e1e… / 46287bc3… before TC-3739,
           # e5f1c356… / d1d2ef49… before the TC-1491 caps,
@@ -864,7 +865,7 @@ jobs:
           # 70c71aa0… / 8e602959… with the sidecar, 417719648a0c… / d6af7a70… before TC-3554,
           # 5419a6fb… before TC-1491, d703d69b… before TC-2917, 298ea356… before TC-2346,
           # 192dfb7e… before TC-1777), its single node digest normalized to 64 zeros.
-          n0_template_hash = '30faebbe4721704fd09f0d18aa2bcf84af66680bd757362c2ad457554db8316f'
+          n0_template_hash = 'a0f66216713e5adf8ac6470d8a47ef27d23be12429ddc4236d46fb2ea0e1a75b'
           node_pin = re.compile(rb'(?m)^    image: ghcr\.io/tinycloudlabs/tinycloud-node@sha256:([0-9a-f]{64})$')
           def n0_template(raw):
               pins = list(node_pin.finditer(raw))

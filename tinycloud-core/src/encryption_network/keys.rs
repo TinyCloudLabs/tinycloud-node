@@ -18,10 +18,11 @@ use crate::db::begin_write_transaction;
 use crate::models::{encryption_network, encryption_network_key, encryption_network_member};
 
 use super::backend::{KeyBackendError, KeySeed, KeyWrapContext, KeyWrapPurpose};
+use super::canonical::hash_hex;
 use super::key_id::{app_id_of, is_secrets_path, EncryptionResource, KeyKind, KeyLocation};
 use super::network_id::NetworkId;
 use super::service::{is_unique_violation, now_rfc3339, EncryptionService, EncryptionServiceError};
-use super::types::{NetworkState, ALG_X25519_AES256GCM};
+use super::types::{NetworkKeyAttestation, NetworkState, ALG_X25519_AES256GCM};
 
 /// Default cap on live keys per network outside `secrets`. Deleted rows do
 /// not count; keys at or under `secrets` count against their own cap.
@@ -71,6 +72,12 @@ pub struct KeyDescriptor {
     pub alg: String,
     pub key_version: i64,
     pub public_encryption_key: Vec<u8>,
+    /// The key's ML-KEM-768 encapsulation key (key wrap v3), its hex SHA-256
+    /// and this node's signed attestation of both public keys. Present when
+    /// the network has an ML-KEM half and the key is not deleted.
+    pub public_kem_key: Option<Vec<u8>>,
+    pub public_kem_key_hash: Option<String>,
+    pub key_attestation: Option<NetworkKeyAttestation>,
     pub kind: String,
     pub state: KeyState,
     pub created_at: String,
@@ -86,6 +93,12 @@ pub struct KeyPublic {
     pub alg: String,
     pub key_version: i64,
     pub public_encryption_key: Vec<u8>,
+    /// The key's ML-KEM-768 encapsulation key (key wrap v3), its hex SHA-256
+    /// and this node's signed attestation of both public keys. Present when
+    /// the network has an ML-KEM half and the key is not deleted.
+    pub public_kem_key: Option<Vec<u8>>,
+    pub public_kem_key_hash: Option<String>,
+    pub key_attestation: Option<NetworkKeyAttestation>,
 }
 
 pub(crate) fn network_of(loc: &KeyLocation) -> Result<NetworkId, EncryptionServiceError> {
@@ -127,6 +140,9 @@ fn descriptor(row: encryption_network_key::Model) -> Result<KeyDescriptor, Encry
         alg: ALG_X25519_AES256GCM.to_string(),
         key_version: row.key_version,
         public_encryption_key: row.public_key,
+        public_kem_key: None,
+        public_kem_key_hash: None,
+        key_attestation: None,
         kind: row.kind,
         state,
         created_at: row.created_at,
@@ -230,6 +246,15 @@ impl EncryptionService {
     /// deterministic row is `key_deleted`. The existence check and the write
     /// share one transaction taken under the network row lock.
     pub async fn create_key(
+        &self,
+        loc: &KeyLocation,
+        deletable: bool,
+    ) -> Result<KeyDescriptor, EncryptionServiceError> {
+        let descriptor = self.create_key_plain(loc, deletable).await?;
+        self.with_named_kem(loc, descriptor).await
+    }
+
+    async fn create_key_plain(
         &self,
         loc: &KeyLocation,
         deletable: bool,
@@ -486,6 +511,15 @@ impl EncryptionService {
         loc: &KeyLocation,
         target: KeyState,
     ) -> Result<KeyDescriptor, EncryptionServiceError> {
+        let descriptor = self.set_key_state_plain(loc, target).await?;
+        self.with_named_kem(loc, descriptor).await
+    }
+
+    async fn set_key_state_plain(
+        &self,
+        loc: &KeyLocation,
+        target: KeyState,
+    ) -> Result<KeyDescriptor, EncryptionServiceError> {
         let _writer = match &self.sqlite_writer_lock {
             Some(lock) => Some(lock.lock().await),
             None => None,
@@ -564,7 +598,73 @@ impl EncryptionService {
         let row = find_key_row(&self.db, &network, loc.path())
             .await?
             .ok_or(EncryptionServiceError::KeyNotFound)?;
-        descriptor(row)
+        self.with_named_kem(loc, descriptor(row)?).await
+    }
+
+    /// Adds the named key's ML-KEM-768 public key, its hash and this node's
+    /// attestation to a descriptor, when the network has an ML-KEM half and
+    /// the key is not deleted.
+    async fn with_named_kem(
+        &self,
+        loc: &KeyLocation,
+        mut descriptor: KeyDescriptor,
+    ) -> Result<KeyDescriptor, EncryptionServiceError> {
+        if descriptor.state == KeyState::Deleted {
+            return Ok(descriptor);
+        }
+        let network = network_of(loc)?;
+        let Some(net) = encryption_network::Entity::find_by_id(network.to_string())
+            .one(&self.db)
+            .await?
+        else {
+            return Ok(descriptor);
+        };
+        self.verify_network_kem_key(
+            &net.network_id,
+            net.public_kem_key.as_deref(),
+            net.sealed_kem_seed.as_deref(),
+        )?;
+        let Some(sealed_kem_seed) = net.sealed_kem_seed.as_deref() else {
+            return Ok(descriptor);
+        };
+        let seed = match loc.kind() {
+            KeyKind::Deterministic => None,
+            KeyKind::Deletable => {
+                // A row deleted or changed since the descriptor was read
+                // answers without an ML-KEM key rather than another
+                // version's.
+                let Some(row) = find_key_row(&self.db, &network, loc.path()).await? else {
+                    return Ok(descriptor);
+                };
+                let Some(sealed_seed) = row
+                    .sealed_seed
+                    .as_deref()
+                    .filter(|_| row.key_version == descriptor.key_version)
+                else {
+                    return Ok(descriptor);
+                };
+                Some(
+                    self.backend
+                        .open_seed(sealed_seed)
+                        .map_err(|_| EncryptionServiceError::CorruptKeyRow)?,
+                )
+            }
+        };
+        let kem = self.backend.derive_named_kem_public_key(
+            sealed_kem_seed,
+            &canonical_key_urn(loc),
+            seed.as_ref(),
+        )?;
+        descriptor.key_attestation = self.sign_key_attestation(
+            &net.network_id,
+            Some(loc.path()),
+            descriptor.key_version,
+            &descriptor.public_encryption_key,
+            &kem,
+        );
+        descriptor.public_kem_key_hash = Some(hash_hex(&kem));
+        descriptor.public_kem_key = Some(kem);
+        Ok(descriptor)
     }
 
     /// Unauthenticated public GET. A deletable key (under `apps/` or
@@ -588,11 +688,36 @@ impl EncryptionService {
         let public =
             self.backend
                 .derive_named_public_key(&network_secret, &canonical_key_urn(loc), None)?;
+        self.verify_network_kem_key(
+            &net.network_id,
+            net.public_kem_key.as_deref(),
+            net.sealed_kem_seed.as_deref(),
+        )?;
+        let public_kem_key = match net.sealed_kem_seed.as_deref() {
+            Some(sealed_kem_seed) => Some(self.backend.derive_named_kem_public_key(
+                sealed_kem_seed,
+                &canonical_key_urn(loc),
+                None,
+            )?),
+            None => None,
+        };
+        let key_attestation = public_kem_key.as_deref().and_then(|kem| {
+            self.sign_key_attestation(
+                &net.network_id,
+                Some(loc.path()),
+                KEY_VERSION_INITIAL,
+                &public,
+                kem,
+            )
+        });
         Ok(KeyPublic {
             network_id: network.to_string(),
             key_path: loc.path().to_string(),
             alg: ALG_X25519_AES256GCM.to_string(),
             key_version: KEY_VERSION_INITIAL,
+            public_kem_key_hash: public_kem_key.as_deref().map(hash_hex),
+            public_kem_key,
+            key_attestation,
             public_encryption_key: public,
         })
     }
@@ -651,16 +776,29 @@ impl EncryptionService {
             key_version: row.key_version,
             metadata: None,
         };
-        let symmetric = self
-            .backend
-            .unwrap_named(
+        self.verify_network_kem_key(
+            &net.network_id,
+            net.public_kem_key.as_deref(),
+            net.sealed_kem_seed.as_deref(),
+        )?;
+        let symmetric = match net.sealed_kem_seed.as_deref() {
+            Some(sealed_kem_seed) => self.backend.unwrap_named_hybrid(
+                &network_secret,
+                sealed_kem_seed,
+                &canonical_key_urn(loc),
+                seed.as_ref(),
+                wrapped_key,
+                &context,
+            ),
+            None => self.backend.unwrap_named(
                 &network_secret,
                 &canonical_key_urn(loc),
                 seed.as_ref(),
                 wrapped_key,
                 &context,
-            )
-            .map_err(EncryptionServiceError::KeyUnwrapFailed)?;
+            ),
+        }
+        .map_err(EncryptionServiceError::KeyUnwrapFailed)?;
         Ok((row.key_version, symmetric))
     }
 }

@@ -24,10 +24,10 @@ anyhow = "1"
 ed25519-dalek = { version = "2", default-features = false, features = ["std", "zeroize"] }
 aes-gcm = "0.10"
 async-trait.workspace = true
-# No default HTTPS client: the SDK's default pulls in rustls with aws-lc-rs,
-# which next to the `ring` provider rustls already uses here leaves rustls
-# without an unambiguous default CryptoProvider. The client is built on ring
-# in `storage::s3::http_client`.
+# No default HTTPS client: the S3 client is built on ring in
+# `storage::s3::http_client`. rustls has both providers compiled in, so
+# `main` installs the process default (`tls_provider`: aws-lc-rs with
+# X25519MLKEM768 preferred) before any TLS client is built.
 aws-config = { version = "1", default-features = false, features = ["rt-tokio", "credentials-process", "sso"] }
 aws-sdk-s3 = { version = "1", default-features = false, features = ["rt-tokio", "http-1x"] }
 aws-smithy-http-client = { version = "1", features = ["rustls-ring"] }
@@ -69,8 +69,9 @@ tempfile = "3"
 tokio = { version = "1", features = ["rt", "macros", "rt-multi-thread", "signal", "net", "sync", "time", "io-util", "fs"] }
 tokio-stream = { version = "0.1", features = ["fs"] }
 tokio-util = { version = "0.7", features = ["compat"] }
-tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "logging", "tls12"] }
-rustls = { version = "0.23", default-features = false, features = ["ring", "logging", "std", "tls12"] }
+# aws-lc-rs provides the hybrid X25519MLKEM768 group (see `tls_provider`).
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "aws-lc-rs", "logging", "tls12"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "aws-lc-rs", "prefer-post-quantum", "logging", "std", "tls12"] }
 rustls-pemfile = "2"
 tokio-tungstenite = { version = "0.24", default-features = false, features = ["connect", "handshake", "rustls-tls-webpki-roots"] }
 rcgen = { version = "0.13", default-features = false, features = ["pem", "ring"] }

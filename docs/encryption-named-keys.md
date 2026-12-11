@@ -41,18 +41,51 @@ ML-KEM secret followed by the X25519 secret, with both ciphertexts and both
 recipient keys in the info. The format is shared with the JavaScript SDK and
 checked against its vectors.
 
-A network has an ML-KEM half only when it was created while
-`[global.encryption_network] network_kem_v3` is on (default off, env
-`TINYCLOUD_ENCRYPTION_NETWORK__NETWORK_KEM_V3`). The half is a fresh random
-64-byte seed, sealed like the X25519 secret and never derived from it. Its
-encapsulation key is advertised as `publicKemKey` on the network descriptor;
-a network without one omits the field. Existing networks are never given a
-half, and nothing is re-wrapped.
+A network created while `[global.encryption_network] network_kem_v3` is on
+(the default; env `TINYCLOUD_ENCRYPTION_NETWORK__NETWORK_KEM_V3`) gets an
+ML-KEM half: a fresh random 64-byte seed, sealed like the X25519 secret and
+never derived from it. Its encapsulation key is advertised as `publicKemKey`
+on the network descriptor, with `publicKemKeyHash` (hex SHA-256) and a
+`keyAttestation`; a network without a half omits all three. The creation
+transcript of a network with a half is the canonical hash of
+`{type: "tinycloud.encryption.network-key-transcript/v1",
+publicEncryptionKeyHash, publicKemKeyHash}`.
 
-The network key of a network with a half opens v1, v2 and v3 wraps. A v3
-request to a network without a half, or to a named key, is refused as an
-algorithm mismatch. `key_wrap_require_v2` accepts v3 as well as v2. Receiver
-responses stay v1 or v2: receivers have no ML-KEM key.
+`keyAttestation` is a `tinycloud.encryption.network-key-attestation/v1`
+object: `networkId`, `keyPath` (named keys only), `keyVersion`, `alg` (the v3
+identifier), `publicEncryptionKeyHash`, `publicKemKeyHash`, `nodeId` and
+`nodeSignature`, an Ed25519 signature by `nodeId` over the canonical JSON of
+the other fields. Clients check it against a network member before sealing a
+v3 wrap. On every load the node re-derives the ML-KEM key from the sealed seed
+and refuses a network whose stored key does not match.
+
+Each named key of a network with a half has its own ML-KEM-768 key, derived
+per key path (and per-key seed for deletable keys) from the network seed with
+HKDF-SHA256 (salt `tinycloud.encryption.named-kem-key/v1`, info
+`deterministic\n<urn>` or `seeded\n<urn>`; deterministic keys stay at version 1,
+while a deletable key first extracts with its own seed and rotates by issuing a
+fresh seed, so deleting that seed removes both halves). Key descriptors and `GET`
+key public views carry `publicKemKey`, `publicKemKeyHash` and a `keyAttestation`
+with `keyPath`.
+
+Root and named keys of a network with a half open v1, v2 and v3 wraps. A v3
+request to a network without a half is refused as an algorithm mismatch.
+`key_wrap_require_v2` accepts v3 as well as v2.
+
+A decrypt request may carry `receiverKemPublicKey` (base64 ML-KEM-768
+encapsulation key, covered by the body hash). The response is then a v3 wrap to
+both receiver keys, with `alg` set to the v3 identifier and
+`receiverKemPublicKeyHash` set to the canonical hash of the base64 string.
+Without it the response follows `key_wrap_v2`. A malformed receiver ML-KEM key
+is refused with 400.
+
+`network_kem_backfill` (default off, env
+`TINYCLOUD_ENCRYPTION_NETWORK__NETWORK_KEM_BACKFILL`) gives existing networks a
+half after start-up, in batches in `network_id` order. Each network is updated
+by a conditional update in its own transaction with a completed `kem-backfill`
+ceremony row, so a run stopped at any point resumes safely and never replaces a
+half. It logs counts only. Data keys live in client-signed KV envelopes, so the
+node never rewrites them; clients re-wrap envelopes to v3.
 
 Details: TC-2518
 

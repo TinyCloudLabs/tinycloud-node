@@ -63,6 +63,7 @@ fn starts_server(args: &[std::ffi::OsString]) -> bool {
 
 fn main() {
     install_panic_hook();
+    tinycloud::tls_provider::install_process_default();
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     if !starts_server(&args) {
         if let Err(e) = tinycloud::cli::run() {

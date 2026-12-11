@@ -13,7 +13,8 @@ use sea_orm::{
     error::{RuntimeErr, SqlxError},
     ActiveModelTrait,
     ActiveValue::Set,
-    ColumnTrait, DatabaseTransaction, DbErr, EntityTrait, PaginatorTrait, QueryFilter,
+    ColumnTrait, DatabaseTransaction, DbErr, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder,
+    QuerySelect,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -33,8 +34,9 @@ use crate::models::{
 use crate::util::InvocationInfo;
 
 use super::backend::{
-    validate_receiver_public_key, wrapped_key_version, KeyBackend, KeyBackendError, KeyWrapContext,
-    KeyWrapPurpose, KeyWrapVersion,
+    ml_kem_768_public_key_is_reduced, validate_receiver_public_key, wrapped_key_version,
+    KeyBackend, KeyBackendError, KeyWrapContext, KeyWrapPurpose, KeyWrapVersion,
+    ML_KEM_768_PUBLIC_KEY_BYTES,
 };
 use super::canonical::{canonical_hash, canonical_json_bytes, hash_hex};
 use super::deletion_ledger::DeletionLedger;
@@ -51,8 +53,9 @@ use super::protocol::{
     KEY_DESCRIBE_TYPE, KEY_UNBLOCK_ACTION, NETWORK_ADMIN_TYPE,
 };
 use super::types::{
-    KeyBackendKind, NetworkDescriptor, NetworkMemberDescriptor, NetworkState, Threshold,
-    ALG_X25519_AES256GCM, ALG_X25519_HKDF_AES256GCM, ALG_X25519_MLKEM768_HKDF_AES256GCM,
+    KeyBackendKind, NetworkDescriptor, NetworkKeyAttestation, NetworkMemberDescriptor,
+    NetworkState, Threshold, ALG_X25519_AES256GCM, ALG_X25519_HKDF_AES256GCM,
+    ALG_X25519_MLKEM768_HKDF_AES256GCM, NETWORK_KEY_ATTESTATION_TYPE, NETWORK_KEY_TRANSCRIPT_TYPE,
 };
 
 const DEFAULT_INVOCATION_TTL_SECONDS: i64 = 300;
@@ -155,10 +158,10 @@ fn check_alg_and_version(
     body: &DecryptRequestBody,
     facts: &DecryptFacts,
 ) -> Result<(), EncryptionServiceError> {
-    // v3 (hybrid) is accepted only for the network key of a network that
-    // has an ML-KEM half. Named keys have none.
-    let v3_allowed =
-        matches!(target, DecryptTarget::Root(_)) && descriptor.public_kem_key.is_some();
+    // v3 (hybrid) is accepted for the network key and the named keys of a
+    // network that has an ML-KEM half.
+    let _ = target;
+    let v3_allowed = descriptor.public_kem_key.is_some();
     let alg_allowed = match body.alg.as_str() {
         ALG_X25519_AES256GCM | ALG_X25519_HKDF_AES256GCM => true,
         ALG_X25519_MLKEM768_HKDF_AES256GCM => v3_allowed,
@@ -243,7 +246,7 @@ pub enum EncryptionServiceError {
     Backend(#[from] KeyBackendError),
     #[error("decrypt request body is malformed: {0}")]
     InvalidBody(String),
-    #[error("receiver_key_invalid: receiverPublicKey must be a 32-byte X25519 public key that is not a low-order point")]
+    #[error("receiver_key_invalid: receiverPublicKey must be a 32-byte X25519 public key that is not a low-order point, and receiverKemPublicKey, when present, a 1184-byte ML-KEM-768 encapsulation key")]
     InvalidReceiverPublicKey,
     #[error("hex decode error: {0}")]
     Base64(&'static str),
@@ -277,6 +280,8 @@ pub enum EncryptionServiceError {
     StraySecretKeyRows(u64),
 }
 
+const VERIFIED_KEM_KEYS_CAP: usize = 4096;
+
 pub struct EncryptionService {
     pub(super) db: RecoveringConnection,
     pub(super) node_did: String,
@@ -286,6 +291,10 @@ pub struct EncryptionService {
     key_wrap_version: KeyWrapVersion,
     key_wrap_require_v2: bool,
     network_kem: bool,
+    /// `(network_id, public_kem_key hash, sealed_kem_seed hash)` entries
+    /// whose stored ML-KEM public key has been checked against its sealed
+    /// seed, capped at [`VERIFIED_KEM_KEYS_CAP`] entries.
+    verified_kem_keys: std::sync::Mutex<std::collections::HashSet<String>>,
     pub(super) sqlite_writer_lock: Option<Arc<tokio::sync::Mutex<()>>>,
     pub(super) key_cap_per_network: u64,
     pub(super) deletion_ledger: Option<Arc<DeletionLedger>>,
@@ -313,6 +322,17 @@ pub struct CreateNetworkRequest {
     pub threshold: Threshold,
 }
 
+/// One batch of [`EncryptionService::backfill_network_kem_batch`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct KemBackfillBatch {
+    /// Networks given an ML-KEM-768 half by this batch.
+    pub upgraded: u64,
+    /// Networks in the batch another writer had already given a half.
+    pub already_done: u64,
+    /// Resume point for the next batch; `None` when no network is left.
+    pub next_after: Option<String>,
+}
+
 #[derive(Debug, Clone)]
 pub struct VerifiedDecrypt {
     pub response: DecryptResponseBody,
@@ -333,7 +353,8 @@ impl EncryptionService {
             invocation_ttl_seconds: DEFAULT_INVOCATION_TTL_SECONDS,
             key_wrap_version: KeyWrapVersion::V1,
             key_wrap_require_v2: false,
-            network_kem: false,
+            network_kem: true,
+            verified_kem_keys: Default::default(),
             sqlite_writer_lock: None,
             key_cap_per_network: DEFAULT_KEY_CAP_PER_NETWORK,
             deletion_ledger: None,
@@ -360,7 +381,8 @@ impl EncryptionService {
             invocation_ttl_seconds: DEFAULT_INVOCATION_TTL_SECONDS,
             key_wrap_version: KeyWrapVersion::V1,
             key_wrap_require_v2: false,
-            network_kem: false,
+            network_kem: true,
+            verified_kem_keys: Default::default(),
             sqlite_writer_lock: None,
             key_cap_per_network: DEFAULT_KEY_CAP_PER_NETWORK,
             deletion_ledger: None,
@@ -390,9 +412,10 @@ impl EncryptionService {
     }
 
     /// Give each network created from now on an ML-KEM-768 half (key wrap
-    /// v3) and advertise it as `publicKemKey`. Existing networks are never
-    /// changed. A network that has a half opens v3 wraps whether or not this
-    /// is on.
+    /// v3) and advertise it as `publicKemKey`, with its hash and a signed key
+    /// attestation. On by default. Existing networks gain a half through
+    /// [`EncryptionService::backfill_network_kem`]. A network that has a half
+    /// opens v3 wraps whether or not this is on.
     pub fn with_network_kem(mut self, enabled: bool) -> Self {
         self.network_kem = enabled;
         self
@@ -591,7 +614,10 @@ impl EncryptionService {
         .await?;
         self.create_fault_point(1)?;
 
-        let transcript = hash_hex(&generated.public_key);
+        let transcript = key_transcript(
+            &generated.public_key,
+            kem.as_ref().map(|kem| kem.public_kem_key.as_slice()),
+        );
         let (public_kem_key, sealed_kem_seed) = match kem {
             Some(kem) => (Some(kem.public_kem_key), Some(kem.sealed_kem_seed)),
             None => (None, None),
@@ -652,12 +678,15 @@ impl EncryptionService {
             state: NetworkState::Active,
             public_encryption_key: generated.public_key,
             public_kem_key,
+            public_kem_key_hash: None,
+            key_attestation: None,
             alg: generated.alg,
             key_version: 1,
             key_backend: self.backend.kind(),
             created_at: now.clone(),
             updated_at: now,
-        })
+        }
+        .attested(self))
     }
 
     /// Completes an active network row that has no member, keeping its key.
@@ -678,6 +707,11 @@ impl EncryptionService {
         if has_member || existing.state != NetworkState::Active.as_str() || !ours {
             return Err(EncryptionServiceError::NetworkAlreadyExists);
         }
+        self.verify_network_kem_key(
+            &existing.network_id,
+            existing.public_kem_key.as_deref(),
+            existing.sealed_kem_seed.as_deref(),
+        )?;
 
         let now = now_rfc3339();
         encryption_network_member::ActiveModel {
@@ -690,7 +724,7 @@ impl EncryptionService {
         .insert(tx)
         .await?;
 
-        let transcript = hash_hex(&existing.public_key);
+        let transcript = key_transcript(&existing.public_key, existing.public_kem_key.as_deref());
         let unfinished = encryption_ceremony::Entity::find()
             .filter(encryption_ceremony::Column::NetworkId.eq(network_id.to_string()))
             .filter(encryption_ceremony::Column::State.eq("started"))
@@ -719,12 +753,15 @@ impl EncryptionService {
             state: NetworkState::Active,
             public_encryption_key: existing.public_key,
             public_kem_key: existing.public_kem_key,
+            public_kem_key_hash: None,
+            key_attestation: None,
             alg: existing.alg,
             key_version: existing.key_version,
             key_backend: self.backend.kind(),
             created_at: existing.created_at,
             updated_at: existing.updated_at,
-        })
+        }
+        .attested(self))
     }
 
     /// Test hook: fails the create after the numbered insert.
@@ -789,6 +826,11 @@ impl EncryptionService {
         }
         let backend =
             KeyBackendKind::parse(&model.key_backend).unwrap_or(KeyBackendKind::LocalOneOfOne);
+        self.verify_network_kem_key(
+            &model.network_id,
+            model.public_kem_key.as_deref(),
+            model.sealed_kem_seed.as_deref(),
+        )?;
 
         let descriptor = NetworkDescriptor {
             network_id: network_id.clone(),
@@ -802,13 +844,242 @@ impl EncryptionService {
             state,
             public_encryption_key: model.public_key,
             public_kem_key: model.public_kem_key,
+            public_kem_key_hash: None,
+            key_attestation: None,
             alg: model.alg,
             key_version: model.key_version,
             key_backend: backend,
             created_at: model.created_at,
             updated_at: model.updated_at,
-        };
+        }
+        .attested(self);
         Ok((descriptor, sealed_private_key))
+    }
+
+    /// Checks a network's stored ML-KEM-768 public key against its sealed
+    /// seed: the key held by the seed must be the stored key, and the two
+    /// columns are set together. A checked pair is remembered.
+    pub(super) fn verify_network_kem_key(
+        &self,
+        network_id: &str,
+        public_kem_key: Option<&[u8]>,
+        sealed_kem_seed: Option<&[u8]>,
+    ) -> Result<(), EncryptionServiceError> {
+        let (public_kem_key, sealed_kem_seed) = match (public_kem_key, sealed_kem_seed) {
+            (None, None) => return Ok(()),
+            (Some(public), Some(sealed)) => (public, sealed),
+            _ => return Err(self.kem_key_mismatch()),
+        };
+        let checked = format!(
+            "{network_id}\n{}\n{}",
+            hash_hex(public_kem_key),
+            hash_hex(sealed_kem_seed)
+        );
+        if self
+            .verified_kem_keys
+            .lock()
+            .map(|set| set.contains(&checked))
+            .unwrap_or(false)
+        {
+            return Ok(());
+        }
+        let opened = self
+            .backend
+            .kem_public_key(sealed_kem_seed)
+            .map_err(|_| self.kem_key_mismatch())?;
+        if opened.as_slice() != public_kem_key {
+            return Err(self.kem_key_mismatch());
+        }
+        if let Ok(mut set) = self.verified_kem_keys.lock() {
+            if set.len() >= VERIFIED_KEM_KEYS_CAP && !set.contains(&checked) {
+                set.clear();
+            }
+            set.insert(checked);
+        }
+        Ok(())
+    }
+
+    fn kem_key_mismatch(&self) -> EncryptionServiceError {
+        tracing::error!(
+            target: "tinycloud::encryption_network",
+            event = "network_kem_key_mismatch",
+            "a stored network ML-KEM public key does not match its sealed seed"
+        );
+        EncryptionServiceError::Backend(KeyBackendError::KemKeyMismatch)
+    }
+
+    #[cfg(test)]
+    pub(super) fn verified_kem_keys_len(&self) -> usize {
+        self.verified_kem_keys
+            .lock()
+            .map(|set| set.len())
+            .unwrap_or(0)
+    }
+
+    /// This node's signed [`NetworkKeyAttestation`] for a network with an
+    /// ML-KEM-768 half.
+    fn network_key_attestation(
+        &self,
+        descriptor: &NetworkDescriptor,
+    ) -> Option<NetworkKeyAttestation> {
+        self.sign_key_attestation(
+            &descriptor.network_id.to_string(),
+            None,
+            descriptor.key_version,
+            &descriptor.public_encryption_key,
+            descriptor.public_kem_key.as_deref()?,
+        )
+    }
+
+    /// This node's signed [`NetworkKeyAttestation`] for the given public keys
+    /// of a network (`key_path` `None`) or of one of its named keys.
+    pub(super) fn sign_key_attestation(
+        &self,
+        network_id: &str,
+        key_path: Option<&str>,
+        key_version: i64,
+        public_encryption_key: &[u8],
+        public_kem_key: &[u8],
+    ) -> Option<NetworkKeyAttestation> {
+        let mut attestation = NetworkKeyAttestation {
+            ty: NETWORK_KEY_ATTESTATION_TYPE.to_string(),
+            network_id: network_id.to_string(),
+            key_path: key_path.map(str::to_string),
+            key_version,
+            alg: ALG_X25519_MLKEM768_HKDF_AES256GCM.to_string(),
+            public_encryption_key_hash: hash_hex(public_encryption_key),
+            public_kem_key_hash: hash_hex(public_kem_key),
+            node_id: self.node_did.clone(),
+            node_signature: String::new(),
+        };
+        let mut value = serde_json::to_value(&attestation).ok()?;
+        if let Value::Object(map) = &mut value {
+            map.remove("nodeSignature");
+        }
+        attestation.node_signature = self.sign_bytes(&canonical_json_bytes(&value)).ok()?;
+        Some(attestation)
+    }
+
+    /// Gives up to `limit` active networks of this backend that have no
+    /// ML-KEM-768 half one, in `network_id` order after `after`. Each network
+    /// is updated in its own transaction by a conditional update that only
+    /// matches a row whose half is still empty, together with a completed
+    /// `kem-backfill` ceremony recording the new transcript. Re-running a
+    /// batch, or starting again from `None` after a restart, is safe: a
+    /// network that already has a half is never matched again.
+    pub async fn backfill_network_kem_batch(
+        &self,
+        after: Option<&str>,
+        limit: u64,
+    ) -> Result<KemBackfillBatch, EncryptionServiceError> {
+        let mut query = encryption_network::Entity::find()
+            .filter(encryption_network::Column::PublicKemKey.is_null())
+            .filter(encryption_network::Column::SealedKemSeed.is_null())
+            .filter(encryption_network::Column::SealedPrivateKey.is_not_null())
+            .filter(encryption_network::Column::State.eq(NetworkState::Active.as_str()))
+            .filter(encryption_network::Column::KeyBackend.eq(self.backend.kind().as_str()))
+            .order_by_asc(encryption_network::Column::NetworkId)
+            .limit(limit.max(1));
+        if let Some(after) = after {
+            query = query.filter(encryption_network::Column::NetworkId.gt(after));
+        }
+        let rows = query.all(&self.db).await?;
+        let mut batch = KemBackfillBatch::default();
+        let full = rows.len() as u64 >= limit.max(1);
+        for row in rows {
+            let kem = self.backend.generate_kem()?;
+            let transcript = key_transcript(&row.public_key, Some(&kem.public_kem_key));
+            let _writer = match &self.sqlite_writer_lock {
+                Some(lock) => Some(lock.lock().await),
+                None => None,
+            };
+            let tx = begin_write_transaction(&self.db, None).await?;
+            let now = now_rfc3339();
+            let updated = encryption_network::Entity::update_many()
+                .col_expr(
+                    encryption_network::Column::PublicKemKey,
+                    sea_orm::sea_query::Expr::value(kem.public_kem_key.clone()),
+                )
+                .col_expr(
+                    encryption_network::Column::SealedKemSeed,
+                    sea_orm::sea_query::Expr::value(kem.sealed_kem_seed.clone()),
+                )
+                .col_expr(
+                    encryption_network::Column::UpdatedAt,
+                    sea_orm::sea_query::Expr::value(now.clone()),
+                )
+                .filter(encryption_network::Column::NetworkId.eq(row.network_id.clone()))
+                .filter(encryption_network::Column::PublicKemKey.is_null())
+                .filter(encryption_network::Column::SealedKemSeed.is_null())
+                .exec(&tx)
+                .await?;
+            if updated.rows_affected == 1 {
+                encryption_ceremony::ActiveModel {
+                    ceremony_id: Set(format!("ceremony:{}:kem-backfill:{now}", row.network_id)),
+                    network_id: Set(row.network_id.clone()),
+                    kind: Set("kem-backfill".to_string()),
+                    state: Set("completed".to_string()),
+                    transcript_hash: Set(Some(transcript)),
+                    started_at: Set(now.clone()),
+                    completed_at: Set(Some(now)),
+                    failure: Set(None),
+                }
+                .insert(&tx)
+                .await?;
+                tx.commit().await?;
+                batch.upgraded += 1;
+            } else {
+                tx.rollback().await?;
+                batch.already_done += 1;
+            }
+            batch.next_after = Some(row.network_id);
+        }
+        if !full {
+            batch.next_after = None;
+        }
+        Ok(batch)
+    }
+
+    /// Runs [`Self::backfill_network_kem_batch`] until no network is left,
+    /// pausing `pause` between batches. Logs counts only. A failed batch is
+    /// logged and ends this run; the next run resumes from the start, where
+    /// every network already done is skipped.
+    pub async fn run_network_kem_backfill(&self, batch_size: u64, pause: std::time::Duration) {
+        let mut after: Option<String> = None;
+        let (mut upgraded, mut already_done) = (0u64, 0u64);
+        loop {
+            match self
+                .backfill_network_kem_batch(after.as_deref(), batch_size)
+                .await
+            {
+                Ok(batch) => {
+                    upgraded += batch.upgraded;
+                    already_done += batch.already_done;
+                    match batch.next_after {
+                        Some(next) => after = Some(next),
+                        None => break,
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        target: "tinycloud::encryption_network",
+                        event = "network_kem_backfill_failed",
+                        upgraded,
+                        error_kind = key_denial_outcome(&err),
+                        "network ML-KEM backfill stopped; the next run resumes it"
+                    );
+                    return;
+                }
+            }
+            tokio::time::sleep(pause).await;
+        }
+        tracing::info!(
+            target: "tinycloud::encryption_network",
+            event = "network_kem_backfill_completed",
+            upgraded,
+            already_done,
+            "network ML-KEM backfill completed"
+        );
     }
 
     /// The sealed ML-KEM seed of a network's hybrid half, read only for a v3
@@ -1165,6 +1436,7 @@ impl EncryptionService {
         let wrapped_key_bytes =
             decode_base64(&body.encrypted_symmetric_key).map_err(EncryptionServiceError::Base64)?;
         check_receiver_public_key(&receiver_key_bytes)?;
+        let receiver_kem_key = receiver_kem_public_key(&body)?;
         check_wrapped_algorithm(&body.alg, &wrapped_key_bytes)?;
         self.check_key_wrap_policy(&wrapped_key_bytes)?;
 
@@ -1244,11 +1516,11 @@ impl EncryptionService {
             purpose: KeyWrapPurpose::ReceiverKey,
             ..context
         };
-        let rewrapped = self.backend.rewrap(
+        let (rewrapped, response_alg) = self.rewrap_response(
             &symmetric,
             &receiver_key_bytes,
+            receiver_kem_key.as_ref(),
             &response_context,
-            self.key_wrap_version,
         )?;
 
         let mut response = DecryptResponseBody {
@@ -1258,8 +1530,9 @@ impl EncryptionService {
             invocation_cid: invocation_cid.clone(),
             encrypted_symmetric_key_hash: expected_key_hash,
             receiver_public_key_hash: expected_receiver_hash,
+            receiver_kem_public_key_hash: receiver_kem_key.map(|(_, hash)| hash),
             wrapped_key: encode_base64(&rewrapped),
-            alg: self.key_wrap_version.alg().to_string(),
+            alg: response_alg.to_string(),
             key_version: descriptor.key_version,
             request_hash: request_hash.clone(),
             node_id: self.node_did.clone(),
@@ -1320,6 +1593,7 @@ impl EncryptionService {
         let receiver_key =
             decode_base64(&body.receiver_public_key).map_err(EncryptionServiceError::Base64)?;
         check_receiver_public_key(&receiver_key)?;
+        receiver_kem_public_key(&body)?;
         let wrapped =
             decode_base64(&body.encrypted_symmetric_key).map_err(EncryptionServiceError::Base64)?;
         check_wrapped_algorithm(&body.alg, &wrapped)?;
@@ -1396,6 +1670,7 @@ impl EncryptionService {
         let receiver_key_bytes =
             decode_base64(&body.receiver_public_key).map_err(EncryptionServiceError::Base64)?;
         check_receiver_public_key(&receiver_key_bytes)?;
+        let receiver_kem_key = receiver_kem_public_key(&body)?;
         let wrapped_key_bytes =
             decode_base64(&body.encrypted_symmetric_key).map_err(EncryptionServiceError::Base64)?;
         check_wrapped_algorithm(&body.alg, &wrapped_key_bytes)?;
@@ -1510,11 +1785,11 @@ impl EncryptionService {
             key_version,
             ..context
         };
-        let rewrapped = self.backend.rewrap(
+        let (rewrapped, response_alg) = self.rewrap_response(
             &symmetric,
             &receiver_key_bytes,
+            receiver_kem_key.as_ref(),
             &response_context,
-            self.key_wrap_version,
         )?;
 
         let mut response = DecryptResponseBody {
@@ -1524,8 +1799,9 @@ impl EncryptionService {
             invocation_cid: invocation_cid.clone(),
             encrypted_symmetric_key_hash: expected_key_hash,
             receiver_public_key_hash: expected_receiver_hash,
+            receiver_kem_public_key_hash: receiver_kem_key.map(|(_, hash)| hash),
             wrapped_key: encode_base64(&rewrapped),
-            alg: self.key_wrap_version.alg().to_string(),
+            alg: response_alg.to_string(),
             key_version,
             request_hash: request_hash.clone(),
             node_id: self.node_did.clone(),
@@ -1542,6 +1818,34 @@ impl EncryptionService {
         })
     }
 
+    /// Wraps the opened key for the receiver. A request with a receiver
+    /// ML-KEM key gets a v3 (hybrid) wrap; one without gets the configured
+    /// X25519 format.
+    fn rewrap_response(
+        &self,
+        symmetric: &[u8],
+        receiver_public_key: &[u8],
+        receiver_kem_key: Option<&(Vec<u8>, String)>,
+        context: &KeyWrapContext<'_>,
+    ) -> Result<(Vec<u8>, &'static str), EncryptionServiceError> {
+        match receiver_kem_key {
+            Some((kem_key, _)) => Ok((
+                self.backend
+                    .rewrap_hybrid(symmetric, receiver_public_key, kem_key, context)?,
+                KeyWrapVersion::V3.alg(),
+            )),
+            None => Ok((
+                self.backend.rewrap(
+                    symmetric,
+                    receiver_public_key,
+                    context,
+                    self.key_wrap_version,
+                )?,
+                self.key_wrap_version.alg(),
+            )),
+        }
+    }
+
     fn sign_response(
         &self,
         response: &DecryptResponseBody,
@@ -1551,17 +1855,21 @@ impl EncryptionService {
         if let Value::Object(map) = &mut value {
             map.remove("nodeSignature");
         }
-        let message = canonical_json_bytes(&value);
+        self.sign_bytes(&canonical_json_bytes(&value))
+    }
+
+    /// Base64 Ed25519 signature by the node keypair.
+    fn sign_bytes(&self, message: &[u8]) -> Result<String, EncryptionServiceError> {
         if let Some(keypair) = &self.node_keypair {
             let signature = keypair
-                .sign(&message)
+                .sign(message)
                 .map_err(|err| EncryptionServiceError::Signing(err.to_string()))?;
             return Ok(encode_base64(&signature));
         }
 
         // Unit tests can construct the service with only a node DID. Keep the
         // wire format as base64 bytes even for that unsigned test mode.
-        Ok(encode_base64(&hash_hex(&message).into_bytes()))
+        Ok(encode_base64(&hash_hex(message).into_bytes()))
     }
 
     fn verify_invocation_signature(
@@ -1741,6 +2049,24 @@ fn check_receiver_public_key(receiver_key: &[u8]) -> Result<(), EncryptionServic
         .map_err(|_| EncryptionServiceError::InvalidReceiverPublicKey)
 }
 
+/// Decodes and checks the optional `receiverKemPublicKey`: a 1184-byte
+/// ML-KEM-768 encapsulation key that passes the FIPS 203 modulus check.
+/// Returns the key with its canonical hash. Runs before the `/invoke` replay
+/// reservation, so a refused request is not consumed.
+fn receiver_kem_public_key(
+    body: &DecryptRequestBody,
+) -> Result<Option<(Vec<u8>, String)>, EncryptionServiceError> {
+    let Some(encoded) = body.receiver_kem_public_key.as_deref() else {
+        return Ok(None);
+    };
+    let key = decode_base64(encoded).map_err(EncryptionServiceError::Base64)?;
+    if key.len() != ML_KEM_768_PUBLIC_KEY_BYTES || !ml_kem_768_public_key_is_reduced(&key) {
+        return Err(EncryptionServiceError::InvalidReceiverPublicKey);
+    }
+    let hash = canonical_hash(&Value::String(encoded.to_string()));
+    Ok(Some((key, hash)))
+}
+
 fn native_network_admin_facts(
     invocation: &InvocationInfo,
 ) -> Result<NetworkAdminFacts, EncryptionServiceError> {
@@ -1839,6 +2165,18 @@ pub struct WellKnownRecord {
         skip_serializing_if = "Option::is_none"
     )]
     pub public_kem_key: Option<String>,
+    #[serde(
+        rename = "publicKemKeyHash",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub public_kem_key_hash: Option<String>,
+    #[serde(
+        rename = "keyAttestation",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub key_attestation: Option<NetworkKeyAttestation>,
     pub state: String,
     pub key_backend: String,
 }
@@ -1853,9 +2191,34 @@ impl From<&NetworkDescriptor> for WellKnownRecord {
             key_version: d.key_version,
             public_encryption_key: encode_base64(&d.public_encryption_key),
             public_kem_key: d.public_kem_key.as_deref().map(encode_base64),
+            public_kem_key_hash: d.public_kem_key_hash.clone(),
+            key_attestation: d.key_attestation.clone(),
             state: d.state.as_str().to_string(),
             key_backend: d.key_backend.as_str().to_string(),
         }
+    }
+}
+
+/// The ceremony transcript hash. With an ML-KEM-768 half it is the canonical
+/// hash of both public key hashes; without one, the hash of the X25519 key.
+fn key_transcript(public_key: &[u8], public_kem_key: Option<&[u8]>) -> String {
+    match public_kem_key {
+        None => hash_hex(public_key),
+        Some(public_kem_key) => canonical_hash(&serde_json::json!({
+            "type": NETWORK_KEY_TRANSCRIPT_TYPE,
+            "publicEncryptionKeyHash": hash_hex(public_key),
+            "publicKemKeyHash": hash_hex(public_kem_key),
+        })),
+    }
+}
+
+impl NetworkDescriptor {
+    /// Fills `publicKemKeyHash` and this node's `keyAttestation` for a
+    /// network with an ML-KEM-768 half.
+    fn attested(mut self, service: &EncryptionService) -> Self {
+        self.public_kem_key_hash = self.public_kem_key.as_deref().map(hash_hex);
+        self.key_attestation = service.network_key_attestation(&self);
+        self
     }
 }
 
