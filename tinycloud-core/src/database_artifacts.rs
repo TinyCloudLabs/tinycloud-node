@@ -198,14 +198,14 @@ fn read_key_error(part: ArtifactPart, error: DataKeyError) -> DatabaseArtifactEr
 fn key_error_at(role: &'static str, error: DataKeyError) -> DatabaseArtifactError {
     match error {
         DataKeyError::UnknownKey { .. } => {
-            tracing::error!(
+            tracing::info!(
                 role,
                 "Sealed database artifact names a data key its space does not have"
             );
             DatabaseArtifactError::AtRestIntegrity { part: role }
         }
         error => {
-            tracing::warn!(role, %error, "At-rest keys unavailable for a sealed database artifact");
+            tracing::info!(role, %error, "At-rest keys unavailable for a sealed database artifact");
             DatabaseArtifactError::AtRestUnavailable
         }
     }
@@ -221,7 +221,7 @@ fn envelope_error(part: ArtifactPart, error: EnvelopeError) -> DatabaseArtifactE
 fn envelope_error_at(role: &'static str, error: EnvelopeError) -> DatabaseArtifactError {
     match error {
         EnvelopeError::Unsupported { version } => {
-            tracing::error!(
+            tracing::info!(
                 role,
                 version,
                 "Database artifact uses an unsupported at-rest format; upgrade the node"
@@ -232,7 +232,7 @@ fn envelope_error_at(role: &'static str, error: EnvelopeError) -> DatabaseArtifa
             }
         }
         error => {
-            tracing::error!(role, %error, "Database artifact failed its at-rest integrity check");
+            tracing::info!(role, %error, "Database artifact failed its at-rest integrity check");
             DatabaseArtifactError::AtRestIntegrity { part: role }
         }
     }
@@ -1874,7 +1874,7 @@ impl<'a> RowManifest<'a> {
                 (PayloadEncoding::LegacyPlaintext, None)
                 | (_, Some(PayloadEncoding::LegacyPlaintext)) => Ok(()),
                 _ => {
-                    tracing::error!(
+                    tracing::info!(
                         role = ROLE,
                         "Database artifact has sealed parts but no manifest tag"
                     );
@@ -1883,7 +1883,7 @@ impl<'a> RowManifest<'a> {
             };
         };
         let Some(keys) = keys else {
-            tracing::warn!(
+            tracing::info!(
                 role = ROLE,
                 "Sealed database artifact read with no at-rest keys configured"
             );
@@ -2126,7 +2126,7 @@ impl SeaOrmDatabaseArtifactRepository {
             .map_err(|error| envelope_error(part, error))?
         {
             PayloadEncoding::LegacyPlaintext if !view.legacy_readable() => {
-                tracing::error!(
+                tracing::info!(
                     role = part.as_str(),
                     "Legacy plaintext database artifact refused in strict at-rest mode"
                 );
@@ -2137,7 +2137,7 @@ impl SeaOrmDatabaseArtifactRepository {
             PayloadEncoding::LegacyPlaintext => PartDecoder::Plain,
             PayloadEncoding::Tce1 => {
                 let Some(provider) = view.provider.clone() else {
-                    tracing::warn!(
+                    tracing::info!(
                         role = part.as_str(),
                         "Sealed database artifact read with no at-rest keys configured"
                     );
@@ -2210,7 +2210,7 @@ impl SeaOrmDatabaseArtifactRepository {
             let slice = slice.unwrap_or_default();
             if slice.len() as u64 != len {
                 if sealed {
-                    tracing::error!(
+                    tracing::info!(
                         role = part.as_str(),
                         expected = expected_len,
                         "Sealed database artifact part is not its sealed length"
@@ -2300,7 +2300,7 @@ impl DatabaseArtifactRepository for SeaOrmDatabaseArtifactRepository {
         // Parts are plaintext (TC-887), so `strict` refuses them like any
         // legacy part.
         if meta.storage_mode == "checkpoint-parts-v1" && !self.at_rest_view().legacy_readable() {
-            tracing::error!(
+            tracing::info!(
                 role = ArtifactPart::Checkpoint.as_str(),
                 "Plaintext checkpoint parts refused in strict at-rest mode"
             );
@@ -2376,7 +2376,7 @@ impl DatabaseArtifactRepository for SeaOrmDatabaseArtifactRepository {
         // Checkpoint parts are plaintext (TC-887): `strict` refuses them as
         // `read_chunks` does.
         if meta.storage_mode == "checkpoint-parts-v1" && !self.at_rest_view().legacy_readable() {
-            tracing::error!(
+            tracing::info!(
                 role = part.as_str(),
                 "Plaintext checkpoint parts refused in strict at-rest mode"
             );

@@ -112,7 +112,7 @@ fn log_integrity_failure(kind: &'static str, why: &'static str, object: &str) {
         return;
     }
     let suppressed = SUPPRESSED.swap(0, Ordering::Relaxed);
-    tracing::error!(
+    tracing::info!(
         kind,
         why,
         object,
@@ -200,7 +200,7 @@ impl From<DataKeyError> for AtRestStoreError {
                     // Unwrapping a stored data key failed.
                     Self::KeyInconsistent("stored data key does not authenticate")
                 };
-                tracing::warn!(error = %source, reason = %mapped, "at-rest key store failure");
+                tracing::info!(error = %source, reason = %mapped, "at-rest key store failure");
                 mapped
             }
             _ => Self::KeyStore("key store failed"),
@@ -603,7 +603,7 @@ impl InvalidLengthLog {
     pub fn record(&mut self, object_len: u64) {
         self.seen += 1;
         if self.seen <= Self::LOGGED {
-            tracing::warn!(
+            tracing::info!(
                 object_len,
                 "sealed object size is not a valid TCE1 length; counted as 0 bytes"
             );
@@ -612,7 +612,7 @@ impl InvalidLengthLog {
 
     pub fn finish(self) {
         if self.seen > Self::LOGGED {
-            tracing::warn!(
+            tracing::info!(
                 total = self.seen,
                 "sealed objects with invalid TCE1 lengths (only the first were logged)"
             );

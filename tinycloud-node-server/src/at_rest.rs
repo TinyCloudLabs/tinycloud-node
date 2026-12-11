@@ -643,7 +643,7 @@ impl AtRestRuntime {
                         }
                         Ok(_) => {}
                         Err(reason) => {
-                            ::tracing::warn!(%reason, "at-rest escrow gate still closed")
+                            ::tracing::info!(%reason, "at-rest escrow gate still closed")
                         }
                     }
                 }
@@ -788,7 +788,7 @@ pub async fn setup(
         let _ = runtime.root_fingerprint.set(fingerprint);
     }
     if let Some(previous) = &roots.previous {
-        ::tracing::warn!(
+        ::tracing::info!(
             previous_root_fingerprint = %previous.fingerprint(),
             "a previous at-rest root is set; keys sealed under it are re-sealed under the current root"
         );
@@ -836,7 +836,7 @@ pub async fn setup(
                 (AtRestMode::Off, Ok(GatePass::Unescrowed)) => ::tracing::info!(
                     "at-rest keys unlocked; no escrow (escrow_none acknowledged); mode off"
                 ),
-                (AtRestMode::Off, Err(refusal)) => ::tracing::warn!(
+                (AtRestMode::Off, Err(refusal)) => ::tracing::info!(
                     reason = %refusal,
                     "at-rest keys unlocked; the escrow gate is not satisfied yet"
                 ),
@@ -858,7 +858,7 @@ pub async fn setup(
             "refusing to start: the key provider's at-rest root (fingerprint {}) does not open the stored at-rest keys; restore the root they were sealed under with `tinycloud-node node key restore <bundle>`",
             runtime.root_fingerprint().unwrap_or("?")
         ),
-        Some(KeyringState::Locked) => ::tracing::error!(
+        Some(KeyringState::Locked) => ::tracing::info!(
             mode = runtime.mode_name(),
             "at-rest keys are LOCKED: encrypted data is unavailable until two escrow holders recover the key (POST /at-rest/recovery/shares)"
         ),
