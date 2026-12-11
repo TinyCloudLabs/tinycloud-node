@@ -1,5 +1,5 @@
 //! Test-only identities: software P-256 keys that open `piv-p256` and
-//! `p256tag` stanzas exactly as age-plugin-yubikey does with the key on a
+//! `p256tagv2` stanzas exactly as age-plugin-yubikey does with the key on a
 //! YubiKey, so tests can round-trip shares sealed to hardware-key recipients.
 
 use std::io::Read;
@@ -15,7 +15,7 @@ pub(crate) use crate::RecipientPolicy;
 use crate::{Ark, ArkId, EscrowBundle, HolderRecipient, SharePayload};
 
 type Kem = hpke::kem::DhP256HkdfSha256;
-const P256TAG_SALT: &[u8] = b"age-encryption.org/p256tag";
+const P256TAGV2_SALT: &[u8] = b"age-encryption.org/p256tagv2";
 
 fn b64() -> base64::engine::GeneralPurpose {
     base64::engine::general_purpose::STANDARD_NO_PAD
@@ -35,13 +35,13 @@ pub(crate) fn tag_identity() -> (TagIdentity, String) {
 
 impl age::Identity for TagIdentity {
     fn unwrap_stanza(&self, stanza: &Stanza) -> Option<Result<FileKey, age::DecryptError>> {
-        if stanza.tag != "p256tag" || stanza.args.len() != 2 {
+        if stanza.tag != "p256tagv2" || stanza.args.len() != 2 {
             return None;
         }
         let enc = b64().decode(&stanza.args[1]).ok()?;
         let enc = <Kem as hpke::Kem>::EncappedKey::from_bytes(&enc).ok()?;
         let opened =
-            age_core::primitives::hpke_open::<Kem>(&enc, &self.0, P256TAG_SALT, &stanza.body)
+            age_core::primitives::hpke_open::<Kem>(&enc, &self.0, P256TAGV2_SALT, &stanza.body)
                 .ok()?;
         let key: [u8; 16] = opened.expose_secret().try_into().ok()?;
         Some(Ok(FileKey::new(Box::new(key))))

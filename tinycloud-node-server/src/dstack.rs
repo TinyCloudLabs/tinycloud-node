@@ -309,7 +309,15 @@ fn os_image_hash_from_info(info: &serde_json::Value) -> Result<String> {
 
 /// Check whether the dstack socket is reachable.
 pub fn is_available() -> bool {
-    std::path::Path::new(&socket_path()).exists()
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileTypeExt as _;
+        std::fs::metadata(socket_path()).is_ok_and(|meta| meta.file_type().is_socket())
+    }
+    #[cfg(not(unix))]
+    {
+        std::path::Path::new(&socket_path()).exists()
+    }
 }
 
 /// A one-shot stand-in for the dstack guest agent on a temporary Unix socket.

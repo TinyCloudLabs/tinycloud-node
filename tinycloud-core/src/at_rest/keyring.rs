@@ -292,7 +292,7 @@ async fn get_capped(
 ) -> Result<Option<Vec<u8>>, super::store::MirrorError> {
     match mirror.get(name).await {
         Err(e) if e.is::<MirrorObjectTooLarge>() => {
-            tracing::warn!(object = ?name, "ignoring an oversized at-rest mirror object");
+            tracing::info!(object = ?name, "ignoring an oversized at-rest mirror object");
             Ok(None)
         }
         other => other,
@@ -406,7 +406,7 @@ fn resolve_chain(
                     let ark = open_ark(w, &c.row.sealed, &id, g, &c.row.w_label).ok()?;
                     let mut row = c.row.clone();
                     row.chain = Some(chain_ark(&newer.0, &newer.1, &ark, &id, g));
-                    tracing::warn!(
+                    tracing::info!(
                         generation = g,
                         "at-rest ARK chain was missing or did not open; rebuilt it from the newer generation"
                     );
@@ -465,7 +465,7 @@ fn unlock_under_w(
                 Ok(found) => return Ok(Some(found)),
                 // The database's own newest row: a broken store, fail loudly.
                 Err(e) if c.from_db => return Err(e),
-                Err(e) => tracing::warn!(
+                Err(e) => tracing::info!(
                     generation = g,
                     error = %e,
                     "ignoring a mirrored ARK generation whose chain does not reach generation 1"
@@ -473,7 +473,7 @@ fn unlock_under_w(
             }
         }
         if g > db_newest {
-            tracing::warn!(
+            tracing::info!(
                 generation = g,
                 "ignoring a mirrored ARK generation the database lacks: it does not authenticate under this node's root"
             );
@@ -494,7 +494,7 @@ async fn persist_chosen(
     for row in chosen {
         match db.iter().find(|d| d.generation == row.generation) {
             None => {
-                tracing::warn!(
+                tracing::info!(
                     generation = row.generation,
                     "at-rest ARK row was missing from the database; restored an authenticated copy from the mirror"
                 );
@@ -550,7 +550,7 @@ async fn mirrored_rows(
             Ok(Some(bytes)) => bytes,
             Ok(None) => continue,
             Err(error) if tolerate_unreadable => {
-                tracing::warn!(object = ?name, %error, "ignoring an at-rest mirror object that can't be read");
+                tracing::info!(object = ?name, %error, "ignoring an at-rest mirror object that can't be read");
                 continue;
             }
             Err(error) => return Err(mirror_err(error)),
@@ -561,10 +561,10 @@ async fn mirrored_rows(
         match parsed {
             Ok(row) if row.generation >= 1 && row.ark_id.len() == 16 => rows.push(row),
             Ok(_) => {
-                tracing::warn!(object = ?name, "ignoring an at-rest mirror object with bad fields")
+                tracing::info!(object = ?name, "ignoring an at-rest mirror object with bad fields")
             }
             Err(error) => {
-                tracing::warn!(object = ?name, %error, "ignoring an unreadable at-rest mirror object")
+                tracing::info!(object = ?name, %error, "ignoring an unreadable at-rest mirror object")
             }
         }
     }
@@ -710,7 +710,7 @@ impl AtRestKeyring {
                     "a retired at-rest root key is stored next to live key material",
                 ));
             }
-            tracing::warn!("dropping key and escrow rows of a retired at-rest root key");
+            tracing::info!("dropping key and escrow rows of a retired at-rest root key");
             self.store.drop_retired_keys(&retired).await?;
             db = self.store.keys().await?;
             mirrored = mirrored_rows(&*self.mirror, !db.is_empty()).await?;
@@ -798,7 +798,7 @@ impl AtRestKeyring {
             self.mirror_keys(resealed).await?;
             *self.phase.write() = Phase::Unlocked(Arc::new(keys));
             if resealed {
-                tracing::warn!(
+                tracing::info!(
                     "at-rest keys stored under another root were re-sealed under the current root"
                 );
             }
@@ -817,7 +817,7 @@ impl AtRestKeyring {
                 persist_chosen(&self.store, &db, &chosen).await?;
                 self.mirror_keys(true).await?;
                 *self.phase.write() = Phase::Unlocked(Arc::new(keys));
-                tracing::warn!(
+                tracing::info!(
                     generations = chosen.len(),
                     "at-rest keys re-sealed from the previous root under the current root"
                 );
@@ -830,12 +830,12 @@ impl AtRestKeyring {
             Ok(b) => b,
             Err(e @ (AtRestError::Store(_) | AtRestError::Mirror(_))) => return Err(e),
             Err(error) => {
-                tracing::warn!(%error, "ignoring the pinned escrow bundle: it can't be read");
+                tracing::info!(%error, "ignoring the pinned escrow bundle: it can't be read");
                 None
             }
         };
         let (generation, ark_id) = locked_target(&db, &cands, pinned.as_ref())?;
-        tracing::warn!(
+        tracing::info!(
             generation,
             "at-rest keys locked: this node's root cannot unseal the ARK"
         );
@@ -898,7 +898,7 @@ impl AtRestKeyring {
         let strict = resealed || self.mirror_needs_rewrite().await;
         for row in self.store.keys().await? {
             if !opens_under(&self.w, &row) {
-                tracing::warn!(
+                tracing::info!(
                     generation = row.generation,
                     "not mirroring an at-rest ARK row that does not open under this node's root"
                 );
@@ -931,7 +931,7 @@ impl AtRestKeyring {
     fn mirror_soft(&self, result: Result<(), AtRestError>) -> Result<(), AtRestError> {
         match result {
             Err(AtRestError::Mirror(error)) if !self.config.require_mirror => {
-                tracing::warn!(%error, "at-rest key mirror could not be written; continuing (nothing is encrypted)");
+                tracing::info!(%error, "at-rest key mirror could not be written; continuing (nothing is encrypted)");
                 Ok(())
             }
             other => other,
@@ -1047,13 +1047,13 @@ impl AtRestKeyring {
         self.store.activate_escrow(row.clone()).await?;
         self.mirror_soft(self.mirror_escrow(&row).await)?;
         if created {
-            tracing::warn!(
+            tracing::info!(
                 generation = g,
                 efp = %row.efp,
                 "at-rest escrow bundle created; the escrow ceremony must verify it before encryption can be enabled"
             );
         } else {
-            tracing::warn!(
+            tracing::info!(
                 generation = g,
                 efp = %row.efp,
                 "at-rest escrow bundle was missing from the database; restored an authenticated copy from the mirror"
@@ -1075,14 +1075,14 @@ impl AtRestKeyring {
     /// Refused, unless [`Self::may_resplit`] allows replacing the ARK.
     async fn holders_changed(&self, g: u32, evidence: String) -> Result<(), AtRestError> {
         if !self.may_resplit().await? {
-            tracing::error!(
+            tracing::info!(
                 generation = g,
                 %evidence,
                 "the configured escrow holders differ from an existing escrow for this ARK; refusing to split it again. Before the ceremony: allow_resplit_before_verify (a fresh ARK). After it: an ARK rotation (TC-1345). An unexpected mirror object: verify it, then remove it"
             );
             return Err(AtRestError::EscrowHoldersChanged);
         }
-        tracing::warn!(
+        tracing::info!(
             generation = g,
             %evidence,
             "replacing an unverified root key for corrected holders (allow_resplit_before_verify): the old shares are worthless and the ceremony starts over"
@@ -1226,7 +1226,7 @@ impl AtRestKeyring {
                 created_at: now_rfc3339(),
             })
             .await?;
-        tracing::warn!(generation = 1, %ark_id, "at-rest root key replaced; the old one is retired");
+        tracing::info!(generation = 1, %ark_id, "at-rest root key replaced; the old one is retired");
         self.load().await
     }
 
@@ -1256,7 +1256,7 @@ impl AtRestKeyring {
                     if names_known && self.config.require_mirror {
                         return Err(mirror_err(error));
                     }
-                    tracing::warn!(object = ?name, %error, names_known, "ignoring an at-rest retirement marker that can't be read");
+                    tracing::info!(object = ?name, %error, names_known, "ignoring an at-rest retirement marker that can't be read");
                     continue;
                 }
             };
@@ -1275,7 +1275,7 @@ impl AtRestKeyring {
                     ids.push(id)
                 }
                 _ => {
-                    tracing::warn!(object = ?name, "ignoring an at-rest retirement marker that doesn't authenticate")
+                    tracing::info!(object = ?name, "ignoring an at-rest retirement marker that doesn't authenticate")
                 }
             }
         }
@@ -1329,7 +1329,7 @@ impl AtRestKeyring {
             Ok(Some(bytes)) => bytes,
             Ok(None) => return Ok(()),
             Err(error) => {
-                tracing::warn!(%efp, %error, "can't read the mirrored ceremony record; not restoring it");
+                tracing::info!(%efp, %error, "can't read the mirrored ceremony record; not restoring it");
                 return Ok(());
             }
         };
@@ -1337,9 +1337,9 @@ impl AtRestKeyring {
             Ok(record) if record.verify(ark, bundle).is_ok() => {
                 let json = serde_json::to_string(&record).expect("serializable");
                 self.store.save_record(&efp, json).await?;
-                tracing::warn!(%efp, "at-rest ceremony record was missing from the database; restored a verified copy from the mirror");
+                tracing::info!(%efp, "at-rest ceremony record was missing from the database; restored a verified copy from the mirror");
             }
-            _ => tracing::warn!(%efp, "ignoring a mirrored ceremony record that does not verify"),
+            _ => tracing::info!(%efp, "ignoring a mirrored ceremony record that does not verify"),
         }
         Ok(())
     }
@@ -1547,7 +1547,7 @@ impl AtRestKeyring {
                 ))
             }
             Err(e) => {
-                tracing::warn!(error = %e, "at-rest escrow gate could not read the escrow");
+                tracing::info!(error = %e, "at-rest escrow gate could not read the escrow");
                 return Err(GateRefusal::Unavailable(e.reason()));
             }
         };
@@ -1581,7 +1581,7 @@ impl AtRestKeyring {
                 efp: efp.to_string(),
             }),
             Err(e) => {
-                tracing::warn!(error = %e, "at-rest escrow gate could not read the ceremony record");
+                tracing::info!(error = %e, "at-rest escrow gate could not read the ceremony record");
                 Err(GateRefusal::Unavailable(e.reason()))
             }
         }
@@ -1651,7 +1651,7 @@ impl AtRestKeyring {
                     .await
                     .map_err(mirror_err)?;
                 intake.clear();
-                tracing::warn!(%efp, "at-rest escrow verified: all three shares rebuilt the ARK");
+                tracing::info!(%efp, "at-rest escrow verified: all three shares rebuilt the ARK");
                 ShareOutcome::Verified { efp }
             }
             _ => ShareOutcome::Held {
@@ -1692,14 +1692,14 @@ impl AtRestKeyring {
         persist_chosen(&self.store, &db, &chosen).await?;
         self.mirror_keys(false).await?;
         *self.phase.write() = Phase::Unlocked(Arc::new(keys));
-        tracing::warn!(
+        tracing::info!(
             generation = bundle.generation,
             "at-rest keys recovered from escrow and resealed under this node's root"
         );
         // The keys are already unlocked; an escrow problem (for example a
         // database that lost the bundle row) is reported, not undone.
         if let Err(error) = self.establish_escrow().await {
-            tracing::error!(%error, "at-rest keys recovered, but the escrow could not be re-established");
+            tracing::info!(%error, "at-rest keys recovered, but the escrow could not be re-established");
         }
         Ok(())
     }
@@ -1754,7 +1754,7 @@ impl AtRestKeyring {
             });
         }
         self.establish_escrow().await?;
-        tracing::warn!(generation = next, %ark_id, "at-rest ARK rotated");
+        tracing::info!(generation = next, %ark_id, "at-rest ARK rotated");
         Ok(next)
     }
 
@@ -1828,7 +1828,7 @@ impl AtRestKeyring {
                 serde_json::from_slice::<MirroredDek>(&bytes).is_ok_and(|m| m.generation > newest);
             // The object name is a keyed hash, not the space: safe to log,
             // and what an operator needs for the dek_unavailable runbook.
-            tracing::error!(
+            tracing::info!(
                 object = %name,
                 dek_id,
                 names_unloaded_generation,
@@ -1842,7 +1842,7 @@ impl AtRestKeyring {
                 },
             )));
         };
-        tracing::warn!(
+        tracing::info!(
             dek_id,
             "at-rest data key was missing from the database; restored from the mirror"
         );
@@ -1873,7 +1873,7 @@ impl AtRestKeyring {
                     Ok(())
                 }
                 _ => {
-                    tracing::error!(
+                    tracing::info!(
                         object = %name,
                         dek_id,
                         "the mirror holds different bytes for this data key; refusing to overwrite it"

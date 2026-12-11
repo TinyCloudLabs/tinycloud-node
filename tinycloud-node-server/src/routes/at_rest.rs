@@ -45,7 +45,7 @@ fn not_enabled() -> Refusal {
 /// unreachable, locked, a concurrent change), 500 when an operator must act.
 /// The body is a stable, non-secret reason; backend detail goes to the log.
 fn internal(e: AtRestError) -> Refusal {
-    ::tracing::error!(error = %e, "at-rest keyring error");
+    ::tracing::info!(error = %e, "at-rest keyring error");
     let status = if e.is_transient() {
         Status::ServiceUnavailable
     } else {
@@ -171,7 +171,7 @@ async fn quote_binding(
             let quote = crate::dstack::get_quote(&crate::dstack::socket_path(), digest)
                 .await
                 .map_err(|e| {
-                    ::tracing::error!(error_class = %e, "TDX quote unavailable for at-rest recovery");
+                    ::tracing::info!(error_class = %e, "TDX quote unavailable for at-rest recovery");
                     (
                         Status::ServiceUnavailable,
                         "quote generation failed".to_string(),
@@ -256,7 +256,7 @@ pub async fn at_rest_recovery_share(
             let gate = match runtime.reevaluate().await {
                 Ok(_) => "open".to_string(),
                 Err(r) => {
-                    ::tracing::error!(reason = %r, "at-rest keys recovered, but encryption stays off");
+                    ::tracing::info!(reason = %r, "at-rest keys recovered, but encryption stays off");
                     r.to_string()
                 }
             };
