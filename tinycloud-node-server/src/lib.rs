@@ -749,75 +749,82 @@ pub(crate) async fn space_lifecycle_runtime(
 pub async fn reconcile_purge_ledger(
     config: &Config,
 ) -> Result<space_lifecycle::reconcile::ReconcileReport> {
-    let conn = connect_database(config).await?;
-    tinycloud_core::db::migrate(&conn).await?;
-    let (runtime, ledger) = space_lifecycle_runtime(config, &conn)
-        .await?
-        .context("space lifecycle is off: set TINYCLOUD_HOST_ID and TINYCLOUD_PURGE_LEDGER_KEYS")?;
-    let deleting_fences = tinycloud_core::kv_orphans::deleting_fences(&conn).await?;
-    let blocks: BlockStores = match &config.storage.blocks {
-        Either::A(s3) => Either::A(s3.open_with_deleting(&deleting_fences).await?),
-        Either::B(local) => Either::B(local.open().await?),
-    };
-    let repository: Arc<dyn DatabaseArtifactRepository> = Arc::new(
-        SeaOrmDatabaseArtifactRepository::new(conn.clone())
-            .with_space_purge_fence(Some(runtime.fence.clone())),
-    );
-    let sql = &config.storage.sql;
-    let stores = space_purge_executor::PurgeStores {
-        blocks,
-        ledger,
-        sql: SqlService::new(
-            sql.path
-                .clone()
-                .context("storage.sql.path is not resolved")?,
-            sql.memory_threshold.as_u64(),
-            repository.clone(),
-        ),
-        #[cfg(feature = "duckdb")]
-        duckdb: Some({
-            let duckdb = &config.storage.duckdb;
-            DuckDbService::new(
-                duckdb
-                    .path
+    Box::pin(async move {
+        let conn = connect_database(config).await?;
+        tinycloud_core::db::migrate(&conn).await?;
+        let (runtime, ledger) = space_lifecycle_runtime(config, &conn)
+            .await?
+            .context(
+                "space lifecycle is off: set TINYCLOUD_HOST_ID and TINYCLOUD_PURGE_LEDGER_KEYS",
+            )?;
+        let deleting_fences = tinycloud_core::kv_orphans::deleting_fences(&conn).await?;
+        let blocks: BlockStores = match &config.storage.blocks {
+            Either::A(s3) => Either::A(s3.open_with_deleting(&deleting_fences).await?),
+            Either::B(local) => Either::B(local.open().await?),
+        };
+        let repository: Arc<dyn DatabaseArtifactRepository> = Arc::new(
+            SeaOrmDatabaseArtifactRepository::new(conn.clone())
+                .with_space_purge_fence(Some(runtime.fence.clone())),
+        );
+        let sql = &config.storage.sql;
+        let stores = space_purge_executor::PurgeStores {
+            blocks,
+            ledger,
+            sql: SqlService::new(
+                sql.path
                     .clone()
-                    .context("storage.duckdb.path is not resolved")?,
-                duckdb.memory_threshold.as_u64(),
-                duckdb.idle_timeout_secs,
-                duckdb.max_memory_per_connection.clone(),
-                repository,
-            )
-        }),
-        sql_objects: space_purge_executor::PurgeSqlObjects::open(&config.storage).await?,
-        encryption: None,
-        // The node holds the ledger's lock while it runs; this command is
-        // run with the node stopped.
-        deletions: match config.encryption_network.deletion_ledger_path.clone() {
-            Some(path) => {
-                let ledger = tokio::task::spawn_blocking(move || {
-                    tinycloud_core::encryption_network::deletion_ledger::DeletionLedger::open(&path)
-                })
-                .await?
-                .map_err(|error| {
-                    anyhow::anyhow!("deletion ledger could not be opened: {}", error.kind())
-                })?;
-                // The next node start finds this file and reports it `empty`,
-                // not `missing` (TC-4177): say so here, where it can be seen.
-                if ledger.created() {
-                    eprintln!(
-                        "deletion ledger file did not exist and was created empty; the next node start will report ledger_file=empty, not missing"
-                    );
+                    .context("storage.sql.path is not resolved")?,
+                sql.memory_threshold.as_u64(),
+                repository.clone(),
+            ),
+            #[cfg(feature = "duckdb")]
+            duckdb: Some({
+                let duckdb = &config.storage.duckdb;
+                DuckDbService::new(
+                    duckdb
+                        .path
+                        .clone()
+                        .context("storage.duckdb.path is not resolved")?,
+                    duckdb.memory_threshold.as_u64(),
+                    duckdb.idle_timeout_secs,
+                    duckdb.max_memory_per_connection.clone(),
+                    repository,
+                )
+            }),
+            sql_objects: space_purge_executor::PurgeSqlObjects::open(&config.storage).await?,
+            encryption: None,
+            // The node holds the ledger's lock while it runs; this command is
+            // run with the node stopped.
+            deletions: match config.encryption_network.deletion_ledger_path.clone() {
+                Some(path) => {
+                    let ledger = tokio::task::spawn_blocking(move || {
+                        tinycloud_core::encryption_network::deletion_ledger::DeletionLedger::open(
+                            &path,
+                        )
+                    })
+                    .await?
+                    .map_err(|error| {
+                        anyhow::anyhow!("deletion ledger could not be opened: {}", error.kind())
+                    })?;
+                    // The next node start finds this file and reports it `empty`,
+                    // not `missing` (TC-4177): say so here, where it can be seen.
+                    if ledger.created() {
+                        eprintln!(
+                            "deletion ledger file did not exist and was created empty; the next node start will report ledger_file=empty, not missing"
+                        );
+                    }
+                    Some(Arc::new(ledger))
                 }
-                Some(Arc::new(ledger))
-            }
-            None => None,
-        },
-    };
-    let runtime = runtime.with_storage_layout(stores.layout().map_err(anyhow::Error::msg)?);
-    runtime
-        .reconcile(&stores)
-        .await
-        .context("purge ledger reconciliation failed")
+                None => None,
+            },
+        };
+        let runtime = runtime.with_storage_layout(stores.layout().map_err(anyhow::Error::msg)?);
+        runtime
+            .reconcile(&stores)
+            .await
+            .context("purge ledger reconciliation failed")
+    })
+    .await
 }
 
 /// Resolve the node's root secret for local CLI commands (`node hosting`).
@@ -894,7 +901,7 @@ pub async fn purge_owner_spaces_for_cli(
 
 pub async fn app(config: &Figment) -> Result<Rocket<Build>> {
     let tinycloud_config = config.extract::<Config>()?;
-    app_with_control(config, &tinycloud_config, None).await
+    Box::pin(app_with_control(config, &tinycloud_config, None)).await
 }
 
 /// Resolve startup configuration without opening a key, database, or socket.

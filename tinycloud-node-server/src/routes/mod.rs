@@ -982,104 +982,107 @@ pub async fn delegate(
 ) -> Result<Json<DelegateResponse>, InvokeError> {
     let action_label = "delegation";
     let span = info_span!(parent: &req_span.0, "delegate", action = %action_label);
-    // Instrumenting async block to handle yielding properly
-    async move {
-        let delegation = d.0;
-        // TC-3000: the request's own signature is checked first, so the
-        // policy admission's reads never run for a forged one.
-        let verified = tinycloud
-            .preverify_delegation(&delegation)
-            .await
-            .map_err(|e| delegate_refusal(&e, false))?;
-        policy_v3
-            .ordinary_admission_allowed(tinycloud, &delegation)
-            .await
-            .map_err(crate::policy_v3::authorization_failure)?;
-        let _auto_pin_guard =
-            if needs_first_owner_auto_pin_lock(&delegation.0, config.map(|c| c.inner())) {
-                Some(AUTO_PIN_FIRST_OWNER_LOCK.lock().await)
-            } else {
-                None
-            };
-        let hosting_admission = check_hosting_admission_on_delegate(
-            tinycloud,
-            &delegation.0,
-            config.map(|c| c.inner()),
-        )
-        .await?;
-        let timer = crate::prometheus::enabled().then(|| {
-            crate::prometheus::AUTHORIZED_INVOKE_HISTOGRAM
-                .with_label_values(&["delegate"])
-                .start_timer()
-        });
-        // One retry of the whole database operation after a connection
-        // lost before any write (TC-2610); see `retry_owner`.
-        let (res, write_may_have_applied) = retry_owner(
-            "delegate",
-            tinycloud.connection().retry_policy(),
-            Replay::Never,
-            || tinycloud.delegate_verified(delegation.clone(), &verified),
-            tx_database_error,
-        )
-        .await;
-        let committed = res
-            .map_err(|e| delegate_refusal(&e, write_may_have_applied))
-            .and_then(|result: TransactResult| {
-                let TransactResult {
-                    commits,
-                    skipped_spaces,
-                    delegation_cids,
-                    ..
-                } = result;
-                let activated: Vec<String> = commits.keys().map(|s| s.to_string()).collect();
-                let skipped: Vec<String> = skipped_spaces.iter().map(|s| s.to_string()).collect();
-
-                // The persisted delegation CID is the address consumed by
-                // the later policy/session/invoke chain. Prefer it over a
-                // space commit event so delegation-only and multi-space
-                // transactions return the same addressed object.
-                let cid = delegation_cids
-                    .into_iter()
-                    .next()
-                    .or_else(|| {
-                        commits
-                            .into_values()
-                            .next()
-                            .and_then(|commit| commit.committed_events.into_iter().next())
-                    })
-                    .map(|h| h.to_cid(0x55).to_string())
-                    .ok_or_else(|| {
-                        InvokeError::from((
-                            Status::Unauthorized,
-                            "Delegation not committed".to_string(),
-                        ))
-                    })?;
-
-                Ok((cid, activated, skipped))
+    // Box the future so unoptimized debug test threads stay within stack bounds.
+    Box::pin(
+        async move {
+            let delegation = d.0;
+            // TC-3000: the request's own signature is checked first, so the
+            // policy admission's reads never run for a forged one.
+            let verified = tinycloud
+                .preverify_delegation(&delegation)
+                .await
+                .map_err(|e| delegate_refusal(&e, false))?;
+            policy_v3
+                .ordinary_admission_allowed(tinycloud, &delegation)
+                .await
+                .map_err(crate::policy_v3::authorization_failure)?;
+            let _auto_pin_guard =
+                if needs_first_owner_auto_pin_lock(&delegation.0, config.map(|c| c.inner())) {
+                    Some(AUTO_PIN_FIRST_OWNER_LOCK.lock().await)
+                } else {
+                    None
+                };
+            let hosting_admission = check_hosting_admission_on_delegate(
+                tinycloud,
+                &delegation.0,
+                config.map(|c| c.inner()),
+            )
+            .await?;
+            let timer = crate::prometheus::enabled().then(|| {
+                crate::prometheus::AUTHORIZED_INVOKE_HISTOGRAM
+                    .with_label_values(&["delegate"])
+                    .start_timer()
             });
-        let res = match committed {
-            Ok((cid, activated, skipped)) => {
-                let hosting_acceptance = sign_and_persist_hosting_acceptance(
-                    tinycloud,
-                    encryption.map(|e| e.inner()),
-                    hosting_admission,
-                )
-                .await?;
-                Ok(Json(DelegateResponse {
-                    cid,
-                    activated,
-                    skipped,
-                    hosting_acceptance,
-                }))
+            // One retry of the whole database operation after a connection
+            // lost before any write (TC-2610); see `retry_owner`.
+            let (res, write_may_have_applied) = retry_owner(
+                "delegate",
+                tinycloud.connection().retry_policy(),
+                Replay::Never,
+                || tinycloud.delegate_verified(delegation.clone(), &verified),
+                tx_database_error,
+            )
+            .await;
+            let committed = res
+                .map_err(|e| delegate_refusal(&e, write_may_have_applied))
+                .and_then(|result: TransactResult| {
+                    let TransactResult {
+                        commits,
+                        skipped_spaces,
+                        delegation_cids,
+                        ..
+                    } = result;
+                    let activated: Vec<String> = commits.keys().map(|s| s.to_string()).collect();
+                    let skipped: Vec<String> =
+                        skipped_spaces.iter().map(|s| s.to_string()).collect();
+
+                    // The persisted delegation CID is the address consumed by
+                    // the later policy/session/invoke chain. Prefer it over a
+                    // space commit event so delegation-only and multi-space
+                    // transactions return the same addressed object.
+                    let cid = delegation_cids
+                        .into_iter()
+                        .next()
+                        .or_else(|| {
+                            commits
+                                .into_values()
+                                .next()
+                                .and_then(|commit| commit.committed_events.into_iter().next())
+                        })
+                        .map(|h| h.to_cid(0x55).to_string())
+                        .ok_or_else(|| {
+                            InvokeError::from((
+                                Status::Unauthorized,
+                                "Delegation not committed".to_string(),
+                            ))
+                        })?;
+
+                    Ok((cid, activated, skipped))
+                });
+            let res = match committed {
+                Ok((cid, activated, skipped)) => {
+                    let hosting_acceptance = sign_and_persist_hosting_acceptance(
+                        tinycloud,
+                        encryption.map(|e| e.inner()),
+                        hosting_admission,
+                    )
+                    .await?;
+                    Ok(Json(DelegateResponse {
+                        cid,
+                        activated,
+                        skipped,
+                        hosting_acceptance,
+                    }))
+                }
+                Err(error) => Err(error),
+            };
+            if let Some(timer) = timer {
+                timer.observe_duration();
             }
-            Err(error) => Err(error),
-        };
-        if let Some(timer) = timer {
-            timer.observe_duration();
+            res
         }
-        res
-    }
-    .instrument(span)
+        .instrument(span),
+    )
     .await
 }
 
