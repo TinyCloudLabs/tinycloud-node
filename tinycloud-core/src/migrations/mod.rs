@@ -65,6 +65,8 @@ pub mod m20261125_000000_sql_store_mode;
 pub mod m20261125_010000_delegation_cid_alias_rule;
 pub mod m20261204_000000_encryption_network_kem;
 pub mod m20261206_000000_kv_erasure_counts;
+pub mod m20261210_000000_invocation_issued_at_index;
+pub mod m20261210_010000_consolidate_epoch_order_and_ability_pks;
 
 pub struct Migrator;
 
@@ -134,6 +136,8 @@ impl MigratorTrait for Migrator {
             // forward-only on PostgreSQL, which stay last.
             Box::new(m20261204_000000_encryption_network_kem::Migration),
             Box::new(m20261206_000000_kv_erasure_counts::Migration),
+            Box::new(m20261210_000000_invocation_issued_at_index::Migration),
+            Box::new(m20261210_010000_consolidate_epoch_order_and_ability_pks::Migration),
             Box::new(m20261113_020000_artifact_chunk_wal::Migration),
             Box::new(m20261113_030000_artifact_part_lifecycle::Migration),
         ]

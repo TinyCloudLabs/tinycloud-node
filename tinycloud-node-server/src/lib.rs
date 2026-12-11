@@ -2587,6 +2587,59 @@ async fn run_retention_sweep<
             }
         }
     }
+
+    if let Some(days) = retention.read_audit_days {
+        let older_than = now - time::Duration::days(days as i64);
+        match tinycloud_core::db::prune_expired_read_invocations(
+            conn,
+            older_than,
+            retention.batch_rows,
+            retention.max_batches_per_sweep,
+        )
+        .await
+        {
+            Ok(deleted) if deleted > 0 => {
+                ::tracing::info!(deleted, "retention: pruned expired read invocations")
+            }
+            Ok(_) => {}
+            Err(error) => {
+                succeeded = false;
+                ::tracing::info!(
+                    error_class = tinycloud_core::db_pool::transient_error_class(&error)
+                        .unwrap_or("database"),
+                    "retention: expired read invocation prune failed"
+                )
+            }
+        }
+    }
+
+    if let Some(days) = retention.delegation_expired_days {
+        const EXPIRY_SKEW: time::Duration = time::Duration::seconds(60);
+        let expired_before = now - time::Duration::days(days as i64);
+        match tinycloud_core::db::prune_expired_delegations(
+            conn,
+            expired_before,
+            now,
+            EXPIRY_SKEW,
+            retention.batch_rows,
+            retention.max_batches_per_sweep,
+        )
+        .await
+        {
+            Ok(deleted) if deleted > 0 => {
+                ::tracing::info!(deleted, "retention: pruned expired or revoked delegations")
+            }
+            Ok(_) => {}
+            Err(error) => {
+                succeeded = false;
+                ::tracing::info!(
+                    error_class = tinycloud_core::db_pool::transient_error_class(&error)
+                        .unwrap_or("database"),
+                    "retention: expired delegation prune failed"
+                )
+            }
+        }
+    }
     succeeded
 }
 
@@ -4015,6 +4068,86 @@ mod retention_sweep_parent_edge_tests {
         let cfg = config::RetentionConfig::default();
         assert!(!cfg.prune_invocation_parent_edges);
         assert_eq!(cfg.max_batches_per_sweep, 10);
+        assert_eq!(cfg.read_audit_days, None);
+        assert_eq!(cfg.delegation_expired_days, None);
+    }
+
+    #[tokio::test]
+    async fn run_retention_sweep_respects_read_audit_and_delegation_expired_days() {
+        let conn = Database::connect("sqlite::memory:").await.unwrap();
+        Migrator::up(&conn, None).await.unwrap();
+
+        let actor_id = "did:key:sweep-audit-del-test".to_string();
+        actor::ActiveModel {
+            id: Set(actor_id.clone()),
+        }
+        .insert(&conn)
+        .await
+        .unwrap();
+
+        let now = time::OffsetDateTime::now_utc();
+        let old = now - time::Duration::days(45);
+        let del_id = hash(b"sweep-old-expired-del");
+        delegation::ActiveModel {
+            id: Set(del_id),
+            delegator: Set(actor_id.clone()),
+            delegatee: Set(actor_id.clone()),
+            expiry: Set(Some(old)),
+            issued_at: Set(None),
+            not_before: Set(None),
+            facts: Set(None),
+            serialization: Set(b"del".to_vec()),
+            serialization_format: Set(0),
+            first_seen_at: Default::default(),
+        }
+        .insert(&conn)
+        .await
+        .unwrap();
+
+        let inv_id = hash(b"sweep-old-read-inv");
+        invocation::ActiveModel {
+            id: Set(inv_id),
+            invoker: Set(actor_id),
+            issued_at: Set(old),
+            facts: Set(None),
+            serialization: Set(b"inv".to_vec()),
+            serialization_format: Set(0),
+        }
+        .insert(&conn)
+        .await
+        .unwrap();
+
+        let mut cfg = config::RetentionConfig {
+            enabled: true,
+            batch_rows: 10,
+            max_batches_per_sweep: 2,
+            ..Default::default()
+        };
+        assert!(run_retention_sweep(&conn, &cfg).await);
+        assert!(invocation::Entity::find_by_id(inv_id)
+            .one(&conn)
+            .await
+            .unwrap()
+            .is_some());
+        assert!(delegation::Entity::find_by_id(del_id)
+            .one(&conn)
+            .await
+            .unwrap()
+            .is_some());
+
+        cfg.read_audit_days = Some(30);
+        cfg.delegation_expired_days = Some(30);
+        assert!(run_retention_sweep(&conn, &cfg).await);
+        assert!(invocation::Entity::find_by_id(inv_id)
+            .one(&conn)
+            .await
+            .unwrap()
+            .is_none());
+        assert!(delegation::Entity::find_by_id(del_id)
+            .one(&conn)
+            .await
+            .unwrap()
+            .is_none());
     }
 
     #[tokio::test]

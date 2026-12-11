@@ -694,6 +694,12 @@ mod tests {
         )
         .await
         .unwrap();
+        conn.execute_unprepared(
+            "CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS idx_epoch_order_pk_space_parent_child \
+             ON epoch_order (space, parent, child)",
+        )
+        .await
+        .unwrap();
 
         migrate(&conn.clone().into()).await.unwrap();
 
