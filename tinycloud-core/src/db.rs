@@ -7259,17 +7259,7 @@ pub(crate) async fn transact_verified<S: StorageSetup, K: Secrets>(
         }
 
         if let Some((_, signer)) = host_log_ctx {
-            for (space, kind, stamp, payload_json) in pending_host_logs {
-                crate::host_log::append_host_log_entry(
-                    db,
-                    signer,
-                    &space,
-                    kind,
-                    stamp,
-                    payload_json,
-                )
-                .await?;
-            }
+            crate::host_log::append_host_log_entries(db, signer, pending_host_logs).await?;
         }
 
         for space in new_spaces {
