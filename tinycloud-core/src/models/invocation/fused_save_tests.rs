@@ -1,5 +1,6 @@
-//! TC-4642: on PostgreSQL the actor, invocation, ability, parent and leading
-//! `kv_write` rows of an invocation are one statement.
+//! TC-4642: on PostgreSQL the actor, invocation, ability and leading
+//! `kv_write` rows of an invocation are one statement. Invocations do not write
+//! `parent_delegation` edges.
 use super::*;
 use crate::migrations::Migrator;
 use sea_orm::{
@@ -352,4 +353,217 @@ async fn postgres_fused_save_waits_for_the_purge_guard() {
     purge.commit().await.unwrap();
     saver.await.unwrap().unwrap();
     assert_eq!(Entity::find().all(&fixture.conn).await.unwrap().len(), 1);
+}
+
+/// Mutation invocations write 0 `parent_delegation` rows on both SQLite and
+/// PostgreSQL while delegations and revocations continue to write theirs.
+#[tokio::test]
+async fn mutation_invocations_write_no_parent_edges_while_delegations_and_revocations_keep_theirs()
+{
+    use crate::events::{Delegation, Revocation, TinyCloudDelegation, TinyCloudRevocation};
+    use tinycloud_auth::{
+        ssi::{claims::jwt::NumericDate, jwk::Algorithm, ucan::Payload},
+        ucan_capabilities_object::Capabilities,
+    };
+
+    let did = |key: &JWK| DID_METHODS.generate(key, "key").unwrap().to_string();
+    let vm = |key: &JWK| {
+        let d = did(key);
+        let frag = d.rsplit(':').next().unwrap().to_string();
+        format!("{d}#{frag}")
+    };
+    let sign = |key: &JWK,
+                audience: &str,
+                resource: &str,
+                ability: &str,
+                proof: Vec<tinycloud_auth::ipld_core::cid::Cid>| {
+        let now = OffsetDateTime::now_utc().unix_timestamp();
+        let mut caps = Capabilities::<serde_json::Value>::new();
+        caps.with_action(
+            resource.parse().unwrap(),
+            ability.parse().unwrap(),
+            [BTreeMap::new()],
+        );
+        Payload {
+            issuer: vm(key).parse().unwrap(),
+            audience: audience.parse().unwrap(),
+            expiration: NumericDate::try_from_seconds((now + 300) as f64).unwrap(),
+            not_before: Some(NumericDate::try_from_seconds((now - 1) as f64).unwrap()),
+            nonce: Some("lever1-edge-test".to_string()),
+            facts: None::<Vec<serde_json::Value>>,
+            proof,
+            attenuation: caps,
+        }
+        .sign(Algorithm::EdDSA, key)
+        .unwrap()
+        .encode()
+        .unwrap()
+    };
+
+    let owner = JWK::generate_ed25519().unwrap();
+    let middle = JWK::generate_ed25519().unwrap();
+    let holder = JWK::generate_ed25519().unwrap();
+    let revoker = JWK::generate_ed25519().unwrap();
+    let space = SpaceId::new(did(&owner).parse().unwrap(), "files".parse().unwrap()).unwrap();
+
+    let root_grant = Delegation::from_header_ser::<TinyCloudDelegation>(&sign(
+        &owner,
+        &did(&middle),
+        &format!("{space}/kv/docs"),
+        "tinycloud.kv/put",
+        vec![],
+    ))
+    .unwrap();
+    let child_grant = Delegation::from_header_ser::<TinyCloudDelegation>(&sign(
+        &middle,
+        &did(&holder),
+        &format!("{space}/kv/docs"),
+        "tinycloud.kv/put",
+        vec![root_grant.content_hash().to_cid(0x55)],
+    ))
+    .unwrap();
+    let control_grant = Delegation::from_header_ser::<TinyCloudDelegation>(&sign(
+        &owner,
+        &did(&revoker),
+        &format!("urn:cid:{}", child_grant.content_hash().to_cid(0x55)),
+        "tinycloud.delegation/revoke",
+        vec![],
+    ))
+    .unwrap();
+    let rev_event = Revocation::from_header_ser::<TinyCloudRevocation>(&sign(
+        &revoker,
+        &did(&owner),
+        &format!("urn:cid:{}", child_grant.content_hash().to_cid(0x55)),
+        "tinycloud.delegation/revoke",
+        vec![control_grant.content_hash().to_cid(0x55)],
+    ))
+    .unwrap();
+
+    let mutation_raw = sign(
+        &holder,
+        &did(&owner),
+        &format!("{space}/kv/docs/a"),
+        "tinycloud.kv/put",
+        vec![child_grant.content_hash().to_cid(0x55)],
+    );
+    let mutation_info =
+        util::InvocationInfo::try_from(TinyCloudInvocation::decode(&mutation_raw).unwrap())
+            .unwrap();
+    let mutation_bytes = mutation_raw.into_bytes();
+    let epoch_id = crate::hash::hash(b"lever1-epoch");
+
+    let mut dbs: Vec<(
+        &str,
+        DatabaseConnection,
+        Option<crate::test_support::PostgresTestSchema>,
+    )> = vec![("sqlite", sqlite_db().await, None)];
+    if let Some(fixture) =
+        crate::test_support::PostgresTestSchema::new("mutation_invocations_write_no_parent_edges")
+            .await
+    {
+        dbs.push(("postgres", fixture.conn.clone(), Some(fixture)));
+    }
+
+    for (backend_name, db, _pg) in dbs {
+        space::ActiveModel {
+            id: Set(SpaceIdWrap(space.clone())),
+        }
+        .insert(&db)
+        .await
+        .unwrap();
+        epoch::ActiveModel {
+            seq: Set(1),
+            id: Set(epoch_id),
+            space: Set(SpaceIdWrap(space.clone())),
+        }
+        .insert(&db)
+        .await
+        .unwrap();
+        event_order::ActiveModel {
+            seq: Set(1),
+            epoch: Set(epoch_id),
+            epoch_seq: Set(1),
+            event: Set(crate::hash::hash(b"lever1-event")),
+            space: Set(SpaceIdWrap(space.clone())),
+        }
+        .insert(&db)
+        .await
+        .unwrap();
+
+        delegation::process(&db, &root_grant, None).await.unwrap();
+        delegation::process(&db, &child_grant, None).await.unwrap();
+        delegation::process(&db, &control_grant, None)
+            .await
+            .unwrap();
+
+        let inv_hash = save(
+            &db,
+            mutation_info.clone(),
+            Some(OffsetDateTime::from_unix_timestamp(1_800_000_000).unwrap()),
+            mutation_bytes.clone(),
+            vec![VersionedOperation::KvWrite {
+                space: space.clone(),
+                key: "docs/a".parse().unwrap(),
+                value: crate::hash::hash(b"value-a"),
+                generation: 0,
+                metadata: crate::types::Metadata(BTreeMap::new()),
+                size: 7,
+                seq: 1,
+                epoch: epoch_id,
+                epoch_seq: 1,
+            }],
+            None,
+        )
+        .await
+        .unwrap();
+
+        let rev_hash = revocation::process_with(&db, rev_event.clone(), false)
+            .await
+            .unwrap();
+
+        assert!(
+            Entity::find_by_id(inv_hash)
+                .one(&db)
+                .await
+                .unwrap()
+                .is_some(),
+            "{backend_name}: invocation persisted"
+        );
+        assert_eq!(
+            invoked_abilities::Entity::find()
+                .filter(invoked_abilities::Column::Invocation.eq(inv_hash))
+                .count(&db)
+                .await
+                .unwrap(),
+            1,
+            "{backend_name}: invoked_abilities persisted"
+        );
+        assert_eq!(
+            parent_delegations::Entity::find()
+                .filter(parent_delegations::Column::Child.eq(inv_hash))
+                .count(&db)
+                .await
+                .unwrap(),
+            0,
+            "{backend_name}: mutation invocation must write 0 parent_delegation edges"
+        );
+
+        let mut edges: Vec<(Hash, Hash)> = parent_delegations::Entity::find()
+            .all(&db)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|m| (m.child, m.parent))
+            .collect();
+        edges.sort();
+        let mut expected = vec![
+            (child_grant.content_hash(), root_grant.content_hash()),
+            (rev_hash, control_grant.content_hash()),
+        ];
+        expected.sort();
+        assert_eq!(
+            edges, expected,
+            "{backend_name}: delegation and revocation parent_delegation edges remain intact"
+        );
+    }
 }

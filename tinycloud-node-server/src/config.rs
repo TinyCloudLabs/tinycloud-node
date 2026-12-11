@@ -1402,6 +1402,10 @@ pub struct RetentionConfig {
     pub ticket_expired_days: u32,
     #[serde(default = "default_retention_batch_rows")]
     pub batch_rows: u64,
+    #[serde(default)]
+    pub prune_invocation_parent_edges: bool,
+    #[serde(default = "default_retention_max_batches_per_sweep")]
+    pub max_batches_per_sweep: u32,
 }
 
 fn default_retention_hook_delivered_days() -> u32 {
@@ -1420,6 +1424,10 @@ fn default_retention_batch_rows() -> u64 {
     5000
 }
 
+fn default_retention_max_batches_per_sweep() -> u32 {
+    10
+}
+
 impl Default for RetentionConfig {
     fn default() -> Self {
         Self {
@@ -1428,6 +1436,8 @@ impl Default for RetentionConfig {
             hook_dead_letter_days: default_retention_hook_dead_letter_days(),
             ticket_expired_days: default_retention_ticket_expired_days(),
             batch_rows: default_retention_batch_rows(),
+            prune_invocation_parent_edges: false,
+            max_batches_per_sweep: default_retention_max_batches_per_sweep(),
         }
     }
 }

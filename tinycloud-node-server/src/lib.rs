@@ -2483,7 +2483,9 @@ fn report_storage_headroom(stores: &[(&'static str, PathBuf)]) {
 /// KV tickets older than the configured windows, in bounded batches. Errors are
 /// logged (not fatal) — this is a periodic background maintenance pass. True
 /// when every prune succeeded.
-async fn run_retention_sweep<C: tinycloud_core::sea_orm::ConnectionTrait>(
+async fn run_retention_sweep<
+    C: tinycloud_core::sea_orm::ConnectionTrait + tinycloud_core::sea_orm::TransactionTrait,
+>(
     conn: &C,
     retention: &config::RetentionConfig,
 ) -> bool {
@@ -2560,6 +2562,29 @@ async fn run_retention_sweep<C: tinycloud_core::sea_orm::ConnectionTrait>(
                     tinycloud_core::db_pool::transient_error_class(&error).unwrap_or("database"),
                 "retention: signed KV ticket prune failed"
             )
+        }
+    }
+
+    if retention.prune_invocation_parent_edges {
+        match tinycloud_core::db::prune_invocation_parent_delegations(
+            conn,
+            retention.batch_rows,
+            retention.max_batches_per_sweep,
+        )
+        .await
+        {
+            Ok(deleted) if deleted > 0 => {
+                ::tracing::info!(deleted, "retention: pruned invocation parent delegations")
+            }
+            Ok(_) => {}
+            Err(error) => {
+                succeeded = false;
+                ::tracing::info!(
+                    error_class = tinycloud_core::db_pool::transient_error_class(&error)
+                        .unwrap_or("database"),
+                    "retention: invocation parent delegation prune failed"
+                )
+            }
         }
     }
     succeeded
@@ -3972,6 +3997,116 @@ mod read_audit_pool_tests {
         assert!(pool.recovery().is_some(), "the main pool's recovery hook");
     }
 }
+
+#[cfg(test)]
+mod retention_sweep_parent_edge_tests {
+    use super::*;
+    use tinycloud_core::{
+        hash::hash,
+        migrations::Migrator,
+        models::{actor, delegation, invocation},
+        relationships::parent_delegations,
+        sea_orm::{ActiveModelTrait, ActiveValue::Set, Database, EntityTrait, PaginatorTrait},
+        sea_orm_migration::MigratorTrait,
+    };
+
+    #[test]
+    fn retention_config_defaults_disable_parent_edge_prune() {
+        let cfg = config::RetentionConfig::default();
+        assert!(!cfg.prune_invocation_parent_edges);
+        assert_eq!(cfg.max_batches_per_sweep, 10);
+    }
+
+    #[tokio::test]
+    async fn run_retention_sweep_respects_prune_invocation_parent_edges_and_max_batches() {
+        let conn = Database::connect("sqlite::memory:").await.unwrap();
+        Migrator::up(&conn, None).await.unwrap();
+
+        let actor_id = "did:key:sweep-parent-test".to_string();
+        actor::ActiveModel {
+            id: Set(actor_id.clone()),
+        }
+        .insert(&conn)
+        .await
+        .unwrap();
+
+        let root_del = hash(b"sweep-root-del");
+        delegation::ActiveModel {
+            id: Set(root_del),
+            delegator: Set(actor_id.clone()),
+            delegatee: Set(actor_id.clone()),
+            expiry: Set(None),
+            issued_at: Set(None),
+            not_before: Set(None),
+            facts: Set(None),
+            serialization: Set(b"del".to_vec()),
+            serialization_format: Set(0),
+            first_seen_at: Default::default(),
+        }
+        .insert(&conn)
+        .await
+        .unwrap();
+
+        for i in 0..3u8 {
+            let inv_id = hash(&[b"sweep-inv-".as_slice(), &[i]].concat());
+            invocation::ActiveModel {
+                id: Set(inv_id),
+                invoker: Set(actor_id.clone()),
+                issued_at: Set(time::OffsetDateTime::now_utc()),
+                facts: Set(None),
+                serialization: Set(vec![i]),
+                serialization_format: Set(0),
+            }
+            .insert(&conn)
+            .await
+            .unwrap();
+            parent_delegations::ActiveModel {
+                child: Set(inv_id),
+                parent: Set(root_del),
+            }
+            .insert(&conn)
+            .await
+            .unwrap();
+        }
+
+        let mut cfg = config::RetentionConfig {
+            enabled: true,
+            batch_rows: 2,
+            max_batches_per_sweep: 1,
+            ..Default::default()
+        };
+        assert!(run_retention_sweep(&conn, &cfg).await);
+        assert_eq!(
+            parent_delegations::Entity::find()
+                .count(&conn)
+                .await
+                .unwrap(),
+            3,
+            "default prune_invocation_parent_edges=false leaves edges untouched"
+        );
+
+        cfg.prune_invocation_parent_edges = true;
+        assert!(run_retention_sweep(&conn, &cfg).await);
+        assert_eq!(
+            parent_delegations::Entity::find()
+                .count(&conn)
+                .await
+                .unwrap(),
+            1,
+            "1 batch of 2 prunes 2 of 3 invocation edges"
+        );
+
+        assert!(run_retention_sweep(&conn, &cfg).await);
+        assert_eq!(
+            parent_delegations::Entity::find()
+                .count(&conn)
+                .await
+                .unwrap(),
+            0
+        );
+    }
+}
+
 pub mod space_lifecycle;
 pub mod space_purge_executor;
 pub mod space_purge_owner_erasure;

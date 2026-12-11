@@ -1,8 +1,8 @@
 //! Database-side R1-R6 lifecycle proofs; HTTP authority/fence coverage belongs to the API suite.
 use sea_orm::{
     ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectOptions, ConnectionTrait, Database,
-    DatabaseConnection, DbBackend, EntityTrait, IntoActiveModel, QueryFilter, Statement,
-    TransactionTrait,
+    DatabaseConnection, DbBackend, EntityTrait, IntoActiveModel, PaginatorTrait, QueryFilter,
+    Statement, TransactionTrait,
 };
 use std::{collections::BTreeMap, time::Duration};
 use time::OffsetDateTime;
@@ -1392,6 +1392,122 @@ async fn postgres_due_sweep_skips_while_a_writer_holds_the_guard_then_runs() {
         .unwrap()
         .is_none());
     assert!(delegation::Entity::find_by_id(grant.id)
+        .one(&f.db)
+        .await
+        .unwrap()
+        .is_none());
+    f.dispose().await;
+}
+
+#[tokio::test]
+async fn postgres_current_kv_invocation_without_parent_edges_retains_shared_proof_closure() {
+    let Some(f) = Fixture::new(true).await else {
+        return;
+    };
+    let d_root = f.stored("delegation", &scopes(&[A, B]), -60, &[]).await;
+    let d_child = f
+        .stored("delegation", &scopes(&[A, B]), -60, &[d_root.id])
+        .await;
+    let canonical_child = hash(b"canonical-child-for-current-kv");
+    models::delegation_cid_alias::ActiveModel {
+        id: Set(d_child.id),
+        canonical: Set(canonical_child),
+        encrypted: Set(true),
+    }
+    .insert(&f.db)
+    .await
+    .unwrap();
+
+    // Store an expired invocation citing `canonical_child` in its signed
+    // payload, then drop its `parent_delegation` edges so the database matches
+    // post-Lever-1 state (0 parent_delegation rows for invocations).
+    let i = f
+        .stored("invocation", &scopes(&[A, B]), -60, &[canonical_child])
+        .await;
+    parent_delegations::Entity::delete_many()
+        .filter(parent_delegations::Column::Child.eq(i.id))
+        .exec(&f.db)
+        .await
+        .unwrap();
+    assert_eq!(
+        parent_delegations::Entity::find()
+            .filter(parent_delegations::Column::Child.eq(i.id))
+            .count(&f.db)
+            .await
+            .unwrap(),
+        0
+    );
+
+    models::current_kv::ActiveModel {
+        space: Set(tinycloud_core::types::SpaceIdWrap(B.parse().unwrap())),
+        key: Set(tinycloud_core::types::Path("key".parse().unwrap())),
+        invocation: Set(i.id),
+        seq: Set(1),
+        epoch: Set(hash(b"epoch-no-parent")),
+        epoch_seq: Set(1),
+        value: Set(hash(b"live-bytes-no-parent")),
+        size: Set(None),
+        generation: Set(0),
+        metadata: Set(tinycloud_core::types::Metadata(BTreeMap::new())),
+        deleted: Set(false),
+    }
+    .insert(&f.db)
+    .await
+    .unwrap();
+
+    let a = f.accept(A).await;
+    assert!(f.finish(&a).await);
+    assert!(
+        invocation::Entity::find_by_id(i.id)
+            .one(&f.db)
+            .await
+            .unwrap()
+            .is_some(),
+        "current_kv invocation must survive A purge"
+    );
+    assert!(
+        delegation::Entity::find_by_id(d_child.id)
+            .one(&f.db)
+            .await
+            .unwrap()
+            .is_some(),
+        "expired child delegation referenced via signed proof must survive A purge"
+    );
+    assert!(
+        delegation::Entity::find_by_id(d_root.id)
+            .one(&f.db)
+            .await
+            .unwrap()
+            .is_some(),
+        "expired root delegation in proof closure must survive A purge"
+    );
+
+    // Once current_kv is deleted, a residue sweep deletes the invocation and
+    // its entire now-unneeded expired proof chain cleanly.
+    let tx = f.db.begin().await.unwrap();
+    records::operation(&tx).await.unwrap();
+    models::current_kv::Entity::delete_many()
+        .exec(&tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(
+        records::sweep(&f.db, &a.job.purge_id, &f.keys, f.encryption.as_ref())
+            .await
+            .unwrap(),
+        0
+    );
+    assert!(invocation::Entity::find_by_id(i.id)
+        .one(&f.db)
+        .await
+        .unwrap()
+        .is_none());
+    assert!(delegation::Entity::find_by_id(d_child.id)
+        .one(&f.db)
+        .await
+        .unwrap()
+        .is_none());
+    assert!(delegation::Entity::find_by_id(d_root.id)
         .one(&f.db)
         .await
         .unwrap()

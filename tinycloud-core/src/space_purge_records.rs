@@ -547,6 +547,17 @@ async fn snapshot(
                 std::str::from_utf8(&bytes).map_err(|_| failure("invalid stored invocation"))?;
             let (signed, _) = <TinyCloudInvocation as HeaderEncode>::decode(text)
                 .map_err(|_| failure("invalid stored invocation"))?;
+            let proof_parents: Vec<Hash> = signed
+                .payload()
+                .proof
+                .iter()
+                .copied()
+                .map(Hash::from)
+                .collect();
+            if !proof_parents.is_empty() {
+                let parents = graph.peers(tx, &proof_parents).await?;
+                graph.parents.entry(row.id).or_default().extend(parents);
+            }
             let record = graph.records.entry(row.id).or_default();
             record.kinds.insert("invocation");
             record.active |= signed.payload().expiration.as_seconds() > now.unix_timestamp() as f64;

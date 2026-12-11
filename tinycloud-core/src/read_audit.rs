@@ -9,12 +9,15 @@
 //!
 //! A read's record is its invoker's `actor` row, its `invocation` row, which
 //! holds the signed request, and one `invoked_abilities` row per capability
-//! (TC-3259). Unlike a mutation's record it has no `parent_delegations` rows:
-//! the parents are inside the signed `serialization`, and not writing them
-//! stops reads from growing that table, which the permission check searches.
-//! The `invoked_abilities` rows stay because they are how a read is found by
-//! its space: the TC-2871 space purge seeds a space's invocations from them,
-//! and the legacy-artifact inventory attributes databases from them.
+//! (TC-3259). KV capabilities are normalized to `<space>/kv` (so a batch read
+//! writes one `invoked_abilities` row per `(invocation, <space>/kv, ability)`),
+//! while `/sql/*`, `/duckdb/*`, and `Resource::Other` entries stay verbatim.
+//! Unlike a delegation or revocation, an invocation has no `parent_delegations`
+//! rows: the parents are inside the signed `serialization`, and not writing
+//! them stops invocations from growing that table, which the permission check
+//! searches. The `invoked_abilities` rows stay because they are how a read is
+//! found by its space: the TC-2871 space purge seeds a space's invocations from
+//! them, and the legacy-artifact inventory attributes databases from them.
 //! Records written before TC-3259 keep their parent edges.
 
 use crate::{
@@ -61,6 +64,17 @@ struct ReadAuditRecord {
     replay: Option<invocation_replay::Model>,
 }
 
+fn normalize_invoked_resource(resource: &Resource) -> Resource {
+    match resource {
+        Resource::TinyCloud(id) if id.service().as_str() == "kv" => Resource::TinyCloud(
+            id.space()
+                .clone()
+                .to_resource(id.service().clone(), None, None, None),
+        ),
+        _ => resource.clone(),
+    }
+}
+
 impl ReadAuditRecord {
     fn from_invocation(
         invocation: &Invocation,
@@ -68,6 +82,19 @@ impl ReadAuditRecord {
         replay: Option<invocation_replay::Model>,
     ) -> Self {
         let id = invocation.content_hash();
+        let mut seen_abilities = HashSet::new();
+        let abilities = invocation
+            .0
+            .capabilities
+            .iter()
+            .filter_map(|capability| {
+                let entry = (
+                    normalize_invoked_resource(&capability.resource),
+                    capability.ability.clone(),
+                );
+                seen_abilities.insert(entry.clone()).then_some(entry)
+            })
+            .collect();
         Self {
             id,
             invoker: invocation.0.invoker.clone(),
@@ -78,12 +105,7 @@ impl ReadAuditRecord {
                 RowBinding::new("invocation", "serialization", &[&Vec::<u8>::from(id)]),
             ),
             serialization_format: if encryption.is_some() { 2 } else { 0 },
-            abilities: invocation
-                .0
-                .capabilities
-                .iter()
-                .map(|capability| (capability.resource.clone(), capability.ability.clone()))
-                .collect(),
+            abilities,
             replay,
         }
     }
@@ -2997,7 +3019,7 @@ mod tests {
         let (mut abilities, parents) = derived;
         abilities.insert((
             new_id,
-            format!("{space}/kv/notes"),
+            format!("{space}/kv"),
             "tinycloud.kv/get".to_string(),
         ));
         assert_eq!(
@@ -3193,5 +3215,292 @@ mod tests {
             Ok(false)
         );
         assert_eq!(pipeline.submit(with_replay("new", "newer")).await, Ok(true));
+    }
+
+    fn signed_multi_cap_invocation(
+        capabilities: Vec<(
+            tinycloud_auth::resource::iri_string::types::UriString,
+            Vec<tinycloud_auth::ucan_capabilities_object::Ability>,
+        )>,
+    ) -> Invocation {
+        use tinycloud_auth::{
+            authorization::{make_invocation_from_uris, InvocationOptions},
+            resolver::DID_METHODS,
+            ssi::jwk::JWK,
+        };
+
+        let jwk = JWK::generate_ed25519().unwrap();
+        let did = DID_METHODS.generate(&jwk, "key").unwrap().to_string();
+        let verification_method = format!("{did}#{}", did.rsplit(':').next().unwrap());
+        let parent = crate::hash::hash(b"batch-read-parent").to_cid(0x55);
+        let signed = make_invocation_from_uris(
+            capabilities,
+            &parent,
+            &jwk,
+            &verification_method,
+            (OffsetDateTime::now_utc() + time::Duration::minutes(5)).unix_timestamp() as f64,
+            InvocationOptions::default(),
+        )
+        .unwrap();
+        let encoded = signed.encode().unwrap().into_bytes();
+        crate::events::SerializedEvent(
+            crate::util::InvocationInfo::try_from(signed).unwrap(),
+            encoded,
+        )
+    }
+
+    #[tokio::test]
+    async fn kv_batch_read_compacts_to_space_kv_while_preserving_serialization_and_other_resources()
+    {
+        use sea_orm::{ColumnTrait, QueryFilter};
+        use tinycloud_auth::resource::{iri_string::types::UriString, ResourceId};
+
+        let conn = database("sqlite::memory:".to_string(), 1).await;
+        let space = "tinycloud:pkh:eip155:1:0x0000000000000000000000000000000000000001:default";
+
+        // 1. A 100-key kv/get batch writes exactly ONE invoked_abilities row (<space>/kv).
+        let kv_caps = (0..100)
+            .map(|i| {
+                (
+                    format!("{space}/kv/key-{i:03}")
+                        .parse::<ResourceId>()
+                        .unwrap()
+                        .as_uri(),
+                    vec!["tinycloud.kv/get".parse().unwrap()],
+                )
+            })
+            .collect();
+        let kv_batch = signed_multi_cap_invocation(kv_caps);
+        let kv_id = kv_batch.content_hash();
+
+        // 2. Mixed batch: 50 kv/metadata + /sql/<path> + /duckdb/<path> + urn:cid:... + urn:tinycloud:encryption:... + did:...
+        let urn_cid = format!(
+            "urn:cid:{}",
+            crate::hash::hash(b"control-target").to_cid(0x55)
+        );
+        let enc_urn =
+            "urn:tinycloud:encryption:did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK:default/app/k";
+        let did_uri = "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK";
+        let sql_res = format!("{space}/sql/app/db");
+        let duckdb_res = format!("{space}/duckdb/analytics");
+        let mut mixed_caps: Vec<(
+            UriString,
+            Vec<tinycloud_auth::ucan_capabilities_object::Ability>,
+        )> = (0..50)
+            .map(|i| {
+                (
+                    format!("{space}/kv/meta-{i:03}")
+                        .parse::<ResourceId>()
+                        .unwrap()
+                        .as_uri(),
+                    vec!["tinycloud.kv/metadata".parse().unwrap()],
+                )
+            })
+            .collect();
+        mixed_caps.push((
+            sql_res.parse::<ResourceId>().unwrap().as_uri(),
+            vec!["tinycloud.sql/read".parse().unwrap()],
+        ));
+        mixed_caps.push((
+            duckdb_res.parse::<ResourceId>().unwrap().as_uri(),
+            vec!["tinycloud.duckdb/read".parse().unwrap()],
+        ));
+        mixed_caps.push((
+            urn_cid.parse().unwrap(),
+            vec!["tinycloud.delegation/control".parse().unwrap()],
+        ));
+        mixed_caps.push((
+            enc_urn.parse().unwrap(),
+            vec!["tinycloud.encryption/decrypt".parse().unwrap()],
+        ));
+        mixed_caps.push((
+            did_uri.parse().unwrap(),
+            vec!["tinycloud.delegation/list".parse().unwrap()],
+        ));
+        let mixed = signed_multi_cap_invocation(mixed_caps);
+        let mixed_id = mixed.content_hash();
+
+        let pipeline = ReadAuditPipeline::start(conn.clone(), Some(Arc::new(Mutex::new(()))), 1);
+        pipeline.set_wait(COMMIT_TEST_WAIT);
+        pipeline.record(&kv_batch, None).await.unwrap();
+        pipeline.record(&mixed, None).await.unwrap();
+
+        let kv_rows: Vec<(String, String)> = invoked_abilities::Entity::find()
+            .filter(invoked_abilities::Column::Invocation.eq(kv_id))
+            .all(&conn)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|r| (r.resource.to_string(), r.ability.to_string()))
+            .collect();
+        assert_eq!(
+            kv_rows,
+            vec![(format!("{space}/kv"), "tinycloud.kv/get".to_string())],
+            "100-key kv/get batch must collapse to 1 invoked_abilities row (<space>/kv)"
+        );
+
+        let stored_kv = invocation::Entity::find_by_id(kv_id)
+            .one(&conn)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            stored_kv.serialization,
+            kv_batch.serialized_bytes(),
+            "invocation.serialization must preserve the verbatim signed request"
+        );
+        let decoded = tinycloud_auth::authorization::TinyCloudInvocation::decode(
+            std::str::from_utf8(&stored_kv.serialization).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            crate::util::InvocationInfo::try_from(decoded)
+                .unwrap()
+                .capabilities
+                .len(),
+            100,
+            "decoded serialization must retain all 100 signed capabilities"
+        );
+
+        let mixed_rows: HashSet<(String, String)> = invoked_abilities::Entity::find()
+            .filter(invoked_abilities::Column::Invocation.eq(mixed_id))
+            .all(&conn)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|r| (r.resource.to_string(), r.ability.to_string()))
+            .collect();
+        assert_eq!(
+            mixed_rows,
+            HashSet::from([
+                (format!("{space}/kv"), "tinycloud.kv/metadata".to_string()),
+                (sql_res, "tinycloud.sql/read".to_string()),
+                (duckdb_res, "tinycloud.duckdb/read".to_string()),
+                (urn_cid, "tinycloud.delegation/control".to_string()),
+                (
+                    enc_urn.to_string(),
+                    "tinycloud.encryption/decrypt".to_string()
+                ),
+                (did_uri.to_string(), "tinycloud.delegation/list".to_string()),
+            ]),
+            "kv/metadata compacts to <space>/kv while sql, duckdb, and Resource::Other stay verbatim"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn postgres_compacted_100_key_kv_read_audit_is_purged_by_complete_space() {
+        use crate::models::{space as space_model, space_purge_job};
+        use crate::space_purge_ledger::LedgerKeys;
+        use crate::test_support::PostgresTestSchema;
+        use crate::types::SpaceIdWrap;
+        use sea_orm::{ActiveModelTrait, ColumnTrait, QueryFilter};
+        use std::collections::BTreeMap;
+        use tinycloud_auth::resource::ResourceId;
+
+        const TEST: &str = "postgres_compacted_100_key_kv_read_audit_is_purged_by_complete_space";
+        let Some(schema) = PostgresTestSchema::new(TEST).await else {
+            return;
+        };
+        let conn = &schema.conn;
+        let owner = "did:pkh:eip155:1:0x0000000000000000000000000000000000000001";
+        let space =
+            "tinycloud:pkh:eip155:1:0x0000000000000000000000000000000000000001:default".to_string();
+        space_model::ActiveModel {
+            id: Set(SpaceIdWrap(space.parse().unwrap())),
+        }
+        .insert(conn)
+        .await
+        .unwrap();
+
+        let caps = (0..100)
+            .map(|i| {
+                (
+                    format!("{space}/kv/key-{i:03}")
+                        .parse::<ResourceId>()
+                        .unwrap()
+                        .as_uri(),
+                    vec!["tinycloud.kv/get".parse().unwrap()],
+                )
+            })
+            .collect();
+        let batch = signed_multi_cap_invocation(caps);
+        let inv_id = batch.content_hash();
+
+        let pipeline = ReadAuditPipeline::start(conn.clone(), None, 1);
+        pipeline.set_wait(COMMIT_TEST_WAIT);
+        pipeline.record(&batch, None).await.unwrap();
+
+        let ability_rows = invoked_abilities::Entity::find()
+            .filter(invoked_abilities::Column::Invocation.eq(inv_id))
+            .all(conn)
+            .await
+            .unwrap();
+        assert_eq!(ability_rows.len(), 1);
+        assert_eq!(ability_rows[0].resource.to_string(), format!("{space}/kv"));
+
+        let keys = LedgerKeys::new(
+            "test".into(),
+            BTreeMap::from([("test".into(), vec![7; 32])]),
+        )
+        .unwrap();
+        let purge_id = format!("{}", uuid::Uuid::from_bytes(rand::random()));
+        let target = keys.target_hmac("test", "space", &space).unwrap();
+        let now = OffsetDateTime::now_utc();
+        space_purge_job::ActiveModel {
+            purge_id: Set(purge_id.clone()),
+            space: Set(Some(space.clone())),
+            tombstone_hmac: Set(target.clone()),
+            hmac_key_id: Set("test".into()),
+            owner_hmac: Set(keys.target_hmac("test", "owner", owner).unwrap()),
+            accepted_at: Set(now),
+            phase: Set("objects".into()),
+            fence_generation: Set(1),
+            updated_at: Set(now),
+            next_attempt_at: Set(now),
+            attempt_count: Set(0),
+            last_error_code: Set(None),
+            lease_token: Set(None),
+            lease_until: Set(None),
+        }
+        .insert(conn)
+        .await
+        .unwrap();
+        let lease = format!("{}", uuid::Uuid::from_bytes(rand::random()));
+        let job = crate::space_purge_worker::claim_specific(conn, &lease, &purge_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let record = keys
+            .sign(
+                "test",
+                "space",
+                &target,
+                &purge_id,
+                "complete",
+                now.unix_timestamp(),
+            )
+            .unwrap();
+        assert!(crate::space_purge_worker::complete_with_encryption(
+            conn, &job, &keys, &record, None
+        )
+        .await
+        .unwrap());
+
+        assert!(
+            invocation::Entity::find_by_id(inv_id)
+                .one(conn)
+                .await
+                .unwrap()
+                .is_none(),
+            "space purge must find and delete compacted <space>/kv read audit invocation"
+        );
+        assert_eq!(
+            invoked_abilities::Entity::find()
+                .filter(invoked_abilities::Column::Invocation.eq(inv_id))
+                .count(conn)
+                .await
+                .unwrap(),
+            0
+        );
     }
 }

@@ -1017,8 +1017,9 @@ async fn save<C: ConnectionTrait>(
     );
 
     // Ensure the invoker actor exists before inserting the invocation. On
-    // PostgreSQL the actor, the invocation, its abilities and parents and
-    // the leading `kv/put` writes are one statement.
+    // PostgreSQL the actor, the invocation, its abilities and the leading
+    // `kv/put` writes are one statement. Invocations do not write
+    // `parent_delegation` edges; their proof links live inside `serialization`.
     let mut fused_writes = 0;
     if db.get_database_backend() == DatabaseBackend::Postgres {
         let writes: Vec<kv_write::Model> = parameters
@@ -1059,14 +1060,6 @@ async fn save<C: ConnectionTrait>(
                 ability: c.ability,
             })
             .collect();
-        let parents: Vec<parent_delegations::Model> = invocation
-            .parents
-            .into_iter()
-            .map(|p| parent_delegations::Model {
-                child: hash,
-                parent: p.into(),
-            })
-            .collect();
         let inserted = insert_signed_records_postgres(
             db,
             Model {
@@ -1078,7 +1071,6 @@ async fn save<C: ConnectionTrait>(
                 invoker,
             },
             abilities,
-            parents,
             &writes,
         )
         .await?;
@@ -1117,17 +1109,6 @@ async fn save<C: ConnectionTrait>(
                     invocation: hash,
                     resource: c.resource,
                     ability: c.ability,
-                })
-            }))
-            .exec(db)
-            .await?;
-        }
-        // save parent relationships
-        if !invocation.parents.is_empty() {
-            parent_delegations::Entity::insert_many(invocation.parents.into_iter().map(|p| {
-                parent_delegations::ActiveModel::from(parent_delegations::Model {
-                    child: hash,
-                    parent: p.into(),
                 })
             }))
             .exec(db)
@@ -1319,21 +1300,19 @@ where
 }
 
 /// PostgreSQL: the invoker's `actor`, the `invocation`, its
-/// `invoked_abilities`, its `parent_delegation` links and the leading
-/// `kv_write` rows in ONE statement (TC-4642). Returns whether the
-/// invocation row was inserted; `false` is a replay, which, as before, stores
-/// nothing but the (idempotent) actor.
+/// `invoked_abilities` and the leading `kv_write` rows in ONE statement
+/// (TC-4642). Returns whether the invocation row was inserted; `false` is a
+/// replay, which, as before, stores nothing but the (idempotent) actor.
 ///
 /// The shared purge guard is read by the actor and invocation inserts, so it
 /// is taken before any of them writes, where the unfused path took it. The
-/// invocation insert returns its id; abilities, parents and writes select
-/// from that, so they are written exactly when the invocation was. Every
-/// foreign key is checked at the end of the statement, after all of them.
+/// invocation insert returns its id; abilities and writes select from that, so
+/// they are written exactly when the invocation was. Every foreign key is
+/// checked at the end of the statement, after all of them.
 async fn insert_signed_records_postgres<C: ConnectionTrait>(
     db: &C,
     invocation: Model,
     abilities: Vec<invoked_abilities::Model>,
-    parents: Vec<parent_delegations::Model>,
     writes: &[kv_write::Model],
 ) -> Result<bool, DbErr> {
     let mut binds: Vec<Value> = vec![invocation.invoker.clone().into()];
@@ -1354,15 +1333,6 @@ async fn insert_signed_records_postgres<C: ConnectionTrait>(
             "inv",
             "",
             abilities,
-            &mut binds,
-        ));
-    }
-    if !parents.is_empty() {
-        ctes.push(insert_cte::<parent_delegations::ActiveModel, _>(
-            "parents_ins",
-            "inv",
-            "",
-            parents,
             &mut binds,
         ));
     }

@@ -2313,6 +2313,97 @@ pub async fn prune_expired_signed_kv_tickets<C: ConnectionTrait>(
     Ok(deleted)
 }
 
+/// Delete `parent_delegation` edges whose `child` is neither a stored
+/// `delegation` nor a stored `revocation` (i.e. legacy edges left behind by
+/// invocations before they stopped writing `parent_delegation` rows), in
+/// bounded batches under the shared TC-2871 purge guard.
+///
+/// Delegation and revocation edges are NEVER deleted here because both
+/// authorization and space-purge traversal depend on them.
+pub async fn prune_invocation_parent_delegations<C: ConnectionTrait + TransactionTrait>(
+    conn: &C,
+    batch_rows: u64,
+    max_batches: u32,
+) -> Result<u64, DbErr> {
+    if batch_rows == 0 || max_batches == 0 {
+        return Ok(0);
+    }
+    let backend = conn.get_database_backend();
+    let mut deleted = 0u64;
+    for _ in 0..max_batches {
+        let tx = conn.begin().await?;
+        crate::space_purge_records::operation(&tx).await?;
+        let batch_deleted = if backend == DbBackend::Postgres {
+            let limit = i64::try_from(batch_rows).unwrap_or(i64::MAX);
+            tx.execute(Statement::from_sql_and_values(
+                DbBackend::Postgres,
+                "WITH doomed AS (
+                    SELECT parent, child
+                    FROM parent_delegation
+                    WHERE NOT EXISTS (SELECT 1 FROM delegation d WHERE d.id = parent_delegation.child)
+                      AND NOT EXISTS (SELECT 1 FROM revocation r WHERE r.id = parent_delegation.child)
+                    LIMIT $1
+                )
+                DELETE FROM parent_delegation p
+                USING doomed
+                WHERE p.parent = doomed.parent AND p.child = doomed.child"
+                    .to_string(),
+                [limit.into()],
+            ))
+            .await?
+            .rows_affected()
+        } else {
+            let pairs: Vec<(Hash, Hash)> = parent_delegations::Entity::find()
+                .select_only()
+                .columns([
+                    parent_delegations::Column::Parent,
+                    parent_delegations::Column::Child,
+                ])
+                .filter(Expr::cust(
+                    "NOT EXISTS (SELECT 1 FROM delegation d WHERE d.id = parent_delegation.child) \
+                     AND NOT EXISTS (SELECT 1 FROM revocation r WHERE r.id = parent_delegation.child)",
+                ))
+                .limit(batch_rows)
+                .into_tuple::<(Hash, Hash)>()
+                .all(&tx)
+                .await?;
+            if pairs.is_empty() {
+                tx.commit().await?;
+                break;
+            }
+            let fetched = pairs.len() as u64;
+            let mut batch_count = 0u64;
+            for chunk in pairs.chunks(400) {
+                let mut condition = Condition::any();
+                for (parent, child) in chunk {
+                    condition = condition.add(
+                        Condition::all()
+                            .add(parent_delegations::Column::Parent.eq(*parent))
+                            .add(parent_delegations::Column::Child.eq(*child)),
+                    );
+                }
+                batch_count += parent_delegations::Entity::delete_many()
+                    .filter(condition)
+                    .exec(&tx)
+                    .await?
+                    .rows_affected;
+            }
+            tx.commit().await?;
+            deleted += batch_count;
+            if fetched < batch_rows {
+                break;
+            }
+            continue;
+        };
+        tx.commit().await?;
+        deleted += batch_deleted;
+        if batch_deleted < batch_rows {
+            break;
+        }
+    }
+    Ok(deleted)
+}
+
 impl<C, B, K> SpaceDatabase<C, B, K>
 where
     B: StoreSize,
@@ -2628,12 +2719,12 @@ where
     ///
     /// An invocation only *reads* chain state: it evaluates the delegation
     /// chain and the revocation set to make an authorization decision. The
-    /// rows it writes (its own invocation record, its invoked abilities and,
-    /// for a KV write, the `parent_delegations` edges pointing at the
-    /// delegations it cited; a read writes no edges since TC-3259) are leaves
-    /// hanging off the graph — they never alter any delegation's ancestor
-    /// closure, and nothing traverses the graph downward from parent to child.
-    /// So two invocations on the same chain never had to exclude one another;
+    /// rows it writes (its own invocation record and its invoked abilities;
+    /// invocations write no `parent_delegations` edges — reads since TC-3259,
+    /// mutations as well) are leaves hanging off the graph — they never alter
+    /// any delegation's ancestor closure, and nothing traverses the graph
+    /// downward from parent to child. So two invocations on the same chain
+    /// never had to exclude one another;
     /// only a writer of chain state does. That mutual exclusion between
     /// invocations was the dominant source of `chain_guard_wait` in
     /// production, because a single busy account funnels all of its traffic
@@ -16275,6 +16366,167 @@ mod test {
                 .is_empty(),
             "all aged delivered rows should be gone after a batched sweep"
         );
+    }
+
+    async fn assert_prune_invocation_parent_delegations_behavior<
+        C: ConnectionTrait + TransactionTrait,
+    >(
+        conn: &C,
+    ) {
+        let actor_id = "did:key:parent-prune-test".to_string();
+        actor::Entity::insert(actor::ActiveModel {
+            id: Set(actor_id.clone()),
+        })
+        .on_conflict(
+            sea_orm::sea_query::OnConflict::column(actor::Column::Id)
+                .do_nothing()
+                .to_owned(),
+        )
+        .exec(conn)
+        .await
+        .unwrap();
+
+        let d_root = crate::hash::hash(b"prune-parents-root");
+        let d_child = crate::hash::hash(b"prune-parents-child");
+        for id in [d_root, d_child] {
+            delegation::ActiveModel {
+                id: Set(id),
+                delegator: Set(actor_id.clone()),
+                delegatee: Set(actor_id.clone()),
+                expiry: Set(None),
+                issued_at: Set(None),
+                not_before: Set(None),
+                facts: Set(None),
+                serialization: Set(id.as_ref().to_vec()),
+                serialization_format: Set(0),
+                first_seen_at: Default::default(),
+            }
+            .insert(conn)
+            .await
+            .unwrap();
+        }
+        let rev_id = crate::hash::hash(b"prune-parents-revocation");
+        revocation::ActiveModel {
+            id: Set(rev_id),
+            revoker: Set(actor_id.clone()),
+            revoked: Set(d_child),
+            serialization: Set(b"rev".to_vec()),
+            revoked_at: Set(Some(OffsetDateTime::now_utc())),
+        }
+        .insert(conn)
+        .await
+        .unwrap();
+
+        // Seed 1 delegation edge + 1 revocation edge (both MUST be preserved).
+        for (child, parent) in [(d_child, d_root), (rev_id, d_root)] {
+            parent_delegations::ActiveModel {
+                child: Set(child),
+                parent: Set(parent),
+            }
+            .insert(conn)
+            .await
+            .unwrap();
+        }
+
+        // Seed 5 legacy invocation parent edges (all MUST be deleted in batches).
+        for index in 0..5u8 {
+            let inv_id = crate::hash::hash(&[b"prune-parents-inv-".as_slice(), &[index]].concat());
+            invocation::ActiveModel {
+                id: Set(inv_id),
+                invoker: Set(actor_id.clone()),
+                issued_at: Set(OffsetDateTime::now_utc()),
+                facts: Set(None),
+                serialization: Set(vec![index]),
+                serialization_format: Set(0),
+            }
+            .insert(conn)
+            .await
+            .unwrap();
+            parent_delegations::ActiveModel {
+                child: Set(inv_id),
+                parent: Set(d_child),
+            }
+            .insert(conn)
+            .await
+            .unwrap();
+        }
+
+        // Zero batch_rows or zero max_batches are guarded no-ops.
+        assert_eq!(
+            prune_invocation_parent_delegations(conn, 0, 10)
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            prune_invocation_parent_delegations(conn, 2, 0)
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            parent_delegations::Entity::find()
+                .count(conn)
+                .await
+                .unwrap(),
+            7
+        );
+
+        // Bounded run: 2 batches of 2 deletes 4 invocation edges, leaving 1.
+        assert_eq!(
+            prune_invocation_parent_delegations(conn, 2, 2)
+                .await
+                .unwrap(),
+            4
+        );
+        assert_eq!(
+            parent_delegations::Entity::find()
+                .count(conn)
+                .await
+                .unwrap(),
+            3
+        );
+
+        // Second sweep cleans the last invocation edge and leaves delegation + revocation edges.
+        assert_eq!(
+            prune_invocation_parent_delegations(conn, 2, 10)
+                .await
+                .unwrap(),
+            1
+        );
+        let mut remaining: Vec<(Hash, Hash)> = parent_delegations::Entity::find()
+            .all(conn)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|row| (row.child, row.parent))
+            .collect();
+        remaining.sort();
+        let mut expected = vec![(d_child, d_root), (rev_id, d_root)];
+        expected.sort();
+        assert_eq!(remaining, expected);
+
+        // Idempotent when only delegation + revocation edges remain.
+        assert_eq!(
+            prune_invocation_parent_delegations(conn, 2, 10)
+                .await
+                .unwrap(),
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn retention_prune_invocation_parent_delegations_preserves_delegations_and_revocations() {
+        let sqlite = fresh_retention_db().await;
+        assert_prune_invocation_parent_delegations_behavior(&sqlite).await;
+
+        if let Some(pg) = crate::test_support::PostgresTestSchema::new(
+            "retention_prune_invocation_parent_delegations",
+        )
+        .await
+        {
+            assert_prune_invocation_parent_delegations_behavior(&pg.conn).await;
+        }
     }
 
     // ---------------------------------------------------------------------
