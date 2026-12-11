@@ -239,6 +239,7 @@ pub(super) async fn preload(
 pub(super) async fn tombstone_revoked(
     tx: &DatabaseTransaction,
     deleted: &HashSet<Hash>,
+    encryption: Option<&crate::encryption::ColumnEncryption>,
     lease: &mut Lease<'_>,
 ) -> Result<(), DbErr> {
     let mut revoked = Vec::new();
@@ -255,7 +256,7 @@ pub(super) async fn tombstone_revoked(
             revoked.push((id, at));
         }
     }
-    super::insert_tombstones(tx, revoked).await
+    super::insert_tombstones(tx, revoked, encryption).await
 }
 
 pub(super) async fn remove(

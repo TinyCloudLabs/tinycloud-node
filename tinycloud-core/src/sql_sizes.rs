@@ -74,6 +74,11 @@ impl SqlSizes {
             .map(|inner| inner.values().sum())
             .unwrap_or(0)
     }
+
+    /// Drop tracked SQL/DuckDB sizes for a purged space.
+    pub async fn remove_space(&self, space: &SpaceId) {
+        self.0.write().await.remove(&space.to_string());
+    }
 }
 
 /// Decorator over a [`DatabaseArtifactRepository`] that records the size of

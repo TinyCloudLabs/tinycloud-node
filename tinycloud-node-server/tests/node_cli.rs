@@ -271,3 +271,245 @@ fn no_arguments_keep_the_server_start_path() {
     );
     assert!(!run.stderr.contains("Usage:"), "stderr: {}", run.stderr);
 }
+
+#[test]
+fn node_service_install_help_documents_owner_did() {
+    let args = ["node", "service", "install", "--help"];
+    let run = run_tinycloud(&args, &[]);
+    assert_cli_handled(&args, &run);
+    assert_eq!(run.code, Some(0), "stderr: {}", run.stderr);
+    assert!(
+        run.stdout.contains("--owner-did"),
+        "`tinycloud-node node service install --help` missing --owner-did:\n{}",
+        run.stdout
+    );
+}
+
+#[test]
+fn node_hosting_help_lists_all_subcommands() {
+    let args = ["node", "hosting", "--help"];
+    let run = run_tinycloud(&args, &[]);
+    assert_cli_handled(&args, &run);
+    assert_eq!(run.code, Some(0), "stderr: {}", run.stderr);
+    for subcommand in ["allow", "deny", "quota", "list", "evict", "purge", "limit"] {
+        assert!(
+            run.stdout
+                .lines()
+                .any(|line| line.trim_start().starts_with(subcommand)),
+            "`tinycloud-node node hosting --help` does not list `{subcommand}`:\n{}",
+            run.stdout
+        );
+    }
+}
+
+#[test]
+fn node_hosting_cli_manages_limits_owners_quotas_eviction_and_purge() {
+    let dir = tempfile::tempdir().unwrap();
+    let datadir = dir.path().join("data");
+    std::fs::create_dir_all(&datadir).unwrap();
+    let config_path = dir.path().join("tinycloud.toml");
+    let config_str = config_path.to_string_lossy().to_string();
+    let owner_a = "did:key:z6MkpTHR8VNsBxYAAWHut2Geadd9jSwuBV8xRoAnwWsdvktH";
+    let owner_b = "did:key:z6Mkw5Qu5aN9S5wJ3sH2sU1g8tS2K6hN9L1J2D3K4P5Q6R7S";
+
+    let toml = format!(
+        "[global.storage]\ndatadir = \"{}\"\ndatabase = \"sqlite://{}/tinycloud.db?mode=rwc\"\n\n[global.keys]\ntype = \"static\"\nsecret = \"{TEST_SECRET}\"\n",
+        datadir.display(),
+        datadir.display()
+    );
+    std::fs::write(&config_path, toml).unwrap();
+
+    // 1. `hosting limit` writes config and reports resolved hosting configuration.
+    let limit = run_tinycloud(
+        &[
+            "node",
+            "hosting",
+            "limit",
+            "--config",
+            &config_str,
+            "--mode",
+            "allowlist",
+            "--machine",
+            "1GiB",
+            "--default-owner",
+            "100MiB",
+            "--default-spaces",
+            "3",
+            "--json",
+        ],
+        &[],
+    );
+    assert_eq!(limit.code, Some(0), "stderr: {}", limit.stderr);
+    let limit_json: serde_json::Value = serde_json::from_str(&limit.stdout).unwrap();
+    assert_eq!(limit_json["mode"], "allowlist");
+    assert_eq!(limit_json["machineStorageLimit"], 1_073_741_824u64);
+    assert_eq!(limit_json["defaultOwnerStorageBytes"], 104_857_600u64);
+    assert_eq!(limit_json["defaultOwnerMaxSpaces"], 3);
+
+    // 2. `hosting allow` adds owner_a with label and quotas.
+    let allow = run_tinycloud(
+        &[
+            "node",
+            "hosting",
+            "allow",
+            owner_a,
+            "--label",
+            "Friend A",
+            "--storage",
+            "50MiB",
+            "--spaces",
+            "2",
+            "--config",
+            &config_str,
+            "--json",
+        ],
+        &[],
+    );
+    assert_eq!(allow.code, Some(0), "stderr: {}", allow.stderr);
+    let allow_json: serde_json::Value = serde_json::from_str(&allow.stdout).unwrap();
+    assert_eq!(allow_json["ownerDid"], owner_a);
+    assert_eq!(allow_json["status"], "active");
+    assert_eq!(allow_json["maxStorageBytes"], 52_428_800u64);
+    assert_eq!(allow_json["maxSpaces"], 2);
+
+    // 3. `hosting quota` updates owner_a's quota.
+    let quota = run_tinycloud(
+        &[
+            "node",
+            "hosting",
+            "quota",
+            owner_a,
+            "--storage",
+            "60MiB",
+            "--config",
+            &config_str,
+            "--json",
+        ],
+        &[],
+    );
+    assert_eq!(quota.code, Some(0), "stderr: {}", quota.stderr);
+    let quota_json: serde_json::Value = serde_json::from_str(&quota.stdout).unwrap();
+    assert_eq!(quota_json["maxStorageBytes"], 62_914_560u64);
+
+    // 4. `hosting deny` marks owner_b denied.
+    let deny = run_tinycloud(
+        &[
+            "node",
+            "hosting",
+            "deny",
+            owner_b,
+            "--config",
+            &config_str,
+            "--json",
+        ],
+        &[],
+    );
+    assert_eq!(deny.code, Some(0), "stderr: {}", deny.stderr);
+    let deny_json: serde_json::Value = serde_json::from_str(&deny.stdout).unwrap();
+    assert_eq!(deny_json["status"], "denied");
+
+    // 5. `hosting list` enumerates owners and resolved limits.
+    let list = run_tinycloud(
+        &["node", "hosting", "list", "--config", &config_str, "--json"],
+        &[],
+    );
+    assert_eq!(list.code, Some(0), "stderr: {}", list.stderr);
+    let list_json: serde_json::Value = serde_json::from_str(&list.stdout).unwrap();
+    assert_eq!(list_json["mode"], "allowlist");
+    assert_eq!(list_json["owners"].as_array().unwrap().len(), 2);
+
+    // 6. `hosting evict` transitions owner_a to evicting and signs eviction notice.
+    let evict = run_tinycloud(
+        &[
+            "node",
+            "hosting",
+            "evict",
+            owner_a,
+            "--grace-days",
+            "7",
+            "--reason",
+            "operator cleanup",
+            "--config",
+            &config_str,
+            "--json",
+        ],
+        &[],
+    );
+    assert_eq!(evict.code, Some(0), "stderr: {}", evict.stderr);
+    let evict_json: serde_json::Value = serde_json::from_str(&evict.stdout).unwrap();
+    assert_eq!(evict_json["owner"]["status"], "evicting");
+    assert_eq!(
+        evict_json["eviction"]["kind"],
+        "tinycloud.hosting.eviction.v1"
+    );
+    assert!(evict_json["eviction"]["signature"].as_str().is_some());
+
+    // 6b. `hosting purge` refuses to run without `--yes` and zero limits fail without corrupting config.
+    let bad_limit = run_tinycloud(
+        &[
+            "node",
+            "hosting",
+            "limit",
+            "--machine",
+            "0",
+            "--config",
+            &config_str,
+        ],
+        &[],
+    );
+    assert_ne!(bad_limit.code, Some(0));
+
+    let list_still_ok = run_tinycloud(
+        &["node", "hosting", "list", "--config", &config_str, "--json"],
+        &[],
+    );
+    assert_eq!(
+        list_still_ok.code,
+        Some(0),
+        "stderr: {}",
+        list_still_ok.stderr
+    );
+
+    let purge_without_yes = run_tinycloud(
+        &["node", "hosting", "purge", owner_a, "--config", &config_str],
+        &[],
+    );
+    assert_ne!(purge_without_yes.code, Some(0));
+    assert!(
+        purge_without_yes.stderr.contains("--yes"),
+        "expected `--yes` guidance in stderr, got: {}",
+        purge_without_yes.stderr
+    );
+
+    // 7. `hosting purge` marks owner_a evicted.
+    let purge = run_tinycloud(
+        &[
+            "node",
+            "hosting",
+            "purge",
+            owner_a,
+            "--yes",
+            "--config",
+            &config_str,
+            "--json",
+        ],
+        &[],
+    );
+    assert_eq!(purge.code, Some(0), "stderr: {}", purge.stderr);
+    let purge_json: serde_json::Value = serde_json::from_str(&purge.stdout).unwrap();
+    assert_eq!(purge_json["ownerDid"], owner_a);
+
+    let list_after = run_tinycloud(
+        &["node", "hosting", "list", "--config", &config_str, "--json"],
+        &[],
+    );
+    assert_eq!(list_after.code, Some(0), "stderr: {}", list_after.stderr);
+    let after_json: serde_json::Value = serde_json::from_str(&list_after.stdout).unwrap();
+    let owner_a_after = after_json["owners"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|o| o["ownerDid"] == owner_a)
+        .unwrap();
+    assert_eq!(owner_a_after["status"], "evicted");
+}

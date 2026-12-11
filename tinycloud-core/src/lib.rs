@@ -25,6 +25,7 @@ pub mod manifest;
 pub mod meeting_legacy_guard;
 pub mod migrations;
 pub mod models;
+pub mod operator_hosting;
 pub mod policy_authority;
 pub mod policy_capability;
 mod read_audit;

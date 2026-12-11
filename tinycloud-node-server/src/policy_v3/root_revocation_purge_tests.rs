@@ -96,7 +96,17 @@ async fn revoked_root_stays_refused_after_purge(backend: Backend) -> anyhow::Res
     .map(|cid| hash_of(cid))
     .collect();
     let tx = conn.begin().await?;
-    tinycloud_core::space_purge_records::remove_records_for_test(&tx, &deleted).await?;
+    // Tombstoning decodes stored delegations to find their encoding family, so
+    // the purge uses the node's own column encryption, as production does.
+    let encryption = h
+        .client
+        .rocket()
+        .state::<crate::TinyCloud>()
+        .and_then(|tinycloud| tinycloud.encryption());
+    tinycloud_core::space_purge_records::remove_records_with_encryption_for_test(
+        &tx, &deleted, encryption,
+    )
+    .await?;
     tx.commit().await?;
     assert_eq!(count(conn, "policy_v3_root").await, 0, "roots are gone");
     assert_eq!(count(conn, "policy_v3_registration").await, 0);

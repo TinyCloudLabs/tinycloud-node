@@ -23,12 +23,12 @@ use crate::{
         ObjectHeaders,
     },
     authorization::AuthHeaderGetter,
-    config::Config,
+    config::{Config, HostingMode},
     hooks::{HookRuntime, WriteEvent},
     invocation_replay::InvocationReplayCache,
     quota::{
-        QuotaCache, SpaceStorage, StorageRejection, StorageRejectionKind, StorageUsage,
-        MANAGE_STORAGE_URL,
+        AccountUsage, QuotaCache, SpaceStorage, StorageRejection, StorageRejectionKind,
+        StorageUsage, MANAGE_STORAGE_URL,
     },
     routes::public::is_public_space,
     signed_urls::{
@@ -60,6 +60,7 @@ use tinycloud_core::{
         hook_delivery, hook_subscription, invocation as invocation_model,
         revocation::RevocationCode,
     },
+    operator_hosting::{self, HostingAcceptance, OwnerAllowlistEntry, OwnerStatus},
     request_cancel,
     sea_orm::{ColumnTrait, DbErr, EntityTrait, QueryFilter},
     space_purge_fence::SpaceProbe,
@@ -359,6 +360,7 @@ where
 #[derive(Debug)]
 pub enum InvokeError {
     Text(Status, String),
+    Json(Status, serde_json::Value),
     Deleted(&'static str),
     Storage(StorageRejection),
     /// A `401` whose JSON body is `{"code": <code>, "error": <message>}`; the
@@ -388,6 +390,7 @@ impl<'r> rocket::response::Responder<'r, 'static> for InvokeError {
     fn respond_to(self, request: &'r rocket::Request<'_>) -> rocket::response::Result<'static> {
         match self {
             Self::Text(status, message) => (status, message).respond_to(request),
+            Self::Json(status, body) => (status, Json(body)).respond_to(request),
             Self::Deleted(code) => (
                 Status::Gone,
                 Json(serde_json::json!({"error":{"code":code}})),
@@ -707,6 +710,8 @@ pub struct DelegateResponse {
     pub cid: String,
     pub activated: Vec<String>,
     pub skipped: Vec<String>,
+    #[serde(rename = "hostingAcceptance", skip_serializing_if = "Option::is_none")]
+    pub hosting_acceptance: Option<HostingAcceptance>,
 }
 
 #[derive(Deserialize)]
@@ -972,6 +977,8 @@ pub async fn delegate(
     req_span: TracingSpan,
     tinycloud: &State<TinyCloud>,
     policy_v3: &State<crate::policy_v3::PolicyV3Runtime>,
+    config: Option<&State<Config>>,
+    encryption: Option<&State<EncryptionService>>,
 ) -> Result<Json<DelegateResponse>, InvokeError> {
     let action_label = "delegation";
     let span = info_span!(parent: &req_span.0, "delegate", action = %action_label);
@@ -988,6 +995,18 @@ pub async fn delegate(
             .ordinary_admission_allowed(tinycloud, &delegation)
             .await
             .map_err(crate::policy_v3::authorization_failure)?;
+        let _auto_pin_guard =
+            if needs_first_owner_auto_pin_lock(&delegation.0, config.map(|c| c.inner())) {
+                Some(AUTO_PIN_FIRST_OWNER_LOCK.lock().await)
+            } else {
+                None
+            };
+        let hosting_admission = check_hosting_admission_on_delegate(
+            tinycloud,
+            &delegation.0,
+            config.map(|c| c.inner()),
+        )
+        .await?;
         let timer = crate::prometheus::enabled().then(|| {
             crate::prometheus::AUTHORIZED_INVOKE_HISTOGRAM
                 .with_label_values(&["delegate"])
@@ -1003,7 +1022,7 @@ pub async fn delegate(
             tx_database_error,
         )
         .await;
-        let res = res
+        let committed = res
             .map_err(|e| delegate_refusal(&e, write_may_have_applied))
             .and_then(|result: TransactResult| {
                 let TransactResult {
@@ -1036,12 +1055,25 @@ pub async fn delegate(
                         ))
                     })?;
 
+                Ok((cid, activated, skipped))
+            });
+        let res = match committed {
+            Ok((cid, activated, skipped)) => {
+                let hosting_acceptance = sign_and_persist_hosting_acceptance(
+                    tinycloud,
+                    encryption.map(|e| e.inner()),
+                    hosting_admission,
+                )
+                .await?;
                 Ok(Json(DelegateResponse {
                     cid,
                     activated,
                     skipped,
+                    hosting_acceptance,
                 }))
-            });
+            }
+            Err(error) => Err(error),
+        };
         if let Some(timer) = timer {
             timer.observe_duration();
         }
@@ -1862,21 +1894,469 @@ fn field_metadata(field: &multer::Field<'_>) -> Metadata {
     Metadata(metadata)
 }
 
-/// A space's metered usage against its effective storage limit.
+struct AdmittedHostingTarget {
+    owner_did: String,
+    max_storage_bytes: Option<u64>,
+    max_spaces: Option<u32>,
+    persist_acceptance: bool,
+    auto_pin_first_owner: bool,
+}
+
+static AUTO_PIN_FIRST_OWNER_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+fn needs_first_owner_auto_pin_lock(delegation: &DelegationInfo, config: Option<&Config>) -> bool {
+    let Some(hosting) = config.map(|c| &c.hosting) else {
+        return false;
+    };
+    if hosting.mode != HostingMode::OwnerOnly || !hosting.owner_dids.is_empty() {
+        return false;
+    }
+    delegation.capabilities.iter().any(|cap| {
+        cap.ability.as_ref().as_ref() == "tinycloud.space/host"
+            && matches!(&cap.resource, Resource::TinyCloud(r) if !is_public_space(r.space()))
+    })
+}
+
+fn hosting_rejection(status: Status, body: serde_json::Value) -> InvokeError {
+    InvokeError::Json(status, body)
+}
+
+fn evicting_error(grace_until: Option<&str>) -> InvokeError {
+    hosting_rejection(
+        Status::Forbidden,
+        serde_json::json!({
+            "error": "hosting_evicting",
+            "message": "Owner hosting is in eviction grace period; writes are disabled.",
+            "graceUntil": grace_until,
+        }),
+    )
+}
+
+fn evicted_error() -> InvokeError {
+    hosting_rejection(
+        Status::Forbidden,
+        serde_json::json!({
+            "error": "hosting_evicted",
+            "message": "Owner has been evicted from this node.",
+        }),
+    )
+}
+
+fn node_storage_full_error(used_bytes: u64, limit_bytes: u64) -> InvokeError {
+    InvokeError::Json(
+        Status::InsufficientStorage,
+        serde_json::json!({
+            "error": "node_storage_full",
+            "message": format!(
+                "Node storage is full. Used: {} bytes, Limit: {} bytes",
+                used_bytes, limit_bytes
+            ),
+            "node": {
+                "usedBytes": used_bytes,
+                "limitBytes": limit_bytes,
+            },
+        }),
+    )
+}
+
+async fn load_owner_entry(
+    tinycloud: &TinyCloud,
+    space: &SpaceId,
+) -> Result<Option<OwnerAllowlistEntry>, (Status, String)> {
+    if is_public_space(space) {
+        return Ok(None);
+    }
+    tinycloud
+        .cached_owner_hosting_entry(space.did().as_str())
+        .await
+        .map_err(|e| (Status::InternalServerError, e.to_string()))
+}
+
+async fn enforce_owner_write_allowed(
+    tinycloud: &TinyCloud,
+    space: &SpaceId,
+) -> Result<(), InvokeError> {
+    if let Some(entry) = load_owner_entry(tinycloud, space).await? {
+        match entry.status {
+            OwnerStatus::Evicted => return Err(evicted_error()),
+            OwnerStatus::Evicting => {
+                return Err(evicting_error(entry.grace_until.as_deref()));
+            }
+            OwnerStatus::Active | OwnerStatus::Denied => {}
+        }
+    }
+    Ok(())
+}
+
+async fn authorize_admitted_or_refuse(
+    tinycloud: &TinyCloud,
+    admitted: &AdmittedInvocation,
+) -> Result<(), InvokeError> {
+    tinycloud
+        .authorize_admitted(admitted, OffsetDateTime::now_utc())
+        .await
+        .map_err(|error| match error {
+            invocation_model::Error::InvalidInvocation(
+                invocation_model::InvocationError::Registry(error),
+            ) => registry_failure(error).into(),
+            invocation_model::Error::InvalidInvocation(
+                invocation_model::InvocationError::TerminalParentCannotRedelegate
+                | invocation_model::InvocationError::InvalidDelegationMode,
+            ) => (Status::Unauthorized, error.to_string()).into(),
+            invocation_model::Error::Db(db) => {
+                database_failure(Service::Kv, &db, false, db.to_string()).into()
+            }
+            _ => (Status::Forbidden, error.to_string()).into(),
+        })
+}
+
+/// Answer `hosting_evicted` when any space the invocation names belongs to an
+/// evicted owner. Purge may already have removed those spaces, so this runs
+/// before the regular authorization (which would answer `Space not found`)
+/// and authorizes without it: only an authorized caller learns the eviction.
+/// KV, SQL, DuckDB and `space/info` share it so every service answers alike.
+async fn refuse_if_owner_evicted(
+    tinycloud: &TinyCloud,
+    admitted: &AdmittedInvocation,
+) -> Result<(), InvokeError> {
+    for capability in &admitted.invocation().0.capabilities {
+        if let Resource::TinyCloud(resource) = &capability.resource {
+            if let Some(entry) = load_owner_entry(tinycloud, resource.space()).await? {
+                if entry.status == OwnerStatus::Evicted {
+                    authorize_admitted_or_refuse(tinycloud, admitted).await?;
+                    return Err(evicted_error());
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn check_hosting_admission_on_delegate(
+    tinycloud: &TinyCloud,
+    delegation: &DelegationInfo,
+    config: Option<&Config>,
+) -> Result<Option<AdmittedHostingTarget>, InvokeError> {
+    let mut host_spaces: Vec<SpaceId> = Vec::new();
+    for cap in &delegation.capabilities {
+        if cap.ability.as_ref().as_ref() == "tinycloud.space/host" {
+            if let Resource::TinyCloud(resource) = &cap.resource {
+                let space = resource.space();
+                if !is_public_space(space) && !host_spaces.iter().any(|s| s == space) {
+                    host_spaces.push(space.clone());
+                }
+            }
+        }
+    }
+    if host_spaces.is_empty() {
+        return Ok(None);
+    }
+
+    let hosting = config.map(|c| &c.hosting);
+    let mode = hosting.map(|h| h.mode).unwrap_or(HostingMode::Open);
+    let default_storage = hosting
+        .and_then(|h| h.default_owner_storage_bytes)
+        .map(|b| b.as_u64());
+    let default_spaces = hosting.and_then(|h| h.default_owner_max_spaces);
+
+    let mut per_owner_new: BTreeMap<String, usize> = BTreeMap::new();
+    let mut primary: Option<AdmittedHostingTarget> = None;
+
+    for space in &host_spaces {
+        let space_owner = operator_hosting::canonicalize_owner_did(space.did().as_str())
+            .map_err(|e| (Status::BadRequest, e.to_string()))?;
+        if !tinycloud_auth::identity::did_principal_matches(&delegation.delegator, &space_owner) {
+            return Err(hosting_rejection(
+                Status::Forbidden,
+                serde_json::json!({
+                    "error": "hosting_not_allowed",
+                    "message": "Space hosting delegation must be signed by the space owner.",
+                }),
+            ));
+        }
+        let existing_entry = operator_hosting::get_owner(tinycloud.connection(), &space_owner)
+            .await
+            .map_err(|e| (Status::InternalServerError, e.to_string()))?;
+        let config_lists_owner = hosting.is_some_and(|h| {
+            h.owner_dids
+                .iter()
+                .any(|d| tinycloud_auth::identity::did_principal_matches(&space_owner, d))
+        });
+
+        let mut auto_pin_first_owner = false;
+        let (entry_opt, persist_acceptance) = match existing_entry {
+            Some(entry) => match entry.status {
+                OwnerStatus::Denied => {
+                    return Err(hosting_rejection(
+                        Status::Forbidden,
+                        serde_json::json!({
+                            "error": "hosting_not_allowed",
+                            "message": "This node does not allow hosting for this owner.",
+                        }),
+                    ));
+                }
+                OwnerStatus::Evicting => {
+                    return Err(evicting_error(entry.grace_until.as_deref()));
+                }
+                OwnerStatus::Evicted => return Err(evicted_error()),
+                OwnerStatus::Active => (Some(entry), true),
+            },
+            None => match mode {
+                HostingMode::Open => (None, false),
+                HostingMode::Allowlist => {
+                    if config_lists_owner {
+                        (None, false)
+                    } else {
+                        return Err(hosting_rejection(
+                            Status::Forbidden,
+                            serde_json::json!({
+                                "error": "hosting_not_allowed",
+                                "message": "This owner is not allowed to host spaces on this node.",
+                            }),
+                        ));
+                    }
+                }
+                HostingMode::OwnerOnly => {
+                    if config_lists_owner {
+                        (None, false)
+                    } else if hosting.is_none_or(|h| h.owner_dids.is_empty()) {
+                        if default_spaces == Some(0) {
+                            return Err(hosting_rejection(
+                                Status::Forbidden,
+                                serde_json::json!({
+                                    "error": "space_limit_reached",
+                                    "message": "Owner has reached the maximum number of hosted spaces on this node.",
+                                    "usedSpaces": 0,
+                                    "limitSpaces": 0,
+                                }),
+                            ));
+                        }
+                        let owners = operator_hosting::list_owners(tinycloud.connection())
+                            .await
+                            .map_err(|e| (Status::InternalServerError, e.to_string()))?;
+                        if !owners.is_empty()
+                            || primary.as_ref().is_some_and(|p| {
+                                p.auto_pin_first_owner && p.owner_did != space_owner
+                            })
+                        {
+                            return Err(hosting_rejection(
+                                Status::Forbidden,
+                                serde_json::json!({
+                                    "error": "hosting_not_allowed",
+                                    "message": "This node only hosts spaces for its owner.",
+                                }),
+                            ));
+                        }
+                        auto_pin_first_owner = true;
+                        (None, true)
+                    } else {
+                        return Err(hosting_rejection(
+                            Status::Forbidden,
+                            serde_json::json!({
+                                "error": "hosting_not_allowed",
+                                "message": "This node only hosts spaces for its owner.",
+                            }),
+                        ));
+                    }
+                }
+            },
+        };
+
+        let eff_max_storage = entry_opt
+            .as_ref()
+            .and_then(|e| e.max_storage_bytes)
+            .or(default_storage);
+        let eff_max_spaces = entry_opt
+            .as_ref()
+            .and_then(|e| e.max_spaces)
+            .or(default_spaces);
+
+        if let Some(limit_spaces) = eff_max_spaces {
+            let existing_spaces = tinycloud
+                .owner_space_ids(&space_owner)
+                .await
+                .map_err(|e| (Status::InternalServerError, e.to_string()))?;
+            if !existing_spaces.iter().any(|s| s == space) {
+                let pending = per_owner_new.entry(space_owner.clone()).or_insert(0);
+                *pending += 1;
+                let used = existing_spaces.len();
+                if used + *pending > limit_spaces as usize {
+                    return Err(hosting_rejection(
+                        Status::Forbidden,
+                        serde_json::json!({
+                            "error": "space_limit_reached",
+                            "message": "Owner has reached the maximum number of hosted spaces on this node.",
+                            "usedSpaces": used,
+                            "limitSpaces": limit_spaces,
+                        }),
+                    ));
+                }
+            }
+        }
+
+        if primary.is_none() {
+            primary = Some(AdmittedHostingTarget {
+                owner_did: space_owner,
+                max_storage_bytes: eff_max_storage,
+                max_spaces: eff_max_spaces,
+                persist_acceptance,
+                auto_pin_first_owner,
+            });
+        }
+    }
+
+    Ok(primary)
+}
+
+async fn sign_and_persist_hosting_acceptance(
+    tinycloud: &TinyCloud,
+    encryption: Option<&EncryptionService>,
+    target: Option<AdmittedHostingTarget>,
+) -> Result<Option<HostingAcceptance>, InvokeError> {
+    let Some(target) = target else {
+        return Ok(None);
+    };
+    let signer = encryption
+        .and_then(|e| {
+            e.node_keypair()
+                .map(|kp| (e.node_did().to_string(), kp.clone()))
+        })
+        .or_else(|| {
+            tinycloud
+                .secrets()
+                .node_signing_keypair()
+                .map(|kp| (tinycloud.secrets().node_did(), kp))
+        });
+    let (acceptance, acceptance_json) = match signer {
+        Some((node_did, keypair)) => {
+            let acceptance = operator_hosting::sign_hosting_acceptance(
+                &keypair,
+                &node_did,
+                &target.owner_did,
+                target.max_storage_bytes,
+                target.max_spaces,
+                OffsetDateTime::now_utc(),
+            )
+            .map_err(|e| (Status::InternalServerError, e.to_string()))?;
+            let json = serde_json::to_string(&acceptance)
+                .map_err(|e| (Status::InternalServerError, e.to_string()))?;
+            (Some(acceptance), Some(json))
+        }
+        None => (None, None),
+    };
+
+    if target.auto_pin_first_owner {
+        operator_hosting::try_auto_pin_first_owner(
+            tinycloud.connection(),
+            &target.owner_did,
+            target.max_storage_bytes,
+            target.max_spaces,
+            acceptance_json,
+        )
+        .await
+        .map_err(|e| (Status::InternalServerError, e.to_string()))?;
+        tinycloud.invalidate_owner_hosting_cache().await;
+    } else if target.persist_acceptance {
+        if let Some(json) = acceptance_json {
+            operator_hosting::record_acceptance_if_absent(
+                tinycloud.connection(),
+                &target.owner_did,
+                json,
+            )
+            .await
+            .map_err(|e| (Status::InternalServerError, e.to_string()))?;
+            tinycloud.invalidate_owner_hosting_cache().await;
+        }
+    }
+    Ok(acceptance)
+}
+
 #[derive(Debug, Clone, Copy)]
-struct StorageCheck {
+struct QuotaBound {
     used: u64,
     limit: u64,
 }
 
+impl QuotaBound {
+    fn remaining(self) -> u64 {
+        self.limit.saturating_sub(self.used)
+    }
+}
+
+/// A space's metered usage against its effective storage limits (space/owner + machine).
+#[derive(Debug, Clone)]
+struct StorageCheck {
+    quota: Option<QuotaBound>,
+    account: Option<AccountUsage>,
+    machine: Option<QuotaBound>,
+}
+
 impl StorageCheck {
-    /// Bytes still writable, or `None` when the space is full.
-    fn remaining(self) -> Option<u64> {
-        self.limit.checked_sub(self.used).filter(|left| *left > 0)
+    fn machine_remaining(&self) -> Option<u64> {
+        self.machine.map(QuotaBound::remaining)
     }
 
-    fn reject(self, kind: StorageRejectionKind, space: &SpaceId) -> StorageRejection {
-        StorageRejection::new(kind, space, self.used, self.limit)
+    fn quota_remaining(&self) -> Option<u64> {
+        self.quota.map(QuotaBound::remaining)
+    }
+
+    fn remaining_bytes(&self) -> u64 {
+        match (self.quota_remaining(), self.machine_remaining()) {
+            (Some(q), Some(m)) => q.min(m),
+            (Some(q), None) => q,
+            (None, Some(m)) => m,
+            (None, None) => u64::MAX,
+        }
+    }
+
+    fn is_full(&self) -> bool {
+        self.remaining_bytes() == 0
+    }
+
+    fn remaining(&self) -> Option<u64> {
+        (!self.is_full()).then(|| self.remaining_bytes())
+    }
+
+    fn machine_tightest(&self) -> bool {
+        match (self.machine, self.quota_remaining()) {
+            (Some(m), Some(q_rem)) => m.remaining() <= q_rem,
+            (Some(_), None) => true,
+            (None, _) => false,
+        }
+    }
+
+    fn reject_quota(&self, kind: StorageRejectionKind, space: &SpaceId) -> InvokeError {
+        let q = self.quota.expect("quota rejection requires quota bound");
+        let mut rejection = StorageRejection::new(kind, space, q.used, q.limit);
+        rejection.account = self.account.clone();
+        rejection.into()
+    }
+
+    fn full_rejection(&self, space: &SpaceId) -> InvokeError {
+        if let Some(m) = self.machine {
+            if m.used >= m.limit {
+                return node_storage_full_error(m.used, m.limit);
+            }
+        }
+        self.reject_quota(StorageRejectionKind::QuotaExceeded, space)
+    }
+
+    fn overshoot_rejection(&self, space: &SpaceId) -> InvokeError {
+        if self.machine_tightest() {
+            if let Some(m) = self.machine {
+                return node_storage_full_error(m.used, m.limit);
+            }
+        }
+        self.reject_quota(StorageRejectionKind::LimitReached, space)
+    }
+
+    fn sql_would_grow_rejection(&self, space: &SpaceId) -> InvokeError {
+        if self.machine_tightest() {
+            if let Some(m) = self.machine {
+                return node_storage_full_error(m.used, m.limit);
+            }
+        }
+        self.reject_quota(StorageRejectionKind::QuotaExceeded, space)
     }
 }
 
@@ -1896,25 +2376,116 @@ async fn effective_storage_limit(
     }
 }
 
-/// Usage against limit, or `None` when the space has no limit.
+async fn local_owner_limit(
+    space: &SpaceId,
+    tinycloud: &State<TinyCloud>,
+    config: &State<Config>,
+) -> Result<Option<u64>, (Status, String)> {
+    if is_public_space(space) {
+        return Ok(None);
+    }
+    let entry = load_owner_entry(tinycloud, space).await?;
+    Ok(entry.and_then(|e| e.max_storage_bytes).or_else(|| {
+        config
+            .hosting
+            .default_owner_storage_bytes
+            .map(|b| b.as_u64())
+    }))
+}
+
+/// Usage against limit, or `None` when the space, owner, and node have no limits.
 async fn storage_check(
     space: &SpaceId,
     tinycloud: &State<TinyCloud>,
     config: &State<Config>,
     quota_cache: &State<QuotaCache>,
 ) -> Result<Option<StorageCheck>, (Status, String)> {
-    let Some(limit) = effective_storage_limit(space, config, quota_cache).await else {
-        return Ok(None);
+    let space_limit = effective_storage_limit(space, config, quota_cache).await;
+    let remote_account = if is_public_space(space) {
+        None
+    } else {
+        quota_cache.account_usage(space).await
     };
+    let owner_limit = if remote_account.is_none() {
+        local_owner_limit(space, tinycloud, config).await?
+    } else {
+        None
+    };
+    let machine_limit = config.hosting.machine_storage_limit.map(|b| b.as_u64());
+
+    if space_limit.is_none() && owner_limit.is_none() && machine_limit.is_none() {
+        return Ok(None);
+    }
+
     // A hosted space the block store has no entry for (after a restart, an
     // empty S3 space) is initialised from the `space` table and then checked
     // against `limit` like any other; only an unhosted space is 404 (TC-1578).
-    let used = tinycloud
+    let space_used = tinycloud
         .store_size_or_init(space)
         .await
         .map_err(store_internal_error)?
         .ok_or_else(|| (Status::NotFound, "space not found".to_string()))?;
-    Ok(Some(StorageCheck { used, limit }))
+
+    let machine = match machine_limit {
+        Some(limit) => {
+            let used = tinycloud
+                .total_store_size()
+                .await
+                .map_err(|e| (Status::InternalServerError, e.to_string()))?;
+            Some(QuotaBound { used, limit })
+        }
+        None => None,
+    };
+
+    let (quota, account) = match (space_limit, owner_limit, remote_account) {
+        (_, Some(o_limit), None) => {
+            let o_used = tinycloud
+                .owner_store_size(space.did().as_str())
+                .await
+                .map_err(|e| (Status::InternalServerError, e.to_string()))?;
+            let account = Some(AccountUsage {
+                used_bytes: o_used,
+                limit_bytes: o_limit,
+                plan: None,
+            });
+            let o_rem = o_limit.saturating_sub(o_used);
+            let quota = match space_limit {
+                Some(s_limit) => {
+                    let s_rem = s_limit.saturating_sub(space_used);
+                    if o_rem < s_rem {
+                        QuotaBound {
+                            used: o_used,
+                            limit: o_limit,
+                        }
+                    } else {
+                        QuotaBound {
+                            used: space_used,
+                            limit: s_limit,
+                        }
+                    }
+                }
+                None => QuotaBound {
+                    used: o_used,
+                    limit: o_limit,
+                },
+            };
+            (Some(quota), account)
+        }
+        (Some(s_limit), None, account) => (
+            Some(QuotaBound {
+                used: space_used,
+                limit: s_limit,
+            }),
+            account,
+        ),
+        (_, _, account) => (None, account),
+    };
+
+    Ok(Some(StorageCheck {
+        quota,
+        account,
+        machine,
+    }))
 }
 
 /// The owner usage read for `space`. A space that has stored nothing yet
@@ -1931,13 +2502,36 @@ async fn storage_usage(
         .await
         .map_err(internal_error(ErrorCode::StorageIo))?
         .unwrap_or(0);
+    let remote_account = quota_cache.account_usage(space).await;
+    let account = match remote_account {
+        Some(acc) => Some(acc),
+        None => match local_owner_limit(space, tinycloud, config).await? {
+            Some(owner_limit) => {
+                let owner_used = tinycloud
+                    .owner_store_size(space.did().as_str())
+                    .await
+                    .map_err(|e| (Status::InternalServerError, e.to_string()))?;
+                Some(AccountUsage {
+                    used_bytes: owner_used,
+                    limit_bytes: owner_limit,
+                    plan: None,
+                })
+            }
+            None => None,
+        },
+    };
+    let manage_url = config.hosting.manage_storage_url.clone().or_else(|| {
+        quota_cache
+            .quota_url()
+            .map(|_| MANAGE_STORAGE_URL.to_string())
+    });
     Ok(StorageUsage {
         space: SpaceStorage {
             used_bytes,
             limit_bytes,
         },
-        account: quota_cache.account_usage(space).await,
-        manage_url: MANAGE_STORAGE_URL,
+        account,
+        manage_url,
     })
 }
 
@@ -1959,8 +2553,8 @@ fn space_info_target(invocation: &InvocationInfo) -> Option<SpaceId> {
     target.cloned()
 }
 
-/// Refuse with 402 when the space is already full; otherwise return the
-/// bytes left together with the usage they were derived from.
+/// Refuse with 402/507 when the space, owner, or node is already full; otherwise
+/// return the bytes left together with the usage they were derived from.
 async fn staged_batch_remaining(
     space: &SpaceId,
     tinycloud: &State<TinyCloud>,
@@ -1972,9 +2566,7 @@ async fn staged_batch_remaining(
     };
     match check.remaining() {
         Some(remaining) => Ok(Some((remaining, check))),
-        None => Err(check
-            .reject(StorageRejectionKind::QuotaExceeded, space)
-            .into()),
+        None => Err(check.full_rejection(space)),
     }
 }
 
@@ -1989,9 +2581,7 @@ async fn copy_multipart_field_to_stage(
             let chunk_len = u64::try_from(chunk.len())
                 .map_err(|e| (Status::InternalServerError, e.to_string()))?;
             if chunk_len > *remaining_bytes {
-                return Err(check
-                    .reject(StorageRejectionKind::LimitReached, space)
-                    .into());
+                return Err(check.overshoot_rejection(space));
             }
             *remaining_bytes -= chunk_len;
         }
@@ -2388,6 +2978,7 @@ async fn invoke_impl(
                     .check_and_insert(&admitted, config.invocation.max_lifetime_secs)
                     .await?;
             }
+            refuse_if_owner_evicted(tinycloud, &admitted).await?;
             verify_auth_admitted("server.space.info", admitted, tinycloud).await?;
             let usage = storage_usage(&space, tinycloud, config, quota_cache).await?;
             let json = serde_json::to_value(usage)
@@ -2602,6 +3193,11 @@ async fn invoke_impl(
                     )
                 })?;
             kv_options.preflight = std::mem::take(&mut kv_options.preflight).with_graph(graph);
+            for (space, _) in &put_caps {
+                enforce_owner_write_allowed(tinycloud, space).await?;
+            }
+        } else {
+            refuse_if_owner_evicted(tinycloud, &admitted).await?;
         }
 
         let stage_inputs_start = Instant::now();
@@ -2623,7 +3219,7 @@ async fn invoke_impl(
                             .await
                             .map_err(|e| -> InvokeError {
                                 if e.to_string().contains("storage limit") {
-                                    check.reject(StorageRejectionKind::LimitReached, space).into()
+                                    check.overshoot_rejection(space)
                                 } else {
                                     internal_error(ErrorCode::StorageIo)(e).into()
                                 }
@@ -2686,22 +3282,7 @@ async fn invoke_impl(
             // Admission proves the signature, not delegated authority. Do not
             // disclose storage/account totals for authority that expired while
             // quota fetching or upload staging was in flight.
-            tinycloud
-                .authorize_admitted(&admitted, OffsetDateTime::now_utc())
-                .await
-                .map_err(|error| match error {
-                    invocation_model::Error::InvalidInvocation(
-                        invocation_model::InvocationError::Registry(error),
-                    ) => registry_failure(error),
-                    invocation_model::Error::InvalidInvocation(
-                        invocation_model::InvocationError::TerminalParentCannotRedelegate
-                        | invocation_model::InvocationError::InvalidDelegationMode,
-                    ) => (Status::Unauthorized, error.to_string()),
-                    invocation_model::Error::Db(db) => database_failure(
-                        Service::Kv, &db, false, db.to_string(),
-                    ),
-                    _ => (Status::Forbidden, error.to_string()),
-                })?;
+            authorize_admitted_or_refuse(tinycloud, &admitted).await?;
         }
         let inputs = inputs_result?;
         // TC-2375: a KV write spends its replay row in its own transaction,
@@ -3014,7 +3595,9 @@ async fn invoke_impl(
     // has supplied them, whichever path refused the write.
     match result {
         Err(InvokeError::Storage(mut rejection)) => {
-            rejection.account = quota_cache.account_usage(&rejection.space).await;
+            if let Some(remote_account) = quota_cache.account_usage(&rejection.space).await {
+                rejection.account = Some(remote_account);
+            }
             Err(InvokeError::Storage(rejection))
         }
         other => other,
@@ -3241,6 +3824,7 @@ async fn handle_sql_invoke(
     // boundary; `verify_auth_admitted` uses the admitted core entry point so this
     // shared SQL/DuckDB authorization path does not re-run signature
     // verification a second time.
+    refuse_if_owner_evicted(tinycloud, &admitted).await?;
     let authorized = verify_auth_admitted("server.sql.auth", admitted, tinycloud).await?;
     let constrained = resolve_sql_profile(
         own_profiles,
@@ -3366,6 +3950,9 @@ async fn handle_sql_invoke(
     // available when content storage is full.
     let grows_content =
         publication_command.is_none() && sql_request_is_write(&sql_request, &exec_caveats, ability);
+    if grows_content {
+        enforce_owner_write_allowed(tinycloud, space).await?;
+    }
     // One read, as before: it now also carries the budget a write may still
     // use, so the service can refuse an overshooting write before COMMIT
     // instead of one write late (TC-1491). No extra database round trip.
@@ -3374,8 +3961,8 @@ async fn handle_sql_invoke(
     } else {
         None
     };
-    let full_space = storage.filter(|check| check.remaining().is_none());
-    let remaining_budget = storage.and_then(StorageCheck::remaining);
+    let full_space = storage.as_ref().filter(|check| check.is_full());
+    let remaining_budget = storage.as_ref().and_then(StorageCheck::remaining);
     let execute_start = Instant::now();
     if publication_command
         .as_ref()
@@ -3425,10 +4012,8 @@ async fn handle_sql_invoke(
         execute_start.elapsed(),
     );
     let response = execute_result.map_err(|e| -> InvokeError {
-        match (&e, storage) {
-            (SqlError::StorageWouldGrow, Some(check)) => check
-                .reject(StorageRejectionKind::QuotaExceeded, space)
-                .into(),
+        match (&e, storage.as_ref()) {
+            (SqlError::StorageWouldGrow, Some(check)) => check.sql_would_grow_rejection(space),
             _ => (sql_error_to_status(&e), e.to_string()).into(),
         }
     })?;
@@ -4241,6 +4826,7 @@ async fn handle_duckdb_invoke(
     // envelope was verified once at admission; only authorization,
     // revocation, caveat containment, and signed-time validity are
     // re-checked here.
+    refuse_if_owner_evicted(tinycloud, &admitted).await?;
     verify_auth_admitted("server.duckdb.auth", admitted, tinycloud).await?;
 
     let (space, path, ability) = select_database_scope(duckdb_caps, "duckdb")?;
@@ -4253,6 +4839,7 @@ async fn handle_duckdb_invoke(
     request_cancel::set_stage(request_cancel::Stage::Other);
 
     if ability == "tinycloud.duckdb/import" {
+        enforce_owner_write_allowed(tinycloud, space).await?;
         // Import always grows the database artifact — gate before reading
         // the (up to 95 MiB) body. Same 402 semantics as the KV/SQL paths.
         staged_batch_remaining(space, tinycloud, config, quota_cache).await?;
@@ -4326,13 +4913,16 @@ async fn handle_duckdb_invoke(
         return Ok(DataOut::One(InvOut(InvocationOutcome::DuckDbExport(data))));
     }
 
-    let full_space = if duckdb_request_grows_storage(&duckdb_request, &caveats, ability) {
-        storage_check(space, tinycloud, config, quota_cache)
-            .await?
-            .filter(|check| check.remaining().is_none())
+    let grows_duckdb = duckdb_request_grows_storage(&duckdb_request, &caveats, ability);
+    if grows_duckdb {
+        enforce_owner_write_allowed(tinycloud, space).await?;
+    }
+    let duckdb_storage = if grows_duckdb {
+        storage_check(space, tinycloud, config, quota_cache).await?
     } else {
         None
     };
+    let full_space = duckdb_storage.as_ref().filter(|check| check.is_full());
 
     // TC-1274: DuckDB's service has no write latch of its own; its
     // hydration and statement must not be cut once started. Its waits are
@@ -4374,9 +4964,7 @@ async fn handle_duckdb_invoke(
     );
     let response = execute_result.map_err(|e| -> InvokeError {
         match (&e, full_space) {
-            (DuckDbError::StorageWouldGrow, Some(check)) => check
-                .reject(StorageRejectionKind::QuotaExceeded, space)
-                .into(),
+            (DuckDbError::StorageWouldGrow, Some(check)) => check.sql_would_grow_rejection(space),
             _ => (duckdb_error_to_status(&e), e.to_string()).into(),
         }
     })?;
@@ -4918,6 +5506,7 @@ mod tests {
     mod delegation_issued_query;
     mod encryption_keys;
     mod encryption_network_create;
+    mod hosting_admission;
     mod key_delete;
     mod kv_value_details_visibility;
     mod operation_retry;
@@ -9802,14 +10391,13 @@ mod tests {
             })
         };
 
-        // The owner usage read reports the full space; no billing, no account.
+        // The owner usage read reports the full space; no billing, no manageUrl.
         let (status, _, body) = send(usage_header, "{}".to_string()).await;
         assert_eq!(status, Status::Ok, "usage read: {body}");
         assert_eq!(
             serde_json::from_str::<serde_json::Value>(&body)?,
             serde_json::json!({
                 "space": {"usedBytes": used, "limitBytes": 1},
-                "manageUrl": "https://account.tinycloud.xyz/storage",
             })
         );
 

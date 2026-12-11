@@ -113,6 +113,151 @@ enum NodeCommand {
     PurgeLedger(PurgeLedgerArgs),
     /// The SQL-store shadow copy (TC-1491).
     SqlStore(SqlStoreArgs),
+    /// Operator hosting allowlists, per-owner/space quotas, eviction, and limits.
+    Hosting(HostingArgs),
+}
+
+#[derive(Debug, Args)]
+struct HostingArgs {
+    #[command(subcommand)]
+    command: HostingCommand,
+}
+
+#[derive(Debug, Subcommand)]
+enum HostingCommand {
+    /// Allow an owner DID to host spaces on this node.
+    Allow(HostingAllowArgs),
+    /// Deny an owner DID from hosting new spaces on this node.
+    Deny(HostingOwnerArgs),
+    /// Set a storage or space limit for an owner DID or a specific space.
+    Quota(HostingQuotaArgs),
+    /// List operator-managed owners, usage counts, and machine storage limit.
+    List(HostingConfigArgs),
+    /// Place an owner DID into read-only eviction grace period and sign an eviction notice.
+    Evict(HostingEvictArgs),
+    /// Erase all spaces, KV blocks, and database artifacts for an evicted owner DID.
+    Purge(HostingPurgeArgs),
+    /// Update or inspect machine-wide and default owner hosting limits in the config file.
+    Limit(HostingLimitArgs),
+}
+
+#[derive(Debug, Args)]
+struct HostingConfigArgs {
+    #[arg(long)]
+    config: Option<PathBuf>,
+
+    #[command(flatten)]
+    json: JsonArgs,
+}
+
+#[derive(Debug, Args)]
+struct HostingAllowArgs {
+    owner_did: String,
+
+    #[arg(long)]
+    label: Option<String>,
+
+    #[arg(long)]
+    storage: Option<String>,
+
+    #[arg(long)]
+    spaces: Option<u32>,
+
+    #[arg(long)]
+    config: Option<PathBuf>,
+
+    #[command(flatten)]
+    json: JsonArgs,
+}
+
+#[derive(Debug, Args)]
+struct HostingOwnerArgs {
+    owner_did: String,
+
+    #[arg(long)]
+    config: Option<PathBuf>,
+
+    #[command(flatten)]
+    json: JsonArgs,
+}
+
+#[derive(Debug, Args)]
+struct HostingQuotaArgs {
+    owner_did: Option<String>,
+
+    #[arg(long)]
+    space: Option<String>,
+
+    #[arg(long)]
+    storage: Option<String>,
+
+    #[arg(long)]
+    spaces: Option<u32>,
+
+    #[arg(long)]
+    config: Option<PathBuf>,
+
+    #[command(flatten)]
+    json: JsonArgs,
+}
+
+#[derive(Debug, Args)]
+struct HostingEvictArgs {
+    owner_did: String,
+
+    #[arg(long = "grace-days", default_value_t = 7)]
+    grace_days: i64,
+
+    #[arg(long = "grace-seconds")]
+    grace_seconds: Option<i64>,
+
+    #[arg(long)]
+    reason: Option<String>,
+
+    #[arg(long)]
+    config: Option<PathBuf>,
+
+    #[command(flatten)]
+    json: JsonArgs,
+}
+
+#[derive(Debug, Args)]
+struct HostingPurgeArgs {
+    owner_did: String,
+
+    #[arg(long, short = 'y')]
+    yes: bool,
+
+    #[arg(long)]
+    config: Option<PathBuf>,
+
+    #[command(flatten)]
+    json: JsonArgs,
+}
+
+#[derive(Debug, Args)]
+struct HostingLimitArgs {
+    /// Hosting mode: open, owner_only, or allowlist.
+    #[arg(long)]
+    mode: Option<String>,
+
+    /// Machine-wide storage limit (e.g. "500GiB" or bytes).
+    #[arg(long)]
+    machine: Option<String>,
+
+    /// Default per-owner storage limit (e.g. "10GiB" or bytes).
+    #[arg(long = "default-owner")]
+    default_owner: Option<String>,
+
+    /// Default maximum number of spaces per owner.
+    #[arg(long = "default-spaces")]
+    default_spaces: Option<u32>,
+
+    #[arg(long)]
+    config: Option<PathBuf>,
+
+    #[command(flatten)]
+    json: JsonArgs,
 }
 
 #[derive(Debug, Args)]
@@ -168,9 +313,16 @@ struct ServiceArgs {
     command: ServiceCommand,
 }
 
+#[derive(Debug, Args, Default)]
+struct ServiceInstallArgs {
+    /// Pin an initial owner DID into `[hosting].owner_dids` when writing config.
+    #[arg(long = "owner-did")]
+    owner_did: Option<String>,
+}
+
 #[derive(Debug, Subcommand)]
 enum ServiceCommand {
-    Install,
+    Install(ServiceInstallArgs),
     Uninstall,
     Start,
     Stop,
@@ -330,6 +482,7 @@ fn run_node(args: NodeArgs) -> Result<()> {
         NodeCommand::SqlStore(args) => match args.command {
             SqlStoreCommand::RestoreCheck(args) => block_on(sql_store_restore_check(args)),
         },
+        NodeCommand::Hosting(args) => block_on(run_hosting(args.command)),
     }
 }
 
@@ -405,7 +558,7 @@ fn run_key(command: KeyCommand) -> Result<()> {
 
 fn run_service(command: ServiceCommand) -> Result<()> {
     match command {
-        ServiceCommand::Install => service::install(),
+        ServiceCommand::Install(args) => service::install_with_owner(args.owner_did.as_deref()),
         ServiceCommand::Uninstall => service::uninstall(),
         ServiceCommand::Start => service::start(),
         ServiceCommand::Stop => service::stop(),
@@ -499,6 +652,312 @@ async fn sql_store_restore_check(args: RestoreCheckArgs) -> Result<()> {
         );
     }
     Ok(())
+}
+
+fn load_hosting_config(config_path: Option<PathBuf>) -> Result<(PathBuf, crate::config::Config)> {
+    let path = config_path
+        .unwrap_or_else(|| runtime::serve_profile_config_path(Profile::default_for_host()));
+    let figment = runtime::serve_config_figment(&path)?;
+    let config = crate::resolve_runtime_config(&figment.extract::<crate::config::Config>()?)?;
+    Ok((path, config))
+}
+
+fn parse_byte_limit(raw: &str) -> Result<u64> {
+    raw.trim()
+        .parse::<rocket::data::ByteUnit>()
+        .map(|b| b.as_u64())
+        .map_err(|_| anyhow::anyhow!("invalid byte size `{raw}`"))
+}
+
+fn parse_hosting_mode(raw: &str) -> Result<crate::config::HostingMode> {
+    match raw.trim() {
+        "open" => Ok(crate::config::HostingMode::Open),
+        "owner_only" => Ok(crate::config::HostingMode::OwnerOnly),
+        "allowlist" => Ok(crate::config::HostingMode::Allowlist),
+        other => anyhow::bail!(
+            "invalid hosting mode `{other}` (expected open, owner_only, or allowlist)"
+        ),
+    }
+}
+
+async fn run_hosting(command: HostingCommand) -> Result<()> {
+    use tinycloud_core::operator_hosting::{self, OwnerStatus};
+    match command {
+        HostingCommand::Allow(args) => {
+            let (_, config) = load_hosting_config(args.config)?;
+            let conn = crate::open_cli_database(&config).await?;
+            let max_storage = args.storage.as_deref().map(parse_byte_limit).transpose()?;
+            let entry = operator_hosting::set_owner_policy(
+                &conn,
+                &args.owner_did,
+                args.label,
+                OwnerStatus::Active,
+                max_storage,
+                args.spaces,
+            )
+            .await?;
+            emit_json(&entry, args.json.json)
+        }
+        HostingCommand::Deny(args) => {
+            let (_, config) = load_hosting_config(args.config)?;
+            let conn = crate::open_cli_database(&config).await?;
+            let entry = operator_hosting::set_owner_policy(
+                &conn,
+                &args.owner_did,
+                None,
+                OwnerStatus::Denied,
+                None,
+                None,
+            )
+            .await?;
+            emit_json(&entry, args.json.json)
+        }
+        HostingCommand::Quota(args) => {
+            let (_, config) = load_hosting_config(args.config)?;
+            let conn = crate::open_cli_database(&config).await?;
+            let storage = args.storage.as_deref().map(parse_byte_limit).transpose()?;
+            if let Some(space_str) = args.space {
+                let space: tinycloud_auth::resource::SpaceId = space_str
+                    .parse()
+                    .map_err(|e| anyhow::anyhow!("invalid space id: {e}"))?;
+                let bytes = storage.ok_or_else(|| {
+                    anyhow::anyhow!("--storage is required when setting a space quota")
+                })?;
+                operator_hosting::set_space_quota(&conn, &space.to_string(), bytes).await?;
+                let value = serde_json::json!({
+                    "spaceId": space.to_string(),
+                    "limitBytes": bytes,
+                });
+                return emit_json(&value, args.json.json);
+            }
+            let owner_did = args
+                .owner_did
+                .ok_or_else(|| anyhow::anyhow!("specify an owner DID or --space <space_id>"))?;
+            let patch = operator_hosting::OwnerAllowlistUpsert {
+                max_storage_bytes: storage,
+                max_spaces: args.spaces,
+                ..Default::default()
+            };
+            let entry = operator_hosting::upsert_owner(&conn, &owner_did, patch).await?;
+            emit_json(&entry, args.json.json)
+        }
+        HostingCommand::List(args) => {
+            let (_, config) = load_hosting_config(args.config)?;
+            let conn = crate::open_cli_database(&config).await?;
+            let entries = operator_hosting::list_owners(&conn).await?;
+            let quotas = operator_hosting::list_space_quotas(&conn).await?;
+            let (owners, machine_used_bytes) = match crate::resolve_node_secret_for_cli(&config)
+                .await
+            {
+                Ok(secret) => {
+                    let tinycloud = crate::open_cli_tinycloud(&config, secret).await?;
+                    let mut views = Vec::with_capacity(entries.len());
+                    for entry in entries {
+                        let used_bytes = tinycloud.owner_store_size(&entry.owner_did).await?;
+                        let spaces_count = tinycloud.owner_space_ids(&entry.owner_did).await?.len();
+                        views.push(serde_json::json!({
+                            "ownerDid": entry.owner_did,
+                            "label": entry.label,
+                            "status": entry.status,
+                            "maxStorageBytes": entry.max_storage_bytes,
+                            "maxSpaces": entry.max_spaces,
+                            "graceUntil": entry.grace_until,
+                            "createdAt": entry.created_at,
+                            "updatedAt": entry.updated_at,
+                            "usedBytes": used_bytes,
+                            "spacesCount": spaces_count,
+                        }));
+                    }
+                    let total = tinycloud.total_store_size().await?;
+                    (views, total)
+                }
+                Err(_) => {
+                    let views = entries
+                        .into_iter()
+                        .map(|entry| {
+                            serde_json::json!({
+                                "ownerDid": entry.owner_did,
+                                "label": entry.label,
+                                "status": entry.status,
+                                "maxStorageBytes": entry.max_storage_bytes,
+                                "maxSpaces": entry.max_spaces,
+                                "graceUntil": entry.grace_until,
+                                "createdAt": entry.created_at,
+                                "updatedAt": entry.updated_at,
+                                "usedBytes": 0u64,
+                                "spacesCount": 0usize,
+                            })
+                        })
+                        .collect();
+                    (views, 0u64)
+                }
+            };
+            let space_quotas: Vec<_> = quotas
+                .into_iter()
+                .map(|(space_id, limit_bytes)| {
+                    serde_json::json!({ "spaceId": space_id, "limitBytes": limit_bytes })
+                })
+                .collect();
+            let value = serde_json::json!({
+                "mode": config.hosting.mode,
+                "owners": owners,
+                "spaceQuotas": space_quotas,
+                "machineUsedBytes": machine_used_bytes,
+                "machineLimitBytes": config.hosting.machine_storage_limit.map(|b| b.as_u64()),
+                "defaultOwnerStorageBytes": config.hosting.default_owner_storage_bytes.map(|b| b.as_u64()),
+                "defaultOwnerMaxSpaces": config.hosting.default_owner_max_spaces,
+            });
+            emit_json(&value, args.json.json)
+        }
+        HostingCommand::Evict(args) => {
+            let (_, config) = load_hosting_config(args.config)?;
+            let conn = crate::open_cli_database(&config).await?;
+            let secret = crate::resolve_node_secret_for_cli(&config).await?;
+            let keypair = secret.node_keypair();
+            let node_did = secret.node_did();
+            let canon = operator_hosting::canonicalize_owner_did(&args.owner_did)?;
+            let issued_at = time::OffsetDateTime::now_utc();
+            let grace_duration = if let Some(secs) = args.grace_seconds {
+                if secs < 0 {
+                    anyhow::bail!("--grace-seconds must be non-negative");
+                }
+                time::Duration::seconds(secs)
+            } else {
+                if args.grace_days < 0 {
+                    anyhow::bail!("--grace-days must be non-negative");
+                }
+                time::Duration::days(args.grace_days)
+            };
+            let grace_until = issued_at + grace_duration;
+            let eviction = operator_hosting::sign_hosting_eviction(
+                &keypair,
+                &node_did,
+                &canon,
+                args.reason,
+                issued_at,
+                grace_until,
+            )?;
+            let eviction_json = serde_json::to_string(&eviction)?;
+            let owner =
+                operator_hosting::begin_owner_eviction(&conn, &canon, grace_until, eviction_json)
+                    .await?;
+            let value = serde_json::json!({
+                "owner": owner,
+                "eviction": eviction,
+            });
+            emit_json(&value, args.json.json)
+        }
+        HostingCommand::Purge(args) => {
+            if !args.yes {
+                anyhow::bail!("Refusing to purge owner data without --yes");
+            }
+            let (_, config) = load_hosting_config(args.config)?;
+            let report = crate::purge_owner_spaces_for_cli(&config, &args.owner_did).await?;
+            emit_json(&report, args.json.json)
+        }
+        HostingCommand::Limit(args) => {
+            let config_path = args
+                .config
+                .clone()
+                .unwrap_or_else(|| runtime::serve_profile_config_path(Profile::default_for_host()));
+            let mode = args.mode.as_deref().map(parse_hosting_mode).transpose()?;
+            let machine = args.machine.as_deref().map(parse_byte_limit).transpose()?;
+            let default_owner = args
+                .default_owner
+                .as_deref()
+                .map(parse_byte_limit)
+                .transpose()?;
+            if machine == Some(0) {
+                anyhow::bail!("--machine must be greater than zero");
+            }
+            if default_owner == Some(0) {
+                anyhow::bail!("--default-owner must be greater than zero");
+            }
+            if args.default_spaces == Some(0) {
+                anyhow::bail!("--default-spaces must be greater than zero");
+            }
+            if mode.is_some()
+                || machine.is_some()
+                || default_owner.is_some()
+                || args.default_spaces.is_some()
+            {
+                let mut root: toml::Table = if config_path.exists() {
+                    let text = fs::read_to_string(&config_path)?;
+                    toml::from_str(&text)?
+                } else {
+                    toml::Table::new()
+                };
+                let profile_key = if root
+                    .get("default")
+                    .and_then(|v| v.as_table())
+                    .is_some_and(|t| t.contains_key("hosting") || !root.contains_key("global"))
+                {
+                    "default"
+                } else {
+                    "global"
+                };
+                let profile_table = root
+                    .entry(profile_key.to_string())
+                    .or_insert_with(|| toml::Value::Table(toml::Table::new()))
+                    .as_table_mut()
+                    .ok_or_else(|| anyhow::anyhow!("`[{profile_key}]` must be a TOML table"))?;
+                let hosting_table = profile_table
+                    .entry("hosting".to_string())
+                    .or_insert_with(|| toml::Value::Table(toml::Table::new()))
+                    .as_table_mut()
+                    .ok_or_else(|| {
+                        anyhow::anyhow!("`[{profile_key}.hosting]` must be a TOML table")
+                    })?;
+                if let Some(m) = mode {
+                    let mode_str = match m {
+                        crate::config::HostingMode::Open => "open",
+                        crate::config::HostingMode::OwnerOnly => "owner_only",
+                        crate::config::HostingMode::Allowlist => "allowlist",
+                    };
+                    hosting_table.insert(
+                        "mode".to_string(),
+                        toml::Value::String(mode_str.to_string()),
+                    );
+                }
+                if let Some(bytes) = machine {
+                    let val = i64::try_from(bytes)
+                        .map_err(|_| anyhow::anyhow!("machine storage limit exceeds i64::MAX"))?;
+                    hosting_table.insert(
+                        "machine_storage_limit".to_string(),
+                        toml::Value::Integer(val),
+                    );
+                }
+                if let Some(bytes) = default_owner {
+                    let val = i64::try_from(bytes).map_err(|_| {
+                        anyhow::anyhow!("default owner storage limit exceeds i64::MAX")
+                    })?;
+                    hosting_table.insert(
+                        "default_owner_storage_bytes".to_string(),
+                        toml::Value::Integer(val),
+                    );
+                }
+                if let Some(spaces) = args.default_spaces {
+                    hosting_table.insert(
+                        "default_owner_max_spaces".to_string(),
+                        toml::Value::Integer(i64::from(spaces)),
+                    );
+                }
+                if let Some(parent) = config_path.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                fs::write(&config_path, toml::to_string_pretty(&root)?)?;
+            }
+            let (_, resolved) = load_hosting_config(Some(config_path))?;
+            let value = serde_json::json!({
+                "mode": resolved.hosting.mode,
+                "ownerDids": resolved.hosting.owner_dids,
+                "machineStorageLimit": resolved.hosting.machine_storage_limit.map(|b| b.as_u64()),
+                "defaultOwnerStorageBytes": resolved.hosting.default_owner_storage_bytes.map(|b| b.as_u64()),
+                "defaultOwnerMaxSpaces": resolved.hosting.default_owner_max_spaces,
+            });
+            emit_json(&value, args.json.json)
+        }
+    }
 }
 
 fn emit_json<T: serde::Serialize>(value: &T, json: bool) -> Result<()> {

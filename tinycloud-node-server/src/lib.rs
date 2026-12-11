@@ -24,7 +24,6 @@ use std::{
     time::Duration,
 };
 
-pub mod allow_list;
 pub mod auth_guards;
 pub mod authorization;
 pub mod cli;
@@ -266,7 +265,8 @@ use routes::tc_bench::{
 };
 use routes::{
     admin::{
-        delete_quota, get_quota, get_renewals, get_usage, list_quotas, set_quota, set_renewals,
+        delete_owner, delete_quota, evict_owner, get_owners, get_quota, get_renewals, get_usage,
+        list_quotas, purge_owner, put_owner, set_quota, set_renewals,
     },
     admin_stats::get_stats,
     attestation::attestation,
@@ -820,6 +820,78 @@ pub async fn reconcile_purge_ledger(
         .context("purge ledger reconciliation failed")
 }
 
+/// Resolve the node's root secret for local CLI commands (`node hosting`).
+pub async fn resolve_node_secret_for_cli(tinycloud_config: &Config) -> Result<StaticSecret> {
+    if let Some(secret) = resolve_keys(&tinycloud_config.keys.source, &tinycloud_config.tee).await?
+    {
+        tinycloud_config.keys.check_node_did(&secret.node_did())?;
+        return Ok(secret);
+    }
+    let identity = key_provider::resolve_identity_state(
+        Some(&tinycloud_config.keys),
+        &tinycloud_config.storage.datadir,
+        IdentityPurpose::Backup,
+    )?;
+    let secret = identity
+        .secret
+        .ok_or_else(|| anyhow::anyhow!("node identity is not ready"))?;
+    tinycloud_config.keys.check_node_did(&secret.node_did())?;
+    Ok(secret)
+}
+
+/// Open a database connection and run pending migrations for local CLI admin operations.
+pub async fn open_cli_database(tinycloud_config: &Config) -> Result<RecoveringConnection> {
+    let conn = connect_database(tinycloud_config).await?;
+    tinycloud_core::db::migrate(&conn).await?;
+    Ok(conn)
+}
+
+/// Open `TinyCloud` (`SpaceDatabase` + block stores + metered size caches) for CLI `hosting`.
+pub async fn open_cli_tinycloud(
+    tinycloud_config: &Config,
+    secret: StaticSecret,
+) -> Result<TinyCloud> {
+    let conn = open_cli_database(tinycloud_config).await?;
+    let (column_encryption, _) = storage_keyrings(&secret, &tinycloud_config.column_encryption);
+    let sql_sizes = SqlSizes::default();
+    let deleting_fences = tinycloud_core::kv_orphans::deleting_fences(&conn).await?;
+    let block_store: BlockStores = match &tinycloud_config.storage.blocks {
+        Either::A(s3) => Either::A(s3.open_with_deleting(&deleting_fences).await?),
+        Either::B(local) => Either::B(local.open().await?),
+    };
+    let tinycloud = TinyCloud::new_with_encryption(
+        conn.clone(),
+        block_store,
+        secret.setup(()).await?,
+        Some(column_encryption),
+    )
+    .await?
+    .with_sql_sizes(sql_sizes.clone());
+    sql_sizes.seed_from(&conn).await?;
+    tinycloud.seed_store_sizes().await?;
+    Ok(tinycloud)
+}
+
+/// Purge all spaces, KV blocks, and SQL/DuckDB artifacts belonging to `owner_did`.
+pub async fn purge_owner_spaces_for_cli(
+    tinycloud_config: &Config,
+    owner_did: &str,
+) -> Result<tinycloud_core::operator_hosting::PurgeOwnerReport> {
+    let secret = resolve_node_secret_for_cli(tinycloud_config).await?;
+    let tinycloud = open_cli_tinycloud(tinycloud_config, secret).await?;
+    routes::admin::execute_owner_purge(
+        &tinycloud,
+        tinycloud_config,
+        owner_did,
+        None,
+        #[cfg(feature = "duckdb")]
+        None,
+        None,
+    )
+    .await
+    .map_err(|(status, msg)| anyhow::anyhow!("{status}: {msg}"))
+}
+
 pub async fn app(config: &Figment) -> Result<Rocket<Build>> {
     let tinycloud_config = config.extract::<Config>()?;
     app_with_control(config, &tinycloud_config, None).await
@@ -865,6 +937,7 @@ pub fn resolve_runtime_config(tinycloud_config: &Config) -> Result<Config> {
         .map_err(anyhow::Error::msg)?;
     resolved.sql_store.validate().map_err(anyhow::Error::msg)?;
     resolved.spaces.validate().map_err(anyhow::Error::msg)?;
+    resolved.hosting.validate().map_err(anyhow::Error::msg)?;
     resolved
         .session_retire
         .validate()
@@ -986,6 +1059,11 @@ fn production_routes(named_keys_v1: bool) -> Vec<Route> {
         get_usage,
         get_renewals,
         set_renewals,
+        get_owners,
+        put_owner,
+        delete_owner,
+        evict_owner,
+        purge_owner,
         get_stats,
         create_encryption_network,
         get_encryption_network,
@@ -1638,6 +1716,14 @@ pub async fn app_with_control(
     let quota_cache = QuotaCache::new(tinycloud_config.storage.limit, quota_url)
         .with_request_id_origins(&request_id_origins)
         .with_service_secret(std::env::var("TINYCLOUD_ADMIN_SECRET").ok());
+    for (space_id, limit_bytes) in tinycloud_core::operator_hosting::list_space_quotas(&seed_conn)
+        .await
+        .context("failed to load operator space quotas")?
+    {
+        if let Ok(sid) = space_id.parse() {
+            quota_cache.set_limit(&sid, limit_bytes).await;
+        }
+    }
     let invocation_replay_cache = node_replay_cache(&tinycloud);
     let replay_cleanup = invocation_replay_cache.clone();
     // TC-341: the periodic sweep also reclaims rows beyond the lifetime cap.

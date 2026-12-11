@@ -90,9 +90,6 @@ impl EgressPolicy {
         if let Some(url) = quota_url {
             hosts.push(endpoint_host(url)?);
         }
-        if let Some(allowlist) = &config.spaces.allowlist {
-            hosts.push(endpoint_host(&allowlist.0)?);
-        }
         if let BlockConfig::A(s3) = &config.storage.blocks {
             if let Some(endpoint) = &s3.endpoint {
                 hosts.push(endpoint_host(&endpoint.to_string())?);

@@ -305,9 +305,7 @@ pub struct PublicDuckDbSnapshot {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct PublicSpacesSnapshot {
-    allowlist_url: Option<String>,
-}
+pub struct PublicSpacesSnapshot {}
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -1165,13 +1163,7 @@ fn effective_public_config(base_config_path: &Path) -> ControlResult<ControlConf
                             .clone(),
                     },
                 },
-                spaces: PublicSpacesSnapshot {
-                    allowlist_url: config
-                        .spaces
-                        .allowlist
-                        .as_ref()
-                        .map(|allowlist| allowlist.0.clone()),
-                },
+                spaces: PublicSpacesSnapshot {},
                 hooks: PublicHooksSnapshot {
                     max_ticket_ttl_seconds: config.hooks.max_ticket_ttl_seconds,
                     max_scopes_per_ticket: config.hooks.max_scopes_per_ticket,
@@ -2244,7 +2236,7 @@ mod tests {
                 "maxMemoryPerConnection",
             ],
         );
-        assert_keys_exact(&config["config"]["spaces"], &["allowlistUrl"]);
+        assert_keys_exact(&config["config"]["spaces"], &[]);
         assert_keys_exact(
             &config["config"]["hooks"],
             &[

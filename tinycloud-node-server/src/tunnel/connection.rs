@@ -80,16 +80,60 @@ fn effective_max_pending(env_value: Option<String>) -> usize {
         .unwrap_or(DEFAULT_MAX_PENDING_REQUESTS)
 }
 
-/// Rejects any relay-supplied request path that isn't a plain absolute path
+/// Public protocol paths permitted over an outbound relay tunnel.
+/// Admin (`/admin/*`), node metrics (`/metrics`), and unrecognized paths are
+/// never forwarded from a public relay tunnel.
+const EXACT_PERMITTED_TUNNEL_PATHS: &[&str] = &[
+    "/healthz",
+    "/info",
+    "/version",
+    "/invoke",
+    "/delegate",
+    "/revoke",
+    "/attestation",
+];
+
+/// Public protocol path prefixes permitted over an outbound relay tunnel.
+const PREFIX_PERMITTED_TUNNEL_PATHS: &[&str] = &[
+    "/.well-known/tinycloud/",
+    "/.well-known/encryption/",
+    "/delegation/",
+    "/encryption/",
+    "/hooks/",
+    "/peer/generate/",
+    "/policy/v3/",
+    "/public/",
+    "/session/",
+    "/signed/",
+    "/space/",
+];
+
+fn is_permitted_tunnel_path(path_only: &str) -> bool {
+    EXACT_PERMITTED_TUNNEL_PATHS.contains(&path_only)
+        || PREFIX_PERMITTED_TUNNEL_PATHS
+            .iter()
+            .any(|prefix| path_only.starts_with(prefix))
+}
+
+fn has_dot_segment_or_backslash(path_only: &str) -> bool {
+    if path_only.contains('\\') || path_only.starts_with("//") {
+        return true;
+    }
+    let lower = path_only.to_ascii_lowercase();
+    lower
+        .split('/')
+        .any(|segment| matches!(segment, "." | ".." | "%2e" | "%2e." | ".%2e" | "%2e%2e"))
+}
+
+/// Rejects any relay-supplied request path that isn't a permitted protocol path
 /// on the loopback upstream. `serve_request` builds the forwarded URL as
 /// `format!("http://{upstream_addr}{path}")` — a path that doesn't start
 /// with `/` (e.g. `@evil.com/x`, which reads as URL userinfo, redirecting
 /// the request to host `evil.com`) or that itself embeds a scheme (e.g.
 /// `http://evil.com/`) can retarget the request to an arbitrary host
-/// reachable from the node, entirely bypassing the intended
-/// loopback-only upstream. Whitespace/control characters are rejected too
-/// since they have no legitimate place in a path and can be used to smuggle
-/// header-like content into the request line on some HTTP stacks.
+/// reachable from the node, instead of the loopback upstream.
+/// Whitespace/control characters are rejected too since they have no legitimate
+/// place in a path and could inject request-line content on some HTTP stacks.
 fn validate_request_path(path: &str) -> Result<(), String> {
     if !path.starts_with('/') {
         return Err(format!(
@@ -104,6 +148,22 @@ fn validate_request_path(path: &str) -> Result<(), String> {
     if path.chars().any(|c| c.is_whitespace() || c.is_control()) {
         return Err(format!(
             "rejected request: path contains whitespace/control characters: {path:?}"
+        ));
+    }
+    if path.contains('#') {
+        return Err(format!(
+            "rejected request: path must not contain a fragment: {path:?}"
+        ));
+    }
+    let path_only = path.split('?').next().unwrap_or(path);
+    if has_dot_segment_or_backslash(path_only) {
+        return Err(format!(
+            "rejected request: path contains invalid segments: {path:?}"
+        ));
+    }
+    if !is_permitted_tunnel_path(path_only) {
+        return Err(format!(
+            "rejected request: path is not permitted over tunnel: {path:?}"
         ));
     }
     Ok(())
@@ -864,9 +924,54 @@ mod tests {
     }
 
     #[::core::prelude::v1::test]
-    fn validate_request_path_accepts_a_plain_absolute_path() {
-        assert!(validate_request_path("/").is_ok());
-        assert!(validate_request_path("/foo/bar?x=1").is_ok());
+    fn validate_request_path_accepts_permitted_protocol_paths() {
+        for path in [
+            "/healthz",
+            "/info",
+            "/version",
+            "/invoke",
+            "/delegate",
+            "/revoke",
+            "/attestation?nonce=abc",
+            "/.well-known/tinycloud/node-keys",
+            "/.well-known/encryption/network/net",
+            "/delegation/status?x=1",
+            "/delegation/query",
+            "/session/retire",
+            "/signed/kv",
+            "/signed/kv/ticket-1",
+            "/space/list",
+            "/space/purge",
+            "/space/purge/status",
+            "/space/retire-owner",
+        ] {
+            assert!(
+                validate_request_path(path).is_ok(),
+                "expected tunnel path to be permitted: {path}"
+            );
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn validate_request_path_rejects_admin_metrics_and_unlisted_paths() {
+        for path in [
+            "/",
+            "/metrics",
+            "/metrics?foo=1",
+            "/admin/owners",
+            "/admin/owners/did:key:z123/purge",
+            "/admin/quota",
+            "/admin/stats",
+            "/foo/bar?x=1",
+            "/space/../admin/owners",
+            "/space/%2e%2e/admin/owners",
+            "//evil.com/info",
+        ] {
+            assert!(
+                validate_request_path(path).is_err(),
+                "expected tunnel path to be rejected: {path}"
+            );
+        }
     }
 
     #[::core::prelude::v1::test]
@@ -879,7 +984,7 @@ mod tests {
     #[::core::prelude::v1::test]
     fn validate_request_path_rejects_an_embedded_scheme() {
         assert!(validate_request_path("http://evil.com/").is_err());
-        assert!(validate_request_path("/redirect").is_ok()); // sanity: no false positive
+        assert!(validate_request_path("/delegation/query").is_ok()); // sanity: no false positive
     }
 
     #[::core::prelude::v1::test]

@@ -10,7 +10,14 @@ use subtle::ConstantTimeEq;
 
 use crate::quota::QuotaCache;
 use crate::TinyCloud;
+use time::{Duration as TimeDuration, OffsetDateTime};
+use tinycloud_core::encryption_network::EncryptionService;
+use tinycloud_core::keys::Secrets;
+use tinycloud_core::operator_hosting::{
+    self, HostingEviction, OwnerAllowlistEntry, OwnerStatus, PurgeOwnerReport,
+};
 use tinycloud_core::renewal::{self, RenewalSwitch};
+use tinycloud_core::sql::SqlService;
 
 /// Request guard that validates `Authorization: Bearer <TINYCLOUD_ADMIN_SECRET>`.
 pub struct AdminAuth;
@@ -74,22 +81,22 @@ pub struct UsageResponse {
     pub count: usize,
 }
 
-/// Set an admin quota override for a space.
-///
-/// Overrides are held in memory only and DO NOT survive a node restart
-/// (tracked in issue #104) — re-apply them after deploys, or set durable
-/// limits through the billing sidecar instead.
+/// Set a persistent operator quota override for a space.
 #[put("/admin/quota/<space_id>", data = "<body>")]
 pub async fn set_quota(
     _auth: AdminAuth,
     space_id: &str,
     body: Json<SetQuotaRequest>,
     quota_cache: &State<QuotaCache>,
+    tinycloud: &State<TinyCloud>,
 ) -> Result<Json<QuotaResponse>, (Status, String)> {
     let sid: tinycloud_auth::resource::SpaceId = space_id
         .parse()
         .map_err(|_| (Status::BadRequest, "Invalid space ID".into()))?;
     tinycloud_core::request_telemetry::observe_space(&sid);
+    operator_hosting::set_space_quota(tinycloud.connection(), &sid.to_string(), body.limit_bytes)
+        .await
+        .map_err(|e| (Status::InternalServerError, e.to_string()))?;
     quota_cache.set_limit(&sid, body.limit_bytes).await;
     Ok(Json(QuotaResponse {
         space_id: space_id.to_string(),
@@ -100,20 +107,20 @@ pub async fn set_quota(
 }
 
 /// Drop a space's admin override and mark any remote-cached limit stale.
-///
-/// The billing sidecar calls this after a plan change: the stale value is
-/// served for at most one more write while the node refreshes the limit in
-/// the background (writes are never blocked on the quota service).
 #[delete("/admin/quota/<space_id>")]
 pub async fn delete_quota(
     _auth: AdminAuth,
     space_id: &str,
     quota_cache: &State<QuotaCache>,
+    tinycloud: &State<TinyCloud>,
 ) -> Result<Json<QuotaResponse>, (Status, String)> {
     let sid: tinycloud_auth::resource::SpaceId = space_id
         .parse()
         .map_err(|_| (Status::BadRequest, "Invalid space ID".into()))?;
     tinycloud_core::request_telemetry::observe_space(&sid);
+    operator_hosting::delete_space_quota(tinycloud.connection(), &sid.to_string())
+        .await
+        .map_err(|e| (Status::InternalServerError, e.to_string()))?;
     quota_cache.remove_limit(&sid).await;
     let effective = quota_cache.default_limit().map(|l| l.as_u64());
     Ok(Json(QuotaResponse {
@@ -277,6 +284,316 @@ fn switch_unavailable() -> (Status, String) {
         Status::ServiceUnavailable,
         "renewal switch unavailable".to_owned(),
     )
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AdminOwnerView {
+    #[serde(flatten)]
+    pub entry: OwnerAllowlistEntry,
+    pub used_bytes: u64,
+    pub spaces_count: usize,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AdminOwnersResponse {
+    pub owners: Vec<AdminOwnerView>,
+    pub machine_used_bytes: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub machine_limit_bytes: Option<u64>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct PutOwnerRequest {
+    #[serde(default)]
+    pub label: Option<String>,
+    #[serde(default)]
+    pub status: Option<OwnerStatus>,
+    #[serde(default, alias = "max_storage_bytes")]
+    pub max_storage_bytes: Option<u64>,
+    #[serde(default, alias = "max_spaces")]
+    pub max_spaces: Option<u32>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeleteOwnerResponse {
+    pub owner_did: String,
+    pub deleted: bool,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct EvictOwnerRequest {
+    #[serde(default)]
+    pub reason: Option<String>,
+    #[serde(default, alias = "grace_days")]
+    pub grace_days: Option<i64>,
+    #[serde(default, alias = "grace_seconds")]
+    pub grace_seconds: Option<i64>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EvictOwnerResponse {
+    pub owner: OwnerAllowlistEntry,
+    pub eviction: HostingEviction,
+}
+
+async fn owner_view_for(
+    tinycloud: &TinyCloud,
+    entry: OwnerAllowlistEntry,
+) -> Result<AdminOwnerView, (Status, String)> {
+    let used_bytes = tinycloud
+        .owner_store_size(&entry.owner_did)
+        .await
+        .map_err(|e| (Status::InternalServerError, e.to_string()))?;
+    let spaces_count = tinycloud
+        .owner_space_ids(&entry.owner_did)
+        .await
+        .map_err(|e| (Status::InternalServerError, e.to_string()))?
+        .len();
+    Ok(AdminOwnerView {
+        entry,
+        used_bytes,
+        spaces_count,
+    })
+}
+
+#[get("/admin/owners")]
+pub async fn get_owners(
+    _auth: AdminAuth,
+    tinycloud: &State<TinyCloud>,
+    config: &State<crate::config::Config>,
+) -> Result<Json<AdminOwnersResponse>, (Status, String)> {
+    let entries = operator_hosting::list_owners(tinycloud.connection())
+        .await
+        .map_err(|e| (Status::InternalServerError, e.to_string()))?;
+    let mut owners = Vec::with_capacity(entries.len());
+    for entry in entries {
+        owners.push(owner_view_for(tinycloud, entry).await?);
+    }
+    let machine_used_bytes = tinycloud
+        .total_store_size()
+        .await
+        .map_err(|e| (Status::InternalServerError, e.to_string()))?;
+    Ok(Json(AdminOwnersResponse {
+        owners,
+        machine_used_bytes,
+        machine_limit_bytes: config.hosting.machine_storage_limit.map(|b| b.as_u64()),
+    }))
+}
+
+#[put("/admin/owners/<owner_did>", data = "<body>")]
+pub async fn put_owner(
+    _auth: AdminAuth,
+    owner_did: &str,
+    body: Json<PutOwnerRequest>,
+    tinycloud: &State<TinyCloud>,
+) -> Result<Json<AdminOwnerView>, (Status, String)> {
+    let req = body.into_inner();
+    let canon = operator_hosting::canonicalize_owner_did(owner_did)
+        .map_err(|e| (Status::BadRequest, e.to_string()))?;
+    let entry = operator_hosting::set_owner_policy(
+        tinycloud.connection(),
+        &canon,
+        req.label,
+        req.status.unwrap_or(OwnerStatus::Active),
+        req.max_storage_bytes,
+        req.max_spaces,
+    )
+    .await
+    .map_err(|e| (Status::InternalServerError, e.to_string()))?;
+    tinycloud.invalidate_owner_hosting_cache().await;
+    Ok(Json(owner_view_for(tinycloud, entry).await?))
+}
+
+#[delete("/admin/owners/<owner_did>")]
+pub async fn delete_owner(
+    _auth: AdminAuth,
+    owner_did: &str,
+    tinycloud: &State<TinyCloud>,
+) -> Result<Json<DeleteOwnerResponse>, (Status, String)> {
+    let canon = operator_hosting::canonicalize_owner_did(owner_did)
+        .map_err(|e| (Status::BadRequest, e.to_string()))?;
+    let deleted = operator_hosting::delete_owner(tinycloud.connection(), &canon)
+        .await
+        .map_err(|e| (Status::InternalServerError, e.to_string()))?;
+    tinycloud.invalidate_owner_hosting_cache().await;
+    Ok(Json(DeleteOwnerResponse {
+        owner_did: canon,
+        deleted,
+    }))
+}
+
+#[post("/admin/owners/<owner_did>/evict", data = "<body>")]
+pub async fn evict_owner(
+    _auth: AdminAuth,
+    owner_did: &str,
+    body: Option<Json<EvictOwnerRequest>>,
+    tinycloud: &State<TinyCloud>,
+    encryption: Option<&State<EncryptionService>>,
+) -> Result<Json<EvictOwnerResponse>, (Status, String)> {
+    let req = body.map(|b| b.into_inner()).unwrap_or_default();
+    let canon = operator_hosting::canonicalize_owner_did(owner_did)
+        .map_err(|e| (Status::BadRequest, e.to_string()))?;
+    let keypair = tinycloud
+        .secrets()
+        .node_signing_keypair()
+        .or_else(|| encryption.and_then(|enc| enc.node_keypair().cloned()))
+        .ok_or_else(|| {
+            (
+                Status::InternalServerError,
+                "node signing key unavailable".to_string(),
+            )
+        })?;
+    let node_did = tinycloud_core::keys::public_key_to_did_key(keypair.public());
+
+    let issued_at = OffsetDateTime::now_utc();
+    let grace_duration = if let Some(secs) = req.grace_seconds {
+        if secs < 0 {
+            return Err((
+                Status::BadRequest,
+                "graceSeconds must be non-negative".into(),
+            ));
+        }
+        TimeDuration::seconds(secs)
+    } else if let Some(days) = req.grace_days {
+        if days < 0 {
+            return Err((Status::BadRequest, "graceDays must be non-negative".into()));
+        }
+        TimeDuration::days(days)
+    } else {
+        TimeDuration::days(7)
+    };
+    let grace_until = issued_at + grace_duration;
+    let eviction = operator_hosting::sign_hosting_eviction(
+        &keypair,
+        &node_did,
+        &canon,
+        req.reason,
+        issued_at,
+        grace_until,
+    )
+    .map_err(|e| (Status::InternalServerError, e.to_string()))?;
+    let eviction_json = serde_json::to_string(&eviction)
+        .map_err(|e| (Status::InternalServerError, e.to_string()))?;
+    let owner = operator_hosting::begin_owner_eviction(
+        tinycloud.connection(),
+        &canon,
+        grace_until,
+        eviction_json,
+    )
+    .await
+    .map_err(|e| (Status::InternalServerError, e.to_string()))?;
+    tinycloud.invalidate_owner_hosting_cache().await;
+    Ok(Json(EvictOwnerResponse { owner, eviction }))
+}
+
+pub(crate) async fn execute_owner_purge(
+    tinycloud: &TinyCloud,
+    config: &crate::config::Config,
+    owner_did: &str,
+    sql_service: Option<&SqlService>,
+    #[cfg(feature = "duckdb")] duckdb_service: Option<&tinycloud_core::duckdb::DuckDbService>,
+    quota_cache: Option<&QuotaCache>,
+) -> Result<PurgeOwnerReport, (Status, String)> {
+    let canon = operator_hosting::canonicalize_owner_did(owner_did)
+        .map_err(|e| (Status::BadRequest, e.to_string()))?;
+    let spaces = tinycloud
+        .owner_space_ids(&canon)
+        .await
+        .map_err(|e| (Status::InternalServerError, e.to_string()))?;
+    let sql_objects = crate::space_purge_executor::PurgeSqlObjects::open(&config.storage)
+        .await
+        .map_err(|e| (Status::InternalServerError, e.to_string()))?;
+    for space in &spaces {
+        if let Some(sql) = sql_service {
+            sql.drain_and_evict_space(space)
+                .await
+                .map_err(|e| (Status::InternalServerError, e.to_string()))?;
+        }
+        #[cfg(feature = "duckdb")]
+        if let Some(duckdb) = duckdb_service {
+            duckdb
+                .drain_and_evict_space(space)
+                .await
+                .map_err(|e| (Status::InternalServerError, e.to_string()))?;
+        }
+        let prefix = crate::storage::sql_object::purge::SqlPhysicalPrefix::for_space(space);
+        match &sql_objects {
+            crate::space_purge_executor::PurgeSqlObjects::S3(store) => {
+                while !store
+                    .purge_prefix_batch(&prefix)
+                    .await
+                    .map_err(|e| (Status::InternalServerError, e.to_string()))?
+                {}
+            }
+            crate::space_purge_executor::PurgeSqlObjects::FileSystem(store) => {
+                while !store
+                    .purge_prefix_batch(&prefix)
+                    .await
+                    .map_err(|e| (Status::InternalServerError, e.to_string()))?
+                {}
+            }
+        }
+    }
+    let report = tinycloud
+        .purge_owner_spaces_local(&canon)
+        .await
+        .map_err(|e| (Status::InternalServerError, e.to_string()))?;
+    if let Some(cache) = quota_cache {
+        for space in &spaces {
+            cache.remove_limit(space).await;
+        }
+    }
+    Ok(report)
+}
+
+#[cfg(feature = "duckdb")]
+#[post("/admin/owners/<owner_did>/purge")]
+pub async fn purge_owner(
+    _auth: AdminAuth,
+    owner_did: &str,
+    tinycloud: &State<TinyCloud>,
+    config: &State<crate::config::Config>,
+    quota_cache: &State<QuotaCache>,
+    sql_service: Option<&State<SqlService>>,
+    duckdb_service: Option<&State<tinycloud_core::duckdb::DuckDbService>>,
+) -> Result<Json<PurgeOwnerReport>, (Status, String)> {
+    execute_owner_purge(
+        tinycloud.inner(),
+        config.inner(),
+        owner_did,
+        sql_service.map(|s| s.inner()),
+        duckdb_service.map(|d| d.inner()),
+        Some(quota_cache.inner()),
+    )
+    .await
+    .map(Json)
+}
+
+#[cfg(not(feature = "duckdb"))]
+#[post("/admin/owners/<owner_did>/purge")]
+pub async fn purge_owner(
+    _auth: AdminAuth,
+    owner_did: &str,
+    tinycloud: &State<TinyCloud>,
+    config: &State<crate::config::Config>,
+    quota_cache: &State<QuotaCache>,
+    sql_service: Option<&State<SqlService>>,
+) -> Result<Json<PurgeOwnerReport>, (Status, String)> {
+    execute_owner_purge(
+        tinycloud.inner(),
+        config.inner(),
+        owner_did,
+        sql_service.map(|s| s.inner()),
+        Some(quota_cache.inner()),
+    )
+    .await
+    .map(Json)
 }
 
 #[cfg(test)]

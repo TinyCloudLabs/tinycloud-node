@@ -43,6 +43,7 @@ pub const PURGED_BY_SPACE: &[(&str, PurgePhase)] = &[
     ("database_legacy_artifact", PurgePhase::Database),
     ("meeting_legacy_write_guard", PurgePhase::Database),
     ("sql_database", PurgePhase::Database),
+    ("operator_space_quota", PurgePhase::Database),
     ("kv_orphan_attempt", PurgePhase::Objects),
     ("kv_orphan_candidate", PurgePhase::Objects),
     ("kv_blob_generation", PurgePhase::Objects),
@@ -96,6 +97,7 @@ pub const RETAINED: &[(&str, &str)] = &[
     ("session_retire", "sign-out marker keyed by a session did:key, names no space; expires_at-bounded and pruned (TC-3443)"),
     ("space_purge_job", "the purge's own durable progress row: raw space is nulled in the terminal transaction"),
     ("resource_purge_job", "owner resource lifecycle job: its raw target belongs to the resource purge, not a space"),
+    ("operator_allowlist", "operator hosting policy keyed by owner DID; retained across individual space purges until operator denial/eviction cleanup"),
 ];
 
 /// Call after exclusive space drain and SQL/DuckDB actor eviction. This runs
@@ -137,6 +139,7 @@ pub async fn delete_sql_and_hook_rows(
         "DELETE FROM database_legacy_artifact WHERE space=$1",
         "DELETE FROM meeting_legacy_write_guard WHERE space=$1",
         "DELETE FROM sql_database WHERE space=$1",
+        "DELETE FROM operator_space_quota WHERE space_id=$1",
     ] {
         deleted+=tx.execute(Statement::from_sql_and_values(DatabaseBackend::Postgres,sql,
             [job.space.clone().into()])).await?.rows_affected();

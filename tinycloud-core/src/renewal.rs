@@ -1197,12 +1197,53 @@ async fn register_lease_checked<C: ConnectionTrait>(
             return Err(RenewalStoreError::InvalidInput);
         }
     }
+    let mut lease_aliases = vec![lease_hash];
+    if let Ok((canon, twin)) =
+        crate::models::delegation_cid_alias::canonical_and_twin_hash(lease_bytes)
+    {
+        if !lease_aliases.contains(&canon) {
+            lease_aliases.push(canon);
+        }
+        if let Some(twin_id) = twin {
+            if !lease_aliases.contains(&twin_id) {
+                lease_aliases.push(twin_id);
+            }
+        }
+    }
+    let mut original_aliases = vec![original];
+    if let Ok((canon, twin)) =
+        crate::models::delegation_cid_alias::canonical_and_twin_hash(&original_bytes)
+    {
+        if !original_aliases.contains(&canon) {
+            original_aliases.push(canon);
+        }
+        if let Some(twin_id) = twin {
+            if !original_aliases.contains(&twin_id) {
+                original_aliases.push(twin_id);
+            }
+        }
+    }
+    let stop_state = crate::models::renewal_lease_stop::find_stop_state(
+        tx,
+        &lease_aliases,
+        &original_aliases,
+        unix_time(now)?,
+    )
+    .await?;
+    let initial_state = match stop_state {
+        crate::models::renewal_lease_stop::StopState::None => "active",
+        crate::models::renewal_lease_stop::StopState::SameLeaseStopped => "stopped",
+        crate::models::renewal_lease_stop::StopState::OtherLeaseBlocked => {
+            return Err(RenewalStoreError::LeaseUnavailable);
+        }
+    };
     tx.execute(Statement::from_sql_and_values(
         backend,
-        "INSERT INTO renewal_lease (original_canonical, lease_cid, state, generation, grantor, renewer_did, renewer_epoch, lease_expiry, original_expiry, period_seconds, audience_public_key) VALUES ($1, $2, 'active', 1, $3, $4, $5, $6, $7, $8, $9)",
+        "INSERT INTO renewal_lease (original_canonical, lease_cid, state, generation, grantor, renewer_did, renewer_epoch, lease_expiry, original_expiry, period_seconds, audience_public_key) VALUES ($1, $2, $3, 1, $4, $5, $6, $7, $8, $9, $10)",
         [
             Value::Bytes(Some(Box::new(Vec::<u8>::from(original)))),
             Value::Bytes(Some(Box::new(Vec::<u8>::from(lease_hash)))),
+            Value::String(Some(Box::new(initial_state.to_string()))),
             Value::String(Some(Box::new(lease.delegator.clone()))),
             Value::String(Some(Box::new(renewer_did))),
             Value::BigInt(Some(renewer_epoch as i64)),
@@ -1311,6 +1352,14 @@ async fn issue_stamp_at<C: TransactionTrait + ConnectionTrait>(
     }
 }
 
+fn issue_stamp_lease_select_sql(backend: sea_orm::DatabaseBackend) -> &'static str {
+    if backend == sea_orm::DatabaseBackend::Postgres {
+        "SELECT state, generation, renewer_did, renewer_epoch, lease_expiry, original_expiry, period_seconds, audience_public_key FROM renewal_lease WHERE original_canonical = $1 AND lease_cid = $2 FOR UPDATE"
+    } else {
+        "SELECT state, generation, renewer_did, renewer_epoch, lease_expiry, original_expiry, period_seconds, audience_public_key FROM renewal_lease WHERE original_canonical = $1 AND lease_cid = $2"
+    }
+}
+
 async fn issue_stamp_in_transaction<C: ConnectionTrait>(
     tx: &C,
     request: StampIssue,
@@ -1326,14 +1375,18 @@ async fn issue_stamp_in_transaction<C: ConnectionTrait>(
         return Err(RenewalStoreError::IdentityEpoch);
     }
     let backend = tx.get_database_backend();
-    let lease_row = tx.query_one(Statement::from_sql_and_values(
-        backend,
-        "SELECT state, generation, renewer_did, renewer_epoch, lease_expiry, original_expiry, period_seconds, audience_public_key FROM renewal_lease WHERE original_canonical = $1 AND lease_cid = $2",
-        [
-            Value::Bytes(Some(Box::new(Vec::<u8>::from(original)))),
-            Value::Bytes(Some(Box::new(Vec::<u8>::from(lease)))),
-        ],
-    )).await?.ok_or(RenewalStoreError::LeaseUnavailable)?;
+    let select_sql = issue_stamp_lease_select_sql(backend);
+    let lease_row = tx
+        .query_one(Statement::from_sql_and_values(
+            backend,
+            select_sql,
+            [
+                Value::Bytes(Some(Box::new(Vec::<u8>::from(original)))),
+                Value::Bytes(Some(Box::new(Vec::<u8>::from(lease)))),
+            ],
+        ))
+        .await?
+        .ok_or(RenewalStoreError::LeaseUnavailable)?;
     let state: String = lease_row.try_get("", "state")?;
     let generation: i64 = lease_row.try_get("", "generation")?;
     if generation <= 0 {
@@ -3175,5 +3228,11 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn issue_stamp_lease_select_locks_row_on_postgres() {
+        assert!(issue_stamp_lease_select_sql(DatabaseBackend::Postgres).ends_with("FOR UPDATE"));
+        assert!(!issue_stamp_lease_select_sql(DatabaseBackend::Sqlite).contains("FOR UPDATE"));
     }
 }

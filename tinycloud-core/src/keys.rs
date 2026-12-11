@@ -49,6 +49,10 @@ pub trait Secrets {
     fn renewal_node_did(&self) -> Option<String> {
         None
     }
+    /// Node's Ed25519 signing keypair used for signed hosting receipts/notices.
+    fn node_signing_keypair(&self) -> Option<Keypair> {
+        None
+    }
 }
 
 #[async_trait]
@@ -140,6 +144,9 @@ impl Secrets for StaticSecret {
     }
     fn renewal_node_did(&self) -> Option<String> {
         Some(self.node_did())
+    }
+    fn node_signing_keypair(&self) -> Option<Keypair> {
+        Some(self.node_keypair())
     }
 }
 
