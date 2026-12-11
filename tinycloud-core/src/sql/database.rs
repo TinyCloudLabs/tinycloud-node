@@ -940,10 +940,15 @@ fn handle_message_without_growth_ctx(
     if result.is_err() && conn.is_autocommit() {
         return result;
     }
-    // Store-master: count the write before it commits (TC-1491 P4.2a).
+    // Store-master: check monotonic lease and count the write before it commits (TC-1491 P4.2a/c).
+    let writing = WriteProbe::of(conn).writing();
     let result = match result {
-        Ok(ok) if authority.store_master() && WriteProbe::of(conn).writing() => {
-            count_store_master_write(ctx.file).map(|()| ok)
+        Ok(ok) if authority.store_master() && writing => {
+            if !authority.store_master_lease_valid(std::time::Instant::now()) {
+                Err(SqlError::Unavailable)
+            } else {
+                count_store_master_write(ctx.file).map(|()| ok)
+            }
         }
         other => other,
     };
@@ -1006,6 +1011,13 @@ fn handle_message_without_growth_ctx(
     match grew? {
         false => {
             seam(&ctx.policy.seams.after_commit);
+            if writing
+                && authority.store_master()
+                && !authority.store_master_lease_valid(std::time::Instant::now())
+            {
+                ctx.policy.budget.release(ctx.key);
+                return Err(SqlError::OutcomeUnknown);
+            }
             // The WAL bytes are on disk; the checkpoint growth is what stays.
             if let Some(pending) = held {
                 ctx.policy.budget.hold(ctx.key, pending);
@@ -1446,12 +1458,16 @@ fn run_transaction(
     // the uncommitted page count to tell a size limit from a full disk.
     // A request that took no write transaction (reads only, in a batch or an
     // `execute`) wrote nothing: there is nothing to check, reserve or hold.
+    let writing = WriteProbe::of(conn).writing();
     let result = result.and_then(|ok| {
-        if WriteProbe::of(conn).writing() {
+        if writing {
             // Store-master: bump and fsync the counter before the commit
             // (bump-before-write), so a crash leaves a gap, never a reused
             // revision (TC-1491 P4.2a).
             if authority.store_master() {
+                if !authority.store_master_lease_valid(std::time::Instant::now()) {
+                    return Err(SqlError::Unavailable);
+                }
                 count_store_master_write(ctx.file)?;
             }
             precommit_gate(conn, ctx, base).map(|pending| (ok, Some(pending)))
@@ -1497,6 +1513,12 @@ fn run_transaction(
         return Err(commit_error(&error));
     }
     seam(&ctx.policy.seams.after_commit);
+    if writing
+        && authority.store_master()
+        && !authority.store_master_lease_valid(std::time::Instant::now())
+    {
+        return Err(SqlError::OutcomeUnknown);
+    }
     Ok((result, held))
 }
 

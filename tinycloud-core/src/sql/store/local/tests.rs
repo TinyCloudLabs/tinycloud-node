@@ -677,3 +677,303 @@ fn a_retry_after_a_failed_directory_fsync_is_refused_and_the_counter_is_the_firs
         .collect();
     assert!(temp_files.is_empty(), "temp files {temp_files:?}");
 }
+
+#[test]
+fn partial_publish_advances_oldest_unpublished_at_and_clears_on_catchup() {
+    let files = LocalFiles::default();
+    let key: DbKey = ("space-a".into(), "main".into());
+    let t0 = Instant::now();
+    let t1 = t0 + Duration::from_secs(10);
+    let t2 = t0 + Duration::from_secs(20);
+
+    // Three local commits while unpublished: seq 1 @ t0, seq 2 @ t1, seq 3 @ t2.
+    assert_eq!(
+        files.record_local_commit(&key, 1, "cid1", 100, 1000, t0),
+        1100
+    );
+    assert_eq!(
+        files.record_local_commit(&key, 2, "cid1", 200, 1000, t1),
+        1200
+    );
+    assert_eq!(
+        files.record_local_commit(&key, 3, "cid1", 300, 1000, t2),
+        1300
+    );
+
+    // At t0 + 25s with max_age = 20s: seq 1 is 25s old -> exceeded.
+    assert!(files.backlog_exceeded(
+        &key,
+        t0 + Duration::from_secs(25),
+        Duration::from_secs(20),
+        0
+    ));
+
+    // Partial publish through seq 2 lands: oldest unpublished MUST advance to t2 (seq 3).
+    files.set_published(&key, "cid1", 2);
+    assert_eq!(files.ahead_bytes(&key, "cid1", 300, 1000), 100);
+    // At t0 + 25s, seq 3 is only 5s old (< 20s) -> NO LONGER exceeded!
+    assert!(!files.backlog_exceeded(
+        &key,
+        t0 + Duration::from_secs(25),
+        Duration::from_secs(20),
+        0
+    ));
+    // Once t2 + 20s arrives, exceeded again.
+    assert!(files.backlog_exceeded(
+        &key,
+        t2 + Duration::from_secs(20),
+        Duration::from_secs(20),
+        0
+    ));
+    // Byte limit uses remaining delta bytes (100).
+    assert!(!files.backlog_exceeded(
+        &key,
+        t2 + Duration::from_secs(5),
+        Duration::from_secs(60),
+        101
+    ));
+    assert!(files.backlog_exceeded(
+        &key,
+        t2 + Duration::from_secs(5),
+        Duration::from_secs(60),
+        100
+    ));
+
+    // Final catch-up publish clears backlog completely.
+    files.set_published(&key, "cid1", 3);
+    assert!(!files.backlog_exceeded(
+        &key,
+        t2 + Duration::from_secs(999),
+        Duration::from_secs(1),
+        1
+    ));
+}
+
+#[tokio::test]
+async fn leased_mode_gate_caches_valid_lease_until_invalidated_and_space_purge_clears_fence() {
+    use crate::migrations::Migrator;
+    use crate::sql::store::mode::{mark_owner_lost, transition_row, Expected, StoreMode};
+    use sea_orm::{ConnectOptions, Database};
+    use sea_orm_migration::MigratorTrait;
+
+    let mut options = ConnectOptions::new("sqlite::memory:".to_string());
+    options.max_connections(1).sqlx_logging(false);
+    let conn = Database::connect(options).await.unwrap();
+    Migrator::up(&conn, None).await.unwrap();
+
+    let db = DbRef {
+        space: "tinycloud:key:z1:cache",
+        db_id: "main",
+    };
+    let e = transition_row(&conn, &db, None, StoreMode::Shadow, None)
+        .await
+        .unwrap();
+    let e = transition_row(
+        &conn,
+        &db,
+        Some(Expected {
+            mode: StoreMode::Shadow,
+            epoch: e,
+        }),
+        StoreMode::CuttingOver,
+        None,
+    )
+    .await
+    .unwrap();
+    let epoch = transition_row(
+        &conn,
+        &db,
+        Some(Expected {
+            mode: StoreMode::CuttingOver,
+            epoch: e,
+        }),
+        StoreMode::StoreMaster,
+        Some("node-a"),
+    )
+    .await
+    .unwrap();
+
+    let gate = LeasedModeGate::new(conn.clone(), "node-a")
+        .with_lease_bounds(Duration::from_secs(30), Duration::from_secs(5));
+    gate.renew_lease(&db, epoch).await.unwrap();
+    assert!(matches!(
+        gate.mode_access(&db).await.unwrap(),
+        ModeAccess::StoreMaster {
+            lease_valid_for_write: true,
+            ..
+        }
+    ));
+
+    // Even if control DB transitions to OwnerLost, valid cached grant stays active
+    // until invalidated (monotonic cache avoids control-DB round trip on hot path).
+    let lost_epoch = mark_owner_lost(&conn, &db, epoch, Duration::ZERO, Some("stopped"))
+        .await
+        .unwrap();
+    assert_eq!(lost_epoch, epoch + 1);
+    assert!(matches!(
+        gate.mode_access(&db).await.unwrap(),
+        ModeAccess::StoreMaster {
+            lease_valid_for_write: true,
+            ..
+        }
+    ));
+
+    // Invalidating immediately drops the cache so the control row is re-read.
+    gate.invalidate(&db);
+    assert_eq!(gate.mode_access(&db).await.unwrap(), ModeAccess::Fenced);
+
+    // Sticky epoch fence can be cleared by space purge invalidation.
+    gate.fence_epoch(&db, lost_epoch);
+    assert!(gate.is_fenced(&(db.space.to_owned(), db.db_id.to_owned())));
+    gate.invalidate_space(db.space);
+    assert!(!gate.is_fenced(&(db.space.to_owned(), db.db_id.to_owned())));
+}
+
+#[tokio::test]
+async fn lease_heartbeat_renews_across_multiple_ttls_and_fences_on_stale_or_expiry_past_safety_margin(
+) {
+    use crate::migrations::Migrator;
+    use crate::sql::store::mode::{mark_owner_lost, transition_row, Expected, StoreMode};
+    use sea_orm::{ConnectOptions, Database};
+    use sea_orm_migration::MigratorTrait;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let mut options = ConnectOptions::new("sqlite::memory:".to_string());
+    options.max_connections(1).sqlx_logging(false);
+    let conn = Database::connect(options).await.unwrap();
+    Migrator::up(&conn, None).await.unwrap();
+
+    let db = DbRef {
+        space: "tinycloud:key:z1:hb",
+        db_id: "main",
+    };
+    let e = transition_row(&conn, &db, None, StoreMode::Shadow, None)
+        .await
+        .unwrap();
+    let e = transition_row(
+        &conn,
+        &db,
+        Some(Expected {
+            mode: StoreMode::Shadow,
+            epoch: e,
+        }),
+        StoreMode::CuttingOver,
+        None,
+    )
+    .await
+    .unwrap();
+    let epoch = transition_row(
+        &conn,
+        &db,
+        Some(Expected {
+            mode: StoreMode::CuttingOver,
+            epoch: e,
+        }),
+        StoreMode::StoreMaster,
+        Some("node-a"),
+    )
+    .await
+    .unwrap();
+
+    let gate = Arc::new(
+        LeasedModeGate::new(conn.clone(), "node-a")
+            .with_lease_bounds(Duration::from_millis(240), Duration::from_millis(60)),
+    );
+    gate.renew_lease(&db, epoch).await.unwrap();
+
+    let closed_count = Arc::new(AtomicUsize::new(0));
+    let closed_ref = closed_count.clone();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let handle = spawn_lease_heartbeat(
+        gate.clone(),
+        Duration::from_millis(45),
+        true,
+        move |_| {
+            let closed = closed_ref.clone();
+            async move {
+                closed.fetch_add(1, Ordering::SeqCst);
+            }
+        },
+        rx,
+    );
+
+    // Survives > 1 TTL (240ms) via background heartbeat renewal.
+    tokio::time::sleep(Duration::from_millis(320)).await;
+    assert_eq!(closed_count.load(Ordering::SeqCst), 0);
+    assert!(matches!(
+        gate.mode_access(&db).await.unwrap(),
+        ModeAccess::StoreMaster {
+            lease_valid_for_write: true,
+            ..
+        }
+    ));
+
+    // Ownership revoked -> next heartbeat hits Stale, fences gate, invokes on_lost.
+    mark_owner_lost(&conn, &db, epoch, Duration::ZERO, Some("evicted"))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert!(closed_count.load(Ordering::SeqCst) >= 1);
+    assert_eq!(gate.mode_access(&db).await.unwrap(), ModeAccess::Fenced);
+
+    let _ = tx.send(());
+    handle.await.unwrap();
+
+    // Also test DB outage/error past safety margin: closes actor and invalidates cache.
+    let db2 = DbRef {
+        space: "tinycloud:key:z1:hb-drop",
+        db_id: "main",
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let db_file = tmp.path().join("control.sqlite");
+    let file_opts = ConnectOptions::new(format!("sqlite://{}?mode=rwc", db_file.display()));
+    let conn2 = Database::connect(file_opts).await.unwrap();
+    Migrator::up(&conn2, None).await.unwrap();
+    let e2 = transition_row(&conn2, &db2, None, StoreMode::Shadow, None)
+        .await
+        .unwrap();
+    let e2 = transition_row(
+        &conn2,
+        &db2,
+        Some(Expected {
+            mode: StoreMode::Shadow,
+            epoch: e2,
+        }),
+        StoreMode::CuttingOver,
+        None,
+    )
+    .await
+    .unwrap();
+    let ep2 = transition_row(
+        &conn2,
+        &db2,
+        Some(Expected {
+            mode: StoreMode::CuttingOver,
+            epoch: e2,
+        }),
+        StoreMode::StoreMaster,
+        Some("node-a"),
+    )
+    .await
+    .unwrap();
+    let gate2 = Arc::new(
+        LeasedModeGate::new(conn2.clone(), "node-a")
+            .with_lease_bounds(Duration::from_millis(100), Duration::from_millis(20)),
+    );
+    gate2.renew_lease(&db2, ep2).await.unwrap();
+    // Simulate control DB becoming unreachable past safety margin by dropping table.
+    {
+        use sea_orm::ConnectionTrait;
+        conn2
+            .execute_unprepared("DROP TABLE sql_store_mode")
+            .await
+            .unwrap();
+    }
+    tokio::time::sleep(Duration::from_millis(110)).await;
+    let lost = gate2.renew_owned_leases(false).await;
+    assert_eq!(
+        lost,
+        vec![("tinycloud:key:z1:hb-drop".to_string(), "main".to_string())]
+    );
+    assert!(gate2.mode_access(&db2).await.is_err());
+}

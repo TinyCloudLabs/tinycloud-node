@@ -79,6 +79,12 @@ impl SqlService {
             .await
             .map_err(|_| SqlError::Internal("space cache removal failed".into()));
         self.local.forget_space(&target);
+        if let Some(gate) = &self.store_gate {
+            gate.invalidate_space(&target);
+        }
+        if let Some(sizes) = &self.sql_sizes {
+            sizes.remove_space(&target).await;
+        }
         removed
     }
 }

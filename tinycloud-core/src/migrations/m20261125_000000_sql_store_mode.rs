@@ -38,14 +38,17 @@ impl MigrationTrait for Migration {
     }
 
     async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
-        use sea_orm::{ColumnTrait, Condition, EntityTrait, QueryFilter};
+        use sea_orm::{ColumnTrait, Condition, EntityTrait, QueryFilter, QuerySelect};
         if manager.has_table("sql_store_mode").await? {
             let kept = mode::Entity::find()
+                .select_only()
+                .column(mode::Column::Space)
                 .filter(
                     Condition::any()
                         .add(mode::Column::Mode.is_not_in(ADVISORY_MODES))
                         .add(mode::Column::Epoch.gt(0)),
                 )
+                .into_tuple::<String>()
                 .one(manager.get_connection())
                 .await?;
             if kept.is_some() {

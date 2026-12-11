@@ -374,7 +374,7 @@ impl ShadowSource for LocalFileSource {
     async fn scan_applies(&self, db: &DbRef<'_>) -> bool {
         // An unreadable mode skips the scan: a store-master database read as
         // a Postgres one would be blocked as `regressed` for nothing.
-        matches!(self.is_local(db).await, Ok(false))
+        matches!(self.gate.is_pg_master_source(db).await, Ok(true))
     }
 
     async fn local_heads(&self) -> Vec<(DbKey, Head)> {

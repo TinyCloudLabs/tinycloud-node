@@ -1398,6 +1398,7 @@ mod tests {
             delta_payload: Set(None),
             delta_content_hash: Set(None),
             delta_size_bytes: Set(0),
+            frozen: Set(false),
         };
         let legacy = |space: &str, name: &str| database_legacy_artifact::ActiveModel {
             service: Set("sql".into()),
@@ -1617,6 +1618,7 @@ mod tests {
                     delta_payload: Set(None),
                     delta_content_hash: Set(None),
                     delta_size_bytes: Set(0),
+                    frozen: Set(false),
                 }
             }))
             .exec(conn)
@@ -1877,6 +1879,7 @@ mod tests {
             delta_payload: Set(None),
             delta_content_hash: Set(None),
             delta_size_bytes: Set(0),
+            frozen: Set(false),
         }
         .insert(&conn)
         .await
@@ -2010,6 +2013,7 @@ mod tests {
             delta_payload: Set(None),
             delta_content_hash: Set(None),
             delta_size_bytes: Set(0),
+            frozen: Set(false),
         }
     }
 

@@ -144,6 +144,7 @@ pub struct SqlAuthority {
     delegated_caveats: bool,
     denied: DeniedArm,
     store_master: bool,
+    store_master_lease_deadline: Option<std::time::Instant>,
 }
 
 impl SqlAuthority {
@@ -158,6 +159,7 @@ impl SqlAuthority {
             delegated_caveats: false,
             denied: DeniedArm::default(),
             store_master: false,
+            store_master_lease_deadline: None,
         }
     }
 
@@ -193,6 +195,22 @@ impl SqlAuthority {
 
     pub fn store_master(&self) -> bool {
         self.store_master
+    }
+
+    /// Monotonic safety deadline before which a store-master lease remains
+    /// valid for local COMMIT (`design §7`). Checked inside the SQLite actor's
+    /// pre-commit transaction gate before bumping `seq` or committing.
+    pub fn with_store_master_lease_deadline(
+        mut self,
+        deadline: Option<std::time::Instant>,
+    ) -> Self {
+        self.store_master_lease_deadline = deadline;
+        self
+    }
+
+    pub fn store_master_lease_valid(&self, now: std::time::Instant) -> bool {
+        self.store_master_lease_deadline
+            .is_none_or(|deadline| now < deadline)
     }
 
     /// The cell the authorizer records a refusing arm in.

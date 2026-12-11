@@ -22,6 +22,7 @@ pub struct Model {
     pub delta_payload: Option<Vec<u8>>,
     pub delta_content_hash: Option<String>,
     pub delta_size_bytes: i64,
+    pub frozen: bool,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

@@ -240,10 +240,11 @@ mod tests {
     #[test]
     fn erasure_migration_precedes_forward_only_tail_and_renders_all_backends() {
         let migrations = Migrator::migrations();
-        assert_eq!(
-            migrations[migrations.len() - 3].name(),
-            "m20261206_000000_kv_erasure_counts"
-        );
+        let erasure_pos = migrations
+            .iter()
+            .position(|m| m.name() == "m20261206_000000_kv_erasure_counts")
+            .expect("m20261206 registered");
+        assert!(erasure_pos < migrations.len() - 2);
         assert_eq!(
             migrations[migrations.len() - 2].name(),
             "m20261113_020000_artifact_chunk_wal"

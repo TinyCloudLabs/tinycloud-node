@@ -33,8 +33,12 @@ impl SqlSizes {
         &self,
         conn: &C,
     ) -> Result<(), sea_orm::DbErr> {
-        use crate::models::database_artifact::{Column, Entity};
-        use sea_orm::{EntityTrait, QuerySelect};
+        use crate::models::{
+            database_artifact::{Column, Entity},
+            sql_store_manifest, sql_store_mode,
+        };
+        use crate::sql::store::mode::StoreMode;
+        use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QuerySelect};
         let rows: Vec<(String, String, String, i64)> = Entity::find()
             .select_only()
             .column(Column::Service)
@@ -51,6 +55,44 @@ impl SqlSizes {
                 .or_default()
                 .insert((service, name), size.max(0) as u64);
         }
+
+        // Store-master, copying-back, and owner-lost SQL databases keep frozen
+        // `database_artifact` rows; seed their quota sizes from the store
+        // manifest frontier instead (`design §8b`).
+        let store_modes: Vec<(String, String)> = sql_store_mode::Entity::find()
+            .select_only()
+            .column(sql_store_mode::Column::Space)
+            .column(sql_store_mode::Column::DbId)
+            .filter(sql_store_mode::Column::Mode.is_in([
+                StoreMode::StoreMaster.as_str(),
+                StoreMode::CopyingBack.as_str(),
+                StoreMode::OwnerLost.as_str(),
+            ]))
+            .into_tuple()
+            .all(conn)
+            .await?;
+        if !store_modes.is_empty() {
+            let manifests: HashMap<(String, String), u64> = sql_store_manifest::Entity::find()
+                .select_only()
+                .column(sql_store_manifest::Column::Space)
+                .column(sql_store_manifest::Column::DbId)
+                .column(sql_store_manifest::Column::FrontierBytes)
+                .into_tuple::<(String, String, i64)>()
+                .all(conn)
+                .await?
+                .into_iter()
+                .map(|(space, db_id, bytes)| ((space, db_id), bytes.max(0) as u64))
+                .collect();
+            for (space, db_id) in store_modes {
+                if let Some(&bytes) = manifests.get(&(space.clone(), db_id.clone())) {
+                    fresh
+                        .entry(space)
+                        .or_default()
+                        .insert(("sql".to_string(), db_id), bytes);
+                }
+            }
+        }
+
         *self.0.write().await = fresh; // overwrite the map wholesale with DB truth
         Ok(())
     }
@@ -63,6 +105,11 @@ impl SqlSizes {
             .entry(space.to_string())
             .or_default()
             .insert((service.to_string(), name.to_string()), size_bytes);
+    }
+
+    /// Remove all entries for a purged space (`design §8b`).
+    pub async fn remove_space(&self, space: &str) {
+        self.0.write().await.remove(space);
     }
 
     /// Sum of all SQL/DuckDB artifact bytes for a space (0 if none).

@@ -401,6 +401,8 @@ pub enum SqlBusyStage {
     Hydration,
     /// Loading or saving the durable database artifact.
     ArtifactTransfer,
+    /// Waiting for unpublished store-master backlog to drain within bounds.
+    StoreBacklog,
 }
 
 impl SqlBusyStage {
@@ -409,6 +411,7 @@ impl SqlBusyStage {
             SqlBusyStage::LockWait => "lock_wait",
             SqlBusyStage::Hydration => "hydration",
             SqlBusyStage::ArtifactTransfer => "artifact_transfer",
+            SqlBusyStage::StoreBacklog => "store_backlog",
         }
     }
 }

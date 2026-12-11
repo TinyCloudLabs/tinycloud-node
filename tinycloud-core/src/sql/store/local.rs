@@ -35,20 +35,24 @@
 //! database after its owner is lost stays a manual operator action behind an
 //! expired lease and a logged loss (P4.2c); nothing in this slice takes over.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter};
+use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
 use sha2::{Digest, Sha256};
 
 use super::key::DbRef;
-use super::mode::{read_mode, ModeError, StoreMode};
+use super::mode::{
+    acquire_or_renew_lease, read_mode, LeaseGrant, ModeError, ModeRow, StoreMode,
+    DEFAULT_LEASE_SAFETY_MARGIN, DEFAULT_LEASE_TTL,
+};
 use super::shadow::DbKey;
 use crate::database_artifacts::WalMark;
+use crate::db_pool::RecoveringConnection;
 use crate::models::sql_store_mode as mode_row;
 use crate::sql::storage::{open_store_master_connection, StorageMode};
 use crate::sql::types::SqlError;
@@ -61,6 +65,14 @@ pub const WINDOW_BYTES: u64 = 8 * 1024 * 1024;
 
 /// ... or by this long, whichever comes first.
 pub const WINDOW: Duration = Duration::from_secs(60);
+
+/// Store-master write admission ceiling for un-uploaded local age (`design §5.4`:
+/// 2 windows = 120 s).
+pub const DEFAULT_MAX_BACKLOG_AGE: Duration = Duration::from_secs(120);
+
+/// Store-master write admission ceiling for un-uploaded local bytes (`design §5.4`:
+/// 2 x 8 MiB window = 16 MiB).
+pub const DEFAULT_MAX_BACKLOG_BYTES: u64 = 2 * WINDOW_BYTES;
 
 /// A write is refused (retryable, nothing applied) once the WAL holds this
 /// many bytes. The uploader rotates at [`WINDOW_BYTES`]; reaching this means
@@ -434,6 +446,22 @@ pub struct LocalState {
     pub main_bytes: u64,
 }
 
+/// Mode-driven request routing decision (`design §4`, `§6`, `§7`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModeAccess {
+    PgMaster,
+    /// Cutover in progress: writes refused 503; reads still served from Postgres/local cache.
+    CuttingOver,
+    /// Copy-back in progress: writes refused 503; reads/exports served only from the store-master working copy.
+    CopyingBack,
+    StoreMaster {
+        epoch: i64,
+        lease_valid_for_write: bool,
+        lease_deadline: Option<Instant>,
+    },
+    Fenced,
+}
+
 /// Which database mode a request is served under. The one place the mode is
 /// consulted: `None` gate (the default) means every database is served
 /// exactly as before.
@@ -446,19 +474,77 @@ pub trait StoreMasterGate: Send + Sync {
     /// Every database whose mode row says `store_master`, for the uploader's
     /// startup and periodic recovery scan.
     async fn store_master_databases(&self) -> Result<Vec<DbKey>, ModeError>;
+
+    /// Full mode access decision (pg-master, cutting-over, copying-back,
+    /// store-master with lease deadline, or permanently fenced).
+    async fn mode_access(&self, db: &DbRef<'_>) -> Result<ModeAccess, ModeError> {
+        if self.is_store_master(db).await? {
+            Ok(ModeAccess::StoreMaster {
+                epoch: 1,
+                lease_valid_for_write: true,
+                lease_deadline: None,
+            })
+        } else {
+            Ok(ModeAccess::PgMaster)
+        }
+    }
+
+    /// Epoch owned by this node when serving `db` in `store_master`, sourced
+    /// exclusively from the mode row / lease, never from the manifest (`design §7`).
+    async fn store_master_epoch(&self, _db: &DbRef<'_>) -> Result<Option<i64>, ModeError> {
+        Ok(None)
+    }
+
+    /// Local node identity owning store-master leases/working copies when known.
+    fn owner_node(&self) -> Option<&str> {
+        None
+    }
+
+    /// Whether reads/shadow scans should treat Postgres as the source (`PgMaster` or `CuttingOver`).
+    async fn is_pg_master_source(&self, db: &DbRef<'_>) -> Result<bool, ModeError> {
+        Ok(matches!(
+            self.mode_access(db).await?,
+            ModeAccess::PgMaster | ModeAccess::CuttingOver
+        ))
+    }
+
+    /// Permanently fence `db` on this node after observing a higher epoch on
+    /// the mode row or manifest (`design §7`).
+    fn fence_epoch(&self, _db: &DbRef<'_>, _observed_higher_epoch: i64) {}
+
+    /// Invalidate any cached mode or lease state for `db`.
+    fn invalidate(&self, _db: &DbRef<'_>) {}
+
+    /// Invalidate all cached mode/lease/fence state belonging to `space` (e.g. on space purge).
+    fn invalidate_space(&self, _space: &str) {}
+
+    /// Whether this gate enforces store-master write leases on unreadable
+    /// control-DB fallbacks (`LeasedModeGate` = `true`).
+    fn enforces_leases(&self) -> bool {
+        false
+    }
 }
 
 /// [`StoreMasterGate`] over the control database's `sql_store_mode`.
 ///
-/// The row is read on every call: the cache with an invalidation spec is
-/// P4.2c's. Not wired into the node runtime in P4.2a.
+/// Reads the row on every call without a lease check; use [`LeasedModeGate`]
+/// when enforcing lease expiry, owner matching, and epoch fencing.
 pub struct ControlModeGate {
-    control: DatabaseConnection,
+    control: RecoveringConnection,
+    owner_node: Option<String>,
 }
 
 impl ControlModeGate {
-    pub fn new(control: DatabaseConnection) -> Self {
-        Self { control }
+    pub fn new(control: impl Into<RecoveringConnection>) -> Self {
+        Self {
+            control: control.into(),
+            owner_node: None,
+        }
+    }
+
+    pub fn with_owner_node(mut self, owner_node: impl Into<String>) -> Self {
+        self.owner_node = Some(owner_node.into());
+        self
     }
 }
 
@@ -471,12 +557,484 @@ impl StoreMasterGate for ControlModeGate {
     }
 
     async fn store_master_databases(&self) -> Result<Vec<DbKey>, ModeError> {
-        let rows = mode_row::Entity::find()
-            .filter(mode_row::Column::Mode.eq(StoreMode::StoreMaster.as_str()))
+        let mut query = mode_row::Entity::find()
+            .filter(mode_row::Column::Mode.eq(StoreMode::StoreMaster.as_str()));
+        if let Some(owner) = &self.owner_node {
+            query = query.filter(mode_row::Column::OwnerNode.eq(owner.clone()));
+        }
+        let rows = query
             .all(&self.control)
             .await
             .map_err(|error| ModeError::Db(error.to_string()))?;
         Ok(rows.into_iter().map(|r| (r.space, r.db_id)).collect())
+    }
+
+    async fn mode_access(&self, db: &DbRef<'_>) -> Result<ModeAccess, ModeError> {
+        match read_mode(&self.control, db).await? {
+            None => Ok(ModeAccess::PgMaster),
+            Some(row) => match row.mode {
+                StoreMode::PgMaster | StoreMode::Shadow => Ok(ModeAccess::PgMaster),
+                StoreMode::CuttingOver => Ok(ModeAccess::CuttingOver),
+                StoreMode::CopyingBack => {
+                    if let Some(expected) = &self.owner_node {
+                        if row.owner_node.as_deref() != Some(expected.as_str()) {
+                            return Ok(ModeAccess::Fenced);
+                        }
+                    }
+                    Ok(ModeAccess::CopyingBack)
+                }
+                StoreMode::OwnerLost => Ok(ModeAccess::Fenced),
+                StoreMode::StoreMaster => {
+                    if let Some(expected) = &self.owner_node {
+                        if row.owner_node.as_deref() != Some(expected.as_str()) {
+                            return Ok(ModeAccess::Fenced);
+                        }
+                    }
+                    Ok(ModeAccess::StoreMaster {
+                        epoch: row.epoch,
+                        lease_valid_for_write: true,
+                        lease_deadline: None,
+                    })
+                }
+            },
+        }
+    }
+
+    async fn store_master_epoch(&self, db: &DbRef<'_>) -> Result<Option<i64>, ModeError> {
+        Ok(read_mode(&self.control, db)
+            .await?
+            .filter(|row| {
+                row.mode == StoreMode::StoreMaster
+                    && self
+                        .owner_node
+                        .as_deref()
+                        .is_none_or(|expected| row.owner_node.as_deref() == Some(expected))
+            })
+            .map(|row| row.epoch))
+    }
+
+    fn owner_node(&self) -> Option<&str> {
+        self.owner_node.as_deref()
+    }
+}
+
+#[derive(Clone)]
+struct CachedMode {
+    row: ModeRow,
+    lease: Option<LeaseGrant>,
+    _checked_at: Instant,
+}
+
+/// Lease-enforcing [`StoreMasterGate`] with monotonic lease caching and
+/// sticky higher-epoch fencing (`design §7`).
+pub struct LeasedModeGate {
+    conn: RecoveringConnection,
+    node_id: String,
+    ttl: Duration,
+    safety_margin: Duration,
+    cache: Mutex<HashMap<DbKey, CachedMode>>,
+    fenced_epochs: Mutex<HashMap<DbKey, i64>>,
+}
+
+impl LeasedModeGate {
+    pub fn new(conn: impl Into<RecoveringConnection>, node_id: impl Into<String>) -> Self {
+        Self {
+            conn: conn.into(),
+            node_id: node_id.into(),
+            ttl: DEFAULT_LEASE_TTL,
+            safety_margin: DEFAULT_LEASE_SAFETY_MARGIN,
+            cache: Mutex::new(HashMap::new()),
+            fenced_epochs: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub fn with_lease_bounds(mut self, ttl: Duration, safety_margin: Duration) -> Self {
+        self.ttl = ttl;
+        self.safety_margin = safety_margin;
+        self
+    }
+
+    fn key(db: &DbRef<'_>) -> DbKey {
+        (db.space.to_owned(), db.db_id.to_owned())
+    }
+
+    /// Install a freshly acquired lease grant (for cutover, reclaim, or tests)
+    /// and clear any fence at a strictly lower epoch.
+    pub fn record_lease_grant(&self, key: DbKey, grant: LeaseGrant) {
+        let mut fenced = self
+            .fenced_epochs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if fenced.get(&key).is_some_and(|fe| *fe < grant.epoch) {
+            fenced.remove(&key);
+        }
+        if fenced.get(&key).is_some_and(|fe| *fe >= grant.epoch) {
+            return;
+        }
+        drop(fenced);
+
+        let epoch = grant.epoch;
+        let holder = grant.holder.clone();
+        let expires_at = grant.expires_at.clone();
+        let mut cache = self
+            .cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        cache.insert(
+            key,
+            CachedMode {
+                row: ModeRow {
+                    mode: StoreMode::StoreMaster,
+                    epoch,
+                    owner_node: Some(holder.clone()),
+                    lease_holder: Some(holder),
+                    lease_expires_at: Some(expires_at),
+                    mode_changed_at: String::new(),
+                    cutover_revision: None,
+                    owner_lost_evidence: None,
+                },
+                lease: Some(grant),
+                _checked_at: Instant::now(),
+            },
+        );
+    }
+
+    pub fn is_fenced(&self, key: &DbKey) -> bool {
+        self.fenced_epochs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains_key(key)
+    }
+
+    /// Renew the lease for `db` at `expected_epoch`. On `Stale`, invalidates
+    /// cached state and fences if the control row moved to a higher epoch or
+    /// another owner (`design §7`). On transient control-DB errors, preserves a
+    /// cached lease only while its monotonic `safe_until` has not elapsed.
+    pub async fn renew_lease(
+        &self,
+        db: &DbRef<'_>,
+        expected_epoch: i64,
+    ) -> Result<LeaseGrant, ModeError> {
+        let key = Self::key(db);
+        match acquire_or_renew_lease(
+            &self.conn,
+            db,
+            &self.node_id,
+            expected_epoch,
+            self.ttl,
+            self.safety_margin,
+        )
+        .await
+        {
+            Ok(grant) => {
+                self.record_lease_grant(key, grant.clone());
+                Ok(grant)
+            }
+            Err(ModeError::Stale) => {
+                self.invalidate(db);
+                if let Ok(Some(row)) = read_mode(&self.conn, db).await {
+                    if row.epoch > expected_epoch
+                        || (row.mode == StoreMode::StoreMaster
+                            && row.owner_node.as_deref() != Some(self.node_id.as_str()))
+                    {
+                        self.fence_epoch(db, row.epoch.max(expected_epoch + 1));
+                    }
+                } else {
+                    self.fence_epoch(db, expected_epoch + 1);
+                }
+                Err(ModeError::Stale)
+            }
+            Err(other) => {
+                let still_valid = self
+                    .cache
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .get(&key)
+                    .and_then(|c| c.lease.as_ref())
+                    .is_some_and(|g| g.epoch == expected_epoch && g.is_valid_at(Instant::now()));
+                if !still_valid {
+                    self.invalidate(db);
+                }
+                Err(other)
+            }
+        }
+    }
+
+    /// Renew all owned `store_master` leases known from the local cache and,
+    /// when `include_control_scan` is set, the control database's
+    /// `sql_store_mode` rows. Returns keys whose lease was lost (`Stale`) or
+    /// failed past its monotonic safety margin so the caller can close open
+    /// actors (`design §7`).
+    pub async fn renew_owned_leases(&self, include_control_scan: bool) -> Vec<DbKey> {
+        let mut targets: HashMap<DbKey, i64> = HashMap::new();
+        {
+            let fenced = self
+                .fenced_epochs
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let cache = self
+                .cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for (key, cached) in cache.iter() {
+                if cached.row.mode == StoreMode::StoreMaster
+                    && cached.row.owner_node.as_deref() == Some(self.node_id.as_str())
+                    && !fenced.get(key).is_some_and(|fe| *fe >= cached.row.epoch)
+                {
+                    targets.insert(key.clone(), cached.row.epoch);
+                }
+            }
+        }
+        if include_control_scan {
+            if let Ok(rows) = mode_row::Entity::find()
+                .filter(mode_row::Column::Mode.eq(StoreMode::StoreMaster.as_str()))
+                .filter(mode_row::Column::OwnerNode.eq(self.node_id.clone()))
+                .all(&self.conn)
+                .await
+            {
+                let fenced = self
+                    .fenced_epochs
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                for row in rows {
+                    let key = (row.space, row.db_id);
+                    if !fenced.get(&key).is_some_and(|fe| *fe >= row.epoch) {
+                        targets.entry(key).or_insert(row.epoch);
+                    }
+                }
+            }
+        }
+
+        let mut lost = Vec::new();
+        for (key, epoch) in targets {
+            let db = DbRef {
+                space: &key.0,
+                db_id: &key.1,
+            };
+            match self.renew_lease(&db, epoch).await {
+                Ok(_) => {}
+                Err(ModeError::Stale) => lost.push(key),
+                Err(_) => {
+                    let valid = self
+                        .cache
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .get(&key)
+                        .and_then(|c| c.lease.as_ref())
+                        .is_some_and(|g| g.epoch == epoch && g.is_valid_at(Instant::now()));
+                    if !valid {
+                        self.invalidate(&db);
+                        lost.push(key);
+                    }
+                }
+            }
+        }
+        lost
+    }
+}
+
+/// Spawn the periodic store-master lease heartbeat renewal task (`design §7`).
+///
+/// Renews owned leases every `interval` (`DEFAULT_LEASE_RENEW_INTERVAL` = 10 s),
+/// invokes `on_lost(key)` whenever renewal returns `Stale` or fails past its
+/// safety margin so open actors are closed cleanly, and stops when `shutdown` fires.
+pub fn spawn_lease_heartbeat<F, Fut>(
+    gate: Arc<LeasedModeGate>,
+    interval: Duration,
+    include_control_scan: bool,
+    mut on_lost: F,
+    mut shutdown: tokio::sync::oneshot::Receiver<()>,
+) -> tokio::task::JoinHandle<()>
+where
+    F: FnMut(DbKey) -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = ()> + Send,
+{
+    tokio::spawn(async move {
+        let start = tokio::time::Instant::now() + interval;
+        let mut ticker = tokio::time::interval_at(start, interval);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                _ = &mut shutdown => break,
+                _ = ticker.tick() => {
+                    let lost = gate.renew_owned_leases(include_control_scan).await;
+                    for key in lost {
+                        on_lost(key).await;
+                    }
+                }
+            }
+        }
+    })
+}
+
+#[async_trait]
+impl StoreMasterGate for LeasedModeGate {
+    async fn is_store_master(&self, db: &DbRef<'_>) -> Result<bool, ModeError> {
+        Ok(matches!(
+            self.mode_access(db).await?,
+            ModeAccess::StoreMaster { .. }
+        ))
+    }
+
+    async fn store_master_databases(&self) -> Result<Vec<DbKey>, ModeError> {
+        let rows = mode_row::Entity::find()
+            .filter(mode_row::Column::Mode.eq(StoreMode::StoreMaster.as_str()))
+            .filter(mode_row::Column::OwnerNode.eq(self.node_id.clone()))
+            .all(&self.conn)
+            .await
+            .map_err(|error| ModeError::Db(error.to_string()))?;
+        let fenced = self
+            .fenced_epochs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Ok(rows
+            .into_iter()
+            .filter(|r| {
+                !fenced
+                    .get(&(r.space.clone(), r.db_id.clone()))
+                    .is_some_and(|fe| *fe >= r.epoch)
+            })
+            .map(|r| (r.space, r.db_id))
+            .collect())
+    }
+
+    async fn mode_access(&self, db: &DbRef<'_>) -> Result<ModeAccess, ModeError> {
+        let key = Self::key(db);
+        let now = Instant::now();
+        let fenced_epoch = self
+            .fenced_epochs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&key)
+            .copied();
+
+        if let Some(cached) = self
+            .cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&key)
+            .cloned()
+        {
+            if fenced_epoch.is_some_and(|fe| fe >= cached.row.epoch) {
+                return Ok(ModeAccess::Fenced);
+            }
+            if cached.row.mode == StoreMode::StoreMaster
+                && cached.row.owner_node.as_deref() == Some(self.node_id.as_str())
+            {
+                if let Some(grant) = &cached.lease {
+                    if grant.epoch == cached.row.epoch && grant.is_valid_at(now) {
+                        return Ok(ModeAccess::StoreMaster {
+                            epoch: cached.row.epoch,
+                            lease_valid_for_write: true,
+                            lease_deadline: Some(grant.safe_until),
+                        });
+                    }
+                }
+            }
+        }
+
+        let Some(row) = read_mode(&self.conn, db).await? else {
+            return Ok(ModeAccess::PgMaster);
+        };
+        if fenced_epoch.is_some_and(|fe| fe >= row.epoch) {
+            return Ok(ModeAccess::Fenced);
+        }
+
+        match row.mode {
+            StoreMode::PgMaster | StoreMode::Shadow => Ok(ModeAccess::PgMaster),
+            StoreMode::CuttingOver => Ok(ModeAccess::CuttingOver),
+            StoreMode::CopyingBack => {
+                if row.owner_node.as_deref() != Some(self.node_id.as_str()) {
+                    self.fence_epoch(db, row.epoch);
+                    Ok(ModeAccess::Fenced)
+                } else {
+                    Ok(ModeAccess::CopyingBack)
+                }
+            }
+            StoreMode::OwnerLost => Ok(ModeAccess::Fenced),
+            StoreMode::StoreMaster => {
+                if row.owner_node.as_deref() != Some(self.node_id.as_str()) {
+                    self.fence_epoch(db, row.epoch);
+                    return Ok(ModeAccess::Fenced);
+                }
+                let mut cache = self
+                    .cache
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let grant = cache
+                    .get(&key)
+                    .and_then(|c| c.lease.as_ref())
+                    .filter(|g| g.epoch == row.epoch && g.holder == self.node_id)
+                    .cloned();
+                let lease_valid_for_write = grant.as_ref().is_some_and(|g| g.is_valid_at(now));
+                let lease_deadline = grant.as_ref().map(|g| g.safe_until);
+                let epoch = row.epoch;
+                cache.insert(
+                    key,
+                    CachedMode {
+                        row,
+                        lease: grant,
+                        _checked_at: now,
+                    },
+                );
+                Ok(ModeAccess::StoreMaster {
+                    epoch,
+                    lease_valid_for_write,
+                    lease_deadline,
+                })
+            }
+        }
+    }
+
+    async fn store_master_epoch(&self, db: &DbRef<'_>) -> Result<Option<i64>, ModeError> {
+        match self.mode_access(db).await? {
+            ModeAccess::StoreMaster { epoch, .. } => Ok(Some(epoch)),
+            _ => Ok(None),
+        }
+    }
+
+    fn fence_epoch(&self, db: &DbRef<'_>, observed_higher_epoch: i64) {
+        let key = Self::key(db);
+        let mut fenced = self
+            .fenced_epochs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        fenced
+            .entry(key.clone())
+            .and_modify(|e| *e = (*e).max(observed_higher_epoch))
+            .or_insert(observed_higher_epoch);
+        drop(fenced);
+        self.cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&key);
+    }
+
+    fn invalidate(&self, db: &DbRef<'_>) {
+        let key = Self::key(db);
+        self.cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&key);
+    }
+
+    fn owner_node(&self) -> Option<&str> {
+        Some(&self.node_id)
+    }
+
+    fn invalidate_space(&self, space: &str) {
+        self.cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|key, _| key.0 != space);
+        self.fenced_epochs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|key, _| key.0 != space);
+    }
+
+    fn enforces_leases(&self) -> bool {
+        true
     }
 }
 
@@ -509,11 +1067,23 @@ struct Published {
     wal_end_bytes: u64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PendingCommit {
+    seq: u64,
+    cid: String,
+    wal_bytes: u64,
+    main_bytes: u64,
+    at: Instant,
+}
+
 #[derive(Default)]
 struct Entry {
     cid: Option<(FileId, String)>,
     marks: Vec<WalMark>,
     published: Option<Published>,
+    pending_commits: VecDeque<PendingCommit>,
+    oldest_unpublished_at: Option<Instant>,
+    unpublished_bytes: u64,
 }
 
 /// Per-database memory of the local working copies: the checkpoint hash by
@@ -605,6 +1175,18 @@ impl LocalFiles {
         })
     }
 
+    fn ahead_bytes_for(
+        published: Option<&Published>,
+        cid: &str,
+        wal_bytes: u64,
+        main_bytes: u64,
+    ) -> u64 {
+        match published {
+            Some(p) if p.cid == cid => wal_bytes.saturating_sub(p.wal_end_bytes),
+            _ => main_bytes.saturating_add(wal_bytes),
+        }
+    }
+
     /// A publish landed: its snapshot hash and the WAL bytes it carried.
     /// Databases this registry has never read are ignored, so a Postgres
     /// database's publish leaves no entry behind.
@@ -623,11 +1205,120 @@ impl LocalFiles {
             .marks
             .iter()
             .find(|m| m.revision == revision && m.checkpoint_content_hash == cid)
-            .map_or(0, |m| m.wal_end_bytes);
+            .map(|m| m.wal_end_bytes)
+            .or_else(|| {
+                entry
+                    .pending_commits
+                    .iter()
+                    .find(|c| c.seq == seq && c.cid == cid)
+                    .map(|c| c.wal_bytes)
+            })
+            .unwrap_or(0);
         entry.published = Some(Published {
             cid: cid.to_owned(),
             wal_end_bytes,
         });
+        while entry.pending_commits.front().is_some_and(|c| c.seq <= seq) {
+            entry.pending_commits.pop_front();
+        }
+        if let Some(last) = entry.pending_commits.back() {
+            entry.unpublished_bytes = Self::ahead_bytes_for(
+                entry.published.as_ref(),
+                &last.cid,
+                last.wal_bytes,
+                last.main_bytes,
+            );
+            entry.oldest_unpublished_at = entry.pending_commits.front().map(|c| c.at);
+        } else {
+            let latest_mark_wal_end = entry
+                .marks
+                .iter()
+                .filter(|m| m.checkpoint_content_hash == cid && m.revision > revision)
+                .map(|m| m.wal_end_bytes)
+                .max()
+                .unwrap_or(wal_end_bytes);
+            let remaining = latest_mark_wal_end.saturating_sub(wal_end_bytes);
+            entry.unpublished_bytes = remaining;
+            if remaining == 0 {
+                entry.oldest_unpublished_at = None;
+            }
+        }
+    }
+
+    /// Record a committed local write `(seq, cid, wal_bytes, main_bytes)` at `now`,
+    /// returning the current `ahead_bytes` and advancing the unpublished queue
+    /// cleanly when partial publishes land (`design §5.4`).
+    pub fn record_local_commit(
+        &self,
+        key: &DbKey,
+        seq: u64,
+        cid: &str,
+        wal_bytes: u64,
+        main_bytes: u64,
+        now: Instant,
+    ) -> u64 {
+        self.with(key, |e| {
+            let ahead = Self::ahead_bytes_for(e.published.as_ref(), cid, wal_bytes, main_bytes);
+            if ahead > 0 {
+                if let Some(last) = e.pending_commits.back_mut().filter(|c| c.seq == seq) {
+                    last.cid = cid.to_owned();
+                    last.wal_bytes = wal_bytes;
+                    last.main_bytes = main_bytes;
+                } else {
+                    e.pending_commits.push_back(PendingCommit {
+                        seq,
+                        cid: cid.to_owned(),
+                        wal_bytes,
+                        main_bytes,
+                        at: now,
+                    });
+                }
+            } else {
+                e.pending_commits.clear();
+            }
+            e.unpublished_bytes = ahead;
+            e.oldest_unpublished_at = e.pending_commits.front().map(|c| c.at);
+            ahead
+        })
+    }
+
+    /// Record local un-uploaded backlog bytes for `key` (`design §5.4`),
+    /// preserving the oldest unpublished commit timestamp while bytes remain.
+    pub fn record_local_backlog(&self, key: &DbKey, unpublished_bytes: u64, now: Instant) {
+        self.with(key, |e| {
+            e.unpublished_bytes = unpublished_bytes;
+            if unpublished_bytes == 0 {
+                e.pending_commits.clear();
+                e.oldest_unpublished_at = None;
+            } else {
+                e.oldest_unpublished_at.get_or_insert(now);
+            }
+        });
+    }
+
+    /// Whether either the per-database un-uploaded byte limit or age limit has
+    /// been reached (`design §5.4`), checked before starting a write.
+    pub fn backlog_exceeded(
+        &self,
+        key: &DbKey,
+        now: Instant,
+        max_age: Duration,
+        max_bytes: u64,
+    ) -> bool {
+        let entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(entry) = entries.get(key) else {
+            return false;
+        };
+        if max_bytes > 0 && entry.unpublished_bytes >= max_bytes {
+            return true;
+        }
+        max_age > Duration::ZERO
+            && entry
+                .oldest_unpublished_at
+                .is_some_and(|oldest| now.saturating_duration_since(oldest) >= max_age)
     }
 
     /// Bytes the store is behind by, as far as this process knows: the WAL
@@ -635,9 +1326,8 @@ impl LocalFiles {
     /// checkpoint plus WAL when the checkpoint changed or nothing has been
     /// published since the process started.
     pub fn ahead_bytes(&self, key: &DbKey, cid: &str, wal_bytes: u64, main_bytes: u64) -> u64 {
-        self.with(key, |e| match &e.published {
-            Some(p) if p.cid == cid => wal_bytes.saturating_sub(p.wal_end_bytes),
-            _ => main_bytes.saturating_add(wal_bytes),
+        self.with(key, |e| {
+            Self::ahead_bytes_for(e.published.as_ref(), cid, wal_bytes, main_bytes)
         })
     }
 }

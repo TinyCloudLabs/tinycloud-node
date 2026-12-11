@@ -291,6 +291,9 @@ impl SeaOrmDatabaseArtifactRepository {
         .await;
         self.reap_owner_best_effort(&owner).await;
         let current = self.load_meta(service, space, name).await?;
+        if self.is_artifact_frozen(service, space, name).await? {
+            return Err(DatabaseArtifactError::Frozen);
+        }
         expected.check(
             current
                 .as_ref()
@@ -530,6 +533,7 @@ UPDATE database_artifact SET delta_part_id=$4,revision=$5,delta_content_hash=$6,
  delta_payload=NULL,layout_generation=layout_generation+1
 WHERE service=$1 AND space=$2 AND name=$3 AND revision=$9 AND checkpoint_content_hash=$10
  AND checkpoint_part_id IS NOT NULL AND storage_mode='checkpoint-parts-v1'
+ AND NOT frozen
  AND EXISTS(SELECT 1 FROM ready)"#
         } else if let Some(previous) = current {
             values.extend([
@@ -546,6 +550,7 @@ UPDATE database_artifact SET checkpoint_part_id=$4,delta_part_id=NULL,
  delta_content_hash=NULL,delta_size_bytes=0,storage_mode='checkpoint-parts-v1',
  layout_generation=layout_generation+1,updated_at=$8
 WHERE service=$1 AND space=$2 AND name=$3 AND revision=$9 AND checkpoint_content_hash=$10
+ AND NOT frozen
  AND EXISTS(SELECT 1 FROM ready)"#
         } else {
             r#"WITH owner_lock AS MATERIALIZED (SELECT owner FROM artifact_account
@@ -560,6 +565,9 @@ FROM ready ON CONFLICT DO NOTHING"#
         };
         let scope = self.marked_write_scope(space).await?;
         if scope.execute(statement(sql, values)).await?.rows_affected() != 1 {
+            if Self::is_artifact_frozen_on(&scope, service, space, name).await? {
+                return Err(DatabaseArtifactError::Frozen);
+            }
             return Err(DatabaseArtifactError::StaleLineage);
         }
         // Either publish replaces the stored WAL, so the old WAL's marks go. A checkpoint
