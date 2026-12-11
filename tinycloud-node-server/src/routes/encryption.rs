@@ -871,7 +871,8 @@ pub(crate) fn map_service_err(err: EncryptionServiceError) -> (Status, String) {
         | EncryptionServiceError::Signing(_)
         | EncryptionServiceError::CorruptKeyRow
         | EncryptionServiceError::StrayAppKeyRows(_)
-        | EncryptionServiceError::StraySecretKeyRows(_) => {
+        | EncryptionServiceError::StraySecretKeyRows(_)
+        | EncryptionServiceError::StrayBiometricsKeyRows(_) => {
             super::note_error_code(ErrorCode::Encryption);
             Status::InternalServerError
         }

@@ -284,7 +284,11 @@ async fn key_action(
 }
 
 /// Public GET of a key, no `Authorization` header.
-async fn public_get(fixture: &KvSyncFixture, network: &str, key_path: &str) -> (Status, String) {
+pub(super) async fn public_get(
+    fixture: &KvSyncFixture,
+    network: &str,
+    key_path: &str,
+) -> (Status, String) {
     get(&fixture.client, &key_url(network, key_path), None).await
 }
 
@@ -1597,6 +1601,23 @@ pub(super) async fn invoke_named(
     invoke(fixture, &auth, &body).await
 }
 
+/// Owner-authorized root-key decrypt over `/invoke`.
+pub(super) async fn invoke_root(
+    fixture: &KvSyncFixture,
+    network: &str,
+    case: &DecryptCase,
+) -> (Status, String) {
+    let (body, facts) = decrypt_request(fixture, network, case, None);
+    let auth = invocation(
+        fixture,
+        &fixture.node_did,
+        &[(network, DECRYPT_ACTION)],
+        vec![facts],
+    )
+    .expect("root decrypt invocation");
+    invoke(fixture, &auth, &body).await
+}
+
 /// Device invocation under `proof` decrypting `key_path` over `/invoke`.
 async fn device_decrypt(
     fixture: &KvSyncFixture,
@@ -1629,7 +1650,11 @@ pub(super) async fn created_key(fixture: &KvSyncFixture, network: &str, key_path
 }
 
 /// Public key of an existing key from the authenticated describe GET.
-async fn described_public_key(fixture: &KvSyncFixture, network: &str, key_path: &str) -> Vec<u8> {
+pub(super) async fn described_public_key(
+    fixture: &KvSyncFixture,
+    network: &str,
+    key_path: &str,
+) -> Vec<u8> {
     let auth = describe_auth(fixture, network, key_path, KEY_CREATE_ACTION).expect("describe auth");
     let (status, text) = describe_get(fixture, network, key_path, &auth).await;
     assert_eq!(status, Status::Ok, "{text}");
@@ -1643,7 +1668,7 @@ async fn described_public_key(fixture: &KvSyncFixture, network: &str, key_path: 
 }
 
 /// Root network public key from the encryption service.
-async fn root_public_key(fixture: &KvSyncFixture, network: &str) -> Vec<u8> {
+pub(super) async fn root_public_key(fixture: &KvSyncFixture, network: &str) -> Vec<u8> {
     let service = fixture
         .client
         .rocket()
@@ -2499,7 +2524,7 @@ async fn get_full(fixture: &KvSyncFixture, uri: &str) -> (Status, Vec<(String, S
 }
 
 /// Decrypt of `case` for `key_path` at `version`, authorized by the owner.
-async fn invoke_named_at_version(
+pub(super) async fn invoke_named_at_version(
     fixture: &KvSyncFixture,
     network: &str,
     key_path: &str,
