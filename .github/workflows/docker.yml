@@ -120,15 +120,13 @@ env:
   REGISTRY: ghcr.io
   IMAGE_NAME: tinycloudlabs/tinycloud-node
   # Production dstack OS the tinycloud-node CVM must run. Phala moves a CVM forward only: once on dstack 0.6.x it
-  # can't return to 0.5.x, so never pin an older image here. TC-962: dstack 0.6 has no separate dev image, so the
-  # node moves from dstack-dev-0.5.15 to this production image. Hash from dstack's mkosi-os-v0.6.6 release notes.
+  # can't return to 0.5.x, so never pin an older image here. Hash from dstack's mkosi-os-v0.6.6 release notes.
   PHALA_OS_IMAGE: dstack-0.6.6
   PHALA_OS_IMAGE_HASH: 5aa762ee7cddc62174c13e1081d56f7ab2a9aebc513973a1d63b3775fda250ec
   # TC-962: the one image a deploy dispatched with switch_os_image may move the CVM from, onto PHALA_OS_IMAGE.
-  # This is the dev image the node runs today (scripts/ci/phala-dev-os-allowlist.txt). Remove both lines, and that
-  # allowlist entry, once the node runs dstack-0.6.6.
-  PHALA_OS_SWITCH_FROM: dstack-dev-0.5.15
-  PHALA_OS_SWITCH_FROM_HASH: 432b8a1e82ec8a90b3d30bb201e5d20a8bc5c05b69f1d8ba13687232dda5aebd
+  # tinycloud-node already runs production dstack-0.5.15 (`is_dev: false`). Remove both lines once it runs 0.6.6.
+  PHALA_OS_SWITCH_FROM: dstack-0.5.15
+  PHALA_OS_SWITCH_FROM_HASH: 4597735f1a38ad8ec9f781356b88737fc052062deb7c9aaa4be89bf1b35643ca
   # scripts/ci/phala-prelaunch.sh is Phala's official pre-launch script v0.0.22, byte for byte, from
   # Dstack-TEE/dstack-examples phala-cloud-prelaunch-script/prelaunch.sh. It is safe on dstack 0.6 (strict mode,
   # read-only root filesystem) and on 0.5. CI refuses any other content.
@@ -699,22 +697,23 @@ jobs:
             echo "::error::Cannot read the OS image of tinycloud-node from Phala"
             exit 1
           fi
-          bash scripts/ci/phala-os-guard.sh <<<"${cvm}"
           if [ "${SWITCH_OS_IMAGE}" != "true" ]; then
+            bash scripts/ci/phala-os-guard.sh <<<"${cvm}"
             exit 0
           fi
           if [ "${ROLLBACK_PRE_N0}" = "true" ] || [ "${ROLLBACK_RELEASE}" = "true" ]; then
             echo "::error::switch_os_image cannot be combined with a rollback; deploy forward first."
             exit 1
           fi
-          on() { jq -e --arg name "$1" --arg hash "$2" '.os.name == $name and .os.os_image_hash == $hash' >/dev/null <<<"${cvm}"; }
+          on() { jq -e --arg name "$1" --arg hash "$2" '.os.is_dev == false and .os.name == $name and .os.os_image_hash == $hash' >/dev/null <<<"${cvm}"; }
           if on "${PHALA_OS_IMAGE}" "${PHALA_OS_IMAGE_HASH}"; then
+            bash scripts/ci/phala-os-guard.sh <<<"${cvm}"
             echo "::notice::tinycloud-node already runs ${PHALA_OS_IMAGE}; there is no OS image to move."
           elif [ -n "${PHALA_OS_SWITCH_FROM:-}" ] && on "${PHALA_OS_SWITCH_FROM}" "${PHALA_OS_SWITCH_FROM_HASH}"; then
             echo "switch=true" >> "$GITHUB_OUTPUT"
             echo "tinycloud-node will move from ${PHALA_OS_SWITCH_FROM} to ${PHALA_OS_IMAGE} after the deploy."
           else
-            echo "::error::switch_os_image needs the CVM on ${PHALA_OS_SWITCH_FROM:-<unset>} or ${PHALA_OS_IMAGE}. Found: $(jq -c .os <<<"${cvm}")"
+            echo "::error::switch_os_image needs a production CVM on ${PHALA_OS_SWITCH_FROM:-<unset>} or ${PHALA_OS_IMAGE}. Found: $(jq -c .os <<<"${cvm}")"
             exit 1
           fi
 

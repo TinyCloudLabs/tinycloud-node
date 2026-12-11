@@ -104,8 +104,7 @@ A new script changes the app's compose hash; the deploy records the new hash.
 
 ### Moving the node to dstack 0.6.6 (TC-962)
 
-The node runs `dstack-dev-0.5.15` until this one-time move. dstack 0.6 has no
-dev image, so it moves to the production image `dstack-0.6.6`. It runs through
+The node runs production `dstack-0.5.15` until this one-time move onto `dstack-0.6.6` (which has no separate dev image). It runs through
 the normal deploy, dispatched with `deploy_phala` and `switch_os_image` on:
 
 1. The check before the deploy also requires the CVM to be on exactly
