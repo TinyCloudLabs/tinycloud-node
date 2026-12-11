@@ -55,6 +55,8 @@ pub mod m20261117_000000_hook_subscription_headers;
 
 pub mod m20261109_000000_hook_delivery_lease;
 pub mod m20261117_000000_renewal_switch;
+pub mod m20261118_000000_at_rest_keys;
+pub mod m20261118_010000_artifact_payload_encoding;
 pub mod m20261120_000000_root_wrap;
 pub mod m20261121_000000_session_retire;
 pub mod m20261122_000000_sql_store_owner;
@@ -134,6 +136,9 @@ impl MigratorTrait for Migrator {
             // forward-only on PostgreSQL, which stay last.
             Box::new(m20261204_000000_encryption_network_kem::Migration),
             Box::new(m20261206_000000_kv_erasure_counts::Migration),
+            // Reversible: listed ahead of the forward-only migrations below.
+            Box::new(m20261118_000000_at_rest_keys::Migration),
+            Box::new(m20261118_010000_artifact_payload_encoding::Migration),
             Box::new(m20261113_020000_artifact_chunk_wal::Migration),
             Box::new(m20261113_030000_artifact_part_lifecycle::Migration),
         ]

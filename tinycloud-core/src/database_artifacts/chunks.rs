@@ -40,6 +40,23 @@ enum ReapScope<'a> {
     Database(&'a str, &'a str, &'a str),
 }
 
+/// Whether any SQL or DuckDB database is stored in published checkpoint
+/// parts. Parts are written in plaintext, and a database stored in parts
+/// keeps writing parts with `storage.sql.chunked_artifacts` off, so at-rest
+/// encryption (TC-887) refuses to start while one exists. Parts exist only
+/// on PostgreSQL.
+pub async fn published_parts_exist(conn: &impl ConnectionTrait) -> Result<bool, DbErr> {
+    if conn.get_database_backend() != DbBackend::Postgres {
+        return Ok(false);
+    }
+    conn.query_one(statement(
+        "SELECT EXISTS(SELECT 1 FROM artifact_part WHERE state='published') AS present",
+        vec![],
+    ))
+    .await?
+    .map_or(Ok(false), |row| row.try_get::<bool>("", "present"))
+}
+
 impl SeaOrmDatabaseArtifactRepository {
     pub(super) async fn ensure_legacy_write(
         &self,
@@ -544,6 +561,7 @@ UPDATE database_artifact SET checkpoint_part_id=$4,delta_part_id=NULL,
  revision=$5,content_hash=$6,checkpoint_content_hash=$6,size_bytes=$7,
  checkpoint_size_bytes=$7,payload=''::bytea,delta_payload=NULL,
  delta_content_hash=NULL,delta_size_bytes=0,storage_mode='checkpoint-parts-v1',
+ payload_encoding=NULL,delta_encoding=NULL,manifest=NULL,
  layout_generation=layout_generation+1,updated_at=$8
 WHERE service=$1 AND space=$2 AND name=$3 AND revision=$9 AND checkpoint_content_hash=$10
  AND EXISTS(SELECT 1 FROM ready)"#
@@ -593,6 +611,10 @@ FROM ready ON CONFLICT DO NOTHING"#
             updated_at: now,
             storage_mode: "checkpoint-parts-v1".into(),
             backend: "storage.database".into(),
+            // Parts are plaintext and carry no at-rest manifest tag (TC-887).
+            payload_encoding: None,
+            delta_encoding: None,
+            manifest: None,
         })
     }
 
@@ -911,6 +933,63 @@ mod tests {
             matches!(error, DatabaseArtifactError::HashMismatch { .. }),
             "{error:?}"
         );
+    }
+    /// TC-887: checkpoint parts are plaintext. At-rest encryption refuses to
+    /// start while any is published, whatever the chunked flag says, and
+    /// `strict` refuses to read them.
+    #[tokio::test]
+    async fn postgres_published_parts_are_detected_and_refused_by_strict() {
+        use crate::at_rest::{AtRestMode, TestAtRestSource};
+        let Some(fixture) =
+            crate::test_support::PostgresTestSchema::new("postgres_published_parts_are_detected")
+                .await
+        else {
+            return;
+        };
+        assert!(!published_parts_exist(&fixture.conn).await.unwrap());
+        let space = "tinycloud:pkh:eip155:1:0x0000000000000000000000000000000000000001:one";
+        let source = TestAtRestSource::new(AtRestMode::Off, false, None);
+        let legacy = SeaOrmDatabaseArtifactRepository::new(fixture.conn.clone())
+            .with_at_rest(source.clone());
+        legacy
+            .save(
+                "sql",
+                space,
+                "legacy",
+                vec![1; 128].into(),
+                ArtifactExpectation::Absent,
+            )
+            .await
+            .unwrap();
+        assert!(
+            !published_parts_exist(&fixture.conn).await.unwrap(),
+            "a single-row artifact is not stored in parts"
+        );
+        let repo = legacy.with_chunk_limits(Some(ChunkLimits {
+            artifact_bytes: CHUNK_BYTES as u64,
+            account_bytes: (CHUNK_BYTES + 128) as u64,
+        }));
+        repo.save_snapshot(
+            "sql",
+            space,
+            "main",
+            snapshot(&[7; 64]),
+            ArtifactExpectation::Absent,
+        )
+        .await
+        .unwrap();
+        assert!(published_parts_exist(&fixture.conn).await.unwrap());
+        let mut sink = MemorySink::default();
+        read_artifact(&repo, "sql", space, "main", &mut sink)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(sink.checkpoint, vec![7; 64]);
+        source.set(AtRestMode::Strict, false);
+        assert!(matches!(
+            read_artifact(&repo, "sql", space, "main", &mut MemorySink::default()).await,
+            Err(DatabaseArtifactError::LegacyPlaintextRefused { part: "checkpoint" })
+        ));
     }
     #[tokio::test]
     async fn postgres_chunked_checkpoint_publish_cas_race_and_reclamation() {
