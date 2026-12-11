@@ -433,6 +433,12 @@ pub struct SqlService {
     /// default) means none is: every database is served exactly as before.
     /// Not wired into the node runtime in P4.2a.
     store_gate: Option<Arc<dyn crate::sql::store::local::StoreMasterGate>>,
+    /// Active store-master frontier hydrations (`TC-1491 P4.3`), enforcing
+    /// single-flight coordination per `(space, db)` and returning
+    /// `SqlError::Busy(SqlBusyStage::Hydration)` to concurrent requests.
+    store_hydrations: Arc<std::sync::Mutex<std::collections::HashSet<(String, String)>>>,
+    store_hydration_config: crate::sql::store::hydrate::HydrationConfig,
+    store_hydration_metrics: Arc<dyn crate::sql::store::shadow::metrics::StoreHydrationMetrics>,
     /// What the local working copies of store-master databases are known to
     /// be: checkpoint hash by file identity, WAL marks, last publish.
     local: Arc<crate::sql::store::local::LocalFiles>,
@@ -473,6 +479,9 @@ impl SqlService {
             checkpoint_backoff_bounds: (CHECKPOINT_BACKOFF, CHECKPOINT_BACKOFF_MAX),
             shadow: Arc::new(crate::sql::store::NoopSink),
             store_gate: None,
+            store_hydrations: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
+            store_hydration_config: crate::sql::store::hydrate::HydrationConfig::default(),
+            store_hydration_metrics: Arc::new(crate::sql::store::shadow::metrics::NoopMetrics),
             local: Arc::new(crate::sql::store::local::LocalFiles::default()),
             suspect_working_copies: Arc::new(DashMap::new()),
             sql_sizes: None,
@@ -745,6 +754,7 @@ impl SqlService {
         growth: GrowthPolicy,
     ) -> Result<SqlExecutionResult, SqlError> {
         crate::request_telemetry::observe_space(space);
+        self.ensure_not_store_hydrating(space, db_name)?;
         let guard = self.acquire_operation(space, db_name).await?;
         let (space, db_name) = (space.clone(), db_name.to_string());
         self.run_locked(guard, move |service| async move {
@@ -788,6 +798,7 @@ impl SqlService {
         authority: SqlAuthority,
         growth: GrowthPolicy,
     ) -> Result<SqlExecutionResult, SqlError> {
+        self.ensure_not_store_hydrating(space, db_name)?;
         let key = (space.to_string(), db_name.to_string());
         let mut authority = authority;
         let store_master_lease = match self.mode_access(space, db_name).await? {
@@ -1049,6 +1060,7 @@ impl SqlService {
         command: serde_json::Value,
     ) -> Result<SqlExecutionResult, SqlError> {
         crate::request_telemetry::observe_space(space);
+        self.ensure_not_store_hydrating(space, super::publication::DATABASE)?;
         let guard = self
             .acquire_operation(space, super::publication::DATABASE)
             .await?;
@@ -1065,6 +1077,7 @@ impl SqlService {
         command: serde_json::Value,
     ) -> Result<SqlExecutionResult, SqlError> {
         let db_name = super::publication::DATABASE;
+        self.ensure_not_store_hydrating(space, db_name)?;
         let key = (space.to_string(), db_name.to_string());
         // A publication write is saved to the Postgres artifact below, which a
         // store-master database never touches (its working copy is the only
@@ -1113,8 +1126,10 @@ impl SqlService {
         db_name: &str,
     ) -> Result<SqlExportFile, SqlError> {
         crate::request_telemetry::observe_space(space);
+        self.ensure_not_store_hydrating(space, db_name)?;
         let export_slot = self.acquire_export_slot(space)?;
         let _operation_guard = self.acquire_operation(space, db_name).await?;
+        self.ensure_not_store_hydrating(space, db_name)?;
         let key = (space.to_string(), db_name.to_string());
         let max_read = self.artifact_repository.max_read_bytes();
 
@@ -9138,6 +9153,7 @@ mod tests {
 
 mod space_purge;
 mod store_master;
+pub use store_master::{RecoveryReport, StoreRecoveryContext};
 
 #[cfg(test)]
 mod rolled_back_wal_tail;

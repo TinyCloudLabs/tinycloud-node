@@ -63,6 +63,32 @@ pub const KEY_OUTSIDE_DB_PREFIX: &str = "key outside db prefix";
 /// Name of the materialised database in its scratch directory.
 const DB_FILE: &str = "db";
 
+/// Staged materialized SQLite file restored from the object store at its
+/// published frontier. Holds both the scratch directory and its [`DiskBudget`]
+/// reservation until dropped or installed.
+pub struct MaterialisedFrontier {
+    pub frontier: Frontier,
+    pub meta: ObjectMeta,
+    pub db_path: PathBuf,
+    pub wal_frames_replayed: u64,
+    pub segments_verified: u64,
+    pub base_snapshot_bytes: u64,
+    // Keep `scratch_dir` before `_reservation` so the temp files are deleted
+    // before returning the reserved capacity to `DiskBudget`.
+    _scratch_dir: tempfile::TempDir,
+    _reservation: super::budget::Reservation,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum RestoreFrontierError {
+    #[error("{0}")]
+    NoFrontier(String),
+    #[error("disk budget exhausted: {0}")]
+    DiskBudget(String),
+    #[error("{0}")]
+    Unreadable(String),
+}
+
 /// Everything the check reads from.
 pub struct RestoreDeps {
     /// The control database: the manifest and the inventory.
@@ -265,6 +291,73 @@ impl Chain {
     }
 }
 
+/// Stream the frontier's base snapshot and WAL segments from `store` into
+/// scratch space reserved from `disk`, verify SHA-256 on every object, validate
+/// database & WAL headers, replay with `wal_checkpoint(TRUNCATE)` and
+/// `PRAGMA integrity_check`, and return the verified materialised file.
+pub async fn stream_frontier_to_scratch(
+    control: &DatabaseConnection,
+    store: &dyn SqlObjectStore,
+    disk: &Arc<DiskBudget>,
+    db: &DbRef<'_>,
+) -> Result<MaterialisedFrontier, RestoreFrontierError> {
+    let frontier = DbSqlManifest::new(control.clone())
+        .current(db)
+        .await
+        .map_err(|e| RestoreFrontierError::Unreadable(format!("manifest: {}", store_reason(&e))))?
+        .ok_or_else(|| RestoreFrontierError::NoFrontier("no published frontier".into()))?;
+    let mut segments_required = 0;
+    let chain = resolve_chain(control, db, &frontier, Some(&mut segments_required))
+        .await
+        .map_err(|v| RestoreFrontierError::Unreadable(v.reason))?;
+    let wal_bytes = chain.wal_bytes();
+    let base_snapshot_bytes = chain.snapshot.bytes;
+    let need = scratch_need(base_snapshot_bytes, wal_bytes);
+    if need > disk.capacity() {
+        return Err(RestoreFrontierError::DiskBudget(format!(
+            "needs {need} scratch bytes, the budget holds {}",
+            disk.capacity()
+        )));
+    }
+    disk.ensure_dir()
+        .map_err(|e| RestoreFrontierError::Unreadable(format!("scratch dir: {:?}", e.kind())))?;
+    let reservation = disk
+        .try_reserve(need)
+        .ok_or_else(|| RestoreFrontierError::DiskBudget("the scratch budget is in use".into()))?;
+    let _scratch_dir = reservation
+        .scratch_dir()
+        .map_err(|e| RestoreFrontierError::Unreadable(format!("scratch dir: {:?}", e.kind())))?;
+    let (db_path, meta, wal_frames_replayed) =
+        stream_chain_into_dir(store, &chain, _scratch_dir.path())
+            .await
+            .map_err(|v| RestoreFrontierError::Unreadable(v.reason))?;
+    Ok(MaterialisedFrontier {
+        frontier,
+        meta,
+        db_path,
+        wal_frames_replayed,
+        segments_verified: chain.segments.len() as u64,
+        base_snapshot_bytes,
+        _scratch_dir,
+        _reservation: reservation,
+    })
+}
+
+async fn stream_chain_into_dir(
+    store: &dyn SqlObjectStore,
+    chain: &Chain,
+    dir: &Path,
+) -> Result<(PathBuf, ObjectMeta, u64), Verdict> {
+    let db_path = dir.join(DB_FILE);
+    download(store, &chain.snapshot, &db_path).await?;
+    assemble_wal(store, &chain.segments, &db_path).await?;
+    let (meta, wal_frames) =
+        materialise_file_with_frames(db_path.clone(), !chain.segments.is_empty(), true)
+            .await
+            .map_err(|e| unreadable(format!("restored copy: {e}")))?;
+    Ok((db_path, meta, wal_frames))
+}
+
 async fn check(deps: &RestoreDeps, db: &DbRef<'_>, report: &mut DbReport) -> Result<(), Verdict> {
     let frontier = DbSqlManifest::new(deps.control.clone())
         .current(db)
@@ -272,7 +365,13 @@ async fn check(deps: &RestoreDeps, db: &DbRef<'_>, report: &mut DbReport) -> Res
         .map_err(|e| unreadable(format!("manifest: {}", store_reason(&e))))?
         .ok_or_else(|| unreadable("no published frontier"))?;
     report.last_seq = Some(frontier.last_seq);
-    let chain = resolve_chain(&deps.control, db, &frontier, report).await?;
+    let chain = resolve_chain(
+        &deps.control,
+        db,
+        &frontier,
+        Some(&mut report.segments_required),
+    )
+    .await?;
 
     let head = deps
         .source
@@ -314,12 +413,8 @@ async fn check(deps: &RestoreDeps, db: &DbRef<'_>, report: &mut DbReport) -> Res
     // before the next one is written, so the reservation covers one at a time.
     let restored = {
         let dir = reservation.scratch_dir().map_err(scratch_verdict)?;
-        let db_path = dir.path().join(DB_FILE);
-        download(&*deps.store, &chain.snapshot, &db_path).await?;
-        assemble_wal(&*deps.store, &chain.segments, &db_path).await?;
-        let restored = materialise_file(db_path, !chain.segments.is_empty(), true)
-            .await
-            .map_err(|e| unreadable(format!("restored copy: {e}")))?;
+        let (_db_path, restored, _frames) =
+            stream_chain_into_dir(&*deps.store, &chain, dir.path()).await?;
         report.segments_verified = chain.segments.len() as u64;
         restored
     };
@@ -365,7 +460,7 @@ async fn resolve_chain<C: ConnectionTrait>(
     conn: &C,
     db: &DbRef<'_>,
     f: &Frontier,
-    report: &mut DbReport,
+    mut segments_required: Option<&mut u64>,
 ) -> Result<Chain, Verdict> {
     if f.last_seq < f.base_seq {
         return Err(unreadable("the frontier's last_seq is below its base_seq"));
@@ -373,7 +468,9 @@ async fn resolve_chain<C: ConnectionTrait>(
     // The WAL is the highest wal-cum-v1 segment on the base and the
     // wal-delta-v1 segments after it; the earlier segments are history.
     // `segments_of` refines the count once it has walked the chain.
-    report.segments_required = u64::from(f.last_seq > f.base_seq);
+    if let Some(req) = segments_required.as_deref_mut() {
+        *req = u64::from(f.last_seq > f.base_seq);
+    }
     // Restore is defined only at the recoverable frontier; a snapshot
     // labelled at_seq 0 names no revision (contract 4.2, 11.6).
     if f.last_seq == 0 {
@@ -390,7 +487,7 @@ async fn resolve_chain<C: ConnectionTrait>(
         .ok_or_else(|| unreadable("the base snapshot is not in the inventory"))?;
     let snapshot = link(&prefix, &snapshot_key, &row, SNAPSHOT_FORMAT)?;
     let segments = if f.last_seq > f.base_seq {
-        segments_of(conn, db, f, &prefix, report).await?
+        segments_of(conn, db, f, &prefix, segments_required).await?
     } else {
         Vec::new()
     };
@@ -433,7 +530,7 @@ async fn segments_of<C: ConnectionTrait>(
     db: &DbRef<'_>,
     f: &Frontier,
     prefix: &str,
-    report: &mut DbReport,
+    mut segments_required: Option<&mut u64>,
 ) -> Result<Vec<Link>, Verdict> {
     use object::Column as C;
     let on_base = || {
@@ -494,7 +591,9 @@ async fn segments_of<C: ConnectionTrait>(
         };
         chain.push(link(prefix, &key, row, format)?);
         covered = to;
-        report.segments_required = chain.len() as u64 + u64::from(covered < f.last_seq);
+        if let Some(req) = segments_required.as_deref_mut() {
+            *req = chain.len() as u64 + u64::from(covered < f.last_seq);
+        }
     }
     Ok(chain)
 }
@@ -656,13 +755,23 @@ async fn materialise_file(
     with_wal: bool,
     integrity: bool,
 ) -> Result<ObjectMeta, MaterialiseError> {
+    let (meta, _) = materialise_file_with_frames(db_path, with_wal, integrity).await?;
+    Ok(meta)
+}
+
+async fn materialise_file_with_frames(
+    db_path: PathBuf,
+    with_wal: bool,
+    integrity: bool,
+) -> Result<(ObjectMeta, u64), MaterialiseError> {
     let path = db_path.clone();
-    tokio::task::spawn_blocking(move || materialise(&path, with_wal, integrity))
+    let wal_frames = tokio::task::spawn_blocking(move || materialise(&path, with_wal, integrity))
         .await
         .map_err(|_| MaterialiseError::Io("the materialise task failed".into()))??;
-    sha256_file(&db_path)
+    let meta = sha256_file(&db_path)
         .await
-        .map_err(|_| MaterialiseError::Io("hashing the materialised file failed".into()))
+        .map_err(|_| MaterialiseError::Io("hashing the materialised file failed".into()))?;
+    Ok((meta, wal_frames))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]

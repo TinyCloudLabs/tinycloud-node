@@ -40,6 +40,12 @@ pub const RESTORE_SEGMENTS_UNVERIFIED_TOTAL: &str = "sql_store_restore_segments_
 /// Histogram: `sql_store_restore_check_seconds`, per database.
 pub const RESTORE_CHECK_SECONDS: &str = "sql_store_restore_check_seconds";
 
+/// Counter: `sql_store_hydrations_total`, labelled `result` (`ok`, `busy`,
+/// `timed_out`, `failed`).
+pub const HYDRATIONS_TOTAL: &str = "sql_store_hydrations_total";
+/// Histogram: `sql_store_hydration_seconds`, per store hydration attempt.
+pub const HYDRATION_SECONDS: &str = "sql_store_hydration_seconds";
+
 /// Values of the `result` label on `sql_store_notices_total`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NoticeResult {
@@ -178,6 +184,37 @@ impl RestoreMetrics for NoopMetrics {
     fn restore_check(&self, _: RestoreResult, _: u64, _: f64) {}
 }
 
+/// Values of the `result` label on `sql_store_hydrations_total`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StoreHydrationResult {
+    Ok,
+    Busy,
+    TimedOut,
+    Failed,
+}
+
+impl StoreHydrationResult {
+    pub const ALL: [Self; 4] = [Self::Ok, Self::Busy, Self::TimedOut, Self::Failed];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Ok => "ok",
+            Self::Busy => "busy",
+            Self::TimedOut => "timed_out",
+            Self::Failed => "failed",
+        }
+    }
+}
+
+/// Metrics sink for store-master hydration and explicit recovery (`TC-1491 P4.3`).
+pub trait StoreHydrationMetrics: Send + Sync {
+    fn store_hydration(&self, result: StoreHydrationResult, bytes: u64, seconds: f64);
+}
+
+impl StoreHydrationMetrics for NoopMetrics {
+    fn store_hydration(&self, _: StoreHydrationResult, _: u64, _: f64) {}
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -229,6 +266,16 @@ mod tests {
         }
         assert_eq!(RestoreResult::ALL.len(), 4);
         RestoreMetrics::restore_check(&NoopMetrics, RestoreResult::Ok, 0, 0.1);
+        for (v, l) in [
+            (StoreHydrationResult::Ok, "ok"),
+            (StoreHydrationResult::Busy, "busy"),
+            (StoreHydrationResult::TimedOut, "timed_out"),
+            (StoreHydrationResult::Failed, "failed"),
+        ] {
+            assert_eq!(v.label(), l);
+        }
+        assert_eq!(StoreHydrationResult::ALL.len(), 4);
+        StoreHydrationMetrics::store_hydration(&NoopMetrics, StoreHydrationResult::Ok, 0, 0.1);
     }
 
     #[test]
