@@ -20,10 +20,10 @@ async fn completion_removes_exact_directories_and_metering_after_empty_relist() 
             .await
             .unwrap();
     }
-    store.sizes.init_size(a.clone()).await;
-    store.sizes.init_size(b.clone()).await;
-    store.sizes.increment_size(&a, 100).await;
-    store.sizes.increment_size(&b, 200).await;
+    store.sizes.init_size(a.clone(), None).await;
+    store.sizes.init_size(b.clone(), None).await;
+    store.sizes.increment_size(&a, None, 100).await;
+    store.sizes.increment_size(&b, None, 200).await;
     let hash = tinycloud_core::hash::hash(b"reservation");
     store.pending.lock().await.insert((a.clone(), hash, 1), 10);
     store.pending.lock().await.insert((b.clone(), hash, 1), 20);
@@ -40,7 +40,7 @@ async fn completion_removes_exact_directories_and_metering_after_empty_relist() 
     drop(store.operations.lock((a.clone(), hash, 1)).await);
     drop(store.operations.lock((b.clone(), hash, 1)).await);
     assert!(!store.purge_space_batch(&a).await.unwrap());
-    assert_eq!(store.sizes.get_size(&a).await, Some(100));
+    assert_eq!(store.sizes.get_size(&a, None).await, Some(100));
     assert!(store.purge_space_batch(&a).await.unwrap());
     assert!(!a_dir.exists());
     assert!(owner.exists());
@@ -48,8 +48,8 @@ async fn completion_removes_exact_directories_and_metering_after_empty_relist() 
         tokio::fs::read(b_dir.join("value")).await.unwrap(),
         b"bytes"
     );
-    assert_eq!(store.sizes.get_size(&a).await, None);
-    assert_eq!(store.sizes.get_size(&b).await, Some(200));
+    assert_eq!(store.sizes.get_size(&a, None).await, None);
+    assert_eq!(store.sizes.get_size(&b, None).await, Some(200));
     assert!(!store
         .pending
         .lock()
@@ -104,10 +104,10 @@ async fn completion_refuses_symlink_space_and_keeps_metering() {
     tokio::fs::write(outside.path().join("keep"), b"outside")
         .await
         .unwrap();
-    store.sizes.init_size(space.clone()).await;
-    store.sizes.increment_size(&space, 10).await;
+    store.sizes.init_size(space.clone(), None).await;
+    store.sizes.increment_size(&space, None, 10).await;
     assert!(store.purge_space_batch(&space).await.is_err());
-    assert_eq!(store.sizes.get_size(&space).await, Some(10));
+    assert_eq!(store.sizes.get_size(&space, None).await, Some(10));
     assert_eq!(
         tokio::fs::read(outside.path().join("keep")).await.unwrap(),
         b"outside"
