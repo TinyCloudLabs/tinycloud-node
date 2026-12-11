@@ -254,7 +254,7 @@ impl Replicator {
             tokio::select! {
                 _ = interval.tick() => {
                     if let Err(err) = self.sync_all_once().await {
-                        tracing::warn!(%err, "host-replicator sync pass failed");
+                        tracing::info!(%err, "host-replicator sync pass failed");
                     }
                 }
                 _ = &mut shutdown => break,
