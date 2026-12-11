@@ -17,6 +17,8 @@ pub(crate) mod epoch_head;
 pub mod events;
 pub mod failure_diagnostic;
 pub mod hash;
+pub mod hlc;
+pub mod host_log;
 pub mod keys;
 pub mod kv_erasure;
 pub mod kv_orphans;
@@ -55,6 +57,7 @@ pub use db::{
 };
 pub use db_pool::RecoveringConnection;
 pub use encryption::{ColumnEncryption, RowBinding};
+pub use hlc::{HlcClock, HlcDriftError, HlcStamp, MAX_FUTURE_DRIFT_MS};
 pub use libp2p;
 pub use read_audit::{ReadAuditError, ReadAuditHealth, DEFAULT_READ_AUDIT_WAIT};
 pub use sea_orm;

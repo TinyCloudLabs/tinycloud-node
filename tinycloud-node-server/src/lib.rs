@@ -48,6 +48,7 @@ pub mod policy_v3;
 pub mod prometheus;
 pub mod quota;
 pub mod renewal;
+pub mod replicator;
 pub mod routes;
 pub mod runtime;
 pub mod share_email;
@@ -1754,6 +1755,13 @@ pub async fn app_with_control(
                 .map(tracing::instrument_route)
                 .collect::<Vec<_>>(),
         )
+        .mount(
+            "/",
+            routes::replication::routes()
+                .into_iter()
+                .map(tracing::instrument_route)
+                .collect::<Vec<_>>(),
+        )
         .attach(AdHoc::config::<Config>())
         .attach(tracing_fairing)
         .attach(AdHoc::on_liftoff("renewal-scheduler", move |rocket| {
@@ -1922,13 +1930,21 @@ pub async fn app_with_control(
                 });
             })
         }))
-        .manage(tinycloud)
+        .manage(tinycloud.clone())
         .manage(node_public_keys)
         .manage(sql_service);
     #[cfg(feature = "tc-bench-v1")]
     let rocket = rocket.manage(bench_state);
     #[cfg(feature = "duckdb")]
     let rocket = rocket.manage(duckdb_service);
+    let staging = tinycloud_config.storage.staging.open().await?;
+    let replicator = replicator::Replicator::new(
+        tinycloud.clone(),
+        staging.clone(),
+        tinycloud_config.replication.clone(),
+    )?;
+    let replicator_worker = replicator.clone();
+    let replication_enabled = tinycloud_config.replication.enabled;
     let rocket = rocket
         .manage(quota_cache)
         .manage(invocation_replay_cache)
@@ -1942,7 +1958,21 @@ pub async fn app_with_control(
         .manage(encryption_service)
         .manage(policy_v3_runtime)
         .manage(seed_conn.clone())
-        .manage(tinycloud_config.storage.staging.open().await?);
+        .manage(staging)
+        .manage(replicator);
+    let rocket = if replication_enabled {
+        rocket.attach(AdHoc::on_liftoff("host-replicator", move |rocket| {
+            let replicator = replicator_worker.clone();
+            let shutdown = rocket.shutdown();
+            Box::pin(async move {
+                tokio::spawn(async move {
+                    replicator.run_loop(shutdown).await;
+                });
+            })
+        }))
+    } else {
+        rocket
+    };
 
     // TC-287: opt-in retention sweeper. Mirrors the invocation-replay cleanup
     // fairing above — an on-liftoff task that prunes terminal hook deliveries

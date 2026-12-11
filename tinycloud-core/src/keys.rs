@@ -49,6 +49,10 @@ pub trait Secrets {
     fn renewal_node_did(&self) -> Option<String> {
         None
     }
+    /// Optional 32-byte Ed25519 signing seed for node-signed host log heads.
+    fn host_signing_seed(&self) -> Option<[u8; 32]> {
+        None
+    }
 }
 
 #[async_trait]
@@ -140,6 +144,9 @@ impl Secrets for StaticSecret {
     }
     fn renewal_node_did(&self) -> Option<String> {
         Some(self.node_did())
+    }
+    fn host_signing_seed(&self) -> Option<[u8; 32]> {
+        Some(self.derive_key(b"tinycloud/node/identity"))
     }
 }
 

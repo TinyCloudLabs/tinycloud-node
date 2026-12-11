@@ -167,6 +167,12 @@ impl InvocationError {
     }
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct KvOpStamp {
+    pub(crate) stamp: crate::hlc::HlcStamp,
+    pub(crate) origin_host: String,
+}
+
 pub(crate) async fn process<C: ConnectionTrait>(
     db: &C,
     invocation: Invocation,
@@ -175,6 +181,28 @@ pub(crate) async fn process<C: ConnectionTrait>(
     auth_graph: Option<&crate::auth_graph::AuthGraphSnapshot>,
     delegated_sql_caveats: bool,
 ) -> Result<Hash, Error> {
+    process_stamped(
+        db,
+        invocation,
+        ops,
+        &[],
+        encryption,
+        auth_graph,
+        delegated_sql_caveats,
+    )
+    .await
+    .map(|(hash, _)| hash)
+}
+
+pub(crate) async fn process_stamped<C: ConnectionTrait>(
+    db: &C,
+    invocation: Invocation,
+    ops: Vec<VersionedOperation>,
+    stamps: &[Option<KvOpStamp>],
+    encryption: Option<&ColumnEncryption>,
+    auth_graph: Option<&crate::auth_graph::AuthGraphSnapshot>,
+    delegated_sql_caveats: bool,
+) -> Result<(Hash, bool), Error> {
     let (i, serialized) = (invocation.0, invocation.1);
     verify_invocation(&i.invocation).await?;
     for space in i.spaces() {
@@ -186,7 +214,16 @@ pub(crate) async fn process<C: ConnectionTrait>(
 
     // Public mode currently dispatches through process_admitted; keep this
     // save boxed if a future entry point dispatches directly to process.
-    Box::pin(save(db, i, Some(now), serialized, ops, encryption)).await
+    Box::pin(save_with_stamps(
+        db,
+        i,
+        Some(now),
+        serialized,
+        ops,
+        stamps,
+        encryption,
+    ))
+    .await
 }
 
 /// Persist a mutation whose authorization was completed by a trusted
@@ -199,16 +236,29 @@ pub(crate) async fn process_internal<C: ConnectionTrait>(
     ops: Vec<VersionedOperation>,
     encryption: Option<&ColumnEncryption>,
 ) -> Result<Hash, Error> {
+    process_internal_stamped(db, invocation, ops, &[], encryption)
+        .await
+        .map(|(hash, _)| hash)
+}
+
+pub(crate) async fn process_internal_stamped<C: ConnectionTrait>(
+    db: &C,
+    invocation: Invocation,
+    ops: Vec<VersionedOperation>,
+    stamps: &[Option<KvOpStamp>],
+    encryption: Option<&ColumnEncryption>,
+) -> Result<(Hash, bool), Error> {
     let (i, serialized) = (invocation.0, invocation.1);
     for space in i.spaces() {
         crate::request_telemetry::observe_space(space);
     }
-    Box::pin(save(
+    Box::pin(save_with_stamps(
         db,
         i,
         Some(OffsetDateTime::now_utc()),
         serialized,
         ops,
+        stamps,
         encryption,
     ))
     .await
@@ -233,6 +283,28 @@ pub(crate) async fn process_admitted<C: ConnectionTrait>(
     auth_graph: Option<&crate::auth_graph::AuthGraphSnapshot>,
     delegated_sql_caveats: bool,
 ) -> Result<Hash, Error> {
+    process_admitted_stamped(
+        db,
+        invocation,
+        ops,
+        &[],
+        encryption,
+        auth_graph,
+        delegated_sql_caveats,
+    )
+    .await
+    .map(|(hash, _)| hash)
+}
+
+pub(crate) async fn process_admitted_stamped<C: ConnectionTrait>(
+    db: &C,
+    invocation: Invocation,
+    ops: Vec<VersionedOperation>,
+    stamps: &[Option<KvOpStamp>],
+    encryption: Option<&ColumnEncryption>,
+    auth_graph: Option<&crate::auth_graph::AuthGraphSnapshot>,
+    delegated_sql_caveats: bool,
+) -> Result<(Hash, bool), Error> {
     let (i, serialized) = (invocation.0, invocation.1);
     i.invocation
         .payload()
@@ -245,7 +317,16 @@ pub(crate) async fn process_admitted<C: ConnectionTrait>(
     let now = OffsetDateTime::now_utc();
     validate(db, &i, Some(now), auth_graph, delegated_sql_caveats).await?;
 
-    Box::pin(save(db, i, Some(now), serialized, ops, encryption)).await
+    Box::pin(save_with_stamps(
+        db,
+        i,
+        Some(now),
+        serialized,
+        ops,
+        stamps,
+        encryption,
+    ))
+    .await
 }
 
 /// TC-409: authorize an already-admitted, non-mutating invocation without
@@ -992,6 +1073,7 @@ fn is_root_authority(cap: &util::Capability, invoker: &str) -> bool {
     }
 }
 
+#[cfg(test)]
 async fn save<C: ConnectionTrait>(
     db: &C,
     invocation: util::InvocationInfo,
@@ -1000,6 +1082,28 @@ async fn save<C: ConnectionTrait>(
     parameters: Vec<VersionedOperation>,
     encryption: Option<&ColumnEncryption>,
 ) -> Result<Hash, Error> {
+    save_with_stamps(
+        db,
+        invocation,
+        time,
+        serialization,
+        parameters,
+        &[],
+        encryption,
+    )
+    .await
+    .map(|(hash, _)| hash)
+}
+
+async fn save_with_stamps<C: ConnectionTrait>(
+    db: &C,
+    invocation: util::InvocationInfo,
+    time: Option<OffsetDateTime>,
+    serialization: Vec<u8>,
+    parameters: Vec<VersionedOperation>,
+    stamps: &[Option<KvOpStamp>],
+    encryption: Option<&ColumnEncryption>,
+) -> Result<(Hash, bool), Error> {
     // Hash is always computed on plaintext (before encryption)
     let hash = crate::hash::hash(&serialization);
     let issued_at = time.unwrap_or_else(OffsetDateTime::now_utc);
@@ -1023,7 +1127,8 @@ async fn save<C: ConnectionTrait>(
     if db.get_database_backend() == DatabaseBackend::Postgres {
         let writes: Vec<kv_write::Model> = parameters
             .iter()
-            .map_while(|param| match param {
+            .enumerate()
+            .map_while(|(idx, param)| match param {
                 VersionedOperation::KvWrite {
                     key,
                     value,
@@ -1034,18 +1139,25 @@ async fn save<C: ConnectionTrait>(
                     seq,
                     epoch,
                     epoch_seq,
-                } => Some(kv_write::Model {
-                    invocation: hash,
-                    key: key.clone().into(),
-                    value: *value,
-                    generation: *generation,
-                    space: space.clone().into(),
-                    metadata: metadata.clone(),
-                    size: Some(*size),
-                    seq: *seq,
-                    epoch: *epoch,
-                    epoch_seq: *epoch_seq,
-                }),
+                } => {
+                    let op_stamp = stamps.get(idx).and_then(|s| s.as_ref());
+                    Some(kv_write::Model {
+                        invocation: hash,
+                        key: key.clone().into(),
+                        value: *value,
+                        generation: *generation,
+                        space: space.clone().into(),
+                        metadata: metadata.clone(),
+                        size: Some(*size),
+                        seq: *seq,
+                        epoch: *epoch,
+                        epoch_seq: *epoch_seq,
+                        stamp_l: op_stamp.map(|s| s.stamp.l),
+                        stamp_c: op_stamp.map(|s| i32::try_from(s.stamp.c).unwrap_or(i32::MAX)),
+                        stamp_h: op_stamp.map(|s| s.stamp.h.to_vec()),
+                        origin_host: op_stamp.map(|s| s.origin_host.clone()),
+                    })
+                }
                 VersionedOperation::KvDelete { .. } => None,
             })
             .take(MAX_FUSED_KV_WRITES)
@@ -1083,7 +1195,7 @@ async fn save<C: ConnectionTrait>(
         )
         .await?;
         if !inserted {
-            return Ok(hash);
+            return Ok((hash, false));
         }
         for write in &writes {
             upsert_current_kv(db, write.clone()).await?;
@@ -1104,7 +1216,7 @@ async fn save<C: ConnectionTrait>(
         .exec(db)
         .await
         {
-            Err(DbErr::RecordNotInserted) => return Ok(hash),
+            Err(DbErr::RecordNotInserted) => return Ok((hash, false)),
             r => {
                 r?;
             }
@@ -1135,7 +1247,8 @@ async fn save<C: ConnectionTrait>(
         }
     }
 
-    for param in parameters.iter().skip(fused_writes) {
+    for (idx, param) in parameters.iter().enumerate().skip(fused_writes) {
+        let op_stamp = stamps.get(idx).and_then(|s| s.as_ref());
         match param {
             VersionedOperation::KvWrite {
                 key,
@@ -1159,6 +1272,10 @@ async fn save<C: ConnectionTrait>(
                     seq: *seq,
                     epoch: *epoch,
                     epoch_seq: *epoch_seq,
+                    stamp_l: op_stamp.map(|s| s.stamp.l),
+                    stamp_c: op_stamp.map(|s| i32::try_from(s.stamp.c).unwrap_or(i32::MAX)),
+                    stamp_h: op_stamp.map(|s| s.stamp.h.to_vec()),
+                    origin_host: op_stamp.map(|s| s.origin_host.clone()),
                 };
                 kv_write::Entity::insert(kv_write::ActiveModel::from(write.clone()))
                     .exec(db)
@@ -1174,14 +1291,27 @@ async fn save<C: ConnectionTrait>(
                 epoch_seq,
             } => {
                 let deleted_invocation_id = if let Some((s, e, es)) = version {
-                    kv_write::Entity::find().filter(
-                        Condition::all()
-                            .add(kv_write::Column::Key.eq(key.as_str()))
-                            .add(kv_write::Column::Space.eq(SpaceIdWrap(space.clone())))
-                            .add(kv_write::Column::Seq.eq(*s))
-                            .add(kv_write::Column::Epoch.eq(*e))
-                            .add(kv_write::Column::EpochSeq.eq(*es)),
-                    )
+                    kv_write::Entity::find()
+                        .filter(
+                            Condition::all()
+                                .add(kv_write::Column::Key.eq(key.as_str()))
+                                .add(kv_write::Column::Space.eq(SpaceIdWrap(space.clone())))
+                                .add(kv_write::Column::Seq.eq(*s))
+                                .add(kv_write::Column::Epoch.eq(*e))
+                                .add(kv_write::Column::EpochSeq.eq(*es)),
+                        )
+                        .one(db)
+                        .await?
+                        .ok_or_else(|| InvocationError::MissingKvWrite(key.clone()))?
+                        .invocation
+                } else if let Some(current) = current_kv::Entity::find()
+                    .filter(current_kv::Column::Space.eq(SpaceIdWrap(space.clone())))
+                    .filter(current_kv::Column::Key.eq(key.as_str()))
+                    .filter(current_kv::Column::Deleted.eq(false))
+                    .one(db)
+                    .await?
+                {
+                    current.invocation
                 } else {
                     kv_write::Entity::find()
                         .filter(kv_write::Column::Key.eq(key.as_str()))
@@ -1189,11 +1319,11 @@ async fn save<C: ConnectionTrait>(
                         .order_by_desc(kv_write::Column::Seq)
                         .order_by_desc(kv_write::Column::Epoch)
                         .order_by_desc(kv_write::Column::EpochSeq)
-                }
-                .one(db)
-                .await?
-                .ok_or_else(|| InvocationError::MissingKvWrite(key.clone()))?
-                .invocation;
+                        .one(db)
+                        .await?
+                        .ok_or_else(|| InvocationError::MissingKvWrite(key.clone()))?
+                        .invocation
+                };
                 kv_delete::Entity::insert(kv_delete::ActiveModel::from(kv_delete::Model {
                     key: key.clone().into(),
                     invocation_id: hash,
@@ -1251,12 +1381,13 @@ async fn save<C: ConnectionTrait>(
                 // `current_kv.(seq, epoch, epoch_seq)` stays the position of
                 // the key's last visible change and the change feed delivers
                 // the delete in order.
-                delete_current_kv_if_invocation(
+                delete_current_kv_if_invocation_with_stamp(
                     db,
                     &SpaceIdWrap(space.clone()),
                     key.as_str(),
                     deleted_invocation_id,
                     (*seq, *epoch, *epoch_seq),
+                    op_stamp,
                 )
                 .await?;
             }
@@ -1265,7 +1396,7 @@ async fn save<C: ConnectionTrait>(
 
     enqueue_kv_webhook_deliveries(db, hash, &invocation.invoker, issued_at, &parameters).await?;
 
-    Ok(hash)
+    Ok((hash, true))
 }
 
 /// Most `kv/put` rows one fused insert statement carries: 10 bind values each,
@@ -1465,6 +1596,10 @@ pub(crate) async fn upsert_current_kv<C: ConnectionTrait>(
         metadata: write.metadata,
         size: write.size,
         deleted: false,
+        stamp_l: write.stamp_l,
+        stamp_c: write.stamp_c,
+        stamp_h: write.stamp_h.clone(),
+        origin_host: write.origin_host.clone(),
     };
     let mut conflict = OnConflict::columns([current_kv::Column::Space, current_kv::Column::Key]);
     if db.get_database_backend() == DatabaseBackend::MySql {
@@ -1481,6 +1616,10 @@ pub(crate) async fn upsert_current_kv<C: ConnectionTrait>(
             (current_kv::Column::Metadata, "metadata"),
             (current_kv::Column::Size, "size"),
             (current_kv::Column::Deleted, "deleted"),
+            (current_kv::Column::StampL, "stamp_l"),
+            (current_kv::Column::StampC, "stamp_c"),
+            (current_kv::Column::StampH, "stamp_h"),
+            (current_kv::Column::OriginHost, "origin_host"),
             (current_kv::Column::EpochSeq, "epoch_seq"),
             (current_kv::Column::Epoch, "epoch"),
             (current_kv::Column::Seq, "seq"),
@@ -1504,6 +1643,10 @@ pub(crate) async fn upsert_current_kv<C: ConnectionTrait>(
                 current_kv::Column::Metadata,
                 current_kv::Column::Size,
                 current_kv::Column::Deleted,
+                current_kv::Column::StampL,
+                current_kv::Column::StampC,
+                current_kv::Column::StampH,
+                current_kv::Column::OriginHost,
             ])
             .action_cond_where(incoming_supersedes(
                 current_kv::Entity,
@@ -1524,12 +1667,24 @@ pub(crate) async fn upsert_current_kv<C: ConnectionTrait>(
 /// recording the delete's own `position` (TC-732) when it is newer than the
 /// row's. The matching-invocation predicate keeps a delete from hiding a
 /// later write to the same key.
+#[cfg(test)]
 pub(crate) async fn delete_current_kv_if_invocation<C: ConnectionTrait>(
     db: &C,
     space: &SpaceIdWrap,
     key: &str,
     invocation: Hash,
     position: (i64, Hash, i64),
+) -> Result<(), DbErr> {
+    delete_current_kv_if_invocation_with_stamp(db, space, key, invocation, position, None).await
+}
+
+async fn delete_current_kv_if_invocation_with_stamp<C: ConnectionTrait>(
+    db: &C,
+    space: &SpaceIdWrap,
+    key: &str,
+    invocation: Hash,
+    position: (i64, Hash, i64),
+    stamp: Option<&KvOpStamp>,
 ) -> Result<(), DbErr> {
     let (seq, epoch, epoch_seq) = position;
     let position_is_newer = Condition::any()
@@ -1545,11 +1700,23 @@ pub(crate) async fn delete_current_kv_if_invocation<C: ConnectionTrait>(
                 .add(current_kv::Column::Epoch.eq(epoch))
                 .add(current_kv::Column::EpochSeq.lt(epoch_seq)),
         );
-    let advanced = current_kv::Entity::update_many()
+    let mut update_adv = current_kv::Entity::update_many()
         .col_expr(current_kv::Column::Deleted, Expr::value(true))
         .col_expr(current_kv::Column::Seq, Expr::value(seq))
         .col_expr(current_kv::Column::Epoch, Expr::value(epoch))
-        .col_expr(current_kv::Column::EpochSeq, Expr::value(epoch_seq))
+        .col_expr(current_kv::Column::EpochSeq, Expr::value(epoch_seq));
+    if let Some(op_stamp) = stamp {
+        let (sl, sc, sh) = op_stamp.stamp.to_db_tuple();
+        update_adv = update_adv
+            .col_expr(current_kv::Column::StampL, Expr::value(sl))
+            .col_expr(current_kv::Column::StampC, Expr::value(sc))
+            .col_expr(current_kv::Column::StampH, Expr::value(sh))
+            .col_expr(
+                current_kv::Column::OriginHost,
+                Expr::value(op_stamp.origin_host.clone()),
+            );
+    }
+    let advanced = update_adv
         .filter(current_kv::Column::Space.eq(space.clone()))
         .filter(current_kv::Column::Key.eq(key))
         .filter(current_kv::Column::Invocation.eq(invocation))
@@ -1557,8 +1724,20 @@ pub(crate) async fn delete_current_kv_if_invocation<C: ConnectionTrait>(
         .exec(db)
         .await?;
     if advanced.rows_affected == 0 {
-        current_kv::Entity::update_many()
-            .col_expr(current_kv::Column::Deleted, Expr::value(true))
+        let mut update_same = current_kv::Entity::update_many()
+            .col_expr(current_kv::Column::Deleted, Expr::value(true));
+        if let Some(op_stamp) = stamp {
+            let (sl, sc, sh) = op_stamp.stamp.to_db_tuple();
+            update_same = update_same
+                .col_expr(current_kv::Column::StampL, Expr::value(sl))
+                .col_expr(current_kv::Column::StampC, Expr::value(sc))
+                .col_expr(current_kv::Column::StampH, Expr::value(sh))
+                .col_expr(
+                    current_kv::Column::OriginHost,
+                    Expr::value(op_stamp.origin_host.clone()),
+                );
+        }
+        update_same
             .filter(current_kv::Column::Space.eq(space.clone()))
             .filter(current_kv::Column::Key.eq(key))
             .filter(current_kv::Column::Invocation.eq(invocation))
@@ -1766,6 +1945,10 @@ mod tests {
                 label.to_string(),
             )])),
             size: None,
+            stamp_l: None,
+            stamp_c: None,
+            stamp_h: None,
+            origin_host: None,
         }
     }
 

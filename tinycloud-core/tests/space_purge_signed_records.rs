@@ -734,6 +734,10 @@ async fn postgres_current_value_keeps_expired_invocation_proof_until_its_last_li
         generation: Set(0),
         metadata: Set(tinycloud_core::types::Metadata(BTreeMap::new())),
         deleted: Set(false),
+        stamp_l: Set(None),
+        stamp_c: Set(None),
+        stamp_h: Set(None),
+        origin_host: Set(None),
     }
     .insert(&f.db)
     .await

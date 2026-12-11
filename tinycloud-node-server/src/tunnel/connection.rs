@@ -80,6 +80,64 @@ fn effective_max_pending(env_value: Option<String>) -> usize {
         .unwrap_or(DEFAULT_MAX_PENDING_REQUESTS)
 }
 
+/// Routes a relay may reach through the tunnel by exact path.
+const EXACT_PERMITTED_TUNNEL_PATHS: &[&str] = &[
+    "/healthz",
+    "/info",
+    "/version",
+    "/invoke",
+    "/delegate",
+    "/revoke",
+    "/delegation/status",
+    "/delegation/query",
+    "/delegation/renewal/state",
+    "/session/retire",
+    "/signed/kv",
+    "/attestation",
+    "/hooks/tickets",
+    "/hooks/events",
+    "/hooks/webhooks",
+    "/encryption/networks",
+    "/encryption/decrypt",
+    "/policy/v3/deliveries/authorize",
+    "/policy/v3/enforcer-bindings",
+    "/policy/v3/policies",
+    "/policy/v3/challenges",
+    "/policy/v3/delegations",
+    "/policy/v3/status",
+    "/.well-known/tinycloud/node-keys",
+];
+
+/// Route families a relay may reach through the tunnel by path prefix.
+const PREFIX_PERMITTED_TUNNEL_PATHS: &[&str] = &[
+    "/public/",
+    "/signed/",
+    "/peer/",
+    "/hooks/",
+    "/encryption/",
+    "/policy/v3/",
+    "/replication/",
+    "/.well-known/encryption/",
+];
+
+fn is_permitted_tunnel_path(path: &str) -> bool {
+    let route_path = path.split(['?', '#']).next().unwrap_or(path);
+    if route_path.contains("//") || route_path.contains('\\') {
+        return false;
+    }
+    let lower = route_path.to_ascii_lowercase();
+    if lower.contains("%2f") || lower.contains("%2e") || lower.contains("%5c") {
+        return false;
+    }
+    if route_path.split('/').any(|seg| seg == "." || seg == "..") {
+        return false;
+    }
+    EXACT_PERMITTED_TUNNEL_PATHS.contains(&route_path)
+        || PREFIX_PERMITTED_TUNNEL_PATHS
+            .iter()
+            .any(|prefix| route_path.starts_with(prefix))
+}
+
 /// Rejects any relay-supplied request path that isn't a plain absolute path
 /// on the loopback upstream. `serve_request` builds the forwarded URL as
 /// `format!("http://{upstream_addr}{path}")` — a path that doesn't start
@@ -104,6 +162,11 @@ fn validate_request_path(path: &str) -> Result<(), String> {
     if path.chars().any(|c| c.is_whitespace() || c.is_control()) {
         return Err(format!(
             "rejected request: path contains whitespace/control characters: {path:?}"
+        ));
+    }
+    if !is_permitted_tunnel_path(path) {
+        return Err(format!(
+            "rejected request: path not permitted through tunnel: {path:?}"
         ));
     }
     Ok(())
@@ -865,8 +928,20 @@ mod tests {
 
     #[::core::prelude::v1::test]
     fn validate_request_path_accepts_a_plain_absolute_path() {
-        assert!(validate_request_path("/").is_ok());
-        assert!(validate_request_path("/foo/bar?x=1").is_ok());
+        assert!(validate_request_path("/info").is_ok());
+        assert!(validate_request_path("/public/bar?x=1").is_ok());
+        assert!(validate_request_path("/replication/spaces/sp1/log?after_seq=0").is_ok());
+    }
+
+    #[::core::prelude::v1::test]
+    fn validate_request_path_denies_admin_and_unlisted_paths() {
+        assert!(validate_request_path("/").is_err());
+        assert!(validate_request_path("/admin/stats").is_err());
+        assert!(validate_request_path("/admin/replication/status").is_err());
+        assert!(validate_request_path("/admin/quota/sp1").is_err());
+        assert!(validate_request_path("/replication/../admin/stats").is_err());
+        assert!(validate_request_path("/public/%2e%2e/admin/stats").is_err());
+        assert!(validate_request_path("/metrics").is_err());
     }
 
     #[::core::prelude::v1::test]
@@ -879,7 +954,7 @@ mod tests {
     #[::core::prelude::v1::test]
     fn validate_request_path_rejects_an_embedded_scheme() {
         assert!(validate_request_path("http://evil.com/").is_err());
-        assert!(validate_request_path("/redirect").is_ok()); // sanity: no false positive
+        assert!(validate_request_path("/public/redirect").is_ok()); // sanity: no false positive
     }
 
     #[::core::prelude::v1::test]

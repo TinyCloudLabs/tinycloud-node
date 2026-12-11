@@ -72,6 +72,8 @@ pub struct Config {
     pub column_encryption: ColumnEncryptionConfig,
     #[serde(default)]
     pub sql: SqlConfig,
+    #[serde(default)]
+    pub replication: ReplicationConfig,
     /// `TINYCLOUD_HOST_ID` (e.g. `node-prod-1`): the stable, non-secret host
     /// identifier signed into space lifecycle requests, `[a-z0-9-]{1,63}`.
     /// Set together with `purge_ledger_keys`; both absent keeps space
@@ -82,6 +84,36 @@ pub struct Config {
     /// never serialized or printed.
     #[serde(default, skip_serializing)]
     pub purge_ledger_keys: Option<PurgeLedgerKeys>,
+}
+
+#[derive(Default, Serialize, Deserialize, Debug, Clone, Hash, PartialEq, Eq)]
+#[serde(default)]
+pub struct StaticPeerConfig {
+    pub did: String,
+    pub url: String,
+    #[serde(default)]
+    pub spaces: Vec<String>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Hash, PartialEq, Eq)]
+#[serde(default)]
+pub struct ReplicationConfig {
+    pub enabled: bool,
+    pub poll_interval_ms: u64,
+    #[serde(default)]
+    pub peers: Vec<StaticPeerConfig>,
+    pub registry_url: Option<String>,
+}
+
+impl Default for ReplicationConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            poll_interval_ms: 5_000,
+            peers: Vec::new(),
+            registry_url: None,
+        }
+    }
 }
 
 /// The purge ledger's HMAC keys, accepted only in the JSON form

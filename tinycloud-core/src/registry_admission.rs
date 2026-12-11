@@ -500,6 +500,38 @@ impl RegistryAdmission {
         }
     }
 
+    /// Return all registered `(did, url)` node endpoints hosting `space` per
+    /// its verified Registry v2 record.
+    pub async fn space_peers(
+        &self,
+        space: &SpaceId,
+    ) -> Result<Vec<(String, String)>, RegistryError> {
+        let record = self.current(space.did().as_str(), true).await?;
+        let Some(space_entry) = record
+            .record
+            .spaces
+            .iter()
+            .find(|entry| entry.space.parse::<SpaceId>().ok().as_ref() == Some(space))
+        else {
+            return Ok(Vec::new());
+        };
+        let node_urls: HashMap<&str, &str> = record
+            .record
+            .nodes
+            .iter()
+            .map(|n| (n.did.as_str(), n.url.as_str()))
+            .collect();
+        Ok(space_entry
+            .nodes
+            .iter()
+            .filter_map(|member| {
+                node_urls
+                    .get(member.did.as_str())
+                    .map(|url| (member.did.clone(), (*url).to_string()))
+            })
+            .collect())
+    }
+
     /// Check a raw encryption network independently from data membership.
     pub async fn authorize_encryption(&self, owner: &str) -> Result<(), RegistryError> {
         let record = self.current(owner, true).await?;
