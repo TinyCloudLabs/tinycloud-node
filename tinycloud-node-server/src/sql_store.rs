@@ -17,7 +17,7 @@
 //! - `SqlObjectStore` is built from `BlockStorage::{Local,S3}` the same way
 //!   `space_purge_executor::PurgeSqlObjects` does: the S3 branch uses the
 //!   block store's bucket and client; the local branch roots at
-//!   `{datadir}/sql-store`.
+//!   `{content_dir}/sql-store` (see `Storage::content_dir`).
 //! - The owner marker (`sql/v1/_owner/v1`) is checked against the
 //!   `sql_store_owner` row at boot before the first uploader cycle. A
 //!   mismatch is a `ConfigError::OwnerMarkerMismatch` and refuses the
