@@ -1282,6 +1282,19 @@ async fn assert_renewed_then_revoked_and_revocation_parent_edge_cleanup<
             .unwrap()
             .is_some()
     );
+    // The tombstone carries the effective (renewed) expiry, not the stored one.
+    for key in [del_renewed_canon, del_renewed_revoked] {
+        let tombstone = revocation_tombstone::Entity::find_by_id(key)
+            .one(conn)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            tombstone.delegation_expiry.map(|t| t.unix_timestamp()),
+            Some(future.unix_timestamp()),
+            "tombstone expiry is the renewal stamp's new_end"
+        );
+    }
 
     // Assert rev_with_edge's parent_delegation row was cleaned up in the SAME transaction as leaf_del!
     assert_eq!(
@@ -1560,4 +1573,472 @@ async fn postgres_retention_prune_compatible_with_space_purge() {
         .await
         .unwrap()
         .is_some());
+}
+
+async fn exists<C: ConnectionTrait>(conn: &C, id: Hash) -> bool {
+    delegation::Entity::find_by_id(id)
+        .one(conn)
+        .await
+        .unwrap()
+        .is_some()
+}
+
+async fn insert_revocation<C: ConnectionTrait>(
+    conn: &C,
+    label: &[u8],
+    revoker: &str,
+    revoked: Hash,
+    revoked_at: OffsetDateTime,
+) -> Hash {
+    let id = crate::hash::hash(label);
+    revocation::ActiveModel {
+        id: Set(id),
+        revoker: Set(revoker.to_string()),
+        revoked: Set(revoked),
+        serialization: Set(label.to_vec()),
+        revoked_at: Set(Some(revoked_at)),
+    }
+    .insert(conn)
+    .await
+    .unwrap();
+    id
+}
+
+struct PruneFixture {
+    owner: String,
+    holder: String,
+    kv: String,
+    now: OffsetDateTime,
+    cutoff: OffsetDateTime,
+    old: OffsetDateTime,
+    future: OffsetDateTime,
+}
+
+async fn prune_fixture<C: ConnectionTrait>(conn: &C, seed: u8) -> PruneFixture {
+    let (_, owner, _) = key(seed);
+    let (_, holder, _) = key(seed + 1);
+    insert_actor(conn, &owner).await;
+    insert_actor(conn, &holder).await;
+    let space = format!("tinycloud:{}:default", owner.strip_prefix("did:").unwrap());
+    let now = OffsetDateTime::now_utc();
+    PruneFixture {
+        kv: format!("{space}/kv"),
+        owner,
+        holder,
+        now,
+        cutoff: now - Duration::days(30),
+        old: now - Duration::days(45),
+        future: now + Duration::days(10),
+    }
+}
+
+impl PruneFixture {
+    async fn delegation<C: ConnectionTrait>(
+        &self,
+        conn: &C,
+        label: &[u8],
+        expiry: OffsetDateTime,
+    ) -> Hash {
+        let id = crate::hash::hash(label);
+        insert_delegation_row(
+            conn,
+            id,
+            &self.owner,
+            &self.holder,
+            Some(expiry),
+            "tinycloud.kv/get",
+            &self.kv,
+        )
+        .await;
+        id
+    }
+}
+
+/// Alias twins share one canonical hash and are only ever admitted, checked
+/// and deleted together, even when `batch_rows` is smaller than the family.
+async fn assert_alias_families_pruned_whole<C: ConnectionTrait + TransactionTrait>(conn: &C) {
+    let f = prune_fixture(conn, 0x81).await;
+    let skew = Duration::seconds(60);
+
+    // Family A: two expired encodings.
+    let canon_a = crate::hash::hash(b"family-a-canon");
+    let a1 = f.delegation(conn, b"family-a-1", f.old).await;
+    let a2 = f.delegation(conn, b"family-a-2", f.old).await;
+    seed_alias_row(conn, a1, canon_a).await;
+    seed_alias_row(conn, a2, canon_a).await;
+
+    // Family B: one expired encoding, one live twin, and a revocation of the
+    // expired encoding still inside the grace window.
+    let canon_b = crate::hash::hash(b"family-b-canon");
+    let b1 = f.delegation(conn, b"family-b-1", f.old).await;
+    let b2 = f.delegation(conn, b"family-b-2", f.future).await;
+    seed_alias_row(conn, b1, canon_b).await;
+    seed_alias_row(conn, b2, canon_b).await;
+    let rev_b = insert_revocation(
+        conn,
+        b"family-b-rev",
+        &f.owner,
+        b1,
+        f.now - Duration::days(1),
+    )
+    .await;
+
+    // A single expired delegation with no aliases.
+    let single = f.delegation(conn, b"family-single", f.old).await;
+
+    let mut total = 0;
+    let mut saw_whole_family_batch = false;
+    for _ in 0..10 {
+        let deleted = prune_expired_delegations(conn, f.cutoff, f.now, skew, 1, 1)
+            .await
+            .unwrap();
+        if deleted == 2 {
+            saw_whole_family_batch = true;
+        }
+        total += deleted;
+        assert_eq!(
+            exists(conn, a1).await,
+            exists(conn, a2).await,
+            "family A is never split"
+        );
+        assert!(exists(conn, b1).await && exists(conn, b2).await);
+        if deleted == 0 {
+            break;
+        }
+    }
+    assert_eq!(total, 3);
+    assert!(
+        saw_whole_family_batch,
+        "a 2-row family fits a 1-row batch whole"
+    );
+    assert!(!exists(conn, a1).await && !exists(conn, single).await);
+    assert_eq!(
+        delegation_cid_alias::Entity::find()
+            .filter(delegation_cid_alias::Column::Canonical.eq(canon_a))
+            .count(conn)
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        delegation_cid_alias::Entity::find()
+            .filter(delegation_cid_alias::Column::Canonical.eq(canon_b))
+            .count(conn)
+            .await
+            .unwrap(),
+        2
+    );
+    assert!(revocation::Entity::find_by_id(rev_b)
+        .one(conn)
+        .await
+        .unwrap()
+        .is_some());
+
+    // Batches never split a family: with room for 2 rows, family A plus the
+    // single delegation would be 3, so selection stops before the second.
+    let canon_c = crate::hash::hash(b"family-c-canon");
+    let c1 = f.delegation(conn, b"family-c-1", f.old).await;
+    let c2 = f.delegation(conn, b"family-c-2", f.old).await;
+    seed_alias_row(conn, c1, canon_c).await;
+    seed_alias_row(conn, c2, canon_c).await;
+    let d = f.delegation(conn, b"family-d", f.old).await;
+    let mut cursor = super::retention_prune::DiscoveryCursor::default();
+    let mut batches = Vec::new();
+    loop {
+        let batch = super::retention_prune::select_batch(conn, &mut cursor, f.cutoff, 2, 100, 4)
+            .await
+            .unwrap();
+        if batch.families.is_empty() {
+            break;
+        }
+        let rows: usize = batch.families.iter().map(|x| x.member_ids().len()).sum();
+        assert!(rows <= 2, "batch of {rows} rows");
+        batches.push(batch);
+        super::retention_prune::prune_families(
+            conn,
+            &batches.last().unwrap().families,
+            f.cutoff,
+            f.now - skew,
+        )
+        .await
+        .unwrap();
+    }
+    let mut sizes: Vec<usize> = batches
+        .iter()
+        .flat_map(|b| b.families.iter().map(|x| x.member_ids().len()))
+        .collect();
+    sizes.sort();
+    assert_eq!(sizes, vec![1, 2]);
+    assert!(!exists(conn, c1).await && !exists(conn, c2).await && !exists(conn, d).await);
+}
+
+#[tokio::test]
+async fn retention_prune_admits_and_deletes_whole_alias_families_sqlite_and_pg() {
+    let sqlite = fresh_sqlite_db().await;
+    assert_alias_families_pruned_whole(&sqlite).await;
+    if let Some(pg) =
+        crate::test_support::PostgresTestSchema::new("retention_prune_alias_families").await
+    {
+        assert_alias_families_pruned_whole(&pg.conn).await;
+    }
+}
+
+/// A revocation kept as shared purge residue keeps its target.
+async fn assert_revocation_residue_is_kept<C: ConnectionTrait + TransactionTrait>(conn: &C) {
+    let f = prune_fixture(conn, 0x83).await;
+    let revoked_long_ago = f.now - Duration::days(40);
+    let kept = f.delegation(conn, b"residue-revoked-kept", f.future).await;
+    let kept_rev = insert_revocation(
+        conn,
+        b"residue-revoked-kept-rev",
+        &f.owner,
+        kept,
+        revoked_long_ago,
+    )
+    .await;
+    space_purge_shared_residue::ActiveModel {
+        purge_id: Set("purge-rev-residue".into()),
+        record_kind: Set("revocation".into()),
+        record_id: Set(kept_rev),
+    }
+    .insert(conn)
+    .await
+    .unwrap();
+    let pruned = f
+        .delegation(conn, b"residue-revoked-pruned", f.future)
+        .await;
+    insert_revocation(
+        conn,
+        b"residue-revoked-pruned-rev",
+        &f.owner,
+        pruned,
+        revoked_long_ago,
+    )
+    .await;
+
+    let deleted = prune_expired_delegations(conn, f.cutoff, f.now, Duration::seconds(60), 100, 5)
+        .await
+        .unwrap();
+    assert_eq!(deleted, 1);
+    assert!(exists(conn, kept).await);
+    assert!(revocation::Entity::find_by_id(kept_rev)
+        .one(conn)
+        .await
+        .unwrap()
+        .is_some());
+    assert!(!exists(conn, pruned).await);
+}
+
+#[tokio::test]
+async fn retention_prune_keeps_revocation_residue_sqlite_and_pg() {
+    let sqlite = fresh_sqlite_db().await;
+    assert_revocation_residue_is_kept(&sqlite).await;
+    if let Some(pg) =
+        crate::test_support::PostgresTestSchema::new("retention_prune_revocation_residue").await
+    {
+        assert_revocation_residue_is_kept(&pg.conn).await;
+    }
+}
+
+/// Discovery runs before the write transaction; deletion re-checks every
+/// guard, so rows written in between keep their family.
+async fn assert_deletion_rechecks_after_discovery<C: ConnectionTrait + TransactionTrait>(conn: &C) {
+    let f = prune_fixture(conn, 0x85).await;
+    let floor = f.now - Duration::seconds(60);
+    let parent = f.delegation(conn, b"recheck-parent", f.old).await;
+    let canon = crate::hash::hash(b"recheck-twin-canon");
+    let twin_old = f.delegation(conn, b"recheck-twin-old", f.old).await;
+    seed_alias_row(conn, twin_old, canon).await;
+    let plain = f.delegation(conn, b"recheck-plain", f.old).await;
+
+    let mut cursor = super::retention_prune::DiscoveryCursor::default();
+    let batch = super::retention_prune::select_batch(conn, &mut cursor, f.cutoff, 100, 100, 4)
+        .await
+        .unwrap();
+    assert_eq!(batch.families.len(), 3);
+
+    // Written after discovery: a child of `parent`, and a live twin.
+    let child = f.delegation(conn, b"recheck-child", f.future).await;
+    parent_delegations::ActiveModel {
+        parent: Set(parent),
+        child: Set(child),
+    }
+    .insert(conn)
+    .await
+    .unwrap();
+    let twin_live = f.delegation(conn, b"recheck-twin-live", f.future).await;
+    seed_alias_row(conn, twin_live, canon).await;
+
+    let deleted = super::retention_prune::prune_families(conn, &batch.families, f.cutoff, floor)
+        .await
+        .unwrap();
+    assert_eq!(deleted, 1);
+    assert!(!exists(conn, plain).await);
+    for kept in [parent, child, twin_old, twin_live] {
+        assert!(exists(conn, kept).await);
+    }
+}
+
+#[tokio::test]
+async fn retention_prune_rechecks_guards_at_deletion_sqlite_and_pg() {
+    let sqlite = fresh_sqlite_db().await;
+    assert_deletion_rechecks_after_discovery(&sqlite).await;
+    if let Some(pg) = crate::test_support::PostgresTestSchema::new("retention_prune_recheck").await
+    {
+        assert_deletion_rechecks_after_discovery(&pg.conn).await;
+    }
+}
+
+/// Deletion takes the exclusive purge lock: it waits for a writer holding
+/// the shared lock, then re-checks what that writer committed.
+#[tokio::test]
+async fn postgres_retention_prune_waits_for_writers_and_rechecks() {
+    let Some(pg) =
+        crate::test_support::PostgresTestSchema::new("postgres_retention_prune_exclusive_lock")
+            .await
+    else {
+        return;
+    };
+    let f = prune_fixture(&pg.conn, 0x87).await;
+    let target = f.delegation(&pg.conn, b"lock-target", f.old).await;
+
+    let writer_pool = pg.connect(1).await;
+    let writer = writer_pool.begin().await.unwrap();
+    crate::space_purge_records::operation(&writer)
+        .await
+        .unwrap();
+
+    let conn = pg.conn.clone();
+    let (cutoff, now) = (f.cutoff, f.now);
+    let prune = tokio::spawn(async move {
+        prune_expired_delegations(&conn, cutoff, now, Duration::seconds(60), 100, 1).await
+    });
+    // The pruner's connections share this schema's application_name; wait
+    // until one of them is queued on the purge advisory lock.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let waiting = writer
+            .query_one(Statement::from_string(
+                DbBackend::Postgres,
+                "SELECT 1 FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid \
+                 WHERE l.locktype = 'advisory' AND NOT l.granted \
+                   AND a.application_name = current_setting('application_name')"
+                    .to_owned(),
+            ))
+            .await
+            .unwrap()
+            .is_some();
+        if waiting {
+            break;
+        }
+        assert!(!prune.is_finished(), "deletion waits for the shared holder");
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "deletion never queued on the purge lock"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(!prune.is_finished());
+
+    let child = f.delegation(&writer, b"lock-child", f.future).await;
+    parent_delegations::ActiveModel {
+        parent: Set(target),
+        child: Set(child),
+    }
+    .insert(&writer)
+    .await
+    .unwrap();
+    writer.commit().await.unwrap();
+
+    assert_eq!(prune.await.unwrap().unwrap(), 0);
+    assert!(exists(&pg.conn, target).await);
+}
+
+/// Discovery reads a bounded number of rows per batch and resumes from its
+/// cursor; policy references are matched by CID string (RAW or DAG-CBOR).
+async fn assert_bounded_discovery_and_scoped_policy_lookup<
+    C: ConnectionTrait + TransactionTrait,
+>(
+    conn: &C,
+) {
+    let f = prune_fixture(conn, 0x89).await;
+    let old_s = f.old.format(&Rfc3339).unwrap();
+    let now_s = f.now.format(&Rfc3339).unwrap();
+    let policy_row = |cid: String| policy_delegation::ActiveModel {
+        delegation_cid: Set(cid.clone()),
+        role: Set("session".into()),
+        delegation_mode: Set("attenuable".into()),
+        artifact_json: Set(serde_json::json!({ "delegationCid": cid })),
+        not_before: Set(old_s.clone()),
+        expires_at: Set(now_s.clone()),
+        status_checked_at: Set(old_s.clone()),
+        status_fresh_until: Set(None),
+        status_sequence: Set(1),
+        revoked_at: Set(None),
+    };
+    let mut referenced = Vec::new();
+    for i in 0..8u8 {
+        let id = f.delegation(conn, &[b'p', b'o', b'l', i], f.old).await;
+        policy_row(id.to_cid(0x55).to_string())
+            .insert(conn)
+            .await
+            .unwrap();
+        referenced.push(id);
+    }
+    // Referenced only as an edge's child, by its DAG-CBOR CID string.
+    let cbor_ref = f.delegation(conn, b"pol-dag-cbor", f.old).await;
+    let cbor_cid = cbor_ref.to_cid(0x71).to_string();
+    let parent_cid = crate::hash::hash(b"unrelated-parent")
+        .to_cid(0x55)
+        .to_string();
+    policy_row(cbor_cid.clone()).insert(conn).await.unwrap();
+    policy_row(parent_cid.clone()).insert(conn).await.unwrap();
+    policy_edge::ActiveModel {
+        child_cid: Set(cbor_cid),
+        position: Set(0),
+        parent_cid: Set(parent_cid),
+        edge_kind: Set("proof".into()),
+    }
+    .insert(conn)
+    .await
+    .unwrap();
+    let free = f.delegation(conn, b"pol-free", f.old).await;
+
+    let mut cursor = super::retention_prune::DiscoveryCursor::default();
+    let mut scanned = 0;
+    let mut selected = Vec::new();
+    for _ in 0..20 {
+        let batch = super::retention_prune::select_batch(conn, &mut cursor, f.cutoff, 100, 2, 2)
+            .await
+            .unwrap();
+        assert!(batch.scanned <= 4, "scanned {}", batch.scanned);
+        scanned += batch.scanned;
+        selected.extend(batch.families.iter().flat_map(|x| x.member_ids()));
+        if batch.scanned < 4 {
+            break;
+        }
+    }
+    assert_eq!(scanned, 10, "each row is read once across the sweep");
+    assert_eq!(selected, vec![free]);
+
+    let deleted = prune_expired_delegations(conn, f.cutoff, f.now, Duration::seconds(60), 100, 5)
+        .await
+        .unwrap();
+    assert_eq!(deleted, 1);
+    assert!(!exists(conn, free).await);
+    assert!(exists(conn, cbor_ref).await);
+    for id in referenced {
+        assert!(exists(conn, id).await);
+    }
+}
+
+#[tokio::test]
+async fn retention_prune_bounds_discovery_and_scopes_policy_lookup_sqlite_and_pg() {
+    let sqlite = fresh_sqlite_db().await;
+    assert_bounded_discovery_and_scoped_policy_lookup(&sqlite).await;
+    if let Some(pg) =
+        crate::test_support::PostgresTestSchema::new("retention_prune_bounded_discovery").await
+    {
+        assert_bounded_discovery_and_scoped_policy_lookup(&pg.conn).await;
+    }
 }

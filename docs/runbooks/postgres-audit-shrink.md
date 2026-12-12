@@ -58,7 +58,7 @@ Once all three concurrent indexes exist in a valid state:
 1. `m20261211_000000_invocation_issued_at_index` validates `idx_invocation_issued_at` without acquiring a write-blocking lock.
 2. `m20261211_010000_consolidate_epoch_order_and_ability_pks` promotes the two pre-built unique indexes to primary keys using metadata-only swaps (`ALTER TABLE ... DROP CONSTRAINT ...`, `ALTER TABLE ... ADD CONSTRAINT ... PRIMARY KEY USING INDEX ...`) and drops the subsumed secondary indexes (`idx_epoch_order_space_parent_child` and `idx_ability_delegation_ability`).
 
-Deploy the node image only after verification passes. Ensure no long-running transactions hold open locks on `epoch_order` or `ability` during the brief metadata swap at boot.
+Deploy the node image only after verification passes. Ensure no long-running transactions hold open locks on `epoch_order` or `ability` during the brief metadata swap at boot. The swap waits at most 500 ms for its table lock and tries three times; if a long-running transaction still holds a lock on `epoch_order` or `ability`, the migration stops without changes and the node exits, so restart it once that transaction ends.
 
 ---
 
@@ -71,7 +71,7 @@ After deploying the node image, bounded retention sweeps are controlled under `[
 | Variable | Default | Purpose |
 | --- | --- | --- |
 | `TINYCLOUD_RETENTION__ENABLED` | `false` | Master enable switch for the hourly retention job. |
-| `TINYCLOUD_RETENTION__BATCH_ROWS` | `500` | Maximum rows processed per transaction batch. |
+| `TINYCLOUD_RETENTION__BATCH_ROWS` | `5000` | Maximum rows processed per transaction batch. |
 | `TINYCLOUD_RETENTION__MAX_BATCHES_PER_SWEEP` | `10` | Maximum transaction batches run per hourly sweep for legacy invocation edge pruning, read-audit pruning, and expired/revoked delegation pruning. |
 | `TINYCLOUD_RETENTION__PRUNE_INVOCATION_PARENT_EDGES` | `false` | Deletes historical `parent_delegation` edges whose `child` is not a stored `delegation` or `revocation`. Never deletes delegation or revocation edges. |
 | `TINYCLOUD_RETENTION__READ_AUDIT_DAYS` | unset (`None`) | When set to an integer day count, deletes unreferenced `invocation` rows (and their `invoked_abilities` and `parent_delegation` child edges) older than the retention window while preserving all writes, deletes, ordering, erasures, shared purge residue, and replay rows. |
