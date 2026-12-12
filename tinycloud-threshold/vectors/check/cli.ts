@@ -1,35 +1,33 @@
-import { readFileSync } from 'node:fs';
-import { checkVectors } from './vectors.ts';
-import { checkCertificateVectors } from './cert-vectors.ts';
-import { checkTranscripts, transcriptKind } from './transcripts.ts';
+// Checks every committed `vectors/v2/` document, or the paths given.
+import { readFileSync } from "node:fs";
+import { basename, dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { FILES, checkDocument } from "./checks.ts";
 
-const defaults = ['../v1/primitives.json', '../v1/cert-core.json', '../v1/dkg-genesis.json', '../v1/reshare.json', '../v1/dkg-rekey.json', '../v1/chain.json', '../v1/dkg-omission.json']
-  .map(p => new URL(p, import.meta.url));
-const LABEL = { dkg: 'DKG', rekey: 'Re-key', reshare: 'Reshare', chain: 'Chain', omission: 'DKG omission' } as const;
+const here = dirname(fileURLToPath(import.meta.url));
+export const V2 = join(here, "..", "v2");
 
-function check(input: unknown) {
-  if (transcriptKind(input) !== undefined) {
-    const report = checkTranscripts(input);
-    for (const name of report.passed) console.log(`PASS ${name}`);
-    console.log(`${LABEL[report.kind]} transcripts: ${report.passed.length}/${report.passed.length}`);
-    return;
-  }
-  if (input && typeof input === 'object' && 'suite' in input && input.suite === 'TC-THRESHOLD-V1') {
-    const report = checkCertificateVectors(input);
-    for (const name of report.passed) console.log(`PASS ${name}`);
-    console.log(`Certificate vectors: ${report.passed.length}/${report.passed.length}; signing keys: ${report.signingKeys}`);
-    return;
-  }
-  const report = checkVectors(input);
-  for (const name of report.passed) console.log(`PASS ${name}`);
-  console.log(`Primitive vectors: ${report.passed.length}/${report.passed.length}; combinations: ${report.combinations.map(m => m.join('+')).join(', ')}`);
+export function load(path: string): Record<string, unknown> {
+  return JSON.parse(readFileSync(path, "utf8")) as Record<string, unknown>;
 }
 
-try {
-  if (process.argv.length > 3) throw new Error('usage: bun cli.ts [vector-file]');
-  const paths = process.argv[2] === undefined ? defaults : [process.argv[2]];
-  for (const path of paths) check(JSON.parse(readFileSync(path, 'utf8')));
-} catch (e) {
-  console.error(`FAIL ${e instanceof Error ? e.message : String(e)}`);
-  process.exitCode = 1;
+export function run(paths: string[]): number {
+  let failures = 0;
+  for (const path of paths) {
+    const name = basename(path);
+    try {
+      const records = checkDocument(name, load(path), (other) => load(join(dirname(path), other)));
+      console.log(`ok   ${name}: ${records} records`);
+    } catch (e) {
+      failures++;
+      console.error(`FAIL ${name}: ${(e as Error).message}`);
+    }
+  }
+  return failures;
+}
+
+if (import.meta.main) {
+  const args = process.argv.slice(2);
+  const paths = args.length > 0 ? args : FILES.map((f) => join(V2, f));
+  process.exit(run(paths) === 0 ? 0 : 1);
 }

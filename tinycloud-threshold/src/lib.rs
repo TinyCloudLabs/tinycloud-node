@@ -42,6 +42,8 @@ pub mod reshare;
 pub mod seal;
 pub mod store;
 pub mod subsets;
+#[cfg(test)]
+mod vectors;
 
 pub use activation::{
     activation_preimage, readiness_preimage, verify_activation, ReadinessReceipt, ReadyQuorum,
