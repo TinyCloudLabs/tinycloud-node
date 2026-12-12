@@ -753,21 +753,6 @@ impl KeyShare {
     pub fn epoch_xwing_secret(&self) -> EpochXWingSecretKey {
         EpochXWingSecretKey::from_seed(*self.epoch_xwing_seed)
     }
-
-    /// Subset seeds held by this member.
-    pub(crate) fn subset_seeds(&self) -> &[(SubsetMask, Zeroizing<[u8; 32]>)] {
-        &self.subsets
-    }
-
-    /// Persistable form, used by the share store.
-    pub(crate) fn to_candidate(&self, transcript: TranscriptHash) -> CandidateShare {
-        CandidateShare {
-            transcript,
-            index: self.index,
-            subsets: self.subsets.clone(),
-            epoch_xwing_seed: self.epoch_xwing_seed.clone(),
-        }
-    }
 }
 
 #[cfg(test)]
