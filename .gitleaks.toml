@@ -26,3 +26,15 @@ condition = "AND"
 paths = ['''(^|/)tests/fixtures/key-attestation-v[0-9]+\.json$''']
 regexTarget = "line"
 regexes = ['''^\s*"(publicEncryptionKey|publicKemKey|publicEncryptionKeyHash|publicKemKeyHash|wrappedKey)"\s*:''']
+
+# Cargo.lock holds crate names, versions and registry checksums, all public.
+# generic-api-key matches the `"libcrux-secrets",` dependency entry together
+# with the following `"libcrux-sha3"` entry from tinycloud-threshold's
+# libcrux-ml-dsa development dependency.
+[[allowlists]]
+description = "Cargo.lock libcrux-secrets / libcrux-sha3 dependency names"
+targetRules = ["generic-api-key"]
+condition = "AND"
+paths = ['''(^|/)Cargo\.lock$''']
+regexTarget = "match"
+regexes = ['''^libcrux-secrets",\r?\n "libcrux-sha3("| )$''']
