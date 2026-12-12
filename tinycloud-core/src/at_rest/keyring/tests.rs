@@ -2060,3 +2060,267 @@ async fn a_boot_after_a_failed_reseal_stays_refused_until_the_mirror_is_rewritte
     let k = open(&db, &mirror, &NEW_ROOT, off).await.unwrap();
     assert_eq!(k.state(), KeyringState::Unlocked);
 }
+
+const PURGED: &str = "tinycloud:key:test:purged";
+const NEIGHBOR: &str = "tinycloud:key:test:other";
+
+fn ledger_keys() -> Arc<crate::space_purge_ledger::LedgerKeys> {
+    Arc::new(
+        crate::space_purge_ledger::LedgerKeys::new(
+            "test".into(),
+            std::collections::BTreeMap::from([("test".into(), vec![7; 32])]),
+        )
+        .unwrap(),
+    )
+}
+
+/// A fence that serves, and the keyring that checks it.
+async fn fenced_open(
+    db: &DatabaseConnection,
+    mirror: &Arc<MemoryMirror>,
+    h: &Holders,
+    keys: &Arc<crate::space_purge_ledger::LedgerKeys>,
+) -> (
+    AtRestKeyring,
+    Arc<crate::space_purge_fence::SpacePurgeFence>,
+) {
+    let fence = Arc::new(crate::space_purge_fence::SpacePurgeFence::new(keys.clone()));
+    fence.set_serving_ready(true);
+    let k = open(db, mirror, &ROOT, config(h, None))
+        .await
+        .unwrap()
+        .with_space_purge_fence(Some(fence.clone()));
+    (k, fence)
+}
+
+/// The permanent fence a space purge writes for `space`.
+async fn fence_space(
+    db: &DatabaseConnection,
+    keys: &crate::space_purge_ledger::LedgerKeys,
+    space: &str,
+) {
+    use sea_orm::{ActiveModelTrait, ActiveValue::Set};
+    crate::models::space_purge_fence::ActiveModel {
+        kind: Set("space".into()),
+        target_hmac: Set(keys.target_hmac("test", "space", space).unwrap()),
+        hmac_key_id: Set("test".into()),
+        generation: Set(1),
+        fenced: Set(true),
+    }
+    .insert(db)
+    .await
+    .unwrap();
+}
+
+async fn dek_rows(db: &DatabaseConnection, space: &str) -> usize {
+    space_data_key::Entity::find()
+        .filter(space_data_key::Column::Space.eq(space))
+        .all(db)
+        .await
+        .unwrap()
+        .len()
+}
+
+async fn delete_dek_rows(db: &DatabaseConnection, space: &str) {
+    space_data_key::Entity::delete_many()
+        .filter(space_data_key::Column::Space.eq(space))
+        .exec(db)
+        .await
+        .unwrap();
+}
+
+fn dek_objects(k: &AtRestKeyring, mirror: &MemoryMirror, space: &str) -> Vec<String> {
+    let prefix = dek_mirror_prefix(&k.keys().unwrap().dek_tag.tag(space));
+    mirror
+        .names()
+        .into_iter()
+        .filter(|n| n.starts_with(&prefix))
+        .collect()
+}
+
+/// A second DEK for `space`, stored and mirrored.
+async fn add_second_dek(k: &AtRestKeyring, db: &DatabaseConnection, space: &str) {
+    let keys = k.keys().unwrap();
+    let (g, newest) = keys.newest();
+    let (wrapped, _) = new_dek(&newest.kek, space, DekId::new(2), g, &newest.ark_id);
+    let row = space_data_key::Model {
+        space: space.into(),
+        dek_id: 2,
+        generation: g as i32,
+        wrapped,
+        created_at: now_rfc3339(),
+    };
+    AtRestStore::new(db.clone())
+        .insert_dek(row.clone())
+        .await
+        .unwrap();
+    k.mirror_dek(&keys, &row).await.unwrap();
+}
+
+fn unknown_first_key<T>(result: Result<T, DataKeyError>) -> bool {
+    matches!(result, Err(DataKeyError::UnknownKey { dek_id }) if dek_id == DekId::new(1))
+}
+
+/// After a space purge deletes the rows and the DEK mirror objects, the
+/// space's keys are unknown, nothing is restored or created, and every other
+/// space's keys and mirror objects are untouched.
+#[tokio::test]
+async fn a_purged_space_has_no_data_key_row_or_mirror_object() {
+    let (db, mirror, h) = (db().await, Arc::new(MemoryMirror::default()), holders());
+    let keys = ledger_keys();
+    let (k, _fence) = fenced_open(&db, &mirror, &h, &keys).await;
+    k.current_key(PURGED).await.unwrap();
+    let neighbor = k.current_key(NEIGHBOR).await.unwrap();
+    assert_eq!(dek_rows(&db, PURGED).await, 1);
+    assert_eq!(dek_rows(&db, NEIGHBOR).await, 1);
+    let purged_objects = dek_objects(&k, &mirror, PURGED);
+    assert_eq!(purged_objects.len(), 1);
+    assert_eq!(dek_objects(&k, &mirror, NEIGHBOR).len(), 1);
+    let kept: Vec<String> = mirror
+        .names()
+        .into_iter()
+        .filter(|n| !purged_objects.contains(n))
+        .collect();
+    assert!(kept.iter().any(|n| n.starts_with(ARK_MIRROR_PREFIX)));
+    assert!(kept.iter().any(|n| n.contains("/escrow-")));
+
+    fence_space(&db, &keys, PURGED).await;
+    delete_dek_rows(&db, PURGED).await;
+    k.purge_space_mirror(PURGED).await.unwrap();
+
+    assert!(unknown_first_key(k.key(PURGED, DekId::new(1)).await));
+    assert!(unknown_first_key(k.current_key(PURGED).await));
+    assert!(dek_objects(&k, &mirror, PURGED).is_empty());
+    assert_eq!(dek_rows(&db, PURGED).await, 0);
+    assert_eq!(mirror.names(), kept);
+    assert_eq!(dek_rows(&db, NEIGHBOR).await, 1);
+    assert_eq!(
+        k.current_key(NEIGHBOR).await.unwrap().bytes(),
+        neighbor.bytes()
+    );
+    assert_eq!(
+        k.key(NEIGHBOR, DekId::new(1)).await.unwrap().bytes(),
+        neighbor.bytes()
+    );
+}
+
+/// A fenced space's DEK is never restored from a mirror object that is still
+/// present, and no key is made while the fence can't be read.
+#[tokio::test]
+async fn a_fenced_space_is_never_restored_from_its_mirror_object() {
+    let (db, mirror, h) = (db().await, Arc::new(MemoryMirror::default()), holders());
+    let keys = ledger_keys();
+    let (k, _) = fenced_open(&db, &mirror, &h, &keys).await;
+    k.current_key(PURGED).await.unwrap();
+    k.current_key(NEIGHBOR).await.unwrap();
+    drop(k);
+
+    fence_space(&db, &keys, PURGED).await;
+    delete_dek_rows(&db, PURGED).await;
+    let (k, fence) = fenced_open(&db, &mirror, &h, &keys).await;
+    assert_eq!(dek_objects(&k, &mirror, PURGED).len(), 1);
+    assert!(unknown_first_key(k.key(PURGED, DekId::new(1)).await));
+    assert!(unknown_first_key(k.current_key(PURGED).await));
+    assert_eq!(dek_rows(&db, PURGED).await, 0);
+
+    // An unfenced space whose row is missing waits for the fence state.
+    delete_dek_rows(&db, NEIGHBOR).await;
+    fence.set_serving_ready(false);
+    assert!(matches!(
+        k.key(NEIGHBOR, DekId::new(1)).await,
+        Err(DataKeyError::Backend(_))
+    ));
+    assert!(matches!(
+        k.current_key(NEIGHBOR).await,
+        Err(DataKeyError::Backend(_))
+    ));
+    assert_eq!(dek_rows(&db, NEIGHBOR).await, 0);
+    fence.set_serving_ready(true);
+    k.key(NEIGHBOR, DekId::new(1)).await.unwrap();
+    assert_eq!(dek_rows(&db, NEIGHBOR).await, 1);
+}
+
+/// Evicting a space drops every cached DEK of that space, current and by
+/// id, in the running process; other spaces stay cached.
+#[tokio::test]
+async fn evicting_a_space_drops_every_cached_data_key() {
+    let (db, mirror, h) = (db().await, Arc::new(MemoryMirror::default()), holders());
+    let k = open(&db, &mirror, &ROOT, config(&h, None)).await.unwrap();
+    let first = k.current_key("space-a").await.unwrap();
+    add_second_dek(&k, &db, "space-a").await;
+    k.key("space-a", DekId::new(1)).await.unwrap();
+    k.key("space-a", DekId::new(2)).await.unwrap();
+    let b = k.current_key("space-b").await.unwrap();
+
+    // Rows and mirror objects gone: only the caches still hold the keys.
+    for space in ["space-a", "space-b"] {
+        mirror.remove_prefix(&dek_mirror_prefix(&k.keys().unwrap().dek_tag.tag(space)));
+        delete_dek_rows(&db, space).await;
+    }
+    assert_eq!(
+        k.key("space-a", DekId::new(1)).await.unwrap().bytes(),
+        first.bytes()
+    );
+    k.key("space-a", DekId::new(2)).await.unwrap();
+
+    k.evict_space("space-a");
+    assert!(unknown_first_key(k.key("space-a", DekId::new(1)).await));
+    assert!(matches!(
+        k.key("space-a", DekId::new(2)).await,
+        Err(DataKeyError::UnknownKey { dek_id }) if dek_id == DekId::new(2)
+    ));
+    assert_eq!(
+        k.key("space-b", DekId::new(1)).await.unwrap().bytes(),
+        b.bytes()
+    );
+    assert_eq!(k.current_key("space-b").await.unwrap().bytes(), b.bytes());
+}
+
+/// Deleting a space's DEK mirror objects fails while the mirror is down,
+/// keeps every object for the retry, finishes on the retry, and is a no-op
+/// once done. A locked keyring refuses; one never provisioned has nothing.
+#[tokio::test]
+async fn purging_a_space_mirror_retries_until_done_and_is_idempotent() {
+    let (db, mirror, h) = (db().await, Arc::new(MemoryMirror::default()), holders());
+    let k = open(&db, &mirror, &ROOT, config(&h, None)).await.unwrap();
+    k.current_key("space-a").await.unwrap();
+    add_second_dek(&k, &db, "space-a").await;
+    k.current_key("space-b").await.unwrap();
+    assert_eq!(dek_objects(&k, &mirror, "space-a").len(), 2);
+
+    delete_dek_rows(&db, "space-a").await;
+    mirror.set_failing(true);
+    assert!(matches!(
+        k.purge_space_mirror("space-a").await,
+        Err(AtRestError::Mirror(_))
+    ));
+    mirror.set_failing(false);
+    assert_eq!(dek_objects(&k, &mirror, "space-a").len(), 2);
+
+    k.purge_space_mirror("space-a").await.unwrap();
+    assert!(dek_objects(&k, &mirror, "space-a").is_empty());
+    assert_eq!(dek_objects(&k, &mirror, "space-b").len(), 1);
+    k.purge_space_mirror("space-a").await.unwrap();
+    assert!(dek_objects(&k, &mirror, "space-a").is_empty());
+    let efp = k.escrow_view().await.unwrap().unwrap().efp;
+    let b_objects = dek_objects(&k, &mirror, "space-b");
+    drop(k);
+
+    let locked = open(&db, &mirror, &NEW_ROOT, config(&h, Some(efp)))
+        .await
+        .unwrap();
+    assert_eq!(locked.state(), KeyringState::Locked);
+    assert!(matches!(
+        locked.purge_space_mirror("space-b").await,
+        Err(AtRestError::Locked)
+    ));
+    assert!(b_objects.iter().all(|n| mirror.names().contains(n)));
+    drop(locked);
+
+    let (empty_db, empty_mirror) = (self::db().await, Arc::new(MemoryMirror::default()));
+    let unprovisioned = open(&empty_db, &empty_mirror, &ROOT, KeyringConfig::default())
+        .await
+        .unwrap();
+    assert_eq!(unprovisioned.state(), KeyringState::NotProvisioned);
+    unprovisioned.purge_space_mirror("space-a").await.unwrap();
+}

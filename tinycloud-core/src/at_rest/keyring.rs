@@ -22,9 +22,9 @@ use super::hierarchy::{
     Kek, WrapKey, W_LABEL,
 };
 use super::store::{
-    ark_mirror_name, dek_mirror_name, escrow_mirror_name, record_mirror_name, retired_mirror_name,
-    AtRestStore, KeyChange, KeyMirror, MirrorObjectTooLarge, MirroredArk, MirroredDek,
-    MirroredRetired, ARK_MIRROR_PREFIX, MIRROR_PREFIX, RETIRED_MIRROR_PREFIX,
+    ark_mirror_name, dek_mirror_name, dek_mirror_prefix, escrow_mirror_name, record_mirror_name,
+    retired_mirror_name, AtRestStore, KeyChange, KeyMirror, MirrorObjectTooLarge, MirroredArk,
+    MirroredDek, MirroredRetired, ARK_MIRROR_PREFIX, MIRROR_PREFIX, RETIRED_MIRROR_PREFIX,
 };
 use super::{in_write_lock, DataKey, DataKeyError, DataKeyProvider, DekId, ObjectNameKey};
 use crate::models::{at_rest_escrow, at_rest_key, space_data_key};
@@ -621,6 +621,9 @@ pub struct AtRestKeyring {
     escrow_mirrored: Mutex<Option<String>>,
     intake: tokio::sync::Mutex<ShareIntake>,
     dek_create: tokio::sync::Mutex<()>,
+    /// When set, a DEK is never restored or created for a space the fence
+    /// reports deleted.
+    purge_fence: Option<Arc<crate::space_purge_fence::SpacePurgeFence>>,
 }
 
 impl AtRestKeyring {
@@ -680,12 +683,76 @@ impl AtRestKeyring {
             escrow_mirrored: Mutex::new(None),
             intake: tokio::sync::Mutex::new(ShareIntake::new()),
             dek_create: tokio::sync::Mutex::new(()),
+            purge_fence: None,
         };
         keyring.load().await?;
         if keyring.state() == KeyringState::Unlocked {
             keyring.establish_escrow().await?;
         }
         Ok(keyring)
+    }
+
+    /// Check spaces against the node's permanent purge fence before a DEK is
+    /// restored from the mirror or created.
+    pub fn with_space_purge_fence(
+        mut self,
+        fence: Option<Arc<crate::space_purge_fence::SpacePurgeFence>>,
+    ) -> Self {
+        self.purge_fence = fence;
+        self
+    }
+
+    /// Drop every cached DEK of `space` from this process.
+    pub fn evict_space(&self, space: &str) {
+        self.current.lock().pop(space);
+        let mut deks = self.deks.lock();
+        let ids: Vec<(String, u32)> = deks
+            .iter()
+            .filter(|((s, _), _)| s == space)
+            .map(|(k, _)| k.clone())
+            .collect();
+        for id in ids {
+            deks.pop(&id);
+        }
+    }
+
+    /// Delete every DEK mirror object of a purged space and drop its cached
+    /// DEKs. Idempotent: run after the space's `space_data_key` rows are
+    /// deleted, and again until it succeeds. A locked keyring fails, so the
+    /// purge retries once the keys are available.
+    pub async fn purge_space_mirror(&self, space: &str) -> Result<(), AtRestError> {
+        self.evict_space(space);
+        let keys = match &*self.phase.read() {
+            Phase::NotProvisioned => return Ok(()),
+            Phase::Locked { .. } => return Err(AtRestError::Locked),
+            Phase::Unlocked(keys) => keys.clone(),
+        };
+        let prefix = dek_mirror_prefix(&keys.dek_tag.tag(space));
+        let names = self.mirror.list(&prefix).await.map_err(mirror_err)?;
+        for name in names {
+            self.mirror.delete(&name).await.map_err(mirror_err)?;
+        }
+        self.evict_space(space);
+        Ok(())
+    }
+
+    /// Refuse a space the purge fence reports deleted, and fail closed when
+    /// the fence state can't be read.
+    async fn refuse_if_fenced(&self, space: &str, dek_id: DekId) -> Result<(), DataKeyError> {
+        let Some(fence) = &self.purge_fence else {
+            return Ok(());
+        };
+        let space_id: tinycloud_auth::resource::SpaceId = space
+            .parse()
+            .map_err(|_| DataKeyError::UnknownKey { dek_id })?;
+        match fence.check(self.store.db(), &space_id).await {
+            Ok(()) => Ok(()),
+            Err(crate::space_purge_fence::FenceError::Deleted) => {
+                self.evict_space(space);
+                Err(DataKeyError::UnknownKey { dek_id })
+            }
+            Err(other) => Err(backend(other)),
+        }
     }
 
     /// Read the stored and mirrored rows and set the phase.
@@ -1818,6 +1885,7 @@ impl AtRestKeyring {
         if in_write_lock() {
             return Err(DataKeyError::NotPrepared);
         }
+        self.refuse_if_fenced(space, DekId::new(dek_id)).await?;
         let name = dek_mirror_name(&keys.dek_tag.tag(space), dek_id);
         let Some(bytes) = self.dek_object(&name).await? else {
             return Ok(None);
@@ -1970,10 +2038,13 @@ impl DataKeyProvider for AtRestKeyring {
                     Some(row) => row,
                     // A database restored to before this space's first DEK:
                     // objects may still be sealed under the mirrored one.
-                    None => match self.restore_dek(&keys, space, 1).await? {
-                        Some(row) => row,
-                        None => self.create_dek(&keys, space).await?,
-                    },
+                    None => {
+                        self.refuse_if_fenced(space, DekId::new(1)).await?;
+                        match self.restore_dek(&keys, space, 1).await? {
+                            Some(row) => row,
+                            None => self.create_dek(&keys, space).await?,
+                        }
+                    }
                 }
             }
         };

@@ -110,6 +110,9 @@ pub struct PurgeStores {
     /// `deletions.jsonl`, the handle the encryption service appends to. The
     /// owner-erasure step prunes erased owners from it (TC-2871 S5).
     pub deletions: Option<Arc<DeletionLedger>>,
+    /// The at-rest keyring, when configured: the object phase deletes the
+    /// space's DEK mirror objects and every phase evicts its cached DEKs.
+    pub at_rest_keyring: Option<Arc<tinycloud_core::at_rest::AtRestKeyring>>,
 }
 impl PurgeStores {
     /// The physical stores acceptance records sign, in executor order.
@@ -175,6 +178,7 @@ impl PurgeStores {
             sql_objects: Some(self.sql_objects.store()),
             keys,
             encryption: self.encryption.as_ref(),
+            at_rest_keyring: self.at_rest_keyring.as_deref(),
         }
     }
 }
@@ -341,6 +345,7 @@ pub struct SpacePurgeExecutor<'a> {
     pub sql_objects: Option<SqlPurgeStore<'a>>,
     pub keys: &'a LedgerKeys,
     pub encryption: Option<&'a ColumnEncryption>,
+    pub at_rest_keyring: Option<&'a tinycloud_core::at_rest::AtRestKeyring>,
 }
 impl SpacePurgeExecutor<'_> {
     /// Executes one accepted phase/batch under the exact exclusive lifetime
@@ -376,6 +381,9 @@ impl SpacePurgeExecutor<'_> {
                     .drain_and_evict_space(drain.space())
                     .await
                     .map_err(|_| PurgeExecutionError::Cache)?;
+            }
+            if let Some(keyring) = self.at_rest_keyring {
+                keyring.evict_space(&job.space);
             }
             Ok(())
         })
@@ -523,6 +531,20 @@ impl SpacePurgeExecutor<'_> {
             } else {
                 PhaseOutcome::LeaseLost
             });
+        }
+        // The space's data keys go before completion, each step committed and
+        // retried until it succeeds: the rows, then their mirror objects.
+        if !tinycloud_core::space_purge_database::delete_space_data_keys(self.db, job).await? {
+            return Ok(PhaseOutcome::LeaseLost);
+        }
+        if let Some(keyring) = self.at_rest_keyring {
+            self.keep_lease(job, async {
+                keyring
+                    .purge_space_mirror(&job.space)
+                    .await
+                    .map_err(|_| PurgeExecutionError::Storage)
+            })
+            .await?;
         }
         let completed =
             complete_purge_with_encryption(self.db, self.ledger, self.keys, job, self.encryption)

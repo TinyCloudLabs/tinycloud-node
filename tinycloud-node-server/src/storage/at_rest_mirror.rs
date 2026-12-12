@@ -344,4 +344,51 @@ mod tests {
             .unwrap_err();
         assert!(err.is::<MirrorObjectTooLarge>(), "{err}");
     }
+
+    /// One space's DEK objects share the `dek-<tag>-` prefix: listing it
+    /// finds every DEK id of that space and nothing of another space or the
+    /// ARK, and deleting them leaves the rest in place.
+    #[tokio::test]
+    async fn fs_mirror_lists_and_deletes_one_spaces_data_key_objects() {
+        let dir = tempfile::tempdir().unwrap();
+        let m = FsKeyMirror::new(dir.path().to_path_buf());
+        let purged = [
+            "_tc/at-rest/dek-aa11-0000000001.json",
+            "_tc/at-rest/dek-aa11-0000000002.json",
+        ];
+        let kept = [
+            "_tc/at-rest/dek-aa111-0000000001.json",
+            "_tc/at-rest/dek-bb22-0000000001.json",
+            "_tc/at-rest/ark-0000000001-ab.json",
+            "_tc/at-rest/escrow-cd.json",
+        ];
+        for name in purged.iter().chain(&kept) {
+            m.put(name, b"key".to_vec()).await.unwrap();
+        }
+        std::fs::write(
+            dir.path()
+                .join("_tc/at-rest/dek-aa11-0000000003.json.0123456789abcdef.tmp"),
+            b"partial",
+        )
+        .unwrap();
+
+        let mut listed = m.list("_tc/at-rest/dek-aa11-").await.unwrap();
+        listed.sort();
+        assert_eq!(listed, purged.map(String::from).to_vec());
+        for name in &listed {
+            m.delete(name).await.unwrap();
+        }
+        assert!(m.list("_tc/at-rest/dek-aa11-").await.unwrap().is_empty());
+        for name in &listed {
+            m.delete(name).await.unwrap();
+            assert_eq!(m.get(name).await.unwrap(), None);
+        }
+        for name in kept {
+            assert_eq!(m.get(name).await.unwrap(), Some(b"key".to_vec()), "{name}");
+        }
+        assert_eq!(
+            m.list("_tc/at-rest/dek-bb22-").await.unwrap(),
+            vec!["_tc/at-rest/dek-bb22-0000000001.json".to_string()]
+        );
+    }
 }

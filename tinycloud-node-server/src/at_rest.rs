@@ -719,6 +719,7 @@ pub async fn setup(
     root_env: &RootEnv,
     db: RecoveringConnection,
     sqlite_writer_lock: Option<Arc<tokio::sync::Mutex<()>>>,
+    purge_fence: Option<Arc<tinycloud_core::space_purge_fence::SpacePurgeFence>>,
     tee: Option<&TeeContext>,
     tee_indicated: Option<&str>,
 ) -> Result<()> {
@@ -817,7 +818,8 @@ pub async fn setup(
         },
     )
     .await
-    .context("at-rest keys")?;
+    .context("at-rest keys")?
+    .with_space_purge_fence(purge_fence);
     if runtime.keyring.set(Arc::new(keyring)).is_err() {
         bail!("at-rest keys were already set up");
     }

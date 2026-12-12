@@ -165,6 +165,7 @@ async fn postgres_filesystem_executor_drains_defers_claims_and_resumes_exact_pre
         sql_objects: Some(SqlPurgeStore::FileSystem(&sql_store)),
         keys: &keys,
         encryption: None,
+        at_rest_keyring: None,
     };
     let recent = claim_specific(&db, &uuid::Uuid::new_v4().to_string(), &purge_id)
         .await
@@ -242,6 +243,7 @@ async fn postgres_filesystem_executor_drains_defers_claims_and_resumes_exact_pre
         sql_objects: Some(SqlPurgeStore::FileSystem(&sql_store)),
         keys: &keys,
         encryption: None,
+        at_rest_keyring: None,
     };
     let mut complete = false;
     for _ in 0..12 {

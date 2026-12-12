@@ -12,7 +12,7 @@ pub struct ClaimedPurge {
     pub lease_token: String,
 }
 
-fn postgres(conn: &impl ConnectionTrait) -> Result<(), DbErr> {
+pub(crate) fn postgres(conn: &impl ConnectionTrait) -> Result<(), DbErr> {
     if conn.get_database_backend() != DatabaseBackend::Postgres {
         return Err(DbErr::Custom(
             "space purge worker requires PostgreSQL".into(),

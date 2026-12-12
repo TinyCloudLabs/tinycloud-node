@@ -809,6 +809,7 @@ async fn reconcile_purge_ledger_inner(
         }),
         sql_objects: space_purge_executor::PurgeSqlObjects::open(&config.storage).await?,
         encryption: None,
+        at_rest_keyring: None,
         // The node holds the ledger's lock while it runs; this command is
         // run with the node stopped.
         deletions: match config.encryption_network.deletion_ledger_path.clone() {
@@ -1622,6 +1623,7 @@ async fn app_with_control_inner(
         &root_env,
         seed_conn.clone(),
         tinycloud.sqlite_writer_lock(),
+        tinycloud.space_purge_fence().cloned(),
         tee_context.as_ref(),
         dstack_indication(&tinycloud_config.tee),
     ))
@@ -1738,6 +1740,7 @@ async fn app_with_control_inner(
                     .await?,
                 encryption: Some(column_encryption),
                 deletions: deletion_ledger.clone(),
+                at_rest_keyring: at_rest_runtime.keyring().cloned(),
             });
             let runtime = runtime.with_storage_layout(stores.layout().map_err(anyhow::Error::msg)?);
             let report = Box::pin(runtime.reconcile(&stores))

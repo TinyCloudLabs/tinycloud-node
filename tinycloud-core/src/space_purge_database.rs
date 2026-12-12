@@ -5,7 +5,7 @@ use crate::{
     encryption_network::NetworkId,
     models::space_retirement,
     space_purge_ledger::LedgerKeys,
-    space_purge_worker::{renew, ClaimedPurge},
+    space_purge_worker::{postgres, renew, ClaimedPurge},
 };
 use sea_orm::{
     ConnectionTrait, DatabaseBackend, DatabaseTransaction, DbErr, Statement, TransactionTrait,
@@ -472,6 +472,35 @@ pub async fn reap_artifact_parts(
         ))
         .await?
         .is_none())
+}
+
+/// Delete the space's `space_data_key` rows in their own committed step of
+/// the object phase, before its DEK mirror objects are deleted and before the
+/// terminal transaction. Returns `false` if the lease was lost. The terminal
+/// transaction deletes the same rows again, so a retry is harmless.
+pub async fn delete_space_data_keys(
+    db: &sea_orm::DatabaseConnection,
+    job: &ClaimedPurge,
+) -> Result<bool, DbErr> {
+    postgres(db)?;
+    if job.phase != "objects" {
+        return Err(DbErr::Custom(
+            "purge data keys outside the object phase".into(),
+        ));
+    }
+    let tx = db.begin().await?;
+    if !renew(&tx, job).await? {
+        tx.rollback().await?;
+        return Ok(false);
+    }
+    tx.execute(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        "DELETE FROM space_data_key WHERE space=$1",
+        [job.space.clone().into()],
+    ))
+    .await?;
+    tx.commit().await?;
+    Ok(true)
 }
 
 /// Remove physical-object inventory only after the object phase has verified

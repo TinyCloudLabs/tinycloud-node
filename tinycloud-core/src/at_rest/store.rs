@@ -39,8 +39,9 @@ pub trait KeyMirror: Send + Sync {
     async fn get(&self, name: &str) -> Result<Option<Vec<u8>>, MirrorError>;
     /// Names under `prefix`, in any order.
     async fn list(&self, prefix: &str) -> Result<Vec<String>, MirrorError>;
-    /// Remove an object; absent is fine. Only used to retire key material
-    /// that never protected anything.
+    /// Remove an object; absent is fine. Used to retire root key material
+    /// that never protected anything, and to delete a purged space's DEK
+    /// mirror objects.
     async fn delete(&self, name: &str) -> Result<(), MirrorError>;
 }
 
@@ -97,6 +98,11 @@ pub(crate) fn record_mirror_name(efp: &str) -> String {
 /// the bucket listing doesn't name spaces.
 pub(crate) fn dek_mirror_name(tag: &str, dek_id: u32) -> String {
     format!("{MIRROR_PREFIX}dek-{tag}-{dek_id:010}.json")
+}
+
+/// The prefix every DEK mirror object of one space shares.
+pub(crate) fn dek_mirror_prefix(tag: &str) -> String {
+    format!("{MIRROR_PREFIX}dek-{tag}-")
 }
 
 /// Mirror object format version; a newer one is refused, never guessed at.
@@ -235,6 +241,11 @@ impl AtRestStore {
     pub fn with_sqlite_writer_lock(mut self, lock: Option<Arc<Mutex<()>>>) -> Self {
         self.sqlite_writer_lock = lock;
         self
+    }
+
+    /// The connection the store reads and writes through.
+    pub(crate) fn db(&self) -> &RecoveringConnection {
+        &self.db
     }
 
     async fn writer(&self) -> Option<tokio::sync::MutexGuard<'_, ()>> {
