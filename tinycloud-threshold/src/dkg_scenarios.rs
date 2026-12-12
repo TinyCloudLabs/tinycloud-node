@@ -292,6 +292,52 @@ fn a_false_complaint_also_aborts_and_blames_the_complainant() {
 }
 
 #[test]
+fn out_of_family_complaint_or_audit_report_blames_complainant_not_leader() {
+    let f = genesis_fixture(2, 3, 0x5e);
+    let bogus = SubsetMask::new(0b111).unwrap();
+    // In 2-of-3 the family has 2-element masks only; 0b111 is outside the family
+    // even though it contains member 2 and has leader 1.
+    let r_abort = run(&f, 13, &mut |f, round, out| {
+        if round == 4 {
+            rewrite::<DkgRound4Msg>(f, 4, out, 2, |m| {
+                m.complaints.push(bogus);
+                m.encode()
+            });
+        }
+    });
+    assert_eq!(r_abort.verify(&f), Err(Error::CeremonyAborted));
+    assert_eq!(
+        dkg_verify_abort_blame(
+            &f.ceremony,
+            &r_abort.aborted(),
+            idx(2),
+            bogus,
+            &f.ceremony_seed(idx(2)),
+        ),
+        Ok(DkgBlame::Complainant(idx(2)))
+    );
+
+    let r_audit = run(&f, 14, &mut |f, round, out| {
+        if round == 5 {
+            rewrite::<DkgRound5Msg>(f, 5, out, 2, |_| {
+                DkgRound5Msg::LatticeMismatch(vec![bogus]).encode()
+            });
+        }
+    });
+    assert_eq!(r_audit.verify(&f), Err(Error::CeremonyAborted));
+    assert_eq!(
+        dkg_verify_audit_blame(
+            &f.ceremony,
+            &r_audit.transcript(),
+            idx(2),
+            bogus,
+            &f.ceremony_seed(idx(2)),
+        ),
+        Ok(DkgBlame::Complainant(idx(2)))
+    );
+}
+
+#[test]
 fn a_mismatched_reveal_is_reported_by_a_co_holder() {
     // Leader 1 commits to and reveals a `t_U` unrelated to its dealt seed and
     // re-seals the dealing so the opening still succeeds.

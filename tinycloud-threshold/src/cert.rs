@@ -569,15 +569,23 @@ impl VerifiedCertificate {
     }
 }
 
-/// Private ceremony output for one member, pending certificate binding.
-pub struct CandidateShare {
-    transcript: TranscriptHash,
-    index: MemberIndex,
-    subsets: Vec<(SubsetMask, Zeroizing<[u8; 32]>)>,
-    epoch_xwing_seed: Zeroizing<[u8; 32]>,
+#[derive(Zeroize, ZeroizeOnDrop)]
+struct SubsetSeed {
+    #[zeroize(skip)]
+    mask: SubsetMask,
+    seed: Zeroizing<[u8; 32]>,
 }
 
-impl ZeroizeOnDrop for CandidateShare {}
+/// Private ceremony output for one member, pending certificate binding.
+#[derive(Zeroize, ZeroizeOnDrop)]
+pub struct CandidateShare {
+    #[zeroize(skip)]
+    transcript: TranscriptHash,
+    #[zeroize(skip)]
+    index: MemberIndex,
+    subsets: Vec<SubsetSeed>,
+    epoch_xwing_seed: Zeroizing<[u8; 32]>,
+}
 
 impl fmt::Debug for CandidateShare {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -598,7 +606,10 @@ impl CandidateShare {
         let share = Self {
             transcript,
             index,
-            subsets,
+            subsets: subsets
+                .into_iter()
+                .map(|(mask, seed)| SubsetSeed { mask, seed })
+                .collect(),
             epoch_xwing_seed,
         };
         share.check_masks()?;
@@ -610,11 +621,11 @@ impl CandidateShare {
             return Err(Error::InvalidSubsetMask);
         }
         let mut previous = 0u8;
-        for (mask, _) in &self.subsets {
-            if mask.get() <= previous || !mask.contains(self.index) {
+        for entry in &self.subsets {
+            if entry.mask.get() <= previous || !entry.mask.contains(self.index) {
                 return Err(Error::InvalidSubsetMask);
             }
-            previous = mask.get();
+            previous = entry.mask.get();
         }
         Ok(())
     }
@@ -636,9 +647,9 @@ impl CandidateShare {
         e.fixed(self.transcript.as_bytes());
         e.u16(self.index.get());
         e.count_u8(self.subsets.len());
-        for (mask, seed) in &self.subsets {
-            e.u8(mask.get());
-            e.fixed(seed.as_slice());
+        for entry in &self.subsets {
+            e.u8(entry.mask.get());
+            e.fixed(entry.seed.as_slice());
         }
         e.fixed(self.epoch_xwing_seed.as_slice());
         Zeroizing::new(e.finish())
@@ -665,14 +676,15 @@ impl CandidateShare {
 }
 
 /// A member share bound to a verified certificate.
+#[derive(Zeroize, ZeroizeOnDrop)]
 pub struct KeyShare {
+    #[zeroize(skip)]
     context: KeyContext,
+    #[zeroize(skip)]
     index: MemberIndex,
-    subsets: Vec<(SubsetMask, Zeroizing<[u8; 32]>)>,
+    subsets: Vec<SubsetSeed>,
     epoch_xwing_seed: Zeroizing<[u8; 32]>,
 }
-
-impl ZeroizeOnDrop for KeyShare {}
 
 impl fmt::Debug for KeyShare {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -686,7 +698,7 @@ impl fmt::Debug for KeyShare {
 impl KeyShare {
     /// Bind a candidate to its certificate after re-deriving every public value.
     pub(crate) fn bind(
-        candidate: CandidateShare,
+        mut candidate: CandidateShare,
         cert: &VerifiedCertificate,
     ) -> Result<Self, Error> {
         let body = cert.body();
@@ -695,7 +707,7 @@ impl KeyShare {
         }
         let threshold = body.material.threshold;
         let member = cert.member(candidate.index)?;
-        let masks: Vec<SubsetMask> = candidate.subsets.iter().map(|(m, _)| *m).collect();
+        let masks: Vec<SubsetMask> = candidate.subsets.iter().map(|entry| entry.mask).collect();
         if masks != subsets_containing(candidate.index, threshold) {
             return Err(Error::InvalidSubsetMask);
         }
@@ -707,15 +719,15 @@ impl KeyShare {
                 .unwrap_or(&[0; 32]),
         );
         let a_hat = expand_a(&rho);
-        for (mask, seed) in &candidate.subsets {
+        for entry in &candidate.subsets {
             let expected = body
                 .material
                 .subset_t_hashes
                 .iter()
-                .find(|(m, _)| m == mask)
+                .find(|(m, _)| *m == entry.mask)
                 .map(|(_, h)| h)
                 .ok_or(Error::InvalidSubsetMask)?;
-            let mut t_u = subset_public(&a_hat, seed);
+            let mut t_u = subset_public(&a_hat, &entry.seed);
             let hash = subset_t_hash(&t_u);
             t_u.zeroize();
             if !bool::from(hash.ct_eq(expected)) {
@@ -728,8 +740,8 @@ impl KeyShare {
         Ok(Self {
             context: cert.key_context().clone(),
             index: candidate.index,
-            subsets: candidate.subsets,
-            epoch_xwing_seed: candidate.epoch_xwing_seed,
+            subsets: core::mem::take(&mut candidate.subsets),
+            epoch_xwing_seed: core::mem::take(&mut candidate.epoch_xwing_seed),
         })
     }
 
@@ -745,8 +757,11 @@ impl KeyShare {
 
     /// Expanded signing material for threshold signing.
     pub fn signing_share(&self) -> Result<SigningShare, Error> {
-        let seeds: Vec<(SubsetMask, &[u8; 32])> =
-            self.subsets.iter().map(|(m, s)| (*m, &**s)).collect();
+        let seeds: Vec<(SubsetMask, &[u8; 32])> = self
+            .subsets
+            .iter()
+            .map(|entry| (entry.mask, &*entry.seed))
+            .collect();
         SigningShare::from_subset_seeds(self.index, self.context.threshold, &seeds)
     }
 
@@ -1033,7 +1048,7 @@ pub(crate) mod tests {
         let mut c = fresh();
         let x = c.remove(0);
         let mut wrong = CandidateShare::decode(&x.encode()).unwrap();
-        wrong.subsets[0].1[0] ^= 1;
+        wrong.subsets[0].seed[0] ^= 1;
         assert_eq!(
             KeyShare::bind(wrong, &cert).unwrap_err(),
             Error::InvalidShareCommitment

@@ -336,6 +336,14 @@ impl SigningShare {
         }
         Ok((s1, s2))
     }
+
+    #[cfg(test)]
+    pub(crate) fn partial_secret_for_test(
+        &self,
+        active: SubsetMask,
+    ) -> Result<(VecL, VecK), Error> {
+        self.partial_secret(active)
+    }
 }
 
 /// The public data a signing round is checked against: the certificate
@@ -674,6 +682,40 @@ impl SignedSignEnvelope {
         self.round
     }
 
+    /// The session identifier.
+    pub fn session_id(&self) -> &SignSessionId {
+        &self.session_id
+    }
+
+    /// Check the signature and decode a single envelope for `cohort`.
+    pub(crate) fn verify_payload<M: SignRoundMessage>(
+        &self,
+        cohort: &SigningCohort,
+    ) -> Result<M, Error> {
+        if self.cert_digest != cohort.cert_digest || self.round != M::ROUND {
+            return Err(Error::InvalidRound);
+        }
+        let body = envelope_body(
+            &self.session_id,
+            &self.cert_digest,
+            self.round,
+            self.member,
+            &self.payload,
+        );
+        cohort
+            .member_key(self.member)?
+            .verify(SIGN_ENVELOPE_CONTEXT, &body, &self.signature)?;
+        let msg = M::decode(&self.payload)?;
+        if msg.session_id() != &self.session_id {
+            return Err(Error::InvalidRound);
+        }
+        check_active_mask(msg.active_mask(), cohort.threshold)?;
+        if !msg.active_mask().contains(self.member) {
+            return Err(Error::InvalidIndex);
+        }
+        Ok(msg)
+    }
+
     /// `body || signature`.
     pub fn encode(&self) -> Vec<u8> {
         let mut out = envelope_body(
@@ -869,6 +911,8 @@ pub struct SignRound2State {
     #[zeroize(skip)]
     commitment: [u8; COMMITMENT_LEN],
     #[zeroize(skip)]
+    r1_commitments: Vec<(MemberIndex, [u8; COMMITMENT_LEN])>,
+    #[zeroize(skip)]
     mu: [u8; 64],
 }
 
@@ -1038,6 +1082,7 @@ pub fn sign_round2(
     }
     let mu = message_representative(&cohort.tr, ctx, msg);
     let params = ThresholdMlDsaParams::for_threshold(cohort.threshold)?;
+    let r1_commitments: Vec<(MemberIndex, [u8; COMMITMENT_LEN])> = r1.commitments().collect();
     let out = SignRound2Msg {
         session_id: state.session_id,
         active_mask: state.active_mask,
@@ -1052,6 +1097,7 @@ pub fn sign_round2(
         cert_digest: state.cert_digest,
         st: core::mem::take(&mut state.st),
         commitment: state.commitment,
+        r1_commitments,
         mu,
     };
     Ok((out, next))
@@ -1091,6 +1137,14 @@ pub fn sign_round3(
     let own = r1.get(state.member).ok_or(Error::OwnMessageOmitted)?;
     if !bool::from(own.commitment.ct_eq(&state.commitment)) {
         return Err(Error::OwnMessageOmitted);
+    }
+    if r1.entries().len() != state.r1_commitments.len()
+        || r1
+            .commitments()
+            .zip(state.r1_commitments.iter())
+            .any(|((m1, c1), (m2, c2))| m1 != *m2 || !bool::from(c1.ct_eq(c2)))
+    {
+        return Err(Error::CommitmentMismatch);
     }
     let params = ThresholdMlDsaParams::for_threshold(cohort.threshold)?;
     for member in state.active_mask.members() {
@@ -1153,7 +1207,7 @@ pub fn sign_round3(
             &state.cert_digest,
             state.active_mask,
             &state.mu,
-            r1.commitments(),
+            state.r1_commitments.iter().copied(),
         ),
         k_batch: params.k_batch,
         z_buf,
@@ -1616,6 +1670,58 @@ pub(crate) mod tests {
             Error::CommitmentMismatch
         );
         assert!(rounds_for([b"m", b"m"], false, &mut rng).is_ok());
+
+        // Replacing a co-signer's Round 1 commitment after Round 2 must be refused even when
+        // the replacement Round 2 opens the replacement Round 1 validly.
+        let (states, env1) = round1_envelopes(&d, active, session, &mut rng);
+        let r1 = AuthenticatedSignRound::verify(&d.cohort, &session, active, &env1).unwrap();
+        let mut states = states.into_iter();
+        let s1_member1 = states.next().unwrap();
+        let (out2_member1, s2_member1) =
+            sign_round2(s1_member1, &d.cohort, b"m", b"", &r1).unwrap();
+        let env2_member1 =
+            SignedSignEnvelope::sign(&d.keys[0], &d.cohort, d.shares[0].index(), &out2_member1)
+                .unwrap();
+
+        let (m1_new_member3, s1_new_member3) =
+            sign_round1(&d.shares[2], &d.cohort, session, active, &mut rng).unwrap();
+        let env1_new_member3 =
+            SignedSignEnvelope::sign(&d.keys[2], &d.cohort, d.shares[2].index(), &m1_new_member3)
+                .unwrap();
+        let r1_swapped = AuthenticatedSignRound::verify(
+            &d.cohort,
+            &session,
+            active,
+            &[env1[0].clone(), env1_new_member3],
+        )
+        .unwrap();
+        let (out2_new_member3, _) =
+            sign_round2(s1_new_member3, &d.cohort, b"m", b"", &r1_swapped).unwrap();
+        let env2_new_member3 = SignedSignEnvelope::sign(
+            &d.keys[2],
+            &d.cohort,
+            d.shares[2].index(),
+            &out2_new_member3,
+        )
+        .unwrap();
+        let r2_swapped = AuthenticatedSignRound::verify(
+            &d.cohort,
+            &session,
+            active,
+            &[env2_member1, env2_new_member3],
+        )
+        .unwrap();
+        assert_eq!(
+            sign_round3(
+                s2_member1,
+                &d.shares[0],
+                &d.cohort,
+                &r1_swapped,
+                &r2_swapped
+            )
+            .unwrap_err(),
+            Error::CommitmentMismatch
+        );
     }
 
     #[test]

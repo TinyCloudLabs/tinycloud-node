@@ -345,4 +345,43 @@ fn phase_b_rejects_conflicting_slots_and_commitments() {
     // A wrong quorum signature is refused.
     let slots = reshare_escrow_assemble(&c1.cert, &header, &msgs[..1]);
     assert!(slots.is_err());
+    // Duplicate slot messages or Direct headers are refused in Phase B.
+    assert_eq!(
+        reshare_escrow_assemble(&c1.cert, &header, &[msgs[0].clone(), msgs[0].clone()]),
+        Err(Error::InvalidCeremony)
+    );
+    assert_eq!(
+        reshare_escrow_assemble(
+            &c1.cert,
+            &header,
+            &[
+                msgs[0].clone(),
+                msgs[1].clone(),
+                msgs[2].clone(),
+                msgs[0].clone()
+            ]
+        ),
+        Err(Error::InvalidCeremony)
+    );
+    let direct_c1 = wrap_key(&c1.cert, &id, &DataKey::generate(&mut rng), &mut rng).unwrap();
+    assert_eq!(
+        reshare_escrow_assemble(&c1.cert, direct_c1.header_body(), &msgs),
+        Err(Error::ContextMismatch)
+    );
+    assert_eq!(
+        reshare_escrow_slots(
+            &c1.cert,
+            &states[0],
+            &c1.keys[0],
+            &id,
+            direct_c1.header_body(),
+        ),
+        Err(Error::ContextMismatch)
+    );
+    // reshare_commit_support requires direct predecessor digest and epoch + 1.
+    let c2 = successor(&c1, 2, 3, 0xa8, false);
+    assert_eq!(
+        reshare_commit_support(&c2.cert, h, online, &commits),
+        Err(Error::ContextMismatch)
+    );
 }

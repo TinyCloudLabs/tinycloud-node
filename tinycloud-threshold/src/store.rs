@@ -189,7 +189,7 @@ fn encode_state(state: &State) -> Vec<u8> {
 }
 
 fn decode_state(bytes: &[u8]) -> Result<State, StoreError> {
-    let mut d = Decoder::new(bytes)?;
+    let mut d = Decoder::with_cap(bytes, crate::encoding::TRANSCRIPT_CAP)?;
     if d.u8()? != STATE_VERSION {
         return Err(Error::InvalidEncoding.into());
     }
@@ -1085,11 +1085,6 @@ impl ShareStore {
             // commit.
             for path in &owed_erasures {
                 erase_share_file(path)?;
-            }
-
-            if state.pin != computed_pin || state_dirty {
-                state.pin = computed_pin;
-                write_atomic(&network_dir.join("state"), &encode_state(&state))?;
             }
         }
 

@@ -572,4 +572,138 @@ fn codecs_are_versioned_and_bounded() {
     // Proof records: unknown versions, trailing bytes and oversize input.
     assert!(decode_proof(&[1, 0]).is_err());
     assert!(decode_proof(&vec![PROOF_VERSION; PROOF_CAP + 1]).is_err());
+
+    // State records past MESSAGE_CAP (65,536 bytes) still decode and reopen cleanly
+    // well below MAX_SEEN_CEREMONIES / MAX_RETIRED.
+    let large_state = State {
+        seen_ceremonies: (0u32..3_000)
+            .map(|i| {
+                let mut id = [0u8; 32];
+                id[..4].copy_from_slice(&i.to_be_bytes());
+                CeremonyId::new(id)
+            })
+            .collect(),
+        ..State::default()
+    };
+    let large_bytes = encode_state(&large_state);
+    assert!(large_bytes.len() > crate::encoding::MESSAGE_CAP);
+    assert_eq!(
+        encode_state(&decode_state(&large_bytes).unwrap()),
+        large_bytes
+    );
+    fs::write(net.join("state"), &large_bytes).unwrap();
+    let reopened = open(&d.0, &node).unwrap();
+    assert_eq!(
+        reopened.inner.lock().unwrap().state.seen_ceremonies.len(),
+        3_000
+    );
+}
+
+#[test]
+fn replacing_candidate_invalidates_earlier_activation_states() {
+    let mut rng = ChaCha20Rng::from_seed([0x53; 32]);
+    let f0 = genesis_fixture(2, 3, 0x53);
+    let nodes = f0.members.clone();
+    let keys: Vec<MemberSigningKey> = nodes.iter().map(|m| m.key.clone()).collect();
+    let dirs: Vec<TempDir> = nodes.iter().map(|_| TempDir::new()).collect();
+    let stores: Vec<ShareStore> = dirs
+        .iter()
+        .zip(&nodes)
+        .map(|(d, m)| open(&d.0, &m.node).unwrap())
+        .collect();
+
+    // Activate generation 0 so both competing successor candidates bind to the
+    // same pinned predecessor and identical node DIDs.
+    let run0 = honest(&f0, 0x53);
+    let g0 = certify(&f0, &run0, None);
+    let receipts0 = install(&stores, &f0, run0, &g0);
+    let proof0 = activate(&stores, &keys, &g0, &receipts0, &mut rng);
+    for s in &stores {
+        s.record_activation(g0.signed(), &proof0, &signers())
+            .unwrap();
+    }
+    let old = cohort_of(&stores, &g0, &keys);
+
+    // Install first unactivated candidate `g_a` and create both R1 and R2 activation states.
+    let f_a = successor(signers(), &g0, &nodes, 0x54);
+    let mut run_a = honest(&f_a, 0x54);
+    let g_a = certify(&f_a, &run_a, Some(&dealt(&old)));
+    let receipts_a: Vec<ReadinessReceipt> = nodes
+        .iter()
+        .map(|m| ReadinessReceipt::sign(g_a.body(), m.index, &m.key).unwrap())
+        .collect();
+    let (_, cand_a_0) = run_a.outcomes.remove(0).unwrap();
+    let (_, cand_a_1) = run_a.outcomes.remove(0).unwrap();
+    assert_eq!(
+        stores[0].accept_ceremony(&f_a.ceremony).unwrap(),
+        AcceptOutcome::Fresh
+    );
+    stores[0]
+        .install_candidate(g_a.signed(), cand_a_0, &f_a.ceremony, &signers())
+        .unwrap();
+    stores[0].mark_receipt_sent().unwrap();
+
+    let cohort_a = g_a.signing_cohort().unwrap();
+    let active = active_sets(g_a.key_context().threshold())[0];
+    let session = SignSessionId::new([0x44; 32]);
+    let (msg1_0, st1_0) = stores[0]
+        .activation_sign_round1(session, active, &mut rng)
+        .unwrap();
+    let share_a_1 = KeyShare::bind(cand_a_1, &g_a)
+        .unwrap()
+        .signing_share()
+        .unwrap();
+    let (msg1_1, st1_1) =
+        crate::mldsa_thresh::sign_round1(&share_a_1, &cohort_a, session, active, &mut rng).unwrap();
+    let r1_a = AuthenticatedSignRound::verify(
+        &cohort_a,
+        &session,
+        active,
+        &[
+            SignedSignEnvelope::sign(&keys[0], &cohort_a, idx(0), &msg1_0).unwrap(),
+            SignedSignEnvelope::sign(&keys[1], &cohort_a, idx(1), &msg1_1).unwrap(),
+        ],
+    )
+    .unwrap();
+    let (msg2_0, st2_0) = stores[0]
+        .activation_sign_round2(st1_0, &receipts_a, ReadyQuorum::AllHolders, &r1_a)
+        .unwrap();
+    let pre_a = activation_preimage(g_a.body(), &receipts_a).unwrap();
+    let (msg2_1, _) = sign_round2(st1_1, &cohort_a, &pre_a, ACTIVATION_CONTEXT, &r1_a).unwrap();
+    let r2_a = AuthenticatedSignRound::verify(
+        &cohort_a,
+        &session,
+        active,
+        &[
+            SignedSignEnvelope::sign(&keys[0], &cohort_a, idx(0), &msg2_0).unwrap(),
+            SignedSignEnvelope::sign(&keys[1], &cohort_a, idx(1), &msg2_1).unwrap(),
+        ],
+    )
+    .unwrap();
+    let (_, st1_stale) = stores[0]
+        .activation_sign_round1(SignSessionId::new([0x45; 32]), active, &mut rng)
+        .unwrap();
+
+    // Replace the unactivated candidate on `stores[0]` with fresh ceremony `f_b` / `g_b`.
+    let f_b = successor(signers(), &g0, &nodes, 0x55);
+    let mut run_b = honest(&f_b, 0x55);
+    let g_b = certify(&f_b, &run_b, Some(&dealt(&old)));
+    let (_, cand_b_0) = run_b.outcomes.remove(0).unwrap();
+    assert_eq!(
+        stores[0].accept_ceremony(&f_b.ceremony).unwrap(),
+        AcceptOutcome::Fresh
+    );
+    stores[0]
+        .install_candidate(g_b.signed(), cand_b_0, &f_b.ceremony, &signers())
+        .unwrap();
+    stores[0].mark_receipt_sent().unwrap();
+
+    assert!(matches!(
+        stores[0].activation_sign_round2(st1_stale, &receipts_a, ReadyQuorum::AllHolders, &r1_a),
+        Err(StoreError::ActivationState)
+    ));
+    assert!(matches!(
+        stores[0].activation_sign_round3(st2_0, &r1_a, &r2_a),
+        Err(StoreError::ActivationState)
+    ));
 }

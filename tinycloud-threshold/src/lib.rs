@@ -96,7 +96,10 @@ pub use reshare::{
     ReshareDealing, ReshareMemberState, ReshareSlotsMsg, SubDealing, RESHARE_COMMIT_CONTEXT,
     RESHARE_DEAL_CONTEXT, RESHARE_SLOTS_CONTEXT,
 };
-pub use sign_audit::{audit_signing_session, SignAudit, SignFinding, SubsetPublicVectors};
+pub use sign_audit::{
+    audit_signing_session, find_round1_equivocator, MemberSignStats, SignAudit, SignFinding,
+    SigningSessionTracker, SubsetPublicVectors,
+};
 pub use store::{
     AcceptOutcome, ActivationProof, ActivationRound1State, ActivationRound2State,
     RetiredGeneration, ShareStore, StoreError, PROOF_CAP,

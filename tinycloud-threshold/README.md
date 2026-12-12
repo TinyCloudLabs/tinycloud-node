@@ -13,7 +13,7 @@ The crate is a workspace member with `publish = false`. No other workspace crate
 | `subsets` | Subset families, leaders and balanced partitions for the admissible shapes |
 | `lattice` | ML-DSA-65 ring arithmetic, encodings and the fixed-point hyperball sampler (crate-private) |
 | `mldsa_thresh` | Member keys, three-round threshold signing, signed round envelopes, signature combination |
-| `sign_audit` | Per-member checks of one signing session's public messages |
+| `sign_audit` | Per-member signing audit, Round 1 equivocation check and retry active-set tracker |
 | `seal` | Hybrid X-Wing HPKE sealing |
 | `ceremony` | Owner-authorized ceremony statements, member messages and owner-closed rounds |
 | `dkg` | Five-round key generation and `dkg_verify_transcript` |

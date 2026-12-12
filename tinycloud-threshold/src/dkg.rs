@@ -1033,9 +1033,15 @@ pub fn dkg_verify_abort_blame(
     let complained = m4
         .get(usize::from(complainant.get()).wrapping_sub(1))
         .is_some_and(|m| m.complaints.contains(&mask));
-    let leader = leader_of(mask)?;
-    if !complained || !mask.contains(complainant) || leader == complainant {
+    if !complained {
         return Err(Error::InvalidRound);
+    }
+    let leader = leader_of(mask)?;
+    if !subsets_for(ceremony.threshold()).contains(&mask)
+        || !mask.contains(complainant)
+        || leader == complainant
+    {
+        return Ok(DkgBlame::Complainant(complainant));
     }
     let opened = disclosed_dealing(&p, ceremony, complainant, mask, complainant_ceremony_seed)?;
     Ok(match opened {
@@ -1072,8 +1078,11 @@ pub fn dkg_verify_audit_blame(
         .is_some_and(
             |m| matches!(m, DkgRound5Msg::LatticeMismatch(masks) if masks.contains(&mask)),
         );
-    if !reported || !mask.contains(reporter) {
+    if !reported {
         return Err(Error::InvalidRound);
+    }
+    if !subsets_for(ceremony.threshold()).contains(&mask) || !mask.contains(reporter) {
+        return Ok(DkgBlame::Complainant(reporter));
     }
     let leader = leader_of(mask)?;
     if leader == reporter {

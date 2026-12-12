@@ -1,4 +1,4 @@
-//! FIPS 204 verification and signing-round envelopes never panic on hostile input.
+//! FIPS 204 verification and signing-round envelopes never panic on arbitrary input.
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;

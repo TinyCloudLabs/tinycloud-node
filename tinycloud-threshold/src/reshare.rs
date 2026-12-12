@@ -588,7 +588,10 @@ pub fn reshare_commit_support(
     commits: &[ReshareCommitMsg],
 ) -> Result<Vec<CommitSupport>, Error> {
     let ctx = next_cert.key_context();
-    if old_header.rekey() != ctx.rekey() {
+    if old_header.rekey() != ctx.rekey()
+        || next_cert.body().previous() != Some(old_header.cert_digest())
+        || old_header.epoch().checked_next().ok() != Some(ctx.epoch())
+    {
         return Err(Error::ContextMismatch);
     }
     let th = ctx.threshold();
@@ -771,6 +774,9 @@ pub fn reshare_escrow_slots(
     header: &EscrowHeaderBody,
 ) -> Result<ReshareSlotsMsg, Error> {
     header.check_cert(next_cert)?;
+    if header.mode() != EscrowMode::QuorumReshared {
+        return Err(Error::ContextMismatch);
+    }
     if key.verifying_key() != next_cert.member(state.member)?.mldsa65_vk {
         return Err(Error::WrongIdentity);
     }
@@ -807,8 +813,15 @@ pub fn reshare_escrow_assemble(
     msgs: &[ReshareSlotsMsg],
 ) -> Result<EscrowSlots, Error> {
     header.check_cert(next_cert)?;
+    if header.mode() != EscrowMode::QuorumReshared {
+        return Err(Error::ContextMismatch);
+    }
     let th = next_cert.key_context().threshold();
+    if msgs.len() > usize::from(th.n()) {
+        return Err(Error::InvalidCeremony);
+    }
     let header_digest = header.digest();
+    let mut seen = 0u8;
     for m in msgs {
         if m.header_digest != header_digest {
             return Err(Error::ContextMismatch);
@@ -820,6 +833,11 @@ pub fn reshare_escrow_assemble(
             &m.body(),
             &m.signature,
         )?;
+        let bit = m.member.bit();
+        if seen & bit != 0 {
+            return Err(Error::InvalidCeremony);
+        }
+        seen |= bit;
         let mut expected = Vec::new();
         for mask in subsets_containing(m.member, th) {
             for k in mask.members() {

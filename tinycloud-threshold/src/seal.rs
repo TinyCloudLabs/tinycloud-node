@@ -165,7 +165,7 @@ macro_rules! xwing_secret {
 
 xwing_secret!(
     CeremonyHpkeSecretKey,
-    "A member's long-lived ceremony X-Wing seed."
+    "A member's single-use ceremony X-Wing seed."
 );
 xwing_secret!(
     EpochXWingSecretKey,

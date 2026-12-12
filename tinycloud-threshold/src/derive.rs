@@ -380,9 +380,9 @@ pub fn combine(
         seen.push(member);
         let seed = keys
             .key(member)
-            .map(|k| *k.seed())
-            .ok_or(CombineError::Invalid { member })?;
-        let opened = open_response(request, share, &seed, cert)
+            .ok_or(CombineError::Invalid { member })?
+            .seed();
+        let opened = open_response(request, share, seed, cert)
             .map_err(|_| CombineError::Invalid { member })?;
         for v in opened {
             match values.iter().find(|x| x.mask == v.mask) {

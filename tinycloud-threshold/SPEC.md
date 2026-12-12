@@ -75,9 +75,9 @@ Three rounds over the active set `S`. Per-shape parameters (`ν = 6` throughout)
 | 2 | `μ(64) || u16 K || lp(w_buf)`, `K` vectors `w_b` at 23 bits per coefficient |
 | 3 | `view(32) || u16 K || lp(z_buf)`, `K` vectors `z_b` at 23 bits per coefficient; an all-zero slot is a local rejection |
 
-`μ = SHAKE256(tr || 00 || u8 len(ctx) || ctx || msg, 64)`, the FIPS 204 message representative. `view = TH(SIGN-VIEW, session || cert_digest || mask || μ || (u16 i || commitment_i)*)`, members ascending. Round 3 checks every Round 1 opening and that all members sent the same `μ`, then answers each slot with the member's partial response for the subsets it owns in the partition, applying the local `r` bound. `combine_signature` sums the public rounds and emits a 3,309-byte FIPS 204 signature from the lowest slot that meets the FIPS 204 bounds; otherwise it returns `RejectionRetryNeeded` and the signers start a new session.
+`μ = SHAKE256(tr || 00 || u8 len(ctx) || ctx || msg, 64)`, the FIPS 204 message representative. `view = TH(SIGN-VIEW, session || cert_digest || mask || μ || (u16 i || commitment_i)*)`, members ascending. Round 2 records the verified Round 1 commitments before releasing `w_buf`; Round 3 checks that the supplied Round 1 commitments match those recorded in Round 2, checks every Round 1 opening and that all members sent the same `μ`, then answers each slot with the member's partial response for the subsets it owns in the partition, applying the local `r` bound. `combine_signature` sums the public rounds and emits a 3,309-byte FIPS 204 signature from the lowest slot that meets the FIPS 204 bounds; otherwise it returns `RejectionRetryNeeded` and the signers start a new session.
 
-**Per-member audit.** `audit_signing_session` checks each member's messages of one session on their own. With `t_i = Σ t_U` over the subsets the member answers for, an accepted response satisfies `w_i − (A·z_i − c·t_i) = e_i + c·s2_i`, so `(z_i, residual)` lies inside the acceptance radius plus the rounding slack `√2816 / 2 < 27`. A member whose view, opening, `μ` or response fails this check is named. All inputs are public.
+**Per-member audit and retry rotation.** `audit_signing_session` checks each member's messages of one session on their own. With `t_i = Σ t_U` over the subsets the member answers for, an accepted response satisfies `w_i − (A·z_i − c·t_i) = e_i + c·s2_i`, so `(z_i, residual)` lies inside the acceptance radius plus the rounding slack `√2816 / 2 < 27`. A member whose opening, `μ` or response fails this check is named; `OtherView` records a mismatched view, and `find_round1_equivocator` checks two signed Round 1 envelopes from the same member for conflicting commitments. `SigningSessionTracker` rotates through `active_sets` on `RejectionRetryNeeded` and records per-member retry, local-rejection and finding counts. All inputs are public.
 
 **Member signatures.** Member keys sign envelopes, ceremony messages, receipts and responses with deterministic FIPS 204 signing; transcripts never hash signature bytes (§6).
 
@@ -191,7 +191,7 @@ Every write is write-temp, fsync, rename, fsync-directory. A member keeps at mos
 
 ## 13. Vectors
 
-`vectors/v2/` holds ten JSON documents. `vectors/check/` recomputes them with `@noble/post-quantum`, `@noble/hashes` and `@noble/ciphers` only; see its README for what each document checks.
+`vectors/v2/` holds ten JSON documents. `vectors/check/` checks them with `@noble/post-quantum`, `@noble/hashes` and `@noble/ciphers` only, recomputing primitives, HPKE sealing, ceremony openings, escrow migration and signing openings and verifying every signature (including combined quorum signatures); see its README for what each document checks.
 
 | Document | Contents |
 |---|---|

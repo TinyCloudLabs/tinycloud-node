@@ -640,7 +640,7 @@ pub(crate) fn unwrap_key(
     }
     let prefix = payload_prefix(id, header.rekey);
     let sigma = masked32(ESCROW_V, &prefix, &s0, &header.v);
-    let key = DataKey::from_bytes(*masked32(ESCROW_W, &prefix, &sigma, &header.w));
+    let key = DataKey(masked32(ESCROW_W, &prefix, &sigma, &header.w));
     let tag = tagged_hash_parts(
         ESCROW_TAG,
         &[&prefix, s0.as_slice(), sigma.as_slice(), key.as_bytes()],
