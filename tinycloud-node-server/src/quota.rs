@@ -83,7 +83,8 @@ pub struct StorageUsage {
     pub space: SpaceStorage,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub account: Option<AccountUsage>,
-    pub manage_url: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub manage_url: Option<String>,
 }
 
 /// Which storage boundary refused a write.

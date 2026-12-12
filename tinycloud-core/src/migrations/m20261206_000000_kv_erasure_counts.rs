@@ -240,9 +240,13 @@ mod tests {
     #[test]
     fn erasure_migration_precedes_forward_only_tail_and_renders_all_backends() {
         let migrations = Migrator::migrations();
-        assert_eq!(
-            migrations[migrations.len() - 3].name(),
-            "m20261206_000000_kv_erasure_counts"
+        let erasure_pos = migrations
+            .iter()
+            .position(|m| m.name() == "m20261206_000000_kv_erasure_counts")
+            .expect("kv_erasure_counts registered");
+        assert!(
+            erasure_pos < migrations.len() - 2,
+            "erasure migration must precede the two forward-only tail migrations"
         );
         assert_eq!(
             migrations[migrations.len() - 2].name(),

@@ -792,14 +792,18 @@ async fn multi_space_ancestor(conn: sea_orm::DatabaseConnection) {
         .expect("control: the S1-only lease stamps");
 
     // Fence time (the purge accept transaction writes the space fence and
-    // calls this in the same transaction): the lease of the original that
-    // names only S1 goes terminal; the lease of the two-space original stays.
+    // calls this in the same transaction): any non-revoked renewal lease whose
+    // original delegation names S1 goes terminal, including the lease of the
+    // multi-space original naming S1 and S2.
     let tx = conn.begin().await.unwrap();
     let stopped = crate::space_purge_records::terminate_space_leases(&tx, &s1.to_string())
         .await
         .unwrap();
     tx.commit().await.unwrap();
-    assert_eq!(stopped, 1, "only the S1-only lease is stopped");
+    assert_eq!(
+        stopped, 2,
+        "both S1-only and multi-space S1 leases are terminated at fence time"
+    );
     let state_of = |lease: String| {
         let conn = conn.clone();
         async move {
@@ -816,17 +820,22 @@ async fn multi_space_ancestor(conn: sea_orm::DatabaseConnection) {
         }
     };
     assert_eq!(state_of(lease3.clone()).await, "revoked");
-    assert_eq!(state_of(lease.clone()).await, "active");
-    let stamp = db
-        .issue_renewal_stamp(stamp_request_for(&original3, &lease3, "drain-3"))
-        .await;
-    assert!(
-        matches!(
-            stamp,
-            Err(crate::renewal::RenewalStoreError::LeaseUnavailable)
-        ),
-        "no stamp for a lease stopped at fence time: {stamp:?}"
-    );
+    assert_eq!(state_of(lease.clone()).await, "revoked");
+    for (orig, l, label) in [
+        (&original3, &lease3, "drain-3"),
+        (&original, &lease, "drain-multi"),
+    ] {
+        let stamp = db
+            .issue_renewal_stamp(stamp_request_for(orig, l, label))
+            .await;
+        assert!(
+            matches!(
+                stamp,
+                Err(crate::renewal::RenewalStoreError::LeaseUnavailable)
+            ),
+            "no stamp for a lease stopped at fence time ({label}): {stamp:?}"
+        );
+    }
 
     // The owner revokes C1 (S1 only) before the purge.
     db.revoke(revoke(&child1, "revoke-child-1"))
@@ -2033,4 +2042,307 @@ async fn postgres_older_tombstone_of_one_encoding_refuses_the_other() {
         return;
     };
     older_tombstone_of_one_encoding_refuses_the_other(fixture.conn.clone()).await;
+}
+
+#[tokio::test]
+async fn stopped_renewal_lease_preserved_across_purge_and_cleared_on_enable() {
+    let db_dir = tempfile::tempdir().unwrap();
+    let url = format!(
+        "sqlite://{}?mode=rwc",
+        db_dir.path().join("stopped-lease.sqlite").display()
+    );
+    let conn = sea_orm::Database::connect(url).await.unwrap();
+    crate::migrations::Migrator::up(&conn, None).await.unwrap();
+    let db = open(conn.clone()).await;
+    let identity = db.renewal_identity().cloned().unwrap();
+
+    let (_, owner_did, _) = key(0x11);
+    let (_, holder_did, _) = key(0x22);
+    let space: SpaceId = format!(
+        "tinycloud:{}:default",
+        owner_did.strip_prefix("did:").unwrap()
+    )
+    .parse()
+    .unwrap();
+    let host_res = space
+        .clone()
+        .to_resource("space".parse().unwrap(), None, None, None)
+        .to_string();
+    let kv_res = space
+        .clone()
+        .to_resource(
+            "kv".parse().unwrap(),
+            Some("docs".parse().unwrap()),
+            None,
+            None,
+        )
+        .to_string();
+    let now = OffsetDateTime::now_utc().unix_timestamp();
+
+    let host = token(
+        0x11,
+        &owner_did,
+        &host_res,
+        "tinycloud.space/host",
+        &[],
+        "host",
+        now + 3600,
+    );
+    let original = token(
+        0x11,
+        &holder_did,
+        &kv_res,
+        "tinycloud.kv/get",
+        &[],
+        "orig",
+        now + 3600,
+    );
+    let orig_cid = cid_of(&original).to_cid(0x55).to_string();
+    let lease_one = token(
+        0x11,
+        &identity.renewer_did,
+        &format!("urn:cid:{orig_cid}"),
+        "tinycloud.delegation/renew",
+        &[],
+        "lease-1",
+        now + 7200,
+    );
+    let lease_two = token(
+        0x11,
+        &identity.renewer_did,
+        &format!("urn:cid:{orig_cid}"),
+        "tinycloud.delegation/renew",
+        &[],
+        "lease-2",
+        now + 7200,
+    );
+    for t in [&host, &original, &lease_one] {
+        db.delegate(deleg(t))
+            .await
+            .map_err(|e| e.to_string())
+            .unwrap();
+    }
+
+    let control_call = |lease_tok: &str, ability: &str, expected_gen: u64, nonce: &str| {
+        let lease_cid = cid_of(lease_tok).to_cid(0x55).to_string();
+        let (jwk, _, method) = key(0x11);
+        let mut caps =
+            tinycloud_auth::ucan_capabilities_object::Capabilities::<serde_json::Value>::new();
+        caps.with_action(
+            format!("urn:cid:{lease_cid}").parse().unwrap(),
+            ability.parse().unwrap(),
+            [BTreeMap::from([(
+                "expectedGeneration".to_string(),
+                serde_json::json!(expected_gen),
+            )])],
+        );
+        let inv_str = tinycloud_auth::ssi::ucan::Payload::<serde_json::Value> {
+            issuer: method.parse().unwrap(),
+            audience: identity.stable_node_did.parse().unwrap(),
+            not_before: Some(
+                tinycloud_auth::ssi::claims::jwt::NumericDate::try_from_seconds((now - 5) as f64)
+                    .unwrap(),
+            ),
+            expiration: tinycloud_auth::ssi::claims::jwt::NumericDate::try_from_seconds(
+                (now + 30) as f64,
+            )
+            .unwrap(),
+            nonce: Some(nonce.to_owned()),
+            facts: None,
+            proof: vec![],
+            attenuation: caps,
+        }
+        .sign(tinycloud_auth::ssi::jwk::Algorithm::EdDSA, &jwk)
+        .unwrap()
+        .encode()
+        .unwrap();
+        let body = serde_json::json!({
+            "version": 1,
+            "leaseCid": lease_cid,
+            "expectedGeneration": expected_gen,
+        });
+        (inv_str, body, nonce.to_owned())
+    };
+
+    let invoke_control = |inv_str: String, body: serde_json::Value, nonce: String| {
+        let db = &db;
+        async move {
+            let invocation = Invocation::from_header_ser::<
+                tinycloud_auth::authorization::TinyCloudInvocation,
+            >(&inv_str)
+            .unwrap();
+            let admitted = crate::AdmittedInvocation::admit(invocation, 3600)
+                .await
+                .unwrap();
+            let replay = crate::models::invocation_replay::Model {
+                content_hash: crate::hash::hash(nonce.as_bytes()),
+                expires_at: OffsetDateTime::now_utc() + time::Duration::seconds(600),
+            };
+            db.renewal_state_control(&admitted, &body, replay).await
+        }
+    };
+
+    // Stop lease_one via control route helper.
+    let (inv, body, nonce) =
+        control_call(&lease_one, "tinycloud.delegation/stop-renewal", 1, "stop-1");
+    let receipt = invoke_control(inv, body, nonce).await.unwrap();
+    assert_eq!(receipt.state, "stopped");
+    assert_eq!(receipt.generation, 2);
+
+    // Purge all records for the space.
+    purge(&conn, [&host, &original, &lease_one].map(|t| cid_of(t))).await;
+    assert_eq!(count(&conn, "renewal_lease").await, 0);
+    assert!(count(&conn, "renewal_lease_stop").await >= 1);
+
+    // Re-host and re-submit original.
+    for t in [&host, &original] {
+        db.delegate(deleg(t))
+            .await
+            .map_err(|e| e.to_string())
+            .unwrap();
+    }
+
+    // Submitting a different lease for the same original while stopped is refused.
+    let err = db.delegate(deleg(&lease_two)).await.unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("renewal lease not found or inactive")
+            || err.to_string().contains("unavailable")
+            || err.to_string().contains("LeaseUnavailable"),
+        "unexpected error: {err}"
+    );
+    assert_eq!(count(&conn, "renewal_lease").await, 0);
+
+    // Re-posting the stopped lease re-registers it in 'stopped' state (generation 1).
+    db.delegate(deleg(&lease_one))
+        .await
+        .map_err(|e| e.to_string())
+        .unwrap();
+    let row = conn
+        .query_one(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "SELECT state, generation FROM renewal_lease WHERE lease_cid = $1",
+            [Vec::<u8>::from(cid_of(&lease_one)).into()],
+        ))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.try_get::<String>("", "state").unwrap(), "stopped");
+
+    // Stamping while stopped is refused.
+    let decoded = tinycloud_auth::authorization::TinyCloudInvocation::decode(&original).unwrap();
+    let mut stamp_req = crate::renewal::StampIssue {
+        invocation: crate::util::InvocationInfo::try_from(decoded).unwrap(),
+        original_cid: orig_cid.clone(),
+        lease_cid: cid_of(&lease_one).to_cid(0x55).to_string(),
+        replay_hash: crate::hash::hash(b"stamp-while-stopped"),
+        replay_expires_at: now + 600,
+    };
+    stamp_req.invocation.invoker = identity.renewer_did.clone();
+    stamp_req.invocation.parents = vec![stamp_req.lease_cid.parse().unwrap()];
+    stamp_req.invocation.capabilities = vec![crate::util::Capability {
+        resource: format!("urn:cid:{orig_cid}").parse().unwrap(),
+        ability: "tinycloud.delegation/renew".to_owned().try_into().unwrap(),
+        caveats: Default::default(),
+    }];
+    assert!(matches!(
+        db.issue_renewal_stamp(stamp_req.clone()).await,
+        Err(crate::renewal::RenewalStoreError::LeaseUnavailable)
+    ));
+
+    // Explicit enable-renewal clears renewal_lease_stop and activates lease_one.
+    let (inv, body, nonce) = control_call(
+        &lease_one,
+        "tinycloud.delegation/enable-renewal",
+        1,
+        "enable-1",
+    );
+    let receipt = invoke_control(inv, body, nonce).await.unwrap();
+    assert_eq!(receipt.state, "active");
+    assert_eq!(count(&conn, "renewal_lease_stop").await, 0);
+    assert!(db.issue_renewal_stamp(stamp_req).await.is_ok());
+}
+
+#[tokio::test]
+async fn single_encoding_purge_tombstones_never_stored_twin_alias_on_sqlite() {
+    let directory = tempfile::tempdir().unwrap();
+    let url = format!(
+        "sqlite://{}?mode=rwc",
+        directory
+            .path()
+            .join("single-encoding-tombstone.sqlite")
+            .display()
+    );
+    let conn = sea_orm::Database::connect(url).await.unwrap();
+    crate::migrations::Migrator::up(&conn, None).await.unwrap();
+    let encryption = crate::encryption::ColumnEncryption::new([0x5a; 32]);
+    let db = SpaceDatabase::new_with_encryption(
+        conn.clone(),
+        MemoryStore::default(),
+        StaticSecret::new(vec![0x42; 32]).unwrap(),
+        Some(encryption.clone()),
+    )
+    .await
+    .map_err(|e| e.to_string())
+    .unwrap();
+    let now = OffsetDateTime::now_utc().unix_timestamp();
+    let (owner_did, [host_token, root], low, high) = twin_fixture(&db, now + 3000).await;
+
+    // Register ONLY the low-S encoding; never store the high-S twin.
+    db.delegate(deleg(&low))
+        .await
+        .map_err(|e| e.to_string())
+        .unwrap();
+    let revocation = token(
+        0x11,
+        &owner_did,
+        &format!("urn:cid:{}", cid_of(&low).to_cid(0x55)),
+        "tinycloud.delegation/revoke",
+        &[],
+        "revoke-only-low",
+        now + 600,
+    );
+    db.revoke(Revocation::from_header_ser::<TinyCloudRevocation>(&revocation).unwrap())
+        .await
+        .map_err(|e| e.to_string())
+        .unwrap();
+
+    let mut deleted: HashSet<Hash> = [&host_token, &root, &low]
+        .into_iter()
+        .map(|t| cid_of(t))
+        .collect();
+    deleted.extend(
+        crate::models::revocation::Entity::find()
+            .all(&conn)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|row| row.id),
+    );
+    let tx = conn.begin().await.unwrap();
+    crate::space_purge_records::remove_records_with_encryption_for_test(
+        &tx,
+        &deleted,
+        Some(&encryption),
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+
+    assert_eq!(count(&conn, "delegation").await, 0);
+    assert_eq!(count(&conn, "delegation_cid_alias").await, 0);
+    assert_eq!(
+        db.delegation_chains_revocation(&[cid_of(&low).to_cid(0x55)])
+            .await
+            .unwrap(),
+        Some(RevocationCode::DelegationRevoked),
+        "stored low-S encoding must be tombstoned"
+    );
+    assert_eq!(
+        db.delegation_chains_revocation(&[cid_of(&high).to_cid(0x55)])
+            .await
+            .unwrap(),
+        Some(RevocationCode::DelegationRevoked),
+        "never-stored high-S twin alias must also match revocation_tombstone after purge"
+    );
 }

@@ -1,5 +1,4 @@
 use crate::{
-    allow_list::SpaceAllowListService,
     storage::{
         file_system::FileSystemConfig,
         purge_ledger::{DataStoreLocation, PurgeLedgerConfig},
@@ -39,6 +38,8 @@ pub struct Config {
     #[serde(default)]
     pub invocation: InvocationConfig,
     pub spaces: SpacesConfig,
+    #[serde(default)]
+    pub hosting: HostingConfig,
     #[serde(default)]
     pub hooks: HooksConfig,
     #[serde(default)]
@@ -1921,10 +1922,68 @@ pub struct Tracing {
     pub enabled: bool,
 }
 
+#[derive(Serialize, Deserialize, Debug, Default, Clone, Copy, Hash, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum HostingMode {
+    #[default]
+    Open,
+    OwnerOnly,
+    Allowlist,
+}
+
+#[derive(Serialize, Deserialize, Debug, Default, Clone, Hash, PartialEq, Eq)]
+pub struct HostingConfig {
+    #[serde(default)]
+    pub mode: HostingMode,
+    #[serde(default)]
+    pub owner_dids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_owner_storage_bytes: Option<ByteUnit>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_owner_max_spaces: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine_storage_limit: Option<ByteUnit>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manage_storage_url: Option<String>,
+}
+
+impl HostingConfig {
+    pub fn validate(&self) -> Result<(), String> {
+        for did in &self.owner_dids {
+            tinycloud_core::operator_hosting::canonicalize_owner_did(did)
+                .map_err(|_| format!("hosting.owner_dids contains invalid DID: {did}"))?;
+        }
+        if self
+            .default_owner_storage_bytes
+            .is_some_and(|limit| limit.as_u64() == 0)
+        {
+            return Err("hosting.default_owner_storage_bytes must be above 0".to_string());
+        }
+        if self.default_owner_max_spaces == Some(0) {
+            return Err("hosting.default_owner_max_spaces must be above 0".to_string());
+        }
+        if self
+            .machine_storage_limit
+            .is_some_and(|limit| limit.as_u64() == 0)
+        {
+            return Err("hosting.machine_storage_limit must be above 0".to_string());
+        }
+        if let Some(url) = &self.manage_storage_url {
+            let parsed = reqwest::Url::parse(url)
+                .map_err(|_| "hosting.manage_storage_url must be a valid URL".to_string())?;
+            if !matches!(parsed.scheme(), "https" | "http") || parsed.host_str().is_none() {
+                return Err(
+                    "hosting.manage_storage_url must use http:// or https:// with a host"
+                        .to_string(),
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Serialize, Deserialize, Debug, Default, Clone, Hash, PartialEq, Eq)]
 pub struct SpacesConfig {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub allowlist: Option<SpaceAllowListService>,
     /// Explicit registry v2 origin. When set, current owner-signed membership
     /// authorizes hosting and data mode; ordinary capability checks still apply.
     #[serde(default, skip_serializing_if = "Option::is_none")]

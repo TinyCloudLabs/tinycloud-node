@@ -1,7 +1,7 @@
 //! Shared signed-record lifecycle. All destructive decisions run under one
 //! transaction advisory lock, with proof closure recomputed before removal.
 use crate::{
-    encryption::{maybe_decrypt, ColumnEncryption, RowBinding},
+    encryption::{maybe_decrypt, maybe_decrypt_cow, ColumnEncryption, RowBinding},
     hash::{hash, Hash},
     models::{
         self, abilities, delegation, delegation_cid_alias, invocation, revocation,
@@ -748,6 +748,7 @@ async fn write_tombstones(
     tx: &DatabaseTransaction,
     page: &[Hash],
     refs: &HashSet<Hash>,
+    encryption: Option<&ColumnEncryption>,
 ) -> Result<(), DbErr> {
     let rows = revocation::Entity::find()
         .filter(
@@ -762,30 +763,29 @@ async fn write_tombstones(
         rows.into_iter()
             .map(|row| (row.revoked, row.revoked_at))
             .collect(),
+        encryption,
     )
     .await
 }
 
-/// Tombstones for each revoked delegation, keyed by its canonical hash, by
-/// the revoked id, and by the stored id of every encoding with that canonical
-/// hash (a high-S or low-S ECDSA UCAN twin, a historical CACAO encoding).
-/// Registration checks the canonical hash; signed-URL and hook tickets cite
-/// stored ids, and purge deletes the alias rows that would link them.
-/// `revoked` holds the revoked ids and, when known, the revocation time.
-/// Shared by the `revocation` rows and the Policy/v3 revocation stores
-/// (`policy::remove`'s caller). Must run while the delegation and alias rows
-/// still exist.
-pub(super) async fn insert_tombstones(
+struct AliasFamilyInfo {
+    canonical: HashMap<Hash, Hash>,
+    encodings: HashMap<Hash, HashSet<Hash>>,
+    expiries: HashMap<Hash, Option<OffsetDateTime>>,
+}
+
+async fn load_alias_family(
     tx: &DatabaseTransaction,
-    revoked: Vec<(Hash, Option<OffsetDateTime>)>,
-) -> Result<(), DbErr> {
-    if revoked.is_empty() {
-        return Ok(());
+    targets: &[Hash],
+    encryption: Option<&ColumnEncryption>,
+) -> Result<AliasFamilyInfo, DbErr> {
+    if targets.is_empty() {
+        return Ok(AliasFamilyInfo {
+            canonical: HashMap::new(),
+            encodings: HashMap::new(),
+            expiries: HashMap::new(),
+        });
     }
-    let targets: Vec<Hash> = revoked.iter().map(|(id, _)| *id).collect();
-    // The targets' alias rows and every alias row sharing a canonical hash
-    // with one, or naming a target as its canonical hash (a revocation of a
-    // canonical id), in one indexed read.
     let family = delegation_cid_alias::Entity::find()
         .filter(
             Condition::any()
@@ -806,34 +806,95 @@ pub(super) async fn insert_tombstones(
         .all(tx)
         .await?;
     let mut canonical = HashMap::with_capacity(family.len());
-    let mut encodings: HashMap<Hash, Vec<Hash>> = HashMap::new();
+    let mut encodings: HashMap<Hash, HashSet<Hash>> = HashMap::new();
+    let mut lookup_ids: HashSet<Hash> = targets.iter().copied().collect();
     for alias in family {
         canonical.insert(alias.id, alias.canonical);
-        encodings.entry(alias.canonical).or_default().push(alias.id);
+        encodings
+            .entry(alias.canonical)
+            .or_default()
+            .insert(alias.id);
+        encodings
+            .entry(alias.canonical)
+            .or_default()
+            .insert(alias.canonical);
+        lookup_ids.insert(alias.id);
+        lookup_ids.insert(alias.canonical);
     }
-    let expiry: HashMap<Hash, Option<OffsetDateTime>> = delegation::Entity::find()
+    let delegation_rows = delegation::Entity::find()
         .select_only()
-        .columns([delegation::Column::Id, delegation::Column::Expiry])
-        .filter(delegation::Column::Id.is_in(targets.iter().copied()))
-        .into_tuple::<(Hash, Option<OffsetDateTime>)>()
+        .columns([
+            delegation::Column::Id,
+            delegation::Column::Expiry,
+            delegation::Column::Serialization,
+            delegation::Column::SerializationFormat,
+        ])
+        .filter(delegation::Column::Id.is_in(lookup_ids))
+        .into_tuple::<(Hash, Option<OffsetDateTime>, Vec<u8>, i16)>()
         .all(tx)
-        .await?
-        .into_iter()
-        .collect();
+        .await?;
+    let mut expiries = HashMap::with_capacity(delegation_rows.len());
+    for (id, expiry, serialization, format) in delegation_rows {
+        expiries.insert(id, expiry);
+        let plaintext = maybe_decrypt_cow(
+            encryption,
+            &serialization,
+            RowBinding::new("delegation", "serialization", &[&Vec::<u8>::from(id)]),
+            format,
+        )
+        .map_err(|_| failure("purge delegation decoding unavailable"))?;
+        if let Ok((canon, twin)) = delegation_cid_alias::canonical_and_twin_hash(&plaintext) {
+            canonical.entry(id).or_insert(canon);
+            let set = encodings.entry(canon).or_default();
+            set.insert(id);
+            set.insert(canon);
+            if let Some(twin_id) = twin {
+                set.insert(twin_id);
+                canonical.entry(twin_id).or_insert(canon);
+            }
+            expiries.entry(canon).or_insert(expiry);
+        }
+    }
+    Ok(AliasFamilyInfo {
+        canonical,
+        encodings,
+        expiries,
+    })
+}
+
+/// Tombstones for each revoked delegation, keyed by its canonical hash, by
+/// the revoked id, and by the stored and twin ids of every encoding with that
+/// canonical hash. Must run while the delegation and alias rows still exist.
+pub(super) async fn insert_tombstones(
+    tx: &DatabaseTransaction,
+    revoked: Vec<(Hash, Option<OffsetDateTime>)>,
+    encryption: Option<&ColumnEncryption>,
+) -> Result<(), DbErr> {
+    if revoked.is_empty() {
+        return Ok(());
+    }
+    let targets: Vec<Hash> = revoked.iter().map(|(id, _)| *id).collect();
+    let info = load_alias_family(tx, &targets, encryption).await?;
     let recorded_at = OffsetDateTime::now_utc();
     let mut tombstones = HashMap::new();
     for (target, revoked_at) in revoked {
-        let key = canonical.get(&target).copied().unwrap_or(target);
-        let stored = encodings.get(&key).into_iter().flatten().copied();
-        for key in [key, target].into_iter().chain(stored) {
-            tombstones
-                .entry(key)
-                .or_insert_with(|| models::revocation_tombstone::ActiveModel {
-                    delegation_canonical: Set(key),
-                    delegation_expiry: Set(expiry.get(&target).copied().flatten()),
+        let key = info.canonical.get(&target).copied().unwrap_or(target);
+        let exp = info
+            .expiries
+            .get(&target)
+            .or_else(|| info.expiries.get(&key))
+            .copied()
+            .flatten();
+        let stored = info.encodings.get(&key).into_iter().flatten().copied();
+        for tombstone_id in [key, target].into_iter().chain(stored) {
+            tombstones.entry(tombstone_id).or_insert_with(|| {
+                models::revocation_tombstone::ActiveModel {
+                    delegation_canonical: Set(tombstone_id),
+                    delegation_expiry: Set(exp),
                     revoked_at: Set(revoked_at),
                     recorded_at: Set(recorded_at),
-                });
+                }
+            });
         }
     }
     match models::revocation_tombstone::Entity::insert_many(tombstones.into_values())
@@ -852,16 +913,14 @@ pub(super) async fn insert_tombstones(
     }
 }
 
-/// TC-4092: a deleted delegation takes its renewal rows with it. A lease row
-/// is keyed by the lease delegation's id and the stored id of its original
-/// (the id the lease names); the original's canonical hash is matched as
-/// well. A revocation left it `active`, so after the revocation row went a
-/// surviving row would be a live lease for revoked or deleted records. Stamps
-/// first: `renewal_stamp.lease_cid` has a foreign key to `renewal_lease`.
+/// Before deleting `renewal_lease`, any explicitly `stopped` leases are recorded
+/// in `renewal_lease_stop` (by `lease_cid` and alias family hashes) so their
+/// stopped state survives purge across subsequent lease re-submissions.
 async fn remove_renewal_rows(
     tx: &DatabaseTransaction,
     page: &[Hash],
     refs: &HashSet<Hash>,
+    encryption: Option<&ColumnEncryption>,
 ) -> Result<(), DbErr> {
     let mut keys: HashSet<Hash> = refs.iter().copied().chain(page.iter().copied()).collect();
     keys.extend(
@@ -872,6 +931,9 @@ async fn remove_renewal_rows(
             .into_iter()
             .map(|alias| alias.canonical),
     );
+    if keys.is_empty() {
+        return Ok(());
+    }
     let values: Vec<sea_orm::Value> = keys
         .into_iter()
         .map(|key| Vec::<u8>::from(key).into())
@@ -880,6 +942,54 @@ async fn remove_renewal_rows(
         .map(|index| format!("${index}"))
         .collect::<Vec<_>>()
         .join(",");
+
+    let stopped_rows = tx
+        .query_all(Statement::from_sql_and_values(
+            tx.get_database_backend(),
+            format!(
+                "SELECT lease_cid, original_canonical, lease_expiry FROM renewal_lease WHERE state = 'stopped' AND (lease_cid IN ({placeholders}) OR original_canonical IN ({placeholders}))"
+            ),
+            values.clone(),
+        ))
+        .await?;
+    if !stopped_rows.is_empty() {
+        let mut parsed = Vec::with_capacity(stopped_rows.len());
+        let mut ids = Vec::with_capacity(stopped_rows.len() * 2);
+        for row in stopped_rows {
+            let lease_cid_bytes: Vec<u8> = row.try_get("", "lease_cid")?;
+            let orig_canon_bytes: Vec<u8> = row.try_get("", "original_canonical")?;
+            let lease_cid = Hash::try_from(lease_cid_bytes).map_err(DbErr::from)?;
+            let original_canonical = Hash::try_from(orig_canon_bytes).map_err(DbErr::from)?;
+            let lease_expiry: Option<OffsetDateTime> = row.try_get("", "lease_expiry")?;
+            ids.push(lease_cid);
+            ids.push(original_canonical);
+            parsed.push((lease_cid, original_canonical, lease_expiry));
+        }
+        let info = load_alias_family(tx, &ids, encryption).await?;
+        let mut stop_entries = Vec::new();
+        let mut seen = HashSet::new();
+        for (lease_cid, orig_canon, lease_expiry) in parsed {
+            let canon_lease = info.canonical.get(&lease_cid).copied().unwrap_or(lease_cid);
+            let canon_orig = info
+                .canonical
+                .get(&orig_canon)
+                .copied()
+                .unwrap_or(orig_canon);
+            let aliases = info
+                .encodings
+                .get(&canon_lease)
+                .into_iter()
+                .flatten()
+                .copied();
+            for l_id in [lease_cid, canon_lease].into_iter().chain(aliases) {
+                if seen.insert(l_id) {
+                    stop_entries.push((l_id, canon_orig, lease_expiry));
+                }
+            }
+        }
+        models::renewal_lease_stop::record_stops(tx, stop_entries).await?;
+    }
+
     for table in ["renewal_stamp", "renewal_lease"] {
         tx.execute(Statement::from_sql_and_values(
             tx.get_database_backend(),
@@ -910,23 +1020,21 @@ async fn remove_records(
     tx: &DatabaseTransaction,
     graph: &Graph,
     deleted: &HashSet<Hash>,
+    encryption: Option<&ColumnEncryption>,
     lease: &mut Lease<'_>,
 ) -> Result<HashSet<String>, DbErr> {
     let ids: Vec<_> = deleted.iter().copied().collect();
     let mut affected = HashSet::new();
     let mut actors = HashSet::new();
-    // TC-4092, before anything is deleted: a tombstone for every revocation
-    // about to go, and the renewal rows of every delegation about to go. Both
-    // read alias rows, which the pass below deletes.
-    // Policy/v3 roots keep their revocation in their own rows
-    // (`policy_v3_root.revoked_at`), which `policy::remove` deletes: tombstone
-    // those too.
-    policy::tombstone_revoked(tx, deleted, lease).await?;
+    // Before anything is deleted: tombstones for every revocation about to
+    // go, and preserved stop records / renewal cleanup for delegations about
+    // to go. Both read alias and delegation rows before deletion below.
+    policy::tombstone_revoked(tx, deleted, encryption, lease).await?;
     for page in ids.chunks(PAGE) {
         lease.keep(tx).await?;
         let refs = alias_family(graph, page);
-        write_tombstones(tx, page, &refs).await?;
-        remove_renewal_rows(tx, page, &refs).await?;
+        write_tombstones(tx, page, &refs, encryption).await?;
+        remove_renewal_rows(tx, page, &refs, encryption).await?;
     }
     for page in ids.chunks(PAGE) {
         lease.keep(tx).await?;
@@ -1090,46 +1198,58 @@ async fn remove_records(
 /// Test seam: run the real `remove_records` on `deleted` (what `complete_space`
 /// and the sweep do after they choose the records). Under `test-util` so a
 /// route test in `tinycloud-node` can purge; never in a production build.
-#[cfg(any(test, feature = "test-util"))]
-#[doc(hidden)]
-pub async fn remove_records_for_test(
+pub(crate) async fn remove_records_with_encryption_for_cleanup(
     tx: &DatabaseTransaction,
     deleted: &HashSet<Hash>,
+    encryption: Option<&ColumnEncryption>,
 ) -> Result<HashSet<String>, DbErr> {
     let graph = Graph::default();
     let mut lease = Lease {
         job: None,
         last: std::time::Instant::now(),
     };
-    remove_records(tx, &graph, deleted, &mut lease).await
+    remove_records(tx, &graph, deleted, encryption, &mut lease).await
 }
 
-/// TC-4092, fence time: mark terminal (`revoked`) every renewal lease whose
-/// original delegation names `space` and nothing else, so no stamp is issued
-/// between the fence and the terminal transaction that deletes the rows.
-/// Run in the SAME transaction that writes the space fence. An original that
-/// also names another space or a non-space resource keeps its lease: whether
-/// that original stays live is decided at `complete_space`. Stamp rows stay
-/// until `remove_records` deletes them with the lease.
+#[cfg(any(test, feature = "test-util"))]
+#[doc(hidden)]
+pub async fn remove_records_for_test(
+    tx: &DatabaseTransaction,
+    deleted: &HashSet<Hash>,
+) -> Result<HashSet<String>, DbErr> {
+    remove_records_with_encryption_for_test(tx, deleted, None).await
+}
+
+#[cfg(any(test, feature = "test-util"))]
+#[doc(hidden)]
+pub async fn remove_records_with_encryption_for_test(
+    tx: &DatabaseTransaction,
+    deleted: &HashSet<Hash>,
+    encryption: Option<&ColumnEncryption>,
+) -> Result<HashSet<String>, DbErr> {
+    let graph = Graph::default();
+    let mut lease = Lease {
+        job: None,
+        last: std::time::Instant::now(),
+    };
+    remove_records(tx, &graph, deleted, encryption, &mut lease).await
+}
+
+/// Fence time: mark terminal (`revoked`) every non-revoked renewal lease whose
+/// original delegation names `space` (including multi-space or mixed-resource
+/// originals), so no stamp is issued once the space enters purge drain. Run in
+/// the SAME transaction that writes the space fence. Stamp rows stay until
+/// `remove_records` deletes them with the lease.
 pub async fn terminate_space_leases<C: ConnectionTrait>(db: &C, space: &str) -> Result<u64, DbErr> {
     let backend = db.get_database_backend();
     // `substr`/`length` instead of `split_part`/`LIKE`: portable, and a `_` or
     // `%` in a space name is not a wildcard.
-    let names = |column: &str| {
-        format!(
-            "({column} = CAST($1 AS TEXT) OR substr({column}, 1, length(CAST($1 AS TEXT)) + 1) = CAST($1 AS TEXT) || '/')"
-        )
-    };
-    // A lease names the stored id of its original (the CID the lease cites),
-    // not its canonical hash.
+    let named = "(a.resource = CAST($1 AS TEXT) OR substr(a.resource, 1, length(CAST($1 AS TEXT)) + 1) = CAST($1 AS TEXT) || '/')";
     let sql = format!(
         "UPDATE renewal_lease SET state = 'revoked' WHERE state <> 'revoked' AND EXISTS (
             SELECT 1 FROM ability a
             WHERE a.delegation = renewal_lease.original_canonical
-              AND {named}
-              AND NOT EXISTS (SELECT 1 FROM ability b WHERE b.delegation = a.delegation AND NOT {other}))",
-        named = names("a.resource"),
-        other = names("b.resource"),
+              AND {named})",
     );
     Ok(db
         .execute(Statement::from_sql_and_values(backend, sql, [space.into()]))
@@ -1199,7 +1319,7 @@ pub(crate) async fn complete_space(
         ))
         .await?;
     }
-    let affected = remove_records(tx, &graph, &deleted, &mut lease).await?;
+    let affected = remove_records(tx, &graph, &deleted, encryption, &mut lease).await?;
     for id in linked.difference(&deleted) {
         lease.keep(tx).await?;
         if let Some(record) = graph.records.get(id) {
@@ -1380,7 +1500,7 @@ async fn sweep_transaction(
         last: std::time::Instant::now(),
     };
     let (graph, _, deleted) = snapshot(tx, seeds, keys, None, encryption, &mut lease).await?;
-    let affected = remove_records(tx, &graph, &deleted, &mut lease).await?;
+    let affected = remove_records(tx, &graph, &deleted, encryption, &mut lease).await?;
     models::space_purge_job::Entity::update_many()
         .col_expr(
             models::space_purge_job::Column::NextAttemptAt,

@@ -85,7 +85,7 @@ fn seed_enabled_tunnel_state(data_root: &std::path::Path, name: &str, relay_base
 /// duplicate-header preservation can be exercised end-to-end.
 async fn spawn_upstream() -> SocketAddr {
     async fn upstream_handler(uri: Uri, body: Bytes) -> impl IntoResponse {
-        if uri.path() == "/cookies" {
+        if uri.path() == "/public/cookies" {
             return (
                 StatusCode::OK,
                 AppendHeaders([("set-cookie", "a=1"), ("set-cookie", "b=2")]),
@@ -206,7 +206,7 @@ async fn framing_roundtrip_reassembles_chunked_request_and_response_bodies() {
                         TunnelFrame::Request {
                             id: id.clone(),
                             method: "POST".to_string(),
-                            path: "/echo".to_string(),
+                            path: "/public/echo".to_string(),
                             headers: vec![("x-custom".to_string(), "hello".to_string())],
                         }
                         .encode(),
@@ -331,7 +331,7 @@ async fn duplicate_set_cookie_response_headers_survive_the_round_trip() {
                         TunnelFrame::Request {
                             id: id.clone(),
                             method: "GET".to_string(),
-                            path: "/cookies".to_string(),
+                            path: "/public/cookies".to_string(),
                             headers: vec![],
                         }
                         .encode(),
@@ -956,7 +956,7 @@ async fn hop_by_hop_and_framing_headers_are_stripped_in_both_directions() {
                         TunnelFrame::Request {
                             id: "req-1".to_string(),
                             method: "GET".to_string(),
-                            path: "/echo".to_string(),
+                            path: "/public/echo".to_string(),
                             headers: vec![
                                 ("connection".to_string(), "keep-alive".to_string()),
                                 ("keep-alive".to_string(), "timeout=5".to_string()),
@@ -1160,7 +1160,7 @@ async fn requests_beyond_the_pending_cap_get_an_immediate_error_frame() {
                             TunnelFrame::Request {
                                 id: format!("req-{i}"),
                                 method: "GET".to_string(),
-                                path: "/never-finishes".to_string(),
+                                path: "/public/never-finishes".to_string(),
                                 headers: vec![],
                             }
                             .encode(),
@@ -1386,8 +1386,12 @@ async fn tc1132_redirect_is_returned_without_requesting_target() {
             Ok(Err(err)) => panic!("target accept failed: {err}"),
         }
     });
-    let results =
-        proxy_local_requests(upstream_addr, vec!["/redirect"], Duration::from_secs(5)).await;
+    let results = proxy_local_requests(
+        upstream_addr,
+        vec!["/public/redirect"],
+        Duration::from_secs(5),
+    )
+    .await;
     upstream.abort();
     let redirected_request = target_server.await.unwrap();
     assert!(
@@ -1412,7 +1416,7 @@ async fn stalled_upstream_times_out_and_socket_survives(send_headers: bool) {
     let server = tokio::spawn(async move {
         let (mut stalled, _) = listener.accept().await.unwrap();
         let request = read_upstream_request(&mut stalled).await;
-        assert_eq!(request.lines().next(), Some("GET /stall HTTP/1.1"));
+        assert_eq!(request.lines().next(), Some("GET /public/stall HTTP/1.1"));
         if send_headers {
             stalled
                 .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\na")
@@ -1431,7 +1435,7 @@ async fn stalled_upstream_times_out_and_socket_survives(send_headers: bool) {
         );
         let (mut healthy, _) = listener.accept().await.unwrap();
         let request = read_upstream_request(&mut healthy).await;
-        assert_eq!(request.lines().next(), Some("GET /healthy HTTP/1.1"));
+        assert_eq!(request.lines().next(), Some("GET /public/healthy HTTP/1.1"));
         healthy
             .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
             .await
@@ -1440,7 +1444,7 @@ async fn stalled_upstream_times_out_and_socket_survives(send_headers: bool) {
     let start = Instant::now();
     let results = proxy_local_requests(
         upstream_addr,
-        vec!["/stall", "/healthy"],
+        vec!["/public/stall", "/public/healthy"],
         Duration::from_secs(35),
     )
     .await;

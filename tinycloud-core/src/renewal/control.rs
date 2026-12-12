@@ -352,6 +352,53 @@ pub async fn execute<C: sea_orm::ConnectionTrait + sea_orm::TransactionTrait>(
                 [SqlValue::String(Some(Box::new(after.to_string()))), SqlValue::Bytes(Some(Box::new(original_bytes))),
                  SqlValue::Bytes(Some(Box::new(lease_bytes))), SqlValue::String(Some(Box::new(before.to_string()))), SqlValue::BigInt(Some(current))])).await?;
             if updated.rows_affected() != 1 { return Err(ControlError("renewal_state_conflict")); }
+            if matches!(operation, Operation::Enable) {
+                let mut lease_aliases = vec![lease];
+                if let Some(row) = snapshot.delegation(&lease) {
+                    if row.serialization_format == 0 {
+                        if let Ok((canon, twin)) = crate::models::delegation_cid_alias::canonical_and_twin_hash(&row.serialization) {
+                            lease_aliases.push(canon);
+                            if let Some(twin_id) = twin {
+                                lease_aliases.push(twin_id);
+                            }
+                        }
+                    }
+                }
+                let mut original_aliases = vec![original];
+                if let Some(row) = snapshot.delegation(&original) {
+                    if row.serialization_format == 0 {
+                        if let Ok((canon, twin)) = crate::models::delegation_cid_alias::canonical_and_twin_hash(&row.serialization) {
+                            original_aliases.push(canon);
+                            if let Some(twin_id) = twin {
+                                original_aliases.push(twin_id);
+                            }
+                        }
+                    }
+                }
+                use sea_orm::{ColumnTrait, Condition, EntityTrait, QueryFilter};
+                let alias_rows = crate::models::delegation_cid_alias::Entity::find()
+                    .filter(
+                        Condition::any()
+                            .add(crate::models::delegation_cid_alias::Column::Id.is_in([lease, original]))
+                            .add(crate::models::delegation_cid_alias::Column::Canonical.is_in([lease, original])),
+                    )
+                    .all(&tx)
+                    .await
+                    .map_err(|_| ControlError("renewal_state_unavailable"))?;
+                for alias in alias_rows {
+                    if alias.id == lease || alias.canonical == lease {
+                        lease_aliases.push(alias.id);
+                        lease_aliases.push(alias.canonical);
+                    }
+                    if alias.id == original || alias.canonical == original {
+                        original_aliases.push(alias.id);
+                        original_aliases.push(alias.canonical);
+                    }
+                }
+                crate::models::renewal_lease_stop::clear_stops(&tx, &lease_aliases, &original_aliases)
+                    .await
+                    .map_err(|_| ControlError("renewal_state_unavailable"))?;
+            }
             state = after.to_string();
             current += 1;
         }

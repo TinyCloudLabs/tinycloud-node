@@ -462,6 +462,10 @@ impl EncryptionService {
         &self.node_did
     }
 
+    pub fn node_keypair(&self) -> Option<&Keypair> {
+        self.node_keypair.as_ref()
+    }
+
     pub fn backend_kind(&self) -> KeyBackendKind {
         self.backend.kind()
     }

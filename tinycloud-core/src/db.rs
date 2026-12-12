@@ -396,6 +396,9 @@ mod meeting_snapshot_fence_tests {
     }
 }
 
+type OwnerHostingSnapshot = (Instant, Vec<crate::operator_hosting::OwnerAllowlistEntry>);
+const OWNER_HOSTING_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(5);
+
 #[derive(Debug, Clone)]
 pub struct SpaceDatabase<C, B, S> {
     conn: C,
@@ -419,6 +422,7 @@ pub struct SpaceDatabase<C, B, S> {
     read_audit: ReadAuditPipeline,
     database_fence_cache: Arc<crate::database_migration::EffectiveFenceCache>,
     space_purge_fence: Option<Arc<crate::space_purge_fence::SpacePurgeFence>>,
+    owner_hosting_cache: Arc<tokio::sync::RwLock<Option<OwnerHostingSnapshot>>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1028,6 +1032,7 @@ where
             database_fence_cache: Arc::new(
                 crate::database_migration::EffectiveFenceCache::default(),
             ),
+            owner_hosting_cache: Arc::new(tokio::sync::RwLock::new(None)),
         })
     }
 
@@ -1066,6 +1071,44 @@ where
         self.database_fence_cache
             .check(&self.conn, configured)
             .await
+    }
+}
+
+impl<C, B, K> SpaceDatabase<C, B, K> {
+    /// Drop the cached `operator_allowlist` snapshot after any local mutation.
+    pub async fn invalidate_owner_hosting_cache(&self) {
+        *self.owner_hosting_cache.write().await = None;
+    }
+}
+
+impl<C, B, K> SpaceDatabase<C, B, K>
+where
+    C: ConnectionTrait,
+{
+    /// Look up an owner's hosting entry from a short-TTL snapshot cache so
+    /// hot `/invoke` reads stay within the per-request SQL statement budget.
+    pub async fn cached_owner_hosting_entry(
+        &self,
+        owner_did: &str,
+    ) -> Result<Option<crate::operator_hosting::OwnerAllowlistEntry>, DbErr> {
+        {
+            let guard = self.owner_hosting_cache.read().await;
+            if let Some((loaded_at, entries)) = guard.as_ref() {
+                if loaded_at.elapsed() < OWNER_HOSTING_CACHE_TTL {
+                    return crate::operator_hosting::find_owner_in_slice(entries, owner_did);
+                }
+            }
+        }
+        let mut guard = self.owner_hosting_cache.write().await;
+        if let Some((loaded_at, entries)) = guard.as_ref() {
+            if loaded_at.elapsed() < OWNER_HOSTING_CACHE_TTL {
+                return crate::operator_hosting::find_owner_in_slice(entries, owner_did);
+            }
+        }
+        let entries = crate::operator_hosting::list_owners(&self.conn).await?;
+        let matched = crate::operator_hosting::find_owner_in_slice(&entries, owner_did)?;
+        *guard = Some((Instant::now(), entries));
+        Ok(matched)
     }
 }
 
@@ -1348,6 +1391,16 @@ impl<C, B, K> SpaceDatabase<C, B, K> {
     /// Column encryption configuration, if enabled on this node.
     pub fn encryption(&self) -> Option<&ColumnEncryption> {
         self.encryption.as_ref()
+    }
+
+    /// Secrets provider configured for this node.
+    pub fn secrets(&self) -> &K {
+        &self.secrets
+    }
+
+    /// Block storage backend configured for this node.
+    pub fn storage(&self) -> &B {
+        &self.storage
     }
 
     /// Share the SQL/DuckDB cutover fence cache with all node data paths.
@@ -2500,6 +2553,107 @@ where
                 .map_err(EitherError::B)?;
         }
         Ok(spaces.len())
+    }
+
+    /// Return all hosted spaces owned by `owner_did` (matching across canonical DID principals).
+    pub async fn owner_space_ids(&self, owner_did: &str) -> Result<Vec<SpaceId>, DbErr> {
+        let canon = crate::operator_hosting::canonicalize_owner_did(owner_did)?;
+        let spaces = self.list_space_ids().await?;
+        Ok(spaces
+            .into_iter()
+            .filter(|space| {
+                tinycloud_auth::identity::did_principal_matches(&canon, space.did().as_str())
+            })
+            .collect())
+    }
+
+    /// Metered storage (blocks + SQL/DuckDB artifacts) across all spaces owned by `owner_did`.
+    pub async fn owner_store_size(&self, owner_did: &str) -> Result<u64, DbErr> {
+        let spaces = self.owner_space_ids(owner_did).await?;
+        let mut total = 0u64;
+        for space in spaces {
+            total = total.saturating_add(
+                self.store_size(&space)
+                    .await
+                    .map_err(|e| DbErr::Custom(e.to_string()))?
+                    .unwrap_or(0),
+            );
+        }
+        Ok(total)
+    }
+
+    /// Metered storage (blocks + SQL/DuckDB artifacts) across every space hosted on this node.
+    pub async fn total_store_size(&self) -> Result<u64, DbErr> {
+        let spaces = self.list_space_ids().await?;
+        let mut total = 0u64;
+        for space in spaces {
+            total = total.saturating_add(
+                self.store_size(&space)
+                    .await
+                    .map_err(|e| DbErr::Custom(e.to_string()))?
+                    .unwrap_or(0),
+            );
+        }
+        Ok(total)
+    }
+
+    /// Portable SQLite/PostgreSQL local eviction purge for all spaces owned by
+    /// `owner_did`: erases KV blocks from storage, deletes every space-scoped row
+    /// across all purge tables, cleans orphaned signed records (preserving
+    /// tombstones and stopped renewal leases), and marks `owner_did` as `'evicted'`.
+    pub async fn purge_owner_spaces_local(
+        &self,
+        owner_did: &str,
+    ) -> Result<crate::operator_hosting::PurgeOwnerReport, DbErr>
+    where
+        C: ConnectionTrait + TransactionTrait,
+        B: ImmutableDeleteStore,
+        <B as ImmutableDeleteStore>::Error: Send + Sync,
+    {
+        let canon = crate::operator_hosting::canonicalize_owner_did(owner_did)?;
+        let spaces = self.owner_space_ids(&canon).await?;
+        let blocks =
+            crate::operator_hosting::collect_kv_blocks_for_spaces(&self.conn, &spaces).await?;
+
+        let rows_deleted = {
+            let _guard = match &self.writer_lock {
+                Some(lock) => Some(lock.lock().await),
+                None => None,
+            };
+            let tx = begin_write_transaction(&self.conn, None).await?;
+            let deleted = crate::operator_hosting::purge_owner_spaces_db_tx(
+                &tx,
+                &canon,
+                &spaces,
+                self.encryption.as_ref(),
+            )
+            .await?;
+            tx.commit().await?;
+            deleted
+        };
+
+        let mut blocks_removed = 0u64;
+        for (space, value, generation) in blocks {
+            if self
+                .storage
+                .remove(&space, &value, generation)
+                .await
+                .map_err(|e| DbErr::Custom(e.to_string()))?
+                .is_some()
+            {
+                blocks_removed += 1;
+            }
+        }
+        for space in &spaces {
+            self.sql_sizes.remove_space(space).await;
+        }
+        self.invalidate_owner_hosting_cache().await;
+        Ok(crate::operator_hosting::PurgeOwnerReport {
+            owner_did: canon,
+            purged_spaces: spaces.into_iter().map(|s| s.to_string()).collect(),
+            blocks_removed,
+            rows_deleted,
+        })
     }
 }
 
