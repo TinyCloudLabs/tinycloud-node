@@ -1080,8 +1080,6 @@ struct PendingCommit {
     cid: String,
     wal_bytes: u64,
     main_bytes: u64,
-    /// Un-uploaded bytes this commit left behind, as [`LocalFiles::backlog_bytes_for`].
-    backlog_bytes: u64,
     at: Instant,
 }
 
@@ -1139,6 +1137,12 @@ impl LocalFiles {
             self.with(key, |e| e.cid = Some((id, cid.clone())));
         }
         Ok(cid)
+    }
+
+    /// The last checkpoint hash cached for `key`, whatever file it was read
+    /// from: the main file's hash before a rotation that has already run.
+    pub fn cached_cid(&self, key: &DbKey) -> Option<String> {
+        self.with(key, |e| e.cid.as_ref().map(|(_, cid)| cid.clone()))
     }
 
     /// Forget the cached hash (the main file is about to change or was
@@ -1338,14 +1342,12 @@ impl LocalFiles {
                     last.cid = cid.to_owned();
                     last.wal_bytes = wal_bytes;
                     last.main_bytes = main_bytes;
-                    last.backlog_bytes = backlog;
                 } else {
                     e.pending_commits.push_back(PendingCommit {
                         seq,
                         cid: cid.to_owned(),
                         wal_bytes,
                         main_bytes,
-                        backlog_bytes: backlog,
                         at: now,
                     });
                 }

@@ -108,6 +108,10 @@ pub struct DatabaseHandle {
     /// The actor serves a store-master working copy (TC-1491 P4.2a).
     store_master: bool,
     tx: mpsc::Sender<(Option<Arc<RequestContext>>, DbMessage)>,
+    /// Committed WAL bytes the actor folded into the main file after
+    /// refusing a write for the WAL bound ([`rotate_after_refusal`]), not yet
+    /// taken by the service.
+    refusal_rotated_bytes: Arc<AtomicU64>,
 }
 
 impl DatabaseHandle {
@@ -293,6 +297,13 @@ impl DatabaseHandle {
         self.store_master
     }
 
+    /// Store-master only: the committed WAL bytes the actor folded into the
+    /// main file after refusing writes for the WAL bound, since the last
+    /// call. `None` when no such rotation happened.
+    pub(crate) fn take_refusal_rotation(&self) -> Option<u64> {
+        Some(self.refusal_rotated_bytes.swap(0, Ordering::AcqRel)).filter(|bytes| *bytes > 0)
+    }
+
     /// Store-master only: the in-file counter and the working copy's sizes,
     /// read by the actor itself so they are one consistent view.
     pub(crate) async fn local_state(&self) -> Result<LocalState, SqlError> {
@@ -389,6 +400,8 @@ fn spawn_actor_inner(
     let (tx, mut rx) = mpsc::channel::<(Option<Arc<RequestContext>>, DbMessage)>(32);
     let id = NEXT_ACTOR_ID.fetch_add(1, Ordering::Relaxed);
     let initial_context = request_telemetry::current();
+    let refusal_rotated_bytes = Arc::new(AtomicU64::new(0));
+    let actor_refusal_rotated_bytes = refusal_rotated_bytes.clone();
 
     tokio::task::spawn_blocking(move || {
         let rt = tokio::runtime::Handle::current();
@@ -505,9 +518,11 @@ fn spawn_actor_inner(
                     if store_master
                         && matches!(result, Err(SqlError::DiskHeadroom))
                         && conn.is_autocommit()
-                        && rotate_after_refusal(&conn, &file_path)
                     {
-                        policy.budget.forget(&key);
+                        if let Some(folded) = rotate_after_refusal(&conn, &file_path) {
+                            actor_refusal_rotated_bytes.fetch_add(folded, Ordering::AcqRel);
+                            policy.budget.forget(&key);
+                        }
                     }
                     inject_open_transaction(&conn, &space_id, &db_name);
 
@@ -668,6 +683,7 @@ fn spawn_actor_inner(
         id,
         store_master,
         tx,
+        refusal_rotated_bytes,
     }
 }
 
@@ -739,10 +755,14 @@ fn count_store_master_write(file: &Path) -> Result<(), SqlError> {
 /// over-budget database has none to run it) and is never refused. If a
 /// reader holds the checkpoint the rotation reports busy; the counter has
 /// moved ahead (a gap, allowed) and the next refused write tries again.
-fn rotate_after_refusal(conn: &rusqlite::Connection, file: &Path) -> bool {
-    local_copy::committed_wal_bytes(file)
-        .is_ok_and(|committed| committed >= local_copy::WAL_REFUSE_BYTES)
-        && handle_rotate(conn, file).is_ok()
+///
+/// Returns the committed WAL bytes folded into the main file, `None` when
+/// no rotation happened.
+fn rotate_after_refusal(conn: &rusqlite::Connection, file: &Path) -> Option<u64> {
+    let committed = local_copy::committed_wal_bytes(file)
+        .ok()
+        .filter(|committed| *committed >= local_copy::WAL_REFUSE_BYTES)?;
+    handle_rotate(conn, file).ok().map(|_| committed)
 }
 
 /// The nearest existing ancestor of `path`: where `statvfs` can be asked how

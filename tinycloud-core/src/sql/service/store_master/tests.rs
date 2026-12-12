@@ -858,6 +858,72 @@ async fn a_write_is_refused_once_the_wal_holds_64_mib_and_resumes_after_a_rotati
     );
 }
 
+#[tokio::test]
+async fn the_wal_a_refused_write_folds_in_stays_in_the_backlog_until_published() {
+    let rig = Rig::new("wal-refuse-backlog").await;
+    rig.create_working_copy(10);
+    rig.make_store_master().await;
+    let service = rig.service(Arc::new(ProbeSink::default()), plain());
+    let key = key(&rig);
+
+    // The reader keeps the commit path's backstop from truncating the big
+    // write's WAL; it is gone by the next write, so that write's refusal
+    // rotates.
+    insert(&service, &rig.space, "first").await.unwrap();
+    let reader = Connection::open(rig.main_path()).unwrap();
+    reader
+        .execute_batch("BEGIN; SELECT count(*) FROM items")
+        .unwrap();
+    let big = (WAL_REFUSE_BYTES + 1024 * 1024) as i64;
+    run(
+        &service,
+        &rig.space,
+        &format!("INSERT INTO items (v) VALUES (zeroblob({big}))"),
+    )
+    .await
+    .unwrap();
+    drop(reader);
+    let refused = insert(&service, &rig.space, "more").await;
+    assert!(
+        matches!(refused, Err(SqlError::DiskHeadroom)),
+        "{refused:?}"
+    );
+    assert_eq!(
+        std::fs::metadata(rig.wal_path()).unwrap().len(),
+        0,
+        "the refusal's own rotation emptied the WAL"
+    );
+
+    // Nothing was published: the folded bytes are still owed to the store,
+    // by size and by age.
+    let now = std::time::Instant::now();
+    assert!(service
+        .local
+        .backlog_exceeded(&key, now, std::time::Duration::ZERO, WAL_REFUSE_BYTES));
+    assert!(service.local.backlog_exceeded(
+        &key,
+        now + std::time::Duration::from_secs(1),
+        std::time::Duration::from_millis(1),
+        0
+    ));
+    let handle = service.local_handle(&rig.space, DB).await.unwrap();
+    assert_eq!(handle.take_refusal_rotation(), None, "taken once");
+
+    // A publish at or past the rotation covers them.
+    let seq = validate_working_copy(&rig.main_path()).unwrap();
+    let cid = service
+        .local
+        .checkpoint_cid(&key, &rig.main_path())
+        .unwrap();
+    service.local.set_published(&key, &cid, seq);
+    assert!(!service.local.backlog_exceeded(
+        &key,
+        std::time::Instant::now(),
+        std::time::Duration::ZERO,
+        1
+    ));
+}
+
 /// Free space that can be taken away: a `DiskHeadroom` refusal that has
 /// nothing to do with the WAL.
 struct Room(AtomicBool);
@@ -2239,6 +2305,93 @@ async fn setting_a_pragma_value_under_a_valid_lease_counts_as_a_write_and_notifi
     );
     let seqs: Vec<i64> = sink.notices().iter().map(|n| n.seq).collect();
     assert_eq!(seqs, [11], "one notice for the header write");
+}
+
+/// A PRAGMA value set by a named statement from the caveats, or by a
+/// `schema` entry of an `Execute`, is the same header write as one sent as
+/// the request's own SQL.
+fn pragma_shapes() -> Vec<(&'static str, SqlRequest, Option<crate::sql::SqlCaveats>)> {
+    let named = crate::sql::SqlCaveats {
+        statements: Some(vec![crate::sql::caveats::PreparedStatement {
+            name: "set_version".into(),
+            sql: "PRAGMA user_version = 7".into(),
+        }]),
+        ..Default::default()
+    };
+    vec![
+        (
+            "named-statement",
+            SqlRequest::ExecuteStatement {
+                name: "set_version".into(),
+                params: vec![],
+            },
+            Some(named),
+        ),
+        (
+            "schema-entry",
+            SqlRequest::Execute {
+                sql: "SELECT 1 WHERE 0".into(),
+                params: vec![],
+                schema: Some(vec!["PRAGMA user_version = 7".into()]),
+            },
+            None,
+        ),
+    ]
+}
+
+#[tokio::test]
+async fn a_pragma_value_set_by_a_named_statement_or_schema_entry_is_fenced_and_notifies() {
+    let unleased = ModeAccess::StoreMaster {
+        epoch: 1,
+        lease_valid_for_write: false,
+        lease_deadline: None,
+    };
+    for (label, request, caveats) in pragma_shapes() {
+        for (access_label, access) in [
+            ("cutting-over", ModeAccess::CuttingOver),
+            ("unleased", unleased),
+        ] {
+            let rig = Rig::new(&format!("pragma-shape-{label}-{access_label}")).await;
+            rig.create_working_copy(10);
+            let sink = Arc::new(ProbeSink::default());
+            let service = fixed(&rig, sink.clone(), access, true);
+            let refused = service
+                .execute(
+                    &rig.space,
+                    DB,
+                    request.clone(),
+                    caveats.clone(),
+                    "tinycloud.sql/admin".into(),
+                )
+                .await;
+            assert!(
+                matches!(refused, Err(SqlError::Unavailable)),
+                "{label}/{access_label}: {refused:?}"
+            );
+            assert_eq!(file_user_version(&rig.main_path()), 0, "{label}");
+            assert_eq!(validate_working_copy(&rig.main_path()).unwrap(), 10);
+            assert!(sink.notices().is_empty(), "{label}/{access_label}");
+        }
+
+        let rig = Rig::new(&format!("pragma-shape-{label}-leased")).await;
+        rig.create_working_copy(10);
+        let sink = Arc::new(ProbeSink::default());
+        let service = fixed(&rig, sink.clone(), far_lease(), true);
+        service
+            .execute(
+                &rig.space,
+                DB,
+                request.clone(),
+                caveats.clone(),
+                "tinycloud.sql/admin".into(),
+            )
+            .await
+            .unwrap_or_else(|error| panic!("{label}: {error:?}"));
+        assert_eq!(file_user_version(&rig.main_path()), 7, "{label}");
+        assert_eq!(validate_working_copy(&rig.main_path()).unwrap(), 11);
+        let seqs: Vec<i64> = sink.notices().iter().map(|n| n.seq).collect();
+        assert_eq!(seqs, [11], "{label}: one notice for the header write");
+    }
 }
 
 #[tokio::test]

@@ -327,7 +327,7 @@ impl SqlService {
             format!("{}/{}", key.0, key.1),
         );
         let authority = authority.with_store_master_write_lease(write_lease);
-        let sets_pragma = request.has_mutating_pragma();
+        let sets_pragma = request.has_mutating_pragma(caveats.as_ref());
         let mut handle = self.local_handle(space, db_name).await?;
         begin_write()?;
         let outcome = match handle
@@ -376,8 +376,13 @@ impl SqlService {
         // commit, or it would keep a stale view of a database it has not
         // been asked about. The actor has already tried to rotate, so no
         // backstop here: a second rotation would move the counter twice for
-        // one refusal.
+        // one refusal. The WAL bytes that rotation folded into the main file
+        // are recorded like the backstop's, so they stay in the backlog until
+        // a publish covers them.
         if matches!(outcome, Err(SqlError::DiskHeadroom)) {
+            if let Some(folded) = handle.take_refusal_rotation() {
+                self.record_refusal_rotation(&key, &handle, folded).await;
+            }
             self.after_local_commit(space, db_name, &handle, false)
                 .await;
         }
@@ -388,6 +393,30 @@ impl SqlService {
             self.after_local_commit(space, db_name, &handle, true).await;
         }
         Ok(result)
+    }
+
+    /// Record a rotation the actor ran after refusing a write for the WAL
+    /// bound: `folded` committed WAL bytes moved into the main file.
+    async fn record_refusal_rotation(
+        &self,
+        key: &(String, String),
+        handle: &DatabaseHandle,
+        folded: u64,
+    ) {
+        let pre_rotation_cid = self.local.cached_cid(key);
+        self.local.invalidate(key);
+        match handle.local_state().await {
+            Ok(after) => self.local.record_local_rotation(
+                key,
+                pre_rotation_cid.as_deref(),
+                folded,
+                after.seq,
+                Instant::now(),
+            ),
+            Err(error) => {
+                tracing::info!(%error, "store-master refusal rotation: local state unreadable");
+            }
+        }
     }
 
     /// Tell the uploader a write committed (or moved the counter). Never

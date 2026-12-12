@@ -71,19 +71,34 @@ impl SqlRequest {
     /// ([`is_mutating_pragma_sql`](super::parser::is_mutating_pragma_sql)).
     /// Such a statement writes the database header although
     /// [`Self::is_write`] classifies PRAGMAs as reads.
-    pub fn has_mutating_pragma(&self) -> bool {
+    ///
+    /// Every statement the request runs is inspected: the `schema` entries of
+    /// an `Execute` as well as its `sql`, and the named statement of an
+    /// `ExecuteStatement`, resolved from the same caveats execution uses (as
+    /// [`Self::is_write`] does). An unresolvable name runs nothing. `Export`
+    /// runs no statement.
+    pub fn has_mutating_pragma(&self, caveats: Option<&super::SqlCaveats>) -> bool {
         let mutating = super::parser::is_mutating_pragma_sql;
         match self {
-            SqlRequest::Query { sql, .. } | SqlRequest::Execute { sql, .. } => mutating(sql),
+            SqlRequest::Query { sql, .. } => mutating(sql),
+            SqlRequest::Execute { sql, schema, .. } => {
+                mutating(sql)
+                    || schema
+                        .as_ref()
+                        .is_some_and(|entries| entries.iter().any(|entry| mutating(entry)))
+            }
             SqlRequest::Batch { statements } => statements.iter().any(|s| mutating(&s.sql)),
-            SqlRequest::ExecuteStatement { .. } | SqlRequest::Export => false,
+            SqlRequest::ExecuteStatement { name, .. } => caveats
+                .and_then(|c| c.find_statement(name))
+                .is_some_and(|stmt| mutating(&stmt.sql)),
+            SqlRequest::Export => false,
         }
     }
 
     /// Whether this request may change the database: a write-class request
     /// or one that sets a PRAGMA value.
     pub fn may_mutate(&self, caveats: Option<&super::SqlCaveats>) -> bool {
-        self.is_write(caveats) || self.has_mutating_pragma()
+        self.is_write(caveats) || self.has_mutating_pragma(caveats)
     }
 }
 
@@ -243,6 +258,50 @@ mod request_tests {
             }
             _ => panic!("expected query request"),
         }
+    }
+
+    #[test]
+    fn a_pragma_value_is_found_in_named_statements_and_schema_entries() {
+        use crate::sql::caveats::{PreparedStatement, SqlCaveats};
+
+        let caveats = SqlCaveats {
+            statements: Some(vec![
+                PreparedStatement {
+                    name: "set".into(),
+                    sql: "PRAGMA user_version = 7".into(),
+                },
+                PreparedStatement {
+                    name: "report".into(),
+                    sql: "PRAGMA user_version".into(),
+                },
+            ]),
+            ..Default::default()
+        };
+        let named = |name: &str| SqlRequest::ExecuteStatement {
+            name: name.into(),
+            params: vec![],
+        };
+        assert!(named("set").has_mutating_pragma(Some(&caveats)));
+        assert!(named("set").may_mutate(Some(&caveats)));
+        assert!(!named("report").has_mutating_pragma(Some(&caveats)));
+        assert!(!named("report").may_mutate(Some(&caveats)));
+        assert!(!named("missing").has_mutating_pragma(Some(&caveats)));
+        assert!(!named("set").has_mutating_pragma(None));
+
+        let execute = |schema: Option<Vec<String>>| SqlRequest::Execute {
+            sql: "SELECT 1".into(),
+            params: vec![],
+            schema,
+        };
+        assert!(execute(Some(vec!["PRAGMA main.user_version(7)".into()])).has_mutating_pragma(None));
+        assert!(execute(Some(vec![
+            "CREATE TABLE t (a)".into(),
+            "PRAGMA application_id = 5".into(),
+        ]))
+        .has_mutating_pragma(None));
+        assert!(!execute(Some(vec!["PRAGMA user_version".into()])).has_mutating_pragma(None));
+        assert!(!execute(None).has_mutating_pragma(None));
+        assert!(!SqlRequest::Export.has_mutating_pragma(Some(&caveats)));
     }
 
     #[test]
