@@ -1,29 +1,45 @@
-//! Bounded identifiers used in the version-one encodings.
+//! Bounded identifiers used in the version-two encodings.
 
 use core::num::NonZeroU16;
 
 use crate::error::Error;
 
-/// A Shamir evaluation coordinate in the supported range `1..=16`.
+/// Largest supported cohort size.
+pub const MAX_MEMBERS: u16 = 6;
+
+/// The admissible `(t, n)` cohort shapes.
+pub const ADMISSIBLE_SHAPES: [(u16, u16); 7] =
+    [(2, 3), (2, 4), (3, 4), (2, 5), (3, 5), (2, 6), (3, 6)];
+
+/// A member position in the supported range `1..=6`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub struct MemberIndex(NonZeroU16);
 
 impl MemberIndex {
     /// Reject zero and indices beyond the maximum cohort size.
     pub fn new(value: u16) -> Result<Self, Error> {
-        if value > 16 {
+        if value > MAX_MEMBERS {
             return Err(Error::InvalidIndex);
         }
         NonZeroU16::new(value).map(Self).ok_or(Error::InvalidIndex)
     }
 
-    /// Return the nonzero evaluation coordinate.
+    /// Return the one-based member position.
     pub fn get(&self) -> u16 {
         self.0.get()
     }
+
+    /// The single-bit mask `1 << (index - 1)` for this member.
+    pub fn bit(&self) -> u8 {
+        1u8.checked_shl(u32::from(self.get().saturating_sub(1)))
+            .unwrap_or(0)
+    }
 }
 
-/// A threshold and cohort size satisfying `2 <= t <= n <= 16`.
+/// One of the admissible cohort shapes `(t, n)`.
+///
+/// Every shape satisfies `n >= 2t - 1` or is exactly 3-of-4, so the shape
+/// alone fixes the tolerated fault budget.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub struct Threshold {
     t: u16,
@@ -31,15 +47,15 @@ pub struct Threshold {
 }
 
 impl Threshold {
-    /// Validate a threshold for decryption and resharing.
+    /// Accept only the admissible shapes.
     pub fn new(t: u16, n: u16) -> Result<Self, Error> {
-        if t < 2 || t > n || n > 16 {
+        if !ADMISSIBLE_SHAPES.contains(&(t, n)) {
             return Err(Error::InvalidThreshold);
         }
         Ok(Self { t, n })
     }
 
-    /// Return the number of distinct shares needed.
+    /// Return the number of members needed to sign or unwrap.
     pub fn t(&self) -> u16 {
         self.t
     }
@@ -49,11 +65,9 @@ impl Threshold {
         self.n
     }
 
-    /// Require a supported genesis-DKG shape: `n >= 2t - 1`, tolerating
-    /// `t - 1` faulty members, or exactly 3-of-4, tolerating one.
-    ///
-    /// A threshold valid for resharing need not satisfy this condition.
-    pub fn check_genesis_budget(&self) -> Result<(), Error> {
+    /// Confirm the fault budget of the shape: `n >= 2t - 1` tolerating
+    /// `t - 1` faulty members, or exactly 3-of-4 tolerating one.
+    pub fn check_cohort_budget(&self) -> Result<(), Error> {
         if (self.t, self.n) == (3, 4) {
             return Ok(());
         }
@@ -68,14 +82,73 @@ impl Threshold {
         Ok(())
     }
 
-    /// Faulty members a genesis-DKG shape tolerates: one for 3-of-4,
-    /// otherwise `t - 1`.
-    pub(crate) fn genesis_faults(&self) -> u16 {
+    /// Faulty members the shape tolerates: one for 3-of-4, otherwise `t - 1`.
+    pub fn faults(&self) -> u16 {
         if (self.t, self.n) == (3, 4) {
             1
         } else {
             self.t.saturating_sub(1)
         }
+    }
+
+    /// Size `n - t + 1` of every replicated-sharing subset.
+    pub fn subset_size(&self) -> u16 {
+        self.n.saturating_sub(self.t).saturating_add(1)
+    }
+
+    /// Mask with one bit for every member `1..=n`.
+    pub fn full_mask(&self) -> u8 {
+        1u16.checked_shl(u32::from(self.n))
+            .and_then(|bound| u8::try_from(bound.saturating_sub(1)).ok())
+            .unwrap_or(0)
+    }
+}
+
+/// A non-empty set of member positions as a six-bit mask `0x01..=0x3F`.
+///
+/// Bit `i - 1` is set for member `i`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub struct SubsetMask(u8);
+
+impl SubsetMask {
+    /// Reject the empty mask and bits beyond member 6.
+    pub fn new(value: u8) -> Result<Self, Error> {
+        if value == 0 || value > 0x3f {
+            return Err(Error::InvalidSubsetMask);
+        }
+        Ok(Self(value))
+    }
+
+    /// Return the raw mask.
+    pub fn get(&self) -> u8 {
+        self.0
+    }
+
+    /// Number of members in the set.
+    pub fn len(&self) -> u32 {
+        self.0.count_ones()
+    }
+
+    /// Always false: an empty mask cannot be constructed.
+    pub fn is_empty(&self) -> bool {
+        false
+    }
+
+    /// Whether `member` belongs to the set.
+    pub fn contains(&self, member: MemberIndex) -> bool {
+        self.0 & member.bit() != 0
+    }
+
+    /// Members of the set in ascending order.
+    pub fn members(&self) -> impl Iterator<Item = MemberIndex> + '_ {
+        (1..=MAX_MEMBERS)
+            .filter_map(|i| MemberIndex::new(i).ok())
+            .filter(|m| self.contains(*m))
+    }
+
+    /// Whether every member lies in `1..=n`.
+    pub fn within(&self, n: u16) -> bool {
+        u16::from(self.0).checked_shr(u32::from(n)).unwrap_or(0) == 0
     }
 }
 
@@ -188,6 +261,11 @@ fixed_id!(CertDigest, 32, "A network-certificate digest.");
 fixed_id!(TranscriptHash, 32, "A ceremony transcript hash.");
 fixed_id!(RequestDigest, 32, "A decryption-request digest.");
 fixed_id!(CeremonyId, 32, "A ceremony's fixed-width identifier.");
+fixed_id!(
+    SignSessionId,
+    32,
+    "A threshold-signing session's fixed-width identifier."
+);
 
 #[cfg(test)]
 mod tests {
@@ -196,34 +274,48 @@ mod tests {
     #[test]
     fn member_indices_and_threshold_limits() {
         assert_eq!(MemberIndex::new(0), Err(Error::InvalidIndex));
-        assert_eq!(MemberIndex::new(17), Err(Error::InvalidIndex));
+        assert_eq!(MemberIndex::new(7), Err(Error::InvalidIndex));
         assert_eq!(MemberIndex::new(u16::MAX), Err(Error::InvalidIndex));
-        for i in 1..=16 {
-            assert_eq!(MemberIndex::new(i).unwrap().get(), i);
+        for i in 1..=6 {
+            let m = MemberIndex::new(i).unwrap();
+            assert_eq!(m.get(), i);
+            assert_eq!(m.bit(), 1 << (i - 1));
         }
-        for (t, n) in [(0, 3), (1, 3), (4, 3), (2, 17), (16, u16::MAX)] {
-            assert_eq!(Threshold::new(t, n), Err(Error::InvalidThreshold));
-        }
-        for n in 2..=16 {
-            for t in 2..=n {
-                let threshold = Threshold::new(t, n).unwrap();
-                assert_eq!((threshold.t(), threshold.n()), (t, n));
-                assert_eq!(
-                    threshold.check_genesis_budget().is_ok(),
-                    n >= 2 * t - 1 || (t, n) == (3, 4),
-                    "{t}-of-{n}"
-                );
+        for t in 0..=8 {
+            for n in 0..=8 {
+                let ok = ADMISSIBLE_SHAPES.contains(&(t, n));
+                assert_eq!(Threshold::new(t, n).is_ok(), ok, "{t}-of-{n}");
             }
         }
-        assert_eq!(Threshold::new(3, 4).unwrap().check_genesis_budget(), Ok(()));
-        for (t, n) in [(2, 2), (3, 3), (4, 4), (4, 5), (4, 6), (5, 8), (9, 16)] {
-            assert_eq!(
-                Threshold::new(t, n).unwrap().check_genesis_budget(),
-                Err(Error::UnsupportedFaultBudget),
-                "{t}-of-{n}"
-            );
+        let expected_faults = [1, 1, 1, 1, 2, 1, 2];
+        let expected_sizes = [2, 3, 2, 4, 3, 5, 4];
+        for (i, (t, n)) in ADMISSIBLE_SHAPES.into_iter().enumerate() {
+            let threshold = Threshold::new(t, n).unwrap();
+            assert_eq!((threshold.t(), threshold.n()), (t, n));
+            assert_eq!(threshold.check_cohort_budget(), Ok(()));
+            assert_eq!(threshold.faults(), expected_faults[i]);
+            assert_eq!(threshold.subset_size(), expected_sizes[i]);
+            assert_eq!(u32::from(threshold.full_mask()).count_ones(), u32::from(n));
         }
-        assert_eq!(Threshold::new(3, 5).unwrap().check_genesis_budget(), Ok(()));
+        for (t, n) in [(2, 2), (3, 3), (4, 4), (4, 5), (4, 6), (5, 8), (9, 16)] {
+            assert_eq!(Threshold::new(t, n), Err(Error::InvalidThreshold));
+        }
+    }
+
+    #[test]
+    fn subset_masks_are_nonempty_six_bit_sets() {
+        assert_eq!(SubsetMask::new(0), Err(Error::InvalidSubsetMask));
+        assert_eq!(SubsetMask::new(0x40), Err(Error::InvalidSubsetMask));
+        assert_eq!(SubsetMask::new(0xff), Err(Error::InvalidSubsetMask));
+        let mask = SubsetMask::new(0b101001).unwrap();
+        assert_eq!(mask.len(), 3);
+        assert!(!mask.is_empty());
+        let members: Vec<u16> = mask.members().map(|m| m.get()).collect();
+        assert_eq!(members, [1, 4, 6]);
+        assert!(mask.within(6));
+        assert!(!mask.within(5));
+        assert!(mask.contains(MemberIndex::new(4).unwrap()));
+        assert!(!mask.contains(MemberIndex::new(2).unwrap()));
     }
 
     #[test]
@@ -271,6 +363,7 @@ mod tests {
         assert_eq!(TranscriptHash::new([2; 32]).as_bytes(), &[2; 32]);
         assert_eq!(RequestDigest::new([3; 32]).as_bytes(), &[3; 32]);
         assert_eq!(CeremonyId::new([4; 32]).as_bytes(), &[4; 32]);
+        assert_eq!(SignSessionId::new([5; 32]).as_bytes(), &[5; 32]);
     }
 }
 
@@ -282,8 +375,8 @@ mod properties {
     proptest! {
         #[test]
         fn arbitrary_indices_and_thresholds_match_bounds(index in any::<u16>(), t in any::<u16>(), n in any::<u16>()) {
-            prop_assert_eq!(MemberIndex::new(index).is_ok(), (1..=16).contains(&index));
-            prop_assert_eq!(Threshold::new(t, n).is_ok(), (2..=16).contains(&t) && t <= n && n <= 16);
+            prop_assert_eq!(MemberIndex::new(index).is_ok(), (1..=6).contains(&index));
+            prop_assert_eq!(Threshold::new(t, n).is_ok(), ADMISSIBLE_SHAPES.contains(&(t, n)));
         }
 
         #[test]
