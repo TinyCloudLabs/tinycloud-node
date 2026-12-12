@@ -1,10 +1,10 @@
 //! Key-context commitments and the node's capability-check boundary.
 
-use crate::derive::DecryptRequest;
+use crate::derive::UnwrapRequest;
 use crate::dst::{tagged_hash, KEY_CONTEXT};
 use crate::encoding::Encoder;
 use crate::error::Error;
-use crate::identity::IbeIdentity;
+use crate::identity::KeyIdentity;
 use crate::ids::{CertDigest, Epoch, KeyPath, KeyVersion, NetworkUrn, RekeyCounter, Threshold};
 
 /// A key context established by the crate's certificate path.
@@ -21,7 +21,7 @@ pub struct KeyContext {
 }
 
 impl KeyContext {
-    /// Hash the frozen version-one context body under its dedicated tag.
+    /// Hash the frozen version-two context body under its dedicated tag.
     pub fn digest(&self) -> [u8; 32] {
         tagged_hash(KEY_CONTEXT, &self.encode())
     }
@@ -29,7 +29,7 @@ impl KeyContext {
     /// Encode version, network, generation, certificate, and threshold in order.
     pub fn encode(&self) -> Vec<u8> {
         let mut encoder = Encoder::new();
-        encoder.u8(1);
+        encoder.u8(2);
         encoder.lp(self.network.as_bytes());
         encoder.u64(self.rekey.get());
         encoder.u64(self.epoch.get());
@@ -88,7 +88,7 @@ impl KeyContext {
 /// check. Its only public constructor checks the supplied authorized tuple
 /// against the request's complete, rebuilt identity bytes.
 pub struct AuthorizedDerivation {
-    pub(crate) request: DecryptRequest,
+    pub(crate) request: UnwrapRequest,
 }
 
 impl AuthorizedDerivation {
@@ -98,14 +98,14 @@ impl AuthorizedDerivation {
     /// The request's record/session mode and record nonce are preserved when
     /// rebuilding the identity. Any mismatch returns `UnauthorizedIdentity`.
     pub fn from_capability_check(
-        request: DecryptRequest,
+        request: UnwrapRequest,
         authorized_urn: &NetworkUrn,
         authorized_path: &KeyPath,
         version: KeyVersion,
     ) -> Result<Self, Error> {
         let rebuilt = match request.identity.nonce() {
-            Some(nonce) => IbeIdentity::record(authorized_urn, authorized_path, version, nonce)?,
-            None => IbeIdentity::session(authorized_urn, authorized_path, version)?,
+            Some(nonce) => KeyIdentity::record(authorized_urn, authorized_path, version, nonce)?,
+            None => KeyIdentity::session(authorized_urn, authorized_path, version)?,
         };
         if rebuilt.as_bytes() != request.identity.as_bytes() {
             return Err(Error::UnauthorizedIdentity);
@@ -118,7 +118,7 @@ impl AuthorizedDerivation {
 mod tests {
     use super::*;
     use crate::derive::{DecryptRequest, TransportSecretKey};
-    use crate::identity::IbeIdentity;
+    use crate::identity::KeyIdentity;
     use crate::ids::WriteNonce;
     use rand_chacha::{rand_core::SeedableRng, ChaCha20Rng};
     use sha2::{Digest, Sha256};
@@ -137,7 +137,7 @@ mod tests {
         let ctx = context();
         let path = KeyPath::new("path").unwrap();
         let id = if record {
-            IbeIdentity::record(
+            KeyIdentity::record(
                 ctx.network(),
                 &path,
                 KeyVersion::new(7),
@@ -145,7 +145,7 @@ mod tests {
             )
             .unwrap()
         } else {
-            IbeIdentity::session(ctx.network(), &path, KeyVersion::new(7)).unwrap()
+            KeyIdentity::session(ctx.network(), &path, KeyVersion::new(7)).unwrap()
         };
         let mut rng = ChaCha20Rng::from_seed([11; 32]);
         DecryptRequest::new(
@@ -159,13 +159,13 @@ mod tests {
     #[test]
     fn context_frozen_body_digest_and_getters() {
         let ctx = context();
-        let mut expected = vec![1, 0, 0, 0, 3, b'n', b'e', b't'];
+        let mut expected = vec![2, 0, 0, 0, 3, b'n', b'e', b't'];
         expected.extend_from_slice(&4u64.to_be_bytes());
         expected.extend_from_slice(&9u64.to_be_bytes());
         expected.extend_from_slice(&[3; 32]);
         expected.extend_from_slice(&[0, 2, 0, 3]);
         assert_eq!(ctx.encode(), expected);
-        let tag = b"TC-THRESHOLD-V1-KEY-CONTEXT";
+        let tag = b"TC-THRESHOLD-V2-KEY-CONTEXT";
         let mut hash = Sha256::new();
         hash.update((tag.len() as u32).to_be_bytes());
         hash.update(tag);
@@ -195,7 +195,7 @@ mod tests {
         changed.certificate = CertDigest::new([4; 32]);
         mutations.push(changed);
         let mut changed = ctx.clone();
-        changed.threshold = Threshold::new(3, 3).unwrap();
+        changed.threshold = Threshold::new(3, 4).unwrap();
         mutations.push(changed);
         let mut changed = ctx.clone();
         changed.threshold = Threshold::new(2, 4).unwrap();
