@@ -963,7 +963,9 @@ fn artifact_error_to_duckdb(err: DatabaseArtifactError) -> DuckDbError {
             DuckDbError::DatabaseSizeLimit
         }
         DatabaseArtifactError::ReadLimitExceeded { .. } => DuckDbError::DatabaseTooLargeToLoad,
-        DatabaseArtifactError::ReplacementBusy => DuckDbError::Unavailable,
+        DatabaseArtifactError::ReplacementBusy | DatabaseArtifactError::Frozen => {
+            DuckDbError::Unavailable
+        }
         DatabaseArtifactError::SpaceDeleted => DuckDbError::SpaceDeleted,
         DatabaseArtifactError::LifecycleUnavailable => DuckDbError::LifecycleUnavailable,
         err => DuckDbError::Internal(err.to_string()),

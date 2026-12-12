@@ -36,6 +36,7 @@ use super::scan::scan_space;
 use super::source::{Copied, ShadowSource, SourceError};
 use super::{DbKey, NoticeBoard};
 use crate::sql::store::key::{DbRef, Lineage, ObjectKey, PublishId};
+use crate::sql::store::local::{ModeAccess, StoreMasterGate};
 use crate::sql::store::manifest::{
     now_timestamp, segment_format, Frontier, ObjectRecord, PublishChain, PublishOutcome,
     SqlManifest,
@@ -152,8 +153,27 @@ impl Drop for SchedulerHandle {
 
 /// Start the scheduler on the current runtime.
 pub fn spawn(deps: ShadowDeps, config: SchedulerConfig) -> SchedulerHandle {
+    spawn_with_mode_gate_opt(deps, config, None)
+}
+
+/// Start the scheduler with an explicit store-master gate so uploads use the
+/// node's owned mode-row epoch and fence permanently if the manifest moves to
+/// a higher epoch (`design §7`).
+pub fn spawn_with_mode_gate(
+    deps: ShadowDeps,
+    config: SchedulerConfig,
+    mode_gate: Arc<dyn StoreMasterGate>,
+) -> SchedulerHandle {
+    spawn_with_mode_gate_opt(deps, config, Some(mode_gate))
+}
+
+fn spawn_with_mode_gate_opt(
+    deps: ShadowDeps,
+    config: SchedulerConfig,
+    mode_gate: Option<Arc<dyn StoreMasterGate>>,
+) -> SchedulerHandle {
     let (stop, stopped) = oneshot::channel();
-    let scheduler = Scheduler::new(deps, config);
+    let scheduler = Scheduler::new_with_mode_gate(deps, config, mode_gate);
     SchedulerHandle {
         stop: Some(stop),
         task: tokio::spawn(scheduler.run(stopped)),
@@ -167,6 +187,7 @@ struct JobDeps {
     source: Arc<dyn ShadowSource>,
     disk: Arc<DiskBudget>,
     metrics: Arc<dyn ShadowMetrics>,
+    mode_gate: Option<Arc<dyn StoreMasterGate>>,
     pg: Semaphore,
     bytes: Semaphore,
     /// `bytes`' capacity in KiB permits.
@@ -253,7 +274,11 @@ struct Scheduler {
 }
 
 impl Scheduler {
-    fn new(deps: ShadowDeps, config: SchedulerConfig) -> Self {
+    fn new_with_mode_gate(
+        deps: ShadowDeps,
+        config: SchedulerConfig,
+        mode_gate: Option<Arc<dyn StoreMasterGate>>,
+    ) -> Self {
         let bytes_kib = u32::try_from(config.upload_bytes.div_ceil(1024))
             .unwrap_or(u32::MAX)
             .clamp(1, Semaphore::MAX_PERMITS as u32);
@@ -264,6 +289,7 @@ impl Scheduler {
                 source: deps.source,
                 disk: deps.disk,
                 metrics: deps.metrics,
+                mode_gate,
                 pg: Semaphore::new(config.pg_concurrency.max(1)),
                 bytes: Semaphore::new(bytes_kib as usize),
                 bytes_kib,
@@ -772,6 +798,48 @@ async fn upload(
         space: &key.0,
         db_id: &key.1,
     };
+    let store_master = if let Some(gate) = &deps.mode_gate {
+        match gate.mode_access(&db).await {
+            Ok(ModeAccess::Fenced) => return Err(JobError::Policy(PolicyReason::Refused)),
+            Ok(ModeAccess::CopyingBack) => {
+                return Err(JobError::Transient {
+                    infra: false,
+                    observed: None,
+                })
+            }
+            Ok(ModeAccess::StoreMaster {
+                epoch,
+                lease_valid_for_write,
+                ..
+            }) => {
+                if !lease_valid_for_write {
+                    return Err(JobError::Transient {
+                        infra: false,
+                        observed: None,
+                    });
+                }
+                let Some(owner) = gate.owner_node().map(str::to_owned) else {
+                    return Err(JobError::Policy(PolicyReason::Refused));
+                };
+                if let Some(frontier) = have {
+                    if frontier.epoch > epoch {
+                        gate.fence_epoch(&db, frontier.epoch);
+                        return Err(JobError::Policy(PolicyReason::Refused));
+                    }
+                }
+                Some((epoch, owner))
+            }
+            Ok(ModeAccess::PgMaster | ModeAccess::CuttingOver) => None,
+            Err(_) => {
+                return Err(JobError::Transient {
+                    infra: false,
+                    observed: None,
+                })
+            }
+        }
+    } else {
+        None
+    };
     let mut head = {
         let _pg = deps.pg.acquire().await;
         deps.source.head(&db).await
@@ -918,22 +986,40 @@ async fn upload(
             .map_err(store_failure)?;
         streamed += record.bytes;
     }
-    let outcome = {
+    let publish_result = {
         let _pg = deps.pg.acquire().await;
-        deps.manifest
-            .publish_chain(
-                &db,
-                have,
-                PublishChain {
-                    objects: objects.into_iter().map(|(record, _)| record).collect(),
-                    base_checkpoint_cid: head.cid.clone(),
-                    publish_id: PublishId::random(),
-                    now: now_timestamp(),
-                },
-            )
-            .await
+        let chain = PublishChain {
+            objects: objects.into_iter().map(|(record, _)| record).collect(),
+            base_checkpoint_cid: head.cid.clone(),
+            publish_id: PublishId::random(),
+            now: now_timestamp(),
+        };
+        match &store_master {
+            Some((epoch, owner)) => {
+                deps.manifest
+                    .publish_chain_at_epoch(&db, have, chain, *epoch, owner)
+                    .await
+            }
+            None => deps.manifest.publish_chain(&db, have, chain).await,
+        }
+    };
+    let outcome = match publish_result {
+        Ok(outcome) => outcome,
+        Err(SqlStoreError::Invalid(_)) if store_master.is_some() => {
+            if let (Some(gate), Some((epoch, _))) = (&deps.mode_gate, &store_master) {
+                gate.fence_epoch(&db, *epoch);
+            }
+            return Err(JobError::Policy(PolicyReason::Refused));
+        }
+        Err(err) => return Err(store_failure(err)),
+    };
+    if let (Some(gate), Some((epoch, _)), PublishOutcome::Lost(ref winner)) =
+        (&deps.mode_gate, &store_master, &outcome)
+    {
+        let observed_epoch = winner.as_ref().map(|w| w.epoch).unwrap_or(0).max(*epoch);
+        gate.fence_epoch(&db, observed_epoch);
+        return Err(JobError::Policy(PolicyReason::Refused));
     }
-    .map_err(store_failure)?;
     Ok(Uploaded {
         outcome,
         bytes: streamed,
@@ -1265,5 +1351,289 @@ mod tests {
             }]
         );
         assert!(!report.databases[0].caught_up());
+    }
+
+    #[tokio::test]
+    async fn store_master_stale_node_lost_cas_fences_without_retry_or_lineage_switch() {
+        use crate::sql::store::local::{LeasedModeGate, StoreMasterGate};
+        use crate::sql::store::mode::{
+            mark_owner_lost, reclaim_owner_lost, transition_row, Expected, ReclaimSource, StoreMode,
+        };
+        use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+
+        let (conn, repo) = repository().await;
+        let e = transition_row(&conn, &MAIN, None, StoreMode::Shadow, None)
+            .await
+            .unwrap();
+        let e = transition_row(
+            &conn,
+            &MAIN,
+            Some(Expected {
+                mode: StoreMode::Shadow,
+                epoch: e,
+            }),
+            StoreMode::CuttingOver,
+            None,
+        )
+        .await
+        .unwrap();
+        let epoch1 = transition_row(
+            &conn,
+            &MAIN,
+            Some(Expected {
+                mode: StoreMode::CuttingOver,
+                epoch: e,
+            }),
+            StoreMode::StoreMaster,
+            Some("node-a"),
+        )
+        .await
+        .unwrap();
+
+        let gate_a = Arc::new(LeasedModeGate::new(conn.clone(), "node-a"));
+        gate_a.renew_lease(&MAIN, epoch1).await.unwrap();
+
+        let manifest = Arc::new(DbSqlManifest::new(conn.clone()));
+        let store = Arc::new(MemorySqlObjectStore::default());
+        let board = Arc::new(NoticeBoard::new(
+            SpaceAllowlist::new([SPACE.to_string()]),
+            Arc::new(NoopMetrics),
+        ));
+        let scratch = tempfile::tempdir().unwrap();
+
+        let s1 = repo
+            .save(
+                "sql",
+                SPACE,
+                "main",
+                bytes::Bytes::from_static(b"v1"),
+                ArtifactExpectation::Absent,
+            )
+            .await
+            .unwrap();
+        let handle = spawn_with_mode_gate(
+            ShadowDeps {
+                control: conn.clone(),
+                manifest: manifest.clone(),
+                store: store.clone(),
+                source: Arc::new(PgArtifactSource::new(repo.clone())),
+                disk: DiskBudget::new(scratch.path(), 1 << 20),
+                board: board.clone(),
+                metrics: Arc::new(NoopMetrics),
+            },
+            fast(),
+            gate_a.clone(),
+        );
+        let f1 = wait_for_seq(&manifest, s1.revision as u64).await;
+        assert_eq!(f1.epoch, epoch1);
+
+        // Now move ownership to node-b BEFORE node-b has published anything;
+        // gate_a still caches its monotonic lease until control is checked!
+        let ep_lost = mark_owner_lost(&conn, &MAIN, epoch1, Duration::ZERO, Some("stopped"))
+            .await
+            .unwrap();
+        reclaim_owner_lost(
+            &conn,
+            &MAIN,
+            ep_lost,
+            "node-b",
+            ReclaimSource::StoreFrontier,
+            Duration::from_secs(30),
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+
+        // Trigger node-a's uploader via a new revision: node-a's cached lease
+        // lets upload attempt `publish_chain_at_epoch`, which loses against
+        // `sql_store_mode` even while manifest still sits at epoch 1!
+        let s2 = repo
+            .save(
+                "sql",
+                SPACE,
+                "main",
+                bytes::Bytes::from_static(b"v2-by-stale-node-a"),
+                ArtifactExpectation::Derived {
+                    revision: s1.revision,
+                    checkpoint_content_hash: s1.checkpoint_content_hash,
+                },
+            )
+            .await
+            .unwrap();
+        notify(
+            &Rig {
+                repo: repo.clone(),
+                manifest: manifest.clone(),
+                store: store.clone(),
+                board: board.clone(),
+                _scratch: tempfile::tempdir().unwrap(),
+            },
+            s2.revision,
+            &s2.checkpoint_content_hash,
+        );
+
+        // Wait until gate_a fences locally.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if gate_a.is_fenced(&(SPACE.to_string(), "main".to_string())) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("stale CAS loss fences node-a");
+
+        assert_eq!(gate_a.mode_access(&MAIN).await.unwrap(), ModeAccess::Fenced);
+        // Manifest must NOT have switched lineage or published v2.
+        let after = manifest.current(&MAIN).await.unwrap().unwrap();
+        assert_eq!(after.lineage, f1.lineage);
+        assert_eq!(after.last_seq, f1.last_seq);
+
+        // Even another notice cannot cause a retry or LineageSwitch once fenced.
+        let s3 = repo
+            .save(
+                "sql",
+                SPACE,
+                "main",
+                bytes::Bytes::from_static(b"v3-never-published"),
+                ArtifactExpectation::Derived {
+                    revision: s2.revision,
+                    checkpoint_content_hash: s2.checkpoint_content_hash,
+                },
+            )
+            .await
+            .unwrap();
+        board.notify_local(crate::sql::store::shadow::LocalNotice {
+            space: SPACE.to_string(),
+            db_id: "main".to_string(),
+            seq: s3.revision,
+            cid: s3.checkpoint_content_hash.clone(),
+            ahead_bytes: 16,
+        });
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let rows = crate::models::sql_store_manifest::Entity::find()
+            .filter(crate::models::sql_store_manifest::Column::Space.eq(SPACE))
+            .all(&conn)
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].last_seq, f1.last_seq as i64);
+        assert_eq!(rows[0].lineage, f1.lineage.to_string());
+
+        let _ = handle.drain(Duration::from_secs(2)).await;
+    }
+
+    #[tokio::test]
+    async fn store_master_copying_back_and_expired_lease_pause_uploads_without_fencing() {
+        use crate::sql::store::local::{LeasedModeGate, StoreMasterGate};
+        use crate::sql::store::mode::{transition_row, Expected, StoreMode};
+
+        let (conn, repo) = repository().await;
+        let e = transition_row(&conn, &MAIN, None, StoreMode::Shadow, None)
+            .await
+            .unwrap();
+        let e = transition_row(
+            &conn,
+            &MAIN,
+            Some(Expected {
+                mode: StoreMode::Shadow,
+                epoch: e,
+            }),
+            StoreMode::CuttingOver,
+            None,
+        )
+        .await
+        .unwrap();
+        let epoch1 = transition_row(
+            &conn,
+            &MAIN,
+            Some(Expected {
+                mode: StoreMode::CuttingOver,
+                epoch: e,
+            }),
+            StoreMode::StoreMaster,
+            Some("node-a"),
+        )
+        .await
+        .unwrap();
+
+        let gate = Arc::new(LeasedModeGate::new(conn.clone(), "node-a"));
+        let manifest = Arc::new(DbSqlManifest::new(conn.clone()));
+        let store = Arc::new(MemorySqlObjectStore::default());
+        let board = Arc::new(NoticeBoard::new(
+            SpaceAllowlist::new([SPACE.to_string()]),
+            Arc::new(NoopMetrics),
+        ));
+        let scratch = tempfile::tempdir().unwrap();
+
+        // Save r1 BEFORE lease is acquired -> uploader pauses without fencing!
+        let r1 = repo
+            .save(
+                "sql",
+                SPACE,
+                "main",
+                bytes::Bytes::from_static(b"paused-without-lease"),
+                ArtifactExpectation::Absent,
+            )
+            .await
+            .unwrap();
+        let handle = spawn_with_mode_gate(
+            ShadowDeps {
+                control: conn.clone(),
+                manifest: manifest.clone(),
+                store: store.clone(),
+                source: Arc::new(PgArtifactSource::new(repo.clone())),
+                disk: DiskBudget::new(scratch.path(), 1 << 20),
+                board: board.clone(),
+                metrics: Arc::new(NoopMetrics),
+            },
+            fast(),
+            gate.clone(),
+        );
+        board.notify_local(crate::sql::store::shadow::LocalNotice {
+            space: SPACE.to_string(),
+            db_id: "main".to_string(),
+            seq: r1.revision,
+            cid: r1.checkpoint_content_hash.clone(),
+            ahead_bytes: 16,
+        });
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(manifest.current(&MAIN).await.unwrap().is_none());
+        assert!(!gate.is_fenced(&(SPACE.to_string(), "main".to_string())));
+
+        // Now acquire lease -> upload proceeds cleanly!
+        gate.renew_lease(&MAIN, epoch1).await.unwrap();
+        board.notify_local(crate::sql::store::shadow::LocalNotice {
+            space: SPACE.to_string(),
+            db_id: "main".to_string(),
+            seq: r1.revision,
+            cid: r1.checkpoint_content_hash.clone(),
+            ahead_bytes: 16,
+        });
+        let f1 = wait_for_seq(&manifest, r1.revision as u64).await;
+        assert_eq!(f1.epoch, epoch1);
+
+        // Transition to CopyingBack and invalidate gate -> uploads pause transiently, not fenced!
+        transition_row(
+            &conn,
+            &MAIN,
+            Some(Expected {
+                mode: StoreMode::StoreMaster,
+                epoch: epoch1,
+            }),
+            StoreMode::CopyingBack,
+            None,
+        )
+        .await
+        .unwrap();
+        gate.invalidate(&MAIN);
+        assert_eq!(
+            gate.mode_access(&MAIN).await.unwrap(),
+            ModeAccess::CopyingBack
+        );
+        assert!(!gate.is_fenced(&(SPACE.to_string(), "main".to_string())));
+
+        let _ = handle.drain(Duration::from_secs(2)).await;
     }
 }

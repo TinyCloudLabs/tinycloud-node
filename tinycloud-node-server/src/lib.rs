@@ -750,8 +750,14 @@ pub(crate) async fn space_lifecycle_runtime(
 pub async fn reconcile_purge_ledger(
     config: &Config,
 ) -> Result<space_lifecycle::reconcile::ReconcileReport> {
+    Box::pin(reconcile_purge_ledger_inner(config)).await
+}
+
+async fn reconcile_purge_ledger_inner(
+    config: &Config,
+) -> Result<space_lifecycle::reconcile::ReconcileReport> {
     let conn = connect_database(config).await?;
-    tinycloud_core::db::migrate(&conn).await?;
+    Box::pin(tinycloud_core::db::migrate(&conn)).await?;
     let (runtime, ledger) = space_lifecycle_runtime(config, &conn)
         .await?
         .context("space lifecycle is off: set TINYCLOUD_HOST_ID and TINYCLOUD_PURGE_LEDGER_KEYS")?;
@@ -815,15 +821,14 @@ pub async fn reconcile_purge_ledger(
         },
     };
     let runtime = runtime.with_storage_layout(stores.layout().map_err(anyhow::Error::msg)?);
-    runtime
-        .reconcile(&stores)
+    Box::pin(runtime.reconcile(&stores))
         .await
         .context("purge ledger reconciliation failed")
 }
 
 pub async fn app(config: &Figment) -> Result<Rocket<Build>> {
     let tinycloud_config = config.extract::<Config>()?;
-    app_with_control(config, &tinycloud_config, None).await
+    Box::pin(app_with_control(config, &tinycloud_config, None)).await
 }
 
 /// Resolve startup configuration without opening a key, database, or socket.
@@ -1098,6 +1103,14 @@ pub async fn app_with_control(
     tinycloud_config: &Config,
     control: Option<ControlPlaneHandle>,
 ) -> Result<Rocket<Build>> {
+    Box::pin(app_with_control_inner(config, tinycloud_config, control)).await
+}
+
+async fn app_with_control_inner(
+    config: &Figment,
+    tinycloud_config: &Config,
+    control: Option<ControlPlaneHandle>,
+) -> Result<Rocket<Build>> {
     let tinycloud_config = resolve_runtime_config(tinycloud_config)?;
     // TC-2224: a configured threshold share dir means this node is a member.
     // The member is made non-dumpable as early as the config is known -
@@ -1161,13 +1174,14 @@ pub async fn app_with_control(
         match &tinycloud_config.keys.source {
             #[cfg(feature = "dstack")]
             Keys::DstackKmsEpoch(source) => {
-                let (root, database) = dstack_kms::wrapped_node_root(&source.legacy, || {
-                    connect_database(&tinycloud_config)
-                })
-                .await?;
+                let (root, database) =
+                    Box::pin(dstack_kms::wrapped_node_root(&source.legacy, || {
+                        connect_database(&tinycloud_config)
+                    }))
+                    .await?;
                 (root, Some(database))
             }
-            keys => match resolve_keys(keys, &tinycloud_config.tee).await? {
+            keys => match Box::pin(resolve_keys(keys, &tinycloud_config.tee)).await? {
                 Some(key_setup) => (key_setup, None),
                 None => {
                     // The node's stored identity, generated on its first start. The
@@ -1311,7 +1325,7 @@ pub async fn app_with_control(
     // `lock_timeout`; the second pass in `new_with_encryption` finds the
     // history current, then runs the CID-alias backfill with the column key
     // before any request is served.
-    tinycloud_core::db::migrate(&database_connection).await?;
+    Box::pin(tinycloud_core::db::migrate(&database_connection)).await?;
     let lifecycle = space_lifecycle_runtime(&tinycloud_config, &seed_conn).await?;
     let deleting_fences = tinycloud_core::kv_orphans::deleting_fences(&database_connection).await?;
     let block_store: BlockStores = match &tinycloud_config.storage.blocks {
@@ -1319,12 +1333,12 @@ pub async fn app_with_control(
         Either::B(local) => Either::B(local.open().await?),
     };
     let orphan_store = block_store.clone();
-    let tinycloud = TinyCloud::new_with_encryption(
+    let tinycloud = Box::pin(TinyCloud::new_with_encryption(
         database_connection,
         block_store,
         key_setup.setup(()).await?,
         Some(column_encryption.clone()),
-    )
+    ))
     .await?
     .with_sql_sizes(sql_sizes.clone())
     .with_delegated_sql_caveats(tinycloud_config.sql.delegated_caveats_enforced)
@@ -1535,6 +1549,14 @@ pub async fn app_with_control(
     // `database_artifact` table now exists (seeding before migrations would
     // fail boot on a fresh datadir). Runs before Rocket serves any request.
     sql_sizes.seed_from(&seed_conn).await?;
+    tinycloud_core::sql::store::mode::record_node_version(
+        &seed_conn,
+        &key_setup.node_did(),
+        env!("CARGO_PKG_VERSION"),
+        true,
+    )
+    .await
+    .map_err(|error| anyhow::anyhow!("sql_store node version registration: {error}"))?;
     // TC-1578: the S3 block store sizes spaces from objects with bytes, so a
     // hosted space with no blocks has no entry after a restart. Give every
     // space in the table one (existing byte counts are kept).
@@ -1556,7 +1578,7 @@ pub async fn app_with_control(
     let sql_durability = tinycloud_config.storage.sql.durability();
     #[cfg(feature = "duckdb")]
     let disk_budget = sql_durability.budget.clone();
-    let sql_service = SqlService::new(
+    let mut sql_service = SqlService::new(
         tinycloud_config.storage.sql.path.clone().expect("resolved"),
         tinycloud_config.storage.sql.memory_threshold.as_u64(),
         database_artifact_repository.clone(),
@@ -1567,7 +1589,20 @@ pub async fn app_with_control(
     )
     .with_durability(sql_durability)
     .with_ddl_policy(tinycloud_config.storage.sql.ddl_requires_schema)
-    .with_retry_policy(seed_conn.retry_policy());
+    .with_retry_policy(seed_conn.retry_policy())
+    .with_sql_sizes(sql_sizes.clone())
+    .with_default_store_backlog_bounds();
+    if let Some(fence) = tinycloud.space_purge_fence().cloned() {
+        sql_service = sql_service.with_space_purge_fence(fence, seed_conn.clone());
+    }
+    let sql_store_gate = Arc::new(tinycloud_core::sql::store::local::LeasedModeGate::new(
+        seed_conn.clone(),
+        key_setup.node_did(),
+    ));
+    let sql_store_enabled = tinycloud_config.sql_store.enabled;
+    if sql_store_enabled {
+        sql_service = sql_service.with_store_master_gate(sql_store_gate.clone());
+    }
 
     let mut policy_v3_runtime =
         PolicyV3Runtime::new(seed_conn.clone(), key_setup.node_did(), key_setup.clone())
@@ -1640,8 +1675,7 @@ pub async fn app_with_control(
                 deletions: deletion_ledger.clone(),
             });
             let runtime = runtime.with_storage_layout(stores.layout().map_err(anyhow::Error::msg)?);
-            let report = runtime
-                .reconcile(&stores)
+            let report = Box::pin(runtime.reconcile(&stores))
                 .await
                 .context("purge ledger reconciliation failed; space data is not served")?;
             report.log();
@@ -1656,9 +1690,6 @@ pub async fn app_with_control(
         .with_request_id_origins(&request_id_origins)
         .with_service_secret(std::env::var("TINYCLOUD_ADMIN_SECRET").ok());
     let invocation_replay_cache = node_replay_cache(&tinycloud);
-    let replay_cleanup = invocation_replay_cache.clone();
-    // TC-341: the periodic sweep also reclaims rows beyond the lifetime cap.
-    let replay_max_lifetime_secs = tinycloud_config.invocation.max_lifetime_secs;
 
     let rate_limiter = RateLimiter::new(&tinycloud_config.public_spaces);
     // TC-3443: the retire request's audience is this node's DID, the one
@@ -1667,7 +1698,6 @@ pub async fn app_with_control(
         encryption_service.node_did().to_owned(),
         &tinycloud_config.session_retire,
     );
-    let retire_cleanup = tinycloud.clone();
     let webhook_dispatcher = WebhookDispatcher::new(
         tinycloud.clone(),
         tinycloud_config.hooks.clone(),
@@ -1676,18 +1706,142 @@ pub async fn app_with_control(
     )?;
     spawn_webhook_dispatcher(webhook_dispatcher);
 
+    let staging_store = tinycloud_config.storage.staging.open().await?;
+    Ok(build_rocket(RocketBuildInputs {
+        config,
+        tinycloud_config: &tinycloud_config,
+        control,
+        routes,
+        artifact_collector,
+        kem_backfill,
+        egress_policy,
+        delivery_fetch_limiter,
+        tracing_fairing,
+        tinycloud,
+        node_public_keys,
+        sql_service,
+        sql_store_gate,
+        sql_store_enabled,
+        seed_conn,
+        node_did: key_setup.node_did(),
+        renewal_scheduler_secret: key_setup,
+        orphan_store,
+        #[cfg(feature = "tc-bench-v1")]
+        bench_state,
+        #[cfg(feature = "duckdb")]
+        duckdb_service,
+        quota_cache,
+        invocation_replay_cache,
+        hook_runtime,
+        signed_url_runtime,
+        webhook_encryption,
+        rate_limiter,
+        session_retire_runtime,
+        tee_context,
+        encryption_service,
+        policy_v3_runtime,
+        staging_store,
+        lifecycle,
+        threshold_share_guard,
+    }))
+}
+
+struct RocketBuildInputs<'a> {
+    config: &'a Figment,
+    tinycloud_config: &'a Config,
+    control: Option<ControlPlaneHandle>,
+    routes: Vec<Route>,
+    artifact_collector: Option<SeaOrmDatabaseArtifactRepository>,
+    kem_backfill: Option<Arc<EncryptionService>>,
+    egress_policy: Arc<egress::EgressPolicy>,
+    delivery_fetch_limiter: Arc<delivery_limiter::FetchLimiter>,
+    tracing_fairing: tracing::TracingFairing,
+    tinycloud: TinyCloud,
+    node_public_keys: NodePublicKeys,
+    sql_service: SqlService,
+    sql_store_gate: Arc<tinycloud_core::sql::store::local::LeasedModeGate>,
+    sql_store_enabled: bool,
+    seed_conn: RecoveringConnection,
+    node_did: String,
+    renewal_scheduler_secret: StaticSecret,
+    orphan_store: BlockStores,
+    #[cfg(feature = "tc-bench-v1")]
+    bench_state: BenchState,
+    #[cfg(feature = "duckdb")]
+    duckdb_service: DuckDbService,
+    quota_cache: QuotaCache,
+    invocation_replay_cache: InvocationReplayCache,
+    hook_runtime: HookRuntime,
+    signed_url_runtime: signed_urls::SignedUrlRuntime,
+    webhook_encryption: ColumnEncryption,
+    rate_limiter: RateLimiter,
+    session_retire_runtime: SessionRetireRuntime,
+    tee_context: Option<TeeContext>,
+    encryption_service: EncryptionService,
+    policy_v3_runtime: PolicyV3Runtime,
+    staging_store: BlockStage,
+    lifecycle: Option<(
+        space_lifecycle::LifecycleRuntime,
+        Arc<space_purge_executor::PurgeStores>,
+    )>,
+    threshold_share_guard: Option<threshold_share::ThresholdShareGuard>,
+}
+
+fn build_rocket(inputs: RocketBuildInputs<'_>) -> Rocket<Build> {
+    let RocketBuildInputs {
+        config,
+        tinycloud_config,
+        control,
+        routes,
+        artifact_collector,
+        kem_backfill,
+        egress_policy,
+        delivery_fetch_limiter,
+        tracing_fairing,
+        tinycloud,
+        node_public_keys,
+        sql_service,
+        sql_store_gate,
+        sql_store_enabled,
+        seed_conn,
+        node_did,
+        renewal_scheduler_secret,
+        orphan_store,
+        #[cfg(feature = "tc-bench-v1")]
+        bench_state,
+        #[cfg(feature = "duckdb")]
+        duckdb_service,
+        quota_cache,
+        invocation_replay_cache,
+        hook_runtime,
+        signed_url_runtime,
+        webhook_encryption,
+        rate_limiter,
+        session_retire_runtime,
+        tee_context,
+        encryption_service,
+        policy_v3_runtime,
+        staging_store,
+        lifecycle,
+        threshold_share_guard,
+    } = inputs;
+
+    let sql_service_for_leases = sql_service.clone();
+    let replay_cleanup = invocation_replay_cache.clone();
+    // TC-341: the periodic sweep also reclaims rows beyond the lifetime cap.
+    let replay_max_lifetime_secs = tinycloud_config.invocation.max_lifetime_secs;
+    let retire_cleanup = tinycloud.clone();
     let orphan_conn = seed_conn.clone();
     let erasure_mode = tinycloud_config.kv_erasure.mode;
     let erasure_conn = seed_conn.clone();
     let erasure_store = orphan_store.clone();
-
     // TC-326: capture handles for the telemetry DB sampler before `tinycloud`
     // is moved into Rocket-managed state below.
     let telemetry_enabled = tinycloud_config.telemetry.enabled;
     let telemetry_tinycloud = tinycloud.clone();
     let backfill_tinycloud = tinycloud.clone();
     let renewal_scheduler_tinycloud = tinycloud.clone();
-    let renewal_scheduler_secret = key_setup.clone();
+
     let rocket = rocket::custom(config)
         .attach(AdHoc::on_liftoff("artifact-part-collector", move |rocket| {
             let collector=artifact_collector.clone();
@@ -1765,7 +1919,7 @@ pub async fn app_with_control(
                     let period = renewal::scheduler_interval();
                     if let Err(error) = node_health::track(
                         node_health::Job::Renewal,
-                        renewal::scheduler_tick(&tinycloud, &secret),
+                        Box::pin(renewal::scheduler_tick(&tinycloud, &secret)),
                     )
                     .await
                     {
@@ -1783,7 +1937,7 @@ pub async fn app_with_control(
                             _ = interval.tick() => {
                                 if let Err(error) = node_health::track(
                                     node_health::Job::Renewal,
-                                    renewal::scheduler_tick(&tinycloud, &secret),
+                                    Box::pin(renewal::scheduler_tick(&tinycloud, &secret)),
                                 )
                                 .await
                                 {
@@ -1925,6 +2079,15 @@ pub async fn app_with_control(
         .manage(tinycloud)
         .manage(node_public_keys)
         .manage(sql_service);
+
+    let rocket = attach_sql_store_lifecycle(
+        rocket,
+        sql_store_gate,
+        sql_service_for_leases,
+        sql_store_enabled,
+        seed_conn.clone(),
+        node_did,
+    );
     #[cfg(feature = "tc-bench-v1")]
     let rocket = rocket.manage(bench_state);
     #[cfg(feature = "duckdb")]
@@ -1942,7 +2105,7 @@ pub async fn app_with_control(
         .manage(encryption_service)
         .manage(policy_v3_runtime)
         .manage(seed_conn.clone())
-        .manage(tinycloud_config.storage.staging.open().await?);
+        .manage(staging_store);
 
     // TC-287: opt-in retention sweeper. Mirrors the invocation-replay cleanup
     // fairing above — an on-liftoff task that prunes terminal hook deliveries
@@ -2175,10 +2338,112 @@ pub async fn app_with_control(
     let rocket = attach_response_fairings(rocket);
 
     if tinycloud_config.cors {
-        Ok(rocket.attach(cors_fairing()))
+        rocket.attach(cors_fairing())
     } else {
-        Ok(rocket)
+        rocket
     }
+}
+
+fn attach_sql_store_lifecycle(
+    rocket: Rocket<Build>,
+    sql_store_gate: Arc<tinycloud_core::sql::store::local::LeasedModeGate>,
+    sql_service: SqlService,
+    sql_store_enabled: bool,
+    version_conn: RecoveringConnection,
+    version_node_did: String,
+) -> Rocket<Build> {
+    let lease_heartbeat_shutdown: Arc<
+        tokio::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    > = Arc::new(tokio::sync::Mutex::new(None));
+    let lease_heartbeat_handle: Arc<tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>> =
+        Arc::new(tokio::sync::Mutex::new(None));
+    let lease_shutdown_tx_slot = lease_heartbeat_shutdown.clone();
+    let lease_shutdown_tx_stop = lease_heartbeat_shutdown;
+    let lease_handle_start = lease_heartbeat_handle.clone();
+    let lease_handle_stop = lease_heartbeat_handle;
+
+    rocket
+        .attach(AdHoc::on_liftoff(
+            "sql-store-lease-heartbeat",
+            move |_| {
+                let gate = sql_store_gate.clone();
+                let sql = sql_service.clone();
+                let tx_slot = lease_shutdown_tx_slot.clone();
+                let handle_slot = lease_handle_start.clone();
+                Box::pin(async move {
+                    let (tx, rx) = tokio::sync::oneshot::channel();
+                    let handle = tinycloud_core::sql::store::local::spawn_lease_heartbeat(
+                        gate,
+                        tinycloud_core::sql::store::mode::DEFAULT_LEASE_RENEW_INTERVAL,
+                        sql_store_enabled,
+                        move |key| {
+                            let sql = sql.clone();
+                            async move {
+                                ::tracing::warn!(
+                                    reason = "lease_lost_or_expired",
+                                    "sql store mode unreadable; refusing the request"
+                                );
+                                sql.close_store_master_actor(&key.0, &key.1).await;
+                            }
+                        },
+                        rx,
+                    );
+                    *tx_slot.lock().await = Some(tx);
+                    *handle_slot.lock().await = Some(handle);
+                })
+            },
+        ))
+        .attach(AdHoc::on_shutdown(
+            "sql-store-lease-heartbeat-stop",
+            move |_| {
+                let tx_slot = lease_shutdown_tx_stop.clone();
+                let handle_slot = lease_handle_stop.clone();
+                Box::pin(async move {
+                    if let Some(tx) = tx_slot.lock().await.take() {
+                        let _ = tx.send(());
+                    }
+                    if let Some(handle) = handle_slot.lock().await.take() {
+                        let _ = handle.await;
+                    }
+                })
+            },
+        ))
+        .attach(AdHoc::on_liftoff(
+            "sql-store-node-version-heartbeat",
+            move |rocket| {
+                let conn = version_conn.clone();
+                let node_id = version_node_did.clone();
+                let shutdown = rocket.shutdown();
+                Box::pin(async move {
+                    tokio::spawn(async move {
+                        let period = std::time::Duration::from_secs(60);
+                        let mut interval =
+                            tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+                        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                        tokio::pin!(shutdown);
+                        loop {
+                            tokio::select! {
+                                _ = interval.tick() => {
+                                    if let Err(error) = tinycloud_core::sql::store::mode::record_node_version(
+                                        &conn,
+                                        &node_id,
+                                        env!("CARGO_PKG_VERSION"),
+                                        true,
+                                    ).await {
+                                        ::tracing::warn!(
+                                            %error,
+                                            reason = "node_version_heartbeat_failed",
+                                            "sql store mode unreadable; refusing the request"
+                                        );
+                                    }
+                                }
+                                _ = &mut shutdown => break,
+                            }
+                        }
+                    });
+                })
+            },
+        ))
 }
 
 /// The response fairings every node mounts, in the order they must run.

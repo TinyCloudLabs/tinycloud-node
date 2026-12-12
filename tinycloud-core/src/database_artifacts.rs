@@ -130,6 +130,8 @@ pub enum DatabaseArtifactError {
     StorageLimit,
     #[error("database artifact replacement is in progress")]
     ReplacementBusy,
+    #[error("database artifact is frozen")]
+    Frozen,
     #[error("database artifact payload too large: {0} bytes")]
     PayloadTooLarge(u64),
     /// A payload larger than the repository's single-statement write limit
@@ -167,15 +169,19 @@ pub enum DatabaseArtifactError {
 impl From<DbErr> for DatabaseArtifactError {
     fn from(error: DbErr) -> Self {
         use sea_orm::error::{RuntimeErr, SqlxError};
-        let replacement_busy = match &error {
+        let (replacement_busy, frozen) = match &error {
             DbErr::Conn(RuntimeErr::SqlxError(SqlxError::Database(error)))
             | DbErr::Exec(RuntimeErr::SqlxError(SqlxError::Database(error)))
-            | DbErr::Query(RuntimeErr::SqlxError(SqlxError::Database(error))) => {
-                error.code().as_deref() == Some("TC001") && error.message() == "TC2917_BUSY"
-            }
-            _ => false,
+            | DbErr::Query(RuntimeErr::SqlxError(SqlxError::Database(error))) => (
+                error.code().as_deref() == Some("TC001") && error.message() == "TC2917_BUSY",
+                error.code().as_deref() == Some("TC002")
+                    || error.message().contains("TC1491_FROZEN"),
+            ),
+            _ => (false, error.to_string().contains("TC1491_FROZEN")),
         };
-        if replacement_busy {
+        if frozen {
+            Self::Frozen
+        } else if replacement_busy {
             Self::ReplacementBusy
         } else if error.to_string().contains("TC2917_QUOTA") {
             Self::StorageLimit
@@ -964,6 +970,7 @@ struct CurrentArtifact {
     revision: i64,
     size_bytes: i64,
     checkpoint_content_hash: String,
+    frozen: bool,
 }
 
 #[derive(Clone)]
@@ -1134,7 +1141,7 @@ impl SeaOrmDatabaseArtifactRepository {
                 values.push(base_revision.into());
                 values.push(base_checkpoint.into());
                 format!(
-                    r#"WITH "written" AS (UPDATE "database_artifact" SET "revision" = $4, "content_hash" = $5, "payload" = $6, "size_bytes" = $7, "backend" = 'storage.database', "storage_mode" = 'database-blob', "updated_at" = $8, "checkpoint_size_bytes" = $7, "checkpoint_content_hash" = $5, "delta_payload" = NULL, "delta_content_hash" = NULL, "delta_size_bytes" = 0 WHERE "service" = $1 AND "space" = $2 AND "name" = $3 AND "revision" = $9 AND "checkpoint_content_hash" = $10 RETURNING 1), {drop_marks} SELECT (SELECT count(*) FROM "written")::bigint"#
+                    r#"WITH "written" AS (UPDATE "database_artifact" SET "revision" = $4, "content_hash" = $5, "payload" = $6, "size_bytes" = $7, "backend" = 'storage.database', "storage_mode" = 'database-blob', "updated_at" = $8, "checkpoint_size_bytes" = $7, "checkpoint_content_hash" = $5, "delta_payload" = NULL, "delta_content_hash" = NULL, "delta_size_bytes" = 0 WHERE "service" = $1 AND "space" = $2 AND "name" = $3 AND "revision" = $9 AND "checkpoint_content_hash" = $10 AND "frozen" = FALSE RETURNING 1), {drop_marks} SELECT (SELECT count(*) FROM "written")::bigint"#
                 )
             }
             None => format!(
@@ -1161,7 +1168,7 @@ impl SeaOrmDatabaseArtifactRepository {
     ) -> Result<i64, DbErr> {
         let (service, space, name) = key;
         let delta_size_bytes = i64::try_from(delta.len()).unwrap_or(i64::MAX);
-        let sql = r#"WITH "written" AS (UPDATE "database_artifact" SET "revision" = $4, "content_hash" = $5, "delta_payload" = $6, "delta_content_hash" = $7, "delta_size_bytes" = $8, "size_bytes" = $9, "storage_mode" = 'checkpoint+wal', "updated_at" = $10 WHERE "service" = $1 AND "space" = $2 AND "name" = $3 AND "revision" = $11 AND "checkpoint_content_hash" = $12 RETURNING 1), "marked" AS (INSERT INTO "sql_wal_mark" ("service", "space", "name", "revision", "checkpoint_content_hash", "wal_end_bytes", "wal_prefix_sha256") SELECT $1::text, $2::text, $3::text, $4::bigint, $12::text, $8::bigint, $13::text FROM "written" ON CONFLICT ("service", "space", "name", "revision") DO UPDATE SET "checkpoint_content_hash" = EXCLUDED."checkpoint_content_hash", "wal_end_bytes" = EXCLUDED."wal_end_bytes", "wal_prefix_sha256" = EXCLUDED."wal_prefix_sha256" RETURNING 1) SELECT (SELECT count(*) FROM "written")::bigint"#;
+        let sql = r#"WITH "written" AS (UPDATE "database_artifact" SET "revision" = $4, "content_hash" = $5, "delta_payload" = $6, "delta_content_hash" = $7, "delta_size_bytes" = $8, "size_bytes" = $9, "storage_mode" = 'checkpoint+wal', "updated_at" = $10 WHERE "service" = $1 AND "space" = $2 AND "name" = $3 AND "revision" = $11 AND "checkpoint_content_hash" = $12 AND "frozen" = FALSE RETURNING 1), "marked" AS (INSERT INTO "sql_wal_mark" ("service", "space", "name", "revision", "checkpoint_content_hash", "wal_end_bytes", "wal_prefix_sha256") SELECT $1::text, $2::text, $3::text, $4::bigint, $12::text, $8::bigint, $13::text FROM "written" ON CONFLICT ("service", "space", "name", "revision") DO UPDATE SET "checkpoint_content_hash" = EXCLUDED."checkpoint_content_hash", "wal_end_bytes" = EXCLUDED."wal_end_bytes", "wal_prefix_sha256" = EXCLUDED."wal_prefix_sha256" RETURNING 1) SELECT (SELECT count(*) FROM "written")::bigint"#;
         self.rows_written(
             sql,
             vec![
@@ -1286,7 +1293,7 @@ impl SeaOrmDatabaseArtifactRepository {
             None => Default::default(),
         };
         let sql = format!(
-            r#"WITH "current" AS (SELECT "revision", "checkpoint_content_hash" FROM "database_artifact" WHERE "service" = $1 AND "space" = $2 AND "name" = $3){fence_ctes}, "written" AS (UPDATE "database_artifact" SET "revision" = $4, "content_hash" = $5, "delta_payload" = $6, "delta_content_hash" = $7, "delta_size_bytes" = $8, "size_bytes" = "checkpoint_size_bytes" + $8, "storage_mode" = 'checkpoint+wal', "updated_at" = $9 WHERE "service" = $1 AND "space" = $2 AND "name" = $3 AND "revision" = $10 AND "checkpoint_content_hash" = $11{fence_guard} RETURNING "size_bytes"), "marked" AS (INSERT INTO "sql_wal_mark" ("service", "space", "name", "revision", "checkpoint_content_hash", "wal_end_bytes", "wal_prefix_sha256") SELECT $1::text, $2::text, $3::text, $4::bigint, $11::text, $8::bigint, $12::text FROM "written" ON CONFLICT ("service", "space", "name", "revision") DO UPDATE SET "checkpoint_content_hash" = EXCLUDED."checkpoint_content_hash", "wal_end_bytes" = EXCLUDED."wal_end_bytes", "wal_prefix_sha256" = EXCLUDED."wal_prefix_sha256" RETURNING 1) SELECT (SELECT count(*) FROM "written")::bigint, (SELECT "size_bytes" FROM "written"), (SELECT "revision" FROM "current"), (SELECT "checkpoint_content_hash" FROM "current"){fence_columns}"#
+            r#"WITH "current" AS (SELECT "revision", "checkpoint_content_hash", "frozen" FROM "database_artifact" WHERE "service" = $1 AND "space" = $2 AND "name" = $3){fence_ctes}, "written" AS (UPDATE "database_artifact" SET "revision" = $4, "content_hash" = $5, "delta_payload" = $6, "delta_content_hash" = $7, "delta_size_bytes" = $8, "size_bytes" = "checkpoint_size_bytes" + $8, "storage_mode" = 'checkpoint+wal', "updated_at" = $9 WHERE "service" = $1 AND "space" = $2 AND "name" = $3 AND "revision" = $10 AND "checkpoint_content_hash" = $11 AND "frozen" = FALSE{fence_guard} RETURNING "size_bytes"), "marked" AS (INSERT INTO "sql_wal_mark" ("service", "space", "name", "revision", "checkpoint_content_hash", "wal_end_bytes", "wal_prefix_sha256") SELECT $1::text, $2::text, $3::text, $4::bigint, $11::text, $8::bigint, $12::text FROM "written" ON CONFLICT ("service", "space", "name", "revision") DO UPDATE SET "checkpoint_content_hash" = EXCLUDED."checkpoint_content_hash", "wal_end_bytes" = EXCLUDED."wal_end_bytes", "wal_prefix_sha256" = EXCLUDED."wal_prefix_sha256" RETURNING 1) SELECT (SELECT count(*) FROM "written")::bigint, (SELECT "size_bytes" FROM "written"), (SELECT "revision" FROM "current"), (SELECT "checkpoint_content_hash" FROM "current"), (SELECT "frozen" FROM "current"){fence_columns}"#
         );
         let mut binds: Vec<sea_orm::Value> = vec![
             service.into(),
@@ -1319,7 +1326,7 @@ impl SeaOrmDatabaseArtifactRepository {
             };
             runs += 1;
             let complete = fence
-                .verdict(row.try_get_by_index(4)?, row.try_get_by_index(5)?)
+                .verdict(row.try_get_by_index(5)?, row.try_get_by_index(6)?)
                 .map_err(artifact_fence_error)?;
             if complete {
                 break row;
@@ -1329,6 +1336,9 @@ impl SeaOrmDatabaseArtifactRepository {
             }
         };
         if row.try_get_by_index::<i64>(0)? != 1 {
+            if row.try_get_by_index::<Option<bool>>(4)? == Some(true) {
+                return Err(DatabaseArtifactError::Frozen);
+            }
             let current = (
                 row.try_get_by_index::<Option<i64>>(2)?,
                 row.try_get_by_index::<Option<String>>(3)?,
@@ -1597,6 +1607,106 @@ impl SeaOrmDatabaseArtifactRepository {
         sink.finish_part().await?;
         Ok(actual)
     }
+
+    pub(crate) async fn is_artifact_frozen_on<C: sea_orm::ConnectionTrait>(
+        db: &C,
+        service: &str,
+        space: &str,
+        name: &str,
+    ) -> Result<bool, DatabaseArtifactError> {
+        use database_artifact::Column;
+        let frozen = database_artifact::Entity::find_by_id((
+            service.to_string(),
+            space.to_string(),
+            name.to_string(),
+        ))
+        .select_only()
+        .column(Column::Frozen)
+        .into_tuple::<bool>()
+        .one(db)
+        .await?;
+        Ok(frozen.unwrap_or(false))
+    }
+
+    pub(crate) async fn is_artifact_frozen(
+        &self,
+        service: &str,
+        space: &str,
+        name: &str,
+    ) -> Result<bool, DatabaseArtifactError> {
+        Self::is_artifact_frozen_on(&self.conn, service, space, name).await
+    }
+}
+
+/// Freeze the Postgres `database_artifact` row at `(revision, checkpoint_content_hash)`
+/// so Postgres writes (`database_artifact` updates and `artifact_part` inserts)
+/// are blocked by both repository guards and the Postgres freeze trigger (TC-1491).
+/// Returns `Ok(true)` if the row is now frozen at that exact head (including when
+/// already frozen at the same head), or `Ok(false)` if missing or moved past that head.
+pub async fn freeze_artifact<C: sea_orm::ConnectionTrait>(
+    conn: &C,
+    service: &str,
+    space: &str,
+    name: &str,
+    revision: i64,
+    checkpoint_content_hash: &str,
+) -> Result<bool, DatabaseArtifactError> {
+    use database_artifact::Column;
+    use sea_orm::{sea_query::Expr, ColumnTrait, EntityTrait, QueryFilter, QuerySelect};
+
+    let updated = database_artifact::Entity::update_many()
+        .col_expr(Column::Frozen, Expr::value(true))
+        .filter(Column::Service.eq(service))
+        .filter(Column::Space.eq(space))
+        .filter(Column::Name.eq(name))
+        .filter(Column::Revision.eq(revision))
+        .filter(Column::CheckpointContentHash.eq(checkpoint_content_hash))
+        .filter(Column::Frozen.eq(false))
+        .exec(conn)
+        .await?;
+    if updated.rows_affected == 1 {
+        return Ok(true);
+    }
+
+    let existing = database_artifact::Entity::find_by_id((
+        service.to_string(),
+        space.to_string(),
+        name.to_string(),
+    ))
+    .select_only()
+    .column(Column::Revision)
+    .column(Column::CheckpointContentHash)
+    .column(Column::Frozen)
+    .into_tuple::<(i64, String, bool)>()
+    .one(conn)
+    .await?;
+
+    Ok(matches!(
+        existing,
+        Some((rev, hash, true)) if rev == revision && hash == checkpoint_content_hash
+    ))
+}
+
+/// Unfreeze a frozen Postgres `database_artifact` row (for bounded copy-back or
+/// rollback recovery, TC-1491). Returns `Ok(true)` if a frozen row was unfrozen.
+pub async fn unfreeze_artifact<C: sea_orm::ConnectionTrait>(
+    conn: &C,
+    service: &str,
+    space: &str,
+    name: &str,
+) -> Result<bool, DatabaseArtifactError> {
+    use database_artifact::Column;
+    use sea_orm::{sea_query::Expr, ColumnTrait, EntityTrait, QueryFilter};
+
+    let updated = database_artifact::Entity::update_many()
+        .col_expr(Column::Frozen, Expr::value(false))
+        .filter(Column::Service.eq(service))
+        .filter(Column::Space.eq(space))
+        .filter(Column::Name.eq(name))
+        .filter(Column::Frozen.eq(true))
+        .exec(conn)
+        .await?;
+    Ok(updated.rows_affected > 0)
 }
 
 #[async_trait]
@@ -1891,17 +2001,23 @@ impl DatabaseArtifactRepository for SeaOrmDatabaseArtifactRepository {
             .column(database_artifact::Column::Revision)
             .column(database_artifact::Column::SizeBytes)
             .column(database_artifact::Column::CheckpointContentHash)
-            .into_tuple::<(i64, i64, String)>()
+            .column(database_artifact::Column::Frozen)
+            .into_tuple::<(i64, i64, String, bool)>()
             .one(&self.conn)
             .await?
             .map(
-                |(revision, size_bytes, checkpoint_content_hash)| CurrentArtifact {
+                |(revision, size_bytes, checkpoint_content_hash, frozen)| CurrentArtifact {
                     revision,
                     size_bytes,
                     checkpoint_content_hash,
+                    frozen,
                 },
             )
         };
+
+        if existing.as_ref().is_some_and(|model| model.frozen) {
+            return Err(DatabaseArtifactError::Frozen);
+        }
 
         expected.check(
             existing
@@ -1963,6 +2079,9 @@ impl DatabaseArtifactRepository for SeaOrmDatabaseArtifactRepository {
                     }
                 })?;
             if written != 1 {
+                if self.is_artifact_frozen(service, space, name).await? {
+                    return Err(DatabaseArtifactError::Frozen);
+                }
                 return Err(DatabaseArtifactError::Backend(
                     "concurrent database artifact update".to_string(),
                 ));
@@ -2048,9 +2167,13 @@ impl DatabaseArtifactRepository for SeaOrmDatabaseArtifactRepository {
                         database_artifact::Column::CheckpointContentHash
                             .eq(existing.checkpoint_content_hash.clone()),
                     )
+                    .filter(database_artifact::Column::Frozen.eq(false))
                     .exec(&scope)
                     .await?;
                 if update.rows_affected != 1 {
+                    if Self::is_artifact_frozen_on(&scope, service, space, name).await? {
+                        return Err(DatabaseArtifactError::Frozen);
+                    }
                     return Err(DatabaseArtifactError::Backend(
                         "concurrent database artifact update".to_string(),
                     ));
@@ -2074,6 +2197,7 @@ impl DatabaseArtifactRepository for SeaOrmDatabaseArtifactRepository {
                     delta_payload: Set(None),
                     delta_content_hash: Set(None),
                     delta_size_bytes: Set(0),
+                    frozen: Set(false),
                 }
                 .insert(&scope)
                 .await
@@ -2153,10 +2277,15 @@ impl DatabaseArtifactRepository for SeaOrmDatabaseArtifactRepository {
         .column(database_artifact::Column::Revision)
         .column(database_artifact::Column::CheckpointSizeBytes)
         .column(database_artifact::Column::CheckpointContentHash)
-        .into_tuple::<(i64, i64, String)>()
+        .column(database_artifact::Column::Frozen)
+        .into_tuple::<(i64, i64, String, bool)>()
         .one(&self.conn)
         .await?
         .ok_or(DatabaseArtifactError::MissingCheckpoint)?;
+
+        if existing.3 {
+            return Err(DatabaseArtifactError::Frozen);
+        }
 
         // A WAL is only replayable against the checkpoint it was built on, so
         // an actor that hydrated from a different one must not attach its delta
@@ -2193,6 +2322,9 @@ impl DatabaseArtifactRepository for SeaOrmDatabaseArtifactRepository {
                 )
                 .await?;
             if written != 1 {
+                if self.is_artifact_frozen(service, space, name).await? {
+                    return Err(DatabaseArtifactError::Frozen);
+                }
                 return Err(DatabaseArtifactError::Backend(
                     "concurrent database artifact update".to_string(),
                 ));
@@ -2237,9 +2369,13 @@ impl DatabaseArtifactRepository for SeaOrmDatabaseArtifactRepository {
             .filter(database_artifact::Column::Name.eq(name))
             .filter(database_artifact::Column::Revision.eq(existing.0))
             .filter(database_artifact::Column::CheckpointContentHash.eq(existing.2.clone()))
+            .filter(database_artifact::Column::Frozen.eq(false))
             .exec(&scope)
             .await?;
         if update.rows_affected != 1 {
+            if Self::is_artifact_frozen_on(&scope, service, space, name).await? {
+                return Err(DatabaseArtifactError::Frozen);
+            }
             return Err(DatabaseArtifactError::Backend(
                 "concurrent database artifact update".to_string(),
             ));
@@ -3219,6 +3355,7 @@ mod tests {
             delta_payload: Set(None),
             delta_content_hash: Set(None),
             delta_size_bytes: Set(0),
+            frozen: Set(false),
         }
         .insert(&tx)
         .await
@@ -4791,5 +4928,410 @@ mod tests {
                 wal_prefix_sha256: [0xab; 32],
             }]
         );
+    }
+
+    #[tokio::test]
+    async fn freeze_and_unfreeze_block_every_save_path_and_enforce_cas_on_sqlite_single_connection()
+    {
+        use std::io::Write;
+        use std::sync::Arc;
+
+        let mut options = ConnectOptions::new("sqlite::memory:".to_string());
+        options.max_connections(1).sqlx_logging(false);
+        let conn = Database::connect(options).await.unwrap();
+        Migrator::up(&conn, None).await.unwrap();
+
+        let keys = Arc::new(
+            crate::space_purge_ledger::LedgerKeys::new(
+                "test".into(),
+                std::collections::BTreeMap::from([("test".into(), vec![7; 32])]),
+            )
+            .unwrap(),
+        );
+        let fence = Arc::new(crate::space_purge_fence::SpacePurgeFence::new(keys));
+        fence.set_serving_ready(true);
+        let repo = SeaOrmDatabaseArtifactRepository::new(conn.clone())
+            .with_space_purge_fence(Some(fence.clone()));
+        assert!(
+            !repo.single_statement_marks(),
+            "SpacePurgeFence opens a write DatabaseTransaction scope on max_connections(1)"
+        );
+
+        let space = "tinycloud:pkh:eip155:1:0x0000000000000000000000000000000000000011:freeze";
+        let initial = repo
+            .save(
+                "sql",
+                space,
+                "main",
+                vec![1u8; 64].into(),
+                ArtifactExpectation::Absent,
+            )
+            .await
+            .unwrap();
+
+        // CAS mismatch on freeze_artifact is rejected.
+        assert!(!freeze_artifact(
+            &conn,
+            "sql",
+            space,
+            "main",
+            initial.revision + 1,
+            &initial.checkpoint_content_hash,
+        )
+        .await
+        .unwrap());
+        assert!(
+            !freeze_artifact(&conn, "sql", space, "main", initial.revision, "wrong-hash")
+                .await
+                .unwrap()
+        );
+
+        // Two concurrent saves rendezvous at the barrier before marked_write_scope;
+        // the loser enters marked_write_scope, gets rows_affected=0, and calls
+        // is_artifact_frozen_on(&scope) inside the open DatabaseTransaction without
+        // deadlocking on max_connections(1).
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let racer_a = repo
+            .clone()
+            .with_race_barrier_for_test(Arc::clone(&barrier));
+        let racer_b = repo
+            .clone()
+            .with_race_barrier_for_test(Arc::clone(&barrier));
+        let (a, b) = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            tokio::join!(
+                racer_a.save(
+                    "sql",
+                    space,
+                    "main",
+                    vec![2u8; 64].into(),
+                    ArtifactExpectation::Any,
+                ),
+                racer_b.save(
+                    "sql",
+                    space,
+                    "main",
+                    vec![20u8; 64].into(),
+                    ArtifactExpectation::Any,
+                ),
+            )
+        })
+        .await
+        .expect("open-scope freeze check must not deadlock max_connections(1)");
+        let winner = match (a, b) {
+            (Ok(win), Err(DatabaseArtifactError::Backend(msg)))
+            | (Err(DatabaseArtifactError::Backend(msg)), Ok(win))
+                if msg == "concurrent database artifact update" =>
+            {
+                win
+            }
+            other => panic!("expected one winner and one concurrent conflict, got {other:?}"),
+        };
+
+        assert!(freeze_artifact(
+            &conn,
+            "sql",
+            space,
+            "main",
+            winner.revision,
+            &winner.checkpoint_content_hash,
+        )
+        .await
+        .unwrap());
+
+        // Idempotent freeze at same head returns Ok(true).
+        assert!(freeze_artifact(
+            &conn,
+            "sql",
+            space,
+            "main",
+            winner.revision,
+            &winner.checkpoint_content_hash,
+        )
+        .await
+        .unwrap());
+
+        // Every SQLite save method refuses while frozen without deadlocking.
+        assert!(matches!(
+            repo.save(
+                "sql",
+                space,
+                "main",
+                vec![3u8; 64].into(),
+                ArtifactExpectation::Any
+            )
+            .await,
+            Err(DatabaseArtifactError::Frozen)
+        ));
+        assert!(matches!(
+            repo.save_delta(
+                "sql",
+                space,
+                "main",
+                vec![4u8; 16].into(),
+                ArtifactExpectation::Derived {
+                    revision: winner.revision,
+                    checkpoint_content_hash: winner.checkpoint_content_hash.clone(),
+                },
+            )
+            .await,
+            Err(DatabaseArtifactError::Frozen)
+        ));
+        let mut snap = tempfile::NamedTempFile::new().unwrap();
+        snap.write_all(&[5u8; 64]).unwrap();
+        assert!(matches!(
+            repo.save_snapshot("sql", space, "main", snap, ArtifactExpectation::Any)
+                .await,
+            Err(DatabaseArtifactError::IncrementalPersistenceUnsupported)
+        ));
+        let mut wal = tempfile::NamedTempFile::new().unwrap();
+        wal.write_all(&[6u8; 16]).unwrap();
+        assert!(matches!(
+            repo.save_wal_snapshot(
+                "sql",
+                space,
+                "main",
+                wal,
+                ArtifactExpectation::Derived {
+                    revision: winner.revision,
+                    checkpoint_content_hash: winner.checkpoint_content_hash.clone(),
+                },
+            )
+            .await,
+            Err(DatabaseArtifactError::IncrementalPersistenceUnsupported)
+        ));
+
+        // Unfreeze restores all writes cleanly.
+        assert!(unfreeze_artifact(&conn, "sql", space, "main")
+            .await
+            .unwrap());
+        assert!(!unfreeze_artifact(&conn, "sql", space, "main")
+            .await
+            .unwrap());
+
+        let saved2 = repo
+            .save(
+                "sql",
+                space,
+                "main",
+                vec![7u8; 64].into(),
+                ArtifactExpectation::Derived {
+                    revision: winner.revision,
+                    checkpoint_content_hash: winner.checkpoint_content_hash,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(saved2.revision, winner.revision + 1);
+        let delta2 = repo
+            .save_delta(
+                "sql",
+                space,
+                "main",
+                vec![8u8; 16].into(),
+                ArtifactExpectation::Derived {
+                    revision: saved2.revision,
+                    checkpoint_content_hash: saved2.checkpoint_content_hash.clone(),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(delta2.revision, saved2.revision + 1);
+    }
+
+    #[tokio::test]
+    async fn postgres_every_save_path_rejects_frozen_including_chunked() {
+        use crate::database_artifacts::chunks::{ChunkLimits, CHUNK_BYTES};
+        use std::io::Write;
+        use std::sync::Arc;
+
+        let Some(fixture) = crate::test_support::PostgresTestSchema::new(
+            "postgres_every_save_path_rejects_frozen_including_chunked",
+        )
+        .await
+        else {
+            return;
+        };
+        let conn = &fixture.conn;
+
+        let blob_space = "tinycloud:pkh:eip155:1:0x0000000000000000000000000000000000000012:blob";
+        let chunk_space = "tinycloud:pkh:eip155:1:0x0000000000000000000000000000000000000012:chunk";
+
+        let repo = SeaOrmDatabaseArtifactRepository::new(conn.clone());
+        let blob = repo
+            .save(
+                "sql",
+                blob_space,
+                "main",
+                vec![1u8; 64].into(),
+                ArtifactExpectation::Absent,
+            )
+            .await
+            .unwrap();
+        assert!(freeze_artifact(
+            conn,
+            "sql",
+            blob_space,
+            "main",
+            blob.revision,
+            &blob.checkpoint_content_hash,
+        )
+        .await
+        .unwrap());
+        assert!(matches!(
+            repo.save(
+                "sql",
+                blob_space,
+                "main",
+                vec![2u8; 64].into(),
+                ArtifactExpectation::Any
+            )
+            .await,
+            Err(DatabaseArtifactError::Frozen)
+        ));
+        let chunk_repo = repo.clone().with_chunk_limits(Some(ChunkLimits {
+            artifact_bytes: (CHUNK_BYTES * 2) as u64,
+            account_bytes: (CHUNK_BYTES * 8) as u64,
+        }));
+        let blob_expected = ArtifactExpectation::Derived {
+            revision: blob.revision,
+            checkpoint_content_hash: blob.checkpoint_content_hash.clone(),
+        };
+        assert!(matches!(
+            repo.save_delta(
+                "sql",
+                blob_space,
+                "main",
+                vec![3u8; 16].into(),
+                blob_expected.clone()
+            )
+            .await,
+            Err(DatabaseArtifactError::Frozen)
+        ));
+        let mut snap = tempfile::NamedTempFile::new().unwrap();
+        snap.write_all(&[4u8; 64]).unwrap();
+        assert!(matches!(
+            chunk_repo
+                .save_snapshot("sql", blob_space, "main", snap, blob_expected.clone())
+                .await,
+            Err(DatabaseArtifactError::Frozen)
+        ));
+        let mut wal = tempfile::NamedTempFile::new().unwrap();
+        wal.write_all(&[5u8; 16]).unwrap();
+        assert!(matches!(
+            chunk_repo
+                .save_wal_snapshot("sql", blob_space, "main", wal, blob_expected)
+                .await,
+            Err(DatabaseArtifactError::Frozen)
+        ));
+
+        // Chunked (`checkpoint-parts-v1`) save_snapshot, save_wal_snapshot, AND open-scope publish race!
+        let mut snap1 = tempfile::NamedTempFile::new().unwrap();
+        snap1.write_all(&vec![6u8; CHUNK_BYTES]).unwrap();
+        let meta = chunk_repo
+            .save_snapshot(
+                "sql",
+                chunk_space,
+                "main",
+                snap1,
+                ArtifactExpectation::Absent,
+            )
+            .await
+            .unwrap();
+        assert_eq!(meta.storage_mode, "checkpoint-parts-v1");
+
+        // Race save_snapshot until chunk_publish_barrier (right before scope UPDATE), freeze while waiting!
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let mut racing = chunk_repo.clone();
+        racing.chunk_publish_barrier = Some(Arc::clone(&barrier));
+        let rev = meta.revision;
+        let hash = meta.checkpoint_content_hash.clone();
+        let chunk_task = tokio::spawn(async move {
+            let mut snap2 = tempfile::NamedTempFile::new().unwrap();
+            snap2.write_all(&vec![7u8; CHUNK_BYTES]).unwrap();
+            racing
+                .save_snapshot(
+                    "sql",
+                    chunk_space,
+                    "main",
+                    snap2,
+                    ArtifactExpectation::Derived {
+                        revision: rev,
+                        checkpoint_content_hash: hash,
+                    },
+                )
+                .await
+        });
+        // Wait until the replacing part is sealed and paused at chunk_publish_barrier.
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let ready = conn
+                .query_one(sea_orm::Statement::from_sql_and_values(
+                    sea_orm::DatabaseBackend::Postgres,
+                    "SELECT 1 AS ready FROM artifact_part WHERE service = 'sql' AND space = $1 AND replacing AND state = 'sealed'",
+                    vec![chunk_space.into()],
+                ))
+                .await
+                .unwrap()
+                .is_some();
+            if ready {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for sealed replacement part"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert!(freeze_artifact(
+            conn,
+            "sql",
+            chunk_space,
+            "main",
+            meta.revision,
+            &meta.checkpoint_content_hash,
+        )
+        .await
+        .unwrap());
+        barrier.wait().await;
+        let res = chunk_task.await.unwrap();
+        assert!(matches!(res, Err(DatabaseArtifactError::Frozen)), "{res:?}");
+
+        let mut wal2 = tempfile::NamedTempFile::new().unwrap();
+        wal2.write_all(&[9u8; 32]).unwrap();
+        assert!(matches!(
+            chunk_repo
+                .save_wal_snapshot(
+                    "sql",
+                    chunk_space,
+                    "main",
+                    wal2,
+                    ArtifactExpectation::Derived {
+                        revision: meta.revision,
+                        checkpoint_content_hash: meta.checkpoint_content_hash.clone(),
+                    },
+                )
+                .await,
+            Err(DatabaseArtifactError::Frozen)
+        ));
+
+        assert!(unfreeze_artifact(conn, "sql", chunk_space, "main")
+            .await
+            .unwrap());
+        let mut snap3 = tempfile::NamedTempFile::new().unwrap();
+        snap3.write_all(&vec![8u8; CHUNK_BYTES]).unwrap();
+        let after = chunk_repo
+            .save_snapshot(
+                "sql",
+                chunk_space,
+                "main",
+                snap3,
+                ArtifactExpectation::Derived {
+                    revision: meta.revision,
+                    checkpoint_content_hash: meta.checkpoint_content_hash,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(after.revision, meta.revision + 1);
     }
 }

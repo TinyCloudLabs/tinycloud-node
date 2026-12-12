@@ -64,6 +64,7 @@ async fn cli_fence_dry_run_apply_set_verify_clear() {
         delta_payload: Set(None),
         delta_content_hash: Set(None),
         delta_size_bytes: Set(0),
+        frozen: Set(false),
     }
     .insert(&conn)
     .await

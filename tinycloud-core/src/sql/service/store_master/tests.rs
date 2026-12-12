@@ -858,6 +858,72 @@ async fn a_write_is_refused_once_the_wal_holds_64_mib_and_resumes_after_a_rotati
     );
 }
 
+#[tokio::test]
+async fn the_wal_a_refused_write_folds_in_stays_in_the_backlog_until_published() {
+    let rig = Rig::new("wal-refuse-backlog").await;
+    rig.create_working_copy(10);
+    rig.make_store_master().await;
+    let service = rig.service(Arc::new(ProbeSink::default()), plain());
+    let key = key(&rig);
+
+    // The reader keeps the commit path's backstop from truncating the big
+    // write's WAL; it is gone by the next write, so that write's refusal
+    // rotates.
+    insert(&service, &rig.space, "first").await.unwrap();
+    let reader = Connection::open(rig.main_path()).unwrap();
+    reader
+        .execute_batch("BEGIN; SELECT count(*) FROM items")
+        .unwrap();
+    let big = (WAL_REFUSE_BYTES + 1024 * 1024) as i64;
+    run(
+        &service,
+        &rig.space,
+        &format!("INSERT INTO items (v) VALUES (zeroblob({big}))"),
+    )
+    .await
+    .unwrap();
+    drop(reader);
+    let refused = insert(&service, &rig.space, "more").await;
+    assert!(
+        matches!(refused, Err(SqlError::DiskHeadroom)),
+        "{refused:?}"
+    );
+    assert_eq!(
+        std::fs::metadata(rig.wal_path()).unwrap().len(),
+        0,
+        "the refusal's own rotation emptied the WAL"
+    );
+
+    // Nothing was published: the folded bytes are still owed to the store,
+    // by size and by age.
+    let now = std::time::Instant::now();
+    assert!(service
+        .local
+        .backlog_exceeded(&key, now, std::time::Duration::ZERO, WAL_REFUSE_BYTES));
+    assert!(service.local.backlog_exceeded(
+        &key,
+        now + std::time::Duration::from_secs(1),
+        std::time::Duration::from_millis(1),
+        0
+    ));
+    let handle = service.local_handle(&rig.space, DB).await.unwrap();
+    assert_eq!(handle.take_refusal_rotation(), None, "taken once");
+
+    // A publish at or past the rotation covers them.
+    let seq = validate_working_copy(&rig.main_path()).unwrap();
+    let cid = service
+        .local
+        .checkpoint_cid(&key, &rig.main_path())
+        .unwrap();
+    service.local.set_published(&key, &cid, seq);
+    assert!(!service.local.backlog_exceeded(
+        &key,
+        std::time::Instant::now(),
+        std::time::Duration::ZERO,
+        1
+    ));
+}
+
 /// Free space that can be taken away: a `DiskHeadroom` refusal that has
 /// nothing to do with the WAL.
 struct Room(AtomicBool);
@@ -1592,4 +1658,1006 @@ async fn discard_local_state_refuses_to_delete_store_master_working_copy() {
     assert!(matches!(err, SqlError::Unavailable), "{err:?}");
     assert!(rig.main_path().is_file());
     assert_eq!(count(&service, &rig.space).await, 1);
+}
+
+#[tokio::test]
+async fn expired_lease_refuses_pre_commit_on_allow_and_forbid_growth_policies() {
+    use crate::sql::store::local::LeasedModeGate;
+    use crate::sql::store::mode::acquire_or_renew_lease;
+    use std::time::Duration;
+
+    for (label, forbid) in [("allow", false), ("forbid", true)] {
+        let rig = Rig::new(&format!("p42c-precommit-{label}")).await;
+        rig.create_working_copy(10);
+        rig.make_store_master().await;
+
+        let space_str = rig.space.to_string();
+        let db = DbRef {
+            space: &space_str,
+            db_id: DB,
+        };
+        let gate = Arc::new(
+            LeasedModeGate::new(rig.control.clone(), "node-a")
+                .with_lease_bounds(Duration::from_millis(80), Duration::from_millis(20)),
+        );
+        let initial_grant = acquire_or_renew_lease(
+            &rig.control,
+            &db,
+            "node-a",
+            1,
+            Duration::from_secs(30),
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+        gate.record_lease_grant((space_str.clone(), DB.to_string()), initial_grant);
+        let sink = Arc::new(ProbeSink::default());
+        let service = SqlService::new(rig.base(), 0, rig.repo.clone())
+            .with_shadow(sink.clone())
+            .with_store_master_gate(gate.clone());
+
+        // Seed 1 padded row while lease is valid so GrowthPolicy::Forbid can perform an in-place UPDATE.
+        service
+            .execute(
+                &rig.space,
+                DB,
+                SqlRequest::Execute {
+                    sql: "INSERT INTO items (v) VALUES ('seed-00000000')".into(),
+                    params: vec![],
+                    schema: None,
+                },
+                None,
+                "tinycloud.sql/admin".into(),
+            )
+            .await
+            .unwrap();
+        let seq_before = validate_working_copy(&rig.main_path()).unwrap();
+
+        // Install a short-lived lease via gate bounds and let its safety margin expire.
+        gate.renew_lease(&db, 1).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(90)).await;
+        // Check DB write refusal across both Allow (`run_transaction`) and Forbid (`handle_message_without_growth_ctx`).
+        let write_req = |sql: &str| SqlRequest::Execute {
+            sql: sql.into(),
+            params: vec![],
+            schema: None,
+        };
+        let err = if !forbid {
+            service
+                .execute(
+                    &rig.space,
+                    DB,
+                    write_req("INSERT INTO items (v) VALUES ('refused')"),
+                    None,
+                    "tinycloud.sql/admin".into(),
+                )
+                .await
+        } else {
+            service
+                .execute_without_growth(
+                    &rig.space,
+                    DB,
+                    write_req("UPDATE items SET v = 'fail-00000000' WHERE v = 'seed-00000000'"),
+                    None,
+                    "tinycloud.sql/admin".into(),
+                )
+                .await
+        }
+        .unwrap_err();
+        assert!(
+            matches!(err, SqlError::Unavailable),
+            "{label}: expected Unavailable, got {err:?}"
+        );
+        // Reads continue to work under store_master even when write lease is invalid.
+        assert_eq!(count(&service, &rig.space).await, 1);
+        assert_eq!(validate_working_copy(&rig.main_path()).unwrap(), seq_before);
+
+        // Renewing restores writes on both policies.
+        let renewed = acquire_or_renew_lease(
+            &rig.control,
+            &db,
+            "node-a",
+            1,
+            Duration::from_secs(30),
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+        gate.record_lease_grant((space_str, DB.to_string()), renewed);
+        if !forbid {
+            service
+                .execute(
+                    &rig.space,
+                    DB,
+                    write_req("INSERT INTO items (v) VALUES ('ok-after-renew')"),
+                    None,
+                    "tinycloud.sql/admin".into(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(count(&service, &rig.space).await, 2);
+        } else {
+            service
+                .execute_without_growth(
+                    &rig.space,
+                    DB,
+                    write_req("UPDATE items SET v = 'same-00000000' WHERE v = 'seed-00000000'"),
+                    None,
+                    "tinycloud.sql/admin".into(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                query(&service, &rig.space, "SELECT v FROM items")
+                    .await
+                    .unwrap(),
+                vec![vec![SqlValue::Text("same-00000000".into())]]
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn lease_expiring_during_commit_fsync_returns_outcome_unknown_on_allow_and_forbid() {
+    use crate::sql::store::local::LeasedModeGate;
+    use std::time::Duration;
+
+    for (label, forbid) in [("allow", false), ("forbid", true)] {
+        let rig = Rig::new(&format!("p42c-postcommit-{label}")).await;
+        rig.create_working_copy(20);
+        rig.make_store_master().await;
+
+        let space_str = rig.space.to_string();
+        let db = DbRef {
+            space: &space_str,
+            db_id: DB,
+        };
+        let gate = Arc::new(
+            LeasedModeGate::new(rig.control.clone(), "node-a")
+                .with_lease_bounds(Duration::from_secs(30), Duration::from_secs(5)),
+        );
+        gate.renew_lease(&db, 1).await.unwrap();
+
+        // Seed 1 padded row first with a fast policy so `Forbid` UPDATE doesn't grow page_count.
+        let seed_service = SqlService::new(rig.base(), 0, rig.repo.clone())
+            .with_shadow(Arc::new(ProbeSink::default()))
+            .with_store_master_gate(gate.clone());
+        insert(&seed_service, &rig.space, "seed-00000000")
+            .await
+            .unwrap();
+        seed_service.stop_actor(&rig.space, DB).await;
+
+        let short_gate = Arc::new(
+            LeasedModeGate::new(rig.control.clone(), "node-a")
+                .with_lease_bounds(Duration::from_millis(120), Duration::from_millis(20)),
+        );
+        short_gate.renew_lease(&db, 1).await.unwrap();
+        let policy = DurabilityPolicy {
+            seams: CommitSeams {
+                // Simulate COMMIT fsync taking long enough that the monotonic
+                // lease deadline expires before COMMIT returns/after_commit completes.
+                after_commit: Some(Arc::new(|| {
+                    std::thread::sleep(Duration::from_millis(150));
+                })),
+                ..CommitSeams::default()
+            },
+            ..DurabilityPolicy::default()
+        };
+        let service = SqlService::new(rig.base(), 0, rig.repo.clone())
+            .with_durability(policy)
+            .with_shadow(Arc::new(ProbeSink::default()))
+            .with_store_master_gate(short_gate.clone());
+
+        let err = if !forbid {
+            service
+                .execute(
+                    &rig.space,
+                    DB,
+                    SqlRequest::Execute {
+                        sql: "INSERT INTO items (v) VALUES ('fsync-slow')".into(),
+                        params: vec![],
+                        schema: None,
+                    },
+                    None,
+                    "tinycloud.sql/admin".into(),
+                )
+                .await
+        } else {
+            service
+                .execute_without_growth(
+                    &rig.space,
+                    DB,
+                    SqlRequest::Execute {
+                        sql: "UPDATE items SET v = 'slow-00000000' WHERE v = 'seed-00000000'"
+                            .into(),
+                        params: vec![],
+                        schema: None,
+                    },
+                    None,
+                    "tinycloud.sql/admin".into(),
+                )
+                .await
+        }
+        .unwrap_err();
+        assert!(
+            matches!(err, SqlError::OutcomeUnknown),
+            "{label}: expected OutcomeUnknown, got {err:?}"
+        );
+        // Working copy was NOT discarded and NOT marked corrupt suspect (COMMIT itself succeeded).
+        assert!(!service.is_suspect_working_copy(&rig.space, DB));
+        if !forbid {
+            assert_eq!(count(&service, &rig.space).await, 2);
+        } else {
+            assert_eq!(
+                query(&service, &rig.space, "SELECT v FROM items")
+                    .await
+                    .unwrap(),
+                vec![vec![SqlValue::Text("slow-00000000".into())]]
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn copying_back_serves_idle_actor_reads_and_exports_from_local_copy_while_refusing_writes_and_seed_cache(
+) {
+    use crate::database_artifacts::CacheFileSink;
+    use crate::sql::service::sql_wal_path;
+    use crate::sql::store::local::ControlModeGate;
+    use crate::sql::store::mode::{transition_row, Expected, StoreMode};
+
+    let rig = Rig::new("p42c-copying-back").await;
+    rig.create_working_copy(30);
+    rig.make_store_master().await;
+    let gate = Arc::new(ControlModeGate::new(rig.control.clone()).with_owner_node("node-a"));
+    let service = SqlService::new(rig.base(), 0, rig.repo.clone())
+        .with_shadow(Arc::new(ProbeSink::default()))
+        .with_store_master_gate(gate.clone());
+
+    insert(&service, &rig.space, "only-on-local-store-master")
+        .await
+        .unwrap();
+    // Stop actor so CopyingBack arrives when actor is idle!
+    service.stop_actor(&rig.space, DB).await;
+    let space_str = rig.space.to_string();
+    transition_row(
+        &rig.control,
+        &DbRef {
+            space: &space_str,
+            db_id: DB,
+        },
+        Some(Expected {
+            mode: StoreMode::StoreMaster,
+            epoch: 1,
+        }),
+        StoreMode::CopyingBack,
+        None,
+    )
+    .await
+    .unwrap();
+
+    // Writes refused during CopyingBack.
+    let write_err = insert(&service, &rig.space, "blocked-write")
+        .await
+        .unwrap_err();
+    assert!(matches!(write_err, SqlError::Unavailable), "{write_err:?}");
+
+    // Reads on idle actor open the local working copy (NOT PG/empty cache) and return local rows!
+    assert_eq!(count(&service, &rig.space).await, 1);
+    let rows = query(&service, &rig.space, "SELECT v FROM items")
+        .await
+        .unwrap();
+    assert_eq!(
+        rows,
+        vec![vec![SqlValue::Text("only-on-local-store-master".into())]]
+    );
+
+    // Export on CopyingBack reads local working copy too.
+    let exported = service.export(&rig.space, DB).await.unwrap();
+    let tmp = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(tmp.path(), &exported).unwrap();
+    let val: String = Connection::open(tmp.path())
+        .unwrap()
+        .query_row("SELECT v FROM items", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(val, "only-on-local-store-master");
+
+    // seed_cache MUST refuse CopyingBack rather than overwriting the working copy.
+    let main_path = rig.main_path();
+    let sink = CacheFileSink::new(
+        "sql",
+        format!("{space_str}/{DB}"),
+        main_path.clone(),
+        sql_wal_path(&main_path),
+        super::super::is_sqlite_database,
+        super::super::is_sqlite_wal,
+    );
+    let seed_err = service
+        .seed_cache(&rig.space, DB, None, sink)
+        .await
+        .unwrap_err();
+    assert!(matches!(seed_err, SqlError::Unavailable), "{seed_err:?}");
+    assert_eq!(count(&service, &rig.space).await, 1);
+
+    // Foreign node observing CopyingBack gets Fenced (503).
+    let foreign_gate =
+        Arc::new(ControlModeGate::new(rig.control.clone()).with_owner_node("node-b"));
+    let foreign_service = SqlService::new(rig.base(), 0, rig.repo.clone())
+        .with_shadow(Arc::new(ProbeSink::default()))
+        .with_store_master_gate(foreign_gate);
+    let err = foreign_service
+        .execute(
+            &rig.space,
+            DB,
+            SqlRequest::Query {
+                sql: "SELECT count(*) FROM items".into(),
+                params: vec![],
+                max_bytes: None,
+                max_rows: None,
+            },
+            None,
+            "tinycloud.sql/admin".into(),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, SqlError::Unavailable), "{err:?}");
+}
+
+#[tokio::test]
+async fn store_backlog_limit_returns_store_backlog_busy_stage_and_records_sql_sizes() {
+    use crate::sql::store::local::LeasedModeGate;
+    use crate::sql::types::SqlBusyStage;
+    use crate::sql_sizes::SqlSizes;
+    use std::time::Duration;
+
+    let rig = Rig::new("p42c-backlog-sizes").await;
+    rig.create_working_copy(40);
+    rig.make_store_master().await;
+    let space_str = rig.space.to_string();
+    let db = DbRef {
+        space: &space_str,
+        db_id: DB,
+    };
+    let gate = Arc::new(LeasedModeGate::new(rig.control.clone(), "node-a"));
+    gate.renew_lease(&db, 1).await.unwrap();
+    let sizes = SqlSizes::new();
+    let service = SqlService::new(rig.base(), 0, rig.repo.clone())
+        .with_shadow(Arc::new(ProbeSink::default()))
+        .with_store_master_gate(gate)
+        .with_sql_sizes(sizes.clone())
+        .with_store_backlog_bounds(Duration::from_secs(60), 1);
+
+    // First write commits cleanly and updates SqlSizes post-commit.
+    insert(&service, &rig.space, "first-commit").await.unwrap();
+    let total = sizes.space_total(&rig.space).await;
+    assert!(
+        total > 1,
+        "store-master commit must update SqlSizes: {total}"
+    );
+
+    // Second write sees unpublished backlog >= 1 byte -> Busy(StoreBacklog) 503.
+    let err = insert(&service, &rig.space, "blocked-by-backlog")
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, SqlError::Busy(SqlBusyStage::StoreBacklog)),
+        "{err:?}"
+    );
+    assert_eq!(SqlBusyStage::StoreBacklog.as_str(), "store_backlog");
+}
+
+#[tokio::test]
+async fn space_purge_during_store_master_removes_local_files_seq_sizes_gate_and_prevents_resurrection(
+) {
+    use crate::migrations::Migrator;
+    use crate::space_purge_fence::SpacePurgeFence;
+    use crate::space_purge_ledger::LedgerKeys;
+    use crate::sql::store::local::LeasedModeGate;
+    use crate::sql::store::manifest::{
+        DbSqlManifest, PublishChain, PublishOutcome, SqlManifest, SNAPSHOT_FORMAT,
+    };
+    use crate::sql::store::{Lineage, ObjectKey, ObjectRecord, PublishId};
+    use crate::sql_sizes::SqlSizes;
+    use sea_orm::TransactionTrait;
+    use sea_orm_migration::MigratorTrait;
+    use std::time::Duration;
+
+    let rig = Rig::new("p42c-purge").await;
+    rig.create_working_copy(50);
+    rig.make_store_master().await;
+
+    let keys = Arc::new(
+        LedgerKeys::new(
+            "test".into(),
+            std::collections::BTreeMap::from([("test".into(), vec![9; 32])]),
+        )
+        .unwrap(),
+    );
+    let fence = Arc::new(SpacePurgeFence::new(keys.clone()));
+    fence.set_serving_ready(true);
+    let gate = Arc::new(LeasedModeGate::new(rig.control.clone(), "node-a"));
+    let space_str = rig.space.to_string();
+    let db = DbRef {
+        space: &space_str,
+        db_id: DB,
+    };
+    gate.renew_lease(&db, 1).await.unwrap();
+    let sizes = SqlSizes::new();
+    let sink = Arc::new(ProbeSink::default());
+    let service = SqlService::new(rig.base(), 0, rig.repo.clone())
+        .with_shadow(sink.clone())
+        .with_store_master_gate(gate.clone())
+        .with_sql_sizes(sizes.clone())
+        .with_space_purge_fence(fence.clone(), rig.control.clone().into());
+
+    insert(&service, &rig.space, "doomed").await.unwrap();
+    assert!(sizes.space_total(&rig.space).await > 0);
+    assert!(rig.main_path().exists());
+    assert!(seq_path(&rig.main_path()).exists());
+
+    // Verify StoreMasterGate::invalidate_space clears cached leases & sticky fences.
+    gate.fence_epoch(&db, 1);
+    assert!(gate.is_fenced(&(rig.space.to_string(), DB.to_string())));
+    gate.invalidate_space(&rig.space.to_string());
+    assert!(!gate.is_fenced(&(rig.space.to_string(), DB.to_string())));
+    let grant = crate::sql::store::mode::acquire_or_renew_lease(
+        &rig.control,
+        &db,
+        "node-a",
+        1,
+        Duration::from_secs(30),
+        Duration::from_secs(5),
+    )
+    .await
+    .unwrap();
+    gate.record_lease_grant((rig.space.to_string(), DB.to_string()), grant);
+
+    let manifest = DbSqlManifest::new(rig.control.clone()).with_space_purge_fence(fence.clone());
+    let l = Lineage::random();
+    let snap_key = ObjectKey::snapshot(&db, &l, 51, &[0xaa; 32]).unwrap();
+    let PublishOutcome::Published(_) = manifest
+        .publish_chain_at_epoch(
+            &db,
+            None,
+            PublishChain {
+                objects: vec![ObjectRecord {
+                    key: snap_key.clone(),
+                    format: SNAPSHOT_FORMAT.into(),
+                    bytes: 32,
+                    created_at: "2026-12-10T00:00:00Z".into(),
+                }],
+                base_checkpoint_cid: "cid-51".into(),
+                publish_id: PublishId::random(),
+                now: "2026-12-10T00:00:00Z".into(),
+            },
+            1,
+            "node-a",
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected store-master publish to succeed before purge");
+    };
+
+    // Fence space as deleting/deleted (`fence_hmac`), then evict via `drain_and_evict_space`.
+    let digest = keys
+        .target_hmac("test", "space", &rig.space.to_string())
+        .unwrap();
+    let tx = rig.control.begin().await.unwrap();
+    fence
+        .fence_hmac(&tx, "space", "test", &digest)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+
+    gate.fence_epoch(&db, 2);
+    assert!(gate.is_fenced(&(rig.space.to_string(), DB.to_string())));
+    service.drain_and_evict_space(&rig.space).await.unwrap();
+    assert!(!rig.main_path().exists());
+    assert!(!seq_path(&rig.main_path()).exists());
+    assert_eq!(sizes.space_total(&rig.space).await, 0);
+    assert!(
+        !gate.is_fenced(&(rig.space.to_string(), DB.to_string())),
+        "drain_and_evict_space must invalidate StoreMasterGate entries for purged space"
+    );
+
+    // Neither local SQL writes nor manifest publishes can resurrect the purged space.
+    let err = insert(&service, &rig.space, "resurrect").await.unwrap_err();
+    assert!(
+        matches!(err, SqlError::Unavailable | SqlError::SpaceDeleted),
+        "{err:?}"
+    );
+    let man_err = manifest
+        .record_object(
+            &db,
+            &ObjectRecord {
+                key: snap_key,
+                format: SNAPSHOT_FORMAT.into(),
+                bytes: 32,
+                created_at: "2026-12-10T00:01:00Z".into(),
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(man_err.to_string().contains("purged"), "{man_err:?}");
+    assert!(!rig.main_path().exists());
+
+    let _ = Migrator::migrations().len();
+}
+
+use crate::sql::store::local::ModeAccess;
+
+/// A gate that answers one fixed mode access, with or without leases.
+struct FixedGate {
+    access: ModeAccess,
+    leases: bool,
+}
+
+#[async_trait]
+impl StoreMasterGate for FixedGate {
+    async fn is_store_master(&self, _db: &DbRef<'_>) -> Result<bool, ModeError> {
+        Ok(matches!(
+            self.access,
+            ModeAccess::StoreMaster { .. } | ModeAccess::CopyingBack
+        ))
+    }
+    async fn store_master_databases(
+        &self,
+    ) -> Result<Vec<crate::sql::store::shadow::DbKey>, ModeError> {
+        Ok(Vec::new())
+    }
+    async fn mode_access(&self, _db: &DbRef<'_>) -> Result<ModeAccess, ModeError> {
+        Ok(self.access)
+    }
+    fn enforces_leases(&self) -> bool {
+        self.leases
+    }
+}
+
+fn fixed(rig: &Rig, sink: Arc<ProbeSink>, access: ModeAccess, leases: bool) -> SqlService {
+    SqlService::new(rig.base(), 0, rig.repo.clone())
+        .with_shadow(sink)
+        .with_store_master_gate(Arc::new(FixedGate { access, leases }))
+}
+
+/// `user_version` as the main file and its WAL hold it, read without
+/// writing anything (a read-only connection never checkpoints).
+fn file_user_version(path: &Path) -> i64 {
+    Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .unwrap()
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .unwrap()
+}
+
+fn far_lease() -> ModeAccess {
+    ModeAccess::StoreMaster {
+        epoch: 1,
+        lease_valid_for_write: true,
+        lease_deadline: Some(std::time::Instant::now() + std::time::Duration::from_secs(600)),
+    }
+}
+
+#[tokio::test]
+async fn setting_a_pragma_value_needs_a_valid_write_lease_and_reporting_it_does_not() {
+    let unleased = ModeAccess::StoreMaster {
+        epoch: 1,
+        lease_valid_for_write: false,
+        lease_deadline: None,
+    };
+    let no_deadline = ModeAccess::StoreMaster {
+        epoch: 1,
+        lease_valid_for_write: true,
+        lease_deadline: None,
+    };
+    for (label, access) in [
+        ("cutting-over", ModeAccess::CuttingOver),
+        ("copying-back", ModeAccess::CopyingBack),
+        ("unleased", unleased),
+        ("no-deadline", no_deadline),
+    ] {
+        let rig = Rig::new(&format!("pragma-fence-{label}")).await;
+        rig.create_working_copy(10);
+        let sink = Arc::new(ProbeSink::default());
+        let service = fixed(&rig, sink.clone(), access, true);
+
+        for sql in ["PRAGMA user_version = 7", "PRAGMA main.user_version(7)"] {
+            let refused = run(&service, &rig.space, sql).await;
+            assert!(
+                matches!(refused, Err(SqlError::Unavailable)),
+                "{label}: {sql}: {refused:?}"
+            );
+        }
+        assert_eq!(file_user_version(&rig.main_path()), 0, "{label}");
+        assert_eq!(
+            validate_working_copy(&rig.main_path()).unwrap(),
+            10,
+            "{label}"
+        );
+        assert!(sink.notices().is_empty(), "{label}");
+
+        // The reporting form is a read and is still served.
+        assert_eq!(
+            query(&service, &rig.space, "PRAGMA user_version")
+                .await
+                .unwrap(),
+            vec![vec![SqlValue::Integer(0)]],
+            "{label}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn setting_a_pragma_value_under_a_valid_lease_counts_as_a_write_and_notifies_the_uploader() {
+    let rig = Rig::new("pragma-leased").await;
+    rig.create_working_copy(10);
+    let sink = Arc::new(ProbeSink::default());
+    let service = fixed(&rig, sink.clone(), far_lease(), true);
+
+    run(&service, &rig.space, "PRAGMA user_version = 7")
+        .await
+        .unwrap();
+    assert_eq!(validate_working_copy(&rig.main_path()).unwrap(), 11);
+    assert_eq!(
+        query(&service, &rig.space, "PRAGMA user_version")
+            .await
+            .unwrap(),
+        vec![vec![SqlValue::Integer(7)]]
+    );
+    let seqs: Vec<i64> = sink.notices().iter().map(|n| n.seq).collect();
+    assert_eq!(seqs, [11], "one notice for the header write");
+}
+
+/// A PRAGMA value set by a named statement from the caveats, or by a
+/// `schema` entry of an `Execute`, is the same header write as one sent as
+/// the request's own SQL.
+fn pragma_shapes() -> Vec<(&'static str, SqlRequest, Option<crate::sql::SqlCaveats>)> {
+    let named = crate::sql::SqlCaveats {
+        statements: Some(vec![crate::sql::caveats::PreparedStatement {
+            name: "set_version".into(),
+            sql: "PRAGMA user_version = 7".into(),
+        }]),
+        ..Default::default()
+    };
+    vec![
+        (
+            "named-statement",
+            SqlRequest::ExecuteStatement {
+                name: "set_version".into(),
+                params: vec![],
+            },
+            Some(named),
+        ),
+        (
+            "schema-entry",
+            SqlRequest::Execute {
+                sql: "SELECT 1 WHERE 0".into(),
+                params: vec![],
+                schema: Some(vec!["PRAGMA user_version = 7".into()]),
+            },
+            None,
+        ),
+    ]
+}
+
+#[tokio::test]
+async fn a_pragma_value_set_by_a_named_statement_or_schema_entry_is_fenced_and_notifies() {
+    let unleased = ModeAccess::StoreMaster {
+        epoch: 1,
+        lease_valid_for_write: false,
+        lease_deadline: None,
+    };
+    for (label, request, caveats) in pragma_shapes() {
+        for (access_label, access) in [
+            ("cutting-over", ModeAccess::CuttingOver),
+            ("unleased", unleased),
+        ] {
+            let rig = Rig::new(&format!("pragma-shape-{label}-{access_label}")).await;
+            rig.create_working_copy(10);
+            let sink = Arc::new(ProbeSink::default());
+            let service = fixed(&rig, sink.clone(), access, true);
+            let refused = service
+                .execute(
+                    &rig.space,
+                    DB,
+                    request.clone(),
+                    caveats.clone(),
+                    "tinycloud.sql/admin".into(),
+                )
+                .await;
+            assert!(
+                matches!(refused, Err(SqlError::Unavailable)),
+                "{label}/{access_label}: {refused:?}"
+            );
+            assert_eq!(file_user_version(&rig.main_path()), 0, "{label}");
+            assert_eq!(validate_working_copy(&rig.main_path()).unwrap(), 10);
+            assert!(sink.notices().is_empty(), "{label}/{access_label}");
+        }
+
+        let rig = Rig::new(&format!("pragma-shape-{label}-leased")).await;
+        rig.create_working_copy(10);
+        let sink = Arc::new(ProbeSink::default());
+        let service = fixed(&rig, sink.clone(), far_lease(), true);
+        service
+            .execute(
+                &rig.space,
+                DB,
+                request.clone(),
+                caveats.clone(),
+                "tinycloud.sql/admin".into(),
+            )
+            .await
+            .unwrap_or_else(|error| panic!("{label}: {error:?}"));
+        assert_eq!(file_user_version(&rig.main_path()), 7, "{label}");
+        assert_eq!(validate_working_copy(&rig.main_path()).unwrap(), 11);
+        let seqs: Vec<i64> = sink.notices().iter().map(|n| n.seq).collect();
+        assert_eq!(seqs, [11], "{label}: one notice for the header write");
+    }
+}
+
+#[tokio::test]
+async fn setting_a_pragma_value_is_held_back_by_the_store_backlog_like_any_write() {
+    use crate::sql::types::SqlBusyStage;
+
+    let rig = Rig::new("pragma-backlog").await;
+    rig.create_working_copy(10);
+    let sink = Arc::new(ProbeSink::default());
+    let service = fixed(&rig, sink.clone(), far_lease(), true)
+        .with_store_backlog_bounds(std::time::Duration::from_secs(60), 1);
+
+    insert(&service, &rig.space, "a").await.unwrap();
+    assert_eq!(validate_working_copy(&rig.main_path()).unwrap(), 11);
+    let refused = run(&service, &rig.space, "PRAGMA user_version = 7").await;
+    assert!(
+        matches!(refused, Err(SqlError::Busy(SqlBusyStage::StoreBacklog))),
+        "{refused:?}"
+    );
+    assert_eq!(validate_working_copy(&rig.main_path()).unwrap(), 11);
+    assert_eq!(
+        query(&service, &rig.space, "PRAGMA user_version")
+            .await
+            .unwrap(),
+        vec![vec![SqlValue::Integer(0)]]
+    );
+}
+
+#[tokio::test]
+async fn a_denied_write_lease_refuses_every_commit_on_a_postgres_master_actor() {
+    use crate::sql::authority::{SqlAuthority, StoreMasterWriteLease};
+
+    let rig = Rig::new("denied-pg-actor").await;
+    let databases = Arc::new(dashmap::DashMap::new());
+    let handle = spawn_actor(rig.space.to_string(), "pg".into(), rig.base(), 0, databases);
+    let exec = |sql: &str, authority: SqlAuthority, growth: GrowthPolicy| {
+        let handle = handle.clone();
+        let request = SqlRequest::Execute {
+            sql: sql.to_owned(),
+            params: vec![],
+            schema: None,
+        };
+        async move {
+            handle
+                .execute_authorized(request, None, authority, growth)
+                .await
+        }
+    };
+    let admin = || SqlAuthority::from("tinycloud.sql/admin");
+    exec("CREATE TABLE t (a INTEGER)", admin(), GrowthPolicy::Allow)
+        .await
+        .unwrap();
+    exec("INSERT INTO t (a) VALUES (1)", admin(), GrowthPolicy::Allow)
+        .await
+        .unwrap();
+
+    let denied = || admin().with_store_master_write_lease(StoreMasterWriteLease::Denied);
+    assert!(denied().writes_fenced());
+    for (sql, growth) in [
+        ("INSERT INTO t (a) VALUES (2)", GrowthPolicy::Allow),
+        ("UPDATE t SET a = 3", GrowthPolicy::Forbid),
+        ("PRAGMA user_version = 7", GrowthPolicy::Allow),
+        ("PRAGMA user_version = 7", GrowthPolicy::Forbid),
+    ] {
+        let refused = exec(sql, denied(), growth).await;
+        assert!(
+            matches!(refused, Err(SqlError::Unavailable)),
+            "{sql} {growth:?}: {refused:?}"
+        );
+    }
+    let rows = handle
+        .execute_authorized(
+            SqlRequest::Query {
+                sql: "SELECT a, (SELECT user_version FROM pragma_user_version) FROM t".into(),
+                params: vec![],
+                max_rows: None,
+                max_bytes: None,
+            },
+            None,
+            denied(),
+            GrowthPolicy::Allow,
+        )
+        .await
+        .unwrap();
+    match rows.response {
+        crate::sql::types::SqlResponse::Query(q) => assert_eq!(
+            q.rows,
+            vec![vec![SqlValue::Integer(1), SqlValue::Integer(0)]]
+        ),
+        other => panic!("not a query response: {other:?}"),
+    }
+}
+
+/// Fill the working copy's main file with `bytes` of data, checkpointed, so
+/// the database is large while its WAL is empty.
+fn grow_main_file(rig: &Rig, bytes: u64) {
+    let conn = Connection::open(rig.main_path()).unwrap();
+    conn.execute_batch(&format!("INSERT INTO items (v) VALUES (zeroblob({bytes}))"))
+        .unwrap();
+    conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_large_database_takes_writes_under_the_default_backlog_cap_until_unuploaded_bytes_reach_it(
+) {
+    use crate::sql::store::local::DEFAULT_MAX_BACKLOG_BYTES;
+    use crate::sql::types::SqlBusyStage;
+
+    let rig = Rig::new("backlog-large-db").await;
+    rig.create_working_copy(10);
+    grow_main_file(&rig, DEFAULT_MAX_BACKLOG_BYTES + 1024 * 1024);
+    rig.make_store_master().await;
+    let main = std::fs::metadata(rig.main_path()).unwrap().len();
+    assert!(main > DEFAULT_MAX_BACKLOG_BYTES, "{main}");
+
+    let service = rig
+        .service(Arc::new(ProbeSink::default()), plain())
+        .with_default_store_backlog_bounds();
+    insert(&service, &rig.space, "a").await.unwrap();
+    insert(&service, &rig.space, "b").await.unwrap();
+
+    // A restart forgets what was published; the main file is still not
+    // counted as bytes the store is behind by.
+    service.stop_actor(&rig.space, DB).await;
+    drop(service);
+    let service = rig
+        .service(Arc::new(ProbeSink::default()), plain())
+        .with_default_store_backlog_bounds();
+    insert(&service, &rig.space, "c").await.unwrap();
+    insert(&service, &rig.space, "d").await.unwrap();
+
+    // Un-uploaded WAL past the cap holds the next write back.
+    run(
+        &service,
+        &rig.space,
+        &format!("INSERT INTO items (v) VALUES (zeroblob({DEFAULT_MAX_BACKLOG_BYTES}))"),
+    )
+    .await
+    .unwrap();
+    let refused = insert(&service, &rig.space, "held").await;
+    assert!(
+        matches!(refused, Err(SqlError::Busy(SqlBusyStage::StoreBacklog))),
+        "{refused:?}"
+    );
+
+    // A publish that catches up clears it.
+    let seq = validate_working_copy(&rig.main_path()).unwrap();
+    let cid = hash_file(&rig.main_path()).unwrap();
+    service.local_files().set_published(&key(&rig), &cid, seq);
+    insert(&service, &rig.space, "after-publish").await.unwrap();
+    assert_eq!(count(&service, &rig.space).await, 7);
+}
+
+#[tokio::test]
+async fn a_backstop_rotation_keeps_unuploaded_bytes_in_the_backlog_until_a_publish_past_it() {
+    use crate::sql::store::local::DEFAULT_MAX_BACKLOG_BYTES;
+    use std::time::{Duration, Instant};
+
+    let rig = Rig::new("backlog-rotation").await;
+    rig.create_working_copy(10);
+    rig.make_store_master().await;
+    let service = rig.service(Arc::new(ProbeSink::default()), plain());
+
+    let blob = 25 * 1024 * 1024;
+    for _ in 0..2 {
+        run(
+            &service,
+            &rig.space,
+            &format!("INSERT INTO items (v) VALUES (zeroblob({blob}))"),
+        )
+        .await
+        .unwrap();
+    }
+    assert_eq!(
+        std::fs::metadata(rig.wal_path()).map_or(0, |m| m.len()),
+        0,
+        "the second write's backstop folded the WAL in"
+    );
+    let files = service.local_files();
+    let exceeded = |files: &crate::sql::store::local::LocalFiles| {
+        files.backlog_exceeded(
+            &key(&rig),
+            Instant::now(),
+            Duration::ZERO,
+            DEFAULT_MAX_BACKLOG_BYTES,
+        )
+    };
+    assert!(exceeded(&files), "the folded WAL was never uploaded");
+
+    let seq = validate_working_copy(&rig.main_path()).unwrap();
+    let cid = hash_file(&rig.main_path()).unwrap();
+    files.set_published(&key(&rig), &cid, seq);
+    assert!(!exceeded(&files));
+}
+
+#[tokio::test]
+async fn a_lease_enforcing_gate_refuses_a_live_actor_when_the_mode_cannot_be_read() {
+    use crate::sql::store::local::LeasedModeGate;
+    use crate::sql::store::mode::acquire_or_renew_lease;
+    use sea_orm::ConnectionTrait;
+    use std::time::Duration;
+
+    // Fenced, then the control database fails: the gate stays fenced and the
+    // service closes the actor.
+    let rig = Rig::new("leased-down-fenced").await;
+    rig.create_working_copy(10);
+    rig.make_store_master().await;
+    let space = rig.space.to_string();
+    let db = DbRef {
+        space: &space,
+        db_id: DB,
+    };
+    let gate = Arc::new(LeasedModeGate::new(rig.control.clone(), "node-a"));
+    gate.renew_lease(&db, 1).await.unwrap();
+    let service = SqlService::new(rig.base(), 0, rig.repo.clone())
+        .with_shadow(Arc::new(ProbeSink::default()))
+        .with_store_master_gate(gate.clone());
+    insert(&service, &rig.space, "a").await.unwrap();
+    assert!(service.databases.contains_key(&key(&rig)));
+    gate.fence_epoch(&db, 1);
+    rig.control
+        .execute_unprepared("DROP TABLE sql_store_mode")
+        .await
+        .unwrap();
+    let refused = insert(&service, &rig.space, "b").await;
+    assert!(matches!(refused, Err(SqlError::Unavailable)), "{refused:?}");
+    assert!(!service.databases.contains_key(&key(&rig)));
+
+    // An expired lease, then the control database fails: reads and writes
+    // are both refused rather than served from the live actor.
+    let rig = Rig::new("leased-down-expired").await;
+    rig.create_working_copy(10);
+    rig.make_store_master().await;
+    let space = rig.space.to_string();
+    let db = DbRef {
+        space: &space,
+        db_id: DB,
+    };
+    let gate = Arc::new(
+        LeasedModeGate::new(rig.control.clone(), "node-a")
+            .with_lease_bounds(Duration::from_millis(80), Duration::from_millis(20)),
+    );
+    let grant = acquire_or_renew_lease(
+        &rig.control,
+        &db,
+        "node-a",
+        1,
+        Duration::from_secs(30),
+        Duration::from_secs(5),
+    )
+    .await
+    .unwrap();
+    gate.record_lease_grant((space.clone(), DB.to_string()), grant);
+    let service = SqlService::new(rig.base(), 0, rig.repo.clone())
+        .with_shadow(Arc::new(ProbeSink::default()))
+        .with_store_master_gate(gate.clone());
+    insert(&service, &rig.space, "a").await.unwrap();
+    gate.renew_lease(&db, 1).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(90)).await;
+    rig.control
+        .execute_unprepared("DROP TABLE sql_store_mode")
+        .await
+        .unwrap();
+    let write = insert(&service, &rig.space, "b").await;
+    assert!(matches!(write, Err(SqlError::Unavailable)), "{write:?}");
+    let read = query(&service, &rig.space, "SELECT count(*) FROM items").await;
+    assert!(matches!(read, Err(SqlError::Unavailable)), "{read:?}");
 }

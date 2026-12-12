@@ -238,6 +238,21 @@ where
     I: OwnerMarkerIo,
     R: Future<Output = Result<ShadowRuntime, ShadowBuildError>>,
 {
+    maybe_build_with_purge_fence(enabled, allowlist, conn, io, runtime, None).await
+}
+
+pub async fn maybe_build_with_purge_fence<I, R>(
+    enabled: bool,
+    allowlist: SpaceAllowlist,
+    conn: &tinycloud_core::sea_orm::DatabaseConnection,
+    io: &I,
+    runtime: R,
+    purge_fence: Option<Arc<tinycloud_core::space_purge_fence::SpacePurgeFence>>,
+) -> Result<Option<ShadowHandle>, ShadowBuildError>
+where
+    I: OwnerMarkerIo,
+    R: Future<Output = Result<ShadowRuntime, ShadowBuildError>>,
+{
     if !enabled || allowlist.is_empty() {
         return Ok(None);
     }
@@ -247,10 +262,14 @@ where
         ShadowBuildError::System(format!("sql_store scratch directory: {:?}", e.kind()))
     })?;
     let board = Arc::new(NoticeBoard::new(allowlist, runtime.metrics.clone()));
+    let mut manifest = DbSqlManifest::new(conn.clone());
+    if let Some(fence) = purge_fence {
+        manifest = manifest.with_space_purge_fence(fence);
+    }
     let scheduler = scheduler::spawn(
         ShadowDeps {
             control: conn.clone(),
-            manifest: Arc::new(DbSqlManifest::new(conn.clone())),
+            manifest: Arc::new(manifest),
             store: runtime.store,
             source: Arc::new(PgArtifactSource::new(runtime.artifacts)),
             disk: DiskBudget::new(runtime.scratch_dir, runtime.scratch_bytes),
@@ -501,5 +520,141 @@ mod tests {
     #[tokio::test]
     async fn owner_marker_key_matches_the_contract() {
         assert_eq!(OWNER_MARKER_KEY, "sql/v1/_owner/v1");
+    }
+
+    #[tokio::test]
+    async fn maybe_build_with_purge_fence_clears_objects_and_refuses_resurrection_after_purge() {
+        use crate::storage::sql_object::{purge::SqlPhysicalPrefix, FsSqlObjectStore};
+        use tinycloud_core::database_artifacts::{
+            ArtifactExpectation, SeaOrmDatabaseArtifactRepository,
+        };
+        use tinycloud_core::sea_orm::TransactionTrait;
+        use tinycloud_core::space_purge_fence::SpacePurgeFence;
+        use tinycloud_core::space_purge_ledger::LedgerKeys;
+        use tinycloud_core::sql::store::{shadow::metrics::NoopMetrics, DbRef, SqlManifest};
+
+        let space_id: tinycloud_auth::resource::SpaceId =
+            "tinycloud:pkh:eip155:1:0x0000000000000000000000000000000000000011:default"
+                .parse()
+                .unwrap();
+        let purge_space_owned = space_id.to_string();
+        let purge_space = purge_space_owned.as_str();
+
+        let mut options = ConnectOptions::new("sqlite::memory:".to_string());
+        options.max_connections(1).sqlx_logging(false);
+        let conn = Database::connect(options).await.unwrap();
+        Migrator::up(&conn, None).await.unwrap();
+
+        let keys = Arc::new(
+            LedgerKeys::new(
+                "test".into(),
+                std::collections::BTreeMap::from([("test".into(), vec![5; 32])]),
+            )
+            .unwrap(),
+        );
+        let fence = Arc::new(SpacePurgeFence::new(keys.clone()));
+        fence.set_serving_ready(true);
+
+        let artifacts = Arc::new(SeaOrmDatabaseArtifactRepository::new(conn.clone()));
+        let saved = artifacts
+            .save(
+                "sql",
+                purge_space,
+                "main",
+                bytes::Bytes::from_static(b"checkpoint-for-purge"),
+                ArtifactExpectation::Absent,
+            )
+            .await
+            .unwrap();
+
+        let root = tempfile::tempdir().unwrap();
+        let blocks_root = root.path().join("blocks");
+        std::fs::create_dir_all(&blocks_root).unwrap();
+        let fs_store =
+            Arc::new(FsSqlObjectStore::open(root.path().join("sql-store"), &blocks_root).unwrap());
+        let scratch = tempfile::tempdir().unwrap();
+        let io = FakeIo::new();
+        let runtime = ShadowRuntime {
+            store: fs_store.clone(),
+            artifacts: artifacts.clone(),
+            scratch_dir: scratch.path().join("shadow"),
+            scratch_bytes: 1 << 20,
+            scheduler: SchedulerConfig {
+                policy: tinycloud_core::sql::store::shadow::machine::Policy {
+                    interval: Duration::ZERO,
+                    ..Default::default()
+                },
+                tick: Duration::from_millis(5),
+                ..SchedulerConfig::default()
+            },
+            metrics: Arc::new(NoopMetrics),
+        };
+        let handle = maybe_build_with_purge_fence(
+            true,
+            allow(&[purge_space]),
+            &conn,
+            &io,
+            async { Ok(runtime) },
+            Some(fence.clone()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+        let db = DbRef {
+            space: purge_space,
+            db_id: "main",
+        };
+        let manifest = DbSqlManifest::new(conn.clone()).with_space_purge_fence(fence.clone());
+        let frontier = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Some(f) = manifest.current(&db).await.unwrap() {
+                    return f;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("shadow upload populates manifest and filesystem objects");
+        let prefix = SqlPhysicalPrefix::for_space(&space_id);
+        let obj_root = root
+            .path()
+            .join("sql-store")
+            .join(prefix.as_str().trim_end_matches('/'));
+        assert!(
+            obj_root.exists(),
+            "expected {} (base_snapshot_key={}) to exist",
+            obj_root.display(),
+            frontier.base_snapshot_key.as_str()
+        );
+
+        // Fence space as purged and clear stored objects via SqlPurge prefix batch.
+        let digest = keys.target_hmac("test", "space", purge_space).unwrap();
+        let tx = conn.begin().await.unwrap();
+        fence
+            .fence_hmac(&tx, "space", "test", &digest)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        while !fs_store.purge_prefix_batch(&prefix).await.unwrap() {}
+        assert!(!obj_root.exists());
+
+        // Notifying scheduler after purge must NOT resurrect objects or publish new frontier.
+        handle
+            .sink
+            .notify(tinycloud_core::sql::store::shadow::Notice {
+                space: purge_space.into(),
+                db_id: "main".into(),
+                revision: saved.revision + 1,
+                cid: "post-purge-cid".into(),
+            });
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(!obj_root.exists());
+        assert_eq!(
+            manifest.current(&db).await.unwrap().unwrap().last_seq,
+            frontier.last_seq
+        );
+        let report = handle.drain(Duration::from_secs(2)).await;
+        assert_eq!(report.abandoned_jobs, 0);
     }
 }

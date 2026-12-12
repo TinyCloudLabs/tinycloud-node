@@ -14,6 +14,7 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Instant;
 
 use tinycloud_auth::resource::SpaceId;
 use tokio::sync::OwnedMutexGuard;
@@ -25,11 +26,14 @@ use crate::sql::database::{spawn_store_master_actor, DatabaseHandle, GrowthPolic
 use crate::sql::storage::{open_store_master_connection, StorageMode};
 use crate::sql::store::key::DbRef;
 use crate::sql::store::local::{
-    validate_working_copy, LocalFiles, StoreMasterGate, WAL_BACKSTOP_BYTES,
+    validate_working_copy, LocalFiles, ModeAccess, StoreMasterGate, WAL_BACKSTOP_BYTES,
 };
 use crate::sql::store::shadow::LocalNotice;
-use crate::sql::types::{SqlError, SqlExecutionResult, SqlRequest};
-use crate::sql::{authority::SqlAuthority, caveats::SqlCaveats};
+use crate::sql::types::{SqlBusyStage, SqlError, SqlExecutionResult, SqlRequest};
+use crate::sql::{
+    authority::{SqlAuthority, StoreMasterWriteLease},
+    caveats::SqlCaveats,
+};
 
 impl SqlService {
     /// Tell the service which databases are store-master (TC-1491 P4.2a).
@@ -45,41 +49,56 @@ impl SqlService {
         self.local.clone()
     }
 
-    /// Whether the mode row says `store_master`.
-    ///
-    /// A mode that cannot be read never makes the node guess. But the failure
-    /// is scoped to the database asked about: one with a live actor is served
-    /// in the mode its actor was opened in (a mode change replaces the actor
-    /// under the operation lock), so a control-database blip does not stop
-    /// every database that is already warm. Only a database with no actor,
-    /// which would have to be hydrated or opened without knowing its mode, is
-    /// refused (retryable).
-    pub(super) async fn is_store_master(
+    /// Full mode access decision (`PgMaster`, `CuttingOver`, `CopyingBack`,
+    /// `StoreMaster` with lease deadline, or `Fenced`). When the mode row
+    /// cannot be read (`Err`), a lease-enforcing gate refuses the request; a
+    /// gate without leases keeps serving the live actor.
+    pub(super) async fn mode_access(
         &self,
         space: &SpaceId,
         db_name: &str,
-    ) -> Result<bool, SqlError> {
+    ) -> Result<ModeAccess, SqlError> {
         let Some(gate) = &self.store_gate else {
-            return Ok(false);
+            return Ok(ModeAccess::PgMaster);
         };
         let space_text = space.to_string();
-        match gate
-            .is_store_master(&DbRef {
-                space: &space_text,
-                db_id: db_name,
-            })
-            .await
-        {
-            Ok(mode) => Ok(mode),
+        let db = DbRef {
+            space: &space_text,
+            db_id: db_name,
+        };
+        match gate.mode_access(&db).await {
+            Ok(ModeAccess::Fenced) => {
+                let key = (space_text, db_name.to_string());
+                if let Some((_, stale)) = self.databases.remove(&key) {
+                    let _ = stale.shutdown().await;
+                }
+                Ok(ModeAccess::Fenced)
+            }
+            Ok(other) => Ok(other),
             Err(error) => {
                 let key = (space_text, db_name.to_string());
                 match self.databases.get(&key).map(|h| h.is_store_master()) {
-                    Some(mode) => {
+                    Some(true) if gate.enforces_leases() => {
+                        tracing::warn!(%error, "sql store mode unreadable; refusing the request");
+                        Err(SqlError::Unavailable)
+                    }
+                    Some(true) => {
                         tracing::info!(
                             %error,
-                            "sql store mode unreadable; serving the live actor in its own mode"
+                            "sql store mode unreadable; serving the live store-master actor"
                         );
-                        Ok(mode)
+                        Ok(ModeAccess::StoreMaster {
+                            epoch: 0,
+                            lease_valid_for_write: true,
+                            lease_deadline: None,
+                        })
+                    }
+                    Some(false) => {
+                        tracing::info!(
+                            %error,
+                            "sql store mode unreadable; serving the live pg-master actor"
+                        );
+                        Ok(ModeAccess::PgMaster)
                     }
                     None => {
                         tracing::warn!(%error, "sql store mode unreadable; refusing the request");
@@ -87,6 +106,23 @@ impl SqlService {
                     }
                 }
             }
+        }
+    }
+
+    pub(super) async fn check_store_master_purge_fence(
+        &self,
+        space: &SpaceId,
+    ) -> Result<(), SqlError> {
+        let Some((fence, control)) = &self.purge_fence else {
+            return Ok(());
+        };
+        match fence.check(control, space).await {
+            Ok(()) => Ok(()),
+            Err(crate::space_purge_fence::FenceError::Deleted) => Err(SqlError::SpaceDeleted),
+            Err(
+                crate::space_purge_fence::FenceError::Unavailable
+                | crate::space_purge_fence::FenceError::Database(_),
+            ) => Err(SqlError::Unavailable),
         }
     }
 
@@ -115,6 +151,17 @@ impl SqlService {
         let handle = self.databases.remove(&key).map(|(_, handle)| handle);
         if let Some(handle) = handle {
             handle.shutdown().await.unwrap();
+        }
+    }
+
+    /// Close a store-master actor under its operation lock after losing lease
+    /// ownership or exceeding the safety margin (`design §7`).
+    pub async fn close_store_master_actor(&self, space: &str, db_name: &str) {
+        let key = (space.to_string(), db_name.to_string());
+        let lock = self.operation_lock_by_key(key.clone()).await;
+        let _guard = lock.lock().await;
+        if let Some((_, handle)) = self.databases.remove_if(&key, |_, h| h.is_store_master()) {
+            let _ = handle.shutdown().await;
         }
     }
 
@@ -241,6 +288,7 @@ impl SqlService {
 
     /// An execute on a store-master working copy, under the operation lock.
     /// No Postgres: no hydration, no checkpoint back-off, no durable save.
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn execute_store_master(
         &self,
         space: &SpaceId,
@@ -249,15 +297,37 @@ impl SqlService {
         caveats: Option<SqlCaveats>,
         authority: SqlAuthority,
         growth: GrowthPolicy,
+        write_lease: StoreMasterWriteLease,
     ) -> Result<SqlExecutionResult, SqlError> {
+        self.check_store_master_purge_fence(space).await?;
         let key = (space.to_string(), db_name.to_string());
         if self.suspect_working_copies.contains_key(&key) {
             return Err(SqlError::Unavailable);
+        }
+        if request.may_mutate(caveats.as_ref()) {
+            if !matches!(
+                write_lease,
+                StoreMasterWriteLease::ValidUntil(_) | StoreMasterWriteLease::Unconstrained
+            ) {
+                return Err(SqlError::Unavailable);
+            }
+            if let Some((max_age, max_bytes)) = self.store_backlog_bounds {
+                if self
+                    .local
+                    .backlog_exceeded(&key, Instant::now(), max_age, max_bytes)
+                {
+                    super::log_busy(SqlBusyStage::StoreBacklog, max_age, max_age);
+                    super::note_busy("artifact_transfer", Some((space, db_name)));
+                    return Err(SqlError::Busy(SqlBusyStage::StoreBacklog));
+                }
+            }
         }
         let _reservation = ReservationGuard::new(
             self.durability.budget.clone(),
             format!("{}/{}", key.0, key.1),
         );
+        let authority = authority.with_store_master_write_lease(write_lease);
+        let sets_pragma = request.has_mutating_pragma(caveats.as_ref());
         let mut handle = self.local_handle(space, db_name).await?;
         begin_write()?;
         let outcome = match handle
@@ -289,21 +359,64 @@ impl SqlService {
             );
             return Err(SqlError::OutcomeUnknown);
         }
+        if matches!(outcome, Err(SqlError::OutcomeUnknown)) {
+            // Post-commit lease safety margin elapsed during fsync: SQLite did
+            // not fail COMMIT so the working copy is intact, yet we must not
+            // report success cleanly (`design §7`).
+            self.after_local_commit(space, db_name, &handle, false)
+                .await;
+            request_telemetry::note_outcome_unknown(
+                Service::Sql,
+                request_telemetry::db_hash("sql", space, db_name),
+            );
+            return Err(SqlError::OutcomeUnknown);
+        }
         // A write refused for the WAL bound moved the counter (the actor
         // rotated to clear the bound): the uploader is told, like after a
         // commit, or it would keep a stale view of a database it has not
         // been asked about. The actor has already tried to rotate, so no
         // backstop here: a second rotation would move the counter twice for
-        // one refusal.
+        // one refusal. The WAL bytes that rotation folded into the main file
+        // are recorded like the backstop's, so they stay in the backlog until
+        // a publish covers them.
         if matches!(outcome, Err(SqlError::DiskHeadroom)) {
+            if let Some(folded) = handle.take_refusal_rotation() {
+                self.record_refusal_rotation(&key, &handle, folded).await;
+            }
             self.after_local_commit(space, db_name, &handle, false)
                 .await;
         }
         let result = outcome?;
-        if !result.write_targets.is_empty() {
+        // A PRAGMA that sets a header value reports no write targets yet
+        // moves the counter and the file like any other commit.
+        if !result.write_targets.is_empty() || sets_pragma {
             self.after_local_commit(space, db_name, &handle, true).await;
         }
         Ok(result)
+    }
+
+    /// Record a rotation the actor ran after refusing a write for the WAL
+    /// bound: `folded` committed WAL bytes moved into the main file.
+    async fn record_refusal_rotation(
+        &self,
+        key: &(String, String),
+        handle: &DatabaseHandle,
+        folded: u64,
+    ) {
+        let pre_rotation_cid = self.local.cached_cid(key);
+        self.local.invalidate(key);
+        match handle.local_state().await {
+            Ok(after) => self.local.record_local_rotation(
+                key,
+                pre_rotation_cid.as_deref(),
+                folded,
+                after.seq,
+                Instant::now(),
+            ),
+            Err(error) => {
+                tracing::info!(%error, "store-master refusal rotation: local state unreadable");
+            }
+        }
     }
 
     /// Tell the uploader a write committed (or moved the counter). Never
@@ -330,11 +443,22 @@ impl SqlService {
         // to the write refusal.
         if backstop && state.wal_bytes >= WAL_BACKSTOP_BYTES {
             let key = (space.to_string(), db_name.to_string());
+            let pre_rotation_cid = self.current_cid(&key, space, db_name).await;
+            let pre_rotation_wal_bytes = state.wal_bytes;
             match handle.rotate().await {
                 Ok(()) => {
                     self.local.invalidate(&key);
                     match handle.local_state().await {
-                        Ok(after) => state = after,
+                        Ok(after) => {
+                            self.local.record_local_rotation(
+                                &key,
+                                pre_rotation_cid.as_deref(),
+                                pre_rotation_wal_bytes,
+                                after.seq,
+                                Instant::now(),
+                            );
+                            state = after;
+                        }
                         Err(error) => {
                             tracing::info!(%error, "store-master backstop: local state unreadable");
                             return;
@@ -347,24 +471,31 @@ impl SqlService {
             }
         }
         let key = (space.to_string(), db_name.to_string());
-        let (main, _) = self.local_paths(space, db_name);
-        let files = self.local.clone();
-        let hash_key = key.clone();
-        let cid = match tokio::task::spawn_blocking(move || files.checkpoint_cid(&hash_key, &main))
-            .await
-        {
-            Ok(Ok(cid)) => cid,
-            _ => {
-                tracing::info!("store-master commit: checkpoint hash unreadable");
-                return;
-            }
+        let Some(cid) = self.current_cid(&key, space, db_name).await else {
+            tracing::info!("store-master commit: checkpoint hash unreadable");
+            return;
         };
         let Ok(seq) = i64::try_from(state.seq) else {
             return;
         };
-        let ahead_bytes = self
-            .local
-            .ahead_bytes(&key, &cid, state.wal_bytes, state.main_bytes);
+        let ahead_bytes = self.local.record_local_commit(
+            &key,
+            state.seq,
+            &cid,
+            state.wal_bytes,
+            state.main_bytes,
+            Instant::now(),
+        );
+        if let Some(sizes) = &self.sql_sizes {
+            sizes
+                .update(
+                    "sql",
+                    &key.0,
+                    &key.1,
+                    state.main_bytes.saturating_add(state.wal_bytes),
+                )
+                .await;
+        }
         self.shadow.notify_local(LocalNotice {
             space: key.0,
             db_id: key.1,
@@ -372,6 +503,23 @@ impl SqlService {
             cid,
             ahead_bytes,
         });
+    }
+
+    /// The checkpoint hash of the working copy's main file, `None` when it
+    /// cannot be read.
+    async fn current_cid(
+        &self,
+        key: &(String, String),
+        space: &SpaceId,
+        db_name: &str,
+    ) -> Option<String> {
+        let (main, _) = self.local_paths(space, db_name);
+        let files = self.local.clone();
+        let hash_key = key.clone();
+        match tokio::task::spawn_blocking(move || files.checkpoint_cid(&hash_key, &main)).await {
+            Ok(Ok(cid)) => Some(cid),
+            _ => None,
+        }
     }
 }
 

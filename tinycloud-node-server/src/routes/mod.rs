@@ -9598,6 +9598,284 @@ mod tests {
         manage_tc405_test_state(rocket, conn)
     }
 
+    async fn metered_store_master_http_setup(
+        name: &str,
+    ) -> Result<(
+        MeteredSqlHttp,
+        tinycloud_core::sea_orm::DatabaseConnection,
+        Arc<tinycloud_core::sql::store::local::LeasedModeGate>,
+        TempDir,
+    )> {
+        use tinycloud_core::database_artifacts::DatabaseArtifactRepository;
+        use tinycloud_core::sql::store::key::DbRef;
+        use tinycloud_core::sql::store::local::{init_working_copy, LeasedModeGate};
+        use tinycloud_core::sql::store::mode::{transition_row, Expected, StoreMode};
+        use tinycloud_core::{SizeTrackingArtifactRepository, SqlSizes};
+
+        let mut setup = metered_sql_http_setup(name).await?;
+        let sizes = SqlSizes::new();
+        let conn = setup.replay_db.clone();
+        setup.tinycloud = setup.tinycloud.with_sql_sizes(sizes.clone());
+
+        let db_name = SqlService::db_name_from_path(Some("main"));
+        let mut ctrl_opts = ConnectOptions::new("sqlite::memory:".to_string());
+        ctrl_opts.max_connections(1).sqlx_logging(false);
+        let control_db = Database::connect(ctrl_opts).await?;
+        Migrator::up(&control_db, None).await?;
+        let space_str = setup.space.to_string();
+        let db = DbRef {
+            space: &space_str,
+            db_id: &db_name,
+        };
+        let e = transition_row(&control_db, &db, None, StoreMode::Shadow, None).await?;
+        let e = transition_row(
+            &control_db,
+            &db,
+            Some(Expected {
+                mode: StoreMode::Shadow,
+                epoch: e,
+            }),
+            StoreMode::CuttingOver,
+            None,
+        )
+        .await?;
+        let epoch = transition_row(
+            &control_db,
+            &db,
+            Some(Expected {
+                mode: StoreMode::CuttingOver,
+                epoch: e,
+            }),
+            StoreMode::StoreMaster,
+            Some("node-a"),
+        )
+        .await?;
+        let gate = Arc::new(LeasedModeGate::new(control_db.clone(), "node-a"));
+        gate.renew_lease(&db, epoch).await?;
+
+        // Prepare a clean store-master working copy + .seq file in a fresh cache dir
+        // so no old PgMaster actor or stale WAL handles remain on the working copy.
+        let exported = setup.sql_service.export(&setup.space, &db_name).await?;
+        let store_cache = TempDir::new()?;
+        let main_path = store_cache
+            .path()
+            .join(setup.space.to_string())
+            .join(format!("{db_name}.db"));
+        std::fs::create_dir_all(main_path.parent().unwrap())?;
+        std::fs::write(&main_path, &exported)?;
+        init_working_copy(&main_path, 10)?;
+
+        let mut sql_opts = ConnectOptions::new("sqlite::memory:".to_string());
+        sql_opts.max_connections(1).sqlx_logging(false);
+        let sql_db = Database::connect(sql_opts).await?;
+        Migrator::up(&sql_db, None).await?;
+        let raw_repo: Arc<dyn DatabaseArtifactRepository> =
+            Arc::new(SeaOrmDatabaseArtifactRepository::new(sql_db));
+        let tracked_repo = Arc::new(SizeTrackingArtifactRepository::new(raw_repo, sizes.clone()));
+        let store_cache_path = store_cache.path().to_string_lossy().to_string();
+        setup.sql_service = SqlService::new(store_cache_path, u64::MAX, tracked_repo)
+            .with_sql_sizes(sizes)
+            .with_store_master_gate(gate.clone());
+
+        Ok((setup, conn, gate, store_cache))
+    }
+
+    #[tokio::test]
+    async fn store_master_write_updates_sql_sizes_and_hits_402_over_owner_budget() -> Result<()> {
+        use rocket::data::ByteUnit;
+        use rocket::http::{ContentType, Header, Status};
+        use rocket::local::asynchronous::Client;
+
+        let (setup, _conn, _gate, _store_cache) =
+            metered_store_master_http_setup("sm-quota-402").await?;
+        let tinycloud = setup.tinycloud.clone();
+        let space = setup.space.clone();
+        let sql_service = setup.sql_service.clone();
+
+        // First write within budget succeeds and populates TinyCloud::store_size via SqlSizes.
+        let write1 = sql_invocation_header(&setup, "tinycloud.sql/write", "urn:uuid:sm-q-1")?;
+        let write2 = sql_invocation_header(&setup, "tinycloud.sql/write", "urn:uuid:sm-q-2")?;
+        // Limit strictly smaller than what write1 writes (>4 KiB working copy + WAL) triggers 402.
+        let client = Client::tracked(metered_sql_rocket(setup, ByteUnit::Byte(4096))).await?;
+        let payload1 = serde_json::to_string(&SqlRequest::Execute {
+            schema: None,
+            sql: "INSERT INTO labels (label, val) VALUES ('sm-beta', 222)".into(),
+            params: vec![],
+        })?;
+        let r1 = client
+            .post("/invoke")
+            .header(Header::new("Authorization", write1))
+            .header(ContentType::JSON)
+            .body(payload1)
+            .dispatch()
+            .await;
+        assert_eq!(
+            r1.status(),
+            Status::Ok,
+            "{}",
+            r1.into_string().await.unwrap_or_default()
+        );
+
+        let tracked_usage = tinycloud
+            .store_size(&space)
+            .await
+            .map_err(|e| anyhow::anyhow!("{e}"))?
+            .expect("store-master write must populate TinyCloud::store_size");
+        assert!(
+            tracked_usage > 4096,
+            "tracked usage {tracked_usage} must exceed 4096B budget"
+        );
+
+        // Second write (growing) encounters 402 Payment Required and leaves rows untouched.
+        let payload2 = serde_json::to_string(&growing_insert())?;
+        let r2 = client
+            .post("/invoke")
+            .header(Header::new("Authorization", write2))
+            .header(ContentType::JSON)
+            .body(payload2)
+            .dispatch()
+            .await;
+        assert_eq!(
+            r2.status(),
+            Status::PaymentRequired,
+            "{}",
+            r2.into_string().await.unwrap_or_default()
+        );
+
+        let res1 = sql_service
+            .execute(
+                &space,
+                &SqlService::db_name_from_path(Some("main")),
+                SqlRequest::Query {
+                    sql: "SELECT count(*) FROM labels".into(),
+                    params: vec![],
+                    max_bytes: None,
+                    max_rows: None,
+                },
+                None,
+                "tinycloud.sql/admin".into(),
+            )
+            .await?;
+        let tinycloud_core::sql::SqlResponse::Query(query_res1) = res1.response else {
+            panic!("expected query response");
+        };
+        assert_eq!(query_res1.rows, vec![vec![SqlValue::Integer(2)]]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn store_master_mid_window_capability_revocation_denies_next_read_and_write() -> Result<()>
+    {
+        use rocket::data::ByteUnit;
+        use rocket::http::{ContentType, Header, Status};
+        use rocket::local::asynchronous::Client;
+        use tinycloud_core::models::revocation;
+        use tinycloud_core::sea_orm::ActiveModelTrait;
+        use tinycloud_core::sea_orm::ActiveValue::Set;
+
+        let (setup, conn, _gate, _store_cache) =
+            metered_store_master_http_setup("sm-revoke-mid").await?;
+        let space = setup.space.clone();
+        let sql_service = setup.sql_service.clone();
+        let parent_cid = setup.parent_cid;
+
+        let w_ok = sql_invocation_header(&setup, "tinycloud.sql/write", "urn:uuid:sm-rev-1")?;
+        let r_ok = sql_invocation_header(&setup, "tinycloud.sql/read", "urn:uuid:sm-rev-2")?;
+        let w_denied = sql_invocation_header(&setup, "tinycloud.sql/write", "urn:uuid:sm-rev-3")?;
+        let r_denied = sql_invocation_header(&setup, "tinycloud.sql/read", "urn:uuid:sm-rev-4")?;
+
+        let client = Client::tracked(metered_sql_rocket(setup, ByteUnit::Mebibyte(10))).await?;
+
+        let write_body = serde_json::to_string(&SqlRequest::Execute {
+            schema: None,
+            sql: "INSERT INTO labels (label, val) VALUES ('before-revoke', 1)".into(),
+            params: vec![],
+        })?;
+        let read_body = serde_json::to_string(&SqlRequest::Query {
+            sql: "SELECT count(*) FROM labels".into(),
+            params: vec![],
+            max_bytes: None,
+            max_rows: None,
+        })?;
+
+        let resp_w1 = client
+            .post("/invoke")
+            .header(Header::new("Authorization", w_ok))
+            .header(ContentType::JSON)
+            .body(write_body.clone())
+            .dispatch()
+            .await;
+        assert_eq!(resp_w1.status(), Status::Ok);
+
+        let resp_r1 = client
+            .post("/invoke")
+            .header(Header::new("Authorization", r_ok))
+            .header(ContentType::JSON)
+            .body(read_body.clone())
+            .dispatch()
+            .await;
+        assert_eq!(resp_r1.status(), Status::Ok);
+
+        // Revoke the delegating capability mid-window while the store-master lease
+        // is active and the local SQLite actor is warm.
+        revocation::ActiveModel {
+            id: Set(tinycloud_core::hash::hash(b"mid-window-revocation")),
+            revoker: Set(space.did().to_string()),
+            revoked: Set(parent_cid.into()),
+            serialization: Set(b"mid-window-revocation".to_vec()),
+            revoked_at: Set(None),
+        }
+        .insert(&conn)
+        .await?;
+
+        // Next write AND read MUST be denied immediately.
+        let resp_w2 = client
+            .post("/invoke")
+            .header(Header::new("Authorization", w_denied))
+            .header(ContentType::JSON)
+            .body(write_body)
+            .dispatch()
+            .await;
+        assert!(
+            resp_w2.status() == Status::Unauthorized || resp_w2.status() == Status::Forbidden,
+            "revoked write returned {}",
+            resp_w2.status()
+        );
+
+        let resp_r2 = client
+            .post("/invoke")
+            .header(Header::new("Authorization", r_denied))
+            .header(ContentType::JSON)
+            .body(read_body)
+            .dispatch()
+            .await;
+        assert!(
+            resp_r2.status() == Status::Unauthorized || resp_r2.status() == Status::Forbidden,
+            "revoked read returned {}",
+            resp_r2.status()
+        );
+
+        let res2 = sql_service
+            .execute(
+                &space,
+                &SqlService::db_name_from_path(Some("main")),
+                SqlRequest::Query {
+                    sql: "SELECT count(*) FROM labels".into(),
+                    params: vec![],
+                    max_bytes: None,
+                    max_rows: None,
+                },
+                None,
+                "tinycloud.sql/admin".into(),
+            )
+            .await?;
+        let tinycloud_core::sql::SqlResponse::Query(query_res2) = res2.response else {
+            panic!("expected query response");
+        };
+        assert_eq!(query_res2.rows, vec![vec![SqlValue::Integer(2)]]);
+        Ok(())
+    }
+
     #[tokio::test]
     async fn publication_rollback_release_works_over_quota_and_mutations_stay_withdrawn(
     ) -> Result<()> {
