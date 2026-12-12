@@ -1,20 +1,20 @@
 //! Canonical record and session identity encodings.
 
-use crate::dst::IDENTITY_PREFIX;
+use crate::dst::KEY_ID_ENC;
 use crate::encoding::{Decoder, Encoder};
 use crate::error::Error;
 use crate::ids::{KeyPath, KeyVersion, NetworkUrn, WriteNonce};
 
-const VERSION: u8 = 1;
+const VERSION: u8 = 2;
 const RECORD: u8 = 1;
 const SESSION: u8 = 2;
 
-/// An immutable identity with the exact version-one canonical bytes.
+/// An immutable identity with the exact version-two canonical bytes.
 ///
 /// Record mode includes a write nonce. Session mode deliberately omits it;
 /// enabling session mode and choosing nonce uniqueness are caller policies.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct IbeIdentity {
+pub struct KeyIdentity {
     network: NetworkUrn,
     path: KeyPath,
     version: KeyVersion,
@@ -22,7 +22,7 @@ pub struct IbeIdentity {
     bytes: Vec<u8>,
 }
 
-impl IbeIdentity {
+impl KeyIdentity {
     /// Encode a record identity without normalizing the network or path.
     pub fn record(
         network: &NetworkUrn,
@@ -49,7 +49,7 @@ impl IbeIdentity {
         nonce: Option<WriteNonce>,
     ) -> Self {
         let mut encoder = Encoder::new();
-        encoder.lp(IDENTITY_PREFIX);
+        encoder.lp(KEY_ID_ENC);
         encoder.u8(VERSION);
         encoder.u8(if nonce.is_some() { RECORD } else { SESSION });
         encoder.lp(network.as_bytes());
@@ -72,7 +72,7 @@ impl IbeIdentity {
     /// Nested field caps are checked before UTF-8 strings are allocated.
     pub fn decode(bytes: &[u8]) -> Result<Self, Error> {
         let mut decoder = Decoder::new(bytes)?;
-        if decoder.lp(IDENTITY_PREFIX.len())? != IDENTITY_PREFIX {
+        if decoder.lp(KEY_ID_ENC.len())? != KEY_ID_ENC {
             return Err(Error::InvalidEncoding);
         }
         if decoder.u8()? != VERSION {
@@ -137,8 +137,8 @@ mod tests {
     fn encoded(mode: u8, network: &[u8], path: &[u8]) -> Vec<u8> {
         let mut bytes = Vec::new();
         bytes.extend_from_slice(&26u32.to_be_bytes());
-        bytes.extend_from_slice(b"TC-THRESHOLD-V1-IBE-ID-ENC");
-        bytes.extend_from_slice(&[1, mode]);
+        bytes.extend_from_slice(b"TC-THRESHOLD-V2-KEY-ID-ENC");
+        bytes.extend_from_slice(&[2, mode]);
         bytes.extend_from_slice(&(network.len() as u32).to_be_bytes());
         bytes.extend_from_slice(network);
         bytes.extend_from_slice(&(path.len() as u32).to_be_bytes());
@@ -156,11 +156,11 @@ mod tests {
         path: &str,
         version: u64,
         nonce: [u8; 16],
-    ) -> IbeIdentity {
+    ) -> KeyIdentity {
         let network = NetworkUrn::new(network).unwrap();
         let path = KeyPath::new(path).unwrap();
         if record {
-            IbeIdentity::record(
+            KeyIdentity::record(
                 &network,
                 &path,
                 KeyVersion::new(version),
@@ -168,7 +168,7 @@ mod tests {
             )
             .unwrap()
         } else {
-            IbeIdentity::session(&network, &path, KeyVersion::new(version)).unwrap()
+            KeyIdentity::session(&network, &path, KeyVersion::new(version)).unwrap()
         }
     }
 
@@ -180,7 +180,7 @@ mod tests {
                 id.as_bytes(),
                 encoded(if record { 1 } else { 2 }, b"net", b"path")
             );
-            assert_eq!(IbeIdentity::decode(id.as_bytes()), Ok(id.clone()));
+            assert_eq!(KeyIdentity::decode(id.as_bytes()), Ok(id.clone()));
             assert_eq!(id.network().as_str(), "net");
             assert_eq!(id.key_path().as_str(), "path");
             assert_eq!(id.key_version(), KeyVersion::new(7));
@@ -194,12 +194,12 @@ mod tests {
     #[test]
     fn adversarial_field_splits_are_distinct_or_refused() {
         assert_eq!(KeyPath::new(""), Err(Error::InvalidLength));
-        assert!(IbeIdentity::decode(&encoded(2, b"a/b", b"")).is_err());
+        assert!(KeyIdentity::decode(&encoded(2, b"a/b", b"")).is_err());
         let a = identity(false, "a/b", "c", 7, [9; 16]);
         let b = identity(false, "a", "/bc", 7, [9; 16]);
         assert_ne!(a.as_bytes(), b.as_bytes());
         assert_eq!(
-            IbeIdentity::decode(&encoded(2, b"a", b"/b"))
+            KeyIdentity::decode(&encoded(2, b"a", b"/b"))
                 .unwrap()
                 .key_path()
                 .as_str(),
@@ -212,49 +212,49 @@ mod tests {
         let valid = identity(true, "net", "path", 7, [9; 16]);
         let bytes = valid.as_bytes();
         for cut in 0..bytes.len() {
-            assert!(IbeIdentity::decode(&bytes[..cut]).is_err());
+            assert!(KeyIdentity::decode(&bytes[..cut]).is_err());
         }
         let mut trailing = bytes.to_vec();
         trailing.push(0);
-        assert_eq!(IbeIdentity::decode(&trailing), Err(Error::InvalidEncoding));
-        let prefix_end = 4 + b"TC-THRESHOLD-V1-IBE-ID-ENC".len();
+        assert_eq!(KeyIdentity::decode(&trailing), Err(Error::InvalidEncoding));
+        let prefix_end = 4 + b"TC-THRESHOLD-V2-KEY-ID-ENC".len();
         for (offset, value) in [
             (4, b'X'),
-            (prefix_end, 2),
+            (prefix_end, 1),
             (prefix_end + 1, 0),
             (prefix_end + 1, 3),
         ] {
             let mut bad = bytes.to_vec();
             bad[offset] = value;
-            assert_eq!(IbeIdentity::decode(&bad), Err(Error::InvalidEncoding));
+            assert_eq!(KeyIdentity::decode(&bad), Err(Error::InvalidEncoding));
         }
         assert_eq!(
-            IbeIdentity::decode(&encoded(2, &[0xff], b"p")),
+            KeyIdentity::decode(&encoded(2, &[0xff], b"p")),
             Err(Error::InvalidEncoding)
         );
         assert_eq!(
-            IbeIdentity::decode(&encoded(2, b"n", &[0xff])),
+            KeyIdentity::decode(&encoded(2, b"n", &[0xff])),
             Err(Error::InvalidEncoding)
         );
         assert_eq!(
-            IbeIdentity::decode(&encoded(2, b"", b"p")),
+            KeyIdentity::decode(&encoded(2, b"", b"p")),
             Err(Error::InvalidLength)
         );
         assert_eq!(
-            IbeIdentity::decode(&encoded(2, b"n", b"")),
+            KeyIdentity::decode(&encoded(2, b"n", b"")),
             Err(Error::InvalidLength)
         );
         assert_eq!(
-            IbeIdentity::decode(&encoded(2, &vec![b'n'; 1025], b"p")),
+            KeyIdentity::decode(&encoded(2, &vec![b'n'; 1025], b"p")),
             Err(Error::LimitExceeded)
         );
         for offset in [0, prefix_end + 2, prefix_end + 2 + 4 + 3] {
             let mut bad = bytes.to_vec();
             bad[offset..offset + 4].copy_from_slice(&u32::MAX.to_be_bytes());
-            assert_eq!(IbeIdentity::decode(&bad), Err(Error::LimitExceeded));
+            assert_eq!(KeyIdentity::decode(&bad), Err(Error::LimitExceeded));
         }
         assert_eq!(
-            IbeIdentity::decode(&vec![0; 65537]),
+            KeyIdentity::decode(&vec![0; 65537]),
             Err(Error::LimitExceeded)
         );
     }
@@ -269,14 +269,14 @@ mod tests {
         ) {
             let a = identity(record, &n, &p, v, nonce);
             let b = identity(record2, &n2, &p2, v2, nonce2);
-            prop_assert_eq!(IbeIdentity::decode(a.as_bytes()), Ok(a.clone()));
+            prop_assert_eq!(KeyIdentity::decode(a.as_bytes()), Ok(a.clone()));
             prop_assert_eq!(a.as_bytes() == b.as_bytes(),
                 n == n2 && p == p2 && v == v2 && record == record2 && (!record || nonce == nonce2));
         }
 
         #[test]
         fn identity_random_bytes_reject_or_canonical(bytes in prop::collection::vec(any::<u8>(), 0..70000)) {
-            if let Ok(id) = IbeIdentity::decode(&bytes) {
+            if let Ok(id) = KeyIdentity::decode(&bytes) {
                 prop_assert_eq!(id.as_bytes(), bytes.as_slice());
                 prop_assert!((1..=1024).contains(&id.network().as_bytes().len()));
                 prop_assert!((1..=1024).contains(&id.key_path().as_bytes().len()));
@@ -296,9 +296,9 @@ mod tests {
                 1 => { bytes.remove(position); },
                 _ => bytes.insert(position, replacement),
             }
-            if let Ok(decoded) = IbeIdentity::decode(&bytes) {
+            if let Ok(decoded) = KeyIdentity::decode(&bytes) {
                 prop_assert_eq!(decoded.as_bytes(), bytes.as_slice());
-                prop_assert_eq!(IbeIdentity::decode(decoded.as_bytes()), Ok(decoded.clone()));
+                prop_assert_eq!(KeyIdentity::decode(decoded.as_bytes()), Ok(decoded.clone()));
             }
         }
     }
@@ -330,10 +330,10 @@ mod boundary_tests {
         let version = KeyVersion::new(u64::MAX);
         let nonce = WriteNonce::new([u8::MAX; 16]);
         for id in [
-            IbeIdentity::record(&network, &path, version, &nonce).unwrap(),
-            IbeIdentity::session(&network, &path, version).unwrap(),
+            KeyIdentity::record(&network, &path, version, &nonce).unwrap(),
+            KeyIdentity::session(&network, &path, version).unwrap(),
         ] {
-            assert_eq!(IbeIdentity::decode(id.as_bytes()), Ok(id));
+            assert_eq!(KeyIdentity::decode(id.as_bytes()), Ok(id));
         }
     }
 }

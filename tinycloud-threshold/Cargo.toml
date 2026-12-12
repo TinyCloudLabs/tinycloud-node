@@ -5,21 +5,23 @@ edition = "2021"
 rust-version = "1.97.1"
 license-file = "../LICENSE.md"
 publish = false
-description = "Context-bound threshold key derivation and identity-based key wrapping"
+description = "Threshold ML-DSA-65 quorum signatures and replicated-secret-shared key escrow with hybrid X-Wing HPKE"
 
 [dependencies]
-blst = "=0.3.16"
+ml-dsa = { version = "=0.1.2", default-features = false, features = ["alloc", "rand_core", "zeroize"] }
+hpke = { version = "=0.15.2", default-features = false, features = ["alloc", "x25519", "mlkem", "chacha", "hkdfsha2"] }
 sha2 = "0.10"
-zeroize = { version = "1.8", features = ["derive"] }
+shake = { version = "=0.1.0", features = ["zeroize"] }
 subtle = "2.6"
-rand_core = "0.6"
+zeroize = { version = "1.8", features = ["derive"] }
+rand_core = "0.10"
 thiserror = "2"
-hpke = { version = "=0.12.0", default-features = false, features = ["x25519"] }
 
 [dev-dependencies]
-ed25519-dalek = "=2.2.0"
+libcrux-ml-dsa = { version = "=0.0.13", default-features = false, features = ["std", "mldsa65"] }
+fips204 = { version = "=0.5.0", default-features = false, features = ["ml-dsa-65"] }
 proptest = "1.6"
-rand_chacha = "0.3"
+rand_chacha = "0.10"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 hex = "0.4"

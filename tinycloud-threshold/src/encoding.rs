@@ -2,13 +2,22 @@
 
 use crate::error::Error;
 
-const MESSAGE_CAP: usize = 65_536;
+/// Default cap for a decoded message.
+pub const MESSAGE_CAP: usize = 65_536;
+/// Cap for an encoded escrowed ciphertext.
+pub const ESCROW_CAP: usize = 131_072;
+/// Cap for one authenticated ceremony message.
+pub const CEREMONY_MESSAGE_CAP: usize = 262_144;
+/// Cap for one batched threshold-signing round payload.
+pub const SIGN_MESSAGE_CAP: usize = 524_288;
+/// Cap for a complete ceremony transcript.
+pub const TRANSCRIPT_CAP: usize = 16_777_216;
 
-/// An encoder for validated fields whose complete message fits the message cap.
+/// An encoder for validated fields whose complete message fits its decoder cap.
 ///
-/// Callers supply only construction-bounded fields: `lp` lengths are at most
-/// 64 KiB, and complete encoded messages are at most 64 KiB. Untrusted lengths
-/// enter through `Decoder`, not this encoder.
+/// Callers supply only construction-bounded fields: every `lp` length is at
+/// most [`TRANSCRIPT_CAP`], far below `u32::MAX`. Untrusted lengths enter
+/// through `Decoder`, not this encoder.
 #[derive(Default)]
 pub(crate) struct Encoder {
     bytes: Vec<u8>,
@@ -40,8 +49,8 @@ impl Encoder {
     }
 
     pub(crate) fn lp(&mut self, value: &[u8]) {
-        // Every field is construction-bounded to <= 64 KiB by the caller.
-        self.u32(value.len() as u32);
+        // Every field is construction-bounded to <= TRANSCRIPT_CAP by the caller.
+        self.u32(u32::try_from(value.len()).unwrap_or(u32::MAX));
         self.fixed(value);
     }
 
@@ -57,7 +66,11 @@ pub(crate) struct Decoder<'a> {
 
 impl<'a> Decoder<'a> {
     pub(crate) fn new(bytes: &'a [u8]) -> Result<Self, Error> {
-        if bytes.len() > MESSAGE_CAP {
+        Self::with_cap(bytes, MESSAGE_CAP)
+    }
+
+    pub(crate) fn with_cap(bytes: &'a [u8], cap: usize) -> Result<Self, Error> {
+        if bytes.len() > cap {
             return Err(Error::LimitExceeded);
         }
         Ok(Self { remaining: bytes })
@@ -145,6 +158,11 @@ mod tests {
             Err(Error::LimitExceeded)
         ));
         assert!(Decoder::new(&vec![0; 65536]).is_ok());
+        assert!(Decoder::with_cap(&vec![0; 65537], CEREMONY_MESSAGE_CAP).is_ok());
+        assert!(matches!(
+            Decoder::with_cap(&[0; 3], 2),
+            Err(Error::LimitExceeded)
+        ));
         assert_eq!(Decoder::new(&[]).unwrap().u8(), Err(Error::InvalidLength));
         assert_eq!(Decoder::new(&[0]).unwrap().u16(), Err(Error::InvalidLength));
         assert_eq!(
@@ -182,6 +200,14 @@ mod tests {
     }
 
     proptest! {
+        #[test]
+        fn random_capped_decoder_input_never_panics(bytes in prop::collection::vec(any::<u8>(), 0..64)) {
+            if let Ok(mut decoder) = Decoder::with_cap(&bytes, 32) {
+                let _ = decoder.lp(8);
+                let _ = decoder.finish();
+            }
+        }
+
         #[test]
         fn random_decoder_input_never_panics(bytes in prop::collection::vec(any::<u8>(), 0..70000)) {
             if let Ok(mut decoder) = Decoder::new(&bytes) {
