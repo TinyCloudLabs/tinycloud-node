@@ -933,7 +933,14 @@ impl StoreMasterGate for LeasedModeGate {
             }
         }
 
-        let Some(row) = read_mode(&self.conn, db).await? else {
+        let row = match read_mode(&self.conn, db).await {
+            Ok(row) => row,
+            // A fenced database stays fenced whatever the control database
+            // can tell us; only an unfenced one surfaces the read error.
+            Err(_) if fenced_epoch.is_some() => return Ok(ModeAccess::Fenced),
+            Err(error) => return Err(error),
+        };
+        let Some(row) = row else {
             return Ok(ModeAccess::PgMaster);
         };
         if fenced_epoch.is_some_and(|fe| fe >= row.epoch) {
@@ -1073,6 +1080,8 @@ struct PendingCommit {
     cid: String,
     wal_bytes: u64,
     main_bytes: u64,
+    /// Un-uploaded bytes this commit left behind, as [`LocalFiles::backlog_bytes_for`].
+    backlog_bytes: u64,
     at: Instant,
 }
 
@@ -1084,6 +1093,11 @@ struct Entry {
     pending_commits: VecDeque<PendingCommit>,
     oldest_unpublished_at: Option<Instant>,
     unpublished_bytes: u64,
+    /// Un-uploaded WAL bytes that local rotations folded into the main file
+    /// since the last publish that covers them.
+    rotated_unpublished_bytes: u64,
+    /// The counter value right after the most recent such rotation.
+    last_rotation_seq: Option<u64>,
 }
 
 /// Per-database memory of the local working copies: the checkpoint hash by
@@ -1187,6 +1201,50 @@ impl LocalFiles {
         }
     }
 
+    /// Un-uploaded bytes for the backlog bound (`design §5.4`): the WAL past
+    /// the last publish on the same checkpoint, or, on another checkpoint,
+    /// the WAL plus what local rotations folded in unpublished. Unlike
+    /// [`Self::ahead_bytes_for`], an already-published main file is never
+    /// counted, so a large healthy database is not held back by its size.
+    fn backlog_bytes_for(
+        published: Option<&Published>,
+        rotated_unpublished_bytes: u64,
+        cid: &str,
+        wal_bytes: u64,
+    ) -> u64 {
+        match published {
+            Some(p) if p.cid == cid => wal_bytes.saturating_sub(p.wal_end_bytes),
+            _ => rotated_unpublished_bytes.saturating_add(wal_bytes),
+        }
+    }
+
+    /// A local rotation folded the WAL into the main file and moved the
+    /// counter to `post_rotation_seq`. The part of that WAL not yet uploaded
+    /// stays in the backlog until a publish at or past the rotation lands.
+    pub fn record_local_rotation(
+        &self,
+        key: &DbKey,
+        pre_rotation_cid: Option<&str>,
+        pre_rotation_wal_bytes: u64,
+        post_rotation_seq: u64,
+        now: Instant,
+    ) {
+        self.with(key, |e| {
+            let unuploaded = match (&e.published, pre_rotation_cid) {
+                (Some(p), Some(cid)) if p.cid == cid => {
+                    pre_rotation_wal_bytes.saturating_sub(p.wal_end_bytes)
+                }
+                _ => pre_rotation_wal_bytes,
+            };
+            e.rotated_unpublished_bytes = e.rotated_unpublished_bytes.saturating_add(unuploaded);
+            e.last_rotation_seq = Some(post_rotation_seq);
+            e.unpublished_bytes = e.rotated_unpublished_bytes;
+            if e.unpublished_bytes > 0 {
+                e.oldest_unpublished_at.get_or_insert(now);
+            }
+        });
+    }
+
     /// A publish landed: its snapshot hash and the WAL bytes it carried.
     /// Databases this registry has never read are ignored, so a Postgres
     /// database's publish leaves no entry behind.
@@ -1214,6 +1272,12 @@ impl LocalFiles {
                     .map(|c| c.wal_bytes)
             })
             .unwrap_or(0);
+        // Only a publish at or past the rotation carries the folded bytes; an
+        // earlier one landing late (same pre-rotation checkpoint) does not.
+        if entry.last_rotation_seq.is_none_or(|rot| seq >= rot) {
+            entry.rotated_unpublished_bytes = 0;
+            entry.last_rotation_seq = None;
+        }
         entry.published = Some(Published {
             cid: cid.to_owned(),
             wal_end_bytes,
@@ -1222,11 +1286,11 @@ impl LocalFiles {
             entry.pending_commits.pop_front();
         }
         if let Some(last) = entry.pending_commits.back() {
-            entry.unpublished_bytes = Self::ahead_bytes_for(
+            entry.unpublished_bytes = Self::backlog_bytes_for(
                 entry.published.as_ref(),
+                entry.rotated_unpublished_bytes,
                 &last.cid,
                 last.wal_bytes,
-                last.main_bytes,
             );
             entry.oldest_unpublished_at = entry.pending_commits.front().map(|c| c.at);
         } else {
@@ -1237,7 +1301,9 @@ impl LocalFiles {
                 .map(|m| m.wal_end_bytes)
                 .max()
                 .unwrap_or(wal_end_bytes);
-            let remaining = latest_mark_wal_end.saturating_sub(wal_end_bytes);
+            let remaining = latest_mark_wal_end
+                .saturating_sub(wal_end_bytes)
+                .saturating_add(entry.rotated_unpublished_bytes);
             entry.unpublished_bytes = remaining;
             if remaining == 0 {
                 entry.oldest_unpublished_at = None;
@@ -1246,8 +1312,10 @@ impl LocalFiles {
     }
 
     /// Record a committed local write `(seq, cid, wal_bytes, main_bytes)` at `now`,
-    /// returning the current `ahead_bytes` and advancing the unpublished queue
-    /// cleanly when partial publishes land (`design §5.4`).
+    /// returning the current `ahead_bytes` (the uploader's wake-up figure)
+    /// and advancing the unpublished queue by the backlog figure
+    /// ([`Self::backlog_bytes_for`]) cleanly when partial publishes land
+    /// (`design §5.4`).
     pub fn record_local_commit(
         &self,
         key: &DbKey,
@@ -1259,25 +1327,34 @@ impl LocalFiles {
     ) -> u64 {
         self.with(key, |e| {
             let ahead = Self::ahead_bytes_for(e.published.as_ref(), cid, wal_bytes, main_bytes);
-            if ahead > 0 {
+            let backlog = Self::backlog_bytes_for(
+                e.published.as_ref(),
+                e.rotated_unpublished_bytes,
+                cid,
+                wal_bytes,
+            );
+            if backlog > 0 {
                 if let Some(last) = e.pending_commits.back_mut().filter(|c| c.seq == seq) {
                     last.cid = cid.to_owned();
                     last.wal_bytes = wal_bytes;
                     last.main_bytes = main_bytes;
+                    last.backlog_bytes = backlog;
                 } else {
                     e.pending_commits.push_back(PendingCommit {
                         seq,
                         cid: cid.to_owned(),
                         wal_bytes,
                         main_bytes,
+                        backlog_bytes: backlog,
                         at: now,
                     });
                 }
+                e.oldest_unpublished_at = e.pending_commits.front().map(|c| c.at);
             } else {
                 e.pending_commits.clear();
+                e.oldest_unpublished_at = None;
             }
-            e.unpublished_bytes = ahead;
-            e.oldest_unpublished_at = e.pending_commits.front().map(|c| c.at);
+            e.unpublished_bytes = backlog;
             ahead
         })
     }

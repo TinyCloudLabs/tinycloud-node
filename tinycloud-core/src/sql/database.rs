@@ -940,15 +940,15 @@ fn handle_message_without_growth_ctx(
     if result.is_err() && conn.is_autocommit() {
         return result;
     }
-    // Store-master: check monotonic lease and count the write before it commits (TC-1491 P4.2a/c).
+    // Check the write lease (a cutover or copy-back fences every write) and,
+    // on store-master, count the write before it commits (TC-1491 P4.2a/c).
     let writing = WriteProbe::of(conn).writing();
     let result = match result {
-        Ok(ok) if authority.store_master() && writing => {
-            if !authority.store_master_lease_valid(std::time::Instant::now()) {
-                Err(SqlError::Unavailable)
-            } else {
-                count_store_master_write(ctx.file).map(|()| ok)
-            }
+        Ok(_) if writing && !authority.store_master_lease_valid(std::time::Instant::now()) => {
+            Err(SqlError::Unavailable)
+        }
+        Ok(ok) if writing && authority.store_master() => {
+            count_store_master_write(ctx.file).map(|()| ok)
         }
         other => other,
     };
@@ -1461,13 +1461,15 @@ fn run_transaction(
     let writing = WriteProbe::of(conn).writing();
     let result = result.and_then(|ok| {
         if writing {
+            // The write lease first: a cutover or copy-back fences every
+            // write, and an expired store-master lease refuses it.
+            if !authority.store_master_lease_valid(std::time::Instant::now()) {
+                return Err(SqlError::Unavailable);
+            }
             // Store-master: bump and fsync the counter before the commit
             // (bump-before-write), so a crash leaves a gap, never a reused
             // revision (TC-1491 P4.2a).
             if authority.store_master() {
-                if !authority.store_master_lease_valid(std::time::Instant::now()) {
-                    return Err(SqlError::Unavailable);
-                }
                 count_store_master_write(ctx.file)?;
             }
             precommit_gate(conn, ctx, base).map(|pending| (ok, Some(pending)))

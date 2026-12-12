@@ -10,7 +10,7 @@ pub mod storage;
 pub mod store;
 pub mod types;
 
-pub use authority::{DdlPolicy, SqlAuthority};
+pub use authority::{DdlPolicy, SqlAuthority, StoreMasterWriteLease};
 pub use caveats::SqlCaveats;
 pub use service::{
     SqlExportFile, SqlExportStream, SqlService, SqlWaitBounds,

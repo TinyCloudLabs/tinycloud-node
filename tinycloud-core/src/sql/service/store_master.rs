@@ -30,7 +30,10 @@ use crate::sql::store::local::{
 };
 use crate::sql::store::shadow::LocalNotice;
 use crate::sql::types::{SqlBusyStage, SqlError, SqlExecutionResult, SqlRequest};
-use crate::sql::{authority::SqlAuthority, caveats::SqlCaveats};
+use crate::sql::{
+    authority::{SqlAuthority, StoreMasterWriteLease},
+    caveats::SqlCaveats,
+};
 
 impl SqlService {
     /// Tell the service which databases are store-master (TC-1491 P4.2a).
@@ -47,8 +50,9 @@ impl SqlService {
     }
 
     /// Full mode access decision (`PgMaster`, `CuttingOver`, `CopyingBack`,
-    /// `StoreMaster` with lease deadline, or `Fenced`). Falls back to a live
-    /// actor only when the mode row cannot be read (`Err`).
+    /// `StoreMaster` with lease deadline, or `Fenced`). When the mode row
+    /// cannot be read (`Err`), a lease-enforcing gate refuses the request; a
+    /// gate without leases keeps serving the live actor.
     pub(super) async fn mode_access(
         &self,
         space: &SpaceId,
@@ -74,15 +78,18 @@ impl SqlService {
             Err(error) => {
                 let key = (space_text, db_name.to_string());
                 match self.databases.get(&key).map(|h| h.is_store_master()) {
+                    Some(true) if gate.enforces_leases() => {
+                        tracing::warn!(%error, "sql store mode unreadable; refusing the request");
+                        Err(SqlError::Unavailable)
+                    }
                     Some(true) => {
-                        let lease_valid_for_write = !gate.enforces_leases();
                         tracing::info!(
                             %error,
                             "sql store mode unreadable; serving the live store-master actor"
                         );
                         Ok(ModeAccess::StoreMaster {
                             epoch: 0,
-                            lease_valid_for_write,
+                            lease_valid_for_write: true,
                             lease_deadline: None,
                         })
                     }
@@ -290,16 +297,18 @@ impl SqlService {
         caveats: Option<SqlCaveats>,
         authority: SqlAuthority,
         growth: GrowthPolicy,
-        lease_valid_for_write: bool,
-        lease_deadline: Option<Instant>,
+        write_lease: StoreMasterWriteLease,
     ) -> Result<SqlExecutionResult, SqlError> {
         self.check_store_master_purge_fence(space).await?;
         let key = (space.to_string(), db_name.to_string());
         if self.suspect_working_copies.contains_key(&key) {
             return Err(SqlError::Unavailable);
         }
-        if request.is_write(caveats.as_ref()) {
-            if !lease_valid_for_write {
+        if request.may_mutate(caveats.as_ref()) {
+            if !matches!(
+                write_lease,
+                StoreMasterWriteLease::ValidUntil(_) | StoreMasterWriteLease::Unconstrained
+            ) {
                 return Err(SqlError::Unavailable);
             }
             if let Some((max_age, max_bytes)) = self.store_backlog_bounds {
@@ -317,7 +326,8 @@ impl SqlService {
             self.durability.budget.clone(),
             format!("{}/{}", key.0, key.1),
         );
-        let authority = authority.with_store_master_lease_deadline(lease_deadline);
+        let authority = authority.with_store_master_write_lease(write_lease);
+        let sets_pragma = request.has_mutating_pragma();
         let mut handle = self.local_handle(space, db_name).await?;
         begin_write()?;
         let outcome = match handle
@@ -372,7 +382,9 @@ impl SqlService {
                 .await;
         }
         let result = outcome?;
-        if !result.write_targets.is_empty() {
+        // A PRAGMA that sets a header value reports no write targets yet
+        // moves the counter and the file like any other commit.
+        if !result.write_targets.is_empty() || sets_pragma {
             self.after_local_commit(space, db_name, &handle, true).await;
         }
         Ok(result)
@@ -402,11 +414,22 @@ impl SqlService {
         // to the write refusal.
         if backstop && state.wal_bytes >= WAL_BACKSTOP_BYTES {
             let key = (space.to_string(), db_name.to_string());
+            let pre_rotation_cid = self.current_cid(&key, space, db_name).await;
+            let pre_rotation_wal_bytes = state.wal_bytes;
             match handle.rotate().await {
                 Ok(()) => {
                     self.local.invalidate(&key);
                     match handle.local_state().await {
-                        Ok(after) => state = after,
+                        Ok(after) => {
+                            self.local.record_local_rotation(
+                                &key,
+                                pre_rotation_cid.as_deref(),
+                                pre_rotation_wal_bytes,
+                                after.seq,
+                                Instant::now(),
+                            );
+                            state = after;
+                        }
                         Err(error) => {
                             tracing::info!(%error, "store-master backstop: local state unreadable");
                             return;
@@ -419,17 +442,9 @@ impl SqlService {
             }
         }
         let key = (space.to_string(), db_name.to_string());
-        let (main, _) = self.local_paths(space, db_name);
-        let files = self.local.clone();
-        let hash_key = key.clone();
-        let cid = match tokio::task::spawn_blocking(move || files.checkpoint_cid(&hash_key, &main))
-            .await
-        {
-            Ok(Ok(cid)) => cid,
-            _ => {
-                tracing::info!("store-master commit: checkpoint hash unreadable");
-                return;
-            }
+        let Some(cid) = self.current_cid(&key, space, db_name).await else {
+            tracing::info!("store-master commit: checkpoint hash unreadable");
+            return;
         };
         let Ok(seq) = i64::try_from(state.seq) else {
             return;
@@ -459,6 +474,23 @@ impl SqlService {
             cid,
             ahead_bytes,
         });
+    }
+
+    /// The checkpoint hash of the working copy's main file, `None` when it
+    /// cannot be read.
+    async fn current_cid(
+        &self,
+        key: &(String, String),
+        space: &SpaceId,
+        db_name: &str,
+    ) -> Option<String> {
+        let (main, _) = self.local_paths(space, db_name);
+        let files = self.local.clone();
+        let hash_key = key.clone();
+        match tokio::task::spawn_blocking(move || files.checkpoint_cid(&hash_key, &main)).await {
+            Ok(Ok(cid)) => Some(cid),
+            _ => None,
+        }
     }
 }
 

@@ -66,6 +66,25 @@ impl SqlRequest {
             SqlRequest::Export => false,
         }
     }
+
+    /// Whether any statement of this request sets a PRAGMA value
+    /// ([`is_mutating_pragma_sql`](super::parser::is_mutating_pragma_sql)).
+    /// Such a statement writes the database header although
+    /// [`Self::is_write`] classifies PRAGMAs as reads.
+    pub fn has_mutating_pragma(&self) -> bool {
+        let mutating = super::parser::is_mutating_pragma_sql;
+        match self {
+            SqlRequest::Query { sql, .. } | SqlRequest::Execute { sql, .. } => mutating(sql),
+            SqlRequest::Batch { statements } => statements.iter().any(|s| mutating(&s.sql)),
+            SqlRequest::ExecuteStatement { .. } | SqlRequest::Export => false,
+        }
+    }
+
+    /// Whether this request may change the database: a write-class request
+    /// or one that sets a PRAGMA value.
+    pub fn may_mutate(&self, caveats: Option<&super::SqlCaveats>) -> bool {
+        self.is_write(caveats) || self.has_mutating_pragma()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

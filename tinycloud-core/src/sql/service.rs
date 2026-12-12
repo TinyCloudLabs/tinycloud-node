@@ -25,7 +25,7 @@ use crate::failure_diagnostic::{
 use crate::{request_cancel, request_telemetry};
 
 use super::{
-    authority::{DdlPolicy, SqlAuthority},
+    authority::{DdlPolicy, SqlAuthority, StoreMasterWriteLease},
     caveats::SqlCaveats,
     database::{spawn_actor_with_policy, DatabaseHandle, GrowthPolicy},
     durability::{DurabilityPolicy, ReservationGuard, ReservationRefused},
@@ -771,6 +771,14 @@ impl SqlService {
             .await
     }
 
+    /// Whether the configured store-master gate enforces write leases; a
+    /// lease-enforcing gate never grants a write without a deadline.
+    fn store_gate_enforces_leases(&self) -> bool {
+        self.store_gate
+            .as_ref()
+            .is_some_and(|gate| gate.enforces_leases())
+    }
+
     async fn execute_locked_inner(
         &self,
         space: &SpaceId,
@@ -781,28 +789,36 @@ impl SqlService {
         growth: GrowthPolicy,
     ) -> Result<SqlExecutionResult, SqlError> {
         let key = (space.to_string(), db_name.to_string());
+        let mut authority = authority;
         let store_master_lease = match self.mode_access(space, db_name).await? {
             crate::sql::store::local::ModeAccess::PgMaster => None,
             crate::sql::store::local::ModeAccess::CuttingOver => {
-                if request.is_write(caveats.as_ref()) {
+                if request.may_mutate(caveats.as_ref()) {
                     return Err(SqlError::Unavailable);
                 }
+                authority = authority.with_store_master_write_lease(StoreMasterWriteLease::Denied);
                 None
             }
             crate::sql::store::local::ModeAccess::CopyingBack => {
-                if request.is_write(caveats.as_ref()) {
+                if request.may_mutate(caveats.as_ref()) {
                     return Err(SqlError::Unavailable);
                 }
-                Some((false, None))
+                Some(StoreMasterWriteLease::Denied)
             }
             crate::sql::store::local::ModeAccess::Fenced => return Err(SqlError::Unavailable),
             crate::sql::store::local::ModeAccess::StoreMaster {
                 lease_valid_for_write,
                 lease_deadline,
                 ..
-            } => Some((lease_valid_for_write, lease_deadline)),
+            } => Some(match (lease_valid_for_write, lease_deadline) {
+                (true, Some(deadline)) => StoreMasterWriteLease::ValidUntil(deadline),
+                (true, None) if !self.store_gate_enforces_leases() => {
+                    StoreMasterWriteLease::Unconstrained
+                }
+                _ => StoreMasterWriteLease::Denied,
+            }),
         };
-        if let Some((lease_valid_for_write, lease_deadline)) = store_master_lease {
+        if let Some(write_lease) = store_master_lease {
             return Box::pin(self.execute_store_master(
                 space,
                 db_name,
@@ -810,8 +826,7 @@ impl SqlService {
                 caveats,
                 authority,
                 growth,
-                lease_valid_for_write,
-                lease_deadline,
+                write_lease,
             ))
             .await;
         }

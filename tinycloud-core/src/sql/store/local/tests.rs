@@ -977,3 +977,102 @@ async fn lease_heartbeat_renews_across_multiple_ttls_and_fences_on_stale_or_expi
     );
     assert!(gate2.mode_access(&db2).await.is_err());
 }
+
+#[test]
+fn the_backlog_counts_unuploaded_wal_and_never_the_main_file() {
+    const MIB: u64 = 1024 * 1024;
+    let files = LocalFiles::default();
+    let key: DbKey = ("space-a".into(), "main".into());
+    let t0 = Instant::now();
+    let cap = 16 * MIB;
+    let exceeded =
+        |files: &LocalFiles, max_bytes| files.backlog_exceeded(&key, t0, Duration::ZERO, max_bytes);
+
+    // Nothing published since a restart: the uploader is told the whole
+    // file, the backlog is only the WAL.
+    assert_eq!(
+        files.record_local_commit(&key, 11, "c1", 100, 20 * MIB, t0),
+        20 * MIB + 100
+    );
+    assert!(!exceeded(&files, cap));
+    files.record_local_commit(&key, 12, "c1", 200, 20 * MIB, t0);
+    assert!(!exceeded(&files, cap));
+    assert!(exceeded(&files, 200));
+
+    // A small rotation folds the 200 un-uploaded WAL bytes in.
+    files.record_local_rotation(&key, Some("c1"), 200, 13, t0);
+    assert!(exceeded(&files, 200));
+    files.record_local_commit(&key, 14, "c2", 50, 20 * MIB, t0);
+    assert!(!exceeded(&files, cap));
+    assert!(exceeded(&files, 250));
+    assert!(!exceeded(&files, 251));
+
+    // A publish past the rotation clears it all.
+    files.set_published(&key, "c2", 14);
+    assert!(!exceeded(&files, 1));
+    assert!(!files.backlog_exceeded(
+        &key,
+        t0 + Duration::from_secs(999),
+        Duration::from_secs(1),
+        0
+    ));
+}
+
+#[test]
+fn rotated_bytes_stay_in_the_backlog_until_a_publish_at_or_past_the_rotation() {
+    const MIB: u64 = 1024 * 1024;
+    let files = LocalFiles::default();
+    let key: DbKey = ("space-a".into(), "main".into());
+    let t0 = Instant::now();
+    let cap = 16 * MIB;
+    let exceeded = |files: &LocalFiles| files.backlog_exceeded(&key, t0, Duration::ZERO, cap);
+
+    files.record_local_commit(&key, 1, "c1", 4 * MIB, MIB, t0);
+    files.set_published(&key, "c1", 1);
+    files.record_local_commit(&key, 2, "c1", 14 * MIB, MIB, t0);
+    // Only what is past the published WAL end is folded in: 10 MiB.
+    files.record_local_rotation(&key, Some("c1"), 14 * MIB, 3, t0);
+    files.record_local_commit(&key, 4, "c2", 5 * MIB, 15 * MIB, t0);
+    assert!(!exceeded(&files), "10 + 5 MiB is under the cap");
+    files.record_local_commit(&key, 5, "c2", 7 * MIB, 15 * MIB, t0);
+    assert!(exceeded(&files), "10 + 7 MiB reaches the cap");
+
+    // A late publish from before the rotation does not clear it.
+    files.set_published(&key, "c1", 2);
+    assert!(exceeded(&files));
+
+    // The publish of the rotated checkpoint (at the rotation's seq) does.
+    files.set_published(&key, "c2", 4);
+    assert!(!exceeded(&files));
+    assert!(files.backlog_exceeded(&key, t0, Duration::ZERO, 2 * MIB));
+    files.set_published(&key, "c2", 5);
+    assert!(!files.backlog_exceeded(&key, t0, Duration::ZERO, 1));
+}
+
+#[tokio::test]
+async fn leased_mode_gate_stays_fenced_when_the_control_database_cannot_be_read() {
+    use crate::migrations::Migrator;
+    use sea_orm::{ConnectOptions, ConnectionTrait, Database};
+    use sea_orm_migration::MigratorTrait;
+
+    let mut options = ConnectOptions::new("sqlite::memory:".to_string());
+    options.max_connections(1).sqlx_logging(false);
+    let conn = Database::connect(options).await.unwrap();
+    Migrator::up(&conn, None).await.unwrap();
+    let gate = LeasedModeGate::new(conn.clone(), "node-a");
+    let fenced = DbRef {
+        space: "tinycloud:key:z1:fenced",
+        db_id: "main",
+    };
+    let other = DbRef {
+        space: "tinycloud:key:z1:fenced",
+        db_id: "other",
+    };
+    gate.fence_epoch(&fenced, 3);
+    conn.execute_unprepared("DROP TABLE sql_store_mode")
+        .await
+        .unwrap();
+
+    assert_eq!(gate.mode_access(&fenced).await.unwrap(), ModeAccess::Fenced);
+    assert!(gate.mode_access(&other).await.is_err());
+}
