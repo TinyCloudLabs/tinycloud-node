@@ -914,9 +914,14 @@ fn caveats_contain_child(parent: &Caveats, child: &Caveats) -> Result<(), String
         (Some(p), Some(c)) => sql_caveat::contains(&p, &c).map_err(|e| e.as_str().to_string()),
         (Some(_), None) => Err("containment-caveat-required".to_string()),
         (None, _) => {
+            // A native selector on a chain row contains a narrower selector
+            // below it, as on the delegation path: a team-space session
+            // narrowed to `<prefix>/<writer>` is covered by its roots'
+            // `<prefix>` grant.
             if parent.0 == child.0
-                || (parent.0.is_empty() && child.0.is_empty())
                 || parent.0.is_empty()
+                || crate::policy_capability::selector_caveats_contain(&parent.0, &child.0)
+                    == Some(true)
             {
                 Ok(())
             } else {
@@ -2159,6 +2164,43 @@ mod tests {
         let child_with_constraints = make_sql_constrained_caveat("get", "SELECT 1");
         caveats_contain_child(&parent, &child_with_constraints)
             .expect("narrowing on an unconstrained parent must be allowed");
+    }
+
+    #[test]
+    fn invocation_selector_below_a_chain_prefix_is_contained() {
+        fn selector(kind: &str, value: &str) -> Caveats {
+            Caveats(BTreeMap::from([(
+                "0".to_string(),
+                serde_json::json!({
+                    "type": "xyz.tinycloud.resource/selector",
+                    "kind": kind,
+                    "value": value,
+                }),
+            )]))
+        }
+        let root = "tinycloud:pkh:eip155:1:0xabc:team/kv/shared";
+        let writer = format!("{root}/0x5b6a1F190D07AF8A27CF768F357CD5E4dF76C097");
+        caveats_contain_child(&selector("prefix", root), &selector("prefix", &writer))
+            .expect("a writer folder is below the root prefix");
+        caveats_contain_child(&selector("prefix", root), &selector("exact", &writer))
+            .expect("an exact key is below the root prefix");
+        caveats_contain_child(
+            &selector("prefix", &writer),
+            &selector(
+                "prefix",
+                &format!("{root}/0x0000000000000000000000000000000000000001"),
+            ),
+        )
+        .expect_err("another writer's folder is not below this writer's prefix");
+        caveats_contain_child(
+            &selector("prefix", root),
+            &selector("prefix", &format!("{root}-sibling")),
+        )
+        .expect_err("a sibling sharing the text prefix is not contained");
+        caveats_contain_child(&selector("exact", root), &selector("prefix", root))
+            .expect_err("an exact grant does not contain a prefix");
+        caveats_contain_child(&selector("prefix", root), &Caveats::default())
+            .expect_err("dropping the chain selector is refused");
     }
 
     async fn caveat_chain_db(

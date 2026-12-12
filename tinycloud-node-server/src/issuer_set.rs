@@ -23,6 +23,35 @@ const LEGACY_PROFILES: &[&str] = &[
     "tinycloud.email-domain-proof/v1",
 ];
 
+/// The paid org-membership row (org-membership-profile spec, section 2).
+pub const ORG_MEMBERSHIP_PROFILE: &str = "tinycloud.org-membership/v1";
+/// The free org-membership row. A policy names the paid row; the free row is
+/// admitted through the request's `admittedRows`, never named by a policy.
+pub const ORG_MEMBERSHIP_FREE_PROFILE: &str = "tinycloud.org-membership-free/v1";
+/// The credential type both org-membership rows carry.
+pub const ORG_MEMBERSHIP_VCT: &str = "opencredentials.org-membership/v1";
+
+/// An org-membership row profile.
+pub fn is_org_membership_profile(profile: &str) -> bool {
+    matches!(
+        profile,
+        ORG_MEMBERSHIP_PROFILE | ORG_MEMBERSHIP_FREE_PROFILE
+    )
+}
+
+/// The issuers permitted for the org-membership rows:
+/// `did:web:o<26 base32 characters>.orgs.credentials.org`, one per org.
+pub fn is_org_issuer_did(did: &str) -> bool {
+    did.strip_prefix("did:web:o")
+        .and_then(|rest| rest.strip_suffix(".orgs.credentials.org"))
+        .is_some_and(|id| {
+            id.len() == 26
+                && id
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || (b'2'..=b'7').contains(&b))
+        })
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum IssuerSetError {
     #[error("issuer set entry {index}: alg must be EdDSA")]
@@ -53,6 +82,8 @@ pub enum IssuerSetError {
         "issuer set entry {index}: notBefore is after notAfter, or retiredAt is before notBefore"
     )]
     EmptyWindow { index: usize },
+    #[error("issuer set entry {index}: issuerDid is not a permitted issuer for the listed profiles or credential types")]
+    IssuerNotPermitted { index: usize },
     #[error("issuer overlap requires an enabled legacy issuer")]
     OverlapMissingLegacy,
     #[error("issuer overlap end time has already passed")]
@@ -271,6 +302,20 @@ impl IssuerSet {
         }
         self.entries.get(&(did.to_owned(), kid.to_owned()))
     }
+
+    /// Whether any pinned key of `did` may vouch for `profile`.
+    pub fn lists_profile(&self, did: &str, profile: &str) -> bool {
+        self.entries_for(did)
+            .any(|entry| entry.profiles.iter().any(|p| p == profile))
+    }
+
+    /// Iterates every pinned entry for `did` when its DID method is on the allow-list.
+    pub fn entries_for<'a>(&'a self, did: &'a str) -> impl Iterator<Item = &'a IssuerSetEntry> {
+        let allowed = did_method_allowed(did);
+        self.entries
+            .values()
+            .filter(move |entry| allowed && entry.issuer_did == did)
+    }
 }
 
 fn parse_entry(
@@ -297,6 +342,20 @@ fn parse_entry(
     let non_empty = |values: &[String]| !values.is_empty() && values.iter().all(|v| !v.is_empty());
     if !non_empty(&config.vcts) || !non_empty(&config.profiles) {
         return Err(IssuerSetError::Admission { index });
+    }
+    // Org-membership rows come only from an org issuer, and an org issuer
+    // vouches only for those rows (org-membership-profile spec, section 2).
+    let org_issuer = is_org_issuer_did(&config.issuer_did);
+    if config
+        .profiles
+        .iter()
+        .any(|profile| is_org_membership_profile(profile) != org_issuer)
+        || config
+            .vcts
+            .iter()
+            .any(|vct| (vct == ORG_MEMBERSHIP_VCT) != org_issuer)
+    {
+        return Err(IssuerSetError::IssuerNotPermitted { index });
     }
     let not_before = parse_utc(&config.not_before).ok_or(IssuerSetError::Time {
         index,
@@ -862,5 +921,68 @@ mod tests {
         let mut disabled = key;
         disabled.enabled = false;
         assert!(IssuerSet::from_legacy(&disabled).is_empty());
+    }
+
+    const ORG: &str = "did:web:oabcdefghijklmnopqrstuvwxyz.orgs.credentials.org";
+
+    fn org_entry(did: &str, seed: u8, profiles: &[&str]) -> CredentialIssuerConfig {
+        let mut config = entry(did, "org-1", seed);
+        config.vcts = vec![ORG_MEMBERSHIP_VCT.into()];
+        config.profiles = profiles.iter().map(|p| (*p).to_owned()).collect();
+        config
+    }
+
+    #[test]
+    fn org_issuer_pattern_is_exact() {
+        assert!(is_org_issuer_did(ORG));
+        assert!(is_org_issuer_did(
+            "did:web:o234567abcdefghijklmnopqrst.orgs.credentials.org"
+        ));
+        for bad in [
+            "did:web:oabcdefghijklmnopqrstuvwxy.orgs.credentials.org",
+            "did:web:oabcdefghijklmnopqrstuvwxyza.orgs.credentials.org",
+            "did:web:oABCDEFGHIJKLMNOPQRSTUVWXYZ.orgs.credentials.org",
+            "did:web:oabcdefghijklmnopqrstuvwx18.orgs.credentials.org",
+            "did:web:xabcdefghijklmnopqrstuvwxyz.orgs.credentials.org",
+            "did:web:oabcdefghijklmnopqrstuvwxyz.orgs.credentials.org.evil",
+            "did:web:issuer.credentials.org",
+        ] {
+            assert!(!is_org_issuer_did(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn org_rows_load_only_under_an_org_issuer() {
+        let set = IssuerSet::load(&[
+            entry(DID, "k", 1),
+            org_entry(
+                ORG,
+                2,
+                &[ORG_MEMBERSHIP_PROFILE, ORG_MEMBERSHIP_FREE_PROFILE],
+            ),
+        ])
+        .unwrap();
+        assert!(set.lists_profile(ORG, ORG_MEMBERSHIP_PROFILE));
+        assert!(set.lists_profile(ORG, ORG_MEMBERSHIP_FREE_PROFILE));
+        assert!(!set.lists_profile(ORG, "tinycloud.email-held/v1"));
+        assert!(!set.lists_profile(DID, ORG_MEMBERSHIP_PROFILE));
+        // An org row under the email issuer is refused.
+        assert_eq!(
+            IssuerSet::load(&[org_entry(DID, 3, &[ORG_MEMBERSHIP_PROFILE])]).unwrap_err(),
+            IssuerSetError::IssuerNotPermitted { index: 0 }
+        );
+        // An org issuer may not vouch for email rows or types.
+        let mut mixed = org_entry(ORG, 4, &[ORG_MEMBERSHIP_PROFILE]);
+        mixed.profiles.push("tinycloud.email-held/v1".into());
+        assert_eq!(
+            IssuerSet::load(&[mixed]).unwrap_err(),
+            IssuerSetError::IssuerNotPermitted { index: 0 }
+        );
+        let mut wrong_vct = org_entry(ORG, 5, &[ORG_MEMBERSHIP_PROFILE]);
+        wrong_vct.vcts = vec!["opencredentials.email/v1".into()];
+        assert_eq!(
+            IssuerSet::load(&[wrong_vct]).unwrap_err(),
+            IssuerSetError::IssuerNotPermitted { index: 0 }
+        );
     }
 }

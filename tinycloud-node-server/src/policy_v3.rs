@@ -6,7 +6,10 @@
 //! challenge/claim replay boundary, and the first-admission gate.
 
 use crate::delivery_limiter::FetchLimiter;
-use crate::issuer_set::{IssuerSet, IssuerWindowError};
+use crate::issuer_set::{
+    is_org_issuer_did, IssuerSet, IssuerWindowError, ORG_MEMBERSHIP_FREE_PROFILE,
+    ORG_MEMBERSHIP_PROFILE, ORG_MEMBERSHIP_VCT,
+};
 use base64::{decode_config, encode_config, URL_SAFE_NO_PAD};
 use rand::RngCore;
 use rocket::{http::Status, serde::json::Json, State};
@@ -270,6 +273,19 @@ const EMAIL_DOMAIN_PROOF_PROFILE: &str = "tinycloud.email-domain-proof/v1";
 /// How many of the policy owner's own delegations are tried as proof of the
 /// authority its policy roots grant, out of how many recent rows.
 const MAX_OWNER_AUTHORITY_CANDIDATES: usize = 32;
+/// Holder binding of the org-membership rows: the credential is bound to the
+/// member's account, not to a session key.
+const ORG_MEMBERSHIP_BINDING_DOMAIN: &str = "tinycloud.credentials/org-binding/v1";
+/// Longest lifetime (`exp - iat`) of a paid org-membership credential, and the
+/// `maxAgeSeconds` an org-membership requirement carries.
+const ORG_MEMBERSHIP_MAX_AGE_SECONDS: u64 = 31_536_000;
+/// Longest lifetime of a free org-membership credential.
+const ORG_MEMBERSHIP_FREE_MAX_LIFETIME_SECONDS: i64 = 2_592_000;
+/// Claims an org-membership requirement may ask for.
+const ORG_MEMBERSHIP_CLAIMS: &[&str] = &["membershipType", "role"];
+/// Ceiling selector that gives each member the subtree named by their own
+/// account address: `<resource>/<EIP-55 address>`.
+const WRITER_PREFIX_SELECTOR: &str = "writer-prefix";
 const MAX_OWNER_AUTHORITY_ROWS: u64 = 256;
 
 #[derive(Clone)]
@@ -2383,6 +2399,7 @@ pub async fn register_policy(
     let policy_bytes = canonical_json(&request.policy)?;
     validate_policy_document(&request.policy, &policy_bytes, &request.policy_cid)?;
     let projections = registration_projections(&request.policy)?;
+    require_pinned_org_issuer(&request.policy, &runtime.credential_issuers)?;
     if request.content_source_digest_hex != projections.content_source_digest_hex
         || request.native_projection_hash_hex != projections.native_projection_hash_hex
     {
@@ -2698,12 +2715,13 @@ pub async fn challenge(
         .recipient_did
         .parse::<DIDBuf>()
         .map_err(|_| (Status::BadRequest, "recipient-did-invalid".into()))?;
-    let requested_capabilities = validate_requested_policy_capabilities(
+    let requested_capabilities = validate_requested_policy_capabilities_for(
         &request.requested_capabilities,
         policy
             .get("capabilityCeiling")
             .and_then(Value::as_array)
             .ok_or((Status::Forbidden, "policy-registration-corrupt".into()))?,
+        WriterScope::Unbound,
     )?;
     let mut nonce_bytes = [0u8; 32];
     rand::rngs::OsRng.fill_bytes(&mut nonce_bytes);
@@ -2943,12 +2961,20 @@ pub async fn mint(
         &request.presentation,
         &evaluation_context,
     )?;
-    validate_requested_policy_capabilities(
+    // A writer-prefix grant is narrowed here to the authenticated account's
+    // own folder; without an account it grants nothing.
+    let writer = account_owner_proof
+        .as_ref()
+        .and_then(|proof| writer_address(&proof.owner_did));
+    validate_requested_policy_capabilities_for(
         requested,
         registered_policy
             .get("capabilityCeiling")
             .and_then(Value::as_array)
             .ok_or((Status::Forbidden, "policy-registration-corrupt".into()))?,
+        writer
+            .as_deref()
+            .map_or(WriterScope::None, WriterScope::Account),
     )?;
     let (claim_jti, claim_digest, vp_digest, credential_evidence_digest) =
         if let Some(admission) = credential_admission_result.as_ref() {
@@ -3081,9 +3107,17 @@ pub async fn mint(
         request.requested_expires_at.as_deref(),
         &registration.expires_at,
         registered_policy.get("expiresAt").and_then(Value::as_str),
-        account_owner_proof
-            .as_ref()
-            .and_then(|proof| proof.expires_at),
+        [
+            account_owner_proof
+                .as_ref()
+                .and_then(|proof| proof.expires_at),
+            credential_admission_result
+                .as_ref()
+                .and_then(|admission| admission.credential_expires_at),
+        ]
+        .into_iter()
+        .flatten()
+        .min(),
     )?
     .unix_timestamp();
     if expires <= not_before {
@@ -4939,7 +4973,34 @@ fn validate_policy_credential_requirement(
     {
         return Err((Status::BadRequest, "credential-requirement-invalid".into()));
     }
+    // The org-membership family: a policy names the paid row, an org issuer
+    // and the org credential type. The free row is admitted through the
+    // request's `admittedRows`, never named here.
+    let profile = identifier_id(object.get("profile"));
+    let org_issuer = object
+        .get("issuerDid")
+        .and_then(Value::as_str)
+        .is_some_and(is_org_issuer_did);
+    let org_family = profile == Some(ORG_MEMBERSHIP_PROFILE);
+    if profile == Some(ORG_MEMBERSHIP_FREE_PROFILE)
+        || org_family != org_issuer
+        || org_family && identifier_id(object.get("credentialType")) != Some(ORG_MEMBERSHIP_VCT)
+    {
+        return Err((Status::BadRequest, "credential-requirement-invalid".into()));
+    }
     Ok(object)
+}
+
+fn identifier_id(value: Option<&Value>) -> Option<&str> {
+    value
+        .and_then(Value::as_object)
+        .and_then(|object| object.get("id"))
+        .and_then(Value::as_str)
+}
+
+/// Whether a validated policy projection names the org-membership family.
+fn is_org_membership_projection(projection: &serde_json::Map<String, Value>) -> bool {
+    identifier_id(projection.get("profile")) == Some(ORG_MEMBERSHIP_PROFILE)
 }
 
 fn versioned_identifier(value: Option<&Value>) -> bool {
@@ -5046,6 +5107,49 @@ fn require_bound_content_source(policy: &Value) -> Result<(), (Status, String)> 
         ));
     }
     Ok(())
+}
+
+/// An org-membership policy names an org issuer this node pins for one of the
+/// org rows. Issuers are never looked up; an unlisted or inactive one cannot be named.
+fn require_pinned_org_issuer(policy: &Value, issuers: &IssuerSet) -> Result<(), (Status, String)> {
+    require_pinned_org_issuer_at(policy, issuers, OffsetDateTime::now_utc())
+}
+
+fn require_pinned_org_issuer_at(
+    policy: &Value,
+    issuers: &IssuerSet,
+    now: OffsetDateTime,
+) -> Result<(), (Status, String)> {
+    let Some(requirement) = policy
+        .get("credentialRequirement")
+        .and_then(Value::as_object)
+        .filter(|projection| is_org_membership_projection(projection))
+    else {
+        return Ok(());
+    };
+    let issuer = requirement
+        .get("issuerDid")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let supports_active_org = |entry: &crate::issuer_set::IssuerSetEntry| {
+        entry.check_now(now).is_ok()
+            && (entry.admits(ORG_MEMBERSHIP_VCT, ORG_MEMBERSHIP_PROFILE)
+                || entry.admits(ORG_MEMBERSHIP_VCT, ORG_MEMBERSHIP_FREE_PROFILE))
+    };
+    let pinned = is_org_issuer_did(issuer)
+        && match requirement.get("issuerKid") {
+            Some(kid) => kid
+                .as_str()
+                .filter(|kid| !kid.is_empty())
+                .and_then(|kid| issuers.resolve_pinned_issuer(issuer, kid))
+                .is_some_and(supports_active_org),
+            None => issuers.entries_for(issuer).any(supports_active_org),
+        };
+    if pinned {
+        Ok(())
+    } else {
+        Err((Status::Forbidden, "credential-issuer-untrusted".into()))
+    }
 }
 
 /// The share key a new registration's content source names, as
@@ -5165,6 +5269,14 @@ fn registration_projections(policy: &Value) -> Result<RegistrationProjections, (
     let mut attenuation = serde_json::Map::new();
     let mut saw_source_kv = false;
     let mut saw_source_encryption = false;
+    // A writer-prefix entry is only meaningful when every holder is an
+    // account: the org-membership family binds credentials to one.
+    let account_bound_requirement = object
+        .get("credentialRequirement")
+        .and_then(|requirement| requirement.get("profile"))
+        .and_then(|profile| profile.get("id"))
+        .and_then(Value::as_str)
+        == Some(ORG_MEMBERSHIP_PROFILE);
     for capability in capabilities {
         let cap = capability
             .as_object()
@@ -5186,11 +5298,16 @@ fn registration_projections(policy: &Value) -> Result<RegistrationProjections, (
                 let kind = cap
                     .get("selector")
                     .and_then(Value::as_str)
-                    .filter(|value| matches!(*value, "exact" | "prefix"))
+                    .filter(|value| {
+                        matches!(*value, "exact" | "prefix")
+                            || *value == WRITER_PREFIX_SELECTOR && account_bound_requirement
+                    })
                     .ok_or((Status::BadRequest, "capability-invalid".into()))?;
                 let actions = canonical_policy_actions(cap.get("actions"), true)?;
+                // The roots carry a writer-prefix entry as a prefix grant on
+                // its resource; the per-writer narrowing happens at mint.
                 let caveat = serde_json::json!({
-                    "kind": kind,
+                    "kind": if kind == WRITER_PREFIX_SELECTOR { "prefix" } else { kind },
                     "type": "xyz.tinycloud.resource/selector",
                     "value": resource,
                 });
@@ -5198,18 +5315,22 @@ fn registration_projections(policy: &Value) -> Result<RegistrationProjections, (
                 for action in &actions {
                     abilities.insert(action.clone(), Value::Array(vec![caveat.clone()]));
                 }
-                if attenuation
-                    .insert(resource.to_owned(), Value::Object(abilities))
-                    .is_some()
-                {
-                    return Err((Status::BadRequest, "capability-duplicate".into()));
-                }
+                merge_attenuation(&mut attenuation, resource, abilities)?;
+                let native_caveat = if kind == WRITER_PREFIX_SELECTOR {
+                    serde_json::json!({
+                        "kind": WRITER_PREFIX_SELECTOR,
+                        "type": "xyz.tinycloud.resource/writer-prefix",
+                        "value": resource,
+                    })
+                } else {
+                    caveat
+                };
                 native.push(serde_json::json!({
                     "service": "tinycloud.kv",
                     "space": space,
                     "path": path,
                     "actions": actions,
-                    "caveat": caveat,
+                    "caveat": native_caveat,
                 }));
                 saw_source_kv |= resource == kv_resource
                     && kind == selector
@@ -5287,6 +5408,35 @@ fn registration_projections(policy: &Value) -> Result<RegistrationProjections, (
         ),
         attenuation: Value::Object(attenuation),
     })
+}
+
+/// Adds one resource's abilities to a root attenuation. Two ceiling entries
+/// on the same resource merge when they grant different actions under the
+/// same caveat; any overlap or caveat difference is a duplicate.
+fn merge_attenuation(
+    attenuation: &mut serde_json::Map<String, Value>,
+    resource: &str,
+    abilities: serde_json::Map<String, Value>,
+) -> Result<(), (Status, String)> {
+    let duplicate = || (Status::BadRequest, "capability-duplicate".to_owned());
+    match attenuation.get_mut(resource) {
+        None => {
+            attenuation.insert(resource.to_owned(), Value::Object(abilities));
+            Ok(())
+        }
+        Some(Value::Object(existing)) => {
+            for (action, caveats) in abilities {
+                if existing.contains_key(&action)
+                    || existing.values().any(|present| *present != caveats)
+                {
+                    return Err(duplicate());
+                }
+                existing.insert(action, caveats);
+            }
+            Ok(())
+        }
+        Some(_) => Err(duplicate()),
+    }
 }
 
 fn domain_digest_hex(domain: &[u8], value: &Value) -> String {
@@ -5410,7 +5560,8 @@ fn canonical_policy_actions(
             && sorted.iter().any(|action| {
                 !matches!(
                     action.as_str(),
-                    "tinycloud.kv/get"
+                    "tinycloud.kv/del"
+                        | "tinycloud.kv/get"
                         | "tinycloud.kv/list"
                         | "tinycloud.kv/metadata"
                         | "tinycloud.kv/put"
@@ -5428,9 +5579,70 @@ fn canonical_value_set(values: &[Value]) -> Vec<Vec<u8>> {
     values
 }
 
+/// Which writer folder a request may name under a writer-prefix entry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WriterScope<'a> {
+    /// No account is bound: writer-prefix entries grant nothing.
+    None,
+    /// At challenge, before the account is known: any well-formed writer
+    /// folder. Mint checks it again against the authenticated account.
+    Unbound,
+    /// The authenticated account's EIP-55 address (`0x...`).
+    Account(&'a str),
+}
+
+/// The `0x` EIP-55 address of an account DID, the writer folder its holder
+/// may name. Only `did:pkh:eip155:1` accounts write to a team space.
+fn writer_address(account_did: &str) -> Option<String> {
+    parse_pkh_did(account_did)
+        .ok()
+        .flatten()
+        .filter(|pkh| pkh.chain_id == 1)
+        .map(|pkh| pkh.address)
+}
+
+/// A key below a writer-prefix entry: `<entry>/<writer>[/<rest>]`, where
+/// `<writer>` is a checksummed address the scope allows and no segment is
+/// empty, `.`, `..`, or holds `%`, `\` or a control character.
+fn writer_prefix_contains(parent: &str, child: &str, scope: WriterScope<'_>) -> bool {
+    let Some(rest) = child
+        .strip_prefix(parent)
+        .and_then(|suffix| suffix.strip_prefix('/'))
+    else {
+        return false;
+    };
+    if rest
+        .split('/')
+        .any(|segment| segment.is_empty() || matches!(segment, "." | ".."))
+        || rest
+            .chars()
+            .any(|c| c == '%' || c == '\\' || c.is_control())
+    {
+        return false;
+    }
+    let writer = rest.split('/').next().unwrap_or_default();
+    let checksummed = tinycloud_auth::identity::canonicalize_eip155_address(writer)
+        .is_ok_and(|canonical| canonical == writer);
+    checksummed
+        && match scope {
+            WriterScope::None => false,
+            WriterScope::Unbound => true,
+            WriterScope::Account(address) => writer == address,
+        }
+}
+
+#[cfg(test)]
 fn validate_requested_policy_capabilities(
     requested: &[Value],
     ceiling: &[Value],
+) -> Result<Vec<Value>, (Status, String)> {
+    validate_requested_policy_capabilities_for(requested, ceiling, WriterScope::None)
+}
+
+fn validate_requested_policy_capabilities_for(
+    requested: &[Value],
+    ceiling: &[Value],
+    writer: WriterScope<'_>,
 ) -> Result<Vec<Value>, (Status, String)> {
     if requested.is_empty() {
         return Err((Status::BadRequest, "requested-capabilities-empty".into()));
@@ -5470,6 +5682,9 @@ fn validate_requested_policy_capabilities(
                                             || child
                                                 .strip_prefix(parent)
                                                 .is_some_and(|suffix| suffix.starts_with('/'))
+                                    }
+                                    (Some(parent), Some(child), Some(WRITER_PREFIX_SELECTOR)) => {
+                                        writer_prefix_contains(parent, child, writer)
                                     }
                                     _ => false,
                                 };
@@ -5551,9 +5766,10 @@ fn attenuation_for_policy_capabilities(capabilities: &[Value]) -> Result<Value, 
             Some("encryption") => serde_json::json!({"tinycloud.encryption/decrypt": [{}]}),
             _ => return Err((Status::BadRequest, "capability-invalid".into())),
         };
-        if attenuation.insert(resource.to_owned(), abilities).is_some() {
-            return Err((Status::BadRequest, "capability-duplicate".into()));
-        }
+        let Value::Object(abilities) = abilities else {
+            return Err((Status::BadRequest, "capability-invalid".into()));
+        };
+        merge_attenuation(&mut attenuation, resource, abilities)?;
     }
     Ok(Value::Object(attenuation))
 }
@@ -6136,6 +6352,8 @@ struct CredentialAdmission {
     envelope_digest_hex: String,
     presentation_digest_hex: String,
     credential_space_owner_did: Option<String>,
+    /// A session never outlives the credential that admitted it.
+    credential_expires_at: Option<OffsetDateTime>,
 }
 
 struct AccountOwnerProof {
@@ -6339,12 +6557,13 @@ fn validate_credential_admission_v3(
             "credential-issuer-unavailable".into(),
         ));
     }
-    let verified = verify_opencredentials_credential(
+    let verified = verify_opencredentials_credential_for(
         credential,
         requirement,
         projection,
         &runtime.credential_issuers,
         context.recipient_did,
+        context.authenticated_account_owner,
         context.now,
     )?;
     let presentation = presentation
@@ -6368,16 +6587,17 @@ fn validate_credential_admission_v3(
         "expiresAt",
         "signature",
     ];
+    let presentation_jti_opt = presentation
+        .get("jti")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty());
     if presentation.len() != PRESENTATION_KEYS.len()
         || presentation
             .keys()
             .any(|key| !PRESENTATION_KEYS.contains(&key.as_str()))
         || presentation.get("schema").and_then(Value::as_str)
             != Some(CREDENTIAL_PRESENTATION_V3_SCHEMA)
-        || presentation
-            .get("jti")
-            .and_then(Value::as_str)
-            .is_none_or(str::is_empty)
+        || presentation_jti_opt.is_none()
         || presentation.get("challengeId").and_then(Value::as_str) != Some(context.challenge_id)
         || presentation.get("nonce").and_then(Value::as_str) != Some(context.nonce)
         || presentation.get("policyCid").and_then(Value::as_str) != Some(context.policy_cid)
@@ -6392,7 +6612,7 @@ fn validate_credential_admission_v3(
             .and_then(Value::as_str)
             != projection.get("requirementDigest").and_then(Value::as_str)
         || presentation.get("descriptorDigest").and_then(Value::as_str)
-            != projection.get("descriptorDigest").and_then(Value::as_str)
+            != Some(verified.descriptor_digest.as_str())
         || canonical_value_set(
             presentation
                 .get("requestedCapabilities")
@@ -6426,16 +6646,35 @@ fn validate_credential_admission_v3(
         return Err((Status::Forbidden, "presentation-signer-untrusted".into()));
     }
     validate_fresh_window(presentation, context.now, "presentation")?;
+    let Some(presentation_jti) = presentation_jti_opt else {
+        return Err((
+            Status::Forbidden,
+            "credential-presentation-binding-invalid".into(),
+        ));
+    };
+    let (claim_jti, presentation_jti) = if is_org_membership_projection(projection) {
+        (
+            presentation_replay_key(
+                CREDENTIAL_PRESENTATION_V3_SCHEMA,
+                context.recipient_did,
+                presentation_jti,
+            ),
+            Some(presentation_jti.to_owned()),
+        )
+    } else {
+        (verified.credential_id.clone(), None)
+    };
     Ok(CredentialAdmission {
-        claim_jti: verified.credential_id.clone(),
+        claim_jti,
         credential_id: verified.credential_id,
-        presentation_jti: None,
+        presentation_jti,
         credential_digest: verified.credential_digest,
         envelope_digest_hex: digest_value(credential),
         presentation_digest_hex: hex::encode(Sha256::digest(canonical_json_value(&Value::Object(
             presentation.clone(),
         )))),
         credential_space_owner_did: Some(account_owner.to_owned()),
+        credential_expires_at: Some(verified.expires_at),
     })
 }
 
@@ -6454,6 +6693,14 @@ fn validate_credential_admission_v4(
             .ok_or((Status::Forbidden, "credential-requirement-missing".into()))?,
     )?;
     validate_request_local_requirement(requirement, projection)?;
+    // Org-membership credentials are bound to an account; the accountless
+    // path has none to compare them with.
+    if is_org_membership_projection(projection) {
+        return Err((
+            Status::Forbidden,
+            "credential-profile-requires-account".into(),
+        ));
+    }
     if runtime.credential_issuers.is_empty() {
         return Err((
             Status::ServiceUnavailable,
@@ -6496,6 +6743,7 @@ fn validate_credential_admission_v4(
         envelope_digest_hex: digest_value(credential),
         presentation_digest_hex: hex::encode(Sha256::digest(canonical_json_value(presentation))),
         credential_space_owner_did: None,
+        credential_expires_at: Some(verified.expires_at),
     })
 }
 
@@ -6614,10 +6862,14 @@ fn validate_request_local_requirement(
         "credentialType",
         "claims",
         "maxAgeSeconds",
+        "admittedRows",
     ];
+    let org_family = is_org_membership_projection(projection);
     if object
         .keys()
         .any(|key| !ALLOWED_KEYS.contains(&key.as_str()))
+        || object.contains_key("admittedRows") != org_family
+        || org_family && !valid_org_membership_requirement(object, projection)
         || !REQUIRED_KEYS.iter().all(|key| object.contains_key(*key))
         || object.get("type").and_then(Value::as_str) != Some("TinyCloudCredentialRequirement")
         || object.get("version").and_then(Value::as_u64) != Some(1)
@@ -6629,7 +6881,9 @@ fn validate_request_local_requirement(
             .get("claims")
             .and_then(Value::as_object)
             .is_none_or(|claims| {
-                claims.is_empty()
+                // Only the org family admits every holder of a credential;
+                // every other requirement names at least one claim.
+                claims.is_empty() && !org_family
                     || claims.iter().any(|(name, value)| {
                         name.is_empty()
                             || name.len() > 128
@@ -6654,9 +6908,96 @@ fn validate_request_local_requirement(
     Ok(())
 }
 
+/// The org-membership parts of a request-local requirement: claims limited
+/// to `role` and `membershipType`, `maxAgeSeconds` within the paid row's
+/// lifetime, and `admittedRows` naming exactly the paid row (with the policy's
+/// descriptor digest) and then the free row.
+fn valid_org_membership_requirement(
+    object: &serde_json::Map<String, Value>,
+    projection: &serde_json::Map<String, Value>,
+) -> bool {
+    let claims_ok = object
+        .get("claims")
+        .and_then(Value::as_object)
+        .is_some_and(|claims| {
+            claims.iter().all(|(name, value)| {
+                ORG_MEMBERSHIP_CLAIMS.contains(&name.as_str())
+                    && value.as_str().is_some_and(|value| match name.as_str() {
+                        "role" => matches!(value, "member" | "admin"),
+                        _ => is_membership_type(value),
+                    })
+            })
+        });
+    let max_age_ok = object
+        .get("maxAgeSeconds")
+        .and_then(Value::as_u64)
+        .is_some_and(|seconds| seconds <= ORG_MEMBERSHIP_MAX_AGE_SECONDS);
+    let rows_ok = object
+        .get("admittedRows")
+        .and_then(Value::as_array)
+        .is_some_and(|rows| {
+            rows.len() == 2
+                && rows
+                    .iter()
+                    .zip([ORG_MEMBERSHIP_PROFILE, ORG_MEMBERSHIP_FREE_PROFILE])
+                    .all(|(row, expected)| {
+                        row.as_object().is_some_and(|row| {
+                            row.len() == 2
+                                && versioned_identifier(row.get("profile"))
+                                && identifier_id(row.get("profile")) == Some(expected)
+                                && row
+                                    .get("descriptorDigest")
+                                    .and_then(Value::as_str)
+                                    .is_some_and(is_base64url_digest)
+                        })
+                    })
+                && rows[0].get("descriptorDigest") == projection.get("descriptorDigest")
+                && rows[1].get("descriptorDigest") != projection.get("descriptorDigest")
+        });
+    claims_ok && max_age_ok && rows_ok
+}
+
+/// A `membershipType` slug: `^[a-z0-9][a-z0-9-]{0,62}$`.
+fn is_membership_type(value: &str) -> bool {
+    (1..=63).contains(&value.len())
+        && value
+            .bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+/// Compares an org-membership subject with the authenticated account as
+/// principals: `did:pkh:eip155:1`, address case-insensitive, but a mixed-case
+/// address must carry a valid checksum.
+fn org_holder_matches(value: Option<&str>, account: &str) -> bool {
+    let Some(value) = value else {
+        return false;
+    };
+    let Some(address) = value.strip_prefix("did:pkh:eip155:1:") else {
+        return false;
+    };
+    let hex = address.strip_prefix("0x").unwrap_or_default();
+    let mixed =
+        hex.bytes().any(|b| b.is_ascii_uppercase()) && hex.bytes().any(|b| b.is_ascii_lowercase());
+    let Ok(canonical) = tinycloud_auth::identity::canonicalize_eip155_address(address) else {
+        return false;
+    };
+    if mixed && canonical != address {
+        return false;
+    }
+    writer_address(account).is_some_and(|expected| expected == canonical)
+}
+
 struct VerifiedOpenCredential {
     credential_id: String,
     credential_digest: String,
+    /// The descriptor digest of the row the credential was issued under. A
+    /// presentation binds this one.
+    descriptor_digest: String,
+    expires_at: OffsetDateTime,
 }
 
 fn pinned_profile_status_freshness_seconds(
@@ -6698,12 +7039,76 @@ fn verify_opencredentials_credential(
     expected_holder: &str,
     now: OffsetDateTime,
 ) -> Result<VerifiedOpenCredential, (Status, String)> {
+    verify_opencredentials_credential_for(
+        envelope,
+        requirement,
+        projection,
+        issuers,
+        expected_holder,
+        None,
+        now,
+    )
+}
+
+/// Verifies an issued credential against a policy's requirement. A session-key
+/// credential names `expected_holder`; an org-membership credential names the
+/// authenticated `account` instead and is refused without one.
+fn verify_opencredentials_credential_for(
+    envelope: &Value,
+    requirement: &Value,
+    projection: &serde_json::Map<String, Value>,
+    issuers: &IssuerSet,
+    expected_holder: &str,
+    account: Option<&str>,
+    now: OffsetDateTime,
+) -> Result<VerifiedOpenCredential, (Status, String)> {
     if issuers.is_empty() {
         return Err((Status::Forbidden, "credential-issuer-untrusted".into()));
     }
     let envelope = envelope
         .as_object()
         .ok_or((Status::BadRequest, "credential-envelope-invalid".into()))?;
+    let org_family = is_org_membership_projection(projection);
+    if org_family && account.is_none() {
+        return Err((
+            Status::Forbidden,
+            "credential-profile-requires-account".into(),
+        ));
+    }
+    // The row the credential was issued under. For the org family the signed
+    // profile selects one of the request's admitted rows (paid or free);
+    // otherwise it is the row the policy names.
+    let (row_profile, row_descriptor) = if org_family {
+        requirement
+            .get("admittedRows")
+            .and_then(Value::as_array)
+            .and_then(|rows| {
+                rows.iter()
+                    .find(|row| row.get("profile") == envelope.get("profile"))
+            })
+            .map(|row| {
+                (
+                    row.get("profile"),
+                    row.get("descriptorDigest").and_then(Value::as_str),
+                )
+            })
+            .ok_or((Status::Forbidden, "credential-envelope-invalid".into()))?
+    } else {
+        (
+            projection.get("profile"),
+            projection.get("descriptorDigest").and_then(Value::as_str),
+        )
+    };
+    let row_profile_id = identifier_id(row_profile);
+    let holder_matches = |value: Option<&str>| match account {
+        Some(account) if org_family => org_holder_matches(value, account),
+        _ => value == Some(expected_holder),
+    };
+    let binding_domain = if org_family {
+        ORG_MEMBERSHIP_BINDING_DOMAIN
+    } else {
+        "tinycloud.credentials/holder-binding/v1"
+    };
     const ENVELOPE_KEYS: &[&str] = &[
         "type",
         "version",
@@ -6735,7 +7140,7 @@ fn verify_opencredentials_credential(
         || envelope.get("protocol").and_then(Value::as_str)
             != Some("tinycloud.credentials/acquisition/v1")
         || envelope.get("format").and_then(Value::as_str) != Some("vc+sd-jwt")
-        || envelope.get("profile") != projection.get("profile")
+        || envelope.get("profile") != row_profile
         || envelope.get("credentialType") != projection.get("credentialType")
         || envelope.get("schema").and_then(Value::as_str)
             != projection
@@ -6752,10 +7157,9 @@ fn verify_opencredentials_credential(
             .get("issuerKid")
             .and_then(Value::as_str)
             .is_none_or(str::is_empty)
-        || envelope.get("subjectDid").and_then(Value::as_str) != Some(expected_holder)
-        || envelope.get("holderDid").and_then(Value::as_str) != Some(expected_holder)
-        || envelope.get("descriptorDigest").and_then(Value::as_str)
-            != projection.get("descriptorDigest").and_then(Value::as_str)
+        || !holder_matches(envelope.get("subjectDid").and_then(Value::as_str))
+        || !holder_matches(envelope.get("holderDid").and_then(Value::as_str))
+        || envelope.get("descriptorDigest").and_then(Value::as_str) != row_descriptor
         || envelope
             .get("status")
             .and_then(Value::as_object)
@@ -6807,12 +7211,7 @@ fn verify_opencredentials_credential(
     if issuer.require_typ && header_kid.is_none() {
         return Err((Status::Forbidden, "credential-signature-invalid".into()));
     }
-    let profile_id = projection
-        .get("profile")
-        .and_then(Value::as_object)
-        .and_then(|value| value.get("id"))
-        .and_then(Value::as_str)
-        .unwrap_or_default();
+    let profile_id = row_profile_id.unwrap_or_default();
     let credential_type_id = projection
         .get("credentialType")
         .and_then(Value::as_object)
@@ -6916,21 +7315,14 @@ fn verify_opencredentials_credential(
             "credential-holder-binding-invalid".into(),
         ))?;
     if disclosed.get("iss").and_then(Value::as_str) != Some(issuer.issuer_did.as_str())
-        || disclosed.get("sub").and_then(Value::as_str) != Some(expected_holder)
+        || !holder_matches(disclosed.get("sub").and_then(Value::as_str))
         || disclosed.get("vct").and_then(Value::as_str) != Some(credential_type_id)
-        || disclosed.get("profile").and_then(Value::as_str)
-            != projection
-                .get("profile")
-                .and_then(Value::as_object)
-                .and_then(|value| value.get("id"))
-                .and_then(Value::as_str)
+        || disclosed.get("profile").and_then(Value::as_str) != row_profile_id
         || disclosed.get("profileVersion").and_then(Value::as_u64) != Some(1)
-        || disclosed.get("descriptorDigest").and_then(Value::as_str)
-            != projection.get("descriptorDigest").and_then(Value::as_str)
+        || disclosed.get("descriptorDigest").and_then(Value::as_str) != row_descriptor
         || binding.len() != 2
-        || binding.get("did").and_then(Value::as_str) != Some(expected_holder)
-        || binding.get("signingDomain").and_then(Value::as_str)
-            != Some("tinycloud.credentials/holder-binding/v1")
+        || !holder_matches(binding.get("did").and_then(Value::as_str))
+        || binding.get("signingDomain").and_then(Value::as_str) != Some(binding_domain)
     {
         return Err((
             Status::Forbidden,
@@ -6965,6 +7357,23 @@ fn verify_opencredentials_credential(
         pinned_profile_status_freshness_seconds(projection),
         now,
     )?;
+    let issued_at = disclosed.get("iat").and_then(Value::as_i64);
+    let expires_at = disclosed
+        .get("exp")
+        .and_then(Value::as_i64)
+        .and_then(|exp| OffsetDateTime::from_unix_timestamp(exp).ok())
+        .ok_or((Status::Forbidden, "credential-time-invalid".into()))?;
+    // Each org row has its own longest lifetime (held-credential profile).
+    let max_lifetime = match row_profile_id {
+        Some(ORG_MEMBERSHIP_PROFILE) => Some(ORG_MEMBERSHIP_MAX_AGE_SECONDS as i64),
+        Some(ORG_MEMBERSHIP_FREE_PROFILE) => Some(ORG_MEMBERSHIP_FREE_MAX_LIFETIME_SECONDS),
+        _ => None,
+    };
+    if max_lifetime.is_some_and(|seconds| {
+        issued_at.is_none_or(|iat| expires_at.unix_timestamp() - iat > seconds)
+    }) {
+        return Err((Status::Forbidden, "credential-time-invalid".into()));
+    }
     let credential_id = disclosed
         .get("jti")
         .and_then(Value::as_str)
@@ -6979,6 +7388,8 @@ fn verify_opencredentials_credential(
             Sha256::digest(credential.as_bytes()),
             URL_SAFE_NO_PAD,
         ),
+        descriptor_digest: row_descriptor.unwrap_or_default().to_owned(),
+        expires_at,
     })
 }
 
@@ -12684,3 +13095,7 @@ mod policy_root_proof_tests;
 #[cfg(test)]
 #[path = "policy_v3/mint_locked_inputs_tests.rs"]
 mod mint_locked_inputs_tests;
+
+#[cfg(test)]
+#[path = "policy_v3/team_space_tests.rs"]
+mod team_space_tests;
