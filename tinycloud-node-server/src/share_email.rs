@@ -2896,6 +2896,10 @@ pub async fn read(
 }
 
 #[cfg(test)]
+#[path = "share_email_listing_bench.rs"]
+mod listing_bench;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use rocket::local::asynchronous::Client;
