@@ -816,7 +816,7 @@ async fn wait_owner_erased(
 }
 
 async fn start(figment: &Figment) -> Client {
-    Client::tracked(tinycloud::app(figment).await.unwrap())
+    Client::tracked(Box::pin(tinycloud::app(figment)).await.unwrap())
         .await
         .unwrap()
 }
@@ -1055,7 +1055,9 @@ async fn erase30_owner_spaces_purge_and_restore_reconcile_on_postgres_and_minio(
     //    deletes the owner's restored encryption rows again through the
     //    `erased` record.
     assert_eq!(encryption_rows(&db, &network).await, [1; 5], "restored");
-    let first = tinycloud::reconcile_purge_ledger(&config).await.unwrap();
+    let first = Box::pin(tinycloud::reconcile_purge_ledger(&config))
+        .await
+        .unwrap();
     assert_eq!(first.records, 6, "{first:?}");
     assert_eq!(first.owner_retirements, 1, "{first:?}");
     assert_eq!(first.space_fences, 2, "{first:?}");
@@ -1152,9 +1154,13 @@ async fn erase30_owner_spaces_purge_and_restore_reconcile_on_postgres_and_minio(
 
     // 7. Reconcile again, twice: nothing changes, nothing is erased twice.
     let state = lifecycle_state(&db).await;
-    let second = tinycloud::reconcile_purge_ledger(&config).await.unwrap();
+    let second = Box::pin(tinycloud::reconcile_purge_ledger(&config))
+        .await
+        .unwrap();
     assert_eq!(second, in_process);
-    let third = tinycloud::reconcile_purge_ledger(&config).await.unwrap();
+    let third = Box::pin(tinycloud::reconcile_purge_ledger(&config))
+        .await
+        .unwrap();
     assert_eq!(third, second);
     assert_eq!(lifecycle_state(&db).await, state);
     for space in [&a, &b] {

@@ -52,6 +52,7 @@ pub const PURGED_BY_SPACE: &[(&str, PurgePhase)] = &[
     ("artifact_chunk", PurgePhase::Objects),
     ("artifact_part", PurgePhase::Objects),
     ("artifact_space_owner", PurgePhase::Objects),
+    ("space_data_key", PurgePhase::Objects),
     ("current_kv", PurgePhase::Completion),
     ("kv_delete", PurgePhase::Completion),
     ("kv_erasure", PurgePhase::Completion),
@@ -510,6 +511,7 @@ pub(crate) async fn delete_verified_empty_inventory(
         "DELETE FROM sql_store_manifest WHERE space=$1",
         "DELETE FROM sql_store_mode WHERE space=$1",
         "DELETE FROM artifact_space_owner WHERE space=$1",
+        "DELETE FROM space_data_key WHERE space=$1",
         // artifact_owner() is the owner key artifact_reserve enforces. The
         // foreign keys from artifact_space_owner and artifact_part make a
         // concurrently added reference fail this delete, never dangle.

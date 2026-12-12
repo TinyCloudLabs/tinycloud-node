@@ -88,7 +88,7 @@ hmac = "0.12"
 subtle = "2.6"
 zeroize = "1"
 # TC-887: at-rest key hierarchy and escrow.
-lru = "0.12"
+lru = "0.19"
 parking_lot = "0.12"
 tinycloud-at-rest-escrow = { path = "../tinycloud-at-rest-escrow" }
 prometheus = { version = "0.13.0", features = ["process"] }

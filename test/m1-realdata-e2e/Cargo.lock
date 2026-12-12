@@ -495,7 +495,7 @@ dependencies = [
  "http 1.4.0",
  "http-body 0.4.6",
  "http-body 1.0.1",
- "lru",
+ "lru 0.12.5",
  "percent-encoding",
  "regex-lite",
  "sha2 0.10.9",
@@ -4626,6 +4626,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "234cf4f4a04dc1f57e24b96cc0cd600cf2af460d4161ac5ecdd0af8e1f3b2a38"
 dependencies = [
  "hashbrown 0.15.5",
+]
+
+[[package]]
+name = "lru"
+version = "0.19.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d4e2a1b977b42ee8b53a2a4adbd1183431c493f1d1960b7ccd893e2f0b9407ba"
+dependencies = [
+ "hashbrown 0.17.2",
 ]
 
 [[package]]
@@ -9048,7 +9057,7 @@ dependencies = [
  "k256",
  "libc",
  "libp2p",
- "lru",
+ "lru 0.19.2",
  "ml-kem",
  "multihash-derive 0.9.1",
  "p256 0.13.2",
@@ -9110,7 +9119,7 @@ dependencies = [
  "if-addrs",
  "lazy_static",
  "libc",
- "lru",
+ "lru 0.19.2",
  "multer",
  "native-tls",
  "opentelemetry",

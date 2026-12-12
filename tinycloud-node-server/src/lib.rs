@@ -770,13 +770,13 @@ async fn reconcile_purge_ledger_inner(
 ) -> Result<space_lifecycle::reconcile::ReconcileReport> {
     let conn = connect_database(config).await?;
     Box::pin(tinycloud_core::db::migrate(&conn)).await?;
-    let (runtime, ledger) = space_lifecycle_runtime(config, &conn)
+    let (runtime, ledger) = Box::pin(space_lifecycle_runtime(config, &conn))
         .await?
         .context("space lifecycle is off: set TINYCLOUD_HOST_ID and TINYCLOUD_PURGE_LEDGER_KEYS")?;
     let deleting_fences = tinycloud_core::kv_orphans::deleting_fences(&conn).await?;
     let blocks: BlockStores = match &config.storage.blocks {
-        Either::A(s3) => Either::A(s3.open_with_deleting(&deleting_fences).await?),
-        Either::B(local) => Either::B(local.open().await?),
+        Either::A(s3) => Either::A(Box::pin(s3.open_with_deleting(&deleting_fences)).await?),
+        Either::B(local) => Either::B(Box::pin(local.open()).await?),
     };
     let repository: Arc<dyn DatabaseArtifactRepository> = Arc::new(
         SeaOrmDatabaseArtifactRepository::new(conn.clone())
@@ -1374,11 +1374,11 @@ async fn app_with_control_inner(
     // history current, then runs the CID-alias backfill with the column key
     // before any request is served.
     Box::pin(tinycloud_core::db::migrate(&database_connection)).await?;
-    let lifecycle = space_lifecycle_runtime(&tinycloud_config, &seed_conn).await?;
+    let lifecycle = Box::pin(space_lifecycle_runtime(&tinycloud_config, &seed_conn)).await?;
     let deleting_fences = tinycloud_core::kv_orphans::deleting_fences(&database_connection).await?;
     let mut block_store: BlockStores = match &tinycloud_config.storage.blocks {
-        Either::A(s3) => Either::A(s3.open_with_deleting(&deleting_fences).await?),
-        Either::B(local) => Either::B(local.open().await?),
+        Either::A(s3) => Either::A(Box::pin(s3.open_with_deleting(&deleting_fences)).await?),
+        Either::B(local) => Either::B(Box::pin(local.open()).await?),
     };
     // TC-887: before the orphan collector's clone, so it names sealed copies.
     storage::attach_at_rest(&mut block_store, &at_rest_runtime);
@@ -1614,7 +1614,7 @@ async fn app_with_control_inner(
     ::tracing::info!(spaces = seeded_spaces, "seeded block-store space sizes");
     // TC-887: at-rest keys (after migrations). Off unless configured; an
     // `encrypt`/`strict` mode whose escrow gate fails stops the boot here.
-    at_rest::setup(
+    Box::pin(at_rest::setup(
         &at_rest_runtime,
         &tinycloud_config.at_rest,
         &tinycloud_config.storage,
@@ -1624,7 +1624,7 @@ async fn app_with_control_inner(
         tinycloud.sqlite_writer_lock(),
         tee_context.as_ref(),
         dstack_indication(&tinycloud_config.tee),
-    )
+    ))
     .await?;
     at_rest_runtime.spawn_gate_retry(std::time::Duration::from_secs(30));
     #[cfg(feature = "tc-bench-v1")]
