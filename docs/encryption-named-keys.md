@@ -208,6 +208,18 @@ it, so no grant shape is special to `secrets/`:
   grant is a UCAN with the `delegationMode` fact `terminal`. A re-delegation to
   a sibling key, the prefix, the network or another ability is refused.
 
+## Grants on biometric keys
+
+Grants under `biometrics/` are restricted to the exact per-account voiceprint
+key on the owner's `default` network (`default/biometrics/voiceprint/v1`):
+
+- Prefixes under `biometrics/`, other paths under `biometrics/`, and any
+  non-`default` network are refused in delegations and when evaluating existing
+  proof chains.
+- An owner grant may carry only `decrypt` or `key.create`.
+- A child delegation may carry only `decrypt` (`key.create` is not
+  re-delegated).
+
 ## Decrypt
 
 `POST /invoke` with `decrypt` on the exact key. For a deletable key the

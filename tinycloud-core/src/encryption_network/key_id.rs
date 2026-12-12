@@ -30,6 +30,10 @@ const APPS_SEGMENT: &str = "apps";
 const SECRETS_SEGMENT: &str = "secrets";
 /// First path segment reserved for biometric keys, which are deletable.
 const BIOMETRICS_SEGMENT: &str = "biometrics";
+/// Canonical named key path reserved for per-account voiceprint biometrics.
+pub const BIOMETRICS_VOICEPRINT_KEY_PATH: &str = "biometrics/voiceprint/v1";
+/// Default encryption network name required for biometrics key grants.
+const DEFAULT_NETWORK_NAME: &str = "default";
 /// First path segments whose keys are deletable. Every other key is
 /// deterministic.
 const DELETABLE_SEGMENTS: [&str; 3] = [APPS_SEGMENT, SECRETS_SEGMENT, BIOMETRICS_SEGMENT];
@@ -218,6 +222,26 @@ pub fn is_secrets_path(path: &str) -> bool {
 /// exactly `biometrics`). `apps/<id>/biometrics/...` is not.
 pub fn is_biometrics_path(path: &str) -> bool {
     path.split('/').next() == Some(BIOMETRICS_SEGMENT)
+}
+
+/// Whether `uri` names a key or key prefix under the reserved `biometrics`
+/// segment. A bare network or malformed identifier is not one.
+pub fn is_biometrics_resource(uri: &str) -> bool {
+    matches!(
+        parse(uri),
+        Ok(EncryptionResource::Key(loc) | EncryptionResource::KeyPrefix(loc))
+            if is_biometrics_path(loc.path())
+    )
+}
+
+/// Whether `uri` is the canonical voiceprint key on `default`
+/// (`urn:tinycloud:encryption:<owner>:default/biometrics/voiceprint/v1`).
+pub fn is_default_voiceprint_key(uri: &str) -> bool {
+    matches!(
+        parse(uri),
+        Ok(EncryptionResource::Key(loc))
+            if loc.network() == DEFAULT_NETWORK_NAME && loc.path() == BIOMETRICS_VOICEPRINT_KEY_PATH
+    )
 }
 
 /// The app id of a path under `apps/`: its second segment.
@@ -712,6 +736,15 @@ mod tests {
         assert!(is_biometrics_path("biometrics"));
         assert!(!is_biometrics_path("apps/foo/biometrics/v1"));
         assert!(!is_biometrics_path("biometricsx/y"));
+        assert!(is_biometrics_resource(&uri("default/biometrics/voiceprint/v1")));
+        assert!(is_biometrics_resource(&uri("work/biometrics/voiceprint/v1")));
+        assert!(is_biometrics_resource(&uri("default/biometrics/")));
+        assert!(!is_biometrics_resource(&uri("default/biometricsx/v1")));
+        assert!(!is_biometrics_resource(&uri("default")));
+        assert!(is_default_voiceprint_key(&uri("default/biometrics/voiceprint/v1")));
+        assert!(!is_default_voiceprint_key(&uri("work/biometrics/voiceprint/v1")));
+        assert!(!is_default_voiceprint_key(&uri("default/biometrics/")));
+        assert!(!is_default_voiceprint_key(&uri("default/biometrics/other")));
         assert_eq!(app_id_of("apps/foo/x"), Some("foo"));
         assert_eq!(app_id_of("apps"), None);
         assert_eq!(app_id_of("appsx/y"), None);
