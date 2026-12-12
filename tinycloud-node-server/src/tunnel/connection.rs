@@ -109,14 +109,154 @@ fn validate_request_path(path: &str) -> Result<(), String> {
     Ok(())
 }
 
+const EXACT_PERMITTED_TUNNEL_PATHS: &[&str] = &[
+    "/healthz",
+    "/info",
+    "/version",
+    "/invoke",
+    "/delegate",
+    "/revoke",
+    "/attestation",
+];
+
+const PREFIX_PERMITTED_TUNNEL_PATHS: &[&str] = &[
+    "/.well-known/tinycloud/",
+    "/.well-known/encryption/",
+    "/delegation/",
+    "/session/",
+    "/signed/",
+    "/hooks/",
+    "/public/",
+    "/encryption/",
+    "/policy/v3/",
+    "/peer/",
+];
+
+fn has_valid_percent_escapes(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len()
+                || !bytes[i + 1].is_ascii_hexdigit()
+                || !bytes[i + 2].is_ascii_hexdigit()
+            {
+                return false;
+            }
+            i += 3;
+        } else {
+            i += 1;
+        }
+    }
+    true
+}
+
+fn decode_safe_pass(value: &str) -> String {
+    let bytes = value.as_bytes();
+    let mut out = String::with_capacity(value.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let mut j = i;
+            while j + 2 < bytes.len()
+                && bytes[j] == b'%'
+                && bytes[j + 1].is_ascii_hexdigit()
+                && bytes[j + 2].is_ascii_hexdigit()
+            {
+                j += 3;
+            }
+            if j > i {
+                if let Ok(decoded) =
+                    percent_encoding::percent_decode_str(&value[i..j]).decode_utf8()
+                {
+                    out.push_str(&decoded);
+                } else {
+                    out.push_str(&value[i..j]);
+                }
+                i = j;
+                continue;
+            }
+        }
+        let ch = value[i..].chars().next().expect("non-empty char slice");
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn normalize_and_validate_candidate(candidate: &str) -> Option<String> {
+    if !candidate.starts_with('/')
+        || candidate.contains('\\')
+        || candidate.contains("://")
+        || candidate.chars().any(|c| c.is_control())
+    {
+        return None;
+    }
+
+    let mut clean_segments = Vec::new();
+    for segment in candidate.split('/') {
+        if segment == "." || segment == ".." {
+            return None;
+        }
+        if !segment.is_empty() {
+            clean_segments.push(segment);
+        }
+    }
+
+    if clean_segments.is_empty() {
+        return Some("/".to_string());
+    }
+    let joined = format!("/{}", clean_segments.join("/"));
+    if candidate.ends_with('/') && joined != "/" {
+        Some(format!("{joined}/"))
+    } else {
+        Some(joined)
+    }
+}
+
+fn matches_allow_list(normalized_path: &str) -> bool {
+    EXACT_PERMITTED_TUNNEL_PATHS.contains(&normalized_path)
+        || PREFIX_PERMITTED_TUNNEL_PATHS
+            .iter()
+            .any(|prefix| normalized_path.starts_with(prefix))
+}
+
+/// Returns true only when `path` resolves to a public TinyCloud protocol
+/// route on `tinycloud-node`, normalizing percent-encoded segments and
+/// rejecting non-canonical path segments.
+pub(crate) fn is_permitted_tunnel_path(path: &str) -> bool {
+    if validate_request_path(path).is_err() {
+        return false;
+    }
+
+    let end = path.find(['?', '#']).unwrap_or(path.len());
+    let path_only = &path[..end];
+    if path_only.is_empty() || path_only.contains('\\') || !has_valid_percent_escapes(path_only) {
+        return false;
+    }
+
+    let Ok(pass1) = percent_encoding::percent_decode_str(path_only).decode_utf8() else {
+        return false;
+    };
+    let pass1 = pass1.into_owned();
+    let pass2 = decode_safe_pass(&pass1);
+    let pass3 = decode_safe_pass(&pass2);
+
+    for candidate in [path_only, pass1.as_str(), pass2.as_str(), pass3.as_str()] {
+        let Some(normalized) = normalize_and_validate_candidate(candidate) else {
+            return false;
+        };
+        if !matches_allow_list(&normalized) {
+            return false;
+        }
+    }
+    true
+}
+
 /// Headers that must never be forwarded verbatim across the tunnel's proxy
 /// boundary: RFC 7230 §6.1 hop-by-hop headers (connection-management state
-/// meaningful only to one physical leg of the proxy, never the other), plus
-/// `content-length`/`transfer-encoding`, which describe framing for a body
-/// this proxy has already fully reassembled (request side) or buffered and
-/// re-chunked into `responseBody` frames (response side) — forwarding a
-/// stale value here can desync the receiving side's framing rather than
-/// merely being redundant.
+/// meaningful only to one physical leg of the proxy, never the other),
+/// `content-length`/`transfer-encoding`, and `cookie`/`set-cookie`.
 fn should_strip_forwarded_header(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     matches!(
@@ -128,6 +268,8 @@ fn should_strip_forwarded_header(name: &str) -> bool {
             | "te"
             | "trailer"
             | "content-length"
+            | "cookie"
+            | "set-cookie"
     ) || lower.starts_with("proxy-")
 }
 
@@ -560,6 +702,10 @@ fn handle_frame(
                 spawn_send_error(sink, id, reason);
                 return;
             }
+            if !is_permitted_tunnel_path(&path) {
+                spawn_send_forbidden(sink, id);
+                return;
+            }
             if pending.len() >= max_pending {
                 spawn_send_error(sink, id, "too many in-flight requests".to_string());
                 return;
@@ -623,6 +769,32 @@ fn spawn_send_error(sink: SharedSink, id: String, message: String) {
             TunnelFrame::Error {
                 id: Some(id),
                 message,
+            },
+        )
+        .await;
+    });
+}
+
+fn spawn_send_forbidden(sink: SharedSink, id: String) {
+    tokio::spawn(async move {
+        send_frame(
+            &sink,
+            TunnelFrame::Response {
+                id: id.clone(),
+                status: 403,
+                headers: vec![("content-type".to_string(), "application/json".to_string())],
+            },
+        )
+        .await;
+        send_frame(
+            &sink,
+            TunnelFrame::ResponseBody {
+                id,
+                chunk: base64::encode_config(
+                    br#"{"error":"route not permitted over tunnel"}"#,
+                    base64::STANDARD,
+                ),
+                done: true,
             },
         )
         .await;
@@ -890,7 +1062,7 @@ mod tests {
     }
 
     #[::core::prelude::v1::test]
-    fn should_strip_forwarded_header_covers_hop_by_hop_and_framing_headers() {
+    fn should_strip_forwarded_header_covers_hop_by_hop_framing_and_cookies() {
         for name in [
             "Connection",
             "connection",
@@ -902,6 +1074,10 @@ mod tests {
             "Content-Length",
             "Proxy-Authorization",
             "proxy-connection",
+            "Cookie",
+            "cookie",
+            "Set-Cookie",
+            "set-cookie",
         ] {
             assert!(
                 should_strip_forwarded_header(name),
@@ -912,10 +1088,61 @@ mod tests {
 
     #[::core::prelude::v1::test]
     fn should_strip_forwarded_header_leaves_ordinary_headers_alone() {
-        for name in ["Content-Type", "X-Custom", "Set-Cookie", "Authorization"] {
+        for name in ["Content-Type", "X-Custom", "Authorization"] {
             assert!(
                 !should_strip_forwarded_header(name),
                 "did not expect {name} to be stripped"
+            );
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn is_permitted_tunnel_path_enforces_protocol_allow_list() {
+        for allowed in [
+            "/healthz",
+            "/info",
+            "/version",
+            "/invoke",
+            "/delegate",
+            "/revoke",
+            "/attestation?nonce=123",
+            "/.well-known/tinycloud/node-keys",
+            "/.well-known/encryption/network/main",
+            "/delegation/status",
+            "/session/retire",
+            "/signed/kv",
+            "/hooks/tickets",
+            "/public/space-1/kv/100%25done",
+            "/encryption/networks",
+            "/policy/v3/challenges",
+            "/peer/generate/default",
+        ] {
+            assert!(
+                is_permitted_tunnel_path(allowed),
+                "expected permitted path: {allowed}"
+            );
+        }
+
+        for denied in [
+            "/",
+            "/admin",
+            "/admin/stats",
+            "/admin/quota",
+            "/metrics",
+            "/v1/names/test",
+            "/public/../admin/stats",
+            "/public/%2e%2e/admin/stats",
+            "/public/%252e%252e/admin/stats",
+            "/public/%25252e%25252e/admin/stats",
+            "/public/./secret",
+            "/public\\admin",
+            "/%61dmin/stats",
+            "/%69nvoke",
+            "/invoke%zz",
+        ] {
+            assert!(
+                !is_permitted_tunnel_path(denied),
+                "expected denied path: {denied}"
             );
         }
     }
