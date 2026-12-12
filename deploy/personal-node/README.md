@@ -1,19 +1,107 @@
 # Run a personal TinyCloud node
 
-This ordinary-server profile runs a single node with local SQLite, local blocks, and Caddy HTTPS. It pins the published **1.22.0** node image by immutable digest in [`compose.yaml`](compose.yaml): the multi-platform index pushed by the `docker.yml` run for the `v1.22.0` tag. Caddy **2.10.2** is pinned by its multi-platform image digest there too. The previous published image, 1.20.6, is used only to rehearse an upgrade and restore-based rollback. Pin by digest; do not use a mutable tag such as `latest`.
+## Why
 
-This is **not** a TEE: the VPS operator and its host can access the filesystem and key. No hardware attestation, dstack KMS isolation, or cross-host account migration is claimed. This guide does not configure registry discovery or hosted-to-owned-node replication (TC-1280/TC-1283). TLS authenticates your domain but does not attest the machine.
+TinyCloud should be usable sovereignly. This means if TinyCloud Labs as an organization goes away, you should still be able to use the technology. You should be able to use it without interference from anyone. And you should be fully in control of where your data lives and who has access to it.
 
-## Preflight
+We use the same tools as crypto, which already lets people use money in a sovereign way. This is how we apply them to data.
 
-- Own an ordinary Linux VPS with Docker Engine and Compose v2, `bash`, `curl`, `jq`, `openssl`, `tar`, `sudo`, Node.js 22 and npm. Clone this repository at the revision carrying the guide. Check that ports 80/443 are free, the domain A/AAAA record points to the VPS, and incoming 80/443 are allowed for Caddy certificate issuance and HTTPS. Do not expose the node's unauthenticated metrics port 8001, Docker socket, or its plain HTTP port 8000.
-- Store node data on a persistent local filesystem with available disk for both the live data and a full backup. `node.sh init` sets only that dedicated data directory to UID/GID 1000, the non-root image user. Confirm host backups and access controls before admitting users.
-- Choose a unique `NODE_HOME` path for this installation. Keep its `node.env` (node identity root) and your owner-held Ethereum private key separate, private and recoverable. Never put either in git, CI logs, or a public volume. Back up the node identity independently of the data. Preserve the original root through upgrades: changing it changes node identity and can make encrypted/sealed state unreadable.
-- There is **no** hosted billing/quota URL in this profile. The ordinary node still depends on its chosen wallet/signing client and, for public HTTPS, DNS and the CA. Review the EGPL-1.5 license and host hardening for your deployment.
+This is a little more involved and more technical, but sovereignty requires you to be more involved. We think TinyCloud should be available and accessible to everyone, which is why we built it as a service. This guide is for those who are called to sovereignty.
 
-All commands below use the same [`node.sh`](node.sh) operations invoked by [the CI rehearsal](ci.sh). Run them from the repository root. No production credentials or hosted services are used by CI.
+There are two ways to run your own node:
 
-## Provision and launch
+- **[On your Mac or Linux computer](#local-personal-node-macos--linux).** One install, a background service for your user, and a menu bar icon. This is the easy path.
+- **[On a Linux server with Docker Compose](#vps-docker-compose).** An always-on node on your own domain, with Caddy HTTPS.
+
+## Local personal node (macOS & Linux)
+
+### Install
+
+On a Mac, with [Homebrew](https://brew.sh):
+
+```bash
+brew install tinycloudlabs/tap/tinycloud
+tinycloud setup
+```
+
+On a Mac or Linux computer with Node.js:
+
+```bash
+npm install -g @tinycloud/cli
+tinycloud setup
+```
+
+Homebrew installs the TinyCloud CLI and this node together. `tinycloud setup` installs the node as a service for your user (launchd on macOS, a systemd user unit on Linux), starts it on `127.0.0.1` and pins the node's DID in your CLI profile. The service starts at login and restarts if the node exits unexpectedly. A Homebrew install points the service at Homebrew's stable `opt/tinycloud-node` link, so `brew upgrade` keeps it running on the new version.
+
+The node's public API listens on `127.0.0.1` only and answers browser apps such as `https://tinycloud.one` and `https://openkey.so` straight away.
+
+On macOS, the node keeps your content in a `Storage.noindex` folder, so Spotlight leaves it out of search.
+
+### Day to day
+
+```bash
+tinycloud node status
+tinycloud node start
+tinycloud node stop
+tinycloud node restart
+tinycloud node logs
+tinycloud node doctor
+tinycloud node tray --install-autostart
+```
+
+`status` shows whether the node is running, its address and its DID. `logs` shows recent output, read from the log files when the node is stopped. `doctor` checks the installation and says what to fix. `tray --install-autostart` adds a TinyCloud icon to the menu bar (or a Linux desktop tray) and opens it at login.
+
+### Reach your node from other devices
+
+```bash
+tinycloud node link enable
+tinycloud node remote enable tinycloud-link
+```
+
+`link enable` claims a `*.local.tinycloud.link` name and a real certificate for HTTPS on your local network; the certificate's private key stays on your computer. `remote enable tinycloud-link` gives the node a `tinycloud.link` name reachable from anywhere: the node dials out to the relay, so you open no ports. `tinycloud node remote enable tailscale` and `tinycloud node remote enable cloudflare` serve it through your own Tailscale tailnet or Cloudflare Tunnel instead.
+
+### Back up your node key
+
+Your node has its own key. It is the node's identity, and owners who host data on the node delegate to it.
+
+```bash
+tinycloud node key backup
+```
+
+This asks for a passphrase and writes a sealed backup of the node key. Keep the backup and the passphrase in separate places, both off this computer. Make the backup as soon as setup finishes.
+
+**If you lose the node key**, the node cannot start as itself again and the data it holds can no longer be read: treat the node and its data as gone. With the backup, the node comes back with the same identity and data.
+
+### The service commands underneath
+
+The CLI drives the `tinycloud-node` binary. Its service commands are available directly:
+
+```bash
+tinycloud-node node service install --port 8081 --json
+tinycloud-node node service status --json
+tinycloud-node node service start
+tinycloud-node node service stop
+tinycloud-node node service restart
+tinycloud-node node service uninstall
+```
+
+`install` writes a first-run `tinycloud.toml` if none exists. `--port` sets the public API port in it; the API stays on `127.0.0.1` unless the config names another address. `--json` prints the installed service's status: `configPath`, `dataPath`, `publicApi`, `keyBackend`, `version` and `nodeDid`. `TINYCLOUD_NODE_CONFIG_ROOT` moves config, data and logs to one directory on both macOS and Linux.
+
+## VPS (Docker Compose)
+
+This ordinary-server profile runs one node with local SQLite, local blocks and Caddy HTTPS. [`compose.yaml`](compose.yaml) pins the published **1.22.0** node image and Caddy **2.10.2**, each by its multi-platform image digest. The image's entrypoint is `/tinycloud-node`, which starts the server; `compose.yaml` mounts this directory's [`tinycloud.toml`](tinycloud.toml) over the config bundled in the image. Pin by digest; do not use a mutable tag such as `latest`.
+
+### Preflight
+
+- An ordinary Linux VPS with Docker Engine and Compose v2, `bash`, `curl`, `jq`, `openssl`, `tar`, `sudo`, Node.js 22 and npm. Clone this repository at the revision carrying the guide.
+- A domain you own, with its A/AAAA record pointing at the VPS, and ports 80 and 443 free and reachable so Caddy can get a certificate and serve HTTPS. Only Caddy's 80 and 443 are public: keep the node's HTTP port 8000, its metrics port 8001 and the Docker socket off the internet.
+- A persistent local filesystem with room for the live data and a full backup. `node.sh init` sets only that dedicated data directory to UID/GID 1000, the image's non-root user.
+- A unique `NODE_HOME` path for this installation. Keep its `node.env` (the node identity root) and your Ethereum private key separate, private and recoverable, and never in git, CI logs or a public volume. Back up the node identity independently of the data, and keep the original root through upgrades: it is the node's identity.
+- This profile has no hosted billing or quota URL. The EGPL-1.5 license applies.
+
+Every command below is a [`node.sh`](node.sh) operation that [the CI rehearsal](ci.sh) also runs. Run them from the repository root.
+
+### Provision and launch
 
 ```bash
 npm ci --prefix test/probe
@@ -24,11 +112,11 @@ bash deploy/personal-node/node.sh start
 bash deploy/personal-node/node.sh check-version 1.22.0
 ```
 
-Replace `node.example.com` with the domain you own. `init` writes a unique 48-byte random Static root to a `0600` private `node.env`; it is never echoed. The profile mounts a keyless TOML that replaces the config bundled in the image and fails closed when the installation root is absent. `check-missing-key` must run before `start`; it requires the node's exact `Missing secret` diagnostic and rejects unrelated failures without printing their logs. The upgrade rehearsal starts from the 1.20.6 image; CI runs the bare image check (`check-bare-image-missing-key`) on 1.22.0, starting the image with no mount, key or environment and requiring the same `Missing secret` diagnostic. Caddy obtains and renews a public certificate; do not bypass its trust verification.
+Replace `node.example.com` with your domain. `init` writes a unique 48-byte random Static root to a `0600` private `node.env` and never prints it. The mounted keyless `tinycloud.toml` makes the node refuse to start without that root. `check-missing-key` runs before `start`: it requires the node's exact `Missing secret` diagnostic and rejects any other failure without printing its logs. CI also starts the bare image with no mount, key or environment (`check-bare-image-missing-key`) and requires the same diagnostic. Caddy obtains and renews a public certificate.
 
-The 1.20.6 and 1.22.0 config loaders accept both the legacy single-underscore nesting (`TINYCLOUD_KEYS_TYPE`, `TINYCLOUD_STORAGE_DATADIR`) and canonical double-underscore nesting (`TINYCLOUD_KEYS__TYPE`, `TINYCLOUD_STORAGE__DATADIR`). They merge canonical values last when both are set. This profile uses the canonical form; the existing dstack Compose retains its working single-underscore key-type setting.
+The config loader accepts both single-underscore nesting (`TINYCLOUD_KEYS_TYPE`, `TINYCLOUD_STORAGE_DATADIR`) and canonical double-underscore nesting (`TINYCLOUD_KEYS__TYPE`, `TINYCLOUD_STORAGE__DATADIR`), and applies canonical values last when both are set. This profile uses the canonical form.
 
-To prove owner-held EOA operations, place your own wallet's 32-byte hexadecimal private key (without `0x`) in a separate `0600` file outside `NODE_HOME`, then run:
+To prove owner-held EOA operations, put your wallet's 32-byte hexadecimal private key (without `0x`) in its own `0600` file outside `NODE_HOME`, then run:
 
 ```bash
 bash deploy/personal-node/node.sh seed /secure/path/owner.key
@@ -36,11 +124,11 @@ bash deploy/personal-node/node.sh restart
 bash deploy/personal-node/node.sh verify /secure/path/owner.key
 ```
 
-The pinned `@tinycloud/node-sdk` signs in, hosts an owned space, writes and reads a KV object and a SQL row. The `verify` operation checks their exact values and the node's public identity after restart. Do not put a key on the command line; only its file path is passed. Your wallet key is **not** included in the node backup and must be retained separately.
+The pinned `@tinycloud/node-sdk` signs in, hosts an owned space, and writes and reads a KV object and a SQL row. `verify` checks their exact values and the node's public identity after the restart. Only the key file's path is passed on the command line. Your wallet key is not part of the node backup; keep it separately.
 
-## Offline backup and fresh restore
+### Offline backup and fresh restore
 
-Stop writes before backup. `backup` stops the node, archives the entire `/data` tree while SQLite and SQL actors are closed, encrypts `node.env` as a separate artifact, then restarts the node. The data archive itself is **not encrypted**; protect it as sensitive data or encrypt it using your backup system. The passphrase file is not included in either artifact. Retain both the backup and passphrase in independent secure locations. Test recovery regularly.
+`backup` stops the node, archives the whole `/data` tree while SQLite and SQL actors are closed, encrypts `node.env` as a separate artifact and restarts the node. Keep the data archive somewhere private, or encrypt it with your backup tool. The passphrase file is in neither artifact. Keep the backup and the passphrase in separate secure places, and test recovery regularly.
 
 ```bash
 # Generate a strong private passphrase file outside the node and backup tree.
@@ -59,11 +147,13 @@ bash deploy/personal-node/node.sh check-version 1.22.0
 bash deploy/personal-node/node.sh verify /secure/path/owner.key
 ```
 
-Use a fresh host/directory, not two live nodes serving the same identity and domain at once. Stop the old node before DNS cutover; wait for the new host's Caddy certificate, then verify before admitting clients. If verification fails, stop the destination and revert DNS to the old host. `verify` compares the public node DID saved before backup and the signed KV/SQL data; a different root fails rather than silently rotating. The backup is a full offline snapshot, **not** continuous replication. TLS ACME state is not in the backup, and a restore needs a reachable domain and valid certificate again.
+Restore into a fresh host or directory, and run one live node per identity and domain. Stop the old node before the DNS cutover, wait for the new host's certificate, then verify before admitting clients. If verification fails, stop the destination and point DNS back at the old host. `verify` compares the node DID saved before the backup and the signed KV and SQL data, so a different root fails instead of quietly rotating the identity. The backup is a full offline snapshot. Caddy's ACME state is not in it: the restored host gets its certificate again from the reachable domain.
 
-## Upgrade and rollback rehearsal
+### Upgrade and rollback
 
-CI executes [`ci.sh`](ci.sh) on a clean runner: a fresh 1.22.0 installation with missing-key denial, an unrelated-failure negative control, the bare 1.22.0 image's missing-key failure, signed data and restart; then 1.20.6 → 1.22.0, with data checks before and after restart, fresh-volume restores, and rollback by restoring the **pre-upgrade** snapshot into another fresh instance on 1.20.6. An in-place downgrade of a migrated database is not supported. A normal new installation starts directly on 1.22.0; do not install 1.20.6 except to rehearse this upgrade.
+Take and verify an offline backup, stop the node, change the pinned image to a reviewed released digest, start it and verify identity and signed data. If verification fails, stop the candidate and restore the pre-upgrade backup into a fresh instance of the previous image. Never start an older binary against a database a newer one has migrated: an older image refuses to start when the database records a migration it does not ship.
+
+CI rehearses this on a clean runner with [`ci.sh`](ci.sh): a fresh install on the current pin with the missing-key checks, signed data and a restart, then an upgrade from the previous image named in [`node.sh`](node.sh) with data checks before and after restart, fresh-volume restores, and a rollback that restores the pre-upgrade snapshot into another fresh instance of the previous image. Moving the pin to a later release means updating the current and previous images in `compose.yaml`, `node.sh` and `ci.sh` together and running the published-image CI job for the new pair.
 
 ```bash
 # Run only on a disposable isolated runner with permission to create Docker
@@ -71,16 +161,6 @@ CI executes [`ci.sh`](ci.sh) on a clean runner: a fresh 1.22.0 installation with
 bash deploy/personal-node/ci.sh
 ```
 
-### What 1.22.0 changes for an upgrade from 1.20.6
+For a Caddy update, choose a reviewed release and resolve its published multi-platform index digest (for example, from the [Docker Hub tag metadata](https://hub.docker.com/v2/repositories/library/caddy/tags/2.10.2)). Replace only the `caddy@sha256:…` reference in `compose.yaml`, run the published-image CI job, and check certificate issuance and renewal on a staging domain before upgrading a live proxy. Keep the Caddy `/data` and `/config` volumes, and do not switch to a mutable tag.
 
-- **Database migrations.** The upgrade applies seven migrations that 1.20.6 does not ship: `m20261014_000000_delegation_cid_alias`, `m20261015_000000_delegation_cursor_index`, `m20261017_000000_epoch_order_space_index` and `m20261018_000000_epoch_head` (1.21.0), `m20261020_000000_current_kv_key_c_index` (1.21.3, an index on PostgreSQL), `m20261021_000000_sql_store_manifest` (1.21.8, two empty tables) and `m20261022_000000_encryption_network_key` (1.21.9, a table and a nullable column, not yet used). 1.22.0 itself adds none. An older image refuses to start against a database that has recorded a migration it does not ship.
-- **Rollback needs the restore.** Because of those migrations, rolling back from 1.22.0 means restoring the pre-upgrade backup into a fresh instance of the 1.20.6 image, as `ci.sh` does for its last instance. Take and verify that backup before the upgrade; data written after it is not in it.
-- **Named keys and delegated SQL caveats are disabled.** `[global.encryption_network] named_keys_v1` and `[global.sql] delegated_caveats_enforced` default to off, and this profile does not set them. With them off, named-key routes are not mounted, a `tinycloud.sql/*` delegation carrying `tables`, `columns` or `readOnly` caveats is refused as an unsupported caveat, and `/version` does not list `encryption-named-keys-v1` or `sql-delegated-caveats-v1`. `check-version` asserts that neither feature is listed. Enabling either is outside this guide and is not exercised by CI.
-
-### A later upgrade
-
-Take and verify an offline backup as above, stop the node, change the pinned image only to a reviewed released digest, start and verify identity and signed data. If verification fails, stop the candidate and restore that pre-upgrade backup to a fresh instance of the previous image; never blindly start the older binary against migrated data. Moving the pin to a later release also means updating the previous/current pair in [`node.sh`](node.sh) and [`ci.sh`](ci.sh) and running the published-image CI job for that pair.
-
-For a Caddy update, choose a reviewed release and resolve its published multi-platform index digest (for example, from the [Docker Hub tag metadata](https://hub.docker.com/v2/repositories/library/caddy/tags/2.10.2)). Replace only the `caddy@sha256:…` reference in `compose.yaml`, run the published-image CI job and verify HTTPS certificate issuance and renewal on a staging domain before upgrading a live proxy. Retain the Caddy `/data` and `/config` volumes; do not switch to a mutable tag.
-
-The [personal-node workflow](../../.github/workflows/personal-node.yml) is the acceptance evidence only when its `published-images` job is green; its `dstack-profile` and `dstack-config-source` jobs cover the separate dstack Compose profile and the shipped key configuration. Record the successful run URL and exact image versions/digests in TC-1282; no CI result here authorizes a production deployment or a stronger sovereignty claim.
+The [personal-node workflow](../../.github/workflows/personal-node.yml) runs this guide: its `published-images` job is the evidence for the steps above, and its `dstack-profile` and `dstack-config-source` jobs cover the separate dstack Compose profile and the shipped key configuration.
