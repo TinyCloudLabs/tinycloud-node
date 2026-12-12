@@ -24,6 +24,7 @@ pub(crate) mod encoding;
 pub mod error;
 pub mod identity;
 pub mod ids;
+pub mod seal;
 pub mod subsets;
 
 pub use encoding::{
