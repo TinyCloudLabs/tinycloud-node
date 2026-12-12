@@ -398,7 +398,7 @@ operation (`with_at_rest`), and the node's repository declares `SealPath::SqlArt
   runs before the SQLite writer lock, since it may create the space's key; sealing runs in
   `spawn_blocking`.
 - **Errors:** keys locked, missing or the encrypt gate closed → 503 (`SqlError::Unavailable`,
-  `DuckDbError::Unavailable`). `UnknownKey`, a malformed header, a header length that disagrees
+  `DuckDbError::AtRestUnavailable`). `UnknownKey`, a malformed header, a header length that disagrees
   with the row, a stored length that disagrees with it, a manifest tag that doesn't match the row
   (or is missing where one is required), and any AEAD failure → 500 integrity; `Unsupported`
   (header or column `2..=9`) → 500 "upgrade the node"; a legacy part in `strict` → 500. A sealed

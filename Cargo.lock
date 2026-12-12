@@ -6092,6 +6092,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "lru"
+version = "0.19.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d4e2a1b977b42ee8b53a2a4adbd1183431c493f1d1960b7ccd893e2f0b9407ba"
+dependencies = [
+ "hashbrown 0.17.2",
+]
+
+[[package]]
 name = "lru-slab"
 version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -10888,7 +10897,7 @@ dependencies = [
  "k256",
  "libc",
  "libp2p",
- "lru 0.12.5",
+ "lru 0.19.2",
  "ml-kem",
  "multihash-derive 0.9.1",
  "p256 0.13.2",
@@ -10958,7 +10967,7 @@ dependencies = [
  "lazy_static",
  "libc",
  "libp2p-identity",
- "lru 0.12.5",
+ "lru 0.19.2",
  "multer",
  "native-tls",
  "opentelemetry",

@@ -4522,7 +4522,7 @@ fn duckdb_error_to_status(err: &DuckDbError) -> Status {
             note_error_code(ErrorCode::DiskHeadroom);
             Status::new(507)
         }
-        DuckDbError::Unavailable => Status::ServiceUnavailable,
+        DuckDbError::Unavailable | DuckDbError::AtRestUnavailable => Status::ServiceUnavailable,
         DuckDbError::IngestError(_)
         | DuckDbError::ExportError(_)
         | DuckDbError::ImportError(_)

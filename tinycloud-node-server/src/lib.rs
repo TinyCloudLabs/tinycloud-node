@@ -763,14 +763,14 @@ pub async fn reconcile_purge_ledger(
     config: &Config,
 ) -> Result<space_lifecycle::reconcile::ReconcileReport> {
     let conn = connect_database(config).await?;
-    tinycloud_core::db::migrate(&conn).await?;
-    let (runtime, ledger) = space_lifecycle_runtime(config, &conn)
+    Box::pin(tinycloud_core::db::migrate(&conn)).await?;
+    let (runtime, ledger) = Box::pin(space_lifecycle_runtime(config, &conn))
         .await?
         .context("space lifecycle is off: set TINYCLOUD_HOST_ID and TINYCLOUD_PURGE_LEDGER_KEYS")?;
     let deleting_fences = tinycloud_core::kv_orphans::deleting_fences(&conn).await?;
     let blocks: BlockStores = match &config.storage.blocks {
-        Either::A(s3) => Either::A(s3.open_with_deleting(&deleting_fences).await?),
-        Either::B(local) => Either::B(local.open().await?),
+        Either::A(s3) => Either::A(Box::pin(s3.open_with_deleting(&deleting_fences)).await?),
+        Either::B(local) => Either::B(Box::pin(local.open()).await?),
     };
     let repository: Arc<dyn DatabaseArtifactRepository> = Arc::new(
         SeaOrmDatabaseArtifactRepository::new(conn.clone())
@@ -827,15 +827,14 @@ pub async fn reconcile_purge_ledger(
         },
     };
     let runtime = runtime.with_storage_layout(stores.layout().map_err(anyhow::Error::msg)?);
-    runtime
-        .reconcile(&stores)
+    Box::pin(runtime.reconcile(&stores))
         .await
         .context("purge ledger reconciliation failed")
 }
 
 pub async fn app(config: &Figment) -> Result<Rocket<Build>> {
     let tinycloud_config = config.extract::<Config>()?;
-    app_with_control(config, &tinycloud_config, None).await
+    Box::pin(app_with_control(config, &tinycloud_config, None)).await
 }
 
 /// Resolve startup configuration without opening a key, database, or socket.
@@ -1359,22 +1358,22 @@ pub async fn app_with_control(
     // `lock_timeout`; the second pass in `new_with_encryption` finds the
     // history current, then runs the CID-alias backfill with the column key
     // before any request is served.
-    tinycloud_core::db::migrate(&database_connection).await?;
-    let lifecycle = space_lifecycle_runtime(&tinycloud_config, &seed_conn).await?;
+    Box::pin(tinycloud_core::db::migrate(&database_connection)).await?;
+    let lifecycle = Box::pin(space_lifecycle_runtime(&tinycloud_config, &seed_conn)).await?;
     let deleting_fences = tinycloud_core::kv_orphans::deleting_fences(&database_connection).await?;
     let mut block_store: BlockStores = match &tinycloud_config.storage.blocks {
-        Either::A(s3) => Either::A(s3.open_with_deleting(&deleting_fences).await?),
-        Either::B(local) => Either::B(local.open().await?),
+        Either::A(s3) => Either::A(Box::pin(s3.open_with_deleting(&deleting_fences)).await?),
+        Either::B(local) => Either::B(Box::pin(local.open()).await?),
     };
     // TC-887: before the orphan collector's clone, so it names sealed copies.
     storage::attach_at_rest(&mut block_store, &at_rest_runtime);
     let orphan_store = block_store.clone();
-    let tinycloud = TinyCloud::new_with_encryption(
+    let tinycloud = Box::pin(TinyCloud::new_with_encryption(
         database_connection,
         block_store,
         key_setup.setup(()).await?,
         Some(column_encryption.clone()),
-    )
+    ))
     .await?
     .with_sql_sizes(sql_sizes.clone())
     .with_delegated_sql_caveats(tinycloud_config.sql.delegated_caveats_enforced)
@@ -1592,7 +1591,7 @@ pub async fn app_with_control(
     ::tracing::info!(spaces = seeded_spaces, "seeded block-store space sizes");
     // TC-887: at-rest keys (after migrations). Off unless configured; an
     // `encrypt`/`strict` mode whose escrow gate fails stops the boot here.
-    at_rest::setup(
+    Box::pin(at_rest::setup(
         &at_rest_runtime,
         &tinycloud_config.at_rest,
         &tinycloud_config.storage,
@@ -1602,7 +1601,7 @@ pub async fn app_with_control(
         tinycloud.sqlite_writer_lock(),
         tee_context.as_ref(),
         dstack_indication(&tinycloud_config.tee),
-    )
+    ))
     .await?;
     at_rest_runtime.spawn_gate_retry(std::time::Duration::from_secs(30));
     #[cfg(feature = "tc-bench-v1")]

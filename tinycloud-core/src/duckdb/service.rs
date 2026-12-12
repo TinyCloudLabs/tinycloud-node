@@ -957,7 +957,7 @@ fn is_stale_cache_name(name: &str) -> bool {
 /// `DuckDbError` has no retryable-unavailable variant (adding one would reach
 /// every route mapping), so an exhausted `ArtifactChanged` stays `Internal`.
 /// The artifact size limits answer 507, as for SQL (TC-2961). Unavailable
-/// at-rest keys (TC-887) are `Unavailable`: nothing was written or read.
+/// at-rest keys (TC-887) are `AtRestUnavailable`: nothing was written or read.
 fn artifact_error_to_duckdb(err: DatabaseArtifactError) -> DuckDbError {
     match err {
         DatabaseArtifactError::StorageLimit | DatabaseArtifactError::WriteLimitExceeded { .. } => {
@@ -967,7 +967,7 @@ fn artifact_error_to_duckdb(err: DatabaseArtifactError) -> DuckDbError {
         DatabaseArtifactError::ReplacementBusy => DuckDbError::Unavailable,
         DatabaseArtifactError::SpaceDeleted => DuckDbError::SpaceDeleted,
         DatabaseArtifactError::LifecycleUnavailable => DuckDbError::LifecycleUnavailable,
-        DatabaseArtifactError::AtRestUnavailable => DuckDbError::Unavailable,
+        DatabaseArtifactError::AtRestUnavailable => DuckDbError::AtRestUnavailable,
         err => DuckDbError::Internal(err.to_string()),
     }
 }
@@ -1490,7 +1490,10 @@ mod tests {
                 false,
             )
             .await;
-        assert!(matches!(read, Err(DuckDbError::Unavailable)), "{read:?}");
+        assert!(
+            matches!(read, Err(DuckDbError::AtRestUnavailable)),
+            "{read:?}"
+        );
     }
 
     #[tokio::test]
