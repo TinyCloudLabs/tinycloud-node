@@ -1,0 +1,1015 @@
+//! Bounded read-audit invocation and expired/revoked leaf delegation pruners.
+
+use crate::hash::Hash;
+use crate::models::{
+    abilities, delegation, delegation_cid_alias, delegation_mode, invocation, owner_share_policy,
+    policy_delegation, policy_edge, policy_v3_registration, policy_v3_root, policy_v3_session,
+    revocation, space_purge_shared_residue,
+};
+use crate::relationships::{invoked_abilities, parent_delegations};
+use sea_orm::{
+    sea_query::{Condition, Expr},
+    ColumnTrait, ConnectionTrait, DbBackend, DbErr, EntityTrait, QueryFilter, QueryOrder,
+    QuerySelect, Statement, TransactionTrait,
+};
+use std::collections::{BTreeSet, HashMap, HashSet};
+use time::OffsetDateTime;
+use tinycloud_auth::ipld_core::cid::Cid;
+
+const DELETE_CHUNK_SIZE: usize = 200;
+
+/// Bounded deletion of unreferenced `invocation` rows older than `older_than`
+/// under [`crate::space_purge_records::operation`].
+///
+/// Deletes in FK order (`invoked_abilities` -> `parent_delegation WHERE child`
+/// -> `invocation`) only rows with `issued_at < older_than` having no
+/// references in `kv_write`, `kv_delete` (`invocation_id` or
+/// `deleted_invocation_id`), `current_kv`, `event_order`, `kv_erasure`,
+/// `kv_erasure_release`, or `space_purge_shared_residue`. Never modifies
+/// `invocation_replay` (`spend_replays`).
+pub async fn prune_expired_read_invocations<C: ConnectionTrait + TransactionTrait>(
+    conn: &C,
+    older_than: OffsetDateTime,
+    batch_rows: u64,
+    max_batches: u32,
+) -> Result<u64, DbErr> {
+    if batch_rows == 0 || max_batches == 0 {
+        return Ok(0);
+    }
+    let mut deleted = 0u64;
+    for _ in 0..max_batches {
+        let tx = conn.begin().await?;
+        crate::space_purge_records::operation(&tx).await?;
+        let ids: Vec<Hash> = invocation::Entity::find()
+            .select_only()
+            .column(invocation::Column::Id)
+            .filter(invocation::Column::IssuedAt.lt(older_than))
+            .filter(Expr::cust(
+                "NOT EXISTS (SELECT 1 FROM kv_write w WHERE w.invocation = invocation.id) \
+                 AND NOT EXISTS (SELECT 1 FROM kv_delete d WHERE d.invocation_id = invocation.id) \
+                 AND NOT EXISTS (SELECT 1 FROM kv_delete d2 WHERE d2.deleted_invocation_id = invocation.id) \
+                 AND NOT EXISTS (SELECT 1 FROM current_kv ck WHERE ck.invocation = invocation.id) \
+                 AND NOT EXISTS (SELECT 1 FROM event_order e WHERE e.event = invocation.id) \
+                 AND NOT EXISTS (SELECT 1 FROM kv_erasure ke WHERE ke.delete_invocation = invocation.id) \
+                 AND NOT EXISTS (SELECT 1 FROM kv_erasure_release kr WHERE kr.invocation = invocation.id) \
+                 AND NOT EXISTS (SELECT 1 FROM space_purge_shared_residue r \
+                                 WHERE r.record_kind = 'invocation' AND r.record_id = invocation.id)",
+            ))
+            .order_by_asc(invocation::Column::IssuedAt)
+            .order_by_asc(invocation::Column::Id)
+            .limit(batch_rows)
+            .into_tuple::<Hash>()
+            .all(&tx)
+            .await?;
+
+        if ids.is_empty() {
+            tx.commit().await?;
+            break;
+        }
+        let fetched = ids.len() as u64;
+        let mut batch_deleted = 0u64;
+        for chunk in ids.chunks(DELETE_CHUNK_SIZE) {
+            invoked_abilities::Entity::delete_many()
+                .filter(invoked_abilities::Column::Invocation.is_in(chunk.iter().copied()))
+                .exec(&tx)
+                .await?;
+            parent_delegations::Entity::delete_many()
+                .filter(parent_delegations::Column::Child.is_in(chunk.iter().copied()))
+                .exec(&tx)
+                .await?;
+            batch_deleted += invocation::Entity::delete_many()
+                .filter(invocation::Column::Id.is_in(chunk.iter().copied()))
+                .exec(&tx)
+                .await?
+                .rows_affected;
+        }
+        tx.commit().await?;
+        deleted += batch_deleted;
+        if fetched < batch_rows {
+            break;
+        }
+    }
+    Ok(deleted)
+}
+
+/// Discovery pages read per batch (outside the purge lock).
+const DISCOVERY_PAGES_PER_BATCH: u32 = 4;
+
+/// CID codecs under which policy tables record a delegation hash.
+const POLICY_CID_CODECS: [u64; 2] = [0x55, 0x71];
+
+fn discovery_page_rows(batch_rows: u64) -> u64 {
+    batch_rows.clamp(100, 1000)
+}
+
+#[derive(Clone, Debug)]
+struct Member {
+    id: Hash,
+    delegatee: String,
+    expiry: Option<OffsetDateTime>,
+}
+
+/// Every stored encoding sharing one canonical hash. Families are admitted,
+/// verified and deleted as a unit.
+#[derive(Clone, Debug)]
+struct AliasFamily {
+    key: Hash,
+    /// The canonical hash, every alias id and every stored member id.
+    hashes: BTreeSet<Hash>,
+    /// Stored `delegation` rows, ordered by id.
+    members: Vec<Member>,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct ApprovedFamily {
+    family: AliasFamily,
+    effective_expiry: Option<OffsetDateTime>,
+    revoked: bool,
+    first_revoked_at: Option<OffsetDateTime>,
+}
+
+impl ApprovedFamily {
+    pub(super) fn member_ids(&self) -> Vec<Hash> {
+        self.family.members.iter().map(|m| m.id).collect()
+    }
+}
+
+/// Discovery position across the batches of one sweep.
+#[derive(Clone, Debug, Default)]
+pub(super) struct DiscoveryCursor {
+    after_id: Option<Hash>,
+    exhausted: bool,
+}
+
+#[derive(Debug, Default)]
+pub(super) struct SelectedBatch {
+    pub(super) families: Vec<ApprovedFamily>,
+    pub(super) scanned: u64,
+}
+
+#[derive(Clone, Debug)]
+struct StampRow {
+    original_canonical: Hash,
+    lease_cid: Hash,
+    new_end: OffsetDateTime,
+}
+
+#[derive(Clone, Debug)]
+struct LeaseRow {
+    original_canonical: Hash,
+    lease_cid: Hash,
+    state: String,
+    lease_expiry: OffsetDateTime,
+}
+
+#[derive(Clone, Debug)]
+struct RevocationRow {
+    id: Hash,
+    revoked: Hash,
+    revoked_at: Option<OffsetDateTime>,
+}
+
+fn insert_cid_hash(set: &mut HashSet<Hash>, value: &str) {
+    if let Ok(cid) = value.parse::<Cid>() {
+        set.insert(Hash::from(cid));
+    }
+}
+
+async fn policy_column_hits<C, E>(
+    conn: &C,
+    column: E::Column,
+    values: &[String],
+    hits: &mut HashSet<Hash>,
+) -> Result<(), DbErr>
+where
+    C: ConnectionTrait,
+    E: EntityTrait,
+{
+    for value in E::find()
+        .select_only()
+        .column(column)
+        .filter(column.is_in(values.iter().cloned()))
+        .into_tuple::<String>()
+        .all(conn)
+        .await?
+    {
+        insert_cid_hash(hits, &value);
+    }
+    Ok(())
+}
+
+/// Hashes among `hashes` that a policy table references, looked up by their
+/// CID strings rather than by reading whole tables.
+async fn load_policy_references<C: ConnectionTrait>(
+    conn: &C,
+    hashes: &[Hash],
+) -> Result<HashSet<Hash>, DbErr> {
+    let mut hits = HashSet::new();
+    for chunk in hashes.chunks(DELETE_CHUNK_SIZE / POLICY_CID_CODECS.len()) {
+        let values: Vec<String> = chunk
+            .iter()
+            .flat_map(|hash| {
+                POLICY_CID_CODECS
+                    .iter()
+                    .map(move |codec| hash.to_cid(*codec).to_string())
+            })
+            .collect();
+        policy_column_hits::<_, policy_v3_root::Entity>(
+            conn,
+            policy_v3_root::Column::RootCid,
+            &values,
+            &mut hits,
+        )
+        .await?;
+        policy_column_hits::<_, policy_v3_root::Entity>(
+            conn,
+            policy_v3_root::Column::PolicyCid,
+            &values,
+            &mut hits,
+        )
+        .await?;
+        policy_column_hits::<_, policy_v3_session::Entity>(
+            conn,
+            policy_v3_session::Column::SessionCid,
+            &values,
+            &mut hits,
+        )
+        .await?;
+        policy_column_hits::<_, policy_v3_session::Entity>(
+            conn,
+            policy_v3_session::Column::PolicyCid,
+            &values,
+            &mut hits,
+        )
+        .await?;
+        for column in [
+            policy_v3_registration::Column::PolicyCid,
+            policy_v3_registration::Column::PolicyRootCid,
+            policy_v3_registration::Column::EnforcementRootCid,
+        ] {
+            policy_column_hits::<_, policy_v3_registration::Entity>(
+                conn, column, &values, &mut hits,
+            )
+            .await?;
+        }
+        for column in [
+            owner_share_policy::Column::PolicyCid,
+            owner_share_policy::Column::RegistrationCid,
+            owner_share_policy::Column::OwnerDelegationCid,
+            owner_share_policy::Column::EnforcementDelegationCid,
+        ] {
+            policy_column_hits::<_, owner_share_policy::Entity>(conn, column, &values, &mut hits)
+                .await?;
+        }
+        policy_column_hits::<_, policy_delegation::Entity>(
+            conn,
+            policy_delegation::Column::DelegationCid,
+            &values,
+            &mut hits,
+        )
+        .await?;
+        for column in [
+            policy_edge::Column::ChildCid,
+            policy_edge::Column::ParentCid,
+        ] {
+            policy_column_hits::<_, policy_edge::Entity>(conn, column, &values, &mut hits).await?;
+        }
+    }
+    Ok(hits)
+}
+
+/// The alias families of `seeds`, in first-seen order, with every stored
+/// member of each family.
+async fn load_families<C: ConnectionTrait>(
+    conn: &C,
+    seeds: &[Hash],
+) -> Result<Vec<AliasFamily>, DbErr> {
+    let mut alias_rows = Vec::new();
+    for chunk in seeds.chunks(DELETE_CHUNK_SIZE) {
+        alias_rows.extend(
+            delegation_cid_alias::Entity::find()
+                .filter(
+                    Condition::any()
+                        .add(delegation_cid_alias::Column::Id.is_in(chunk.iter().copied()))
+                        .add(delegation_cid_alias::Column::Canonical.is_in(chunk.iter().copied())),
+                )
+                .all(conn)
+                .await?,
+        );
+    }
+    let canonicals: Vec<Hash> = alias_rows
+        .iter()
+        .map(|row| row.canonical)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    for chunk in canonicals.chunks(DELETE_CHUNK_SIZE) {
+        alias_rows.extend(
+            delegation_cid_alias::Entity::find()
+                .filter(delegation_cid_alias::Column::Canonical.is_in(chunk.iter().copied()))
+                .all(conn)
+                .await?,
+        );
+    }
+    let mut canonical_for_id = HashMap::new();
+    let mut encodings: HashMap<Hash, BTreeSet<Hash>> = HashMap::new();
+    for row in alias_rows {
+        canonical_for_id.insert(row.id, row.canonical);
+        encodings.entry(row.canonical).or_default().insert(row.id);
+    }
+
+    let mut order = Vec::new();
+    let mut by_key: HashMap<Hash, BTreeSet<Hash>> = HashMap::new();
+    for &seed in seeds {
+        let key = canonical_for_id.get(&seed).copied().unwrap_or(seed);
+        let hashes = by_key.entry(key).or_insert_with(|| {
+            order.push(key);
+            BTreeSet::from([key])
+        });
+        hashes.insert(seed);
+        if let Some(ids) = encodings.get(&key) {
+            hashes.extend(ids.iter().copied());
+        }
+    }
+
+    let all: Vec<Hash> = by_key
+        .values()
+        .flatten()
+        .copied()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let mut stored = HashMap::with_capacity(all.len());
+    for chunk in all.chunks(DELETE_CHUNK_SIZE) {
+        for (id, delegatee, expiry) in delegation::Entity::find()
+            .select_only()
+            .columns([
+                delegation::Column::Id,
+                delegation::Column::Delegatee,
+                delegation::Column::Expiry,
+            ])
+            .filter(delegation::Column::Id.is_in(chunk.iter().copied()))
+            .into_tuple::<(Hash, String, Option<OffsetDateTime>)>()
+            .all(conn)
+            .await?
+        {
+            stored.insert(
+                id,
+                Member {
+                    id,
+                    delegatee,
+                    expiry,
+                },
+            );
+        }
+    }
+
+    Ok(order
+        .into_iter()
+        .map(|key| {
+            let hashes = by_key.remove(&key).unwrap_or_default();
+            let members = hashes
+                .iter()
+                .filter_map(|hash| stored.get(hash).cloned())
+                .collect();
+            AliasFamily {
+                key,
+                hashes,
+                members,
+            }
+        })
+        .collect())
+}
+
+async fn load_renewal_rows<C: ConnectionTrait>(
+    conn: &C,
+    keys: &[Hash],
+) -> Result<(Vec<StampRow>, Vec<LeaseRow>), DbErr> {
+    if keys.is_empty() {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    let backend = conn.get_database_backend();
+    let mut stamps = Vec::new();
+    let mut leases = Vec::new();
+    for chunk in keys.chunks(DELETE_CHUNK_SIZE) {
+        let placeholders = (1..=chunk.len())
+            .map(|i| format!("${i}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let values: Vec<sea_orm::Value> = chunk
+            .iter()
+            .copied()
+            .map(|h| Vec::<u8>::from(h).into())
+            .collect();
+        for row in conn
+            .query_all(Statement::from_sql_and_values(
+                backend,
+                format!(
+                    "SELECT original_canonical, lease_cid, new_end \
+                     FROM renewal_stamp \
+                     WHERE original_canonical IN ({placeholders}) OR lease_cid IN ({placeholders})"
+                ),
+                values.clone(),
+            ))
+            .await?
+        {
+            stamps.push(StampRow {
+                original_canonical: row.try_get("", "original_canonical")?,
+                lease_cid: row.try_get("", "lease_cid")?,
+                new_end: row.try_get("", "new_end")?,
+            });
+        }
+        for row in conn
+            .query_all(Statement::from_sql_and_values(
+                backend,
+                format!(
+                    "SELECT original_canonical, lease_cid, state, lease_expiry \
+                     FROM renewal_lease \
+                     WHERE original_canonical IN ({placeholders}) OR lease_cid IN ({placeholders})"
+                ),
+                values,
+            ))
+            .await?
+        {
+            leases.push(LeaseRow {
+                original_canonical: row.try_get("", "original_canonical")?,
+                lease_cid: row.try_get("", "lease_cid")?,
+                state: row.try_get("", "state")?,
+                lease_expiry: row.try_get("", "lease_expiry")?,
+            });
+        }
+    }
+    Ok((stamps, leases))
+}
+
+async fn delete_renewal_rows_for_keys<C: ConnectionTrait>(
+    conn: &C,
+    keys: &[Hash],
+) -> Result<(), DbErr> {
+    if keys.is_empty() {
+        return Ok(());
+    }
+    let backend = conn.get_database_backend();
+    for chunk in keys.chunks(DELETE_CHUNK_SIZE) {
+        let placeholders = (1..=chunk.len())
+            .map(|i| format!("${i}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let values: Vec<sea_orm::Value> = chunk
+            .iter()
+            .copied()
+            .map(|h| Vec::<u8>::from(h).into())
+            .collect();
+        for table in ["renewal_stamp", "renewal_lease"] {
+            conn.execute(Statement::from_sql_and_values(
+                backend,
+                format!(
+                    "DELETE FROM {table} \
+                     WHERE lease_cid IN ({placeholders}) OR original_canonical IN ({placeholders})"
+                ),
+                values.clone(),
+            ))
+            .await?;
+        }
+    }
+    Ok(())
+}
+
+/// The families that pass every guard, in input order. A family is approved
+/// only when every member passes; one failing member keeps the whole family.
+async fn evaluate_families<C: ConnectionTrait>(
+    conn: &C,
+    families: Vec<AliasFamily>,
+    expired_before: OffsetDateTime,
+) -> Result<Vec<ApprovedFamily>, DbErr> {
+    if families.is_empty() {
+        return Ok(Vec::new());
+    }
+    let all_hashes: Vec<Hash> = families
+        .iter()
+        .flat_map(|f| f.hashes.iter().copied())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let member_ids: Vec<Hash> = families
+        .iter()
+        .flat_map(|f| f.members.iter().map(|m| m.id))
+        .collect();
+
+    // Guard 1: leaf-only across the family.
+    let mut parents_with_children = HashSet::new();
+    for chunk in all_hashes.chunks(DELETE_CHUNK_SIZE) {
+        parents_with_children.extend(
+            parent_delegations::Entity::find()
+                .select_only()
+                .column(parent_delegations::Column::Parent)
+                .filter(parent_delegations::Column::Parent.is_in(chunk.iter().copied()))
+                .into_tuple::<Hash>()
+                .all(conn)
+                .await?,
+        );
+    }
+
+    // Guard 3: policy references, by the family's CID strings.
+    let policy_refs = load_policy_references(conn, &all_hashes).await?;
+
+    // Guard 2 inputs: revocations of any family hash, and renewal rows.
+    let mut revocations = Vec::new();
+    for chunk in all_hashes.chunks(DELETE_CHUNK_SIZE) {
+        for (id, revoked, revoked_at) in revocation::Entity::find()
+            .select_only()
+            .columns([
+                revocation::Column::Id,
+                revocation::Column::Revoked,
+                revocation::Column::RevokedAt,
+            ])
+            .filter(revocation::Column::Revoked.is_in(chunk.iter().copied()))
+            .into_tuple::<(Hash, Hash, Option<OffsetDateTime>)>()
+            .all(conn)
+            .await?
+        {
+            revocations.push(RevocationRow {
+                id,
+                revoked,
+                revoked_at,
+            });
+        }
+    }
+    let (stamps, leases) = load_renewal_rows(conn, &all_hashes).await?;
+
+    // Guard 4: shared purge residue, keyed by delegation hashes and by the
+    // ids of their revocations.
+    let mut residue_keys = all_hashes.clone();
+    residue_keys.extend(revocations.iter().map(|r| r.id));
+    let mut residue = HashSet::new();
+    for chunk in residue_keys.chunks(DELETE_CHUNK_SIZE) {
+        residue.extend(
+            space_purge_shared_residue::Entity::find()
+                .select_only()
+                .column(space_purge_shared_residue::Column::RecordId)
+                .filter(
+                    space_purge_shared_residue::Column::RecordKind
+                        .is_in(["delegation", "revocation"]),
+                )
+                .filter(space_purge_shared_residue::Column::RecordId.is_in(chunk.iter().copied()))
+                .into_tuple::<Hash>()
+                .all(conn)
+                .await?,
+        );
+    }
+
+    // Guard 5 input: members granting `tinycloud.delegation/list`.
+    let mut list_granters = HashSet::new();
+    for chunk in member_ids.chunks(DELETE_CHUNK_SIZE) {
+        list_granters.extend(
+            abilities::Entity::find()
+                .select_only()
+                .column(abilities::Column::Delegation)
+                .filter(abilities::Column::Delegation.is_in(chunk.iter().copied()))
+                .filter(abilities::Column::Ability.eq("tinycloud.delegation/list"))
+                .into_tuple::<Hash>()
+                .all(conn)
+                .await?,
+        );
+    }
+
+    let mut approved = Vec::new();
+    for family in families {
+        if family.members.is_empty() {
+            continue;
+        }
+        if family.hashes.iter().any(|h| {
+            parents_with_children.contains(h) || policy_refs.contains(h) || residue.contains(h)
+        }) {
+            continue;
+        }
+        let family_revocations: Vec<&RevocationRow> = revocations
+            .iter()
+            .filter(|r| family.hashes.contains(&r.revoked))
+            .collect();
+        if family_revocations.iter().any(|r| residue.contains(&r.id)) {
+            continue;
+        }
+
+        let in_family = |a: &Hash, b: &Hash| family.hashes.contains(a) || family.hashes.contains(b);
+        let family_stamps: Vec<&StampRow> = stamps
+            .iter()
+            .filter(|s| in_family(&s.original_canonical, &s.lease_cid))
+            .collect();
+        let family_leases: Vec<&LeaseRow> = leases
+            .iter()
+            .filter(|l| in_family(&l.original_canonical, &l.lease_cid))
+            .collect();
+
+        let revoked_past_grace = family_revocations
+            .iter()
+            .any(|r| r.revoked_at.is_some_and(|at| at < expired_before));
+        let expired_past_grace = family
+            .members
+            .iter()
+            .all(|m| m.expiry.is_some_and(|exp| exp < expired_before));
+        let has_active_stamp = family_stamps.iter().any(|s| s.new_end >= expired_before);
+        let has_active_lease = family_leases
+            .iter()
+            .any(|l| l.state != "revoked" && l.lease_expiry >= expired_before);
+        let eligible =
+            revoked_past_grace || (expired_past_grace && !has_active_stamp && !has_active_lease);
+        if !eligible {
+            continue;
+        }
+
+        // Guard 5: wait while a list grantee still delegates outside the family.
+        let ids: Vec<Hash> = family.members.iter().map(|m| m.id).collect();
+        let mut still_delegates = false;
+        for member in family
+            .members
+            .iter()
+            .filter(|m| list_granters.contains(&m.id))
+        {
+            if delegation::Entity::find()
+                .select_only()
+                .column(delegation::Column::Id)
+                .filter(delegation::Column::Delegator.eq(&member.delegatee))
+                .filter(delegation::Column::Id.is_not_in(ids.iter().copied()))
+                .limit(1)
+                .into_tuple::<Hash>()
+                .one(conn)
+                .await?
+                .is_some()
+            {
+                still_delegates = true;
+                break;
+            }
+        }
+        if still_delegates {
+            continue;
+        }
+
+        let effective_expiry = if family.members.iter().any(|m| m.expiry.is_none()) {
+            None
+        } else {
+            family
+                .members
+                .iter()
+                .filter_map(|m| m.expiry)
+                .chain(family_stamps.iter().map(|s| s.new_end))
+                .chain(family_leases.iter().map(|l| l.lease_expiry))
+                .max()
+        };
+        let revoked = !family_revocations.is_empty();
+        let first_revoked_at = family_revocations.iter().filter_map(|r| r.revoked_at).min();
+        approved.push(ApprovedFamily {
+            family,
+            effective_expiry,
+            revoked,
+            first_revoked_at,
+        });
+    }
+    Ok(approved)
+}
+
+/// One page of candidate ids after `after_id`. The SQL filters are a cheap
+/// prefilter; [`evaluate_families`] decides.
+async fn discover_page<C: ConnectionTrait>(
+    conn: &C,
+    after_id: Option<Hash>,
+    expired_before: OffsetDateTime,
+    page_rows: u64,
+) -> Result<Vec<Hash>, DbErr> {
+    let mut query = delegation::Entity::find()
+        .select_only()
+        .column(delegation::Column::Id)
+        .filter(Expr::cust(
+            "NOT EXISTS (SELECT 1 FROM parent_delegation p WHERE p.parent = delegation.id) \
+             AND NOT EXISTS ( \
+                 SELECT 1 FROM space_purge_shared_residue r \
+                 WHERE r.record_id = delegation.id \
+                   AND r.record_kind IN ('delegation', 'revocation') \
+             )",
+        ));
+    if conn.get_database_backend() == DbBackend::Postgres {
+        query = query.filter(
+            Condition::any()
+                .add(delegation::Column::Expiry.lt(expired_before))
+                .add(Expr::exists(
+                    sea_orm::sea_query::Query::select()
+                        .expr(Expr::val(1))
+                        .from(revocation::Entity)
+                        .and_where(revocation::Column::RevokedAt.lt(expired_before))
+                        .and_where(Expr::cust(
+                            "(revocation.revoked = delegation.id \
+                              OR EXISTS ( \
+                                  SELECT 1 FROM delegation_cid_alias a1 \
+                                  WHERE a1.id = delegation.id \
+                                    AND (revocation.revoked = a1.canonical \
+                                         OR EXISTS ( \
+                                             SELECT 1 FROM delegation_cid_alias a2 \
+                                             WHERE a2.canonical = a1.canonical \
+                                               AND revocation.revoked = a2.id \
+                                         )) \
+                              ) \
+                              OR EXISTS ( \
+                                  SELECT 1 FROM delegation_cid_alias a3 \
+                                  WHERE a3.canonical = delegation.id \
+                                    AND revocation.revoked = a3.id \
+                              ))",
+                        ))
+                        .to_owned(),
+                )),
+        );
+    }
+    if let Some(cursor) = after_id {
+        query = query.filter(delegation::Column::Id.gt(cursor));
+    }
+    query
+        .order_by_asc(delegation::Column::Id)
+        .limit(page_rows)
+        .into_tuple::<Hash>()
+        .all(conn)
+        .await
+}
+
+/// Discovery for one batch, outside any transaction: reads at most
+/// `max_pages` pages of `page_rows` ids from `cursor`, and returns whole
+/// approved families totalling at most `batch_rows` stored rows (a single
+/// family larger than `batch_rows` is returned on its own). A family that
+/// does not fit leaves the cursor before it for the next batch.
+pub(super) async fn select_batch<C: ConnectionTrait>(
+    conn: &C,
+    cursor: &mut DiscoveryCursor,
+    expired_before: OffsetDateTime,
+    batch_rows: u64,
+    page_rows: u64,
+    max_pages: u32,
+) -> Result<SelectedBatch, DbErr> {
+    let mut batch = SelectedBatch::default();
+    let mut rows = 0u64;
+    let mut admitted = HashSet::new();
+    for _ in 0..max_pages {
+        if cursor.exhausted {
+            break;
+        }
+        let page = discover_page(conn, cursor.after_id, expired_before, page_rows).await?;
+        batch.scanned += page.len() as u64;
+        if (page.len() as u64) < page_rows {
+            cursor.exhausted = true;
+        }
+        if page.is_empty() {
+            break;
+        }
+        let families = load_families(conn, &page).await?;
+        let mut approved: Vec<Option<ApprovedFamily>> =
+            evaluate_families(conn, families, expired_before)
+                .await?
+                .into_iter()
+                .map(Some)
+                .collect();
+        let mut family_of = HashMap::new();
+        for (index, item) in approved.iter().enumerate() {
+            if let Some(item) = item {
+                for hash in &item.family.hashes {
+                    family_of.insert(*hash, index);
+                }
+            }
+        }
+        let mut full = false;
+        for &seed in &page {
+            if let Some(&index) = family_of.get(&seed) {
+                if let Some(item) = approved[index].as_ref() {
+                    let size = item.family.members.len() as u64;
+                    if !admitted.contains(&item.family.key) {
+                        if rows > 0 && rows + size > batch_rows {
+                            full = true;
+                            break;
+                        }
+                        admitted.insert(item.family.key);
+                        rows += size;
+                        if let Some(item) = approved[index].take() {
+                            batch.families.push(item);
+                        }
+                    }
+                }
+            }
+            cursor.after_id = Some(seed);
+        }
+        if full {
+            cursor.exhausted = false;
+            break;
+        }
+        if rows >= batch_rows {
+            break;
+        }
+    }
+    Ok(batch)
+}
+
+/// Deletes `families` in one short transaction under the exclusive purge
+/// lock. Each family is reloaded and every guard re-checked inside the
+/// transaction; a family that no longer passes is left whole.
+pub(super) async fn prune_families<C: ConnectionTrait + TransactionTrait>(
+    conn: &C,
+    families: &[ApprovedFamily],
+    expired_before: OffsetDateTime,
+    tombstone_floor: OffsetDateTime,
+) -> Result<u64, DbErr> {
+    if families.is_empty() {
+        return Ok(0);
+    }
+    let tx = conn.begin().await?;
+    crate::space_purge_records::lock(&tx).await?;
+    let seeds: Vec<Hash> = families.iter().flat_map(|f| f.member_ids()).collect();
+    let reloaded = load_families(&tx, &seeds).await?;
+    let approved = evaluate_families(&tx, reloaded, expired_before).await?;
+    if approved.is_empty() {
+        tx.commit().await?;
+        return Ok(0);
+    }
+
+    // Tombstones before aliases, renewal rows or revocations go.
+    let tombstones = approved
+        .iter()
+        .filter(|item| {
+            item.revoked
+                && item
+                    .effective_expiry
+                    .is_none_or(|exp| exp >= tombstone_floor)
+        })
+        .map(|item| {
+            (
+                item.family.members[0].id,
+                item.first_revoked_at,
+                Some(item.effective_expiry),
+            )
+        })
+        .collect();
+    crate::space_purge_records::insert_tombstones_with_expiry(&tx, tombstones).await?;
+
+    let member_ids: Vec<Hash> = approved.iter().flat_map(|f| f.member_ids()).collect();
+    let family_hashes: Vec<Hash> = approved
+        .iter()
+        .flat_map(|f| f.family.hashes.iter().copied())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    delete_renewal_rows_for_keys(&tx, &family_hashes).await?;
+
+    for chunk in member_ids.chunks(DELETE_CHUNK_SIZE) {
+        abilities::Entity::delete_many()
+            .filter(abilities::Column::Delegation.is_in(chunk.iter().copied()))
+            .exec(&tx)
+            .await?;
+        parent_delegations::Entity::delete_many()
+            .filter(parent_delegations::Column::Child.is_in(chunk.iter().copied()))
+            .exec(&tx)
+            .await?;
+        delegation_mode::Entity::delete_many()
+            .filter(delegation_mode::Column::DelegationId.is_in(chunk.iter().copied()))
+            .exec(&tx)
+            .await?;
+    }
+    for chunk in family_hashes.chunks(DELETE_CHUNK_SIZE) {
+        delegation_cid_alias::Entity::delete_many()
+            .filter(delegation_cid_alias::Column::Id.is_in(chunk.iter().copied()))
+            .exec(&tx)
+            .await?;
+        let rev_ids: Vec<Hash> = revocation::Entity::find()
+            .select_only()
+            .column(revocation::Column::Id)
+            .filter(revocation::Column::Revoked.is_in(chunk.iter().copied()))
+            .into_tuple::<Hash>()
+            .all(&tx)
+            .await?;
+        for rev_chunk in rev_ids.chunks(DELETE_CHUNK_SIZE) {
+            parent_delegations::Entity::delete_many()
+                .filter(parent_delegations::Column::Child.is_in(rev_chunk.iter().copied()))
+                .exec(&tx)
+                .await?;
+            revocation::Entity::delete_many()
+                .filter(revocation::Column::Id.is_in(rev_chunk.iter().copied()))
+                .exec(&tx)
+                .await?;
+        }
+    }
+    let mut deleted = 0u64;
+    for chunk in member_ids.chunks(DELETE_CHUNK_SIZE) {
+        deleted += delegation::Entity::delete_many()
+            .filter(delegation::Column::Id.is_in(chunk.iter().copied()))
+            .exec(&tx)
+            .await?
+            .rows_affected;
+    }
+    tx.commit().await?;
+    Ok(deleted)
+}
+
+/// Bounded deletion of expired or revoked leaf `delegation` rows past grace.
+///
+/// Each batch has two phases:
+/// - Discovery ([`select_batch`]), outside any transaction: at most
+///   `4 * clamp(batch_rows, 100, 1000)` ids are read from a cursor that
+///   advances across the sweep, grouped into `delegation_cid_alias` families
+///   (every stored encoding sharing a canonical hash) and pre-checked.
+/// - Deletion ([`prune_families`]): one short transaction under the exclusive
+///   [`crate::space_purge_records::lock`] reloads each family, re-checks every
+///   guard and deletes whole families only.
+///
+/// A family is pruned only when every member passes all guards:
+/// 1. Leaf-only: no family hash is a `parent_delegation.parent`.
+/// 2. Expired past `expired_before` with no `renewal_stamp.new_end >=
+///    expired_before` and no non-revoked `renewal_lease.lease_expiry >=
+///    expired_before` (matching any family hash on `original_canonical` /
+///    `lease_cid`); or revoked past grace (`revoked_at < expired_before`).
+///    Revoked families whose effective expiry (the latest of the stored
+///    expiry, stamp `new_end` and lease expiry) is unset or at least `now -
+///    max_expiry_skew` get revocation tombstones carrying that effective
+///    expiry before any row is deleted.
+/// 3. Not referenced by `policy_v3_root`, `policy_v3_session`,
+///    `policy_v3_registration`, `owner_share_policy`, `policy_delegation`, or
+///    `policy_edge` (looked up by the family's CID strings).
+/// 4. Not referenced by `space_purge_shared_residue`, neither by a family
+///    hash nor by the id of a revocation of one.
+/// 5. If granting `tinycloud.delegation/list`, skipped while `delegatee` still
+///    appears as `delegator` on any delegation outside the family.
+/// 6. Deletes in FK order: tombstones -> `renewal_stamp` -> `renewal_lease` ->
+///    `ability` -> `parent_delegation WHERE child` -> `delegation_mode` ->
+///    `delegation_cid_alias` -> `revocation` -> `delegation`.
+///
+/// A batch holds at most `batch_rows` stored rows unless a single family is
+/// larger; families are never split across batches.
+pub async fn prune_expired_delegations<C: ConnectionTrait + TransactionTrait>(
+    conn: &C,
+    expired_before: OffsetDateTime,
+    now: OffsetDateTime,
+    max_expiry_skew: time::Duration,
+    batch_rows: u64,
+    max_batches: u32,
+) -> Result<u64, DbErr> {
+    if batch_rows == 0 || max_batches == 0 {
+        return Ok(0);
+    }
+    let tombstone_floor = now - max_expiry_skew;
+    let page_rows = discovery_page_rows(batch_rows);
+    let mut cursor = DiscoveryCursor::default();
+    let mut deleted = 0u64;
+    for _ in 0..max_batches {
+        let batch = select_batch(
+            conn,
+            &mut cursor,
+            expired_before,
+            batch_rows,
+            page_rows,
+            DISCOVERY_PAGES_PER_BATCH,
+        )
+        .await?;
+        if batch.families.is_empty() {
+            if cursor.exhausted {
+                break;
+            }
+            continue;
+        }
+        deleted += prune_families(conn, &batch.families, expired_before, tombstone_floor).await?;
+    }
+    Ok(deleted)
+}
+
+#[cfg(test)]
+pub(super) async fn load_renewal_rows_for_test<C: ConnectionTrait>(
+    conn: &C,
+    keys: &[Hash],
+) -> (usize, usize) {
+    let backend = conn.get_database_backend();
+    let placeholders = (1..=keys.len())
+        .map(|i| format!("${i}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let values: Vec<sea_orm::Value> = keys
+        .iter()
+        .copied()
+        .map(|h| Vec::<u8>::from(h).into())
+        .collect();
+    let stamps = conn
+        .query_all(Statement::from_sql_and_values(
+            backend,
+            format!(
+                "SELECT 1 FROM renewal_stamp \
+                 WHERE original_canonical IN ({placeholders}) OR lease_cid IN ({placeholders})"
+            ),
+            values.clone(),
+        ))
+        .await
+        .unwrap()
+        .len();
+    let leases = conn
+        .query_all(Statement::from_sql_and_values(
+            backend,
+            format!(
+                "SELECT 1 FROM renewal_lease \
+                 WHERE original_canonical IN ({placeholders}) OR lease_cid IN ({placeholders})"
+            ),
+            values,
+        ))
+        .await
+        .unwrap()
+        .len();
+    (stamps, leases)
+}

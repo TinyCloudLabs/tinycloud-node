@@ -775,14 +775,31 @@ async fn write_tombstones(
 /// Shared by the `revocation` rows and the Policy/v3 revocation stores
 /// (`policy::remove`'s caller). Must run while the delegation and alias rows
 /// still exist.
-pub(super) async fn insert_tombstones(
+pub(crate) async fn insert_tombstones(
     tx: &DatabaseTransaction,
     revoked: Vec<(Hash, Option<OffsetDateTime>)>,
+) -> Result<(), DbErr> {
+    insert_tombstones_with_expiry(
+        tx,
+        revoked
+            .into_iter()
+            .map(|(id, revoked_at)| (id, revoked_at, None))
+            .collect(),
+    )
+    .await
+}
+
+/// [`insert_tombstones`] with an optional `delegation_expiry` per target.
+/// `Some(expiry)` records that expiry (a renewed delegation's effective end)
+/// instead of the stored `delegation.expiry`; `None` reads the stored value.
+pub(crate) async fn insert_tombstones_with_expiry(
+    tx: &DatabaseTransaction,
+    revoked: Vec<(Hash, Option<OffsetDateTime>, Option<Option<OffsetDateTime>>)>,
 ) -> Result<(), DbErr> {
     if revoked.is_empty() {
         return Ok(());
     }
-    let targets: Vec<Hash> = revoked.iter().map(|(id, _)| *id).collect();
+    let targets: Vec<Hash> = revoked.iter().map(|(id, _, _)| *id).collect();
     // The targets' alias rows and every alias row sharing a canonical hash
     // with one, or naming a target as its canonical hash (a revocation of a
     // canonical id), in one indexed read.
@@ -822,15 +839,17 @@ pub(super) async fn insert_tombstones(
         .collect();
     let recorded_at = OffsetDateTime::now_utc();
     let mut tombstones = HashMap::new();
-    for (target, revoked_at) in revoked {
+    for (target, revoked_at, expiry_override) in revoked {
         let key = canonical.get(&target).copied().unwrap_or(target);
         let stored = encodings.get(&key).into_iter().flatten().copied();
+        let delegation_expiry =
+            expiry_override.unwrap_or_else(|| expiry.get(&target).copied().flatten());
         for key in [key, target].into_iter().chain(stored) {
             tombstones
                 .entry(key)
                 .or_insert_with(|| models::revocation_tombstone::ActiveModel {
                     delegation_canonical: Set(key),
-                    delegation_expiry: Set(expiry.get(&target).copied().flatten()),
+                    delegation_expiry: Set(delegation_expiry),
                     revoked_at: Set(revoked_at),
                     recorded_at: Set(recorded_at),
                 });

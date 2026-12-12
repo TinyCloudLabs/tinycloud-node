@@ -193,6 +193,23 @@ mod tests {
         position_of(Migration.name())
     }
 
+    /// Number of migrations up to and including this one.
+    fn steps_through_this() -> u32 {
+        steps_before_this() + 1
+    }
+
+    async fn up_through_this<'c, C>(db: &'c C) -> Result<(), DbErr>
+    where
+        C: ConnectionTrait,
+        &'c C: sea_orm_migration::IntoSchemaManagerConnection<'c>,
+    {
+        let pending = Migrator::get_pending_migrations(db).await?;
+        let Some(pos) = pending.iter().position(|m| m.name() == Migration.name()) else {
+            return Ok(());
+        };
+        Migrator::up(db, Some((pos + 1) as u32)).await
+    }
+
     /// The DDL each backend runs when the index is absent. MySQL has no
     /// `CREATE INDEX IF NOT EXISTS` (sea-query drops the clause), so `up`
     /// checks for the name first. MySQL can't run the full migration chain
@@ -295,7 +312,7 @@ mod tests {
     #[tokio::test]
     async fn sqlite_fresh_database_gets_the_index() {
         let db = sqlite().await;
-        Migrator::up(&db, None).await.unwrap();
+        up_through_this(&db).await.unwrap();
         assert_eq!(sqlite_index_columns(&db).await, expected_columns());
     }
 
@@ -306,7 +323,7 @@ mod tests {
         seed_history(&db, 50).await;
         assert_eq!(sqlite_index_columns(&db).await, None);
 
-        Migrator::up(&db, None).await.unwrap();
+        up_through_this(&db).await.unwrap();
 
         assert_eq!(sqlite_index_columns(&db).await, expected_columns());
         assert_eq!(epoch_order::Entity::find().count(&db).await.unwrap(), 49);
@@ -324,7 +341,7 @@ mod tests {
         .unwrap();
         let rootpage = sqlite_index_rootpage(&db).await;
 
-        Migrator::up(&db, None).await.unwrap();
+        up_through_this(&db).await.unwrap();
 
         assert_eq!(sqlite_index_columns(&db).await, expected_columns());
         assert_eq!(
@@ -359,15 +376,27 @@ mod tests {
         ))
     }
 
-    /// The production entry point: one outer transaction (TC-1054).
+    /// Applies migrations through `Migration` in one outer transaction (TC-1054),
+    /// stopping before later consolidation migrations that supersede `INDEX`.
     async fn migrate(db: &DbConn) -> Result<(), DbErr> {
-        crate::db::migrate(&db.clone().into()).await
+        let transaction = db.begin().await?;
+        transaction
+            .execute_unprepared(crate::db_pool::EXEMPT_STATEMENT_TIMEOUT)
+            .await?;
+        transaction
+            .execute_unprepared("SET LOCAL lock_timeout = '30s'")
+            .await?;
+        up_through_this(&transaction).await?;
+        transaction.commit().await
     }
 
     #[tokio::test]
     async fn postgres_fresh_database_gets_a_valid_index() {
-        let Some(fixture) =
-            PostgresTestSchema::new("postgres_fresh_database_gets_a_valid_index").await
+        let Some(fixture) = PostgresTestSchema::migrated_through(
+            "postgres_fresh_database_gets_a_valid_index",
+            Some(steps_through_this()),
+        )
+        .await
         else {
             return;
         };

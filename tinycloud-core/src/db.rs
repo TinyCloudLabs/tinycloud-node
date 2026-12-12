@@ -10,6 +10,12 @@ mod purge_readmission_tests;
 #[cfg(test)]
 #[path = "db/purge_tombstone_tests.rs"]
 mod purge_tombstone_tests;
+#[path = "db/retention_prune.rs"]
+mod retention_prune;
+#[cfg(test)]
+#[path = "db/retention_prune_tests.rs"]
+mod retention_prune_tests;
+pub use retention_prune::{prune_expired_delegations, prune_expired_read_invocations};
 #[cfg(test)]
 #[path = "db/session_retire_tests.rs"]
 mod session_retire_tests;
