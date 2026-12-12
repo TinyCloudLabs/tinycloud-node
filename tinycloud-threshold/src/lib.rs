@@ -25,6 +25,7 @@ pub mod error;
 pub mod identity;
 pub mod ids;
 pub(crate) mod lattice;
+pub mod mldsa_thresh;
 pub mod seal;
 pub mod subsets;
 
@@ -37,4 +38,11 @@ pub use ids::{
     CeremonyId, CertDigest, Did, Epoch, KeyPath, KeyVersion, MemberIndex, NetworkUrn, RekeyCounter,
     RequestDigest, SignSessionId, SubsetMask, Threshold, TranscriptHash, WriteNonce,
     ADMISSIBLE_SHAPES, MAX_MEMBERS,
+};
+pub use mldsa_thresh::{
+    combine_signature, sign_round1, sign_round2, sign_round3, verify_mldsa65,
+    AuthenticatedSignRound, MemberSigningKey, MemberVerifyingKey, SignRound1Msg, SignRound1State,
+    SignRound2Msg, SignRound2State, SignRound3Msg, SignRoundMessage, SignedSignEnvelope,
+    SigningCohort, SigningShare, ThresholdMlDsaParams, MLDSA65_SIGNATURE_LEN,
+    MLDSA65_VERIFYING_KEY_LEN,
 };
