@@ -92,6 +92,13 @@ jobs:
     - name: Add the wasm32 target
       run: rustup target add wasm32-unknown-unknown
 
+    - name: Free runner disk for the workspace build
+      run: |
+        set -euo pipefail
+        df -h /
+        sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+        df -h /
+
     - name: Build the workspace
       run: cargo build --workspace --all-targets
 
@@ -558,6 +565,12 @@ jobs:
       run: |
         (set -a; . "$TC887_RUN_DIR/harness.env"; set +a
          cargo test --locked -p tinycloud-node --test s3_block_store -- --ignored)
+
+    - name: S3 block store with encryption at rest (against the harness MinIO)
+      timeout-minutes: 10
+      run: |
+        (set -a; . "$TC887_RUN_DIR/harness.env"; set +a
+         cargo test --locked -p tinycloud-node --test at_rest_s3_store -- --ignored)
 
     - name: SQL object store (against the harness MinIO)
       timeout-minutes: 10
