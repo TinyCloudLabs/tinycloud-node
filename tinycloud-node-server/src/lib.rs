@@ -2634,7 +2634,7 @@ async fn run_retention_sweep<
             Ok(_) => {}
             Err(error) => {
                 succeeded = false;
-                ::tracing::info!(
+                ::tracing::warn!(
                     error_class = tinycloud_core::db_pool::transient_error_class(&error)
                         .unwrap_or("database"),
                     "retention: expired read invocation prune failed"
@@ -2662,7 +2662,7 @@ async fn run_retention_sweep<
             Ok(_) => {}
             Err(error) => {
                 succeeded = false;
-                ::tracing::info!(
+                ::tracing::warn!(
                     error_class = tinycloud_core::db_pool::transient_error_class(&error)
                         .unwrap_or("database"),
                     "retention: expired delegation prune failed"

@@ -234,27 +234,64 @@ async fn pg_consolidate_pk(
         .await?;
     }
 
-    if let Some((pk_name, _)) = existing_pk {
-        conn.execute_unprepared(&format!(
-            "ALTER TABLE {} DROP CONSTRAINT {}",
-            pg_quote_ident(spec.table),
-            pg_quote_ident(&pk_name)
-        ))
-        .await?;
-    }
-    conn.execute_unprepared(&format!(
-        "ALTER TABLE {} ADD CONSTRAINT {} PRIMARY KEY USING INDEX {}",
-        pg_quote_ident(spec.table),
-        pg_quote_ident(spec.target_pk_name),
-        pg_quote_ident(spec.prebuilt_idx)
-    ))
-    .await?;
-    conn.execute_unprepared(&format!(
-        "DROP INDEX IF EXISTS {}",
-        pg_quote_ident(spec.legacy_idx)
+    conn.execute_unprepared(&pg_swap_pk_sql(
+        spec.table,
+        existing_pk.as_ref().map(|(name, _)| name.as_str()),
+        spec.target_pk_name,
+        spec.prebuilt_idx,
+        spec.legacy_idx,
     ))
     .await?;
     Ok(())
+}
+
+/// The primary-key swap as one `DO` block, matching `m20261113_000000`:
+/// `lock_timeout` is 500ms for the swap and each attempt is a
+/// subtransaction, so a lock timeout releases its locks and retries (three
+/// attempts, then the error fails the migration). The caller's setting is
+/// restored afterwards.
+fn pg_swap_pk_sql(
+    table: &str,
+    existing_pk: Option<&str>,
+    target_pk: &str,
+    prebuilt_idx: &str,
+    legacy_idx: &str,
+) -> String {
+    let table = pg_quote_ident(table);
+    let drop_existing = existing_pk
+        .map(|name| {
+            format!(
+                "ALTER TABLE {table} DROP CONSTRAINT {};",
+                pg_quote_ident(name)
+            )
+        })
+        .unwrap_or_default();
+    format!(
+        r#"
+DO $$
+DECLARE previous_timeout text := current_setting('lock_timeout');
+BEGIN
+    PERFORM set_config('lock_timeout', '500ms', true);
+    FOR attempt IN 1..3 LOOP
+        BEGIN
+            {drop_existing}
+            ALTER TABLE {table} ADD CONSTRAINT {} PRIMARY KEY USING INDEX {};
+            DROP INDEX IF EXISTS {};
+            EXIT;
+        EXCEPTION WHEN lock_not_available THEN
+            IF attempt = 3 THEN
+                RAISE;
+            END IF;
+            PERFORM pg_sleep(0.1);
+        END;
+    END LOOP;
+    PERFORM set_config('lock_timeout', previous_timeout, true);
+END $$;
+"#,
+        pg_quote_ident(target_pk),
+        pg_quote_ident(prebuilt_idx),
+        pg_quote_ident(legacy_idx),
+    )
 }
 
 struct PgRestoreSpec {
@@ -946,5 +983,86 @@ mod tests {
             pg_pk_cols(db, EPOCH_ORDER_TABLE).await,
             vec!["space", "parent", "child"]
         );
+    }
+
+    #[test]
+    fn pk_swap_bounds_lock_wait_and_restores_setting() {
+        let sql = pg_swap_pk_sql(
+            EPOCH_ORDER_TABLE,
+            Some("old-pk"),
+            EPOCH_ORDER_PK_NAME,
+            EPOCH_ORDER_PREBUILT_IDX,
+            EPOCH_ORDER_LEGACY_IDX,
+        );
+        let set = sql
+            .find("set_config('lock_timeout', '500ms', true)")
+            .expect("lock_timeout set");
+        let drop = sql.find("DROP CONSTRAINT \"old-pk\"").expect("drop");
+        let add = sql.find("PRIMARY KEY USING INDEX").expect("add");
+        let restore = sql
+            .find("set_config('lock_timeout', previous_timeout, true)")
+            .expect("restore");
+        assert!(set < drop && drop < add && add < restore, "{sql}");
+        assert!(sql.contains("EXCEPTION WHEN lock_not_available"), "{sql}");
+        assert!(sql.contains("FOR attempt IN 1..3"), "{sql}");
+        assert!(!pg_swap_pk_sql("t", None, "pk", "idx", "legacy").contains("DROP CONSTRAINT"));
+    }
+
+    #[tokio::test]
+    async fn postgres_pk_swap_times_out_under_a_held_lock_then_retries_cleanly() {
+        let Some(fixture) = PostgresTestDatabase::migrated_through(
+            "postgres_consolidate_pk_swap_lock_timeout",
+            Some(steps_before_this()),
+        )
+        .await
+        else {
+            return;
+        };
+        let db = &fixture.conn;
+
+        // An open reader holds ACCESS SHARE on epoch_order, which conflicts
+        // only with the swap's ACCESS EXCLUSIVE lock.
+        let reader = fixture.connect(1).await;
+        let reader_tx = reader.begin().await.unwrap();
+        reader_tx
+            .execute_unprepared("LOCK TABLE epoch_order IN ACCESS SHARE MODE")
+            .await
+            .unwrap();
+
+        let migrator = fixture.connect(1).await;
+        let started = std::time::Instant::now();
+        let error = tokio::time::timeout(std::time::Duration::from_secs(30), migrate(&migrator))
+            .await
+            .expect("swap waits a bounded time")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(10),
+            "{:?}",
+            started.elapsed()
+        );
+        assert!(error.contains("lock timeout"), "{error}");
+        reader_tx.rollback().await.unwrap();
+
+        migrate(db).await.unwrap();
+        assert_eq!(
+            pg_pk_cols(db, EPOCH_ORDER_TABLE).await,
+            vec!["space", "parent", "child"]
+        );
+        assert_eq!(
+            pg_pk_cols(db, ABILITY_TABLE).await,
+            vec!["delegation", "ability", "resource"]
+        );
+        let timeout = db
+            .query_one(Statement::from_string(
+                DbBackend::Postgres,
+                "SELECT current_setting('lock_timeout') AS t".to_owned(),
+            ))
+            .await
+            .unwrap()
+            .unwrap()
+            .try_get::<String>("", "t")
+            .unwrap();
+        assert_eq!(timeout, "0", "session lock_timeout unchanged");
     }
 }
