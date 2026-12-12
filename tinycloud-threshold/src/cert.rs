@@ -11,7 +11,7 @@ use subtle::ConstantTimeEq;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::ceremony::{
-    decode_opt_digest, encode_opt_digest, len_u16, text, verify_signature, DidSignatureVerifier,
+    decode_opt_digest, encode_opt_digest, text, verify_signature, DidSignatureVerifier,
     TrustAnchor, SIGNATURE_CAP,
 };
 use crate::context::KeyContext;
@@ -22,7 +22,7 @@ use crate::encoding::{Decoder, Encoder, CEREMONY_MESSAGE_CAP};
 use crate::error::{CertError, Error};
 use crate::ids::{
     CertDigest, Did, Epoch, MemberIndex, NetworkUrn, RekeyCounter, SubsetMask, Threshold,
-    TranscriptHash,
+    TranscriptHash, MAX_MEMBERS,
 };
 use crate::lattice::{expand_a, pack_poly_q_vec, PK_LEN, SIG_LEN, VECK_Q_BYTES};
 use crate::mldsa_thresh::{
@@ -182,9 +182,7 @@ impl CertificateBody {
     fn validate(&self) -> Result<(), CertError> {
         self.material.validate()?;
         let t = self.material.threshold.t();
-        if self.genesis_t == 0
-            || self.genesis_t > self.material.threshold.n().max(crate::ids::MAX_MEMBERS)
-        {
+        if self.genesis_t == 0 || self.genesis_t > MAX_MEMBERS {
             return Err(CertError::InvalidLineage);
         }
         match (&self.previous, &self.previous_qvk) {
@@ -220,7 +218,7 @@ impl CertificateBody {
         e.u16(self.genesis_t);
         e.u16(self.material.threshold.t());
         e.u16(self.material.threshold.n());
-        e.u16(len_u16(self.material.members.len()).unwrap_or(u16::MAX));
+        e.count_u16(self.material.members.len());
         for m in &self.material.members {
             e.u16(m.index.get());
             e.lp(m.node.as_bytes());
@@ -228,7 +226,7 @@ impl CertificateBody {
             e.fixed(m.epoch_xwing_pk.as_bytes());
         }
         e.fixed(self.material.quorum_verifying_key.as_slice());
-        e.u16(len_u16(self.material.subset_t_hashes.len()).unwrap_or(u16::MAX));
+        e.count_u16(self.material.subset_t_hashes.len());
         for (mask, hash) in &self.material.subset_t_hashes {
             e.u8(mask.get());
             e.fixed(hash);
@@ -637,7 +635,7 @@ impl CandidateShare {
         e.u8(VERSION);
         e.fixed(self.transcript.as_bytes());
         e.u16(self.index.get());
-        e.u8(u8::try_from(self.subsets.len()).unwrap_or(u8::MAX));
+        e.count_u8(self.subsets.len());
         for (mask, seed) in &self.subsets {
             e.u8(mask.get());
             e.fixed(seed.as_slice());
@@ -775,6 +773,21 @@ pub(crate) mod tests {
         pub(crate) transcript: TranscriptHash,
         pub(crate) candidates: Vec<CandidateShare>,
         pub(crate) keys: Vec<MemberSigningKey>,
+    }
+
+    /// Packed `t_U` of [`dealt_generation`], as Round 4 publishes them.
+    pub(crate) fn dealt_t_values(threshold: Threshold, tag: u8) -> Vec<(SubsetMask, Vec<u8>)> {
+        let mut rho = [0u8; 32];
+        shake256(&[b"cert-dealer-rho", &[tag]], &mut rho);
+        let a_hat = expand_a(&rho);
+        subsets_for(threshold)
+            .into_iter()
+            .map(|mask| {
+                let mut seed = [0u8; 32];
+                shake256(&[b"cert-dealer-seed", &[tag, mask.get()]], &mut seed);
+                (mask, crate::dkg::pack_t(&subset_public(&a_hat, &seed)))
+            })
+            .collect()
     }
 
     pub(crate) fn dealt_generation(threshold: Threshold, tag: u8) -> Generation {
@@ -1102,16 +1115,16 @@ pub(crate) mod tests {
         assert_eq!(c1.key_context().epoch(), Epoch::new(1));
         assert_eq!(c1.body().genesis_t(), 2);
 
-        // Missing or forged succession signature.
+        // Missing or altered succession signature.
         let unsigned = sign_cert(&s, body1.clone(), None);
         assert_eq!(
             verify_successor(&c0, &unsigned, &s).unwrap_err(),
             CertError::InvalidLineage
         );
-        let mut forged = sig.clone();
-        forged[10] ^= 1;
+        let mut altered = sig.clone();
+        altered[10] ^= 1;
         assert_eq!(
-            verify_successor(&c0, &sign_cert(&s, body1, Some(forged)), &s).unwrap_err(),
+            verify_successor(&c0, &sign_cert(&s, body1, Some(altered)), &s).unwrap_err(),
             CertError::InvalidSignature
         );
         // Rekey: counter advances, no quorum signature, genesis_t resets.

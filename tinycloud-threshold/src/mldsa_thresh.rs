@@ -22,7 +22,7 @@ use rand_core::CryptoRng;
 use subtle::ConstantTimeEq;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
-use crate::dst::{shake256_xof, SIGN_ENV, SIGN_R1, SUBSET_SEED};
+use crate::dst::{shake256_xof, tagged_hash, SIGN_ENV, SIGN_R1, SIGN_VIEW, SUBSET_SEED};
 use crate::encoding::{Decoder, Encoder, SIGN_MESSAGE_CAP};
 use crate::error::Error;
 use crate::ids::{CertDigest, MemberIndex, SignSessionId, SubsetMask, Threshold};
@@ -49,6 +49,7 @@ pub const SIGN_ENVELOPE_CONTEXT: &[u8] = SIGN_ENV;
 const ENVELOPE_VERSION: u8 = 2;
 const MESSAGE_VERSION: u8 = 2;
 const COMMITMENT_LEN: usize = 32;
+const VIEW_LEN: usize = 32;
 const ROUND1: u8 = 1;
 const ROUND2: u8 = 2;
 const ROUND3: u8 = 3;
@@ -69,7 +70,7 @@ pub struct ThresholdMlDsaParams {
 
 impl ThresholdMlDsaParams {
     /// The parameters of one admissible shape.
-    pub fn for_threshold(threshold: Threshold) -> Self {
+    pub fn for_threshold(threshold: Threshold) -> Result<Self, Error> {
         let (k_batch, r, r_prime) = match (threshold.t(), threshold.n()) {
             (2, 3) => (5, 540_212, 540_378),
             (2, 4) => (6, 540_212, 540_378),
@@ -77,14 +78,15 @@ impl ThresholdMlDsaParams {
             (2, 5) => (8, 552_371, 552_575),
             (3, 5) => (62, 552_909, 553_145),
             (2, 6) => (8, 571_208, 571_412),
-            _ => (95, 536_793, 537_058),
+            (3, 6) => (95, 536_793, 537_058),
+            _ => return Err(Error::InvalidThreshold),
         };
-        Self {
+        Ok(Self {
             k_batch,
             nu: 6,
             r,
             r_prime,
-        }
+        })
     }
 }
 
@@ -119,7 +121,8 @@ impl MemberSigningKey {
     }
 
     fn expanded(&self) -> ml_dsa::SigningKey<ml_dsa::MlDsa65> {
-        ml_dsa::SigningKey::<ml_dsa::MlDsa65>::from_seed(&self.0.into())
+        let seed = Zeroizing::new(ml_dsa::B32::from(self.0));
+        ml_dsa::SigningKey::<ml_dsa::MlDsa65>::from_seed(&seed)
     }
 
     /// The matching verifying key.
@@ -130,7 +133,10 @@ impl MemberSigningKey {
         MemberVerifyingKey(bytes)
     }
 
-    /// Deterministic FIPS 204 signature under `ctx`.
+    /// FIPS 204 signature under `ctx`, using the deterministic variant.
+    ///
+    /// Member messages are public and the same bytes always get the same
+    /// signature, which keeps retransmissions and vectors reproducible.
     pub fn sign(&self, ctx: &[u8], msg: &[u8]) -> Result<Box<[u8; SIG_LEN]>, Error> {
         if ctx.len() > MAX_CONTEXT_LEN {
             return Err(Error::InvalidLength);
@@ -245,27 +251,23 @@ pub(crate) fn quorum_verifying_key(rho: &[u8; 32], t_sum: &VecK) -> [u8; PK_LEN]
 }
 
 /// One subset secret held in the NTT domain.
+#[derive(Zeroize, ZeroizeOnDrop)]
 struct SubsetSecret {
+    #[zeroize(skip)]
     mask: SubsetMask,
     s1_hat: VecL,
     s2_hat: VecK,
 }
 
-impl Drop for SubsetSecret {
-    fn drop(&mut self) {
-        self.s1_hat.zeroize();
-        self.s2_hat.zeroize();
-    }
-}
-
 /// A member's signing material: one expanded secret per subset it holds.
+#[derive(Zeroize, ZeroizeOnDrop)]
 pub struct SigningShare {
+    #[zeroize(skip)]
     index: MemberIndex,
+    #[zeroize(skip)]
     threshold: Threshold,
     subsets: Vec<SubsetSecret>,
 }
-
-impl ZeroizeOnDrop for SigningShare {}
 
 impl fmt::Debug for SigningShare {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -548,6 +550,8 @@ pub struct SignRound3Msg {
     pub session_id: SignSessionId,
     /// Active signer set.
     pub active_mask: SubsetMask,
+    /// Hash of the Round 1 commitments and `mu` this member answered.
+    pub view: [u8; VIEW_LEN],
     /// Number of slots.
     pub k_batch: u16,
     /// `K` vectors `z_b`, 23 bits per coefficient.
@@ -562,6 +566,7 @@ impl SignRoundMessage for SignRound3Msg {
     fn encode(&self) -> Vec<u8> {
         let mut enc = Encoder::new();
         encode_header(&mut enc, &self.session_id, self.active_mask);
+        enc.fixed(&self.view);
         enc.u16(self.k_batch);
         enc.lp(&self.z_buf);
         enc.finish()
@@ -570,11 +575,13 @@ impl SignRoundMessage for SignRound3Msg {
     fn decode(bytes: &[u8]) -> Result<Self, Error> {
         let mut dec = Decoder::with_cap(bytes, SIGN_MESSAGE_CAP)?;
         let (session_id, active_mask) = decode_header(&mut dec)?;
+        let view = dec.fixed()?;
         let (k_batch, z_buf) = decode_batch(&mut dec, VECL_Q_BYTES)?;
         dec.finish()?;
         Ok(Self {
             session_id,
             active_mask,
+            view,
             k_batch,
             z_buf,
         })
@@ -714,8 +721,20 @@ impl SignedSignEnvelope {
 #[derive(Clone, Debug)]
 pub struct AuthenticatedSignRound<M> {
     session_id: SignSessionId,
+    cert_digest: CertDigest,
     active_mask: SubsetMask,
     entries: Vec<(MemberIndex, M)>,
+}
+
+impl AuthenticatedSignRound<SignRound1Msg> {
+    /// Round 1 commitments, members ascending.
+    pub(crate) fn commitments(
+        &self,
+    ) -> impl Iterator<Item = (MemberIndex, [u8; COMMITMENT_LEN])> + '_ {
+        self.entries
+            .iter()
+            .map(|(member, msg)| (*member, msg.commitment))
+    }
 }
 
 impl<M: SignRoundMessage> AuthenticatedSignRound<M> {
@@ -765,9 +784,20 @@ impl<M: SignRoundMessage> AuthenticatedSignRound<M> {
         entries.sort_by_key(|(member, _)| *member);
         Ok(Self {
             session_id: *session_id,
+            cert_digest: cohort.cert_digest,
             active_mask,
             entries,
         })
+    }
+
+    /// Whether this round was verified for exactly this session, cohort and active set.
+    pub(crate) fn belongs_to(
+        &self,
+        session_id: &SignSessionId,
+        cert: &CertDigest,
+        active: SubsetMask,
+    ) -> bool {
+        self.session_id == *session_id && self.cert_digest == *cert && self.active_mask == active
     }
 
     /// The signing session.
@@ -802,17 +832,21 @@ impl<M: SignRoundMessage> AuthenticatedSignRound<M> {
 // ------------------------------------------------------------ signing
 
 /// State after Round 1. Consumed by [`sign_round2`]; never cloned or stored.
+#[derive(Zeroize, ZeroizeOnDrop)]
 pub struct SignRound1State {
+    #[zeroize(skip)]
     member: MemberIndex,
+    #[zeroize(skip)]
     session_id: SignSessionId,
+    #[zeroize(skip)]
     active_mask: SubsetMask,
+    #[zeroize(skip)]
     cert_digest: CertDigest,
     st: Zeroizing<Vec<i64>>,
     w_buf: Vec<u8>,
+    #[zeroize(skip)]
     commitment: [u8; COMMITMENT_LEN],
 }
-
-impl ZeroizeOnDrop for SignRound1State {}
 
 impl fmt::Debug for SignRound1State {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -821,17 +855,22 @@ impl fmt::Debug for SignRound1State {
 }
 
 /// State after Round 2. Consumed by [`sign_round3`]; never cloned or stored.
+#[derive(Zeroize, ZeroizeOnDrop)]
 pub struct SignRound2State {
+    #[zeroize(skip)]
     member: MemberIndex,
+    #[zeroize(skip)]
     session_id: SignSessionId,
+    #[zeroize(skip)]
     active_mask: SubsetMask,
+    #[zeroize(skip)]
     cert_digest: CertDigest,
     st: Zeroizing<Vec<i64>>,
+    #[zeroize(skip)]
     commitment: [u8; COMMITMENT_LEN],
+    #[zeroize(skip)]
     mu: [u8; 64],
 }
-
-impl ZeroizeOnDrop for SignRound2State {}
 
 impl fmt::Debug for SignRound2State {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -849,7 +888,7 @@ impl SignRound2State {
     }
 }
 
-fn r1_commitment(
+pub(crate) fn r1_commitment(
     session_id: &SignSessionId,
     cert_digest: &CertDigest,
     tr: &[u8; TR_LEN],
@@ -873,6 +912,28 @@ fn r1_commitment(
     out
 }
 
+/// `TH(SIGN_VIEW, session || cert || mask || mu || (u16be(i) || commitment_i)*)`,
+/// members ascending. With the openings checked, this fixes the Round 2 a
+/// member answered.
+pub(crate) fn signing_view(
+    session_id: &SignSessionId,
+    cert_digest: &CertDigest,
+    active: SubsetMask,
+    mu: &[u8; 64],
+    commitments: impl Iterator<Item = (MemberIndex, [u8; COMMITMENT_LEN])>,
+) -> [u8; VIEW_LEN] {
+    let mut enc = Encoder::new();
+    enc.fixed(session_id.as_bytes());
+    enc.fixed(cert_digest.as_bytes());
+    enc.u8(active.get());
+    enc.fixed(mu);
+    for (member, commitment) in commitments {
+        enc.u16(member.get());
+        enc.fixed(&commitment);
+    }
+    tagged_hash(SIGN_VIEW, &enc.finish())
+}
+
 fn check_signer(
     share: &SigningShare,
     cohort: &SigningCohort,
@@ -888,7 +949,7 @@ fn check_signer(
     Ok(())
 }
 
-fn matrix_for(cohort: &SigningCohort) -> (Box<Matrix>, VecK) {
+pub(crate) fn matrix_for(cohort: &SigningCohort) -> (Box<Matrix>, VecK) {
     let (rho, t1) = unpack_pk(&cohort.quorum_vk);
     (expand_a(&rho), t1)
 }
@@ -915,7 +976,7 @@ pub(crate) fn sign_round1_with_seed(
     rhop: &[u8; 64],
 ) -> Result<(SignRound1Msg, SignRound1State), Error> {
     check_signer(share, cohort, active_mask)?;
-    let params = ThresholdMlDsaParams::for_threshold(cohort.threshold);
+    let params = ThresholdMlDsaParams::for_threshold(cohort.threshold)?;
     let (a_hat, _) = matrix_for(cohort);
     let slots = usize::from(params.k_batch);
     let mut st = Zeroizing::new(Vec::with_capacity(slots.saturating_mul(BALL_DIM)));
@@ -966,9 +1027,8 @@ pub fn sign_round2(
     if ctx.len() > MAX_CONTEXT_LEN {
         return Err(Error::InvalidLength);
     }
-    if r1.session_id != state.session_id
-        || r1.active_mask != state.active_mask
-        || cohort.cert_digest != state.cert_digest
+    if cohort.cert_digest != state.cert_digest
+        || !r1.belongs_to(&state.session_id, &state.cert_digest, state.active_mask)
     {
         return Err(Error::InvalidRound);
     }
@@ -977,7 +1037,7 @@ pub fn sign_round2(
         return Err(Error::OwnMessageOmitted);
     }
     let mu = message_representative(&cohort.tr, ctx, msg);
-    let params = ThresholdMlDsaParams::for_threshold(cohort.threshold);
+    let params = ThresholdMlDsaParams::for_threshold(cohort.threshold)?;
     let out = SignRound2Msg {
         session_id: state.session_id,
         active_mask: state.active_mask,
@@ -998,7 +1058,7 @@ pub fn sign_round2(
 }
 
 /// Sum of every member's `w_b` for each slot.
-fn aggregate_w(
+pub(crate) fn aggregate_w(
     r2: &AuthenticatedSignRound<SignRound2Msg>,
     slots: usize,
 ) -> Result<Vec<VecK>, Error> {
@@ -1023,10 +1083,8 @@ pub fn sign_round3(
     check_signer(share, cohort, state.active_mask)?;
     if share.index != state.member
         || cohort.cert_digest != state.cert_digest
-        || r1.session_id != state.session_id
-        || r2.session_id != state.session_id
-        || r1.active_mask != state.active_mask
-        || r2.active_mask != state.active_mask
+        || !r1.belongs_to(&state.session_id, &state.cert_digest, state.active_mask)
+        || !r2.belongs_to(&state.session_id, &state.cert_digest, state.active_mask)
     {
         return Err(Error::InvalidRound);
     }
@@ -1034,7 +1092,7 @@ pub fn sign_round3(
     if !bool::from(own.commitment.ct_eq(&state.commitment)) {
         return Err(Error::OwnMessageOmitted);
     }
-    let params = ThresholdMlDsaParams::for_threshold(cohort.threshold);
+    let params = ThresholdMlDsaParams::for_threshold(cohort.threshold)?;
     for member in state.active_mask.members() {
         let opened = r2.get(member).ok_or(Error::InvalidRound)?;
         let committed = r1.get(member).ok_or(Error::InvalidRound)?;
@@ -1090,6 +1148,13 @@ pub fn sign_round3(
     Ok(SignRound3Msg {
         session_id: state.session_id,
         active_mask: state.active_mask,
+        view: signing_view(
+            &state.session_id,
+            &state.cert_digest,
+            state.active_mask,
+            &state.mu,
+            r1.commitments(),
+        ),
         k_batch: params.k_batch,
         z_buf,
     })
@@ -1098,7 +1163,8 @@ pub fn sign_round3(
 /// Combine the public Rounds 2 and 3 into a FIPS 204 signature.
 ///
 /// Returns [`Error::RejectionRetryNeeded`] when no slot meets the bounds;
-/// the signers then start a new session.
+/// the signers then start a new session. [`crate::sign_audit`] checks each
+/// member's public messages of a session on their own.
 pub fn combine_signature(
     cohort: &SigningCohort,
     msg: &[u8],
@@ -1109,13 +1175,19 @@ pub fn combine_signature(
     if ctx.len() > MAX_CONTEXT_LEN {
         return Err(Error::InvalidLength);
     }
-    if r2.session_id != r3.session_id || r2.active_mask != r3.active_mask {
+    let (session, cert, active) = (r2.session_id, cohort.cert_digest, r2.active_mask);
+    if !r2.belongs_to(&session, &cert, active) || !r3.belongs_to(&session, &cert, active) {
         return Err(Error::InvalidRound);
     }
     check_active_mask(r2.active_mask, cohort.threshold)?;
     let mu = message_representative(&cohort.tr, ctx, msg);
-    let params = ThresholdMlDsaParams::for_threshold(cohort.threshold);
-    for member in r2.active_mask.members() {
+    let params = ThresholdMlDsaParams::for_threshold(cohort.threshold)?;
+    let opened = r2.entries().iter().map(|(member, msg)| {
+        let commitment = r1_commitment(&session, &cert, &cohort.tr, *member, active, &msg.w_buf);
+        (*member, commitment)
+    });
+    let view = signing_view(&session, &cert, active, &mu, opened);
+    for member in active.members() {
         let opened = r2.get(member).ok_or(Error::InvalidRound)?;
         let response = r3.get(member).ok_or(Error::InvalidRound)?;
         if opened.mu != mu {
@@ -1123,6 +1195,9 @@ pub fn combine_signature(
         }
         if opened.k_batch != params.k_batch || response.k_batch != params.k_batch {
             return Err(Error::InvalidRound);
+        }
+        if response.view != view {
+            return Err(Error::CommitmentMismatch);
         }
     }
     let slots = usize::from(params.k_batch);
@@ -1350,7 +1425,7 @@ pub(crate) mod tests {
             (95, 536_793, 537_058),
         ];
         for (th, (k, r, rp)) in shapes().into_iter().zip(expected) {
-            let p = ThresholdMlDsaParams::for_threshold(th);
+            let p = ThresholdMlDsaParams::for_threshold(th).unwrap();
             assert_eq!((p.k_batch, p.nu, p.r, p.r_prime), (k, 6, r, rp));
             // Largest Round 2 payload stays below the signing-message cap.
             assert!(usize::from(k) * VECK_Q_BYTES + 200 < SIGN_MESSAGE_CAP);
@@ -1452,10 +1527,10 @@ pub(crate) mod tests {
 
         // Envelope checks.
         let (_, env) = round1_envelopes(&d, active, session, &mut rng);
-        let mut forged = env.clone();
-        forged[0].payload_mut()[40] ^= 1;
+        let mut altered = env.clone();
+        altered[0].payload_mut()[40] ^= 1;
         assert_eq!(
-            AuthenticatedSignRound::<SignRound1Msg>::verify(&d.cohort, &session, active, &forged)
+            AuthenticatedSignRound::<SignRound1Msg>::verify(&d.cohort, &session, active, &altered)
                 .unwrap_err(),
             Error::InvalidSignature
         );
@@ -1609,6 +1684,7 @@ pub(crate) mod tests {
         let m3 = SignRound3Msg {
             session_id: session,
             active_mask: active,
+            view: [3; 32],
             k_batch: 1,
             z_buf: vec![0; VECL_Q_BYTES],
         };

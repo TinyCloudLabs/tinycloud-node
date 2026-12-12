@@ -89,7 +89,7 @@ fn dealing_aad(c_u: &[u8; 32], h_tu: &[u8; 32]) -> Vec<u8> {
     aad
 }
 
-fn pack_t(t_u: &VecK) -> Vec<u8> {
+pub(crate) fn pack_t(t_u: &VecK) -> Vec<u8> {
     let mut packed = Vec::with_capacity(VECK_Q_BYTES);
     pack_poly_q_vec(t_u, &mut packed);
     packed
@@ -120,7 +120,7 @@ fn decode_masked_hashes(d: &mut Decoder<'_>) -> Result<Vec<(SubsetMask, [u8; 32]
 }
 
 fn encode_masked_hashes(e: &mut Encoder, items: &[(SubsetMask, [u8; 32])]) {
-    e.u8(u8::try_from(items.len()).unwrap_or(u8::MAX));
+    e.count_u8(items.len());
     for (mask, hash) in items {
         e.u8(mask.get());
         e.fixed(hash);
@@ -214,7 +214,7 @@ impl DkgRound3Msg {
     pub fn encode(&self) -> Vec<u8> {
         let mut e = encoder(3);
         encode_masked_hashes(&mut e, &self.t_commits);
-        e.u16(u16::try_from(self.dealings.len()).unwrap_or(u16::MAX));
+        e.count_u16(self.dealings.len());
         for dealing in &self.dealings {
             e.u8(dealing.mask.get());
             e.u16(dealing.recipient.get());
@@ -264,11 +264,11 @@ impl DkgRound4Msg {
     /// Canonical encoding.
     pub fn encode(&self) -> Vec<u8> {
         let mut e = encoder(4);
-        e.u8(u8::try_from(self.complaints.len()).unwrap_or(u8::MAX));
+        e.count_u8(self.complaints.len());
         for mask in &self.complaints {
             e.u8(mask.get());
         }
-        e.u8(u8::try_from(self.t_reveals.len()).unwrap_or(u8::MAX));
+        e.count_u8(self.t_reveals.len());
         for (mask, packed) in &self.t_reveals {
             e.u8(mask.get());
             e.fixed(packed);
@@ -319,7 +319,7 @@ impl DkgRound5Msg {
             }
             Self::LatticeMismatch(masks) => {
                 e.u8(1);
-                e.u8(u8::try_from(masks.len()).unwrap_or(u8::MAX));
+                e.count_u8(masks.len());
                 for mask in masks {
                     e.u8(mask.get());
                 }
@@ -612,6 +612,44 @@ impl Public {
         Ok(())
     }
 
+    /// Open the dealing of `mask` to `me`; `None` unless it yields the committed seed.
+    fn open_dealing(
+        &self,
+        me: MemberIndex,
+        secret: &CeremonyHpkeSecretKey,
+        mask: SubsetMask,
+    ) -> Option<Zeroizing<[u8; 32]>> {
+        let c_u = self.seed_commits.iter().find(|(m, _)| *m == mask)?.1;
+        let h_tu = self.t_commits.iter().find(|(m, _)| *m == mask)?.1;
+        let dealing = self
+            .dealings
+            .iter()
+            .find(|d| d.mask == mask && d.recipient == me)?;
+        let opened = secret
+            .open(
+                &dealing_info(&self.cd, mask, me),
+                &dealing_aad(&c_u, &h_tu),
+                &dealing.sealed,
+            )
+            .ok()?;
+        let seed: [u8; 32] = opened.as_slice().try_into().ok()?;
+        let seed = Zeroizing::new(seed);
+        bool::from(seed_commit(&self.cd, mask, &seed).ct_eq(&c_u)).then_some(seed)
+    }
+
+    /// Whether the revealed `t_U` is the public value of `seed`.
+    fn reveals(&self, mask: SubsetMask, seed: &[u8; 32]) -> Result<bool, Error> {
+        let a_hat = self.a_hat.as_deref().ok_or(Error::InvalidRound)?;
+        let (_, revealed) = self
+            .t_values
+            .iter()
+            .find(|(m, _)| *m == mask)
+            .ok_or(Error::CeremonyAborted)?;
+        Ok(bool::from(
+            pack_t(&subset_public(a_hat, seed)).ct_eq(revealed),
+        ))
+    }
+
     fn qvk(&self) -> Result<&[u8; PK_LEN], Error> {
         self.qvk.as_deref().ok_or(Error::InvalidRound)
     }
@@ -823,14 +861,16 @@ impl DkgMember {
             .public
             .collect(closed, 3, Some((self.me, &self.sent)))?;
         self.public.round3(&msgs)?;
-        let cd = self.public.cd;
         let mut complaints = Vec::new();
         let mut received = Vec::new();
         for mask in subsets_containing(self.me, self.public.threshold) {
             if leader_of(mask)? == self.me {
                 continue;
             }
-            match self.open_dealing(&cd, mask) {
+            let opened = self
+                .public
+                .open_dealing(self.me, &self.secrets.ceremony_secret, mask);
+            match opened {
                 Some(seed) => received.push((mask, seed)),
                 None => complaints.push(mask),
             }
@@ -855,28 +895,6 @@ impl DkgMember {
         )
     }
 
-    fn open_dealing(&self, cd: &[u8; 32], mask: SubsetMask) -> Option<Zeroizing<[u8; 32]>> {
-        let c_u = self.public.seed_commits.iter().find(|(m, _)| *m == mask)?.1;
-        let h_tu = self.public.t_commits.iter().find(|(m, _)| *m == mask)?.1;
-        let dealing = self
-            .public
-            .dealings
-            .iter()
-            .find(|d| d.mask == mask && d.recipient == self.me)?;
-        let opened = self
-            .secrets
-            .ceremony_secret
-            .open(
-                &dealing_info(cd, mask, self.me),
-                &dealing_aad(&c_u, &h_tu),
-                &dealing.sealed,
-            )
-            .ok()?;
-        let seed: [u8; 32] = opened.as_slice().try_into().ok()?;
-        let seed = Zeroizing::new(seed);
-        bool::from(seed_commit(cd, mask, &seed).ct_eq(&c_u)).then_some(seed)
-    }
-
     /// Consume closed round 4: abort on any complaint, audit held subsets, compute the key.
     pub fn round5(
         mut self,
@@ -887,17 +905,9 @@ impl DkgMember {
             .public
             .collect(closed, 4, Some((self.me, &self.sent)))?;
         self.public.round4(&msgs)?;
-        let a_hat = self.public.a_hat.as_deref().ok_or(Error::InvalidRound)?;
         let mut mismatched = Vec::new();
         for (mask, seed) in &self.secrets.held {
-            let revealed = self
-                .public
-                .t_values
-                .iter()
-                .find(|(m, _)| m == mask)
-                .map(|(_, p)| p)
-                .ok_or(Error::CeremonyAborted)?;
-            if !bool::from(pack_t(&subset_public(a_hat, seed)).ct_eq(revealed)) {
+            if !self.public.reveals(*mask, seed)? {
                 mismatched.push(*mask);
             }
         }
@@ -978,10 +988,26 @@ pub struct DkgAbortedTranscript<'a> {
 /// Attribution of an aborted ceremony.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DkgBlame {
-    /// The subset leader dealt a seed that does not open or match `C_U`.
+    /// The subset leader dealt a seed that does not open or match `C_U`, or
+    /// revealed a `t_U` that is not the public value of that seed.
     Leader(MemberIndex),
-    /// The complainant's dealing opens and matches `C_U`.
+    /// The leader's dealing and reveal are consistent with the checked rounds.
     Complainant(MemberIndex),
+}
+
+/// Open the dealing of `mask` with the ceremony seed the complainant disclosed.
+fn disclosed_dealing(
+    p: &Public,
+    ceremony: &AuthorizedCeremony,
+    complainant: MemberIndex,
+    mask: SubsetMask,
+    seed: &[u8; 32],
+) -> Result<Option<Zeroizing<[u8; 32]>>, Error> {
+    if xwing_pk_from_seed(seed)? != ceremony.recipient(complainant)?.ceremony_xwing_pk {
+        return Err(Error::WrongIdentity);
+    }
+    let secret = CeremonyHpkeSecretKey::from_seed(*seed);
+    Ok(p.open_dealing(complainant, &secret, mask))
 }
 
 /// Attribute a round-four complaint in an aborted ceremony.
@@ -1007,34 +1033,56 @@ pub fn dkg_verify_abort_blame(
     let complained = m4
         .get(usize::from(complainant.get()).wrapping_sub(1))
         .is_some_and(|m| m.complaints.contains(&mask));
-    if !complained || !mask.contains(complainant) || leader_of(mask)? == complainant {
+    let leader = leader_of(mask)?;
+    if !complained || !mask.contains(complainant) || leader == complainant {
         return Err(Error::InvalidRound);
     }
-    if xwing_pk_from_seed(complainant_ceremony_seed)?
-        != ceremony.recipient(complainant)?.ceremony_xwing_pk
-    {
-        return Err(Error::WrongIdentity);
-    }
-    let leader = leader_of(mask)?;
-    let secrets = Secrets {
-        key: MemberSigningKey::from_seed([0; 32]),
-        ceremony_secret: CeremonyHpkeSecretKey::from_seed(*complainant_ceremony_seed),
-        epoch_seed: Zeroizing::new([0; 32]),
-        rho: Zeroizing::new([0; 32]),
-        held: Vec::new(),
-    };
-    let probe = DkgMember {
-        ceremony: ceremony.clone(),
-        me: complainant,
-        round: 4,
-        sent: Vec::new(),
-        public: p,
-        secrets,
-    };
-    let cd = probe.public.cd;
-    Ok(match probe.open_dealing(&cd, mask) {
+    let opened = disclosed_dealing(&p, ceremony, complainant, mask, complainant_ceremony_seed)?;
+    Ok(match opened {
         Some(_) => DkgBlame::Complainant(complainant),
         None => DkgBlame::Leader(leader),
+    })
+}
+
+/// Attribute a round-five [`DkgRound5Msg::LatticeMismatch`] report.
+///
+/// The reporter discloses its ceremony-scoped X-Wing seed, as for a
+/// round-four complaint. The leader is at fault when the dealt seed does not
+/// produce the `t_U` it revealed, and also when it reports its own subset. A
+/// reporter whose dealing does not open had to complain in round four.
+pub fn dkg_verify_audit_blame(
+    ceremony: &AuthorizedCeremony,
+    t: &DkgTranscript<'_>,
+    reporter: MemberIndex,
+    mask: SubsetMask,
+    reporter_ceremony_seed: &[u8; 32],
+) -> Result<DkgBlame, Error> {
+    let mut p = Public::new(ceremony);
+    let m1 = p.collect(t.r1, 1, None)?;
+    p.round1(&m1)?;
+    let m2 = p.collect(t.r2, 2, None)?;
+    p.round2(&m2)?;
+    let m3 = p.collect(t.r3, 3, None)?;
+    p.round3(&m3)?;
+    let m4 = p.collect(t.r4, 4, None)?;
+    p.round4(&m4)?;
+    let m5 = p.collect(t.r5, 5, None)?;
+    let reported = m5
+        .get(usize::from(reporter.get()).wrapping_sub(1))
+        .is_some_and(
+            |m| matches!(m, DkgRound5Msg::LatticeMismatch(masks) if masks.contains(&mask)),
+        );
+    if !reported || !mask.contains(reporter) {
+        return Err(Error::InvalidRound);
+    }
+    let leader = leader_of(mask)?;
+    if leader == reporter {
+        return Ok(DkgBlame::Leader(leader));
+    }
+    let opened = disclosed_dealing(&p, ceremony, reporter, mask, reporter_ceremony_seed)?;
+    Ok(match opened {
+        Some(seed) if !p.reveals(mask, &seed)? => DkgBlame::Leader(leader),
+        _ => DkgBlame::Complainant(reporter),
     })
 }
 

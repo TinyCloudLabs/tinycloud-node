@@ -192,7 +192,7 @@ mod tests {
     }
 
     #[test]
-    fn adversarial_field_splits_are_distinct_or_refused() {
+    fn boundary_field_splits_are_distinct_or_refused() {
         assert_eq!(KeyPath::new(""), Err(Error::InvalidLength));
         assert!(KeyIdentity::decode(&encoded(2, b"a/b", b"")).is_err());
         let a = identity(false, "a/b", "c", 7, [9; 16]);

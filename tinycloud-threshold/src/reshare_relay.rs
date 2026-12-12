@@ -54,7 +54,7 @@ pub(crate) fn successor(prev: &Cohort, t: u16, n: u16, tag: u8, rekey: bool) -> 
 
 pub(crate) fn deal_all(
     old: &Cohort,
-    next: &Cohort,
+    next: &VerifiedCertificate,
     id: &KeyIdentity,
     ct: &EscrowedCiphertext,
     dealers: &[u16],
@@ -64,16 +64,7 @@ pub(crate) fn deal_all(
         .iter()
         .map(|&i| {
             let p = usize::from(i - 1);
-            reshare_escrow_deal(
-                &old.cert,
-                &next.cert,
-                &old.shares[p],
-                &old.keys[p],
-                id,
-                ct,
-                rng,
-            )
-            .unwrap()
+            reshare_escrow_deal(&old.cert, next, &old.shares[p], &old.keys[p], id, ct, rng).unwrap()
         })
         .collect()
 }
@@ -105,7 +96,7 @@ pub(crate) fn phase_b(
         commits.push(m);
         states.push((p, st));
     }
-    let header = reshare_escrow_header(&next.cert, old_header, &commits)?;
+    let header = reshare_escrow_header(&next.cert, old_header, online, &commits)?;
     let mut msgs = Vec::new();
     for (p, st) in &states {
         let m = reshare_escrow_slots(&next.cert, st, &next.keys[*p], id, &header)?;
@@ -139,7 +130,7 @@ pub(crate) fn migrate(
 ) -> EscrowedCiphertext {
     let n = old.cert.key_context().threshold().n();
     let dealers: Vec<u16> = (1..=n).collect();
-    let dealings = deal_all(old, next, id, ct, &dealers, rng);
+    let dealings = deal_all(old, &next.cert, id, ct, &dealers, rng);
     for d in &dealings {
         assert_eq!(ReshareDealing::decode(&d.encode()).unwrap(), *d);
     }
@@ -196,14 +187,14 @@ fn blind_reshare_reaches_offline_members_and_retires_old_shares() {
 }
 
 #[test]
-fn dealing_checks_catch_conflicts_quorum_and_forgeries() {
+fn dealing_checks_catch_conflicts_quorum_and_altered_messages() {
     let mut rng = ChaCha20Rng::from_seed([0xa3; 32]);
     let c0 = cohort(2, 3, 0xa3);
     let c1 = successor(&c0, 2, 3, 0xa4, false);
     let id = record_id(&c0.cert, 21);
     let ct = wrap_key(&c0.cert, &id, &DataKey::generate(&mut rng), &mut rng).unwrap();
     let h = ct.header_body();
-    let all = deal_all(&c0, &c1, &id, &ct, &[1, 2, 3], &mut rng);
+    let all = deal_all(&c0, &c1.cert, &id, &ct, &[1, 2, 3], &mut rng);
     assert_eq!(quorum(&c0), 3);
     reshare_verify_dealings(&c0.cert, &c1.cert, h, &all).unwrap();
 
@@ -220,10 +211,10 @@ fn dealing_checks_catch_conflicts_quorum_and_forgeries() {
         reshare_verify_dealings(&c0.cert, &c1.cert, h, &bad).err(),
         Some(Error::SubsetConflict)
     );
-    let mut forged = all.clone();
-    forged[2].signature[0] ^= 1;
+    let mut altered = all.clone();
+    altered[2].signature[0] ^= 1;
     assert_eq!(
-        reshare_verify_dealings(&c0.cert, &c1.cert, h, &forged).err(),
+        reshare_verify_dealings(&c0.cert, &c1.cert, h, &altered).err(),
         Some(Error::InvalidSignature)
     );
     assert_eq!(
@@ -267,7 +258,7 @@ fn phase_b_rejects_conflicting_slots_and_commitments() {
     let c1 = successor(&c0, 2, 3, 0xa7, false);
     let id = session_id(&c0.cert);
     let ct = wrap_key(&c0.cert, &id, &DataKey::generate(&mut rng), &mut rng).unwrap();
-    let dealings = deal_all(&c0, &c1, &id, &ct, &[1, 2, 3], &mut rng);
+    let dealings = deal_all(&c0, &c1.cert, &id, &ct, &[1, 2, 3], &mut rng);
     let h = ct.header_body();
     let mut commits = Vec::new();
     let mut states = Vec::new();
@@ -285,7 +276,8 @@ fn phase_b_rejects_conflicting_slots_and_commitments() {
         commits.push(m);
         states.push(st);
     }
-    let header = reshare_escrow_header(&c1.cert, h, &commits).unwrap();
+    let online = SubsetMask::new(0b111).unwrap();
+    let header = reshare_escrow_header(&c1.cert, h, online, &commits).unwrap();
     let mut bad = commits.clone();
     bad[0].commits[0].1[0] ^= 1;
     bad[0].signature = c1.keys[0]
@@ -295,12 +287,43 @@ fn phase_b_rejects_conflicting_slots_and_commitments() {
         )
         .unwrap();
     assert_eq!(
-        reshare_escrow_header(&c1.cert, h, &bad).err(),
+        reshare_escrow_header(&c1.cert, h, online, &bad).err(),
         Some(Error::SubsetConflict)
     );
+    // The conflicting subset lists each value with the members behind it.
+    let support = reshare_commit_support(&c1.cert, h, online, &bad).unwrap();
+    let conflict: Vec<_> = support.iter().filter(|s| s.values.len() > 1).collect();
+    assert_eq!(conflict.len(), 1);
+    assert_eq!(conflict[0].mask, bad[0].commits[0].0);
+    let supporters: Vec<Vec<u16>> = conflict[0]
+        .values
+        .iter()
+        .map(|(_, who)| who.iter().map(|m| m.get()).collect())
+        .collect();
+    assert_eq!(supporters, vec![vec![1], vec![2]]);
+    // Every online member reports once: none missing, none extra, none twice.
+    for (mask, msgs, error) in [
+        (0b111, &commits[..2], Error::InsufficientRecovery),
+        (0b001, &commits[..1], Error::InsufficientRecovery),
+        (0b011, &commits[..], Error::InvalidCeremony),
+        (
+            0b011,
+            &[commits[0].clone(), commits[1].clone(), commits[1].clone()][..],
+            Error::InvalidCeremony,
+        ),
+        (0b1011, &commits[..], Error::InvalidIndex),
+    ] {
+        let online = SubsetMask::new(mask).unwrap();
+        assert_eq!(
+            reshare_escrow_header(&c1.cert, h, online, msgs).err(),
+            Some(error),
+            "{mask:#b}"
+        );
+    }
+    let two = SubsetMask::new(0b011).unwrap();
     assert_eq!(
-        reshare_escrow_header(&c1.cert, h, &commits[..1]).err(),
-        Some(Error::InsufficientRecovery)
+        reshare_escrow_header(&c1.cert, h, two, &commits[..2]).unwrap(),
+        header
     );
     let mut msgs: Vec<ReshareSlotsMsg> = states
         .iter()

@@ -310,7 +310,7 @@ fn encode_proof(signed: &SignedCertificate, activation: Option<&ActivationProof>
             }
         }
         // Receipts are bounded by n <= 6 members.
-        e.u8(u8::try_from(a.receipts.len()).unwrap_or(u8::MAX));
+        e.count_u8(a.receipts.len());
         for receipt in &a.receipts {
             e.lp(&receipt.encode());
         }
@@ -1619,4 +1619,4 @@ impl ShareStore {
 
 #[cfg(test)]
 #[path = "store_tests.rs"]
-mod tests;
+pub(crate) mod tests;

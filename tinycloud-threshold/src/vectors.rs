@@ -315,10 +315,8 @@ fn dkg_genesis_v2() {
 }
 
 #[test]
+#[cfg_attr(debug_assertions, ignore = "release-only")]
 fn dkg_rekey_v2() {
-    if cfg!(debug_assertions) {
-        return;
-    }
     let (genesis, cert) = dkg_genesis();
     let f = successor_fixture(signers(), cert, CeremonyKind::Rekey, 2, 3, 0xd1);
     let (doc, _) = ceremony_json(&f, 0xd1);
@@ -336,10 +334,8 @@ fn dkg_rekey_v2() {
 }
 
 #[test]
+#[cfg_attr(debug_assertions, ignore = "release-only")]
 fn dkg_omission_v2() {
-    if cfg!(debug_assertions) {
-        return;
-    }
     let f = genesis_fixture(2, 3, DKG_GENESIS_TAG);
     let reference = honest(&f, DKG_GENESIS_SEED);
     let mut cases = Vec::new();
@@ -398,17 +394,15 @@ fn dkg_omission_v2() {
 // ------------------------------------------------------------- reshare
 
 #[test]
+#[cfg_attr(debug_assertions, ignore = "release-only")]
 fn reshare_v2() {
-    if cfg!(debug_assertions) {
-        return;
-    }
     let mut rng = ChaCha20Rng::from_seed([0xb0; 32]);
     let old = cohort(2, 3, 0xb0);
     let next = successor(&old, 3, 4, 0xb1, false);
     let id = record_id(&old.cert, 0xb0);
     let key = DataKey::from_bytes([0x3c; 32]);
     let ct = wrap_key(&old.cert, &id, &key, &mut rng).unwrap();
-    let dealings = deal_all(&old, &next, &id, &ct, &[1, 2, 3], &mut rng);
+    let dealings = deal_all(&old, &next.cert, &id, &ct, &[1, 2, 3], &mut rng);
     let online = active_sets(next.cert.key_context().threshold())[0];
     let mut commits = Vec::new();
     let mut states = Vec::new();
@@ -427,7 +421,7 @@ fn reshare_v2() {
         commits.push(m);
         states.push((p, st));
     }
-    let header = reshare_escrow_header(&next.cert, ct.header_body(), &commits).unwrap();
+    let header = reshare_escrow_header(&next.cert, ct.header_body(), online, &commits).unwrap();
     let slot_msgs: Vec<_> = states
         .iter()
         .map(|(p, st)| reshare_escrow_slots(&next.cert, st, &next.keys[*p], &id, &header).unwrap())
@@ -525,10 +519,8 @@ fn session(
 }
 
 #[test]
+#[cfg_attr(debug_assertions, ignore = "release-only")]
 fn signing_v2() {
-    if cfg!(debug_assertions) {
-        return;
-    }
     let mut rng = ChaCha20Rng::from_seed([0x5e; 32]);
     let mut shapes = Vec::new();
     for ((t, n), tag) in ADMISSIBLE_SHAPES.iter().zip(0x70u8..) {
@@ -575,10 +567,8 @@ fn signing_v2() {
 // ------------------------------------------------------------- chain
 
 #[test]
+#[cfg_attr(debug_assertions, ignore = "release-only")]
 fn chain_v2() {
-    if cfg!(debug_assertions) {
-        return;
-    }
     let mut rng = ChaCha20Rng::from_seed([0xc8; 32]);
     let f0 = genesis_fixture(2, 3, 0xc0);
     let mut cur = generation(&f0, 0xc0, None);

@@ -115,6 +115,10 @@ fn receipt_indices(
 }
 
 /// `TH(ACTIVATE, 02 || digest || sorted receipt hashes)`; does not authenticate receipts.
+///
+/// The preimage fixes the exact receipt set that the owner and the candidate
+/// quorum sign. The ready quorum is the owner's policy over that set, checked
+/// by every verifier against the receipts themselves.
 pub fn activation_preimage(
     candidate: &CertificateBody,
     receipts: &[ReadinessReceipt],
@@ -291,19 +295,19 @@ mod tests {
             verify_activation(&cert, three, ReadyQuorum::AllHolders, &owner3, &qsig, &s),
             Err(Error::NotEnoughReady)
         );
-        // Duplicate, forged and misattributed receipts.
+        // Duplicate, altered and misattributed receipts.
         let mut dup = receipts.clone();
         dup[3] = dup[2].clone();
         assert_eq!(
             verify_activation(&cert, &dup, ReadyQuorum::AllHolders, &owner_act, &qsig, &s),
             Err(Error::InvalidReadiness)
         );
-        let mut forged = receipts.clone();
-        forged[0].signature[9] ^= 1;
+        let mut altered = receipts.clone();
+        altered[0].signature[9] ^= 1;
         assert_eq!(
             verify_activation(
                 &cert,
-                &forged,
+                &altered,
                 ReadyQuorum::AllHolders,
                 &owner_act,
                 &qsig,

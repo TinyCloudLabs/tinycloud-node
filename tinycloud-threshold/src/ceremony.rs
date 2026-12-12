@@ -82,7 +82,9 @@ pub struct CeremonyRecipient {
     pub node: Did,
     /// Member signing key for ceremony messages, receipts and responses.
     pub mldsa65_vk: MemberVerifyingKey,
-    /// Ceremony-scoped encapsulation key for DKG dealings.
+    /// Single-use encapsulation key for this ceremony's DKG dealings. The
+    /// recipient generates it for this statement and erases its seed when the
+    /// ceremony ends.
     pub ceremony_xwing_pk: XWingPublicKey,
 }
 
@@ -142,7 +144,7 @@ impl CeremonyStatement {
         e.u16(self.threshold.n());
         e.u64(self.rekey.get());
         e.u64(self.epoch.get());
-        e.u16(u16::try_from(self.recipients.len()).unwrap_or(u16::MAX));
+        e.count_u16(self.recipients.len());
         for r in &self.recipients {
             e.u16(r.index.get());
             e.lp(r.node.as_bytes());
@@ -177,9 +179,11 @@ impl CeremonyStatement {
             let mldsa65_vk = MemberVerifyingKey::from_bytes(d.fixed()?);
             let ceremony_xwing_pk = XWingPublicKey::from_bytes(&d.fixed::<1216>()?)?;
             if index.get() != expected
-                || recipients
-                    .iter()
-                    .any(|r| r.node == node || r.mldsa65_vk == mldsa65_vk)
+                || recipients.iter().any(|r| {
+                    r.node == node
+                        || r.mldsa65_vk == mldsa65_vk
+                        || r.ceremony_xwing_pk == ceremony_xwing_pk
+                })
             {
                 return Err(Error::InvalidCeremony);
             }
@@ -492,6 +496,8 @@ pub fn sign_ceremony_message(
     })
 }
 
+/// Hash of the ordered message bodies. Signatures are checked separately and
+/// stay outside every transcript hash, so the hash depends on content only.
 fn message_list_hash(messages: &[SignedStatement]) -> Result<[u8; 32], Error> {
     let count = len_u16(messages.len())?;
     let mut size = 2usize;
@@ -503,9 +509,8 @@ fn message_list_hash(messages: &[SignedStatement]) -> Result<[u8; 32], Error> {
             return Err(Error::LimitExceeded);
         }
         size = size
-            .checked_add(8)
+            .checked_add(4)
             .and_then(|s| s.checked_add(message.bytes.len()))
-            .and_then(|s| s.checked_add(message.signature.len()))
             .ok_or(Error::LimitExceeded)?;
         if size > TRANSCRIPT_CAP {
             return Err(Error::LimitExceeded);
@@ -515,7 +520,6 @@ fn message_list_hash(messages: &[SignedStatement]) -> Result<[u8; 32], Error> {
     e.u16(count);
     for message in messages {
         e.lp(&message.bytes);
-        e.lp(&message.signature);
     }
     Ok(tagged_hash(TRANSCRIPT, &e.finish()))
 }
@@ -635,7 +639,6 @@ impl<M: Decode> ClosedRound<M> {
         let mut e = Encoder::new();
         e.fixed(prev.as_bytes());
         e.lp(&closure.bytes);
-        e.lp(&closure.signature);
         let transcript = TranscriptHash::new(tagged_hash(TRANSCRIPT, &e.finish()));
         Ok(Self {
             closure: closure.clone(),
@@ -866,6 +869,13 @@ pub(crate) mod tests {
             CeremonyStatement::decode(&same_key.encode()),
             Err(Error::InvalidCeremony)
         );
+        let mut same_xwing = body.clone();
+        same_xwing.recipients[2].ceremony_xwing_pk =
+            same_xwing.recipients[1].ceremony_xwing_pk.clone();
+        assert_eq!(
+            CeremonyStatement::decode(&same_xwing.encode()),
+            Err(Error::InvalidCeremony)
+        );
         let mut short = body.clone();
         short.recipients.pop();
         assert_eq!(
@@ -949,7 +959,7 @@ pub(crate) mod tests {
         );
         assert_ne!(round.transcript_hash(), prev);
 
-        // Wrong round number, reordered list, forged member signature.
+        // Wrong round number, reordered list, altered member signature.
         assert_eq!(
             ClosedRound::<Raw>::verify(&c, 2, &prev, &closure, &msgs, &s).unwrap_err(),
             Error::InvalidRound
@@ -960,11 +970,11 @@ pub(crate) mod tests {
             ClosedRound::<Raw>::verify(&c, 1, &prev, &closure, &reordered, &s).unwrap_err(),
             Error::InvalidRound
         );
-        let mut forged = msgs.clone();
-        forged[2].signature[100] ^= 1;
-        let closure2 = close(&s, &c, 1, &prev, &forged);
+        let mut altered = msgs.clone();
+        altered[2].signature[100] ^= 1;
+        let closure2 = close(&s, &c, 1, &prev, &altered);
         assert_eq!(
-            ClosedRound::<Raw>::verify(&c, 1, &prev, &closure2, &forged, &s).unwrap_err(),
+            ClosedRound::<Raw>::verify(&c, 1, &prev, &closure2, &altered, &s).unwrap_err(),
             Error::InvalidSignature
         );
         // A member signing as another member fails.
@@ -1001,6 +1011,46 @@ pub(crate) mod tests {
         let closure4 = close(&s, &c, 1, &prev, &bad);
         let round = ClosedRound::<Raw>::verify(&c, 1, &prev, &closure4, &bad, &s).unwrap();
         assert_eq!(round.messages()[0].payload(), &Err(Error::InvalidEncoding));
+    }
+
+    /// A second valid signature over the same bytes, from a randomized signer.
+    fn resign(key: &MemberSigningKey, ctx: &[u8], message: &[u8]) -> Vec<u8> {
+        let pair = libcrux_ml_dsa::ml_dsa_65::generate_key_pair(*key.seed());
+        libcrux_ml_dsa::ml_dsa_65::sign(&pair.signing_key, message, ctx, [9; 32])
+            .unwrap()
+            .as_slice()
+            .to_vec()
+    }
+
+    #[test]
+    fn transcripts_depend_on_signed_content_only() {
+        let s = signers();
+        let (c, ms) = authorize_genesis(&s, Threshold::new(2, 3).unwrap(), 5);
+        let prev = TranscriptHash::new([7; 32]);
+        let cohort = MemberCohort::Recipients;
+        let first = sign_ceremony_message(&c, 1, cohort, ms[0].index, b"a", &ms[0].key).unwrap();
+        // Another valid signature by the same key over the same bytes.
+        let mut again = first.clone();
+        again.signature = resign(
+            &ms[0].key,
+            CEREMONY_MESSAGE_CONTEXT,
+            &ceremony_message_preimage(&first.bytes).unwrap(),
+        );
+        assert_ne!(first.signature, again.signature);
+        let a = vec![first];
+        let b = vec![again];
+        let closure = close(&s, &c, 1, &prev, &a);
+        assert_eq!(closure.bytes, round_closure_body(&c, 1, &prev, &b).unwrap());
+        let mut other_closure = closure.clone();
+        other_closure.signature = resign(
+            &s.keys[owner().as_str()],
+            b"owner",
+            &round_closure_preimage(&closure.bytes).unwrap(),
+        );
+        assert_ne!(closure.signature, other_closure.signature);
+        let one = ClosedRound::<Raw>::verify(&c, 1, &prev, &closure, &a, &s).unwrap();
+        let two = ClosedRound::<Raw>::verify(&c, 1, &prev, &other_closure, &b, &s).unwrap();
+        assert_eq!(one.transcript_hash(), two.transcript_hash());
     }
 
     #[test]

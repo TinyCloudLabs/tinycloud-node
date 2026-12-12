@@ -20,7 +20,7 @@ use crate::dst::{
     sha256, shake256_xof, tagged_hash, tagged_hash_parts, ESCROW_FO, ESCROW_HDR,
     ESCROW_QUORUM_ATTEST, ESCROW_SLOT, ESCROW_TAG, ESCROW_V, ESCROW_W, SUBSET_COMMIT,
 };
-use crate::encoding::{Decoder, Encoder, ESCROW_CAP};
+use crate::encoding::{len_prefix, Decoder, Encoder, ESCROW_CAP};
 use crate::error::Error;
 use crate::identity::KeyIdentity;
 use crate::ids::{CertDigest, Epoch, MemberIndex, RekeyCounter, SubsetMask};
@@ -121,7 +121,7 @@ impl EscrowHeaderBody {
         e.fixed(&self.v);
         e.fixed(&self.w);
         e.fixed(&self.c_payload);
-        e.u8(u8::try_from(self.subset_commits.len()).unwrap_or(u8::MAX));
+        e.count_u8(self.subset_commits.len());
         for (mask, commit) in &self.subset_commits {
             e.u8(mask.get());
             e.fixed(commit);
@@ -238,7 +238,7 @@ impl EscrowSlots {
         match self {
             Self::PerMember(slots) => {
                 e.u8(EscrowMode::Direct as u8);
-                e.u16(u16::try_from(slots.len()).unwrap_or(u16::MAX));
+                e.count_u16(slots.len());
                 for (i, sealed) in slots {
                     e.u16(i.get());
                     sealed.encode_into(e);
@@ -246,7 +246,7 @@ impl EscrowSlots {
             }
             Self::PerSubsetMember(slots) => {
                 e.u8(EscrowMode::QuorumReshared as u8);
-                e.u16(u16::try_from(slots.len()).unwrap_or(u16::MAX));
+                e.count_u16(slots.len());
                 for (mask, k, sealed) in slots {
                     e.u8(mask.get());
                     e.u16(k.get());
@@ -422,7 +422,7 @@ pub(crate) fn encode_bundle(values: &[SubsetValue]) -> Zeroizing<Vec<u8>> {
     let mut out = Zeroizing::new(Vec::with_capacity(
         1usize.saturating_add(values.len().saturating_mul(SUBSET_VALUE_LEN)),
     ));
-    out.push(u8::try_from(values.len()).unwrap_or(u8::MAX));
+    out.push(len_prefix(values.len(), u8::MAX));
     for v in values {
         out.push(v.mask.get());
         out.extend_from_slice(v.s.as_slice());
@@ -503,11 +503,10 @@ fn payload_prefix(id: &KeyIdentity, rekey: RekeyCounter) -> Vec<u8> {
     e.finish()
 }
 
-fn xor32(a: &[u8; 32], b: &[u8; 32]) -> [u8; 32] {
-    let mut out = [0u8; 32];
-    for ((o, x), y) in out.iter_mut().zip(a).zip(b) {
-        *o = x ^ y;
-    }
+/// `value XOR TH(tag, prefix || secret)`; the pad and the result are wiped on drop.
+fn masked32(tag: &[u8], prefix: &[u8], secret: &[u8; 32], value: &[u8; 32]) -> Zeroizing<[u8; 32]> {
+    let mut out = Zeroizing::new(tagged_hash_parts(tag, &[prefix, secret]));
+    xor_into(&mut out, value);
     out
 }
 
@@ -558,14 +557,8 @@ fn build_direct(
         xor_into(&mut s0, &v.s);
     }
     let prefix = payload_prefix(id, ctx.rekey());
-    let v = xor32(
-        sigma,
-        &tagged_hash_parts(ESCROW_V, &[&prefix, s0.as_slice()]),
-    );
-    let w = xor32(
-        key.as_bytes(),
-        &tagged_hash_parts(ESCROW_W, &[&prefix, sigma]),
-    );
+    let v = *masked32(ESCROW_V, &prefix, &s0, sigma);
+    let w = *masked32(ESCROW_W, &prefix, sigma, key.as_bytes());
     let c_payload = tagged_hash_parts(ESCROW_TAG, &[&prefix, s0.as_slice(), sigma, key.as_bytes()]);
     let subset_commits = values
         .iter()
@@ -646,14 +639,8 @@ pub(crate) fn unwrap_key(
         xor_into(&mut s0, &v.s);
     }
     let prefix = payload_prefix(id, header.rekey);
-    let sigma = Zeroizing::new(xor32(
-        &header.v,
-        &tagged_hash_parts(ESCROW_V, &[&prefix, s0.as_slice()]),
-    ));
-    let key = DataKey::from_bytes(xor32(
-        &header.w,
-        &tagged_hash_parts(ESCROW_W, &[&prefix, sigma.as_slice()]),
-    ));
+    let sigma = masked32(ESCROW_V, &prefix, &s0, &header.v);
+    let key = DataKey::from_bytes(*masked32(ESCROW_W, &prefix, &sigma, &header.w));
     let tag = tagged_hash_parts(
         ESCROW_TAG,
         &[&prefix, s0.as_slice(), sigma.as_slice(), key.as_bytes()],

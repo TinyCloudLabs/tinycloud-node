@@ -16,8 +16,11 @@ pub const TRANSCRIPT_CAP: usize = 16_777_216;
 /// An encoder for validated fields whose complete message fits its decoder cap.
 ///
 /// Callers supply only construction-bounded fields: every `lp` length is at
-/// most [`TRANSCRIPT_CAP`], far below `u32::MAX`. Untrusted lengths enter
-/// through `Decoder`, not this encoder.
+/// most [`TRANSCRIPT_CAP`] and every list is at most one entry per subset and
+/// member. Untrusted lengths enter through `Decoder`, not this encoder. Debug
+/// builds assert the bound. Outside it, release builds write the maximum
+/// prefix, which cannot equal the length that follows, so strict decoding
+/// refuses the message.
 #[derive(Default)]
 pub(crate) struct Encoder {
     bytes: Vec<u8>,
@@ -49,14 +52,30 @@ impl Encoder {
     }
 
     pub(crate) fn lp(&mut self, value: &[u8]) {
-        // Every field is construction-bounded to <= TRANSCRIPT_CAP by the caller.
-        self.u32(u32::try_from(value.len()).unwrap_or(u32::MAX));
+        self.u32(len_prefix(value.len(), u32::MAX));
         self.fixed(value);
+    }
+
+    /// One-byte list length.
+    pub(crate) fn count_u8(&mut self, count: usize) {
+        self.u8(len_prefix(count, u8::MAX));
+    }
+
+    /// Two-byte list length.
+    pub(crate) fn count_u16(&mut self, count: usize) {
+        self.u16(len_prefix(count, u16::MAX));
     }
 
     pub(crate) fn finish(self) -> Vec<u8> {
         self.bytes
     }
+}
+
+/// A length prefix for a construction-bounded field, see [`Encoder`].
+pub(crate) fn len_prefix<T: TryFrom<usize>>(length: usize, max: T) -> T {
+    let prefix = T::try_from(length);
+    debug_assert!(prefix.is_ok(), "field exceeds its length prefix");
+    prefix.unwrap_or(max)
 }
 
 /// A borrowed decoder that bounds lengths before returning a field slice.

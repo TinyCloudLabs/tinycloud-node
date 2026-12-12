@@ -8,9 +8,9 @@ use rand_chacha::rand_core::{Rng, SeedableRng};
 use rand_chacha::ChaCha20Rng;
 
 use super::*;
-use crate::ceremony::tests::{anchor, owner, signers, statement, Signers, TestMember};
+use crate::ceremony::tests::{anchor, owner, signers, Signers, TestMember};
 use crate::ceremony::CeremonyKind;
-use crate::dkg::relay::{certify, genesis_fixture, honest, Fixture, Run};
+use crate::dkg::relay::{certify, genesis_fixture, honest, rejoin, successor_with, Fixture, Run};
 use crate::escrow::tests::{record_id, Cohort};
 use crate::escrow::{wrap_key, DataKey};
 use crate::ids::Threshold;
@@ -22,10 +22,10 @@ use crate::subsets::active_sets;
 
 static NEXT_DIR: AtomicU64 = AtomicU64::new(0);
 
-struct TempDir(PathBuf);
+pub(crate) struct TempDir(pub(crate) PathBuf);
 
 impl TempDir {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let n = NEXT_DIR.fetch_add(1, Ordering::Relaxed);
         let path =
             std::env::temp_dir().join(format!("tc-threshold-store-{}-{n}", std::process::id()));
@@ -41,7 +41,7 @@ impl Drop for TempDir {
     }
 }
 
-fn open(dir: &Path, node: &Did) -> Result<ShareStore, StoreError> {
+pub(crate) fn open(dir: &Path, node: &Did) -> Result<ShareStore, StoreError> {
     ShareStore::open(dir, &anchor().network, anchor(), node.clone(), &signers())
 }
 
@@ -49,35 +49,19 @@ fn net_dir(dir: &Path) -> PathBuf {
     store_dir(dir, &anchor().network)
 }
 
-fn share_file(dir: &Path, digest: &CertDigest) -> PathBuf {
+pub(crate) fn share_file(dir: &Path, digest: &CertDigest) -> PathBuf {
     share_path(&net_dir(dir), digest)
 }
 
 /// A successor ceremony for the same nodes under a fresh ceremony id.
 fn successor(s: Signers, current: &VerifiedCertificate, nodes: &[TestMember], tag: u8) -> Fixture {
-    let ctx = current.key_context();
-    let th = ctx.threshold();
-    let body = statement(
-        CeremonyKind::Reshare,
-        tag,
-        Some(current.digest()),
-        th,
-        ctx.rekey().get(),
-        ctx.epoch().get() + 1,
-        nodes,
-    );
-    let signed = s.statement(&owner(), body.encode(), &body.signing_preimage());
-    let ceremony = AuthorizedCeremony::verify_for(current, &signed, &s).unwrap();
-    Fixture {
-        signers: s,
-        ceremony,
-        members: nodes.to_vec(),
-        current: Some(current.clone()),
-    }
+    let th = current.key_context().threshold();
+    let members = rejoin(nodes, tag);
+    successor_with(s, current.clone(), CeremonyKind::Reshare, th, members, tag)
 }
 
 /// Accept, install, receipt and mark every member's candidate.
-fn install(
+pub(crate) fn install(
     stores: &[ShareStore],
     f: &Fixture,
     run: Run,
@@ -113,7 +97,7 @@ fn install(
 }
 
 /// Run the three activation rounds through the stores until one signature combines.
-fn activate(
+pub(crate) fn activate(
     stores: &[ShareStore],
     keys: &[MemberSigningKey],
     cert: &VerifiedCertificate,
@@ -177,11 +161,11 @@ fn activate(
     panic!("no activation signature after 40 sessions");
 }
 
-fn idx(p: usize) -> MemberIndex {
+pub(crate) fn idx(p: usize) -> MemberIndex {
     MemberIndex::new(u16::try_from(p + 1).unwrap()).unwrap()
 }
 
-fn cohort_of(
+pub(crate) fn cohort_of(
     stores: &[ShareStore],
     cert: &VerifiedCertificate,
     keys: &[MemberSigningKey],
@@ -251,13 +235,13 @@ fn activation_signing_phase_a_activation_phase_b_and_freeze() {
             st.push(s);
         }
         let r1 = AuthenticatedSignRound::verify(&cohort, &session, active, &env).unwrap();
-        let mut forged = receipts.clone();
-        forged[1].signature[0] ^= 1;
+        let mut altered = receipts.clone();
+        altered[1].signature[0] ^= 1;
         let mut st = st.into_iter();
         assert!(matches!(
             stores[0].activation_sign_round2(
                 st.next().unwrap(),
-                &forged,
+                &altered,
                 ReadyQuorum::AllHolders,
                 &r1
             ),

@@ -2,14 +2,15 @@
 //!
 //! Each scenario may rewrite, drop or add signed messages before the owner
 //! closes a round. Rewritten payloads are re-signed with the sending member's
-//! key, modelling a misbehaving member rather than a forged signature.
+//! key, so checks beyond the signature are exercised.
 
 use rand_chacha::rand_core::SeedableRng;
 use rand_chacha::ChaCha20Rng;
 
 use super::*;
 use crate::ceremony::tests::{
-    anchor, authorize_genesis, close, members, owner, signers, statement, Signers, TestMember,
+    anchor, authorize_genesis, close, members, owner, signers, statement, test_member, Signers,
+    TestMember,
 };
 use crate::ceremony::{ceremony_message_preimage, CeremonyStatement};
 use crate::cert::tests::sign_cert;
@@ -40,6 +41,18 @@ pub(crate) fn genesis_fixture(t: u16, n: u16, tag: u8) -> Fixture {
     }
 }
 
+/// Long-lived nodes joining another ceremony: same identity and signing key,
+/// fresh ceremony-scoped X-Wing key.
+pub(crate) fn rejoin(nodes: &[TestMember], tag: u8) -> Vec<TestMember> {
+    nodes
+        .iter()
+        .map(|m| TestMember {
+            ceremony_xwing_seed: test_member(tag, m.index.get()).ceremony_xwing_seed,
+            ..m.clone()
+        })
+        .collect()
+}
+
 /// A ceremony of `kind` succeeding `current` with a fresh cohort of shape `(t, n)`.
 pub(crate) fn successor_fixture(
     s: Signers,
@@ -49,14 +62,25 @@ pub(crate) fn successor_fixture(
     n: u16,
     tag: u8,
 ) -> Fixture {
+    let th = Threshold::new(t, n).unwrap();
+    successor_with(s, current, kind, th, members(tag, th), tag)
+}
+
+/// [`successor_fixture`] for the given members.
+pub(crate) fn successor_with(
+    s: Signers,
+    current: VerifiedCertificate,
+    kind: CeremonyKind,
+    th: Threshold,
+    ms: Vec<TestMember>,
+    tag: u8,
+) -> Fixture {
     let ctx = current.key_context();
     let rekey = if kind == CeremonyKind::Rekey {
         ctx.rekey().checked_next().unwrap().get()
     } else {
         ctx.rekey().get()
     };
-    let th = Threshold::new(t, n).unwrap();
-    let ms = members(tag, th);
     let body: CeremonyStatement = statement(
         kind,
         tag,
@@ -141,17 +165,18 @@ impl Run {
         self.outcomes[usize::from(i - 1)].as_ref().err().cloned()
     }
 
+    pub(crate) fn transcript(&self) -> DkgTranscript<'_> {
+        DkgTranscript {
+            r1: self.r1.as_ref().unwrap(),
+            r2: self.r2.as_ref().unwrap(),
+            r3: self.r3.as_ref().unwrap(),
+            r4: self.r4.as_ref().unwrap(),
+            r5: self.r5.as_ref().unwrap(),
+        }
+    }
+
     pub(crate) fn verify(&self, f: &Fixture) -> Result<DkgOutput, Error> {
-        dkg_verify_transcript(
-            &f.ceremony,
-            &DkgTranscript {
-                r1: self.r1.as_ref().unwrap(),
-                r2: self.r2.as_ref().unwrap(),
-                r3: self.r3.as_ref().unwrap(),
-                r4: self.r4.as_ref().unwrap(),
-                r5: self.r5.as_ref().unwrap(),
-            },
-        )
+        dkg_verify_transcript(&f.ceremony, &self.transcript())
     }
 
     pub(crate) fn aborted(&self) -> DkgAbortedTranscript<'_> {

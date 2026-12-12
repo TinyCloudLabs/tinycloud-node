@@ -292,7 +292,7 @@ fn a_false_complaint_also_aborts_and_blames_the_complainant() {
 }
 
 #[test]
-fn lattice_fraud_by_a_leader_is_caught_by_a_co_holder() {
+fn a_mismatched_reveal_is_reported_by_a_co_holder() {
     // Leader 1 commits to and reveals a `t_U` unrelated to its dealt seed and
     // re-seals the dealing so the opening still succeeds.
     let f = genesis_fixture(2, 3, 0x57);
@@ -353,6 +353,55 @@ fn lattice_fraud_by_a_leader_is_caught_by_a_co_holder() {
         &DkgRound5Msg::LatticeMismatch(vec![target])
     );
     assert_eq!(r.verify(&f), Err(Error::CeremonyAborted));
+    let blame = |who: u16, mask, seed| {
+        dkg_verify_audit_blame(
+            &f.ceremony,
+            &r.transcript(),
+            idx(who),
+            mask,
+            &f.ceremony_seed(idx(seed)),
+        )
+    };
+    assert_eq!(blame(2, target, 2), Ok(DkgBlame::Leader(idx(1))));
+    assert_eq!(blame(2, target, 3), Err(Error::WrongIdentity));
+    // Member 1 reported nothing, and member 2 reported no other subset.
+    assert_eq!(blame(1, target, 1), Err(Error::InvalidRound));
+    let other = subsets_containing(idx(2), f.ceremony.threshold())
+        .into_iter()
+        .find(|m| *m != target)
+        .unwrap();
+    assert_eq!(blame(2, other, 2), Err(Error::InvalidRound));
+}
+
+#[test]
+fn a_false_audit_report_aborts_and_blames_the_reporter() {
+    let f = genesis_fixture(2, 3, 0x5d);
+    let th = f.ceremony.threshold();
+    let held = subsets_containing(idx(2), th);
+    let own = led_subsets(idx(2), th)[0];
+    let r = run(&f, 12, &mut |f, round, out| {
+        if round == 5 {
+            rewrite::<DkgRound5Msg>(f, 5, out, 2, |_| {
+                DkgRound5Msg::LatticeMismatch(held.clone()).encode()
+            });
+        }
+    });
+    assert_eq!(r.verify(&f), Err(Error::CeremonyAborted));
+    for mask in held.iter().copied() {
+        let expected = if mask == own {
+            DkgBlame::Leader(idx(2))
+        } else {
+            DkgBlame::Complainant(idx(2))
+        };
+        let blame = dkg_verify_audit_blame(
+            &f.ceremony,
+            &r.transcript(),
+            idx(2),
+            mask,
+            &f.ceremony_seed(idx(2)),
+        );
+        assert_eq!(blame, Ok(expected));
+    }
 }
 
 #[test]

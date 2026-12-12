@@ -4,6 +4,8 @@
 use sha2::{Digest, Sha256};
 use shake::{ExtendableOutput, Shake256, Update, XofReader};
 
+use crate::encoding::len_prefix;
+
 macro_rules! domains {
     ($($name:ident = $value:literal;)*) => {
         $(pub(crate) const $name: &[u8] = $value;)*
@@ -29,7 +31,7 @@ domains! {
     CERT_STATEMENT = b"TC-THRESHOLD-V2-CERT-STATEMENT";
     SIGN_R1 = b"TC-THRESHOLD-V2-SIGN-R1";
     SIGN_ENV = b"TC-THRESHOLD-V2-SIGN-ENV";
-    SIGN_MU = b"TC-THRESHOLD-V2-SIGN-MU";
+    SIGN_VIEW = b"TC-THRESHOLD-V2-SIGN-VIEW";
     HYPERBALL = b"TC-THRESHOLD-V2-HYPERBALL";
     SUBSET_SEED = b"TC-THRESHOLD-V2-SUBSET-SEED";
     READY = b"TC-THRESHOLD-V2-READY";
@@ -85,7 +87,7 @@ pub(crate) fn sha256(body: &[u8]) -> [u8; 32] {
 }
 
 fn tag_len(tag: &[u8]) -> u32 {
-    u32::try_from(tag.len()).unwrap_or(u32::MAX)
+    len_prefix(tag.len(), u32::MAX)
 }
 
 #[cfg(test)]

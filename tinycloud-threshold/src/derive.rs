@@ -94,7 +94,7 @@ impl UnwrapRequest {
         e.fixed(&self.context_digest);
         e.lp(self.identity.as_bytes());
         e.lp(&self.ciphertext.encode());
-        e.u8(u8::try_from(self.tpks.len()).unwrap_or(u8::MAX));
+        e.count_u8(self.tpks.len());
         for (i, pk) in &self.tpks {
             e.u16(i.get());
             e.fixed(pk.as_bytes());
@@ -507,15 +507,15 @@ pub(crate) mod tests {
             Err(ShareError::ContextMismatch)
         );
 
-        let mut forged = shares[1].clone();
-        forged.signature[0] ^= 1;
-        let member = forged.index;
+        let mut altered = shares[1].clone();
+        altered.signature[0] ^= 1;
+        let member = altered.index;
         assert_eq!(
-            verify_share(&c.cert, &req, &forged),
+            verify_share(&c.cert, &req, &altered),
             Err(ShareError::Invalid { member })
         );
         assert_eq!(
-            combine(&c.cert, &req, &keys, &[shares[0].clone(), forged]).err(),
+            combine(&c.cert, &req, &keys, &[shares[0].clone(), altered]).err(),
             Some(CombineError::Invalid { member })
         );
     }

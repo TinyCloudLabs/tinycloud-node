@@ -1,8 +1,12 @@
-//! Publicly checkable attribution of a malformed unwrap response.
+//! Independently checkable attribution of a malformed unwrap response.
 //!
-//! The reader discloses only the faulty member's transport seed; anyone can
-//! check that it matches the request, that the member signed the response,
+//! The reader discloses the faulty member's transport seed. The recipient
+//! checks that it matches the request, that the member signed the response,
 //! and that the opened values do not match the envelope's commitments.
+//!
+//! A proof opens one member's response, so it is confidential to the owner or
+//! arbiter who receives it. The reader re-wraps the record under a fresh
+//! [`DataKey`](crate::escrow::DataKey) once the fault is settled.
 
 use crate::cert::VerifiedCertificate;
 use crate::derive::{open_response, verify_share, SealedSubsetShare, UnwrapRequest};
@@ -14,6 +18,8 @@ use crate::seal::xwing_pk_from_seed;
 const VERSION: u8 = 2;
 
 /// A reader's evidence that a member returned a malformed response.
+///
+/// Confidential to the owner or arbiter; see the module documentation.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct FaultProof {
     /// The request the member answered.

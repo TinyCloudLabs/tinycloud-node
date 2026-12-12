@@ -188,12 +188,12 @@ impl ReshareDealing {
         e.fixed(self.old_cert.as_bytes());
         e.fixed(self.next_cert.as_bytes());
         e.fixed(&self.header_digest);
-        e.u16(u16::try_from(self.entries.len()).unwrap_or(u16::MAX));
+        e.count_u16(self.entries.len());
         for entry in &self.entries {
             e.u8(entry.from.get());
             e.u8(entry.to.get());
             e.fixed(&entry.commit);
-            e.u8(u8::try_from(entry.sealed.len()).unwrap_or(u8::MAX));
+            e.count_u8(entry.sealed.len());
             for (k, sealed) in &entry.sealed {
                 e.u16(k.get());
                 sealed.encode_into(&mut e);
@@ -441,7 +441,7 @@ impl ReshareCommitMsg {
         e.u16(self.member.get());
         e.fixed(self.next_cert.as_bytes());
         e.fixed(&self.old_header_digest);
-        e.u8(u8::try_from(self.commits.len()).unwrap_or(u8::MAX));
+        e.count_u8(self.commits.len());
         for (mask, c) in &self.commits {
             e.u8(mask.get());
             e.fixed(c);
@@ -564,17 +564,48 @@ pub fn reshare_escrow_commit(
     Ok((msg, ReshareMemberState { member: me, values }))
 }
 
-/// Assemble the successor header from Phase B commitments.
-pub fn reshare_escrow_header(
+/// The commitment values reported for one subset, each with its supporters.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CommitSupport {
+    /// The subset.
+    pub mask: SubsetMask,
+    /// Every distinct value and the members that signed it, ascending. An
+    /// agreed subset has exactly one entry.
+    pub values: Vec<([u8; 32], Vec<MemberIndex>)>,
+}
+
+/// Verify the Phase B commitments of the `online` members and list who
+/// supports which value.
+///
+/// `online` holds at least `t'` members, and each of them contributes exactly
+/// one message, so every online holder of a subset reports its commitment.
+/// When a subset has more than one value, the Phase A dealings decide which
+/// supporters followed the protocol.
+pub fn reshare_commit_support(
     next_cert: &VerifiedCertificate,
     old_header: &EscrowHeaderBody,
+    online: SubsetMask,
     commits: &[ReshareCommitMsg],
-) -> Result<EscrowHeaderBody, Error> {
+) -> Result<Vec<CommitSupport>, Error> {
     let ctx = next_cert.key_context();
     if old_header.rekey() != ctx.rekey() {
         return Err(Error::ContextMismatch);
     }
     let th = ctx.threshold();
+    for member in online.members() {
+        next_cert.member(member)?;
+    }
+    if online.members().count() < usize::from(th.t()) {
+        return Err(Error::InsufficientRecovery);
+    }
+    let mut senders: Vec<MemberIndex> = commits.iter().map(|m| m.member).collect();
+    senders.sort_unstable();
+    if online.members().any(|member| !senders.contains(&member)) {
+        return Err(Error::InsufficientRecovery);
+    }
+    if !senders.into_iter().eq(online.members()) {
+        return Err(Error::InvalidCeremony);
+    }
     let next = next_cert.digest();
     let old_digest = old_header.digest();
     for m in commits {
@@ -593,25 +624,50 @@ pub fn reshare_escrow_header(
             return Err(Error::InvalidCeremony);
         }
     }
-    let mut subset_commits = Vec::new();
-    for to in subsets_for(th) {
-        let mut agreed: Option<[u8; 32]> = None;
-        for (_, c) in commits
-            .iter()
-            .flat_map(|m| m.commits.iter())
-            .filter(|(u, _)| *u == to)
-        {
-            match agreed {
-                None => agreed = Some(*c),
-                Some(a) if a == *c => {}
-                Some(_) => return Err(Error::SubsetConflict),
+    let mut support = Vec::new();
+    for mask in subsets_for(th) {
+        let mut values: Vec<([u8; 32], Vec<MemberIndex>)> = Vec::new();
+        for member in online.members().filter(|m| mask.contains(*m)) {
+            let value = commits
+                .iter()
+                .filter(|m| m.member == member)
+                .flat_map(|m| m.commits.iter())
+                .find(|(u, _)| *u == mask)
+                .map(|(_, c)| *c)
+                .ok_or(Error::InsufficientRecovery)?;
+            match values.iter_mut().find(|(v, _)| *v == value) {
+                Some((_, supporters)) => supporters.push(member),
+                None => values.push((value, vec![member])),
             }
         }
-        subset_commits.push((to, agreed.ok_or(Error::InsufficientRecovery)?));
+        support.push(CommitSupport { mask, values });
     }
+    Ok(support)
+}
+
+/// Assemble the successor header from the Phase B commitments of `online`.
+///
+/// Every online holder of a subset must support its commitment.
+/// [`reshare_commit_support`] names the supporters after a
+/// [`Error::SubsetConflict`].
+pub fn reshare_escrow_header(
+    next_cert: &VerifiedCertificate,
+    old_header: &EscrowHeaderBody,
+    online: SubsetMask,
+    commits: &[ReshareCommitMsg],
+) -> Result<EscrowHeaderBody, Error> {
+    let mut subset_commits = Vec::new();
+    for entry in reshare_commit_support(next_cert, old_header, online, commits)? {
+        match entry.values.as_slice() {
+            [(value, _)] => subset_commits.push((entry.mask, *value)),
+            [] => return Err(Error::InsufficientRecovery),
+            [_, _, ..] => return Err(Error::SubsetConflict),
+        }
+    }
+    let ctx = next_cert.key_context();
     Ok(EscrowHeaderBody {
         mode: EscrowMode::QuorumReshared,
-        cert_digest: next,
+        cert_digest: next_cert.digest(),
         rekey: old_header.rekey(),
         epoch: ctx.epoch(),
         v: old_header.v,
@@ -636,7 +692,7 @@ impl ReshareSlotsMsg {
         e.u8(VERSION);
         e.u16(self.member.get());
         e.fixed(&self.header_digest);
-        e.u16(u16::try_from(self.slots.len()).unwrap_or(u16::MAX));
+        e.count_u16(self.slots.len());
         for (mask, k, sealed) in &self.slots {
             e.u8(mask.get());
             e.u16(k.get());

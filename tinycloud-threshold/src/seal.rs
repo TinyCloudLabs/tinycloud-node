@@ -455,10 +455,10 @@ mod tests {
         let pk = sk.public_key().unwrap();
         let dealing = seal_with_ikm(&pk, b"i", b"a", b"m", &[4; 64]).unwrap();
         for point in LOW_ORDER_X25519 {
-            let mut forged = dealing.clone();
-            forged.enc_mut()[1088..].copy_from_slice(&point);
+            let mut altered = dealing.clone();
+            altered.enc_mut()[1088..].copy_from_slice(&point);
             assert_eq!(
-                sk.open(b"i", b"a", &forged),
+                sk.open(b"i", b"a", &altered),
                 Err(Error::InvalidSealedDealing)
             );
         }

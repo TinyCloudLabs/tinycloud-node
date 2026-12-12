@@ -42,10 +42,8 @@ fn dropping_any_single_message_stops_every_output_2_of_3() {
 }
 
 #[test]
+#[cfg_attr(debug_assertions, ignore = "release-only")]
 fn dropping_any_single_message_stops_every_output_3_of_4() {
-    if cfg!(debug_assertions) {
-        return;
-    }
     drop_and_check(3, 4, 0x61);
 }
 

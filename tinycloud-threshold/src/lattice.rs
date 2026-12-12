@@ -11,6 +11,7 @@ use subtle::{ConditionallySelectable, ConstantTimeEq};
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::dst::HYPERBALL;
+use crate::encoding::len_prefix;
 
 /// The ML-DSA modulus `q = 2^23 - 2^13 + 1`.
 pub const Q: u32 = 8_380_417;
@@ -353,7 +354,7 @@ pub(crate) fn public_key_hash(pk: &[u8; PK_LEN]) -> [u8; TR_LEN] {
 /// Pure ML-DSA message representative `H(tr || 0 || |ctx| || ctx || M, 64)`.
 /// The caller bounds `ctx` to 255 bytes.
 pub(crate) fn message_representative(tr: &[u8; TR_LEN], ctx: &[u8], msg: &[u8]) -> [u8; MU_LEN] {
-    let ctx_len = u8::try_from(ctx.len()).unwrap_or(u8::MAX);
+    let ctx_len = len_prefix(ctx.len(), u8::MAX);
     let mut mu = [0u8; MU_LEN];
     shake256(&[tr, &[0, ctx_len], ctx, msg], &mut mu);
     mu
