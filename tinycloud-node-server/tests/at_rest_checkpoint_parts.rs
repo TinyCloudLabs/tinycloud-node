@@ -93,8 +93,11 @@ async fn postgres_encrypt_is_refused_while_checkpoint_parts_are_enabled_or_publi
     }
 
     // A published part with the flag off: still refused, since a database
-    // stored in parts keeps writing them.
-    admin
+    // stored in parts keeps writing them. Written through a connection on the
+    // test schema's search path, as the node's own connections are, so the
+    // schema's triggers resolve its tables.
+    let probe = Database::connect(url.as_str()).await.unwrap();
+    probe
         .execute_unprepared(&format!(
             "INSERT INTO {schema}.artifact_account(owner) VALUES ('legacy:probe'); \
              INSERT INTO {schema}.artifact_part(service,space,name,part_id,owner,size_bytes,chunk_count,state,lease_until) \
@@ -102,6 +105,7 @@ async fn postgres_encrypt_is_refused_while_checkpoint_parts_are_enabled_or_publi
         ))
         .await
         .unwrap();
+    drop(probe);
     for mode in ["encrypt", "strict"] {
         let err = refused(dir.path(), &url, mode, false).await;
         assert!(err.contains("checkpoint parts"), "{mode}: {err}");
