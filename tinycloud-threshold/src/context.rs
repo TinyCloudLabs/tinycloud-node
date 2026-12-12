@@ -1,8 +1,11 @@
-//! Key-context commitments.
+//! Key-context commitments and the node's capability-check boundary.
 
+use crate::derive::UnwrapRequest;
 use crate::dst::{tagged_hash, KEY_CONTEXT};
 use crate::encoding::Encoder;
-use crate::ids::{CertDigest, Epoch, NetworkUrn, RekeyCounter, Threshold};
+use crate::error::Error;
+use crate::identity::KeyIdentity;
+use crate::ids::{CertDigest, Epoch, KeyPath, KeyVersion, NetworkUrn, RekeyCounter, Threshold};
 
 /// A key context established by the crate's certificate path.
 ///
@@ -76,6 +79,38 @@ impl KeyContext {
             certificate,
             threshold,
         }
+    }
+}
+
+/// A request paired with the identity tuple authorized by the node.
+///
+/// This is a node assertion, not a certificate or an independent authorization
+/// check. Its only public constructor checks the supplied authorized tuple
+/// against the request's complete, rebuilt identity bytes.
+pub struct AuthorizedDerivation {
+    pub(crate) request: UnwrapRequest,
+}
+
+impl AuthorizedDerivation {
+    /// Construct only after the node's capability check authorized exactly
+    /// `(authorized_urn, authorized_path, version)` for this caller.
+    ///
+    /// The request's record/session mode and record nonce are preserved when
+    /// rebuilding the identity. Any mismatch returns `UnauthorizedIdentity`.
+    pub fn from_capability_check(
+        request: UnwrapRequest,
+        authorized_urn: &NetworkUrn,
+        authorized_path: &KeyPath,
+        version: KeyVersion,
+    ) -> Result<Self, Error> {
+        let rebuilt = match request.identity.nonce() {
+            Some(nonce) => KeyIdentity::record(authorized_urn, authorized_path, version, nonce)?,
+            None => KeyIdentity::session(authorized_urn, authorized_path, version)?,
+        };
+        if rebuilt.as_bytes() != request.identity.as_bytes() {
+            return Err(Error::UnauthorizedIdentity);
+        }
+        Ok(Self { request })
     }
 }
 

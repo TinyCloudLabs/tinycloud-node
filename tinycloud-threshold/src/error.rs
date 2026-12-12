@@ -101,6 +101,9 @@ pub enum CombineError {
     Invalid { member: MemberIndex },
     #[error("not enough distinct shares")]
     NotEnoughShares,
+    /// Every response verified but the envelope failed its consistency check.
+    #[error("invalid escrowed ciphertext")]
+    InvalidCiphertext,
 }
 
 /// Failure reported by the caller's DID signature verifier.
