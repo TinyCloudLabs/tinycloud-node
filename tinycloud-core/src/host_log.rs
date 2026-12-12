@@ -662,8 +662,11 @@ pub async fn append_host_log_entries<C: ConnectionTrait, K: AsRef<str>>(
         return Ok(Vec::new());
     }
 
+    type IndexedHostLogItem = (usize, String, HlcStamp, String);
+    type SpaceHostLogGroup = (String, Vec<IndexedHostLogItem>);
+
     let total = entries.len();
-    let mut grouped: Vec<(String, Vec<(usize, String, HlcStamp, String)>)> = Vec::new();
+    let mut grouped: Vec<SpaceHostLogGroup> = Vec::new();
     for (idx, (space, kind, stamp, payload_json)) in entries.into_iter().enumerate() {
         let kind_owned = kind.as_ref().to_string();
         if let Some((_, items)) = grouped.iter_mut().find(|(s, _)| s == &space) {
@@ -782,7 +785,7 @@ pub async fn append_host_log_entries<C: ConnectionTrait, K: AsRef<str>>(
                 .await?;
         }
 
-        for (idx, entry) in indices.into_iter().zip(space_entries.into_iter()) {
+        for (idx, entry) in indices.into_iter().zip(space_entries) {
             ordered_results[idx] = Some((entry, signed_head.clone()));
         }
     }
