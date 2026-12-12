@@ -1,0 +1,502 @@
+// One independent check per committed `vectors/v2/` document.
+import { ml_dsa65 } from "@noble/post-quantum/ml-dsa.js";
+import { ml_kem768_x25519 } from "@noble/post-quantum/hybrid.js";
+import {
+  DOMAIN_NAMES,
+  arr,
+  check,
+  concat,
+  domain,
+  equal,
+  hex,
+  num,
+  obj,
+  str,
+  taggedHash,
+  taggedXof,
+  u8,
+  unhex,
+  utf8,
+} from "./bytes.ts";
+import { gaussianPairQ45, negLnU1Q60, sinCosU2Q60 } from "./fixed.ts";
+import {
+  ADMISSIBLE_SHAPES,
+  OWNER_CONTEXT,
+  PK_LEN,
+  SIG_LEN,
+  type CertificateBody,
+  type SignedCert,
+  type Statement,
+  activeSets,
+  chainTranscript,
+  closureBody,
+  decodeCertificate,
+  decodeEnvelope,
+  decodeStatement,
+  escrowAttestation,
+  mldsaVerify,
+  partition,
+  requireSig,
+  subsetsFor,
+  verifyCertificate,
+  verifySuccessor,
+} from "./protocol.ts";
+
+type Doc = Record<string, unknown>;
+export type Report = { file: string; records: number };
+
+const KIND = { Genesis: 1, Reshare: 2, Refresh: 3, Rekey: 4 } as const;
+
+function version2(doc: Doc): void {
+  check(doc.version === 2, "document version");
+}
+
+type Owner = { did: string; vk: Uint8Array };
+
+function owner(doc: Doc): Owner {
+  const o = obj(doc.owner, "owner");
+  check(str(o.context, "owner.context") === "owner", "owner context");
+  return { did: str(o.did, "owner.did"), vk: unhex(o.mldsa65_vk, "owner.mldsa65_vk") };
+}
+
+const CONTEXTS: Record<string, string> = {
+  owner: "owner",
+  ceremony_message: "TC-THRESHOLD-V2-CEREMONY-MSG",
+  succession: "TC-THRESHOLD-V2-SUCCESSION",
+  sign_envelope: "TC-THRESHOLD-V2-SIGN-ENV",
+  escrow_attest: "TC-THRESHOLD-V2-ESCROW-ATTEST",
+  reshare_deal: "TC-THRESHOLD-V2-RESHARE-DEAL",
+  reshare_commit: "TC-THRESHOLD-V2-RESHARE-COMMIT",
+  reshare_slots: "TC-THRESHOLD-V2-RESHARE-SLOTS",
+};
+
+function contexts(doc: Doc): void {
+  const c = obj(doc.contexts, "contexts");
+  check(Object.keys(c).length === Object.keys(CONTEXTS).length, "context set");
+  for (const [k, v] of Object.entries(CONTEXTS)) check(c[k] === v, `context ${k}`);
+}
+
+function statement(value: unknown, label: string): Statement {
+  const s = obj(value, label);
+  return { bytes: unhex(s.bytes, `${label}.bytes`), signature: unhex(s.signature, `${label}.signature`) };
+}
+
+function signedCert(value: unknown, label: string): SignedCert {
+  const c = obj(value, label);
+  const body = decodeCertificate(unhex(c.body, `${label}.body`));
+  check(equal(body.digest, unhex(c.digest, `${label}.digest`)), `${label}: digest`);
+  const pqs = c.previous_quorum_signature;
+  return {
+    body,
+    ownerSignature: unhex(c.owner_signature, `${label}.owner_signature`),
+    previousQuorumSignature: pqs === null ? null : unhex(pqs, `${label}.previous_quorum_signature`),
+  };
+}
+
+// ------------------------------------------------------------- KATs
+
+export function checkAcvp(doc: Doc): number {
+  version2(doc);
+  let n = 0;
+  for (const [i, raw] of arr(doc.keygen, "keygen").entries()) {
+    const k = obj(raw, `keygen[${i}]`);
+    const { publicKey } = ml_dsa65.keygen(unhex(k.fixture_seed));
+    check(equal(publicKey, unhex(k.pk)), `keygen tcId ${k.tcId}`);
+    n++;
+  }
+  for (const [i, raw] of arr(doc.sigver, "sigver").entries()) {
+    const s = obj(raw, `sigver[${i}]`);
+    const ok = mldsaVerify(unhex(s.pk), unhex(s.message), unhex(s.context), unhex(s.signature));
+    check(ok === s.testPassed, `sigver tcId ${s.tcId}`);
+    n++;
+  }
+  return n;
+}
+
+export function checkXwing(doc: Doc): number {
+  version2(doc);
+  let n = 0;
+  for (const [i, raw] of arr(doc.xwing, "xwing").entries()) {
+    const x = obj(raw, `xwing[${i}]`);
+    const kp = ml_kem768_x25519.keygen(unhex(x.fixture_seed));
+    check(equal(kp.publicKey, unhex(x.pk)), `xwing[${i}] public key`);
+    const enc = ml_kem768_x25519.encapsulate(kp.publicKey, unhex(x.eseed));
+    check(equal(enc.cipherText, unhex(x.ct)), `xwing[${i}] ciphertext`);
+    check(equal(enc.sharedSecret, unhex(x.ss)), `xwing[${i}] shared secret`);
+    check(equal(ml_kem768_x25519.decapsulate(enc.cipherText, kp.secretKey), unhex(x.ss)), `xwing[${i}] decapsulation`);
+    n++;
+  }
+  return n;
+}
+
+// ------------------------------------------------------------- primitives
+
+export function checkPrimitives(doc: Doc): number {
+  version2(doc);
+  let n = 0;
+  const tagged = arr(doc.tagged_hash, "tagged_hash");
+  check(tagged.length === DOMAIN_NAMES.length, "domain count");
+  for (const [i, raw] of tagged.entries()) {
+    const t = obj(raw, "tagged_hash");
+    const name = DOMAIN_NAMES[i]!;
+    check(t.domain === `TC-THRESHOLD-V2-${name}`, `domain ${i}`);
+    check(equal(taggedHash(domain(name), unhex(t.message)), unhex(t.digest)), `tagged hash ${name}`);
+    n++;
+  }
+  for (const raw of arr(doc.shake256, "shake256")) {
+    const s = obj(raw, "shake256");
+    const parts = arr(s.parts, "parts").map((p) => unhex(p));
+    const out = unhex(s.output);
+    check(equal(taggedXof(utf8(str(s.domain, "domain")), out.length, ...parts), out), "tagged SHAKE256");
+    n++;
+  }
+  for (const raw of arr(doc.mldsa65_member, "mldsa65_member")) {
+    const m = obj(raw, "mldsa65_member");
+    const { publicKey } = ml_dsa65.keygen(unhex(m.fixture_seed));
+    check(equal(publicKey, unhex(m.mldsa65_vk)), "member key from seed");
+    requireSig(publicKey, unhex(m.message), unhex(m.context), unhex(m.signature), "member signature");
+    n++;
+  }
+  for (const raw of arr(doc.xwing, "xwing")) {
+    const x = obj(raw, "xwing");
+    check(equal(ml_kem768_x25519.keygen(unhex(x.fixture_seed)).publicKey, unhex(x.xwing_pk)), "X-Wing key from seed");
+    n++;
+  }
+  for (const raw of arr(doc.fixed_point, "fixed_point")) {
+    const f = obj(raw, "fixed_point");
+    const u1 = BigInt(str(f.u1, "u1"));
+    const u2 = BigInt(str(f.u2, "u2"));
+    check(negLnU1Q60(u1).toString() === f.neg_ln_q60, `neg_ln(${u1})`);
+    const [cos, sin] = sinCosU2Q60(u2);
+    check(cos.toString() === f.cos_q60 && sin.toString() === f.sin_q60, `sincos(${u2})`);
+    const [g0, g1] = gaussianPairQ45(u1, u2);
+    check(g0.toString() === f.g0_q45 && g1.toString() === f.g1_q45, `gaussian(${u1}, ${u2})`);
+    n++;
+  }
+  const shapes = arr(doc.shapes, "shapes");
+  check(shapes.length === ADMISSIBLE_SHAPES.length, "shape count");
+  for (const [i, raw] of shapes.entries()) {
+    const s = obj(raw, "shape");
+    const [t, nn] = ADMISSIBLE_SHAPES[i]!;
+    check(s.t === t && s.n === nn, `shape ${i}`);
+    check(JSON.stringify(s.subsets) === JSON.stringify(subsetsFor(t, nn)), `subsets ${t}-of-${nn}`);
+    const sets = arr(s.active_sets, "active_sets");
+    check(JSON.stringify(sets.map((a) => obj(a, "active").active)) === JSON.stringify(activeSets(t, nn)), "active sets");
+    for (const a of sets) {
+      const o = obj(a, "active");
+      const active = num(o.active, "active");
+      check(JSON.stringify(o.assignment) === JSON.stringify(partition(active, t, nn)), `partition ${t}-of-${nn} ${active}`);
+      n++;
+    }
+  }
+  return n;
+}
+
+// ------------------------------------------------------------- certificates
+
+export function checkCertCore(doc: Doc): number {
+  version2(doc);
+  contexts(doc);
+  const o = owner(doc);
+  const certs = arr(doc.certificates, "certificates").map((c, i) => {
+    const sc = signedCert(c, `certificates[${i}]`);
+    verifyCertificate(sc, o.vk, o.did);
+    return { label: str(obj(c, "cert").label, "label"), sc };
+  });
+  check(certs.map((c) => c.label).join(",") === "genesis,reshare,rekey,refresh", "certificate order");
+  check(certs[0]!.sc.body.previous === null, "genesis has no predecessor");
+  const expected = ["", "succession", "rekey", "succession"];
+  for (let i = 1; i < certs.length; i++) {
+    const kind = verifySuccessor(certs[i - 1]!.sc.body, certs[i]!.sc);
+    check(kind === expected[i], `lineage ${certs[i]!.label}`);
+  }
+  const refresh = certs[3]!.sc.body;
+  const rekeyed = certs[2]!.sc.body;
+  check(refresh.t === rekeyed.t && refresh.n === rekeyed.n, "refresh keeps the shape");
+  for (const raw of arr(doc.tampered, "tampered")) {
+    const t = obj(raw, "tampered");
+    const body = decodeCertificate(unhex(t.body));
+    const sc = { body, ownerSignature: unhex(t.owner_signature), previousQuorumSignature: null };
+    let rejected = false;
+    try {
+      verifyCertificate(sc, o.vk, o.did);
+    } catch {
+      rejected = true;
+    }
+    check(rejected, "tampered certificate accepted");
+  }
+  return certs.length + arr(doc.tampered, "tampered").length;
+}
+
+// ------------------------------------------------------------- key ceremonies
+
+type CeremonyResult = { cert: SignedCert; messages: number; transcripts: Uint8Array[]; rounds: Statement[][] };
+
+/** SPEC.md §6: authorization, every closure and member signature, transcript chain and certificate binding. */
+export function verifyCeremony(raw: unknown, o: Owner, previous: CertificateBody | null): CeremonyResult {
+  const c = obj(raw, "ceremony");
+  const auth = statement(c.authorization, "authorization");
+  const st = decodeStatement(auth.bytes);
+  const digest = taggedHash(domain("CEREMONY-AUTH"), auth.bytes);
+  check(equal(digest, unhex(c.ceremony_digest)), "ceremony digest");
+  requireSig(o.vk, digest, OWNER_CONTEXT, auth.signature, "ceremony authorization");
+  check(st.owner === o.did, "ceremony owner");
+  check(st.kind === KIND[str(c.kind, "kind") as keyof typeof KIND], "ceremony kind");
+  if (previous === null) {
+    check(st.kind === KIND.Genesis, "genesis kind");
+  } else {
+    check(st.current !== null && equal(st.current, previous.digest), "pinned predecessor");
+    check(st.epoch === previous.epoch + 1n, "ceremony epoch");
+    check(st.rekey === previous.rekey + (st.kind === KIND.Rekey ? 1n : 0n), "ceremony re-key counter");
+    check(st.network === previous.network, "ceremony network");
+  }
+  let transcript = digest;
+  const transcripts = [transcript];
+  const rounds: Statement[][] = [];
+  let messages = 0;
+  for (const [i, rr] of arr(c.rounds, "rounds").entries()) {
+    const r = obj(rr, "round");
+    const round = num(r.round, "round");
+    check(round === i + 1, "round order");
+    const closure = statement(r.closure, "closure");
+    const msgs = arr(r.messages, "messages").map((m) => statement(m, "message"));
+    check(equal(closure.bytes, closureBody(digest, round, transcript, msgs)), `round ${round} closure body`);
+    requireSig(o.vk, taggedHash(domain("ROUND-CLOSE"), closure.bytes), OWNER_CONTEXT, closure.signature, `round ${round} closure`);
+    for (const m of msgs) {
+      const env = decodeEnvelope(m.bytes);
+      check(equal(env.ceremony, digest) && env.round === round, "message binding");
+      const directory = env.cohort === 1 ? st.recipients : (previous?.members ?? []);
+      const signer = directory.find((d) => d.index === env.member);
+      check(signer !== undefined, "message sender");
+      requireSig(
+        signer.vk,
+        taggedHash(domain("CEREMONY-MSG"), m.bytes),
+        domain("CEREMONY-MSG"),
+        m.signature,
+        `round ${round} member ${env.member}`,
+      );
+      messages++;
+    }
+    transcript = chainTranscript(transcript, closure);
+    transcripts.push(transcript);
+    rounds.push(msgs);
+  }
+  check(rounds.length === 5, "five rounds");
+  const cert = signedCert(c.certificate, "certificate");
+  verifyCertificate(cert, o.vk, o.did);
+  const b = cert.body;
+  check(equal(b.transcript, transcript), "certificate transcript");
+  check(b.t === st.t && b.n === st.n && b.epoch === st.epoch && b.rekey === st.rekey, "certificate shape");
+  check(b.network === st.network, "certificate network");
+  for (const [i, m] of b.members.entries()) {
+    const r = st.recipients[i]!;
+    check(m.node === r.node && equal(m.vk, r.vk), "certificate member directory");
+  }
+  if (previous === null) check(b.previous === null, "genesis certificate");
+  else verifySuccessor(previous, cert);
+  return { cert, messages, transcripts, rounds };
+}
+
+export function checkDkgGenesis(doc: Doc): number {
+  version2(doc);
+  contexts(doc);
+  return verifyCeremony(doc.ceremony, owner(doc), null).messages;
+}
+
+export function checkDkgRekey(doc: Doc): number {
+  version2(doc);
+  contexts(doc);
+  const o = owner(doc);
+  const prev = signedCert(doc.previous_certificate, "previous_certificate");
+  verifyCertificate(prev, o.vk, o.did);
+  const r = verifyCeremony(doc.ceremony, o, prev.body);
+  check(r.cert.previousQuorumSignature === null && r.cert.body.rekey === 1n, "re-key certificate");
+  check(!equal(r.cert.body.qvk, prev.body.qvk), "re-key replaces the quorum key");
+  return r.messages;
+}
+
+export function checkDkgOmission(doc: Doc, genesis: Doc): number {
+  version2(doc);
+  check(doc.reference === "dkg-genesis-v2.json", "omission reference");
+  const o = owner(genesis);
+  const ref = verifyCeremony(genesis.ceremony, o, null);
+  const digest = unhex(obj(genesis.ceremony, "ceremony").ceremony_digest);
+  const cases = arr(doc.cases, "cases");
+  check(cases.length === 15, "omission case count");
+  for (const [i, raw] of cases.entries()) {
+    const c = obj(raw, "case");
+    const round = num(c.round, "round");
+    const dropped = num(c.dropped, "dropped");
+    check(round === Math.floor(i / 3) + 1 && dropped === (i % 3) + 1, "case order");
+    const kept = ref.rounds[round - 1]!.filter((m) => decodeEnvelope(m.bytes).member !== dropped);
+    check(kept.length === ref.rounds[round - 1]!.length - 1, "one message dropped");
+    const closure = statement(c.closure, "closure");
+    check(equal(closure.bytes, closureBody(digest, round, ref.transcripts[round - 1]!, kept)), `omission ${round}/${dropped} closure body`);
+    requireSig(o.vk, taggedHash(domain("ROUND-CLOSE"), closure.bytes), OWNER_CONTEXT, closure.signature, "omission closure");
+    const errors = arr(c.member_errors, "member_errors").map((e) => arr(e, "error"));
+    check(errors.length === 3, "member error count");
+    for (const [j, [who, err]] of errors.entries()) {
+      check(who === j + 1, "member error order");
+      check(err === (who === dropped ? "OwnMessageOmitted" : "InsufficientQualified"), `member ${who} outcome`);
+    }
+    check(c.verifier_error === (round === 5 ? "InsufficientQualified" : null), "verifier outcome");
+  }
+  return cases.length;
+}
+
+// ------------------------------------------------------------- reshare
+
+function envelopeParts(value: unknown, label: string) {
+  const e = obj(value, label);
+  return { encoded: unhex(e.encoded), header: unhex(e.header), slots: unhex(e.slots) };
+}
+
+export function checkReshare(doc: Doc): number {
+  version2(doc);
+  contexts(doc);
+  const o = owner(doc);
+  const old = signedCert(doc.old_certificate, "old_certificate");
+  const next = signedCert(doc.next_certificate, "next_certificate");
+  verifyCertificate(old, o.vk, o.did);
+  verifyCertificate(next, o.vk, o.did);
+  check(verifySuccessor(old.body, next) === "succession", "reshare lineage");
+  check(old.body.t === 2 && old.body.n === 3 && next.body.t === 3 && next.body.n === 4, "reshare shapes");
+  check(unhex(doc.unwrapped_hex).length === 32, "data key length");
+  check(unhex(doc.identity).length > 0, "record identity");
+  const before = envelopeParts(doc.old_envelope, "old_envelope");
+  const after = envelopeParts(doc.new_envelope, "new_envelope");
+  const field = (h: Uint8Array) => ({ version: h[0], mode: h[1], cert: h.slice(2, 34) });
+  const hb = field(before.header);
+  const ha = field(after.header);
+  check(hb.version === 2 && hb.mode === 1 && equal(hb.cert, old.body.digest), "direct header");
+  check(ha.version === 2 && ha.mode === 2 && equal(ha.cert, next.body.digest), "reshared header");
+  check(equal(before.header.slice(34 + 16, 34 + 16 + 96), after.header.slice(34 + 16, 34 + 16 + 96)), "V, W and payload commitment carried forward");
+  check(equal(before.encoded, concat(before.header, before.slots, u8(0))), "direct envelope layout");
+  const sig = after.encoded.slice(after.encoded.length - SIG_LEN);
+  check(equal(after.encoded, concat(after.header, after.slots, u8(1), sig)), "reshared envelope layout");
+  requireSig(next.body.qvk, escrowAttestation(after.header, after.slots), domain("ESCROW-ATTEST"), sig, "escrow attestation");
+  check(!mldsaVerify(old.body.qvk, escrowAttestation(after.header, after.slots), domain("ESCROW-ATTEST"), sig), "attestation bound to the successor quorum");
+  const online = num(doc.online, "online");
+  check(activeSets(3, 4).includes(online), "online set");
+  check(arr(doc.commits, "commits").length === 3 && arr(doc.slot_messages, "slot_messages").length === 3, "one commit and slot message per online member");
+  check(arr(doc.dealings, "dealings").length === 3, "one dealing per old member");
+  return 2 + arr(doc.dealings, "dealings").length;
+}
+
+// ------------------------------------------------------------- signing
+
+export function checkSigning(doc: Doc): number {
+  version2(doc);
+  contexts(doc);
+  const shapes = arr(doc.shapes, "shapes");
+  check(shapes.length === ADMISSIBLE_SHAPES.length, "shape count");
+  let n = 0;
+  for (const [i, raw] of shapes.entries()) {
+    const s = obj(raw, "shape");
+    const [t, nn] = ADMISSIBLE_SHAPES[i]!;
+    check(s.t === t && s.n === nn, "shape order");
+    const qvk = unhex(s.quorum_vk);
+    check(qvk.length === PK_LEN, "quorum key length");
+    const members = arr(s.members, "members").map((m) => unhex(m));
+    check(members.length === nn, "member keys");
+    const certDigest = unhex(s.cert_digest);
+    const sigs = arr(s.signatures, "signatures");
+    const sets = activeSets(t, nn);
+    check(sigs.length === 2, "two sessions per shape");
+    for (const [k, rs] of sigs.entries()) {
+      const g = obj(rs, "signature");
+      check(g.active === (k === 0 ? sets[0] : sets[sets.length - 1]), "active set");
+      requireSig(qvk, unhex(g.message), unhex(g.context), unhex(g.signature), `${t}-of-${nn} quorum signature`);
+      n++;
+      if (g.envelopes === undefined) continue;
+      const active = num(g.active, "active");
+      const envs = arr(g.envelopes, "envelopes").map((e) => unhex(e));
+      check(envs.length === 3 * t, "three rounds of envelopes");
+      for (const [j, e] of envs.entries()) {
+        const body = e.slice(0, e.length - SIG_LEN);
+        const member = (body[66]! << 8) | body[67]!;
+        check(body[0] === 2 && equal(body.slice(33, 65), certDigest), "envelope binding");
+        check(body[65] === Math.floor(j / t) + 1, "envelope round");
+        check((active >> (member - 1)) & 1 ? true : false, "envelope sender is active");
+        requireSig(members[member - 1]!, body, domain("SIGN-ENV"), e.slice(e.length - SIG_LEN), "sign envelope");
+        n++;
+      }
+    }
+  }
+  return n;
+}
+
+// ------------------------------------------------------------- chain
+
+export function checkChain(doc: Doc): number {
+  version2(doc);
+  contexts(doc);
+  const o = owner(doc);
+  const gens = arr(doc.generations, "generations");
+  const kinds = gens.map((g) => obj(g, "generation").kind);
+  check(
+    kinds.join(",") === "Genesis,Reshare,Reshare,Refresh,Rekey,Reshare,Rekey,Reshare",
+    "generation kinds",
+  );
+  let prev: CertificateBody | null = null;
+  for (const [i, raw] of gens.entries()) {
+    const g = obj(raw, "generation");
+    const sc = signedCert(g, `generations[${i}]`);
+    verifyCertificate(sc, o.vk, o.did);
+    if (prev === null) {
+      check(sc.body.previous === null, "genesis generation");
+    } else {
+      const lineage = verifySuccessor(prev, sc);
+      check(lineage === (g.kind === "Rekey" ? "rekey" : "succession"), `generation ${i} lineage`);
+      if (g.kind === "Refresh") check(sc.body.t === prev.t && sc.body.n === prev.n, "refresh shape");
+    }
+    const q = obj(g.quorum_signature, "quorum_signature");
+    requireSig(sc.body.qvk, unhex(q.message), unhex(q.context), unhex(q.signature), `generation ${i} quorum signature`);
+    prev = sc.body;
+  }
+  return gens.length;
+}
+
+// ------------------------------------------------------------- dispatch
+
+export const FILES = [
+  "mldsa65-acvp.json",
+  "xwing-hpke.json",
+  "primitives-v2.json",
+  "cert-core-v2.json",
+  "dkg-genesis-v2.json",
+  "dkg-rekey-v2.json",
+  "dkg-omission-v2.json",
+  "reshare-v2.json",
+  "signing-v2.json",
+  "chain-v2.json",
+] as const;
+
+export function checkDocument(name: string, doc: Doc, load: (name: string) => Doc): number {
+  switch (name) {
+    case "mldsa65-acvp.json":
+      return checkAcvp(doc);
+    case "xwing-hpke.json":
+      return checkXwing(doc);
+    case "primitives-v2.json":
+      return checkPrimitives(doc);
+    case "cert-core-v2.json":
+      return checkCertCore(doc);
+    case "dkg-genesis-v2.json":
+      return checkDkgGenesis(doc);
+    case "dkg-rekey-v2.json":
+      return checkDkgRekey(doc);
+    case "dkg-omission-v2.json":
+      return checkDkgOmission(doc, load("dkg-genesis-v2.json"));
+    case "reshare-v2.json":
+      return checkReshare(doc);
+    case "signing-v2.json":
+      return checkSigning(doc);
+    case "chain-v2.json":
+      return checkChain(doc);
+    default:
+      throw new Error(`unknown document ${name}`);
+  }
+}
+
+export { hex, SIG_LEN };

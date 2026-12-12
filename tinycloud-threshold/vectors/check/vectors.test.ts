@@ -1,79 +1,62 @@
-import { expect, test } from 'bun:test';
-import { readFileSync, writeFileSync, unlinkSync } from 'node:fs';
-import { checkVectors } from './vectors.ts';
-import { parseVectors, vector, type VectorFile } from './schema.ts';
+import { describe, expect, test } from "bun:test";
+import { join } from "node:path";
+import { FILES, checkDocument } from "./checks.ts";
+import { V2, load } from "./cli.ts";
 
-const raw: unknown = JSON.parse(readFileSync(new URL('../v1/primitives.json', import.meta.url), 'utf8'));
-const fixture = parseVectors(raw);
-const clone = () => structuredClone(fixture);
-function perturb(target: object, field: string) {
-  const value: unknown = Reflect.get(target, field);
-  if (typeof value !== 'string') throw new Error(`not a byte field: ${field}`);
-  Reflect.set(target, field, (value[0] === '0' ? '1' : '0') + value.slice(1));
+const docs = new Map<string, Record<string, unknown>>();
+function doc(name: string): Record<string, unknown> {
+  if (!docs.has(name)) docs.set(name, load(join(V2, name)));
+  return structuredClone(docs.get(name)!);
 }
 
-test('committed primitive vectors compute every named result', () => {
-  const result = checkVectors(fixture);
-  expect(result.passed).toEqual(fixture.cases.map((c: { name: string }) => c.name));
-  expect(result.combinations).toEqual([[1, 2], [1, 3], [2, 3]]);
-});
-
-test('expected bytes and errors are compared with computation', () => {
-  for (const [name, output] of [['h1_custom_dst', 'point'], ['pedersen_h', 'point'], ['h3_scalar_r', 'scalar'], ['h2_gt', 'bytes'], ['h4_sigma', 'bytes'], ['pairing_generators', 'gt'], ['pairing_5_7', 'gt'], ['fullident_wrap_unwrap', 'ciphertext']] as const) {
-    const file = clone();
-    perturb(vector(file, name).outputs, output);
-    expect(() => checkVectors(file)).toThrow(name);
-  }
-  const validNegative = clone();
-  const base = vector(validNegative, 'threshold_2of3');
-  vector(validNegative, 'share_c3_mutated').inputs.share = base.outputs.encrypted_shares[0]!.encoded;
-  expect(() => checkVectors(validNegative)).toThrow('share_c3_mutated');
-  const validCiphertext = clone();
-  vector(validCiphertext, 'fullident_v_mutated').inputs.ciphertext = vector(validCiphertext, 'fullident_wrap_unwrap').outputs.ciphertext;
-  expect(() => checkVectors(validCiphertext)).toThrow('fullident_v_mutated');
-}, 30000);
-
-test('share encoded bytes, signing preimages and aggregates are computed', () => {
-  for (const field of ['encoded', 'signing_preimage', 'c3']) {
-    const file = clone();
-    perturb(vector(file, 'threshold_2of3').outputs.encrypted_shares[1]!, field);
-    expect(() => checkVectors(file)).toThrow('threshold_2of3');
-  }
-  for (const field of ['c1', 'c2', 'c3']) {
-    const file = clone();
-    perturb(vector(file, 'threshold_2of3').outputs.aggregate, field);
-    expect(() => checkVectors(file)).toThrow('threshold_2of3');
-  }
-}, 30000);
-
-test('schema refuses missing, duplicate, unknown and mistyped records', () => {
-  for (const mutate of [
-    (f: VectorFile) => { f.cases = []; },
-    (f: VectorFile) => { f.cases.pop(); },
-    (f: VectorFile) => { f.cases[1] = f.cases[0]!; },
-    (f: VectorFile) => { Reflect.set(f.cases[0]!, 'operation', 'unknown'); },
-    (f: VectorFile) => { Reflect.set(f.cases[0]!.inputs, 'extra', true); },
-    (f: VectorFile) => { vector(f, 'h1_custom_dst').outputs.point = '00'; },
-    (f: VectorFile) => { f.dst.h3 = 'other'; },
-    (f: VectorFile) => { Reflect.set(f, 'format_version', 2); },
-    (f: VectorFile) => { Reflect.set(f.cases[0]!, 'outputs', null); },
-  ]) {
-    const file = clone(); mutate(file);
-    expect(() => checkVectors(file)).toThrow();
+describe("every committed document checks", () => {
+  for (const name of FILES) {
+    test(name, () => {
+      expect(checkDocument(name, doc(name), doc)).toBeGreaterThan(0);
+    });
   }
 });
 
-test('real CLI accepts committed JSON and exits nonzero for a perturbed file', () => {
-  const cli = new URL('./cli.ts', import.meta.url).pathname;
-  const run = (...args: string[]) => Bun.spawnSync([process.execPath, cli, ...args], { env: process.env, stdout: 'pipe', stderr: 'pipe', timeout: 30000 });
-  const good = run();
-  expect(good.exitCode).toBe(0);
-  const file = clone(); vector(file, 'h1_custom_dst').outputs.point = '00'.repeat(48);
-  const path = `${process.env.HOME}/perturbed.json`;
-  writeFileSync(path, JSON.stringify(file), { mode: 0o600 });
-  try {
-    const bad = run(path);
-    expect(bad.exitCode).not.toBe(0);
-    expect(bad.stderr.toString()).toContain('h1_custom_dst');
-  } finally { unlinkSync(path); }
+/** Flip one byte of a hex field and require rejection. */
+function flip(value: string, at = Math.floor(value.length / 4) * 2): string {
+  const byte = parseInt(value.slice(at, at + 2), 16) ^ 0x01;
+  return value.slice(0, at) + byte.toString(16).padStart(2, "0") + value.slice(at + 2);
+}
+
+type Mutation = [string, string, (d: any) => void];
+
+const mutations: Mutation[] = [
+  ["mldsa65-acvp.json", "flipped public key", (d) => (d.keygen[0].pk = flip(d.keygen[0].pk))],
+  ["mldsa65-acvp.json", "inverted verdict", (d) => (d.sigver[1].testPassed = !d.sigver[1].testPassed)],
+  ["xwing-hpke.json", "flipped shared secret", (d) => (d.xwing[0].ss = flip(d.xwing[0].ss, 0))],
+  ["primitives-v2.json", "flipped tagged digest", (d) => (d.tagged_hash[3].digest = flip(d.tagged_hash[3].digest, 0))],
+  ["primitives-v2.json", "shifted Gaussian", (d) => (d.fixed_point[5].g0_q45 = (BigInt(d.fixed_point[5].g0_q45) + 1n).toString())],
+  ["primitives-v2.json", "reassigned subset", (d) => (d.shapes[0].active_sets[0].assignment[0][1] = 2)],
+  ["primitives-v2.json", "flipped member signature", (d) => (d.mldsa65_member[0].signature = flip(d.mldsa65_member[0].signature))],
+  ["cert-core-v2.json", "flipped owner signature", (d) => (d.certificates[0].owner_signature = flip(d.certificates[0].owner_signature))],
+  ["cert-core-v2.json", "flipped succession signature", (d) => (d.certificates[1].previous_quorum_signature = flip(d.certificates[1].previous_quorum_signature))],
+  ["cert-core-v2.json", "dropped succession signature", (d) => (d.certificates[1].previous_quorum_signature = null)],
+  ["dkg-genesis-v2.json", "flipped member message", (d) => (d.ceremony.rounds[2].messages[1].bytes = flip(d.ceremony.rounds[2].messages[1].bytes, 200))],
+  ["dkg-genesis-v2.json", "reordered messages", (d) => d.ceremony.rounds[0].messages.reverse()],
+  ["dkg-genesis-v2.json", "flipped closure signature", (d) => (d.ceremony.rounds[4].closure.signature = flip(d.ceremony.rounds[4].closure.signature))],
+  ["dkg-genesis-v2.json", "flipped authorization", (d) => (d.ceremony.authorization.signature = flip(d.ceremony.authorization.signature))],
+  ["dkg-rekey-v2.json", "flipped certificate body", (d) => (d.ceremony.certificate.body = flip(d.ceremony.certificate.body, 40))],
+  ["dkg-omission-v2.json", "swapped outcome", (d) => (d.cases[4].member_errors[0][1] = "OwnMessageOmitted")],
+  ["dkg-omission-v2.json", "flipped closure", (d) => (d.cases[7].closure.bytes = flip(d.cases[7].closure.bytes, 2))],
+  ["reshare-v2.json", "flipped reshared slots", (d) => (d.new_envelope.slots = flip(d.new_envelope.slots))],
+  ["reshare-v2.json", "flipped attestation", (d) => (d.new_envelope.encoded = flip(d.new_envelope.encoded, d.new_envelope.encoded.length - 100))],
+  ["signing-v2.json", "flipped quorum signature", (d) => (d.shapes[4].signatures[1].signature = flip(d.shapes[4].signatures[1].signature))],
+  ["signing-v2.json", "flipped envelope", (d) => (d.shapes[0].signatures[0].envelopes[3] = flip(d.shapes[0].signatures[0].envelopes[3], 300))],
+  ["chain-v2.json", "flipped generation signature", (d) => (d.generations[6].quorum_signature.signature = flip(d.generations[6].quorum_signature.signature))],
+  ["chain-v2.json", "removed generation", (d) => d.generations.splice(3, 1)],
+];
+
+describe("corrupted documents are refused", () => {
+  for (const [name, what, mutate] of mutations) {
+    test(`${name}: ${what}`, () => {
+      const d = doc(name);
+      mutate(d);
+      expect(() => checkDocument(name, d, doc)).toThrow();
+    });
+  }
 });

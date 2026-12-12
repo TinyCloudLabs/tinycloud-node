@@ -23,7 +23,7 @@ use crate::reshare::relay::{dealt, migrate, unwrap_with};
 use crate::reshare::reshare_escrow_deal;
 use crate::subsets::active_sets;
 
-const STEPS: [(CeremonyKind, u16, u16); 7] = [
+pub(crate) const STEPS: [(CeremonyKind, u16, u16); 7] = [
     (CeremonyKind::Reshare, 3, 4),
     (CeremonyKind::Reshare, 2, 3),
     (CeremonyKind::Refresh, 2, 3),
@@ -33,7 +33,7 @@ const STEPS: [(CeremonyKind, u16, u16); 7] = [
     (CeremonyKind::Reshare, 3, 4),
 ];
 
-fn generation(f: &Fixture, seed: u64, previous: Option<&Cohort>) -> Cohort {
+pub(crate) fn generation(f: &Fixture, seed: u64, previous: Option<&Cohort>) -> Cohort {
     let run = honest(f, seed);
     let d = previous.map(dealt);
     let cert = certify(f, &run, d.as_ref());
