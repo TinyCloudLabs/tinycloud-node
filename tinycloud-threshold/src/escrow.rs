@@ -731,7 +731,7 @@ pub(crate) fn open_member_slots(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::ceremony::tests::{signers, Signers};
+    use crate::ceremony::tests::signers;
     use crate::cert::tests::{dealt_generation, genesis, Generation};
     use crate::cert::KeyShare;
     use crate::ids::{KeyPath, KeyVersion, NetworkUrn, Threshold, WriteNonce};
@@ -741,7 +741,6 @@ pub(crate) mod tests {
 
     /// A certified generation with bound key shares.
     pub(crate) struct Cohort {
-        pub(crate) signers: Signers,
         pub(crate) cert: VerifiedCertificate,
         pub(crate) shares: Vec<KeyShare>,
         pub(crate) keys: Vec<MemberSigningKey>,
@@ -764,12 +763,7 @@ pub(crate) mod tests {
         let g = dealt_generation(Threshold::new(t, n).unwrap(), tag);
         let cert = genesis(&s, &g);
         let (shares, keys) = bind(&cert, g);
-        Cohort {
-            signers: s,
-            cert,
-            shares,
-            keys,
-        }
+        Cohort { cert, shares, keys }
     }
 
     pub(crate) fn record_id(cert: &VerifiedCertificate, nonce: u8) -> KeyIdentity {

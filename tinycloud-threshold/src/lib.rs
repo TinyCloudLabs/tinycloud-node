@@ -22,6 +22,10 @@
 pub mod activation;
 pub mod ceremony;
 pub mod cert;
+#[cfg(test)]
+mod chain;
+#[cfg(test)]
+mod checkpoint;
 pub mod context;
 pub mod derive;
 pub mod dkg;
@@ -34,6 +38,7 @@ pub mod identity;
 pub mod ids;
 pub(crate) mod lattice;
 pub mod mldsa_thresh;
+pub mod reshare;
 pub mod seal;
 pub mod subsets;
 
@@ -79,4 +84,11 @@ pub use mldsa_thresh::{
     SignRound2Msg, SignRound2State, SignRound3Msg, SignRoundMessage, SignedSignEnvelope,
     SigningCohort, SigningShare, ThresholdMlDsaParams, MLDSA65_SIGNATURE_LEN,
     MLDSA65_VERIFYING_KEY_LEN,
+};
+pub use reshare::{
+    reshare_attestation_preimage, reshare_escrow_assemble, reshare_escrow_commit,
+    reshare_escrow_deal, reshare_escrow_finish, reshare_escrow_header, reshare_escrow_slots,
+    reshare_verify_dealings, AgreedSplit, ReshareCommitMsg, ReshareDealing, ReshareMemberState,
+    ReshareSlotsMsg, SubDealing, RESHARE_COMMIT_CONTEXT, RESHARE_DEAL_CONTEXT,
+    RESHARE_SLOTS_CONTEXT,
 };
