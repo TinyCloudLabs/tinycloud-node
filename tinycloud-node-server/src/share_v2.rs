@@ -3185,21 +3185,19 @@ pub async fn invoke_v2(
             .list_direct_children_bounded(&space, &prefix, 100, None)
             .await
             .map_err(|_| error(Status::ServiceUnavailable, "capability_unavailable"))?;
-        let mut entries = Vec::with_capacity(paths.len());
-        for path in paths {
-            let kind = if runtime
-                .tinycloud
-                .kv_get(&space, &path)
-                .await
-                .map_err(|_| error(Status::ServiceUnavailable, "capability_unavailable"))?
-                .is_some()
-            {
-                "file"
-            } else {
-                "folder"
-            };
-            entries.push(serde_json::json!({ "path": path.as_str(), "kind": kind }));
-        }
+        let readable = runtime
+            .tinycloud
+            .kv_readable_keys(&space, &paths)
+            .await
+            .map_err(|_| error(Status::ServiceUnavailable, "capability_unavailable"))?;
+        let entries = paths
+            .iter()
+            .zip(readable)
+            .map(|(path, file)| {
+                let kind = if file { "file" } else { "folder" };
+                serde_json::json!({ "path": path.as_str(), "kind": kind })
+            })
+            .collect::<Vec<_>>();
         return Ok(Json(serde_json::json!({
             "type": "TinyCloudShareInvokeResponse", "version": 2,
             "action": action, "resource": invocation.resource,

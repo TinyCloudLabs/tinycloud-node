@@ -925,40 +925,25 @@ impl TinyCloudKvStore {
             .list_direct_children_bounded(&space_id, &prefix, limit, after.as_ref())
             .await
             .map_err(|_| PortError::Storage)?;
-        let paths = paths
-            .into_iter()
-            .map(|path| Path::parse(path.as_str()).map_err(|_| PortError::Storage))
-            .collect::<Result<Vec<_>, _>>()?;
-        let mut entries = Vec::with_capacity(paths.len());
-        for path in paths {
-            let kind = self.entry_kind(space, &path).await?;
-            entries.push(NativeListEntry { path, kind });
-        }
+        let readable = self
+            .tinycloud
+            .kv_readable_keys(&space_id, &paths)
+            .await
+            .map_err(|_| PortError::Storage)?;
+        let entries = paths
+            .iter()
+            .zip(readable)
+            .map(|(path, file)| {
+                Ok(NativeListEntry {
+                    path: Path::parse(path.as_str()).map_err(|_| PortError::Storage)?,
+                    kind: if file { "file" } else { "folder" },
+                })
+            })
+            .collect::<Result<Vec<_>, PortError>>()?;
         let next = next
             .map(|path| Path::parse(path.as_str()).map_err(|_| PortError::Storage))
             .transpose()?;
         Ok((entries, truncated, next))
-    }
-
-    async fn entry_kind(&self, space: &Did, path: &Path) -> Result<&'static str, PortError> {
-        let did = space.as_str().parse().map_err(|_| PortError::Denied)?;
-        let name = self.space_name.parse().map_err(|_| PortError::Denied)?;
-        let space_id =
-            tinycloud_auth::resource::SpaceId::new(did, name).map_err(|_| PortError::Denied)?;
-        let auth_path = path.as_str().parse().map_err(|_| PortError::Denied)?;
-        Ok(
-            if self
-                .tinycloud
-                .kv_get(&space_id, &auth_path)
-                .await
-                .map_err(|_| PortError::Storage)?
-                .is_some()
-            {
-                "file"
-            } else {
-                "folder"
-            },
-        )
     }
 }
 
@@ -3341,6 +3326,125 @@ mod tests {
             &Path::parse("documents").unwrap(),
             &prefix
         ));
+    }
+
+    /// Folder listings tell files from folders by whether the child's value
+    /// can be read, classify a name that is both a value and a folder as a
+    /// file, keep lexical order, and page with the same cursor.
+    #[tokio::test]
+    async fn native_folder_listing_classifies_children_and_pages_in_order() {
+        use tinycloud_core::{
+            keys::StaticSecret,
+            sea_orm::{ActiveModelTrait, ActiveValue::Set, ConnectOptions, Database},
+            storage::{either::Either, ImmutableStaging, StorageConfig as _, StorageSetup as _},
+            types::SpaceIdWrap,
+        };
+
+        let jwk = tinycloud_auth::ssi::jwk::JWK::generate_ed25519().unwrap();
+        let did = tinycloud_auth::resolver::DID_METHODS
+            .generate(&jwk, "key")
+            .unwrap();
+        let space_id =
+            tinycloud_auth::resource::SpaceId::new(did.clone(), "default".parse().unwrap())
+                .unwrap();
+        let tempdir = tempfile::tempdir().unwrap();
+        let db = Database::connect(ConnectOptions::new("sqlite::memory:".to_string()))
+            .await
+            .unwrap();
+        let storage = crate::storage::file_system::FileSystemConfig::new(tempdir.path())
+            .open()
+            .await
+            .unwrap();
+        storage.create(&space_id).await.unwrap();
+        let tinycloud = Arc::new(
+            TinyCloud::new(
+                db.clone().into(),
+                Either::B(storage),
+                StaticSecret::new(vec![0u8; 32]).unwrap(),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("open TinyCloud")),
+        );
+        tinycloud_core::models::space::ActiveModel {
+            id: Set(SpaceIdWrap(space_id.clone())),
+        }
+        .insert(&db)
+        .await
+        .unwrap();
+        let staging = crate::BlockStage::from(crate::config::StagingStorage::Memory);
+        for key in [
+            "documents/z.md",
+            "documents/archive/2025/old.md",
+            "documents/both",
+            "documents/both/inner.md",
+            "documents/readme.md",
+            "documents-other/x.md",
+            "documents/archive/notes.md",
+        ] {
+            let mut stage = staging.stage(&space_id).await.unwrap();
+            stage.write_all(key.as_bytes()).await.unwrap();
+            stage.flush().await.unwrap();
+            tinycloud
+                .invoke_internal_kv_put::<crate::BlockStage>(
+                    space_id.clone(),
+                    key.parse().unwrap(),
+                    tinycloud_core::types::Metadata(Default::default()),
+                    stage,
+                    None,
+                )
+                .await
+                .unwrap_or_else(|error| panic!("seed {key}: {error}"));
+        }
+        let store = TinyCloudKvStore {
+            tinycloud,
+            space_name: "default".to_owned(),
+        };
+        let space = Did::parse(did.to_string()).unwrap();
+        let prefix = Path::parse("documents").unwrap();
+        let expected = [
+            ("documents/archive", "folder"),
+            ("documents/both", "file"),
+            ("documents/readme.md", "file"),
+            ("documents/z.md", "file"),
+        ];
+
+        let (entries, truncated, next) = store
+            .list_direct_children(&space, &prefix, 10, None)
+            .await
+            .unwrap();
+        let listed = entries
+            .iter()
+            .map(|entry| (entry.path.as_str(), entry.kind))
+            .collect::<Vec<_>>();
+        assert_eq!(listed, expected);
+        assert!(!truncated);
+        assert!(next.is_none());
+
+        let mut paged = Vec::new();
+        let mut after = None;
+        loop {
+            let (entries, truncated, next) = store
+                .list_direct_children(&space, &prefix, 3, after.as_ref())
+                .await
+                .unwrap();
+            paged.extend(
+                entries
+                    .into_iter()
+                    .map(|entry| (entry.path.as_str().to_owned(), entry.kind)),
+            );
+            if !truncated {
+                assert!(next.is_none());
+                break;
+            }
+            after = Some(next.expect("a truncated page names its cursor"));
+        }
+        assert_eq!(
+            paged,
+            expected
+                .iter()
+                .map(|(path, kind)| ((*path).to_owned(), *kind))
+                .collect::<Vec<_>>()
+        );
     }
 
     #[test]

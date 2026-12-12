@@ -2609,6 +2609,24 @@ where
             .map_err(|e| DbErr::Custom(e.to_string()))?;
         list_direct_children_bounded(&self.conn, space_id, prefix, limit, after).await
     }
+
+    /// For each of `keys`, in order, whether [`Self::kv_get`] would return a
+    /// value: a live row whose stored block the store can open. Shared-folder
+    /// listings call this to tell files from folders. The live rows come from
+    /// one batched lookup ([`get_kv_entities`]) instead of one per key; every
+    /// row found is still opened in the block store, so a row whose block is
+    /// missing reports `false` and a store error is returned, as with
+    /// `kv_get`.
+    pub async fn kv_readable_keys(
+        &self,
+        space_id: &SpaceId,
+        keys: &[Path],
+    ) -> Result<Vec<bool>, EitherError<DbErr, B::Error>> {
+        self.check_registry_space(space_id, false)
+            .await
+            .map_err(|e| EitherError::A(DbErr::Custom(e.to_string())))?;
+        readable_kv_keys(&self.conn, &self.storage, space_id, keys).await
+    }
 }
 
 impl<C, B, K> SpaceDatabase<C, B, K>
@@ -6764,6 +6782,57 @@ async fn get_kv<C: ConnectionTrait, B: ImmutableReadStore>(
     read_kv_entity(store, space_id, e)
         .await
         .map_err(EitherError::B)
+}
+
+/// [`SpaceDatabase::kv_readable_keys`]: one batched row lookup for all of
+/// `keys`, then one block-store open per live row, in key order. MySQL keeps
+/// the per-key point lookup for the reason given on [`KvReadLookup`].
+async fn readable_kv_keys<C: ConnectionTrait, B: ImmutableReadStore>(
+    db: &C,
+    store: &B,
+    space_id: &SpaceId,
+    keys: &[Path],
+) -> Result<Vec<bool>, EitherError<DbErr, B::Error>> {
+    if keys.is_empty() {
+        return Ok(Vec::new());
+    }
+    let rows = if db.get_database_backend() == DbBackend::MySql {
+        None
+    } else {
+        let start = Instant::now();
+        let refs = keys.iter().collect::<Vec<_>>();
+        let found = get_kv_entities(db, space_id, &refs).await;
+        crate::telemetry::observe_stage(
+            crate::telemetry::InvocationStage::KvIndexLookup,
+            crate::telemetry::StageOutcome::from(found.is_ok()),
+            start.elapsed(),
+        );
+        Some(found.map_err(EitherError::A)?)
+    };
+    let mut readable = Vec::with_capacity(keys.len());
+    for key in keys {
+        let row = match &rows {
+            Some(rows) => rows
+                .get(key.as_str())
+                .map(|row| (row.value, row.generation)),
+            None => get_kv_entity(db, space_id, key)
+                .await
+                .map_err(EitherError::A)?
+                .map(|row| (row.value, row.generation)),
+        };
+        let Some((hash, generation)) = row else {
+            readable.push(false);
+            continue;
+        };
+        readable.push(
+            store
+                .read(space_id, &hash, generation)
+                .await
+                .map_err(EitherError::B)?
+                .is_some(),
+        );
+    }
+    Ok(readable)
 }
 
 /// The stored content of a live `current_kv` row; `None` when the block is
@@ -11672,6 +11741,179 @@ mod test {
         };
         // `unnest($3)` takes any number of keys in one statement.
         assert_kv_lookup_statement_counts(&mut fixture.conn.clone(), 1).await;
+    }
+
+    /// A block store holding only `present`; reading `broken` fails. Counts
+    /// the reads it serves.
+    struct ScriptedStore {
+        present: HashSet<Hash>,
+        broken: Option<Hash>,
+        reads: AtomicU64,
+    }
+
+    #[async_trait::async_trait]
+    impl ImmutableReadStore for ScriptedStore {
+        type Error = std::io::Error;
+        type Readable = futures::io::Cursor<Vec<u8>>;
+        async fn contains(
+            &self,
+            _space: &SpaceId,
+            hash: &Hash,
+            _generation: i64,
+        ) -> Result<bool, Self::Error> {
+            Ok(self.present.contains(hash))
+        }
+        async fn read(
+            &self,
+            _space: &SpaceId,
+            hash: &Hash,
+            _generation: i64,
+        ) -> Result<Option<Content<Self::Readable>>, Self::Error> {
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            if self.broken == Some(*hash) {
+                return Err(std::io::Error::other("store unavailable"));
+            }
+            Ok(self
+                .present
+                .contains(hash)
+                .then(|| Content::new(0, futures::io::Cursor::new(Vec::new()))))
+        }
+        async fn read_range(
+            &self,
+            _space: &SpaceId,
+            _hash: &Hash,
+            _generation: i64,
+            _range: crate::storage::ByteRangeSpec,
+        ) -> Result<Option<crate::storage::RangeRead<Self::Readable>>, Self::Error> {
+            unreachable!("folder classification never reads a range")
+        }
+    }
+
+    /// `readable_kv_keys` answers, key for key and in order, what `get_kv`
+    /// answers one key at a time: a live row with its block is readable; a
+    /// live row whose block is missing, a deleted row, and a name with no row
+    /// (a folder) are not; a store error is an error. It sends one row
+    /// statement where the point lookups send one per key, and opens the
+    /// block of every live row and of nothing else.
+    async fn assert_readable_kv_keys_match_kv_get(conn: &mut sea_orm::DatabaseConnection) {
+        let keys = [
+            "docs/a.md",
+            "docs/both",
+            "docs/both/inner.md",
+            "docs/gone.md",
+            "docs/dead.md",
+            "docs/z.md",
+        ];
+        let space = seed_kv_keys_with_ids(&*conn, "readable-keys", &keys, "readable-").await;
+        let value = |key: &str| crate::hash::hash(format!("block:{key}").as_bytes());
+        for key in keys {
+            current_kv::Entity::update_many()
+                .col_expr(current_kv::Column::Value, Expr::value(value(key)))
+                .filter(current_kv::Column::Space.eq(SpaceIdWrap(space.clone())))
+                .filter(current_kv::Column::Key.eq(crate::types::Path(key.parse().unwrap())))
+                .exec(&*conn)
+                .await
+                .unwrap();
+        }
+        current_kv::Entity::update_many()
+            .col_expr(current_kv::Column::Deleted, Expr::value(true))
+            .filter(current_kv::Column::Space.eq(SpaceIdWrap(space.clone())))
+            .filter(current_kv::Column::Key.eq(crate::types::Path("docs/dead.md".parse().unwrap())))
+            .exec(&*conn)
+            .await
+            .unwrap();
+        let store = |broken: Option<&str>| ScriptedStore {
+            present: ["docs/a.md", "docs/both", "docs/dead.md", "docs/z.md"]
+                .into_iter()
+                .map(value)
+                .collect(),
+            broken: broken.map(value),
+            reads: AtomicU64::new(0),
+        };
+        let children = [
+            "docs/a.md",
+            "docs/both",
+            "docs/folder",
+            "docs/gone.md",
+            "docs/dead.md",
+            "docs/z.md",
+        ]
+        .into_iter()
+        .map(|key| key.parse::<Path>().unwrap())
+        .collect::<Vec<_>>();
+
+        let counter = Arc::new(AtomicU64::new(0));
+        let counted = Arc::clone(&counter);
+        conn.set_metric_callback(move |_| {
+            counted.fetch_add(1, Ordering::SeqCst);
+        });
+        let conn = &*conn;
+
+        let point = store(None);
+        let before = counter.load(Ordering::SeqCst);
+        let mut expected = Vec::new();
+        for key in &children {
+            expected.push(get_kv(conn, &point, &space, key).await.unwrap().is_some());
+        }
+        let point_statements = counter.load(Ordering::SeqCst) - before;
+        assert_eq!(expected, [true, true, false, false, false, true]);
+
+        let batched = store(None);
+        let before = counter.load(Ordering::SeqCst);
+        let readable = readable_kv_keys(conn, &batched, &space, &children)
+            .await
+            .unwrap();
+        let batch_statements = counter.load(Ordering::SeqCst) - before;
+        assert_eq!(readable, expected);
+        assert_eq!(point_statements, children.len() as u64);
+        assert_eq!(batch_statements, 1);
+        assert_eq!(
+            batched.reads.load(Ordering::SeqCst),
+            point.reads.load(Ordering::SeqCst),
+            "the same blocks are opened"
+        );
+        assert_eq!(batched.reads.load(Ordering::SeqCst), 4);
+
+        assert!(readable_kv_keys(conn, &store(None), &space, &[])
+            .await
+            .unwrap()
+            .is_empty());
+        let broken = store(Some("docs/z.md"));
+        assert!(get_kv(conn, &broken, &space, &children[5]).await.is_err());
+        assert!(matches!(
+            readable_kv_keys(conn, &broken, &space, &children).await,
+            Err(EitherError::B(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn sqlite_readable_kv_keys_match_kv_get() {
+        let mut conn = get_db().await.unwrap().conn;
+        assert_readable_kv_keys_match_kv_get(&mut conn).await;
+    }
+
+    #[tokio::test]
+    async fn postgres_readable_kv_keys_match_kv_get() {
+        let Some(fixture) =
+            crate::test_support::PostgresTestSchema::new("postgres_readable_kv_keys_match_kv_get")
+                .await
+        else {
+            return;
+        };
+        assert_readable_kv_keys_match_kv_get(&mut fixture.conn.clone()).await;
+    }
+
+    /// A row lookup that fails is the listing's error, as a point lookup's is.
+    #[tokio::test]
+    async fn failed_readable_kv_keys_lookup_is_an_error() {
+        let db = get_db().await.unwrap();
+        let fixture = seed_kv_lookup_fixture(&db.conn).await;
+        let (space, keys) = &fixture[0];
+        db.conn.clone().close().await.unwrap();
+        assert!(matches!(
+            db.kv_readable_keys(space, &keys[..2]).await,
+            Err(EitherError::A(_))
+        ));
     }
 
     /// A lookup that fails is not a panic or a hang: the first capability of
