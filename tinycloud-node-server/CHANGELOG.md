@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.26.42](https://github.com/TinyCloudLabs/tinycloud-node/compare/v1.26.41...v1.26.42) - 2026-12-11
+
+### Added
+
+- *(encryption)* Hybrid X25519 + ML-KEM-768 key wrap (v3) for network root keys and named keys. The node publishes each key's ML-KEM-768 public key with a node-signed attestation, answers decrypt requests that carry a hybrid receiver key with a v3 wrap, and prefers X25519MLKEM768 for outbound TLS. `network_kem_v3` is on by default; the new `network_kem_backfill` switch (off by default) adds the ML-KEM-768 half to existing networks ([#846](https://github.com/TinyCloudLabs/tinycloud-node/pull/846))
+- *(sql)* Local working-copy hardening: a SQL commit with an unknown outcome keeps the local working copy and answers `outcome_unknown`, and that database refuses reads, writes and exports until the copy is recovered ([#856](https://github.com/TinyCloudLabs/tinycloud-node/pull/856))
+- *(node)* On macOS a local node keeps its space content in `<datadir>/Storage.noindex` ([#850](https://github.com/TinyCloudLabs/tinycloud-node/pull/850))
+
+### Changed
+
+- *(deploy)* The production compose enables chunked SQL artifacts (320 MiB per artifact, 4 GiB per account) ([#855](https://github.com/TinyCloudLabs/tinycloud-node/pull/855)) and mounts a persistent `sql-data` volume at `/data/sql` ([#857](https://github.com/TinyCloudLabs/tinycloud-node/pull/857))
+
+### Other
+
+- *(test)* Container-recreate drill for the SQL store ([#757](https://github.com/TinyCloudLabs/tinycloud-node/pull/757))
+- *(ci)* Gitleaks allowlist for the key attestation fixtures ([#853](https://github.com/TinyCloudLabs/tinycloud-node/pull/853))
+
 ## [1.26.41](https://github.com/TinyCloudLabs/tinycloud-node/compare/v1.26.40...v1.26.41) - 2026-12-10
 
 ### Changed
