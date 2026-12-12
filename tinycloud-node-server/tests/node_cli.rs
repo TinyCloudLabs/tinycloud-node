@@ -273,16 +273,112 @@ fn no_arguments_keep_the_server_start_path() {
 }
 
 #[test]
-fn link_and_tunnel_help_expose_config_and_optional_name() {
+fn link_and_tunnel_help_expose_openkey_subcommands_and_flags() {
+    let link_top = run_tinycloud(&["node", "link", "--help"], &[]);
+    assert_cli_handled(&["node", "link", "--help"], &link_top);
+    assert_eq!(link_top.code, Some(0), "stderr: {}", link_top.stderr);
+    for sub in [
+        "enable",
+        "disable",
+        "status",
+        "renew",
+        "start-url",
+        "wait-auth",
+        "auth",
+        "revoke",
+    ] {
+        assert!(
+            link_top
+                .stdout
+                .lines()
+                .any(|line| line.trim_start().starts_with(sub)),
+            "`tinycloud-node node link --help` missing `{sub}`:\n{}",
+            link_top.stdout
+        );
+    }
+
     let link_help = run_tinycloud(&["node", "link", "enable", "--help"], &[]);
     assert_cli_handled(&["node", "link", "enable", "--help"], &link_help);
     assert_eq!(link_help.code, Some(0), "stderr: {}", link_help.stderr);
-    assert!(
-        link_help.stdout.contains("--config"),
-        "{}",
-        link_help.stdout
-    );
-    assert!(link_help.stdout.contains("[NAME]"), "{}", link_help.stdout);
+    for expected in ["--config", "[NAME]", "--days", "--no-wait"] {
+        assert!(
+            link_help.stdout.contains(expected),
+            "{expected} missing:\n{}",
+            link_help.stdout
+        );
+    }
+
+    let start_url_help = run_tinycloud(&["node", "link", "start-url", "--help"], &[]);
+    assert_eq!(start_url_help.code, Some(0));
+    for expected in [
+        "--name",
+        "--days",
+        "--renew",
+        "--service-url",
+        "--config",
+        "--json",
+    ] {
+        assert!(
+            start_url_help.stdout.contains(expected),
+            "{expected} missing:\n{}",
+            start_url_help.stdout
+        );
+    }
+
+    let wait_auth_help = run_tinycloud(&["node", "link", "wait-auth", "--help"], &[]);
+    assert_eq!(wait_auth_help.code, Some(0));
+    for expected in [
+        "--service-url",
+        "--previous-cid",
+        "--timeout",
+        "--config",
+        "--json",
+    ] {
+        assert!(
+            wait_auth_help.stdout.contains(expected),
+            "{expected} missing:\n{}",
+            wait_auth_help.stdout
+        );
+    }
+
+    let auth_help = run_tinycloud(&["node", "link", "auth", "--help"], &[]);
+    assert_eq!(auth_help.code, Some(0));
+    for expected in [
+        "--name",
+        "--days",
+        "--renew",
+        "--no-wait",
+        "--timeout",
+        "--service-url",
+        "--config",
+        "--json",
+    ] {
+        assert!(
+            auth_help.stdout.contains(expected),
+            "{expected} missing:\n{}",
+            auth_help.stdout
+        );
+    }
+
+    let revoke_help = run_tinycloud(&["node", "link", "revoke", "--help"], &[]);
+    assert_eq!(revoke_help.code, Some(0));
+    for expected in ["--service-url", "--config", "--json"] {
+        assert!(
+            revoke_help.stdout.contains(expected),
+            "{expected} missing:\n{}",
+            revoke_help.stdout
+        );
+    }
+
+    let tunnel_enable_help = run_tinycloud(&["node", "tunnel", "enable", "--help"], &[]);
+    assert_eq!(tunnel_enable_help.code, Some(0));
+    for expected in ["--service-url", "--days", "--no-wait", "--config", "--json"] {
+        assert!(
+            tunnel_enable_help.stdout.contains(expected),
+            "{expected} missing:\n{}",
+            tunnel_enable_help.stdout
+        );
+    }
 
     let tunnel_help = run_tinycloud(&["node", "tunnel", "status", "--help"], &[]);
     assert_cli_handled(&["node", "tunnel", "status", "--help"], &tunnel_help);
@@ -292,4 +388,10 @@ fn link_and_tunnel_help_expose_config_and_optional_name() {
         "{}",
         tunnel_help.stdout
     );
+
+    for bad_days in ["0", "366"] {
+        let bad = run_tinycloud(&["node", "link", "enable", "--days", bad_days], &[]);
+        assert_cli_handled(&["node", "link", "enable", "--days", bad_days], &bad);
+        assert_eq!(bad.code, Some(2), "stderr: {}", bad.stderr);
+    }
 }

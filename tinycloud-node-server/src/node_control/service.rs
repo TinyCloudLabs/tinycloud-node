@@ -99,6 +99,17 @@ pub struct ServiceStatus {
     /// process state.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tunnel_last_error: Option<String>,
+    // OpenKey delegation state for `link` and `tunnel`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub link_delegation_cid: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub link_owner_did: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub link_delegation_expires_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub link_delegation_status: Option<crate::link::auth::DelegationStatus>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub link_node_code: Option<String>,
 }
 
 /// v1-link — the observed state of the LAN TLS terminator surfaced through
@@ -295,6 +306,11 @@ pub fn default_service_status() -> ServiceStatus {
         tunnel_connected: None,
         tunnel_remote_url: None,
         tunnel_last_error: None,
+        link_delegation_cid: None,
+        link_owner_did: None,
+        link_delegation_expires_at: None,
+        link_delegation_status: None,
+        link_node_code: None,
     }
 }
 
@@ -391,7 +407,8 @@ pub fn node_link_status(
     config_path: Option<&Path>,
 ) -> Result<crate::link::commands::LinkStatusReport> {
     let (config, is_explicit) = resolve_config_for_cli(config_path)?;
-    let mut report = crate::link::commands::status(&config.storage.datadir)?;
+    let mut report =
+        crate::link::commands::status_with_keys(&config.storage.datadir, Some(&config.keys))?;
     if report.enabled {
         let alive = if is_explicit {
             runtime_control_process_is_alive(&config.storage.datadir)
@@ -417,6 +434,38 @@ pub fn node_link_renew(
     crate::link::commands::renew(&config.storage.datadir, Some(&config.keys))
 }
 
+pub fn node_link_start_url(
+    args: crate::link::commands::StartUrlArgs,
+    config_path: Option<&Path>,
+) -> Result<crate::link::commands::StartUrlReport> {
+    let (config, _) = resolve_config_for_cli(config_path)?;
+    crate::link::commands::start_url(&config.storage.datadir, Some(&config.keys), args)
+}
+
+pub fn node_link_wait_auth(
+    args: crate::link::commands::WaitAuthArgs,
+    config_path: Option<&Path>,
+) -> Result<crate::link::commands::LinkAuthReport> {
+    let (config, _) = resolve_config_for_cli(config_path)?;
+    crate::link::commands::wait_auth(&config.storage.datadir, Some(&config.keys), args)
+}
+
+pub fn node_link_auth(
+    args: crate::link::commands::AuthArgs,
+    config_path: Option<&Path>,
+) -> Result<crate::link::commands::LinkAuthReport> {
+    let (config, _) = resolve_config_for_cli(config_path)?;
+    crate::link::commands::auth(&config.storage.datadir, Some(&config.keys), args)
+}
+
+pub fn node_link_revoke(
+    args: crate::link::commands::RevokeArgs,
+    config_path: Option<&Path>,
+) -> Result<crate::link::commands::RevokeReport> {
+    let (config, _) = resolve_config_for_cli(config_path)?;
+    crate::link::commands::revoke(&config.storage.datadir, Some(&config.keys), args)
+}
+
 /// Enable the tunnel for this installed or `--config`-targeted node. Requires
 /// an existing `link enable`d name claim — see `tunnel::commands::enable`.
 pub fn node_tunnel_enable(
@@ -424,7 +473,7 @@ pub fn node_tunnel_enable(
     config_path: Option<&Path>,
 ) -> Result<crate::tunnel::commands::TunnelStatusReport> {
     let (config, _) = resolve_config_for_cli(config_path)?;
-    crate::tunnel::commands::enable(&config.storage.datadir, args)
+    crate::tunnel::commands::enable(&config.storage.datadir, Some(&config.keys), args)
 }
 
 pub fn node_tunnel_disable(
@@ -799,6 +848,18 @@ pub fn service_status_for_installed(installed: DiscoveredService) -> ServiceStat
         (None, Some(_)) => Some(false),
     };
 
+    let link_paths = crate::link::state::LinkPaths::from_data_root(&paths.data_root);
+    let auth_from_disk = crate::link::state::read_auth_state(&link_paths)
+        .ok()
+        .flatten();
+    let link_delegation_status = Some(crate::link::auth::delegation_status(
+        auth_from_disk.as_ref(),
+    ));
+    let link_node_code = auth_from_disk
+        .as_ref()
+        .map(|a| crate::link::auth::node_code(&a.node_did))
+        .or_else(|| node_did.as_deref().map(crate::link::auth::node_code));
+
     ServiceStatus {
         contract_version,
         profile: manifest.profile,
@@ -833,6 +894,11 @@ pub fn service_status_for_installed(installed: DiscoveredService) -> ServiceStat
         tunnel_last_error: link_from_disk
             .as_ref()
             .and_then(|s| s.tunnel_last_error.clone()),
+        link_delegation_cid: auth_from_disk.as_ref().map(|a| a.delegation_cid.clone()),
+        link_owner_did: auth_from_disk.as_ref().map(|a| a.root_did.clone()),
+        link_delegation_expires_at: auth_from_disk.as_ref().map(|a| a.expires_at.clone()),
+        link_delegation_status,
+        link_node_code,
     }
 }
 
@@ -2705,6 +2771,20 @@ printf '%s\n' "31536000"
             },
         )
         .unwrap();
+        crate::link::state::write_auth_state(
+            &link_paths,
+            &crate::link::state::LinkAuthState {
+                version: crate::link::state::AUTH_STATE_VERSION,
+                service_url: "https://api.tinycloud.link".to_string(),
+                delegation_cid: "bagaaieratestcidservice".to_string(),
+                root_did: "did:pkh:eip155:1:0x1111111111111111111111111111111111111111".to_string(),
+                node_did: "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK".to_string(),
+                issued_at: "2026-12-01T00:00:00Z".to_string(),
+                expires_at: "2099-01-01T00:00:00Z".to_string(),
+                tos_version: "2026-12-01".to_string(),
+            },
+        )
+        .unwrap();
 
         let manifest = ServiceManifest {
             contract_version: CONTROL_CONTRACT_VERSION.into(),
@@ -2731,6 +2811,23 @@ printf '%s\n' "31536000"
         // ...but the LAN listener really is up, so `linkListener` must say so.
         assert_eq!(status.link_listener, Some(LinkListenerState::Running));
         assert_eq!(status.link_listener_error, None);
+        assert_eq!(
+            status.link_delegation_cid.as_deref(),
+            Some("bagaaieratestcidservice")
+        );
+        assert_eq!(
+            status.link_owner_did.as_deref(),
+            Some("did:pkh:eip155:1:0x1111111111111111111111111111111111111111")
+        );
+        assert_eq!(
+            status.link_delegation_expires_at.as_deref(),
+            Some("2099-01-01T00:00:00Z")
+        );
+        assert_eq!(
+            status.link_delegation_status,
+            Some(crate::link::auth::DelegationStatus::Active)
+        );
+        assert_eq!(status.link_node_code.as_deref(), Some("pbnn-EGta-2doK"));
     }
 
     #[::core::prelude::v1::test]
@@ -2845,6 +2942,11 @@ printf '%s\n' "31536000"
             tunnel_connected: Some(true),
             tunnel_remote_url: Some("https://mynode.tinycloud.link".into()),
             tunnel_last_error: None,
+            link_delegation_cid: Some("bagaaiera_cid".into()),
+            link_owner_did: Some("did:pkh:eip155:1:0x1111".into()),
+            link_delegation_expires_at: Some("2027-03-01T00:00:00Z".into()),
+            link_delegation_status: Some(crate::link::auth::DelegationStatus::Active),
+            link_node_code: Some("1234-5678-90ab".into()),
         };
 
         let value = serde_json::to_value(status).unwrap();
@@ -2870,6 +2972,11 @@ printf '%s\n' "31536000"
         assert_eq!(value["tunnelEnabled"], true);
         assert_eq!(value["tunnelConnected"], true);
         assert_eq!(value["tunnelRemoteUrl"], "https://mynode.tinycloud.link");
+        assert_eq!(value["linkDelegationCid"], "bagaaiera_cid");
+        assert_eq!(value["linkOwnerDid"], "did:pkh:eip155:1:0x1111");
+        assert_eq!(value["linkDelegationExpiresAt"], "2027-03-01T00:00:00Z");
+        assert_eq!(value["linkDelegationStatus"], "active");
+        assert_eq!(value["linkNodeCode"], "1234-5678-90ab");
     }
 
     #[::core::prelude::v1::test]
@@ -2946,6 +3053,20 @@ disabled services = {
             },
         )
         .unwrap();
+        crate::link::state::write_auth_state(
+            &link_paths,
+            &crate::link::state::LinkAuthState {
+                version: crate::link::state::AUTH_STATE_VERSION,
+                service_url: "https://api.tinycloud.link".to_string(),
+                delegation_cid: "bagaaieratestcidlink".to_string(),
+                root_did: "did:pkh:eip155:1:0x2222222222222222222222222222222222222222".to_string(),
+                node_did: "did:key:z6MkvDqGT54cXesYGvABpF1UapVNwjCqRcafi4Px6Thv5T3Z".to_string(),
+                issued_at: "2026-12-01T00:00:00Z".to_string(),
+                expires_at: "2099-01-01T00:00:00Z".to_string(),
+                tos_version: "2026-12-01".to_string(),
+            },
+        )
+        .unwrap();
 
         // Without runtime/control.json, connected must report false and listener Stopped.
         let link_stopped = node_link_status(Some(&config_path)).unwrap();
@@ -2979,6 +3100,23 @@ disabled services = {
             link_running.link_listener,
             crate::link::commands::LinkListenerState::Running
         );
+        assert_eq!(
+            link_running.delegation_cid.as_deref(),
+            Some("bagaaieratestcidlink")
+        );
+        assert_eq!(
+            link_running.owner_did.as_deref(),
+            Some("did:pkh:eip155:1:0x2222222222222222222222222222222222222222")
+        );
+        assert_eq!(
+            link_running.delegation_expires_at.as_deref(),
+            Some("2099-01-01T00:00:00Z")
+        );
+        assert_eq!(
+            link_running.delegation_status,
+            crate::link::auth::DelegationStatus::Active
+        );
+        assert_eq!(link_running.node_code.as_deref(), Some("i4Px-6Thv-5T3Z"));
         let tunnel_running = node_tunnel_status(Some(&config_path)).unwrap();
         assert!(tunnel_running.connected);
         assert_eq!(
