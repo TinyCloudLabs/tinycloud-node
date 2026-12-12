@@ -687,7 +687,10 @@ impl fmt::Debug for KeyShare {
 
 impl KeyShare {
     /// Bind a candidate to its certificate after re-deriving every public value.
-    pub fn bind(candidate: CandidateShare, cert: &VerifiedCertificate) -> Result<Self, Error> {
+    pub(crate) fn bind(
+        candidate: CandidateShare,
+        cert: &VerifiedCertificate,
+    ) -> Result<Self, Error> {
         let body = cert.body();
         if candidate.transcript != body.transcript {
             return Err(Error::CandidateMismatch);

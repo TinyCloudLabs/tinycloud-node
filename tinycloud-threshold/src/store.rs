@@ -417,7 +417,43 @@ pub enum StoreError {
     /// The filesystem cannot provide the exclusive open lock.
     #[error("share store lock unsupported on this filesystem")]
     LockUnsupported,
+    /// An activation round state from another store, another candidate or
+    /// another message.
+    #[error("activation round state does not belong to this candidate")]
+    ActivationState,
 }
+
+/// Activation Round 1 state: opaque, usable only with the store and
+/// candidate that produced it.
+pub struct ActivationRound1State {
+    store: u64,
+    candidate: CertDigest,
+    inner: SignRound1State,
+}
+
+impl core::fmt::Debug for ActivationRound1State {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("ActivationRound1State(..)")
+    }
+}
+
+/// Activation Round 2 state: opaque, bound to the store, the candidate and
+/// the activation preimage committed in Round 2.
+pub struct ActivationRound2State {
+    store: u64,
+    candidate: CertDigest,
+    preimage: [u8; 32],
+    inner: SignRound2State,
+}
+
+impl core::fmt::Debug for ActivationRound2State {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("ActivationRound2State(..)")
+    }
+}
+
+/// Per-open store identity binding activation round states to one store.
+static NEXT_STORE_TAG: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 /// Result of presenting an authorized ceremony to the store.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -439,6 +475,7 @@ pub struct ShareStore {
     network_dir: PathBuf,
     anchor: TrustAnchor,
     member: Did,
+    tag: u64,
     _lock: fs::File,
     inner: Mutex<Inner>,
 }
@@ -488,6 +525,12 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), StoreError> {
     result
 }
 
+/// Overwrites a share file with zeros, syncs it, then unlinks it.
+///
+/// The overwrite is best effort: copy-on-write filesystems, flash
+/// translation layers and data journaling can keep earlier blocks. Forward
+/// secrecy across generations rests on per-generation key separation; the
+/// overwrite only shortens how long plaintext share bytes stay on disk.
 fn erase_share_file(path: &Path) -> Result<(), StoreError> {
     // Never follow links or traverse directories: a store path that is not a
     // regular file is removed as a bare name, never written through — a
@@ -510,8 +553,9 @@ fn erase_share_file(path: &Path) -> Result<(), StoreError> {
     let length = usize::try_from(meta.len()).unwrap_or(usize::MAX);
     // Zeroing writes through the inode: a name with more than one link —
     // or one that stops being a regular file between metadata and open —
-    // must be dropped as a bare name, never overwritten. O_NOFOLLOW keeps
-    // that check atomic with the open.
+    // must be dropped as a bare name, never overwritten. The platform's
+    // O_NOFOLLOW keeps that check atomic with the open, and the opened
+    // descriptor must be the same inode the metadata described.
     #[cfg(unix)]
     {
         use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
@@ -523,11 +567,23 @@ fn erase_share_file(path: &Path) -> Result<(), StoreError> {
             return Ok(());
         }
         use std::io::Write;
-        const O_NOFOLLOW: i32 = 0x20000;
         let mut file = fs::OpenOptions::new()
             .write(true)
-            .custom_flags(O_NOFOLLOW)
+            .custom_flags(libc::O_NOFOLLOW)
             .open(path)?;
+        let opened = file.metadata()?;
+        if !opened.is_file()
+            || opened.dev() != meta.dev()
+            || opened.ino() != meta.ino()
+            || opened.nlink() > 1
+        {
+            drop(file);
+            fs::remove_file(path)?;
+            if let Some(parent) = path.parent() {
+                fs::File::open(parent)?.sync_all()?;
+            }
+            return Ok(());
+        }
         file.write_all(&Zeroizing::new(vec![0u8; length]))?;
         file.sync_all()?;
     }
@@ -1072,6 +1128,7 @@ impl ShareStore {
             network_dir,
             anchor,
             member,
+            tag: NEXT_STORE_TAG.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             _lock: lock_file,
             inner: Mutex::new(Inner {
                 state,
@@ -1189,6 +1246,10 @@ impl ShareStore {
             return Err(StoreError::Retired);
         }
         let index = candidate.index();
+        // The certificate member at this index must be this store's node.
+        if verified.member(index)?.node != self.member {
+            return Err(Error::WrongIdentity.into());
+        }
         write_atomic(
             &proof_path(&self.network_dir, &digest),
             &encode_proof(signed, None),
@@ -1464,65 +1525,95 @@ impl ShareStore {
     /// Round 1 of the candidate quorum's activation signature.
     ///
     /// Uses the pending candidate share only after its readiness receipt
-    /// was recorded; the share itself never leaves the store.
+    /// was recorded; the share itself never leaves the store, and the
+    /// returned state is accepted only by this store's
+    /// [`Self::activation_sign_round2`] for the same candidate.
     pub fn activation_sign_round1(
         &self,
         session_id: SignSessionId,
         active_mask: SubsetMask,
         rng: &mut impl CryptoRng,
-    ) -> Result<(SignRound1Msg, SignRound1State), StoreError> {
+    ) -> Result<(SignRound1Msg, ActivationRound1State), StoreError> {
         let inner = self.inner.lock().map_err(|_| StoreError::Corrupt)?;
         let (cert, share) = self.candidate_signer(&inner)?;
         let signing = share.signing_share()?;
-        Ok(sign_round1(
+        let (msg, state) = sign_round1(
             &signing,
             &cert.signing_cohort()?,
             session_id,
             active_mask,
             rng,
-        )?)
+        )?;
+        Ok((
+            msg,
+            ActivationRound1State {
+                store: self.tag,
+                candidate: cert.digest(),
+                inner: state,
+            },
+        ))
     }
 
     /// Round 2: verifies `receipts` against the candidate under `quorum`
     /// and commits to [`activation_preimage`] with the activation context.
-    /// No caller-chosen message is ever signed.
+    /// The message is always the activation preimage; no caller-chosen
+    /// message is accepted.
     pub fn activation_sign_round2(
         &self,
-        state: SignRound1State,
+        state: ActivationRound1State,
         receipts: &[ReadinessReceipt],
         quorum: ReadyQuorum,
         r1: &AuthenticatedSignRound<SignRound1Msg>,
-    ) -> Result<(SignRound2Msg, SignRound2State), StoreError> {
+    ) -> Result<(SignRound2Msg, ActivationRound2State), StoreError> {
         let inner = self.inner.lock().map_err(|_| StoreError::Corrupt)?;
         let (cert, _share) = self.candidate_signer(&inner)?;
+        if state.store != self.tag || state.candidate != cert.digest() {
+            return Err(StoreError::ActivationState);
+        }
         verify_receipts(&cert, receipts, quorum)?;
         let preimage = activation_preimage(cert.body(), receipts)?;
-        Ok(sign_round2(
-            state,
+        let (msg, next) = sign_round2(
+            state.inner,
             &cert.signing_cohort()?,
             &preimage,
             ACTIVATION_CONTEXT,
             r1,
-        )?)
+        )?;
+        Ok((
+            msg,
+            ActivationRound2State {
+                store: self.tag,
+                candidate: cert.digest(),
+                preimage,
+                inner: next,
+            },
+        ))
     }
 
     /// Round 3 of the candidate quorum's activation signature.
+    ///
+    /// Accepts only a state from this store's Round 2 for the same
+    /// candidate, and re-checks that the state's message representative is
+    /// the activation preimage under the activation context.
     pub fn activation_sign_round3(
         &self,
-        state: SignRound2State,
+        state: ActivationRound2State,
         r1: &AuthenticatedSignRound<SignRound1Msg>,
         r2: &AuthenticatedSignRound<SignRound2Msg>,
     ) -> Result<SignRound3Msg, StoreError> {
         let inner = self.inner.lock().map_err(|_| StoreError::Corrupt)?;
         let (cert, share) = self.candidate_signer(&inner)?;
+        let cohort = cert.signing_cohort()?;
+        if state.store != self.tag
+            || state.candidate != cert.digest()
+            || !state
+                .inner
+                .binds_message(&cohort, &state.preimage, ACTIVATION_CONTEXT)
+        {
+            return Err(StoreError::ActivationState);
+        }
         let signing = share.signing_share()?;
-        Ok(sign_round3(
-            state,
-            &signing,
-            &cert.signing_cohort()?,
-            r1,
-            r2,
-        )?)
+        Ok(sign_round3(state.inner, &signing, &cohort, r1, r2)?)
     }
 }
 

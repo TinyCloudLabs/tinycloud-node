@@ -96,5 +96,6 @@ pub use reshare::{
     RESHARE_SLOTS_CONTEXT,
 };
 pub use store::{
-    AcceptOutcome, ActivationProof, RetiredGeneration, ShareStore, StoreError, PROOF_CAP,
+    AcceptOutcome, ActivationProof, ActivationRound1State, ActivationRound2State,
+    RetiredGeneration, ShareStore, StoreError, PROOF_CAP,
 };

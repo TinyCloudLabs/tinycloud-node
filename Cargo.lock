@@ -10694,6 +10694,7 @@ dependencies = [
  "fips204",
  "hex",
  "hpke",
+ "libc",
  "libcrux-ml-dsa",
  "ml-dsa",
  "proptest",

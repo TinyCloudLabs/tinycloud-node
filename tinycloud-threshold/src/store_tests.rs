@@ -274,6 +274,92 @@ fn activation_signing_phase_a_activation_phase_b_and_freeze() {
         ));
     }
 
+    // Activation states are bound to their store and to the activation
+    // message: a state moved to another store, or a Round 2 state built
+    // over any other message or context, is refused.
+    {
+        let cohort = g0.signing_cohort().unwrap();
+        let active = active_sets(g0.key_context().threshold())[0];
+        let session = SignSessionId::new([8; 32]);
+        let preimage = activation_preimage(g0.body(), &receipts).unwrap();
+        let mut st = Vec::new();
+        let mut env = Vec::new();
+        for m in active.members() {
+            let p = usize::from(m.get() - 1);
+            let (msg, s) = stores[p]
+                .activation_sign_round1(session, active, &mut rng)
+                .unwrap();
+            env.push(SignedSignEnvelope::sign(&keys[p], &cohort, m, &msg).unwrap());
+            st.push((p, s));
+        }
+        let r1 = AuthenticatedSignRound::verify(&cohort, &session, active, &env).unwrap();
+        let mut st = st.into_iter();
+        let (p0, s0) = st.next().unwrap();
+        let (p1, s1) = st.next().unwrap();
+        // Another store's Round 1 state.
+        assert!(matches!(
+            stores[p1].activation_sign_round2(s0, &receipts, ReadyQuorum::AllHolders, &r1),
+            Err(StoreError::ActivationState)
+        ));
+        // A Round 2 state over another message, presented as this store's.
+        let (_, raw) = sign_round2(s1.inner, &cohort, b"other message", b"other-ctx", &r1).unwrap();
+        let spliced = ActivationRound2State {
+            store: stores[p1].tag,
+            candidate: g0.digest(),
+            preimage,
+            inner: raw,
+        };
+        let session2 = SignSessionId::new([9; 32]);
+        let (msg, s) = stores[p0]
+            .activation_sign_round1(session2, active, &mut rng)
+            .unwrap();
+        let (msg1, s1b) = stores[p1]
+            .activation_sign_round1(session2, active, &mut rng)
+            .unwrap();
+        let env = vec![
+            SignedSignEnvelope::sign(&keys[p0], &cohort, idx(p0), &msg).unwrap(),
+            SignedSignEnvelope::sign(&keys[p1], &cohort, idx(p1), &msg1).unwrap(),
+        ];
+        let r1b = AuthenticatedSignRound::verify(&cohort, &session2, active, &env).unwrap();
+        let (m0, a0) = stores[p0]
+            .activation_sign_round2(s, &receipts, ReadyQuorum::AllHolders, &r1b)
+            .unwrap();
+        let (m1, a1) = stores[p1]
+            .activation_sign_round2(s1b, &receipts, ReadyQuorum::AllHolders, &r1b)
+            .unwrap();
+        let env = vec![
+            SignedSignEnvelope::sign(&keys[p0], &cohort, idx(p0), &m0).unwrap(),
+            SignedSignEnvelope::sign(&keys[p1], &cohort, idx(p1), &m1).unwrap(),
+        ];
+        let r2b = AuthenticatedSignRound::verify(&cohort, &session2, active, &env).unwrap();
+        assert!(matches!(
+            stores[p1].activation_sign_round3(spliced, &r1b, &r2b),
+            Err(StoreError::ActivationState)
+        ));
+        // A Round 2 state taken to another store.
+        assert!(matches!(
+            stores[p1].activation_sign_round3(a0, &r1b, &r2b),
+            Err(StoreError::ActivationState)
+        ));
+        drop(a1);
+    }
+
+    // A candidate whose certificate member is another node is refused.
+    {
+        let stray = TempDir::new();
+        let store = open(&stray.0, &nodes[1].node).unwrap();
+        assert_eq!(
+            store.accept_ceremony(&f0.ceremony).unwrap(),
+            AcceptOutcome::Fresh
+        );
+        let (_, other) = honest(&f0, 0x50).outcomes.remove(0).unwrap();
+        assert!(matches!(
+            store.install_candidate(g0.signed(), other, &f0.ceremony, &signers()),
+            Err(StoreError::Crypto(Error::WrongIdentity))
+        ));
+        assert!(store.pending_candidate().is_none());
+    }
+
     // A crash that loses a receipted share is refused, never guessed past.
     let net2 = net_dir(&dirs[2].0);
     let backup = TempDir::new();

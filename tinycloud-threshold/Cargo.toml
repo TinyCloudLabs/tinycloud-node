@@ -17,6 +17,9 @@ zeroize = { version = "1.8", features = ["derive"] }
 rand_core = "0.10"
 thiserror = "2"
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 libcrux-ml-dsa = { version = "=0.0.13", default-features = false, features = ["std", "mldsa65"] }
 fips204 = { version = "=0.5.0", default-features = false, features = ["ml-dsa-65"] }

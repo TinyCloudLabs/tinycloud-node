@@ -839,6 +839,16 @@ impl fmt::Debug for SignRound2State {
     }
 }
 
+impl SignRound2State {
+    /// Whether this state's message representative is `msg` under `ctx`
+    /// for `cohort`.
+    pub(crate) fn binds_message(&self, cohort: &SigningCohort, msg: &[u8], ctx: &[u8]) -> bool {
+        ctx.len() <= MAX_CONTEXT_LEN
+            && cohort.cert_digest == self.cert_digest
+            && bool::from(self.mu.ct_eq(&message_representative(&cohort.tr, ctx, msg)))
+    }
+}
+
 fn r1_commitment(
     session_id: &SignSessionId,
     cert_digest: &CertDigest,
