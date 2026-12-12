@@ -658,6 +658,71 @@ fn registration_needs_a_pinned_org_issuer() {
     require_pinned_org_issuer(&team_space_policy(None, vec![]), &IssuerSet::default()).unwrap();
 }
 
+#[test]
+fn registration_checks_pinned_org_issuer_kid_and_active_window() {
+    let org = Org::new(ORG_A);
+    let other = Org::new(ORG_B);
+    let requirement = requirement(json!({}));
+    let base_now = OffsetDateTime::parse("2026-06-01T00:00:00Z", &Rfc3339).unwrap();
+
+    // Pinned issuerKid: must exist for issuer, admit org profiles, and be currently active.
+    let mut pinned = team_space_policy(Some(&requirement), team_space_ceiling());
+    pinned["credentialRequirement"]["issuerKid"] = json!(format!("{ORG_A}#org-1"));
+    require_pinned_org_issuer_at(&pinned, &org.set(), base_now).unwrap();
+
+    // Unknown kid on the same issuer is refused even when another key for ORG_A is active.
+    let mut wrong_kid = pinned.clone();
+    wrong_kid["credentialRequirement"]["issuerKid"] = json!(format!("{ORG_A}#org-unknown"));
+    assert_eq!(
+        require_pinned_org_issuer_at(&wrong_kid, &org.set(), base_now)
+            .err()
+            .unwrap()
+            .1,
+        "credential-issuer-untrusted"
+    );
+
+    // Kid belonging to another org is refused.
+    let mut other_kid = pinned.clone();
+    other_kid["credentialRequirement"]["issuerKid"] = json!(format!("{ORG_B}#org-1"));
+    assert!(require_pinned_org_issuer_at(&other_kid, &other.set(), base_now).is_err());
+
+    // Stopped (elapsed not_after) and not-yet-valid (future not_before) entries are refused,
+    // both with issuerKid and without issuerKid.
+    let mut stopped_cfg = issuer_config(
+        ORG_A,
+        &org.key,
+        &[ORG_MEMBERSHIP_PROFILE, ORG_MEMBERSHIP_FREE_PROFILE],
+    );
+    stopped_cfg.not_after = Some("2026-05-01T00:00:00Z".into());
+    let stopped_set = IssuerSet::load(&[stopped_cfg]).unwrap();
+    let unpinned = team_space_policy(Some(&requirement), team_space_ceiling());
+    assert!(require_pinned_org_issuer_at(&pinned, &stopped_set, base_now).is_err());
+    assert!(require_pinned_org_issuer_at(&unpinned, &stopped_set, base_now).is_err());
+
+    let mut future_cfg = issuer_config(
+        ORG_A,
+        &org.key,
+        &[ORG_MEMBERSHIP_PROFILE, ORG_MEMBERSHIP_FREE_PROFILE],
+    );
+    future_cfg.not_before = "2026-07-01T00:00:00Z".into();
+    let future_set = IssuerSet::load(&[future_cfg]).unwrap();
+    assert!(require_pinned_org_issuer_at(&pinned, &future_set, base_now).is_err());
+    assert!(require_pinned_org_issuer_at(&unpinned, &future_set, base_now).is_err());
+
+    // When issuerKid is omitted and one key is stopped, a second active key still admits registration.
+    let mut rotated_stopped = issuer_config(ORG_A, &org.key, &[ORG_MEMBERSHIP_PROFILE]);
+    rotated_stopped.kid = format!("{ORG_A}#org-old");
+    rotated_stopped.not_after = Some("2026-05-01T00:00:00Z".into());
+    let active_key = Keypair::generate();
+    let mut rotated_active = issuer_config(ORG_A, &active_key, &[ORG_MEMBERSHIP_FREE_PROFILE]);
+    rotated_active.kid = format!("{ORG_A}#org-2");
+    let rotated_set = IssuerSet::load(&[rotated_stopped, rotated_active]).unwrap();
+    require_pinned_org_issuer_at(&unpinned, &rotated_set, base_now).unwrap();
+    let mut old_pinned = pinned;
+    old_pinned["credentialRequirement"]["issuerKid"] = json!(format!("{ORG_A}#org-old"));
+    assert!(require_pinned_org_issuer_at(&old_pinned, &rotated_set, base_now).is_err());
+}
+
 #[tokio::test]
 async fn v3_admission_binds_the_account_and_v4_is_refused() {
     let org = Org::new(ORG_A);
@@ -742,6 +807,18 @@ async fn v3_admission_binds_the_account_and_v4_is_refused() {
     .map_err(|(_, error)| error)
     .unwrap();
     assert_eq!(
+        admission.claim_jti,
+        presentation_replay_key(
+            CREDENTIAL_PRESENTATION_V3_SCHEMA,
+            &holder_did,
+            "presentation-team",
+        )
+    );
+    assert_eq!(
+        admission.presentation_jti.as_deref(),
+        Some("presentation-team")
+    );
+    assert_eq!(
         admission.credential_space_owner_did.as_deref(),
         Some(alice_did.as_str())
     );
@@ -790,4 +867,392 @@ async fn v3_admission_binds_the_account_and_v4_is_refused() {
             "credential-profile-requires-account".to_owned()
         )
     );
+}
+
+async fn org_credential_admits_two_team_spaces_and_remint_while_replayed_presentation_is_409(
+    backend: super::test_harness::Backend,
+) -> anyhow::Result<()> {
+    use super::test_harness::{policy_window, Harness, Shape, Signer, Window};
+    use rocket::http::{ContentType, Status};
+    use tinycloud_core::encryption_network::{CreateNetworkRequest, EncryptionService, Threshold};
+
+    let org = Org::new(ORG_A);
+    let ledger = tempfile::tempdir()?;
+    let Some(mut h) = Harness::new_with(
+        backend,
+        Shape::KeySession,
+        "team_space_multi_use",
+        |config| {
+            config.encryption_network.named_keys_v1 = true;
+            config.encryption_network.deletion_ledger_path =
+                Some(ledger.path().join("deletion-ledger.jsonl"));
+            config.share_email.credential_issuers.push(issuer_config(
+                ORG_A,
+                &org.key,
+                &[ORG_MEMBERSHIP_PROFILE, ORG_MEMBERSHIP_FREE_PROFILE],
+            ));
+        },
+    )
+    .await?
+    else {
+        return Ok(());
+    };
+
+    h.network = format!("urn:tinycloud:encryption:{}:default", h.space_owner.did());
+    h.client
+        .rocket()
+        .state::<EncryptionService>()
+        .unwrap()
+        .create_one_of_one_network(CreateNetworkRequest {
+            name: "default".into(),
+            owner_did: h.space_owner.did().into(),
+            threshold: Threshold::one_of_one(),
+        })
+        .await?;
+
+    let space_1 = h.content_space.clone();
+    let space_2 = SpaceId::new(h.space_owner.did().parse::<DIDBuf>()?, "team2".parse()?)?;
+    let shared_1 = format!("{space_1}/kv/shared");
+    let shared_2 = format!("{space_2}/kv/shared");
+    let mut grants = Vec::new();
+    for shared_res in [&shared_1, &shared_2] {
+        for ability in [
+            "tinycloud.kv/get",
+            "tinycloud.kv/list",
+            "tinycloud.kv/metadata",
+            "tinycloud.kv/del",
+            "tinycloud.kv/put",
+        ] {
+            grants.push((shared_res.clone(), ability));
+        }
+    }
+    grants.push((
+        format!("{}/share/", h.network),
+        "tinycloud.encryption/decrypt",
+    ));
+    h.grant_owner_with(&grants, Window::until(now() + Duration::days(2)))
+        .await?;
+
+    let req = requirement(json!({}));
+    let req_projection = projection(&req, ORG_A);
+    let h_ref = &h;
+    let register_team_space = |team_id: &str, shared_res: &str| {
+        let ceiling = vec![
+            json!({
+                "kind": "kv",
+                "resource": shared_res,
+                "selector": "prefix",
+                "actions": ["tinycloud.kv/get", "tinycloud.kv/list", "tinycloud.kv/metadata"]
+            }),
+            json!({
+                "kind": "kv",
+                "resource": shared_res,
+                "selector": "writer-prefix",
+                "actions": ["tinycloud.kv/del", "tinycloud.kv/put"]
+            }),
+            json!({
+                "kind": "encryption",
+                "resource": format!("{}/share/{team_id}", h_ref.network),
+                "action": "tinycloud.encryption/decrypt"
+            }),
+        ];
+        let team_id = team_id.to_owned();
+        let shared_res = shared_res.to_owned();
+        let network = h_ref.network.clone();
+        let proj = req_projection.clone();
+        async move {
+            h_ref
+                .register_with(policy_window(), |policy| {
+                    policy["contentSource"] = json!({
+                        "shareId": team_id,
+                        "kvResource": shared_res,
+                        "selector": "prefix",
+                        "encryptionNetwork": network,
+                        "encryptionKeyPath": format!("share/{team_id}"),
+                        "encryptedSymmetricKeyDigestHex": "aa".repeat(32),
+                        "keyVersion": 1,
+                        "mode": "mutable"
+                    });
+                    policy["capabilityCeiling"] = Value::Array(ceiling);
+                    policy["credentialRequirement"] = proj;
+                })
+                .await
+        }
+    };
+
+    let (s1, b1, ts1) = register_team_space("team-one", &shared_1).await?;
+    anyhow::ensure!(s1 == Status::Ok, "register ts1: {s1} {b1}");
+    let (s2, b2, ts2) = register_team_space("team-two", &shared_2).await?;
+    anyhow::ensure!(s2 == Status::Ok, "register ts2: {s2} {b2}");
+
+    let alice = Signer::pkh();
+    let alice_did = alice.did().to_owned();
+    let alice_addr = alice_did
+        .strip_prefix("did:pkh:eip155:1:")
+        .expect("pkh did");
+    let credentials_space = SpaceId::new(alice_did.parse::<DIDBuf>()?, "credentials".parse()?)?;
+    space::ActiveModel {
+        id: Set(SpaceIdWrap(credentials_space.clone())),
+    }
+    .insert(&h.client.rocket().state::<PolicyV3Runtime>().unwrap().conn)
+    .await?;
+    let cred_ns = credentials_space
+        .clone()
+        .to_resource("kv".parse()?, Some("v1/".parse()?), None, None)
+        .to_string();
+
+    let authorize_device = |key: &Keypair| {
+        let holder_did = tinycloud_core::keys::public_key_to_did_key(
+            tinycloud_core::libp2p::identity::Keypair::from(key.clone()).public(),
+        );
+        let auth = alice.delegate_with_scheme(
+            Some("https"),
+            &holder_did,
+            &[
+                (cred_ns.clone(), "tinycloud.kv/get"),
+                (cred_ns.clone(), "tinycloud.kv/put"),
+            ],
+            Window::until(now() + Duration::days(2)),
+            &[],
+        )?;
+        Ok::<_, anyhow::Error>((holder_did, auth))
+    };
+
+    let holder_1 = Keypair::generate();
+    let (holder_1_did, auth_1) = authorize_device(&holder_1)?;
+    let account_cid_1 = h.import(auth_1).await?;
+
+    let holder_2 = Keypair::generate();
+    let (holder_2_did, auth_2) = authorize_device(&holder_2)?;
+    let account_cid_2 = h.import(auth_2).await?;
+
+    let issued = now() - Duration::seconds(10);
+    let credential = issue(&org, issued, Issue::paid(&alice_did));
+    let credential_digest = encode_config(
+        Sha256::digest(credential["credential"].as_str().unwrap().as_bytes()),
+        URL_SAFE_NO_PAD,
+    );
+    let node_did = h.node_did();
+    let req_digest = canonical_digest_base64url(&req);
+    let paid_descriptor = digest("paid");
+
+    let member_caps = |team_id: &str, shared_res: &str| {
+        vec![
+            json!({
+                "kind": "kv",
+                "resource": shared_res,
+                "selector": "prefix",
+                "actions": ["tinycloud.kv/get", "tinycloud.kv/list", "tinycloud.kv/metadata"]
+            }),
+            json!({
+                "kind": "kv",
+                "resource": format!("{shared_res}/{alice_addr}"),
+                "selector": "prefix",
+                "actions": ["tinycloud.kv/del", "tinycloud.kv/put"]
+            }),
+            json!({
+                "kind": "encryption",
+                "resource": format!("{}/share/{team_id}", h.network),
+                "action": "tinycloud.encryption/decrypt"
+            }),
+        ]
+    };
+
+    let mint_with = |policy_cid: &str,
+                     requested: &[Value],
+                     holder_key: &Keypair,
+                     holder_did: &str,
+                     account_cid: &str,
+                     jti: &str| {
+        let policy_cid = policy_cid.to_owned();
+        let requested = requested.to_vec();
+        let holder_key = holder_key.clone();
+        let holder_did = holder_did.to_owned();
+        let account_cid = account_cid.to_owned();
+        let jti = jti.to_owned();
+        let client = &h.client;
+        let cred = &credential;
+        let r = &req;
+        let cred_space = credentials_space.to_string();
+        let alice_did = &alice_did;
+        let credential_digest = &credential_digest;
+        let node_did = &node_did;
+        let req_digest = &req_digest;
+        let paid_descriptor = &paid_descriptor;
+        async move {
+            let challenge_res = client
+                .post("/policy/v3/challenges")
+                .header(ContentType::JSON)
+                .body(
+                    json!({
+                        "policyCid": policy_cid,
+                        "recipientDid": holder_did,
+                        "requestedCapabilities": requested,
+                    })
+                    .to_string(),
+                )
+                .dispatch()
+                .await;
+            anyhow::ensure!(challenge_res.status() == Status::Ok, "challenge failed");
+            let challenge: Value = challenge_res.into_json().await.unwrap();
+            let challenge_id = challenge["challengeId"].as_str().unwrap();
+            let nonce = challenge["nonce"].as_str().unwrap();
+            let pres_now = now();
+            let mut pres = json!({
+                "schema": CREDENTIAL_PRESENTATION_V3_SCHEMA,
+                "jti": jti,
+                "challengeId": challenge_id,
+                "nonce": nonce,
+                "policyCid": policy_cid,
+                "nodeAudience": node_did,
+                "holderDid": holder_did,
+                "subjectDid": holder_did,
+                "credentialSpaceOwnerDid": alice_did,
+                "credentialDigest": credential_digest,
+                "requirementDigest": req_digest,
+                "descriptorDigest": paid_descriptor,
+                "requestedCapabilities": requested,
+                "issuedAt": format_time(pres_now),
+                "expiresAt": format_time(pres_now + Duration::seconds(60)),
+                "signature": {"suite": "Ed25519", "signerDid": holder_did, "value": ""}
+            });
+            let mut unsigned = pres.clone();
+            unsigned.as_object_mut().unwrap().remove("signature");
+            let mut preimage = CREDENTIAL_PRESENTATION_V3_DOMAIN.to_vec();
+            preimage.extend_from_slice(&canonical_json_value(&unsigned));
+            pres["signature"]["value"] = json!(encode_config(
+                holder_key.sign(&Sha256::digest(preimage)),
+                URL_SAFE_NO_PAD
+            ));
+            let res = client
+                .post("/policy/v3/delegations")
+                .header(ContentType::JSON)
+                .body(
+                    json!({
+                        "policyCid": policy_cid,
+                        "challengeId": challenge_id,
+                        "nonce": nonce,
+                        "requirement": r,
+                        "credential": cred,
+                        "accountAuthorizationCid": account_cid,
+                        "credentialSpaceId": cred_space,
+                        "presentation": pres,
+                    })
+                    .to_string(),
+                )
+                .dispatch()
+                .await;
+            let status = res.status();
+            let body = res.into_string().await.unwrap_or_default();
+            Ok::<_, anyhow::Error>((status, body))
+        }
+    };
+
+    let caps_1 = member_caps("team-one", &shared_1);
+    let caps_2 = member_caps("team-two", &shared_2);
+
+    // (a) Same credential admits the member to Team Space 1, Team Space 2,
+    // re-mints on Team Space 1, and admits a second device with fresh presentation JTIs.
+    let (status, body) = mint_with(
+        &ts1.policy_cid,
+        &caps_1,
+        &holder_1,
+        &holder_1_did,
+        &account_cid_1,
+        "pres-team-1",
+    )
+    .await?;
+    assert_eq!(status, Status::Ok, "ts1 mint: {body}");
+    let minted_1: Value = serde_json::from_str(&body)?;
+    assert_eq!(minted_1["admitted"], json!(true));
+    let s0_1 = decode_delegation(minted_1["authorization"].as_str().unwrap())
+        .map_err(|(_, e)| anyhow::anyhow!(e))?;
+    assert_eq!(
+        fact(&s0_1.0.delegation, "claimJti"),
+        Some(
+            presentation_replay_key(
+                CREDENTIAL_PRESENTATION_V3_SCHEMA,
+                &holder_1_did,
+                "pres-team-1",
+            )
+            .as_str()
+        )
+    );
+
+    let (status, body) = mint_with(
+        &ts2.policy_cid,
+        &caps_2,
+        &holder_1,
+        &holder_1_did,
+        &account_cid_1,
+        "pres-team-2",
+    )
+    .await?;
+    assert_eq!(status, Status::Ok, "ts2 mint with same credential: {body}");
+
+    let (status, body) = mint_with(
+        &ts1.policy_cid,
+        &caps_1,
+        &holder_1,
+        &holder_1_did,
+        &account_cid_1,
+        "pres-team-1-remint",
+    )
+    .await?;
+    assert_eq!(status, Status::Ok, "ts1 remint with fresh jti: {body}");
+
+    let (status, body) = mint_with(
+        &ts1.policy_cid,
+        &caps_1,
+        &holder_2,
+        &holder_2_did,
+        &account_cid_2,
+        "pres-device-2",
+    )
+    .await?;
+    assert_eq!(status, Status::Ok, "ts1 second device mint: {body}");
+
+    // (b) Replaying the same presentation jti fails with 409 Conflict.
+    let (status, body) = mint_with(
+        &ts1.policy_cid,
+        &caps_1,
+        &holder_1,
+        &holder_1_did,
+        &account_cid_1,
+        "pres-team-1",
+    )
+    .await?;
+    assert_eq!(status, Status::Conflict, "replay same jti on ts1: {body}");
+    assert_eq!(body, "claim-jti-or-session-already-consumed");
+
+    let (status, body) = mint_with(
+        &ts2.policy_cid,
+        &caps_2,
+        &holder_1,
+        &holder_1_did,
+        &account_cid_1,
+        "pres-team-1",
+    )
+    .await?;
+    assert_eq!(status, Status::Conflict, "replay same jti on ts2: {body}");
+    assert_eq!(body, "claim-jti-or-session-already-consumed");
+
+    Ok(())
+}
+
+mod org_credential_multi_use {
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn sqlite() -> anyhow::Result<()> {
+        super::org_credential_admits_two_team_spaces_and_remint_while_replayed_presentation_is_409(
+            super::super::test_harness::Backend::Sqlite,
+        )
+        .await
+    }
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn postgres() -> anyhow::Result<()> {
+        super::org_credential_admits_two_team_spaces_and_remint_while_replayed_presentation_is_409(
+            super::super::test_harness::Backend::Postgres,
+        )
+        .await
+    }
 }

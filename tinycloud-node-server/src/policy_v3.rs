@@ -5110,8 +5110,16 @@ fn require_bound_content_source(policy: &Value) -> Result<(), (Status, String)> 
 }
 
 /// An org-membership policy names an org issuer this node pins for one of the
-/// org rows. Issuers are never looked up; an unlisted one cannot be named.
+/// org rows. Issuers are never looked up; an unlisted or inactive one cannot be named.
 fn require_pinned_org_issuer(policy: &Value, issuers: &IssuerSet) -> Result<(), (Status, String)> {
+    require_pinned_org_issuer_at(policy, issuers, OffsetDateTime::now_utc())
+}
+
+fn require_pinned_org_issuer_at(
+    policy: &Value,
+    issuers: &IssuerSet,
+    now: OffsetDateTime,
+) -> Result<(), (Status, String)> {
     let Some(requirement) = policy
         .get("credentialRequirement")
         .and_then(Value::as_object)
@@ -5123,10 +5131,21 @@ fn require_pinned_org_issuer(policy: &Value, issuers: &IssuerSet) -> Result<(), 
         .get("issuerDid")
         .and_then(Value::as_str)
         .unwrap_or_default();
-    if is_org_issuer_did(issuer)
-        && (issuers.lists_profile(issuer, ORG_MEMBERSHIP_PROFILE)
-            || issuers.lists_profile(issuer, ORG_MEMBERSHIP_FREE_PROFILE))
-    {
+    let supports_active_org = |entry: &crate::issuer_set::IssuerSetEntry| {
+        entry.check_now(now).is_ok()
+            && (entry.admits(ORG_MEMBERSHIP_VCT, ORG_MEMBERSHIP_PROFILE)
+                || entry.admits(ORG_MEMBERSHIP_VCT, ORG_MEMBERSHIP_FREE_PROFILE))
+    };
+    let pinned = is_org_issuer_did(issuer)
+        && match requirement.get("issuerKid") {
+            Some(kid) => kid
+                .as_str()
+                .filter(|kid| !kid.is_empty())
+                .and_then(|kid| issuers.resolve_pinned_issuer(issuer, kid))
+                .is_some_and(supports_active_org),
+            None => issuers.entries_for(issuer).any(supports_active_org),
+        };
+    if pinned {
         Ok(())
     } else {
         Err((Status::Forbidden, "credential-issuer-untrusted".into()))
@@ -6568,16 +6587,17 @@ fn validate_credential_admission_v3(
         "expiresAt",
         "signature",
     ];
+    let presentation_jti_opt = presentation
+        .get("jti")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty());
     if presentation.len() != PRESENTATION_KEYS.len()
         || presentation
             .keys()
             .any(|key| !PRESENTATION_KEYS.contains(&key.as_str()))
         || presentation.get("schema").and_then(Value::as_str)
             != Some(CREDENTIAL_PRESENTATION_V3_SCHEMA)
-        || presentation
-            .get("jti")
-            .and_then(Value::as_str)
-            .is_none_or(str::is_empty)
+        || presentation_jti_opt.is_none()
         || presentation.get("challengeId").and_then(Value::as_str) != Some(context.challenge_id)
         || presentation.get("nonce").and_then(Value::as_str) != Some(context.nonce)
         || presentation.get("policyCid").and_then(Value::as_str) != Some(context.policy_cid)
@@ -6626,10 +6646,28 @@ fn validate_credential_admission_v3(
         return Err((Status::Forbidden, "presentation-signer-untrusted".into()));
     }
     validate_fresh_window(presentation, context.now, "presentation")?;
+    let Some(presentation_jti) = presentation_jti_opt else {
+        return Err((
+            Status::Forbidden,
+            "credential-presentation-binding-invalid".into(),
+        ));
+    };
+    let (claim_jti, presentation_jti) = if is_org_membership_projection(projection) {
+        (
+            presentation_replay_key(
+                CREDENTIAL_PRESENTATION_V3_SCHEMA,
+                context.recipient_did,
+                presentation_jti,
+            ),
+            Some(presentation_jti.to_owned()),
+        )
+    } else {
+        (verified.credential_id.clone(), None)
+    };
     Ok(CredentialAdmission {
-        claim_jti: verified.credential_id.clone(),
+        claim_jti,
         credential_id: verified.credential_id,
-        presentation_jti: None,
+        presentation_jti,
         credential_digest: verified.credential_digest,
         envelope_digest_hex: digest_value(credential),
         presentation_digest_hex: hex::encode(Sha256::digest(canonical_json_value(&Value::Object(

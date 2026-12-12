@@ -305,11 +305,16 @@ impl IssuerSet {
 
     /// Whether any pinned key of `did` may vouch for `profile`.
     pub fn lists_profile(&self, did: &str, profile: &str) -> bool {
-        did_method_allowed(did)
-            && self
-                .entries
-                .values()
-                .any(|entry| entry.issuer_did == did && entry.profiles.iter().any(|p| p == profile))
+        self.entries_for(did)
+            .any(|entry| entry.profiles.iter().any(|p| p == profile))
+    }
+
+    /// Iterates every pinned entry for `did` when its DID method is on the allow-list.
+    pub fn entries_for<'a>(&'a self, did: &'a str) -> impl Iterator<Item = &'a IssuerSetEntry> {
+        let allowed = did_method_allowed(did);
+        self.entries
+            .values()
+            .filter(move |entry| allowed && entry.issuer_did == did)
     }
 }
 
