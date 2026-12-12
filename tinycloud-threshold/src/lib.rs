@@ -40,6 +40,7 @@ pub(crate) mod lattice;
 pub mod mldsa_thresh;
 pub mod reshare;
 pub mod seal;
+pub mod store;
 pub mod subsets;
 
 pub use activation::{
@@ -91,4 +92,7 @@ pub use reshare::{
     reshare_verify_dealings, AgreedSplit, ReshareCommitMsg, ReshareDealing, ReshareMemberState,
     ReshareSlotsMsg, SubDealing, RESHARE_COMMIT_CONTEXT, RESHARE_DEAL_CONTEXT,
     RESHARE_SLOTS_CONTEXT,
+};
+pub use store::{
+    AcceptOutcome, ActivationProof, RetiredGeneration, ShareStore, StoreError, PROOF_CAP,
 };

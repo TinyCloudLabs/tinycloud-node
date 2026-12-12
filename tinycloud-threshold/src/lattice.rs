@@ -293,10 +293,6 @@ pub(crate) fn vec_ntt<const M: usize>(v: &mut [Poly; M]) {
     v.iter_mut().for_each(Poly::ntt);
 }
 
-pub(crate) fn vec_inv_ntt<const M: usize>(v: &mut [Poly; M]) {
-    v.iter_mut().for_each(Poly::inv_ntt);
-}
-
 pub(crate) fn vec_add_assign<const M: usize>(a: &mut [Poly; M], b: &[Poly; M]) {
     for (x, y) in a.iter_mut().zip(b.iter()) {
         x.add_assign(y);
@@ -510,6 +506,7 @@ pub(crate) fn make_hint(z: u32, r: u32) -> u8 {
 }
 
 /// FIPS 204 Algorithm 40 `UseHint(h, r)`.
+#[cfg(test)]
 pub(crate) fn use_hint(h: u8, r: u32) -> u32 {
     let (r1, r0) = decompose(r);
     if h == 0 {
@@ -667,6 +664,7 @@ pub(crate) fn pack_hint(hint: &[[u8; N]; K_DIM]) -> Option<[u8; HINT_BYTES]> {
 }
 
 /// `HintBitUnpack` (FIPS 204 Algorithm 21) with strict canonical checks.
+#[cfg(test)]
 pub(crate) fn unpack_hint(bytes: &[u8; HINT_BYTES]) -> Option<[[u8; N]; K_DIM]> {
     let (positions, counts) = bytes.split_at(OMEGA);
     let mut hint = [[0u8; N]; K_DIM];

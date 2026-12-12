@@ -134,14 +134,11 @@ pub fn activation_preimage(
     Ok(tagged_hash(ACTIVATE, &e.finish()))
 }
 
-/// Verify receipts, the ready quorum, the owner approval and the quorum signature.
-pub fn verify_activation(
+/// Verify every receipt under its certified member key and the ready quorum.
+pub(crate) fn verify_receipts(
     candidate: &VerifiedCertificate,
     receipts: &[ReadinessReceipt],
     q: ReadyQuorum,
-    owner_activation: &SignedStatement,
-    quorum_activation_signature: &[u8; SIG_LEN],
-    v: &impl DidSignatureVerifier,
 ) -> Result<(), Error> {
     let body = candidate.body();
     receipt_indices(body, receipts)?;
@@ -172,6 +169,20 @@ pub fn verify_activation(
     if receipts.len() < usize::from(required) {
         return Err(Error::NotEnoughReady);
     }
+    Ok(())
+}
+
+/// Verify receipts, the ready quorum, the owner approval and the quorum signature.
+pub fn verify_activation(
+    candidate: &VerifiedCertificate,
+    receipts: &[ReadinessReceipt],
+    q: ReadyQuorum,
+    owner_activation: &SignedStatement,
+    quorum_activation_signature: &[u8; SIG_LEN],
+    v: &impl DidSignatureVerifier,
+) -> Result<(), Error> {
+    verify_receipts(candidate, receipts, q)?;
+    let body = candidate.body();
     let expected = activation_preimage(body, receipts)?;
     if owner_activation.bytes != expected {
         return Err(Error::InvalidActivationContext);

@@ -1,0 +1,44 @@
+[package]
+name = "tinycloud-threshold-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+license-file = "../../LICENSE.md"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+tinycloud-threshold = { path = ".." }
+
+[workspace]
+members = ["."]
+
+[[bin]]
+name = "fuzz_decoders"
+path = "fuzz_targets/fuzz_decoders.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_mldsa_combine"
+path = "fuzz_targets/fuzz_mldsa_combine.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_dkg_transcript"
+path = "fuzz_targets/fuzz_dkg_transcript.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_escrow_unwrap"
+path = "fuzz_targets/fuzz_escrow_unwrap.rs"
+test = false
+doc = false
+bench = false

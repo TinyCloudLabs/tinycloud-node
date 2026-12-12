@@ -754,6 +754,7 @@ pub(crate) mod tests {
     }
 
     /// Deterministic member key material for test member `index` of generation `tag`.
+    #[derive(Clone)]
     pub(crate) struct TestMember {
         pub(crate) index: MemberIndex,
         pub(crate) node: Did,
