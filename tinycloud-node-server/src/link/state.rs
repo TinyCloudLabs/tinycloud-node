@@ -1,29 +1,19 @@
-//! Persistence for link state (`state.json`) and TLS artifacts.
+//! Persistence for link state (`state.json`), OpenKey delegation (`auth.json`),
+//! and TLS artifacts.
 //!
 //! Layout (all under `dataPath/link/`):
-//!   - `state.json`          — {name, serviceUrl, sequence, lastLanIps, certNotAfter, bind, tunnelEnabled, tunnelServiceUrl}
+//!   - `auth.json`           — OpenKey delegation metadata (0600), retained across `link disable`
+//!   - `state.json`          — {version, name, serviceUrl, lastLanIps, certNotAfter, bind, tunnelEnabled, tunnelServiceUrl}
 //!   - `tls/current`         — symlink to the active generation directory
 //!   - `tls/gen-*/key.pem`   — CSR private key (0600)
 //!   - `tls/gen-*/cert.pem`  — signed cert chain from the service (0600)
 //!   - `listener-state.json` — last-observed LAN TLS listener bind result (see `ListenerState`)
 //!   - `tunnel-state.json`   — last-observed tunnel connection state (see `TunnelRuntimeState`)
-//!   - `state.lock`          — advisory lock guarding `state.json`'s sequence counter
+//!   - `state.lock`          — advisory lock guarding `state.json` updates
 //!
-//! `sequence` is monotonic: `next_sequence` returns the next unused value and
-//! callers write it back into `state.json` (via `write_state`) once it has
-//! been consumed. This mirrors the server-side
-//! "existing.sequence >= request.sequence => 409" semantics in `server.ts`.
-//! See `commands::send_with_sequence` for where that value is persisted
-//! *before* the network round-trip.
-//!
-//! `tunnelEnabled`/`tunnelServiceUrl` live on this same `state.json` (rather
-//! than a separate file) deliberately: `tinycloud node tunnel` (TC-252)
-//! reuses the name claimed by `link enable` and the exact same `sequence`
-//! counter — claim/delete/cert/tunnel all bump one shared per-name sequence
-//! (see the tinycloud-link README's "Sequence coordination is per-name, not
-//! per-operation"). Keeping the flag on the same file under the same
-//! `state.lock` means there is only ever one lock to acquire and one
-//! sequence to reason about.
+//! `tunnelEnabled`/`tunnelServiceUrl` live on `state.json` alongside the
+//! claimed name so `tinycloud node tunnel` reuses the name claimed by
+//! `link enable` and shares one advisory lock.
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -34,6 +24,8 @@ use std::{
 use super::DEFAULT_SERVICE_URL;
 
 pub const LINK_DIR: &str = "link";
+pub const AUTH_FILE: &str = "auth.json";
+pub const AUTH_STATE_VERSION: u32 = 1;
 pub const STATE_FILE: &str = "state.json";
 pub const TLS_DIR: &str = "tls";
 pub const TLS_KEY_FILE: &str = "key.pem";
@@ -46,6 +38,21 @@ pub const LISTENER_STATE_FILE: &str = "listener-state.json";
 pub const TUNNEL_STATE_FILE: &str = "tunnel-state.json";
 pub const LOCK_FILE: &str = "state.lock";
 
+/// Persistent `auth.json` shape storing the node's OpenKey delegation metadata
+/// with `0600` permissions.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct LinkAuthState {
+    pub version: u32,
+    pub service_url: String,
+    pub delegation_cid: String,
+    pub root_did: String,
+    pub node_did: String,
+    pub issued_at: String,
+    pub expires_at: String,
+    pub tos_version: String,
+}
+
 /// Persistent state.json shape written to disk with 0600 perms.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -56,9 +63,6 @@ pub struct LinkState {
     pub name: String,
     /// Service base URL — usually the default, but overridable via CLI/config.
     pub service_url: String,
-    /// The last sequence value the node USED. Next PUT/POST must use
-    /// `sequence + 1` to avoid the service's stale-record 409.
-    pub sequence: u64,
     /// Last LAN IPs the node claimed. The auto-renew task re-claims when the
     /// current LAN IP set differs from this snapshot.
     pub last_lan_ips: Vec<String>,
@@ -71,9 +75,8 @@ pub struct LinkState {
     pub bind: Option<String>,
     /// Whether `tinycloud node tunnel enable` has been run for this name.
     /// Requires a name already claimed via `link enable` (this same
-    /// `state.json`) — the tunnel auth frame reuses `name`/`sequence` above.
-    /// Old `state.json` files without this field default to `false` via
-    /// `#[serde(default)]`.
+    /// `state.json`). Old `state.json` files without this field default to
+    /// `false` via `#[serde(default)]`.
     #[serde(default)]
     pub tunnel_enabled: bool,
     /// Override for the tunnel relay base URL. `None` means "use
@@ -89,20 +92,12 @@ impl LinkState {
             version: 1,
             name,
             service_url,
-            sequence: 0,
             last_lan_ips: Vec::new(),
             cert_not_after: None,
             bind,
             tunnel_enabled: false,
             tunnel_service_url: None,
         }
-    }
-
-    /// Next monotonic sequence to send with a signed request. Shared across
-    /// every action type for this name (claim, delete, cert, tunnel) — see
-    /// the module doc.
-    pub fn next_sequence(&self) -> u64 {
-        self.sequence.saturating_add(1)
     }
 
     /// The tunnel relay base URL to use: `tunnel_service_url` if set,
@@ -116,6 +111,7 @@ impl LinkState {
 
 pub struct LinkPaths {
     pub root: PathBuf,
+    pub auth_path: PathBuf,
     pub state_path: PathBuf,
     pub tls_dir: PathBuf,
     pub key_path: PathBuf,
@@ -128,6 +124,7 @@ pub struct LinkPaths {
 impl LinkPaths {
     pub fn from_data_root(data_root: &Path) -> Self {
         let root = data_root.join(LINK_DIR);
+        let auth_path = root.join(AUTH_FILE);
         let tls_dir = root.join(TLS_DIR);
         let current_dir = tls_dir.join(TLS_CURRENT_LINK);
         let key_path = current_dir.join(TLS_KEY_FILE);
@@ -138,6 +135,7 @@ impl LinkPaths {
         let lock_path = root.join(LOCK_FILE);
         Self {
             root,
+            auth_path,
             state_path,
             tls_dir,
             key_path,
@@ -155,6 +153,30 @@ pub fn ensure_link_dirs(paths: &LinkPaths) -> Result<()> {
     fs::create_dir_all(&paths.tls_dir)
         .with_context(|| format!("failed to create {}", paths.tls_dir.display()))?;
     Ok(())
+}
+
+pub fn read_auth_state(paths: &LinkPaths) -> Result<Option<LinkAuthState>> {
+    match fs::read(&paths.auth_path) {
+        Ok(bytes) => {
+            let state: LinkAuthState = serde_json::from_slice(&bytes)
+                .with_context(|| format!("failed to parse {}", paths.auth_path.display()))?;
+            Ok(Some(state))
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => {
+            Err(err).with_context(|| format!("failed to read {}", paths.auth_path.display()))?
+        }
+    }
+}
+
+pub fn write_auth_state(paths: &LinkPaths, state: &LinkAuthState) -> Result<()> {
+    ensure_link_dirs(paths)?;
+    let rendered = serde_json::to_vec_pretty(state)?;
+    write_private_file(&paths.auth_path, &rendered)
+}
+
+pub fn remove_auth_state(paths: &LinkPaths) -> Result<()> {
+    remove_file_if_exists(&paths.auth_path)
 }
 
 pub fn read_state(paths: &LinkPaths) -> Result<Option<LinkState>> {
@@ -312,10 +334,40 @@ fn remove_stale_tls_files(paths: &LinkPaths, keep: &str) {
     }
 }
 
-pub fn remove_link_dir(paths: &LinkPaths) -> Result<()> {
-    match fs::remove_dir_all(&paths.root) {
+fn remove_file_if_exists(path: &Path) -> Result<()> {
+    match fs::remove_file(path) {
         Ok(()) => Ok(()),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err).with_context(|| format!("failed to remove {}", path.display())),
+    }
+}
+
+/// Remove link runtime artifacts (`state.json`, `tls/`, `listener-state.json`,
+/// `tunnel-state.json`, `state.lock`) while retaining `auth.json` if present.
+/// Only explicit `link revoke` removes `auth.json`.
+pub fn remove_link_dir(paths: &LinkPaths) -> Result<()> {
+    remove_file_if_exists(&paths.state_path)?;
+    match fs::remove_dir_all(&paths.tls_dir) {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(err)
+                .with_context(|| format!("failed to remove {}", paths.tls_dir.display()))
+        }
+    }
+    remove_file_if_exists(&paths.listener_state_path)?;
+    remove_file_if_exists(&paths.tunnel_state_path)?;
+    remove_file_if_exists(&paths.lock_path)?;
+    match fs::remove_dir(&paths.root) {
+        Ok(()) => Ok(()),
+        Err(err)
+            if matches!(
+                err.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::DirectoryNotEmpty
+            ) =>
+        {
+            Ok(())
+        }
         Err(err) => Err(err).with_context(|| format!("failed to remove {}", paths.root.display())),
     }
 }
@@ -409,10 +461,11 @@ pub fn remove_tunnel_runtime_state(paths: &LinkPaths) -> Result<()> {
     }
 }
 
-/// Advisory exclusive lock over `state.json`'s sequence counter, held for the
-/// duration of a `link enable`/`disable`/`renew` call. Guards against two
-/// races: the CLI and the in-process auto-renew loop mutating `state.json`
-/// concurrently, and two overlapping CLI invocations doing the same.
+/// Advisory exclusive lock over `state.json`, held for the duration of a
+/// `link enable`/`disable`/`renew` or `tunnel enable`/`disable` mutation.
+/// Guards against two races: the CLI and the in-process auto-renew loop
+/// mutating `state.json` concurrently, and two overlapping CLI invocations
+/// doing the same.
 #[cfg(unix)]
 pub struct StateLock {
     _file: fs::File,
@@ -467,7 +520,6 @@ mod tests {
             version: 1,
             name: "mynode".to_string(),
             service_url: "https://api.tinycloud.link".to_string(),
-            sequence: 3,
             last_lan_ips: vec!["192.168.1.5".to_string()],
             cert_not_after: Some("2026-08-15T00:00:00Z".to_string()),
             bind: Some("0.0.0.0:8443".to_string()),
@@ -488,6 +540,89 @@ mod tests {
     }
 
     #[::core::prelude::v1::test]
+    fn auth_state_roundtrip_permissions_and_removal() {
+        let tmp = tempdir().unwrap();
+        let paths = LinkPaths::from_data_root(tmp.path());
+        assert!(read_auth_state(&paths).unwrap().is_none());
+
+        let auth = LinkAuthState {
+            version: AUTH_STATE_VERSION,
+            service_url: "https://api.tinycloud.link".to_string(),
+            delegation_cid: "bagaaiera123".to_string(),
+            root_did: "did:pkh:eip155:1:0x1111111111111111111111111111111111111111".to_string(),
+            node_did: "did:key:z6MkpTestNode".to_string(),
+            issued_at: "2026-12-01T00:00:00Z".to_string(),
+            expires_at: "2027-03-01T00:00:00Z".to_string(),
+            tos_version: "2026-11-01".to_string(),
+        };
+
+        write_auth_state(&paths, &auth).unwrap();
+        let mode = fs::metadata(&paths.auth_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "auth.json must be 0600");
+
+        let reloaded = read_auth_state(&paths).unwrap().unwrap();
+        assert_eq!(reloaded, auth);
+
+        remove_auth_state(&paths).unwrap();
+        assert!(read_auth_state(&paths).unwrap().is_none());
+        // Removing an already-absent auth.json is a no-op.
+        remove_auth_state(&paths).unwrap();
+    }
+
+    #[::core::prelude::v1::test]
+    fn remove_link_dir_keeps_auth_json_while_clearing_link_state() {
+        let tmp = tempdir().unwrap();
+        let paths = LinkPaths::from_data_root(tmp.path());
+
+        let auth = LinkAuthState {
+            version: AUTH_STATE_VERSION,
+            service_url: "https://api.tinycloud.link".to_string(),
+            delegation_cid: "bagaaiera123".to_string(),
+            root_did: "did:key:z6MkRoot".to_string(),
+            node_did: "did:key:z6MkNode".to_string(),
+            issued_at: "2026-12-01T00:00:00Z".to_string(),
+            expires_at: "2027-03-01T00:00:00Z".to_string(),
+            tos_version: "2026-11-01".to_string(),
+        };
+        write_auth_state(&paths, &auth).unwrap();
+        write_state(
+            &paths,
+            &LinkState::new("office".to_string(), default_service_url(), None),
+        )
+        .unwrap();
+        write_tls_material(&paths, "KEY", "CERT").unwrap();
+        write_listener_state(
+            &paths,
+            &ListenerState {
+                bound: true,
+                bind_addr: None,
+                error: None,
+            },
+        )
+        .unwrap();
+        write_tunnel_runtime_state(
+            &paths,
+            &TunnelRuntimeState {
+                connected: true,
+                last_error: None,
+            },
+        )
+        .unwrap();
+        {
+            let _lock = StateLock::acquire(&paths).unwrap();
+        }
+
+        remove_link_dir(&paths).unwrap();
+
+        assert!(!paths.state_path.exists());
+        assert!(!paths.tls_dir.exists());
+        assert!(!paths.listener_state_path.exists());
+        assert!(!paths.tunnel_state_path.exists());
+        assert!(!paths.lock_path.exists());
+        assert_eq!(read_auth_state(&paths).unwrap(), Some(auth));
+    }
+
+    #[::core::prelude::v1::test]
     fn tls_material_written_with_0600_permissions() {
         let tmp = tempdir().unwrap();
         let paths = LinkPaths::from_data_root(tmp.path());
@@ -500,25 +635,21 @@ mod tests {
     }
 
     #[::core::prelude::v1::test]
-    fn sequence_is_monotonic_across_restarts() {
+    fn legacy_state_json_with_sequence_is_ignored_cleanly() {
         let tmp = tempdir().unwrap();
         let paths = LinkPaths::from_data_root(tmp.path());
+        ensure_link_dirs(&paths).unwrap();
+        fs::write(
+            &paths.state_path,
+            r#"{"version":1,"name":"office","serviceUrl":"https://api.tinycloud.link","sequence":7,"lastLanIps":["192.168.1.5"]}"#,
+        )
+        .unwrap();
 
-        let mut state = LinkState::new(
-            "office".to_string(),
-            default_service_url(),
-            Some("0.0.0.0:8443".to_string()),
-        );
-        assert_eq!(state.sequence, 0);
-        // simulate first successful claim: consumed sequence 1
-        state.sequence = state.next_sequence();
-        write_state(&paths, &state).unwrap();
-
-        // "restart"
         let reloaded = read_state(&paths).unwrap().unwrap();
-        assert_eq!(reloaded.sequence, 1);
-        // second action must use 2
-        assert_eq!(reloaded.next_sequence(), 2);
+        assert_eq!(reloaded.name, "office");
+        write_state(&paths, &reloaded).unwrap();
+        let written = fs::read_to_string(&paths.state_path).unwrap();
+        assert!(!written.contains("sequence"));
     }
 
     #[::core::prelude::v1::test]
