@@ -1444,6 +1444,10 @@ pub struct RetentionConfig {
     /// `prune_invocation_parent_edges` is `true` (default `10`).
     #[serde(default = "default_retention_max_batches_per_sweep")]
     pub max_batches_per_sweep: u32,
+    #[serde(default)]
+    pub read_audit_days: Option<u32>,
+    #[serde(default)]
+    pub delegation_expired_days: Option<u32>,
 }
 
 fn default_retention_hook_delivered_days() -> u32 {
@@ -1476,6 +1480,8 @@ impl Default for RetentionConfig {
             batch_rows: default_retention_batch_rows(),
             prune_invocation_parent_edges: false,
             max_batches_per_sweep: default_retention_max_batches_per_sweep(),
+            read_audit_days: None,
+            delegation_expired_days: None,
         }
     }
 }
