@@ -137,6 +137,8 @@
     "could not record losing network create ceremony as failed": "network_create_ceremony_mark_failed",
     "a stored network ML-KEM public key does not match its sealed seed": "network_kem_key_mismatch",
     "network ML-KEM backfill stopped; the next run resumes it": "network_kem_backfill_failed",
+    "Database artifact write refused: at-rest encryption is not on": "at_rest_artifact_write_refused_not_on",
+    "Database artifact write refused: no at-rest data key": "at_rest_artifact_write_refused_no_key",
     "share scope validation failed": "share_scope_validation_failed",
     "delivery authorization refused": "delivery_authorization_refused",
     "delivery authorizations refused by the rate limit": "delivery_rate_limited",
