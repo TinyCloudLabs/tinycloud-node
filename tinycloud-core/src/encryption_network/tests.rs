@@ -3306,6 +3306,93 @@ async fn deleted_secret_key_refuses_old_ciphertext_and_is_reinstalled_by_create(
     assert_ne!(again.public_encryption_key, first.public_encryption_key);
 }
 
+#[tokio::test]
+async fn biometrics_key_is_deletable_seeded_isolated_and_reinstalls_on_create() {
+    let (db, svc) = service_with_network().await;
+    let loc = key_loc("biometrics/voiceprint/v1");
+    let err = svc.create_key(&loc, false).await.unwrap_err();
+    assert!(
+        matches!(err, EncryptionServiceError::KeyPathInvalid(_)),
+        "{err:?}"
+    );
+    let created = svc.create_key(&loc, true).await.unwrap();
+    assert_eq!(created.kind, "deletable");
+    assert_eq!(created.state, KeyState::Active);
+    assert_eq!(created.key_version, 1);
+    assert!(key_row(&db, "biometrics/voiceprint/v1")
+        .await
+        .sealed_seed
+        .is_some());
+    assert_eq!(svc.describe_key(&loc).await.unwrap(), created);
+
+    // Public unauthenticated GET always returns key_not_found for biometrics/ paths.
+    for path in [
+        "biometrics/voiceprint/v1",
+        "biometrics/missing",
+        "biometrics",
+    ] {
+        let err = svc.public_key(&key_loc(path)).await.unwrap_err();
+        assert!(
+            matches!(err, EncryptionServiceError::KeyNotFound),
+            "{path}: {err:?}"
+        );
+    }
+
+    // Sibling path starting with `biometricsx` stays deterministic.
+    let other = svc
+        .create_key(&key_loc("biometricsx/v1"), false)
+        .await
+        .unwrap();
+    assert_eq!(other.kind, "deterministic");
+    assert!(svc.public_key(&key_loc("biometricsx/v1")).await.is_ok());
+
+    // Deleted biometrics key refuses v1 ciphertext and reinstalls at version 2 with fresh seed.
+    let wrapped_v1 = wrap_to_public_key(&created.public_encryption_key, &[7u8; 32]).unwrap();
+    assert_eq!(
+        svc.unwrap_named_key(&loc, &wrapped_v1, 1).await.unwrap(),
+        (1, vec![7u8; 32])
+    );
+    force_row(&db, "biometrics/voiceprint/v1", "deleted", None).await;
+    assert!(matches!(
+        svc.unwrap_named_key(&loc, &wrapped_v1, 1)
+            .await
+            .unwrap_err(),
+        EncryptionServiceError::KeyDeleted
+    ));
+    let reinstalled = svc.create_key(&loc, true).await.unwrap();
+    assert_eq!(
+        (reinstalled.key_version, reinstalled.state),
+        (2, KeyState::Active)
+    );
+    assert_ne!(
+        reinstalled.public_encryption_key,
+        created.public_encryption_key
+    );
+    assert!(matches!(
+        svc.unwrap_named_key(&loc, &wrapped_v1, 1)
+            .await
+            .unwrap_err(),
+        EncryptionServiceError::KeyDeleted
+    ));
+    let wrapped_v2 = wrap_to_public_key(&reinstalled.public_encryption_key, &[8u8; 32]).unwrap();
+    assert_eq!(
+        svc.unwrap_named_key(&loc, &wrapped_v2, 2).await.unwrap(),
+        (2, vec![8u8; 32])
+    );
+
+    // Startup check detects stray non-deletable biometrics rows.
+    ensure_no_deterministic_app_keys(&db).await.unwrap();
+    insert_raw_row(&db, "biometrics/old", "deterministic", None).await;
+    let err = ensure_no_deterministic_app_keys(&db).await.unwrap_err();
+    assert!(
+        matches!(err, EncryptionServiceError::StrayBiometricsKeyRows(1)),
+        "{err:?}"
+    );
+    assert!(err
+        .to_string()
+        .starts_with("1 key rows under biometrics/ are not deletable keys"));
+}
+
 // PostgreSQL-backed; CI-only. Secret keys are seeded and the startup check
 // finds stray rows under `secrets/`, as on SQLite.
 #[tokio::test]

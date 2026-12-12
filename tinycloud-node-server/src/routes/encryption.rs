@@ -31,7 +31,7 @@ use super::InvokeError;
 use crate::{authorization::AuthHeaderGetter, BlockStage, TinyCloud};
 use tinycloud_core::encryption_network::{
     delete_auth::DeleteTarget,
-    key_id::KeyLocation,
+    key_id::{KeyKind, KeyLocation},
     keys::{KeyDescriptor, KeyPublic},
     CreateNetworkRequest, DecryptResponseBody, EncryptionService, EncryptionServiceError,
     NetworkDescriptor, NetworkId, Threshold, WellKnownRecord, KEY_BLOCK_ACTION, KEY_CREATE_ACTION,
@@ -615,6 +615,9 @@ pub async fn public_encryption_key(
     let _ = key_path;
     let key_path = raw_key_path(origin, network_id)?;
     let (network, location) = key_location(network_id, &key_path)?;
+    if location.kind() == KeyKind::Deletable {
+        return Err(map_service_err(EncryptionServiceError::KeyNotFound));
+    }
     tinycloud
         .check_registry_encryption(network.owner_did())
         .await
@@ -889,7 +892,8 @@ pub(crate) fn map_service_err(err: EncryptionServiceError) -> (Status, String) {
         | EncryptionServiceError::Signing(_)
         | EncryptionServiceError::CorruptKeyRow
         | EncryptionServiceError::StrayAppKeyRows(_)
-        | EncryptionServiceError::StraySecretKeyRows(_) => {
+        | EncryptionServiceError::StraySecretKeyRows(_)
+        | EncryptionServiceError::StrayBiometricsKeyRows(_) => {
             super::note_error_code(ErrorCode::Encryption);
             Status::InternalServerError
         }

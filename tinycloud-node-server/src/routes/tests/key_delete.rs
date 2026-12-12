@@ -902,3 +902,282 @@ async fn delete_body_with_another_field_is_a_bad_request() -> Result<()> {
     assert!(text.starts_with("request body is malformed"), "{text}");
     Ok(())
 }
+
+#[tokio::test]
+async fn did_pkh_owner_deletes_biometrics_key_without_touching_root_or_sibling_keys() -> Result<()>
+{
+    let (fixture, _) = setup().await?;
+    let wallet = Wallet::new(9);
+    let bio_path = "biometrics/voiceprint/v1";
+    let sibling_path = "secrets/profile_key";
+    let network = wallet_network(&fixture, &wallet, &[bio_path, sibling_path]).await?;
+
+    // Also create a deterministic key on the same network.
+    service(&fixture)
+        .create_key(&KeyLocation::new(&network, "docs/note")?, false)
+        .await
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+
+    let network_str = network.to_string();
+    let bio_loc = KeyLocation::new(&network, bio_path)?;
+    let sibling_loc = KeyLocation::new(&network, sibling_path)?;
+    let bio_pub_v1 = service(&fixture)
+        .describe_key(&bio_loc)
+        .await
+        .map_err(|e| anyhow::anyhow!("{e}"))?
+        .public_encryption_key;
+    let sibling_pub = service(&fixture)
+        .describe_key(&sibling_loc)
+        .await
+        .map_err(|e| anyhow::anyhow!("{e}"))?
+        .public_encryption_key;
+
+    // Unauthenticated public GET on biometrics key returns 404.
+    let (public_status, public_text) =
+        super::encryption_keys::public_get(&fixture, &network_str, bio_path).await;
+    assert_eq!(public_status, Status::NotFound, "{public_text}");
+    assert!(public_text.starts_with("key_not_found"), "{public_text}");
+
+    // Wrapped DEK to biometrics key unwraps before delete.
+    let wrapped_bio_v1 = tinycloud_core::encryption_network::backend::wrap_to_public_key(
+        &bio_pub_v1,
+        &[0x55u8; 32],
+    )?;
+    let wrapped_sibling = tinycloud_core::encryption_network::backend::wrap_to_public_key(
+        &sibling_pub,
+        &[0x66u8; 32],
+    )?;
+    assert_eq!(
+        service(&fixture)
+            .unwrap_named_key(&bio_loc, &wrapped_bio_v1, 1)
+            .await
+            .map_err(|e| anyhow::anyhow!("{e}"))?,
+        (1, vec![0x55u8; 32])
+    );
+
+    // Owner-signed SIWE CACAO deletes biometrics/voiceprint/v1.
+    let urn = format!("{network_str}/{bio_path}");
+    let credential = wallet.cacao(
+        &urn,
+        KEY_DELETE,
+        Some(format!("Delete the TinyCloud key {urn}.")),
+        &format!("{KEY_DELETE_URI_PREFIX}{}", fixture.node_did),
+        "bio-del-nonce-001",
+        300,
+    );
+    let (status, text) = delete_with(&fixture, &network_str, bio_path, &credential).await;
+    assert_eq!(status, Status::Ok, "{text}");
+    let view: Value = serde_json::from_str(&text)?;
+    assert_eq!(
+        view,
+        json!({
+            "keyPath": bio_path,
+            "state": "deleted",
+            "deleted": [bio_path],
+            "alreadyDeleted": [],
+            "count": 1,
+        })
+    );
+    assert_eq!(ledger_paths(&fixture), vec![bio_path]);
+    assert_eq!(deleted_audit_rows(&fixture).await?, 1);
+
+    // Repeat delete with fresh credential is idempotent.
+    let credential_2 = wallet.cacao(
+        &urn,
+        KEY_DELETE,
+        Some(format!("Delete the TinyCloud key {urn}.")),
+        &format!("{KEY_DELETE_URI_PREFIX}{}", fixture.node_did),
+        "bio-del-nonce-002",
+        300,
+    );
+    let (status, text) = delete_with(&fixture, &network_str, bio_path, &credential_2).await;
+    assert_eq!(status, Status::Ok, "{text}");
+    let view_2: Value = serde_json::from_str(&text)?;
+    assert_eq!(view_2["alreadyDeleted"], json!([bio_path]));
+    assert_eq!(view_2["count"], 0);
+
+    // Old biometrics ciphertext fails unwrap with KeyDeleted; sibling secret and root stay untouched.
+    assert!(matches!(
+        service(&fixture)
+            .unwrap_named_key(&bio_loc, &wrapped_bio_v1, 1)
+            .await,
+        Err(tinycloud_core::encryption_network::EncryptionServiceError::KeyDeleted)
+    ));
+    assert_eq!(
+        service(&fixture)
+            .unwrap_named_key(&sibling_loc, &wrapped_sibling, 1)
+            .await
+            .map_err(|e| anyhow::anyhow!("{e}"))?,
+        (1, vec![0x66u8; 32])
+    );
+    assert!(service(&fixture).get_network(&network).await.is_ok());
+
+    // Re-creating biometrics/voiceprint/v1 reinstalls at version 2; v1 stays dead, v2 unwraps.
+    let reinstalled = service(&fixture)
+        .create_key(&bio_loc, true)
+        .await
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    assert_eq!(
+        (reinstalled.key_version, reinstalled.state),
+        (
+            2,
+            tinycloud_core::encryption_network::keys::KeyState::Active
+        )
+    );
+    let bio_pub_v2 = &reinstalled.public_encryption_key;
+    assert_ne!(bio_pub_v2, &bio_pub_v1);
+    assert!(matches!(
+        service(&fixture)
+            .unwrap_named_key(&bio_loc, &wrapped_bio_v1, 1)
+            .await,
+        Err(tinycloud_core::encryption_network::EncryptionServiceError::KeyDeleted)
+    ));
+    let wrapped_bio_v2 =
+        tinycloud_core::encryption_network::backend::wrap_to_public_key(bio_pub_v2, &[0x77u8; 32])?;
+    assert_eq!(
+        service(&fixture)
+            .unwrap_named_key(&bio_loc, &wrapped_bio_v2, 2)
+            .await
+            .map_err(|e| anyhow::anyhow!("{e}"))?,
+        (2, vec![0x77u8; 32])
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn did_key_http_routes_create_decrypt_delete_and_reinstall_biometrics_key() -> Result<()> {
+    let (fixture, network) = setup().await?;
+    let bio_path = "biometrics/voiceprint/v1";
+    let sibling_path = "secrets/profile_key";
+
+    for (path, deletable) in [(bio_path, true), (sibling_path, true), ("docs/note", false)] {
+        let (status, text) =
+            super::encryption_keys::create(&fixture, &network, path, deletable).await?;
+        assert_eq!(status, Status::Ok, "create {path}: {text}");
+    }
+
+    let bio_pub_v1 =
+        super::encryption_keys::described_public_key(&fixture, &network, bio_path).await;
+    let sibling_pub =
+        super::encryption_keys::described_public_key(&fixture, &network, sibling_path).await;
+
+    // Unauthenticated public GET on biometrics key returns 404.
+    let (public_status, public_text) =
+        super::encryption_keys::public_get(&fixture, &network, bio_path).await;
+    assert_eq!(public_status, Status::NotFound, "{public_text}");
+    assert!(public_text.starts_with("key_not_found"), "{public_text}");
+
+    // Owner decrypt via exact biometrics key works before delete.
+    let (status, text) = invoke_named(
+        &fixture,
+        &network,
+        bio_path,
+        &DecryptCase::wrapped_to(&bio_pub_v1),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{text}");
+
+    // Owner deletes biometrics/voiceprint/v1 over HTTP.
+    let auth = delete_auth(&fixture, &network, bio_path)?;
+    let (status, text) = delete_with(&fixture, &network, bio_path, &auth).await;
+    assert_eq!(status, Status::Ok, "{text}");
+
+    // Deleted biometrics key fails /invoke with 403 key_deleted.
+    let (status, text) = invoke_named(
+        &fixture,
+        &network,
+        bio_path,
+        &DecryptCase::wrapped_to(&bio_pub_v1),
+    )
+    .await;
+    assert_eq!(status, Status::Forbidden, "{text}");
+    assert!(text.starts_with("key_deleted"), "{text}");
+
+    // Sibling secret key and root network key stay untouched on /invoke.
+    let (status, text) = invoke_named(
+        &fixture,
+        &network,
+        sibling_path,
+        &DecryptCase::wrapped_to(&sibling_pub),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "sibling: {text}");
+    let root_pub = super::encryption_keys::root_public_key(&fixture, &network).await;
+    let (status, text) = super::encryption_keys::invoke_root(
+        &fixture,
+        &network,
+        &DecryptCase::wrapped_to(&root_pub),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "root: {text}");
+
+    // Reinstalling biometrics/voiceprint/v1 over HTTP bumps to version 2; v1 stays dead, v2 works.
+    let (status, text) = super::encryption_keys::create(&fixture, &network, bio_path, true).await?;
+    assert_eq!(status, Status::Ok, "reinstall: {text}");
+    let reinstalled: Value = serde_json::from_str(&text)?;
+    assert_eq!(reinstalled["keyVersion"], 2);
+    assert_eq!(reinstalled["state"], "active");
+    let bio_pub_v2 =
+        super::encryption_keys::described_public_key(&fixture, &network, bio_path).await;
+    assert_ne!(bio_pub_v2, bio_pub_v1);
+
+    let (status, text) = invoke_named(
+        &fixture,
+        &network,
+        bio_path,
+        &DecryptCase::wrapped_to(&bio_pub_v1),
+    )
+    .await;
+    assert_eq!(status, Status::Forbidden, "v1 after reinstall: {text}");
+    assert!(text.starts_with("key_deleted"), "{text}");
+
+    let (status, text) = super::encryption_keys::invoke_named_at_version(
+        &fixture,
+        &network,
+        bio_path,
+        &DecryptCase::wrapped_to(&bio_pub_v2),
+        2,
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "v2 after reinstall: {text}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn biometrics_prefix_delete_is_rejected_and_v1_ciphertext_with_v2_version_fails() -> Result<()>
+{
+    let (fixture, network) = setup().await?;
+    let bio_path = "biometrics/voiceprint/v1";
+    let (status, text) = super::encryption_keys::create(&fixture, &network, bio_path, true).await?;
+    assert_eq!(status, Status::Ok, "{text}");
+    let bio_pub_v1 =
+        super::encryption_keys::described_public_key(&fixture, &network, bio_path).await;
+
+    // Prefix deletes under biometrics/ are refused with 400 key_path_invalid.
+    for prefix in ["biometrics/", "biometrics/voiceprint/"] {
+        let auth = delete_auth(&fixture, &network, prefix)?;
+        let (status, text) = delete_with(&fixture, &network, prefix, &auth).await;
+        assert_eq!(status, Status::BadRequest, "{prefix}: {text}");
+        assert!(text.starts_with("key_path_invalid"), "{prefix}: {text}");
+    }
+
+    // Owner delete + reinstall at keyVersion 2.
+    let auth = delete_auth(&fixture, &network, bio_path)?;
+    let (status, text) = delete_with(&fixture, &network, bio_path, &auth).await;
+    assert_eq!(status, Status::Ok, "{text}");
+    let (status, text) = super::encryption_keys::create(&fixture, &network, bio_path, true).await?;
+    assert_eq!(status, Status::Ok, "{text}");
+
+    // Old v1 ciphertext submitted with claimed keyVersion 2 fails unwrap.
+    let (status, text) = super::encryption_keys::invoke_named_at_version(
+        &fixture,
+        &network,
+        bio_path,
+        &DecryptCase::wrapped_to(&bio_pub_v1),
+        2,
+    )
+    .await;
+    assert_eq!(status, Status::Forbidden, "{text}");
+    assert!(text.starts_with("key_unwrap_failed"), "{text}");
+    Ok(())
+}

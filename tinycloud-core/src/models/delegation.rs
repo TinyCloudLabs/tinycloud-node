@@ -203,6 +203,13 @@ pub enum DelegationError {
     /// Key deletion is never delegated. Code: `key-delete-not-delegable`.
     #[error("key-delete-not-delegable")]
     KeyDeleteNotDelegable,
+    /// Grants under `biometrics/` must target `default/biometrics/voiceprint/v1`,
+    /// allow only `decrypt` or `key.create` on owner grants, and allow only
+    /// `decrypt` on child delegations.
+    #[error(
+        "biometrics_grant_not_allowed: biometrics grants must name default/biometrics/voiceprint/v1 with decrypt or key.create (decrypt only on child delegations)"
+    )]
+    BiometricsGrantNotAllowed,
     /// Named-key resources (keys and key prefixes) are served only while the
     /// node's named-keys setting is on.
     #[error("named_keys_unavailable: named keys are not enabled on this node")]
@@ -853,12 +860,17 @@ async fn validate_with_encryption<C: ConnectionTrait>(
 
             if policy_session {
                 for c in &dependant_caps {
-                    for abilities in &parent_abilities {
+                    for (parent, abilities) in parents.iter().zip(&parent_abilities) {
                         if !abilities.iter().any(|pc| {
                             c.resource.extends(&pc.resource)
                                 && crate::policy_capability::ability_matches(
                                     pc.ability.as_ref().as_ref(),
                                     c.ability.as_ref().as_ref(),
+                                )
+                                && biometrics_grant_capability_allowed(
+                                    &pc.resource,
+                                    pc.ability.as_ref().as_ref(),
+                                    &parent.delegator,
                                 )
                         }) {
                             return Err(DelegationError::UnauthorizedCapability(
@@ -885,14 +897,20 @@ async fn validate_with_encryption<C: ConnectionTrait>(
                 // widening of the previous `c.ability == pc.ability` — exact
                 // matches still match; only registry-declared alias/implication
                 // pairs are added.
-                let mut candidates = parent_abilities
+                let mut candidates = parents
                     .iter()
-                    .flatten()
-                    .filter(|pc| {
+                    .zip(&parent_abilities)
+                    .flat_map(|(parent, abilities)| abilities.iter().map(move |pc| (parent, pc)))
+                    .filter(|(parent, pc)| {
                         c.resource.extends(&pc.resource)
                             && crate::policy_capability::ability_matches(
                                 pc.ability.as_ref().as_ref(),
                                 c.ability.as_ref().as_ref(),
+                            )
+                            && biometrics_grant_capability_allowed(
+                                &pc.resource,
+                                pc.ability.as_ref().as_ref(),
+                                &parent.delegator,
                             )
                     })
                     .peekable();
@@ -907,7 +925,7 @@ async fn validate_with_encryption<C: ConnectionTrait>(
 
                 let mut last_reason: Option<String> = None;
                 let mut authorized = false;
-                for pc in candidates {
+                for (_, pc) in candidates {
                     match caveats_contain_child(
                         c.ability.as_ref().as_ref(),
                         &pc.caveats,
@@ -925,6 +943,55 @@ async fn validate_with_encryption<C: ConnectionTrait>(
                     let reason = last_reason
                         .unwrap_or_else(|| "child-caveats-not-subset-of-parent".to_string());
                     return Err(DelegationError::CaveatsNotContained(reason).into());
+                }
+
+                if matches!(&c.resource, Resource::Other(uri) if key_id::is_biometrics_resource(uri.as_str()))
+                {
+                    let covers = |row: &Model, ability: &abilities::Model| {
+                        c.resource.extends(&ability.resource)
+                            && crate::policy_capability::ability_matches(
+                                ability.ability.as_ref().as_ref(),
+                                c.ability.as_ref().as_ref(),
+                            )
+                            && biometrics_grant_capability_allowed(
+                                &ability.resource,
+                                ability.ability.as_ref().as_ref(),
+                                &row.delegator,
+                            )
+                            && caveats_contain_child(
+                                c.ability.as_ref().as_ref(),
+                                &ability.caveats,
+                                &c.caveats,
+                                delegated_sql_caveats,
+                            )
+                            .is_ok()
+                    };
+                    let is_root = |row: &Model| {
+                        is_root_authority(c, &row.delegator)
+                            || (policy_session
+                                && row
+                                    .facts
+                                    .as_ref()
+                                    .is_some_and(|f| f.0.contains_key(POLICY_ROOT_FACT_KEY)))
+                    };
+                    let valid_chain = if policy_session {
+                        parents
+                            .iter()
+                            .all(|parent| graph.has_covering_chain([parent.id], covers, is_root))
+                    } else {
+                        graph.has_covering_chain(
+                            parents.iter().map(|parent| parent.id),
+                            covers,
+                            is_root,
+                        )
+                    };
+                    if !valid_chain {
+                        return Err(DelegationError::UnauthorizedCapability(
+                            Box::new(c.resource.clone()),
+                            c.ability.clone(),
+                        )
+                        .into());
+                    }
                 }
             }
             Ok(())
@@ -988,8 +1055,58 @@ fn check_capability_rules(
     }) {
         return Err(DelegationError::KeyDeleteNotDelegable.into());
     }
+    // Biometrics grants allow only exact `default/biometrics/voiceprint/v1`,
+    // with `decrypt`/`key.create` for owner grants and `decrypt` only for
+    // child delegations.
+    if delegation.capabilities.iter().any(|cap| {
+        !biometrics_grant_capability_allowed(
+            &cap.resource,
+            cap.ability.as_ref().as_ref(),
+            &delegation.delegator,
+        )
+    }) {
+        return Err(DelegationError::BiometricsGrantNotAllowed.into());
+    }
     // After the capability rules, so a refusal specific to the capabilities wins.
     check_holder(delegation)
+}
+
+/// Whether a delegation or stored proof capability is permitted under the
+/// `biometrics/` grant rules: non-biometrics resources are unconstrained here;
+/// biometrics resources must name exact `default/biometrics/voiceprint/v1`,
+/// with `decrypt` or `key.create` when `delegator` is the key owner and
+/// `decrypt` only otherwise.
+pub(crate) fn biometrics_grant_capability_allowed(
+    resource: &Resource,
+    ability: &str,
+    delegator: &str,
+) -> bool {
+    let Resource::Other(uri) = resource else {
+        return true;
+    };
+    let Ok(parsed) = key_id::parse(uri.as_str()) else {
+        return true;
+    };
+    let loc = match &parsed {
+        key_id::EncryptionResource::Key(loc) | key_id::EncryptionResource::KeyPrefix(loc)
+            if key_id::is_biometrics_path(loc.path()) =>
+        {
+            loc
+        }
+        _ => return true,
+    };
+    let is_exact_default_voiceprint = matches!(parsed, key_id::EncryptionResource::Key(_))
+        && loc.network() == "default"
+        && loc.path() == key_id::BIOMETRICS_VOICEPRINT_KEY_PATH;
+    if !is_exact_default_voiceprint {
+        return false;
+    }
+    if did_principal_matches(loc.owner_did(), delegator) {
+        ability == crate::encryption_network::DECRYPT_ACTION
+            || ability == crate::encryption_network::KEY_CREATE_ACTION
+    } else {
+        ability == crate::encryption_network::DECRYPT_ACTION
+    }
 }
 
 /// The capabilities the issuer does not hold as a root authority, which a
@@ -3798,5 +3915,263 @@ mod tests {
         assert_eq!(parent_end_for_child(None, None), None);
         // No signed expiry and an unbounded graph end: no expiry, as before.
         assert_eq!(parent_end_for_child(Some(i64::MAX), None), None);
+    }
+
+    #[tokio::test]
+    async fn biometrics_grants_enforce_exact_default_voiceprint_key_and_actions() {
+        use crate::events::SerializedEvent;
+        let db = database().await;
+        let bio_key =
+            format!("urn:tinycloud:encryption:{KEY_OWNER}:default/biometrics/voiceprint/v1");
+
+        async fn assert_both_accept(db: &sea_orm::DbConn, info: util::DelegationInfo, label: &str) {
+            precheck_standing(
+                db,
+                &SerializedEvent(info.clone(), Vec::new()),
+                false,
+                true,
+                None,
+            )
+            .await
+            .unwrap_or_else(|e| panic!("precheck {label}: {e}"));
+            validate(db, &info)
+                .await
+                .unwrap_or_else(|e| panic!("validate {label}: {e}"));
+        }
+
+        async fn assert_both_refuse(
+            db: &sea_orm::DbConn,
+            info: util::DelegationInfo,
+            expected_bio: bool,
+            label: &str,
+        ) {
+            let pre = precheck_standing(
+                db,
+                &SerializedEvent(info.clone(), Vec::new()),
+                false,
+                true,
+                None,
+            )
+            .await;
+            let val = validate(db, &info).await;
+            for (phase, res) in [("precheck", pre), ("validate", val)] {
+                if expected_bio {
+                    assert!(
+                        matches!(
+                            res,
+                            Err(Error::InvalidDelegation(
+                                DelegationError::BiometricsGrantNotAllowed
+                            ))
+                        ),
+                        "{phase} {label}: got {res:?}"
+                    );
+                } else {
+                    assert!(
+                        matches!(
+                            res,
+                            Err(Error::InvalidDelegation(
+                                DelegationError::KeyDeleteNotDelegable
+                            ))
+                        ),
+                        "{phase} {label}: got {res:?}"
+                    );
+                }
+            }
+        }
+
+        // Owner grants on exact default/biometrics/voiceprint/v1 with decrypt and/or key.create pass.
+        assert_both_accept(
+            &db,
+            key_grant_info(KEY_OWNER, &bio_key, KEY_DECRYPT, &[]),
+            "owner decrypt",
+        )
+        .await;
+        assert_both_accept(
+            &db,
+            key_grant_info(KEY_OWNER, &bio_key, KEY_CREATE, &[]),
+            "owner key.create",
+        )
+        .await;
+        let mut both = key_grant_info(KEY_OWNER, &bio_key, KEY_DECRYPT, &[]);
+        both.capabilities.push(util::Capability {
+            resource: bio_key.parse().unwrap(),
+            ability: KEY_CREATE.to_string().try_into().unwrap(),
+            caveats: crate::types::Caveats::default(),
+        });
+        assert_both_accept(&db, both, "owner decrypt+key.create").await;
+
+        // Sibling paths outside `biometrics/` stay unaffected.
+        for sibling in [
+            "default/biometricsx/v1",
+            "default/biometricsx/",
+            "default/apps/com.example.app/biometrics/v1",
+        ] {
+            let res = format!("urn:tinycloud:encryption:{KEY_OWNER}:{sibling}");
+            assert_both_accept(
+                &db,
+                key_grant_info(KEY_OWNER, &res, KEY_DECRYPT, &[]),
+                sibling,
+            )
+            .await;
+        }
+
+        // Wider paths, other biometrics paths, prefixes, and non-default networks are refused.
+        for bad_tail in [
+            "default/biometrics/",
+            "default/biometrics/voiceprint/",
+            "default/biometrics/voiceprint/v1/",
+            "default/biometrics",
+            "default/biometrics/other",
+            "default/biometrics/voiceprint/v2",
+            "work/biometrics/voiceprint/v1",
+        ] {
+            let res = format!("urn:tinycloud:encryption:{KEY_OWNER}:{bad_tail}");
+            assert_both_refuse(
+                &db,
+                key_grant_info(KEY_OWNER, &res, KEY_DECRYPT, &[]),
+                true,
+                bad_tail,
+            )
+            .await;
+        }
+
+        // Disallowed actions on exact default/biometrics/voiceprint/v1 are refused.
+        for bad_action in [
+            KEY_BLOCK,
+            KEY_UNBLOCK,
+            "tinycloud.encryption/network.create",
+            "tinycloud.encryption/network.revoke",
+            "tinycloud.encryption/*",
+        ] {
+            assert_both_refuse(
+                &db,
+                key_grant_info(KEY_OWNER, &bio_key, bad_action, &[]),
+                true,
+                bad_action,
+            )
+            .await;
+        }
+        assert_both_refuse(
+            &db,
+            key_grant_info(KEY_OWNER, &bio_key, "tinycloud.encryption/key.delete", &[]),
+            false,
+            "key.delete",
+        )
+        .await;
+
+        // Child delegations: decrypt is allowed, key.create and wider targets/actions are refused.
+        let owner_parent = crate::hash::hash(b"bio-owner-parent");
+        insert_parent_grant(
+            &db,
+            owner_parent,
+            KEY_OWNER,
+            OTHER_DID,
+            &bio_key,
+            KEY_DECRYPT,
+        )
+        .await;
+        abilities::Entity::insert(abilities::ActiveModel {
+            delegation: Set(owner_parent),
+            resource: Set(bio_key.parse().unwrap()),
+            ability: Set(KEY_CREATE.to_string().try_into().unwrap()),
+            caveats: Set(Default::default()),
+        })
+        .exec(&db)
+        .await
+        .unwrap();
+
+        assert_both_accept(
+            &db,
+            key_grant_info(OTHER_DID, &bio_key, KEY_DECRYPT, &[owner_parent]),
+            "child decrypt",
+        )
+        .await;
+        assert_both_refuse(
+            &db,
+            key_grant_info(OTHER_DID, &bio_key, KEY_CREATE, &[owner_parent]),
+            true,
+            "child key.create",
+        )
+        .await;
+        assert_both_refuse(
+            &db,
+            key_grant_info(OTHER_DID, &bio_key, KEY_BLOCK, &[owner_parent]),
+            true,
+            "child key.block",
+        )
+        .await;
+        assert_both_refuse(
+            &db,
+            key_grant_info(
+                OTHER_DID,
+                &format!("urn:tinycloud:encryption:{KEY_OWNER}:default/biometrics/"),
+                KEY_DECRYPT,
+                &[owner_parent],
+            ),
+            true,
+            "child prefix",
+        )
+        .await;
+        assert_both_refuse(
+            &db,
+            key_grant_info(
+                OTHER_DID,
+                &format!("urn:tinycloud:encryption:{KEY_OWNER}:work/biometrics/voiceprint/v1"),
+                KEY_DECRYPT,
+                &[owner_parent],
+            ),
+            true,
+            "child work network",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn biometrics_child_delegation_rejects_preexisting_invalid_stored_proofs() {
+        let db = database().await;
+        let bio_key =
+            format!("urn:tinycloud:encryption:{KEY_OWNER}:default/biometrics/voiceprint/v1");
+        let bio_prefix = format!("urn:tinycloud:encryption:{KEY_OWNER}:default/biometrics/");
+        const MIDDLE: &str = "did:key:z6MkpTHR8VNsBxYAAWHut2Geadd9jSwuBV8xRoAnwWsdvktH";
+
+        // 1. Direct stored parent with a biometrics/ prefix.
+        let bad_parent = crate::hash::hash(b"bio-stored-bad-prefix-parent");
+        insert_parent_grant(
+            &db,
+            bad_parent,
+            KEY_OWNER,
+            OTHER_DID,
+            &bio_prefix,
+            KEY_DECRYPT,
+        )
+        .await;
+        let child = key_grant_info(OTHER_DID, &bio_key, KEY_DECRYPT, &[bad_parent]);
+        assert!(matches!(
+            validate(&db, &child).await,
+            Err(Error::InvalidDelegation(
+                DelegationError::UnauthorizedCapability(_, _)
+            ))
+        ));
+
+        // 2. Stored valid child whose stored root ancestor held a biometrics/ prefix.
+        let bad_root = crate::hash::hash(b"bio-stored-bad-prefix-root");
+        let mid_grant = crate::hash::hash(b"bio-stored-mid-exact-grant");
+        insert_parent_grant(&db, bad_root, KEY_OWNER, MIDDLE, &bio_prefix, KEY_DECRYPT).await;
+        insert_parent_grant(&db, mid_grant, MIDDLE, OTHER_DID, &bio_key, KEY_DECRYPT).await;
+        parent_delegations::ActiveModel {
+            child: Set(mid_grant),
+            parent: Set(bad_root),
+        }
+        .insert(&db)
+        .await
+        .unwrap();
+
+        let grandchild = key_grant_info(OTHER_DID, &bio_key, KEY_DECRYPT, &[mid_grant]);
+        assert!(matches!(
+            validate(&db, &grandchild).await,
+            Err(Error::InvalidDelegation(
+                DelegationError::UnauthorizedCapability(_, _)
+            ))
+        ));
     }
 }

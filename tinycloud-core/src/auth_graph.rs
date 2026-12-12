@@ -1752,10 +1752,13 @@ impl AuthGraphSnapshot {
     pub(crate) fn has_covering_chain(
         &self,
         starts: impl IntoIterator<Item = Hash>,
-        covers: impl Fn(&abilities::Model) -> bool,
+        covers: impl Fn(&delegation::Model, &abilities::Model) -> bool,
         is_authority: impl Fn(&delegation::Model) -> bool,
     ) -> bool {
-        fn visit<F: Fn(&abilities::Model) -> bool, A: Fn(&delegation::Model) -> bool>(
+        fn visit<
+            F: Fn(&delegation::Model, &abilities::Model) -> bool,
+            A: Fn(&delegation::Model) -> bool,
+        >(
             graph: &AuthGraphSnapshot,
             id: Hash,
             covers: &F,
@@ -1771,7 +1774,10 @@ impl AuthGraphSnapshot {
             }
             visiting.insert(id);
             let valid = if let Some(row) = graph.delegation(&id) {
-                graph.abilities(&id).iter().any(covers)
+                graph
+                    .abilities(&id)
+                    .iter()
+                    .any(|ability| covers(row, ability))
                     && (is_authority(row)
                         || graph.parents.get(&id).is_some_and(|parents| {
                             parents.iter().any(|parent| {

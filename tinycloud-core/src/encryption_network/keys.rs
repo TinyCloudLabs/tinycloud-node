@@ -1,10 +1,11 @@
 //! Named-key rows: create, block/unblock, public-key derivation, and the
 //! state-checked unwrap used by the decrypt release guard.
 //!
-//! A key's kind follows from its path: a path under `apps/` or `secrets/` is
-//! a deletable key (derived from the network secret, the path and a per-key
-//! random seed), every other path is a deterministic key (no seed). The
-//! create, block and unblock writes all run under the network row lock.
+//! A key's kind follows from its path: a path under `apps/`, `secrets/`, or
+//! `biometrics/` is a deletable key (derived from the network secret, the path
+//! and a per-key random seed), every other path is a deterministic key (no
+//! seed). The create, block and unblock writes all run under the network row
+//! lock.
 
 use sea_orm::{
     sea_query::{Alias, Expr, Func, SimpleExpr},
@@ -239,12 +240,12 @@ enum CreateStep {
 
 impl EncryptionService {
     /// `key.create`. `deletable` must equal what the path implies (true under
-    /// `apps/` and `secrets/`, false elsewhere). Idempotent for an identical
-    /// ACTIVE deterministic key (returns the existing descriptor). A `deleted`
-    /// deletable row is reused with a fresh seed, state `active` and the next
-    /// key version; any other existing row is `key_exists`, and a deleted
-    /// deterministic row is `key_deleted`. The existence check and the write
-    /// share one transaction taken under the network row lock.
+    /// `apps/`, `secrets/`, and `biometrics/`, false elsewhere). Idempotent for
+    /// an identical ACTIVE deterministic key (returns the existing descriptor).
+    /// A `deleted` deletable row is reused with a fresh seed, state `active`
+    /// and the next key version; any other existing row is `key_exists`, and a
+    /// deleted deterministic row is `key_deleted`. The existence check and the
+    /// write share one transaction taken under the network row lock.
     pub async fn create_key(
         &self,
         loc: &KeyLocation,
@@ -261,7 +262,7 @@ impl EncryptionService {
     ) -> Result<KeyDescriptor, EncryptionServiceError> {
         if deletable != (loc.kind() == KeyKind::Deletable) {
             return Err(EncryptionServiceError::KeyPathInvalid(
-                "deletable must be true for key paths under apps/ or secrets/ and false elsewhere"
+                "deletable must be true for key paths under apps/, secrets/, or biometrics/ and false elsewhere"
                     .to_string(),
             ));
         }
@@ -667,8 +668,8 @@ impl EncryptionService {
         Ok(descriptor)
     }
 
-    /// Unauthenticated public GET. A deletable key (under `apps/` or
-    /// `secrets/`) always answers `key_not_found` without reading anything:
+    /// Unauthenticated public GET. A deletable key (under `apps/`, `secrets/`,
+    /// or `biometrics/`) always answers `key_not_found` without reading anything:
     /// its public key comes only from the authenticated descriptor. Elsewhere
     /// it requires an ACTIVE network and always derives from the network
     /// secret, never from the stored row, so missing, blocked and active keys
@@ -803,12 +804,13 @@ impl EncryptionService {
     }
 }
 
-/// Startup check: no key row under a deletable segment (`apps/` or
-/// `secrets/`, or at the bare path `apps` or `secrets`) may be anything other
-/// than a deletable key. Such a row cannot be read as a key, and a path under
-/// those segments is only ever deletable. Rows under `apps/` are reported as
-/// [`EncryptionServiceError::StrayAppKeyRows`], rows under `secrets/` as
-/// [`EncryptionServiceError::StraySecretKeyRows`].
+/// Startup check: no key row under a deletable segment (`apps/`, `secrets/`,
+/// or `biometrics/`, or at the bare path `apps`, `secrets`, or `biometrics`) may
+/// be anything other than a deletable key. Such a row cannot be read as a key,
+/// and a path under those segments is only ever deletable. Rows under `apps/`
+/// are reported as [`EncryptionServiceError::StrayAppKeyRows`], rows under
+/// `secrets/` as [`EncryptionServiceError::StraySecretKeyRows`], and rows under
+/// `biometrics/` as [`EncryptionServiceError::StrayBiometricsKeyRows`].
 pub async fn ensure_no_deterministic_app_keys<C: ConnectionTrait>(
     db: &C,
 ) -> Result<(), EncryptionServiceError> {
@@ -819,6 +821,10 @@ pub async fn ensure_no_deterministic_app_keys<C: ConnectionTrait>(
     let secrets = non_deletable_rows_under(db, "secrets").await?;
     if secrets > 0 {
         return Err(EncryptionServiceError::StraySecretKeyRows(secrets));
+    }
+    let biometrics = non_deletable_rows_under(db, "biometrics").await?;
+    if biometrics > 0 {
+        return Err(EncryptionServiceError::StrayBiometricsKeyRows(biometrics));
     }
     Ok(())
 }

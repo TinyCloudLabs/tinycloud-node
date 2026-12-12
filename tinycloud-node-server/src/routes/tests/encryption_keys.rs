@@ -284,7 +284,11 @@ async fn key_action(
 }
 
 /// Public GET of a key, no `Authorization` header.
-async fn public_get(fixture: &KvSyncFixture, network: &str, key_path: &str) -> (Status, String) {
+pub(super) async fn public_get(
+    fixture: &KvSyncFixture,
+    network: &str,
+    key_path: &str,
+) -> (Status, String) {
     get(&fixture.client, &key_url(network, key_path), None).await
 }
 
@@ -1617,6 +1621,23 @@ pub(super) async fn invoke_named(
     invoke(fixture, &auth, &body).await
 }
 
+/// Owner-authorized root-key decrypt over `/invoke`.
+pub(super) async fn invoke_root(
+    fixture: &KvSyncFixture,
+    network: &str,
+    case: &DecryptCase,
+) -> (Status, String) {
+    let (body, facts) = decrypt_request(fixture, network, case, None);
+    let auth = invocation(
+        fixture,
+        &fixture.node_did,
+        &[(network, DECRYPT_ACTION)],
+        vec![facts],
+    )
+    .expect("root decrypt invocation");
+    invoke(fixture, &auth, &body).await
+}
+
 /// Device invocation under `proof` decrypting `key_path` over `/invoke`.
 async fn device_decrypt(
     fixture: &KvSyncFixture,
@@ -1649,7 +1670,11 @@ pub(super) async fn created_key(fixture: &KvSyncFixture, network: &str, key_path
 }
 
 /// Public key of an existing key from the authenticated describe GET.
-async fn described_public_key(fixture: &KvSyncFixture, network: &str, key_path: &str) -> Vec<u8> {
+pub(super) async fn described_public_key(
+    fixture: &KvSyncFixture,
+    network: &str,
+    key_path: &str,
+) -> Vec<u8> {
     let auth = describe_auth(fixture, network, key_path, KEY_CREATE_ACTION).expect("describe auth");
     let (status, text) = describe_get(fixture, network, key_path, &auth).await;
     assert_eq!(status, Status::Ok, "{text}");
@@ -1663,7 +1688,7 @@ async fn described_public_key(fixture: &KvSyncFixture, network: &str, key_path: 
 }
 
 /// Root network public key from the encryption service.
-async fn root_public_key(fixture: &KvSyncFixture, network: &str) -> Vec<u8> {
+pub(super) async fn root_public_key(fixture: &KvSyncFixture, network: &str) -> Vec<u8> {
     let service = fixture
         .client
         .rocket()
@@ -2519,7 +2544,7 @@ async fn get_full(fixture: &KvSyncFixture, uri: &str) -> (Status, Vec<(String, S
 }
 
 /// Decrypt of `case` for `key_path` at `version`, authorized by the owner.
-async fn invoke_named_at_version(
+pub(super) async fn invoke_named_at_version(
     fixture: &KvSyncFixture,
     network: &str,
     key_path: &str,
@@ -3014,5 +3039,72 @@ async fn prefix_grant_decrypts_deterministic_keys_below_it_but_not_a_sibling() -
     )
     .await;
     assert_eq!(status, Status::Forbidden, "{text}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn public_get_under_biometrics_is_one_uniform_not_found() -> Result<()> {
+    let (fixture, network) = setup().await?;
+    let (status, text) = create(&fixture, &network, "biometrics/voiceprint/v1", true).await?;
+    assert_eq!(status, Status::Ok, "{text}");
+    let (status, text) = create(&fixture, &network, "biometrics/voiceprint/blocked", true).await?;
+    assert_eq!(status, Status::Ok, "{text}");
+    let (status, text) =
+        key_action(&fixture, &network, "biometrics/voiceprint/blocked", "block").await?;
+    assert_eq!(status, Status::Ok, "{text}");
+    let (status, text) = create(&fixture, &network, "biometrics/voiceprint/gone", true).await?;
+    assert_eq!(status, Status::Ok, "{text}");
+    force_key_row(
+        &fixture,
+        &network,
+        "biometrics/voiceprint/gone",
+        "deleted",
+        None,
+    )
+    .await;
+    let other_owner = other_owner_network(&fixture).await?;
+    let absent = NetworkId::new(owner_did(&fixture), "absent")?.to_string();
+
+    let mut seen = Vec::new();
+    for (net, path) in [
+        (&network, "biometrics/voiceprint/v1"),
+        (&network, "biometrics/voiceprint/blocked"),
+        (&network, "biometrics/voiceprint/gone"),
+        (&network, "biometrics/missing"),
+        (&network, "biometrics/voiceprint/v1/deeper"),
+        (&other_owner, "biometrics/voiceprint/v1"),
+        (&other_owner, "biometrics/missing"),
+        (&absent, "biometrics/voiceprint/v1"),
+    ] {
+        seen.push(get_full(&fixture, &key_url(net, path)).await);
+        let (status, _, body) = seen.last().unwrap();
+        assert_eq!(*status, Status::NotFound, "{net} {path}: {body}");
+    }
+    assert!(
+        seen.windows(2).all(|pair| pair[0] == pair[1]),
+        "answers differ: {seen:?}"
+    );
+    assert!(seen[0].2.starts_with("key_not_found"), "{}", seen[0].2);
+    assert!(!seen[0].2.contains("biometrics") && !seen[0].2.contains(&network));
+
+    // Sibling path `biometricsx/v1` stays deterministic with a public key.
+    created_key(&fixture, &network, "biometricsx/v1").await;
+    let (status, text) = public_get(&fixture, &network, "biometricsx/v1").await;
+    assert_eq!(status, Status::Ok, "{text}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn deleted_biometrics_key_rejects_block_and_unblock() -> Result<()> {
+    let (fixture, network) = setup().await?;
+    let path = "biometrics/voiceprint/v1";
+    let (status, text) = create(&fixture, &network, path, true).await?;
+    assert_eq!(status, Status::Ok, "{text}");
+    force_key_row(&fixture, &network, path, "deleted", None).await;
+    for action in ["block", "unblock"] {
+        let (status, text) = key_action(&fixture, &network, path, action).await?;
+        assert_eq!(status, Status::Forbidden, "{action}: {text}");
+        assert!(text.starts_with("key_deleted"), "{action}: {text}");
+    }
     Ok(())
 }
