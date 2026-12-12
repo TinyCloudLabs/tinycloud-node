@@ -395,3 +395,59 @@ fn link_and_tunnel_help_expose_openkey_subcommands_and_flags() {
         assert_eq!(bad.code, Some(2), "stderr: {}", bad.stderr);
     }
 }
+
+#[test]
+fn link_start_url_json_emits_the_canonical_report_offline() {
+    let data = tempfile::tempdir().unwrap();
+    let datadir = data.path().to_str().unwrap();
+    let args = [
+        "node",
+        "link",
+        "start-url",
+        "--json",
+        "--name",
+        "office",
+        "--service-url",
+        "http://127.0.0.1:9",
+    ];
+    let run = run_tinycloud(
+        &args,
+        &[
+            ("TINYCLOUD_KEYS__TYPE", "static"),
+            ("TINYCLOUD_KEYS__SECRET", TEST_SECRET),
+            ("TINYCLOUD_STORAGE__DATADIR", datadir),
+        ],
+    );
+    assert_cli_handled(&args, &run);
+    assert_eq!(run.code, Some(0), "stderr: {}", run.stderr);
+
+    let report: serde_json::Value = serde_json::from_str(run.stdout.trim()).unwrap();
+    let mut keys: Vec<&str> = report
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    keys.sort_unstable();
+    let mut expected = vec![
+        "alreadyApproved",
+        "startUrl",
+        "nodeDid",
+        "nodeCode",
+        "serviceUrl",
+        "name",
+        "linkName",
+        "renew",
+        "expiresInSecs",
+        "delegationStatus",
+    ];
+    expected.sort_unstable();
+    assert_eq!(keys, expected, "stdout: {}", run.stdout);
+    assert_eq!(report["alreadyApproved"], serde_json::json!(false));
+    assert_eq!(report["renew"], serde_json::json!(false));
+    assert_eq!(report["delegationStatus"], serde_json::json!("missing"));
+    assert_eq!(report["linkName"], serde_json::json!("office"));
+    let start_url = report["startUrl"].as_str().unwrap();
+    assert!(start_url.starts_with("http://127.0.0.1:9/start?node=did%3Akey%3A"));
+    assert!(start_url.contains("&req="));
+}

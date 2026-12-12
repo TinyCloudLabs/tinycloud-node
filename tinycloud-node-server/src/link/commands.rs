@@ -2,10 +2,9 @@
 //! `renew`, `start-url`, `wait-auth`, `auth`, `revoke`.
 //!
 //! These functions:
-//!   1. Resolve the node identity via the `KeyProvider` (the documented trust
-//!      boundary — the CLI links the KeyProvider library in-process and holds
-//!      secret material only long enough to sign OpenKey node proofs and
-//!      compact UCAN invocations).
+//!   1. Resolve the node identity via the `KeyProvider` (the CLI links the
+//!      KeyProvider library in-process and holds secret material only long
+//!      enough to sign OpenKey node proofs and compact UCAN invocations).
 //!   2. Ensure an active OpenKey delegation (`dataPath/link/auth.json`) via
 //!      `tinycloud.link`.
 //!   3. Enumerate current LAN IPs and execute UCAN-authenticated `/v1/names`
@@ -102,9 +101,16 @@ pub struct LinkStatusReport {
 }
 
 /// JSON emitted from `link start-url`.
+///
+/// `already_approved` is true when `--renew` is not set and `auth.json` holds a
+/// usable delegation for `(service_url, node_did)`; callers can skip the
+/// browser approval. The `delegation_*` / `owner_did` fields describe the
+/// matching delegation (if any) so `--renew` callers can pass its CID to
+/// `link wait-auth --previous-cid`.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StartUrlReport {
+    pub already_approved: bool,
     pub start_url: String,
     pub node_did: String,
     pub node_code: String,
@@ -112,9 +118,18 @@ pub struct StartUrlReport {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub link_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub days: Option<u16>,
     pub renew: bool,
     pub expires_in_secs: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub delegation_cid: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub owner_did: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub delegation_expires_at: Option<String>,
+    pub delegation_status: DelegationStatus,
 }
 
 /// JSON emitted from `link auth` and `link wait-auth`.
@@ -128,21 +143,25 @@ pub struct LinkAuthReport {
     pub delegation_cid: String,
     pub owner_did: String,
     pub issued_at: String,
-    pub expires_at: String,
+    pub delegation_expires_at: String,
     pub tos_version: String,
     pub delegation_status: DelegationStatus,
 }
 
-/// JSON emitted from `link revoke`.
+/// JSON emitted from `link revoke`. Revoking releases the claimed name,
+/// revokes the delegation, and removes all local link and tunnel state, so the
+/// node reports `enabled: false` and `delegationStatus: "missing"` afterwards.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RevokeReport {
     pub revoked: bool,
+    pub enabled: bool,
     pub service_url: String,
     pub node_did: String,
     pub node_code: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub delegation_cid: Option<String>,
+    pub delegation_status: DelegationStatus,
 }
 
 /// The observed state of the LAN TLS terminator.
@@ -183,6 +202,11 @@ fn resolve_effective_service_url(
         .or_else(|| existing_state.map(|s| s.service_url.clone()))
         .or_else(|| existing_auth.map(|a| a.service_url.clone()))
         .unwrap_or_else(state::default_service_url)
+}
+
+fn auth_matches(auth_state: &LinkAuthState, service_url: &str, node_did: &str) -> bool {
+    auth::normalize_service_url(&auth_state.service_url) == auth::normalize_service_url(service_url)
+        && auth_state.node_did == node_did
 }
 
 fn print_authorization_prompt(start_url: &str, node_did: &str) {
@@ -254,11 +278,7 @@ pub(crate) fn ensure_valid_auth(
                 state::read_auth_state(paths)
                     .ok()
                     .flatten()
-                    .filter(|a| {
-                        auth::normalize_service_url(&a.service_url)
-                            == auth::normalize_service_url(service_url)
-                            && a.node_did == node_did
-                    })
+                    .filter(|a| auth_matches(a, service_url, node_did))
                     .map(|a| a.delegation_cid)
             });
     }
@@ -419,15 +439,40 @@ pub fn start_url(
     )
     .map_err(anyhow::Error::from)?;
 
+    let mut matching_auth = existing_auth.filter(|a| auth_matches(a, &service_url, &node_did));
+    if args.renew && matching_auth.is_none() {
+        // Renewal callers need the current delegation CID for
+        // `wait-auth --previous-cid`; look it up on the service when
+        // `auth.json` does not have it. Best-effort: the start URL is valid
+        // either way.
+        matching_auth = LinkClient::new(service_url.clone())
+            .ok()
+            .and_then(|client| client.get_delegation(&node_did).ok().flatten())
+            .map(|resp| resp.into_auth_state(&service_url));
+    }
+    let already_approved = !args.renew
+        && matching_auth
+            .as_ref()
+            .is_some_and(|a| auth::is_auth_usable(a, &service_url, &node_did));
+    let link_name = name
+        .clone()
+        .or_else(|| existing_state.as_ref().map(|s| s.name.clone()));
+
     Ok(StartUrlReport {
+        already_approved,
         start_url,
         node_code: auth::node_code(&node_did),
         node_did,
         service_url,
         name,
+        link_name,
         days,
         renew: args.renew,
         expires_in_secs: auth::START_REQUEST_LIFETIME_SECS,
+        delegation_cid: matching_auth.as_ref().map(|a| a.delegation_cid.clone()),
+        owner_did: matching_auth.as_ref().map(|a| a.root_did.clone()),
+        delegation_expires_at: matching_auth.as_ref().map(|a| a.expires_at.clone()),
+        delegation_status: auth::delegation_status(matching_auth.as_ref()),
     })
 }
 
@@ -516,10 +561,7 @@ pub fn revoke(
     );
     let client = LinkClient::new(service_url.clone()).map_err(anyhow::Error::from)?;
 
-    let matching_local = existing_auth.filter(|a| {
-        auth::normalize_service_url(&a.service_url) == auth::normalize_service_url(&service_url)
-            && a.node_did == node_did
-    });
+    let matching_local = existing_auth.filter(|a| auth_matches(a, &service_url, &node_did));
 
     let target_auth = match matching_local {
         Some(local) => Some(local),
@@ -529,9 +571,18 @@ pub fn revoke(
             .map(|resp| resp.into_auth_state(&service_url)),
     };
 
-    let delegation_cid = target_auth.as_ref().map(|a| a.delegation_cid.clone());
-    if let Some(auth_state) = target_auth.as_ref() {
-        match client.revoke_node_delegation(&keypair, auth_state) {
+    let mut delegation_cid = None;
+    if let Some(mut auth_state) = target_auth {
+        // Release the claimed name while the delegation can still sign for it.
+        if let Some(link_state) = existing_state.as_ref() {
+            if auth::is_auth_usable(&auth_state, &service_url, &node_did) {
+                if let Err(err) = client.delete_name(&keypair, &mut auth_state, &link_state.name) {
+                    tracing::debug!(%err, name = %link_state.name, "link revoke: name release skipped");
+                }
+            }
+        }
+        delegation_cid = Some(auth_state.delegation_cid.clone());
+        match client.revoke_node_delegation(&keypair, &auth_state) {
             Ok(())
             | Err(LinkError::UnexpectedStatus { status: 404, .. })
             | Err(LinkError::DelegationRevoked) => {}
@@ -539,14 +590,20 @@ pub fn revoke(
         }
     }
 
+    // Remove the delegation and all local link/tunnel state (`state.json`
+    // including `tunnelEnabled`, TLS material, listener/tunnel runtime state)
+    // so a restarted `serve` runs neither the LAN listener nor the tunnel.
     state::remove_auth_state(&paths)?;
+    state::remove_link_dir(&paths)?;
 
     Ok(RevokeReport {
         revoked: true,
+        enabled: false,
         service_url,
         node_code: auth::node_code(&node_did),
         node_did,
         delegation_cid,
+        delegation_status: DelegationStatus::Missing,
     })
 }
 
@@ -571,7 +628,7 @@ pub fn enable(
     // anything we sign or embed in the CSR.
     let name = crate::link::normalize_name_label(&raw_name).map_err(anyhow::Error::from)?;
 
-    // Trust boundary: derive the node identity in-process.
+    // Derive the node identity in-process.
     let (node_did, keypair) = resolve_node_signing_identity(keys, data_root)?;
 
     // Enumerate LAN IPs.
@@ -812,7 +869,7 @@ fn auth_report(auth_state: &LinkAuthState) -> LinkAuthReport {
         delegation_cid: auth_state.delegation_cid.clone(),
         owner_did: auth_state.root_did.clone(),
         issued_at: auth_state.issued_at.clone(),
-        expires_at: auth_state.expires_at.clone(),
+        delegation_expires_at: auth_state.expires_at.clone(),
         tos_version: auth_state.tos_version.clone(),
         delegation_status: auth::delegation_status(Some(auth_state)),
     }
@@ -900,4 +957,150 @@ pub fn link_fqdn(state: &LinkState) -> String {
 /// config and passes it through so the LAN proxy targets the same socket.
 pub fn loopback_api_addr(port: u16) -> String {
     format!("127.0.0.1:{port}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn keys(value: &impl Serialize) -> Vec<String> {
+        let mut keys: Vec<String> = serde_json::to_value(value)
+            .unwrap()
+            .as_object()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect();
+        keys.sort();
+        keys
+    }
+
+    fn sorted(keys: &[&str]) -> Vec<String> {
+        let mut keys: Vec<String> = keys.iter().map(|k| k.to_string()).collect();
+        keys.sort();
+        keys
+    }
+
+    fn sample_auth(service_url: &str, node_did: &str) -> LinkAuthState {
+        LinkAuthState {
+            version: 1,
+            service_url: service_url.to_string(),
+            delegation_cid: "cid-1".to_string(),
+            root_did: "did:pkh:eip155:1:0x1111111111111111111111111111111111111111".to_string(),
+            node_did: node_did.to_string(),
+            issued_at: "2026-12-01T00:00:00Z".to_string(),
+            expires_at: "2099-03-01T00:00:00Z".to_string(),
+            tos_version: "2026-11-01".to_string(),
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn start_url_report_omits_absent_delegation_fields() {
+        let report = StartUrlReport {
+            already_approved: false,
+            start_url: "https://tinycloud.link/start?node=n&req=r".to_string(),
+            node_did: "did:key:z6MkNode".to_string(),
+            node_code: "0000-0000-0000".to_string(),
+            service_url: "https://api.tinycloud.link".to_string(),
+            name: None,
+            link_name: None,
+            days: None,
+            renew: false,
+            expires_in_secs: auth::START_REQUEST_LIFETIME_SECS,
+            delegation_cid: None,
+            owner_did: None,
+            delegation_expires_at: None,
+            delegation_status: DelegationStatus::Missing,
+        };
+        assert_eq!(
+            keys(&report),
+            sorted(&[
+                "alreadyApproved",
+                "startUrl",
+                "nodeDid",
+                "nodeCode",
+                "serviceUrl",
+                "renew",
+                "expiresInSecs",
+                "delegationStatus",
+            ])
+        );
+        let value = serde_json::to_value(&report).unwrap();
+        assert_eq!(value["alreadyApproved"], serde_json::json!(false));
+        assert_eq!(value["delegationStatus"], serde_json::json!("missing"));
+    }
+
+    #[::core::prelude::v1::test]
+    fn auth_report_uses_delegation_expires_at() {
+        let auth_state = sample_auth("https://api.tinycloud.link", "did:key:z6MkNode");
+        let report = auth_report(&auth_state);
+        assert_eq!(
+            keys(&report),
+            sorted(&[
+                "authorized",
+                "serviceUrl",
+                "nodeDid",
+                "nodeCode",
+                "delegationCid",
+                "ownerDid",
+                "issuedAt",
+                "delegationExpiresAt",
+                "tosVersion",
+                "delegationStatus",
+            ])
+        );
+        let value = serde_json::to_value(&report).unwrap();
+        assert_eq!(value["authorized"], serde_json::json!(true));
+        assert_eq!(
+            value["delegationExpiresAt"],
+            serde_json::json!("2099-03-01T00:00:00Z")
+        );
+    }
+
+    #[::core::prelude::v1::test]
+    fn revoke_report_reports_disabled_and_missing() {
+        let report = RevokeReport {
+            revoked: true,
+            enabled: false,
+            service_url: "https://api.tinycloud.link".to_string(),
+            node_did: "did:key:z6MkNode".to_string(),
+            node_code: "0000-0000-0000".to_string(),
+            delegation_cid: None,
+            delegation_status: DelegationStatus::Missing,
+        };
+        assert_eq!(
+            keys(&report),
+            sorted(&[
+                "revoked",
+                "enabled",
+                "serviceUrl",
+                "nodeDid",
+                "nodeCode",
+                "delegationStatus",
+            ])
+        );
+        let value = serde_json::to_value(&report).unwrap();
+        assert_eq!(value["enabled"], serde_json::json!(false));
+        assert_eq!(value["delegationStatus"], serde_json::json!("missing"));
+    }
+
+    #[::core::prelude::v1::test]
+    fn auth_matches_normalizes_service_url_and_checks_node_did() {
+        let auth_state = sample_auth("https://api.tinycloud.link/", "did:key:z6MkNode");
+        assert!(auth_matches(
+            &auth_state,
+            "https://api.tinycloud.link",
+            "did:key:z6MkNode"
+        ));
+        assert!(!auth_matches(
+            &auth_state,
+            "https://staging.tinycloud.link",
+            "did:key:z6MkNode"
+        ));
+        assert!(!auth_matches(
+            &auth_state,
+            "https://api.tinycloud.link",
+            "did:key:z6MkOther"
+        ));
+    }
 }

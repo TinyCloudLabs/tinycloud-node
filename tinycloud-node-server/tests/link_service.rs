@@ -3,11 +3,13 @@
 //      (claim + cert issuance + `auth.json` 0600 + `link status`).
 //   2. `link enable --no-wait` surfaces `DelegationRequired` with start URL.
 //   3. Full `start-url` / `wait-auth` / `auth --renew` / `disable` / `revoke`
-//      lifecycle, verifying `auth.json` survives `link disable` and is removed
-//      only on `link revoke`.
+//      lifecycle, verifying the exact JSON keys of each report, that
+//      `auth.json` survives `link disable`, and that `link revoke` releases the
+//      name and removes `auth.json` plus all local link/tunnel state.
 //   4. 409 name-conflict, 429 rate-limit, and OpenKey 401/403 error variants.
 //   5. Automatic single refresh-and-retry when a newer delegation exists on the
-//      server after a 401/403 delegation error.
+//      server after a 401/403 delegation error, and locally signed `/start`
+//      approval URLs on `delegation_required` responses.
 //   6. LAN TLS proxy roundtrip and generated `tc-<12 base32>` labels.
 use std::{
     collections::{HashMap, HashSet},
@@ -35,7 +37,7 @@ use tinycloud::{
     link::{
         auth::{
             DelegationStatus, INVOCATION_AUDIENCE, INVOCATION_FACT_TYPE, NODE_PROOF_AUDIENCE,
-            NODE_PROOF_DOMAIN, NONCE_REQUEST_TYPE,
+            NODE_PROOF_DOMAIN, NONCE_REQUEST_TYPE, START_REQUEST_TYPE,
         },
         client::LinkClient,
         commands::{
@@ -79,6 +81,24 @@ fn verifying_key_from_did_key(did: &str) -> VerifyingKey {
     assert_eq!(&bytes[..2], &[0xed, 0x01]);
     let pk: [u8; 32] = bytes[2..].try_into().unwrap();
     VerifyingKey::from_bytes(&pk).expect("valid Ed25519 key")
+}
+
+fn json_keys(value: &impl serde::Serialize) -> Vec<String> {
+    let mut keys: Vec<String> = serde_json::to_value(value)
+        .unwrap()
+        .as_object()
+        .expect("report serializes to a JSON object")
+        .keys()
+        .cloned()
+        .collect();
+    keys.sort();
+    keys
+}
+
+fn sorted(keys: &[&str]) -> Vec<String> {
+    let mut keys: Vec<String> = keys.iter().map(|k| k.to_string()).collect();
+    keys.sort();
+    keys
 }
 
 #[derive(Debug, Clone)]
@@ -744,6 +764,24 @@ async fn start_url_wait_auth_disable_keeps_auth_and_revoke_deletes_it() {
     assert_eq!(start_report.node_did, node_did);
     assert!(start_report.start_url.contains("name=authflow"));
     assert!(start_report.start_url.contains("days=180"));
+    assert!(!start_report.already_approved);
+    assert_eq!(start_report.delegation_status, DelegationStatus::Missing);
+    assert_eq!(
+        json_keys(&start_report),
+        sorted(&[
+            "alreadyApproved",
+            "startUrl",
+            "nodeDid",
+            "nodeCode",
+            "serviceUrl",
+            "name",
+            "linkName",
+            "days",
+            "renew",
+            "expiresInSecs",
+            "delegationStatus",
+        ])
+    );
 
     // Approve on the mock after 1 pending poll.
     {
@@ -773,6 +811,78 @@ async fn start_url_wait_auth_disable_keeps_auth_and_revoke_deletes_it() {
     assert!(auth_report.authorized);
     assert_eq!(auth_report.delegation_cid, "cid-wait-1");
     assert_eq!(auth_report.owner_did, root_did);
+    assert_eq!(auth_report.delegation_expires_at, "2099-03-01T00:00:00Z");
+    assert_eq!(
+        json_keys(&auth_report),
+        sorted(&[
+            "authorized",
+            "serviceUrl",
+            "nodeDid",
+            "nodeCode",
+            "delegationCid",
+            "ownerDid",
+            "issuedAt",
+            "delegationExpiresAt",
+            "tosVersion",
+            "delegationStatus",
+        ])
+    );
+
+    // With a usable local delegation, `start-url` reports it as already
+    // approved and exposes its metadata; `--renew` keeps the CID available for
+    // `wait-auth --previous-cid` without reporting approval.
+    for renew in [false, true] {
+        let report = tokio::task::spawn_blocking({
+            let dr = data_root_path.clone();
+            let url = base_url.clone();
+            move || {
+                start_url(
+                    &dr,
+                    Some(&Keys::Auto.into()),
+                    StartUrlArgs {
+                        name: Some("authflow".to_string()),
+                        days: None,
+                        renew,
+                        service_url: Some(url),
+                    },
+                )
+            }
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(report.already_approved, !renew);
+        assert_eq!(report.renew, renew);
+        assert_eq!(report.delegation_cid.as_deref(), Some("cid-wait-1"));
+        assert_eq!(report.owner_did.as_deref(), Some(root_did));
+        assert_eq!(
+            report.delegation_expires_at.as_deref(),
+            Some("2099-03-01T00:00:00Z")
+        );
+        assert_eq!(report.delegation_status, DelegationStatus::Active);
+        assert_eq!(report.link_name.as_deref(), Some("authflow"));
+        assert_eq!(
+            json_keys(&report),
+            sorted(&[
+                "alreadyApproved",
+                "startUrl",
+                "nodeDid",
+                "nodeCode",
+                "serviceUrl",
+                "name",
+                "linkName",
+                "renew",
+                "expiresInSecs",
+                "delegationCid",
+                "ownerDid",
+                "delegationExpiresAt",
+                "delegationStatus",
+            ])
+        );
+        let start_json = serde_json::to_value(&report).unwrap();
+        assert_eq!(start_json["alreadyApproved"], json!(!renew));
+        assert_eq!(start_json["delegationStatus"], json!("active"));
+    }
 
     // Enable using cached auth.json, then disable and verify auth.json stays intact.
     let enable_res = run_enable(
@@ -852,7 +962,27 @@ async fn start_url_wait_auth_disable_keeps_auth_and_revoke_deletes_it() {
     .unwrap();
     assert_eq!(renewed_auth.delegation_cid, "cid-renewed-2");
 
-    // Revoke deletes on server and removes local auth.json.
+    // Seed enabled link + tunnel state and a claimed name so revoke has
+    // everything to clean up.
+    let mut seeded = state::LinkState::new(
+        "authflow".to_string(),
+        base_url.clone(),
+        Some("127.0.0.1:0".to_string()),
+    );
+    seeded.tunnel_enabled = true;
+    state::write_state(&paths, &seeded).unwrap();
+    state::write_tls_material(&paths, "key-pem", "cert-pem").unwrap();
+    service.lock().unwrap().names.insert(
+        "authflow".to_string(),
+        StoredName {
+            owner_did: root_did.to_string(),
+        },
+    );
+    assert!(link_status(&data_root_path).unwrap().enabled);
+    let deletes_before_revoke = service.lock().unwrap().seen_deletes.len();
+
+    // Revoke releases the name, revokes on the server, and removes auth.json
+    // plus all local link/tunnel state.
     let revoked = tokio::task::spawn_blocking({
         let dr = data_root_path.clone();
         let url = base_url.clone();
@@ -870,11 +1000,41 @@ async fn start_url_wait_auth_disable_keeps_auth_and_revoke_deletes_it() {
     .unwrap()
     .unwrap();
     assert!(revoked.revoked);
+    assert!(!revoked.enabled);
+    assert_eq!(revoked.delegation_status, DelegationStatus::Missing);
     assert_eq!(revoked.delegation_cid.as_deref(), Some("cid-renewed-2"));
+    assert_eq!(
+        json_keys(&revoked),
+        sorted(&[
+            "revoked",
+            "enabled",
+            "serviceUrl",
+            "nodeDid",
+            "nodeCode",
+            "delegationCid",
+            "delegationStatus",
+        ])
+    );
+    let revoked_json = serde_json::to_value(&revoked).unwrap();
+    assert_eq!(revoked_json["enabled"], json!(false));
+    assert_eq!(revoked_json["delegationStatus"], json!("missing"));
     assert!(!paths.auth_path.exists());
-    assert_eq!(service.lock().unwrap().seen_revocations, vec![node_did]);
+    assert!(!paths.state_path.exists());
+    assert!(!paths.tls_dir.exists());
+    assert!(!paths.tunnel_state_path.exists());
+    assert!(!paths.listener_state_path.exists());
+    {
+        let svc = service.lock().unwrap();
+        assert_eq!(svc.seen_revocations, vec![node_did]);
+        assert_eq!(
+            svc.seen_deletes[deletes_before_revoke..],
+            ["authflow".to_string()]
+        );
+        assert!(!svc.names.contains_key("authflow"));
+    }
 
     let after_revoke = link_status(&data_root_path).unwrap();
+    assert!(!after_revoke.enabled);
     assert_eq!(after_revoke.delegation_status, DelegationStatus::Missing);
 }
 
@@ -1031,6 +1191,78 @@ async fn client_surfaces_openkey_error_variants() {
         .unwrap();
         assert!(check(&err), "unexpected error variant: {err:?}");
     }
+}
+
+#[tokio::test]
+async fn delegation_required_response_yields_locally_signed_start_url() {
+    let _env_lock = env_lock().await;
+    let secret = [7u8; 32];
+    let static_secret = StaticSecret::new(secret.to_vec()).unwrap();
+    let kp = static_secret.node_keypair();
+    let node_did = static_secret.node_did();
+    let root_did = "did:key:z6MkOwner";
+
+    let (base_url, service) = start_mock_service(Behavior::Ok).await;
+    let response_start_url = format!("{base_url}/start?node={}", node_did.replace(':', "%3A"));
+    {
+        let mut svc = service.lock().unwrap();
+        svc.delegations.insert(
+            node_did.clone(),
+            default_delegation(&node_did, "cid-same", root_did),
+        );
+        svc.next_ucan_status_override = Some((
+            StatusCode::FORBIDDEN,
+            json!({
+                "error": "delegation_required",
+                "message": "delegation required",
+                "startUrl": response_start_url,
+            }),
+        ));
+    }
+
+    let mut auth_state = LinkAuthState {
+        version: 1,
+        service_url: base_url.clone(),
+        delegation_cid: "cid-same".to_string(),
+        root_did: root_did.to_string(),
+        node_did: node_did.clone(),
+        issued_at: "2026-12-01T00:00:00Z".to_string(),
+        expires_at: "2099-03-01T00:00:00Z".to_string(),
+        tos_version: "1".to_string(),
+    };
+    let err = tokio::task::spawn_blocking({
+        let base_url = base_url.clone();
+        move || {
+            let client = LinkClient::new(base_url).unwrap();
+            client
+                .put_name_claim(
+                    &kp,
+                    &mut auth_state,
+                    "startnode",
+                    &["192.168.1.44".to_string()],
+                )
+                .unwrap_err()
+        }
+    })
+    .await
+    .unwrap();
+
+    let LinkError::DelegationRequired {
+        start_url: Some(url),
+        ..
+    } = err
+    else {
+        panic!("expected DelegationRequired with start_url, got {err:?}");
+    };
+    assert_ne!(url, response_start_url);
+    let parsed = reqwest::Url::parse(&url).unwrap();
+    assert_eq!(parsed.path(), "/start");
+    let query: HashMap<String, String> = parsed.query_pairs().into_owned().collect();
+    assert_eq!(query.get("node"), Some(&node_did));
+    assert_eq!(query.get("name").map(String::as_str), Some("startnode"));
+    let req = query.get("req").expect("start URL carries req=");
+    let payload = verify_node_proof(req, START_REQUEST_TYPE).expect("node-signed start-request");
+    assert_eq!(payload["iss"], node_did);
 }
 
 #[tokio::test]
