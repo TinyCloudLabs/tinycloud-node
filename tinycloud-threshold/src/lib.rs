@@ -23,6 +23,7 @@ pub mod activation;
 pub mod ceremony;
 pub mod cert;
 pub mod context;
+pub mod dkg;
 pub mod dst;
 pub(crate) mod encoding;
 pub mod error;
@@ -45,6 +46,11 @@ pub use cert::{
     CertificateBody, KeyShare, PublicMaterial, SignedCertificate, VerifiedCertificate,
 };
 pub use context::KeyContext;
+pub use dkg::{
+    dkg_start, dkg_verify_abort_blame, dkg_verify_transcript, DkgAbortedTranscript, DkgBlame,
+    DkgMember, DkgOutput, DkgRound1Msg, DkgRound2Msg, DkgRound3Msg, DkgRound4Msg, DkgRound5Msg,
+    DkgTranscript, SubsetDealing, DKG_ROUNDS,
+};
 pub use encoding::{
     CEREMONY_MESSAGE_CAP, ESCROW_CAP, MESSAGE_CAP, SIGN_MESSAGE_CAP, TRANSCRIPT_CAP,
 };
