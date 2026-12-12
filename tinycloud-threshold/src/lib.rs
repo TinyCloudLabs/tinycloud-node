@@ -19,6 +19,10 @@
     )
 )]
 
+pub mod activation;
+pub mod ceremony;
+pub mod cert;
+pub mod context;
 pub mod dst;
 pub(crate) mod encoding;
 pub mod error;
@@ -29,6 +33,18 @@ pub mod mldsa_thresh;
 pub mod seal;
 pub mod subsets;
 
+pub use activation::{
+    activation_preimage, readiness_preimage, verify_activation, ReadinessReceipt, ReadyQuorum,
+};
+pub use ceremony::{
+    AuthorizedCeremony, CeremonyKind, CeremonyRecipient, CeremonyStatement, ClosedRound,
+    DidSignatureVerifier, MemberCohort, SignedStatement, TrustAnchor,
+};
+pub use cert::{
+    succession_preimage, verify_certificate, verify_successor, CandidateShare, CertMember,
+    CertificateBody, KeyShare, PublicMaterial, SignedCertificate, VerifiedCertificate,
+};
+pub use context::KeyContext;
 pub use encoding::{
     CEREMONY_MESSAGE_CAP, ESCROW_CAP, MESSAGE_CAP, SIGN_MESSAGE_CAP, TRANSCRIPT_CAP,
 };
