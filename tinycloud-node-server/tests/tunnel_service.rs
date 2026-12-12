@@ -94,7 +94,7 @@ fn verifying_key_from_did_key(did: &str) -> VerifyingKey {
 }
 
 /// Seeds a `link enable`d + `auth.json` + `tunnel enable`d directory on disk,
-/// bypassing the network calls `link::commands::enable` would make.
+/// skipping the network calls `link::commands::enable` would make.
 fn seed_enabled_tunnel_state(
     data_root: &std::path::Path,
     name: &str,

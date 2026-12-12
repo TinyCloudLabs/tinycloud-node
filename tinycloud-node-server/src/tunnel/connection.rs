@@ -684,7 +684,7 @@ async fn serve_requests(
             }
             _ = ping_interval.tick() => {
                 if let Err(err) = sink.lock().await.send(Message::Text("ping".into())).await {
-                    tracing::warn!(%err, "tunnel: failed to send heartbeat ping");
+                    tracing::warn!(%err, frame = "ping", "tunnel: failed to write frame");
                     return (AttemptResult::Outcome(AttemptOutcome::TransportError), None);
                 }
             }

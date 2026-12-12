@@ -519,7 +519,7 @@ fn run_node(args: NodeArgs) -> Result<()> {
 }
 
 /// Route link subcommands. All actions link the KeyProvider library in-process
-/// (the same documented trust boundary as `node key backup`) so OpenKey node
+/// (the same model as `node key backup`) so OpenKey node
 /// proofs and compact UCANs can be signed with the node's Ed25519 identity.
 fn run_link(command: LinkCommand) -> Result<()> {
     match command {

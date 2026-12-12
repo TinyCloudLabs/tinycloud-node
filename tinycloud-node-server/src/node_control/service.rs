@@ -412,7 +412,7 @@ pub fn node_key_backup(passphrase: &[u8], output: Option<PathBuf>) -> Result<Bac
 
 /// Enable link for this installed or `--config`-targeted node — claim the
 /// name, request a cert, and persist state. Signs canonical service payloads
-/// with the node's Ed25519 identity (same trust boundary as `node_key_backup`).
+/// with the node's Ed25519 identity (in-process, as in `node_key_backup`).
 pub fn node_link_enable(
     args: crate::link::commands::EnableArgs,
     config_path: Option<&Path>,
