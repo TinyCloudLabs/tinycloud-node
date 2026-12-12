@@ -1,47 +1,80 @@
-//! High-level actions invoked by the CLI: `enable`, `disable`, `status`, `renew`.
+//! High-level actions invoked by the CLI: `enable`, `disable`, `status`,
+//! `renew`, `start-url`, `wait-auth`, `auth`, `revoke`.
 //!
 //! These functions:
 //!   1. Resolve the node identity via the `KeyProvider` (the documented trust
 //!      boundary — the CLI links the KeyProvider library in-process and holds
-//!      secret material only long enough to sign the service payloads).
-//!   2. Enumerate current LAN IPs.
-//!   3. Sign canonical payloads and call the link service HTTP client.
-//!   4. Persist the resulting sequence, cert-notAfter, and TLS material under
+//!      secret material only long enough to sign OpenKey node proofs and
+//!      compact UCAN invocations).
+//!   2. Ensure an active OpenKey delegation (`dataPath/link/auth.json`) via
+//!      `tinycloud.link`.
+//!   3. Enumerate current LAN IPs and execute UCAN-authenticated `/v1/names`
+//!      and `/v1/certs` requests.
+//!   4. Persist `state.json`, `auth.json`, and TLS material under
 //!      `dataPath/link/`.
-//!
-//! Sequence handling: every signed action consumes `link_state.next_sequence()`
-//! and persists it to `state.json` *before* the network round-trip (see
-//! `send_with_sequence`) — the service commits its own sequence bump as soon
-//! as the underlying write lands, which can be before a later step fails
-//! (e.g. the ACME round-trip for `POST /v1/certs/:name` in `server.ts`), so a
-//! failure on our side must never leave the client behind the service's
-//! record. If the service reports a stale-sequence 409 anyway, we resync by
-//! jumping the local counter forward and retrying once (`GET
-//! /v1/names/:name` doesn't expose the service's stored sequence, so an
-//! exact resync isn't possible — see docs/specs/node-control-plane-v1.md
-//! §3.9).
 use anyhow::{anyhow, Result};
 use serde::Serialize;
 use std::path::Path;
+use std::time::{Duration, Instant};
+use tinycloud_core::keys::Keypair;
 
 use crate::link::{
+    auth::{self, DelegationStatus},
     client::{CertIssuanceResponse, LinkClient},
     csr, ip,
-    payload::{self, CertRequestBody, NameClaimBody, NameDeleteBody},
-    state::{self, LinkPaths, LinkState, StateLock},
+    state::{self, LinkAuthState, LinkPaths, LinkState, StateLock},
     LinkError, DEFAULT_BIND_ADDR,
 };
 use crate::node_control::key_provider::{self, IdentityPurpose};
 
+pub const DEFAULT_WAIT_TIMEOUT_SECS: u64 = auth::START_REQUEST_LIFETIME_SECS;
+const AUTH_POLL_INTERVAL: Duration = Duration::from_secs(1);
+
 /// Args for `link enable`.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct EnableArgs {
     pub name: Option<String>,
     pub service_url: Option<String>,
     pub bind: Option<String>,
+    pub days: Option<u16>,
+    pub no_wait: bool,
 }
 
-/// JSON emitted from `link enable`, `link renew`, and `link status`.
+/// Args for `link start-url`.
+#[derive(Debug, Clone, Default)]
+pub struct StartUrlArgs {
+    pub name: Option<String>,
+    pub days: Option<u16>,
+    pub renew: bool,
+    pub service_url: Option<String>,
+}
+
+/// Args for `link wait-auth`.
+#[derive(Debug, Clone, Default)]
+pub struct WaitAuthArgs {
+    pub service_url: Option<String>,
+    pub previous_cid: Option<String>,
+    pub timeout_secs: Option<u64>,
+}
+
+/// Args for `link auth`.
+#[derive(Debug, Clone, Default)]
+pub struct AuthArgs {
+    pub name: Option<String>,
+    pub days: Option<u16>,
+    pub renew: bool,
+    pub no_wait: bool,
+    pub timeout_secs: Option<u64>,
+    pub service_url: Option<String>,
+}
+
+/// Args for `link revoke`.
+#[derive(Debug, Clone, Default)]
+pub struct RevokeArgs {
+    pub service_url: Option<String>,
+}
+
+/// JSON emitted from `link enable`, `link renew`, `link disable`, and `link status`.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LinkStatusReport {
@@ -56,9 +89,60 @@ pub struct LinkStatusReport {
     pub service_url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bind: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub sequence: Option<u64>,
     pub link_listener: LinkListenerState,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub delegation_cid: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub owner_did: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub delegation_expires_at: Option<String>,
+    pub delegation_status: DelegationStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub node_code: Option<String>,
+}
+
+/// JSON emitted from `link start-url`.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StartUrlReport {
+    pub start_url: String,
+    pub node_did: String,
+    pub node_code: String,
+    pub service_url: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub days: Option<u16>,
+    pub renew: bool,
+    pub expires_in_secs: u64,
+}
+
+/// JSON emitted from `link auth` and `link wait-auth`.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LinkAuthReport {
+    pub authorized: bool,
+    pub service_url: String,
+    pub node_did: String,
+    pub node_code: String,
+    pub delegation_cid: String,
+    pub owner_did: String,
+    pub issued_at: String,
+    pub expires_at: String,
+    pub tos_version: String,
+    pub delegation_status: DelegationStatus,
+}
+
+/// JSON emitted from `link revoke`.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RevokeReport {
+    pub revoked: bool,
+    pub service_url: String,
+    pub node_did: String,
+    pub node_code: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub delegation_cid: Option<String>,
 }
 
 /// The observed state of the LAN TLS terminator.
@@ -74,15 +158,407 @@ pub enum LinkListenerState {
     Running,
 }
 
+fn resolve_node_signing_identity(
+    keys: Option<&crate::config::KeysConfig>,
+    data_root: &Path,
+) -> Result<(String, Keypair)> {
+    let identity_state =
+        key_provider::resolve_identity_state(keys, data_root, IdentityPurpose::Backup)?;
+    let secret = identity_state
+        .secret
+        .ok_or_else(|| anyhow!("node identity is not ready"))?;
+    let node_did = identity_state
+        .node_did
+        .ok_or_else(|| anyhow!("node identity is not ready"))?;
+    let keypair = secret.node_keypair();
+    Ok((node_did, keypair))
+}
+
+fn resolve_effective_service_url(
+    override_url: Option<String>,
+    existing_state: Option<&LinkState>,
+    existing_auth: Option<&LinkAuthState>,
+) -> String {
+    override_url
+        .or_else(|| existing_state.map(|s| s.service_url.clone()))
+        .or_else(|| existing_auth.map(|a| a.service_url.clone()))
+        .unwrap_or_else(state::default_service_url)
+}
+
+fn print_authorization_prompt(start_url: &str, node_did: &str) {
+    let code = auth::node_code(node_did);
+    eprintln!();
+    eprintln!("Open this URL to authorize this node with tinycloud.link:");
+    eprintln!("  {start_url}");
+    eprintln!("Verification code: {code}");
+    eprintln!();
+}
+
+/// Ensure an active, unexpired `LinkAuthState` exists for `(service_url, node_did)`.
+///
+/// Checks `auth.json` first, then `GET /api/v1/nodes/{did}/delegation`. If no
+/// valid delegation exists (or `renew` is true), builds a signed
+/// `start-request/v1` URL, prints the verification prompt + `XXXX-XXXX-XXXX`
+/// code to `stderr`, and either returns `DelegationRequired` (`no_wait`) or
+/// polls until approved.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn ensure_valid_auth(
+    paths: &LinkPaths,
+    existing_client: Option<&LinkClient>,
+    keypair: &Keypair,
+    node_did: &str,
+    service_url: &str,
+    name: Option<&str>,
+    days: Option<u16>,
+    renew: bool,
+    no_wait: bool,
+    timeout: Duration,
+) -> Result<LinkAuthState> {
+    let mut previous_cid: Option<String> = None;
+
+    if !renew {
+        if let Some(existing) = state::read_auth_state(paths)? {
+            if auth::is_auth_usable(&existing, service_url, node_did) {
+                return Ok(existing);
+            }
+        }
+    }
+
+    let owned_client;
+    let client = match existing_client {
+        Some(client) => client,
+        None => {
+            owned_client = LinkClient::new(service_url.to_string()).map_err(anyhow::Error::from)?;
+            &owned_client
+        }
+    };
+
+    if !renew {
+        if let Some(resp) = client
+            .get_delegation(node_did)
+            .map_err(anyhow::Error::from)?
+        {
+            let candidate = resp.into_auth_state(service_url);
+            if !auth::is_auth_expired(&candidate) {
+                state::write_auth_state(paths, &candidate)?;
+                return Ok(candidate);
+            }
+            previous_cid = Some(candidate.delegation_cid);
+        }
+    } else {
+        previous_cid = client
+            .get_delegation(node_did)
+            .map_err(anyhow::Error::from)?
+            .map(|r| r.cid)
+            .or_else(|| {
+                state::read_auth_state(paths)
+                    .ok()
+                    .flatten()
+                    .filter(|a| {
+                        auth::normalize_service_url(&a.service_url)
+                            == auth::normalize_service_url(service_url)
+                            && a.node_did == node_did
+                    })
+                    .map(|a| a.delegation_cid)
+            });
+    }
+
+    let start_req = auth::sign_node_proof(
+        keypair,
+        node_did,
+        auth::START_REQUEST_TYPE,
+        auth::START_REQUEST_LIFETIME_SECS,
+    )
+    .map_err(anyhow::Error::from)?;
+    let start_url = auth::build_start_url(service_url, node_did, &start_req, name, days, renew)
+        .map_err(anyhow::Error::from)?;
+    print_authorization_prompt(&start_url, node_did);
+
+    if no_wait {
+        let code = auth::node_code(node_did);
+        return Err(anyhow!(LinkError::DelegationRequired {
+            start_url: Some(start_url),
+            message: format!("open authorization URL (verification code {code})"),
+        }));
+    }
+
+    poll_for_delegation(
+        paths,
+        client,
+        node_did,
+        service_url,
+        previous_cid.as_deref(),
+        timeout,
+    )
+}
+
+fn poll_for_delegation(
+    paths: &LinkPaths,
+    client: &LinkClient,
+    node_did: &str,
+    service_url: &str,
+    previous_cid: Option<&str>,
+    timeout: Duration,
+) -> Result<LinkAuthState> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match client.get_delegation(node_did) {
+            Ok(Some(resp)) => {
+                let is_new = previous_cid != Some(resp.cid.as_str());
+                let candidate = resp.into_auth_state(service_url);
+                if is_new && !auth::is_auth_expired(&candidate) {
+                    state::write_auth_state(paths, &candidate)?;
+                    return Ok(candidate);
+                }
+            }
+            Ok(None) => {}
+            Err(LinkError::RateLimited { retry_after, .. }) => {
+                let secs = retry_after
+                    .as_deref()
+                    .and_then(|value| value.parse::<u64>().ok())
+                    .unwrap_or(2)
+                    .max(1);
+                let now = Instant::now();
+                if now >= deadline {
+                    return Err(anyhow!(LinkError::ApprovalTimeout));
+                }
+                std::thread::sleep(Duration::from_secs(secs).min(deadline - now));
+                continue;
+            }
+            Err(err) => return Err(anyhow!(err)),
+        }
+
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(anyhow!(LinkError::ApprovalTimeout));
+        }
+        std::thread::sleep(AUTH_POLL_INTERVAL.min(deadline - now));
+    }
+}
+
+/// Resolve an existing valid delegation from `auth.json` or `GET /delegation`
+/// without starting an interactive approval flow (used by `renew` and `disable`).
+fn resolve_non_interactive_auth(
+    paths: &LinkPaths,
+    client: &LinkClient,
+    service_url: &str,
+    node_did: &str,
+) -> Result<LinkAuthState> {
+    let local_auth = state::read_auth_state(paths)?;
+    if let Some(existing) = local_auth.as_ref() {
+        if auth::is_auth_usable(existing, service_url, node_did) {
+            return Ok(existing.clone());
+        }
+    }
+
+    if let Some(resp) = client
+        .get_delegation(node_did)
+        .map_err(anyhow::Error::from)?
+    {
+        let candidate = resp.into_auth_state(service_url);
+        if !auth::is_auth_expired(&candidate) {
+            state::write_auth_state(paths, &candidate)?;
+            return Ok(candidate);
+        }
+        return Err(anyhow!(LinkError::DelegationExpired));
+    }
+
+    if local_auth.is_some() {
+        return Err(anyhow!(LinkError::DelegationExpired));
+    }
+
+    Err(anyhow!(LinkError::DelegationRequired {
+        start_url: None,
+        message: "node has no active delegation — run `tinycloud-node node link auth`".to_string(),
+    }))
+}
+
+fn sync_refreshed_auth(paths: &LinkPaths, previous_cid: &str, auth: &LinkAuthState) -> Result<()> {
+    if auth.delegation_cid != previous_cid {
+        state::write_auth_state(paths, auth)?;
+    }
+    Ok(())
+}
+
+pub fn start_url(
+    data_root: &Path,
+    keys: Option<&crate::config::KeysConfig>,
+    args: StartUrlArgs,
+) -> Result<StartUrlReport> {
+    let paths = LinkPaths::from_data_root(data_root);
+    let existing_state = state::read_state(&paths)?;
+    let existing_auth = state::read_auth_state(&paths)?;
+    let (node_did, keypair) = resolve_node_signing_identity(keys, data_root)?;
+
+    let name = args
+        .name
+        .map(|raw| crate::link::normalize_name_label(&raw))
+        .transpose()
+        .map_err(anyhow::Error::from)?;
+    let days = args.days.map(|d| d.clamp(1, auth::MAX_DELEGATION_DAYS));
+    let service_url = resolve_effective_service_url(
+        args.service_url,
+        existing_state.as_ref(),
+        existing_auth.as_ref(),
+    );
+
+    let start_req = auth::sign_node_proof(
+        &keypair,
+        &node_did,
+        auth::START_REQUEST_TYPE,
+        auth::START_REQUEST_LIFETIME_SECS,
+    )
+    .map_err(anyhow::Error::from)?;
+    let start_url = auth::build_start_url(
+        &service_url,
+        &node_did,
+        &start_req,
+        name.as_deref(),
+        days,
+        args.renew,
+    )
+    .map_err(anyhow::Error::from)?;
+
+    Ok(StartUrlReport {
+        start_url,
+        node_code: auth::node_code(&node_did),
+        node_did,
+        service_url,
+        name,
+        days,
+        renew: args.renew,
+        expires_in_secs: auth::START_REQUEST_LIFETIME_SECS,
+    })
+}
+
+pub fn wait_auth(
+    data_root: &Path,
+    keys: Option<&crate::config::KeysConfig>,
+    args: WaitAuthArgs,
+) -> Result<LinkAuthReport> {
+    let paths = LinkPaths::from_data_root(data_root);
+    let existing_state = state::read_state(&paths)?;
+    let existing_auth = state::read_auth_state(&paths)?;
+    let (node_did, _keypair) = resolve_node_signing_identity(keys, data_root)?;
+
+    let service_url = resolve_effective_service_url(
+        args.service_url,
+        existing_state.as_ref(),
+        existing_auth.as_ref(),
+    );
+    let client = LinkClient::new(service_url.clone()).map_err(anyhow::Error::from)?;
+    let timeout = Duration::from_secs(args.timeout_secs.unwrap_or(DEFAULT_WAIT_TIMEOUT_SECS));
+
+    let auth_state = poll_for_delegation(
+        &paths,
+        &client,
+        &node_did,
+        &service_url,
+        args.previous_cid.as_deref(),
+        timeout,
+    )?;
+    Ok(auth_report(&auth_state))
+}
+
+pub fn auth(
+    data_root: &Path,
+    keys: Option<&crate::config::KeysConfig>,
+    args: AuthArgs,
+) -> Result<LinkAuthReport> {
+    let paths = LinkPaths::from_data_root(data_root);
+    let existing_state = state::read_state(&paths)?;
+    let existing_auth = state::read_auth_state(&paths)?;
+    let (node_did, keypair) = resolve_node_signing_identity(keys, data_root)?;
+
+    let name = args
+        .name
+        .map(|raw| crate::link::normalize_name_label(&raw))
+        .transpose()
+        .map_err(anyhow::Error::from)?;
+    let service_url = resolve_effective_service_url(
+        args.service_url,
+        existing_state.as_ref(),
+        existing_auth.as_ref(),
+    );
+    let timeout = Duration::from_secs(args.timeout_secs.unwrap_or(DEFAULT_WAIT_TIMEOUT_SECS));
+
+    let auth_state = ensure_valid_auth(
+        &paths,
+        None,
+        &keypair,
+        &node_did,
+        &service_url,
+        name.as_deref(),
+        args.days,
+        args.renew,
+        args.no_wait,
+        timeout,
+    )?;
+    Ok(auth_report(&auth_state))
+}
+
+pub fn revoke(
+    data_root: &Path,
+    keys: Option<&crate::config::KeysConfig>,
+    args: RevokeArgs,
+) -> Result<RevokeReport> {
+    let paths = LinkPaths::from_data_root(data_root);
+    let _lock = StateLock::acquire(&paths)?;
+
+    let existing_state = state::read_state(&paths)?;
+    let existing_auth = state::read_auth_state(&paths)?;
+    let (node_did, keypair) = resolve_node_signing_identity(keys, data_root)?;
+
+    let service_url = resolve_effective_service_url(
+        args.service_url,
+        existing_state.as_ref(),
+        existing_auth.as_ref(),
+    );
+    let client = LinkClient::new(service_url.clone()).map_err(anyhow::Error::from)?;
+
+    let matching_local = existing_auth.filter(|a| {
+        auth::normalize_service_url(&a.service_url) == auth::normalize_service_url(&service_url)
+            && a.node_did == node_did
+    });
+
+    let target_auth = match matching_local {
+        Some(local) => Some(local),
+        None => client
+            .get_delegation(&node_did)
+            .map_err(anyhow::Error::from)?
+            .map(|resp| resp.into_auth_state(&service_url)),
+    };
+
+    let delegation_cid = target_auth.as_ref().map(|a| a.delegation_cid.clone());
+    if let Some(auth_state) = target_auth.as_ref() {
+        match client.revoke_node_delegation(&keypair, auth_state) {
+            Ok(())
+            | Err(LinkError::UnexpectedStatus { status: 404, .. })
+            | Err(LinkError::DelegationRevoked) => {}
+            Err(err) => return Err(anyhow!(err).context("DELETE /api/v1/nodes/{did}/delegation")),
+        }
+    }
+
+    state::remove_auth_state(&paths)?;
+
+    Ok(RevokeReport {
+        revoked: true,
+        service_url,
+        node_code: auth::node_code(&node_did),
+        node_did,
+        delegation_cid,
+    })
+}
+
 pub fn enable(
     data_root: &Path,
     keys: Option<&crate::config::KeysConfig>,
     args: EnableArgs,
 ) -> Result<LinkStatusReport> {
     let paths = LinkPaths::from_data_root(data_root);
-    let _lock = StateLock::acquire(&paths)?;
-
     let existing_state = state::read_state(&paths)?;
+    let existing_auth = state::read_auth_state(&paths)?;
+
     let raw_name = match args.name {
         Some(name) => name,
         None => existing_state
@@ -91,61 +567,76 @@ pub fn enable(
             .unwrap_or_else(crate::link::generate_name_label),
     };
 
-    // 0. Normalize the name the same way the service does before it's used
-    // in anything we sign or embed in the CSR — see `normalize_name_label`.
+    // Normalize the name the same way the service does before it is used in
+    // anything we sign or embed in the CSR.
     let name = crate::link::normalize_name_label(&raw_name).map_err(anyhow::Error::from)?;
 
-    // 1. Trust boundary: derive the node identity in-process.
-    let identity_state =
-        key_provider::resolve_identity_state(keys, data_root, IdentityPurpose::Backup)?;
-    let secret = identity_state
-        .secret
-        .ok_or_else(|| anyhow!("node identity is not ready"))?;
-    let node_did = identity_state
-        .node_did
-        .ok_or_else(|| anyhow!("node identity is not ready"))?;
-    let keypair = secret.node_keypair();
+    // Trust boundary: derive the node identity in-process.
+    let (node_did, keypair) = resolve_node_signing_identity(keys, data_root)?;
 
-    // 2. Enumerate LAN IPs.
+    // Enumerate LAN IPs.
     let lan_ips = ip::discover_lan_ips().map_err(anyhow::Error::from)?;
     let lan_ip_strings = ip::format_lan_ips(&lan_ips);
 
-    // 3. Resolve state (may pre-exist).
-    let service_url = args.service_url.unwrap_or_else(state::default_service_url);
-    let bind = args.bind.unwrap_or_else(|| DEFAULT_BIND_ADDR.to_string());
-
-    let mut link_state = existing_state
-        .unwrap_or_else(|| LinkState::new(name.clone(), service_url.clone(), Some(bind.clone())));
-    link_state.name = name.clone();
-    link_state.service_url = service_url.clone();
-    link_state.bind = Some(bind.clone());
+    let service_url = resolve_effective_service_url(
+        args.service_url,
+        existing_state.as_ref(),
+        existing_auth.as_ref(),
+    );
+    let bind = args
+        .bind
+        .or_else(|| existing_state.as_ref().and_then(|s| s.bind.clone()))
+        .unwrap_or_else(|| DEFAULT_BIND_ADDR.to_string());
 
     let client = LinkClient::new(service_url.clone()).map_err(anyhow::Error::from)?;
 
-    // 4. Claim the name.
-    send_with_sequence(&mut link_state, &paths, "PUT /v1/names/:name", |sequence| {
-        let canonical =
-            payload::canonical_claim_payload(&name, &node_did, &lan_ip_strings, sequence);
-        let signature = payload::sign_ed25519(&keypair, &canonical)?;
-        let claim = NameClaimBody {
-            version: payload::VERSION,
-            action: "claim",
-            name: name.clone(),
-            subject: node_did.clone(),
-            lan_ips: lan_ip_strings.clone(),
-            sequence,
-            signature,
-        };
-        client.put_name_claim(&claim)
-    })?;
-    link_state.last_lan_ips = lan_ip_strings.clone();
+    // Ensure valid OpenKey delegation before acquiring the state lock or calling
+    // /v1/names and /v1/certs.
+    let mut auth_state = ensure_valid_auth(
+        &paths,
+        Some(&client),
+        &keypair,
+        &node_did,
+        &service_url,
+        Some(&name),
+        args.days,
+        false,
+        args.no_wait,
+        Duration::from_secs(DEFAULT_WAIT_TIMEOUT_SECS),
+    )?;
+
+    let _lock = StateLock::acquire(&paths)?;
+    let mut link_state = state::read_state(&paths)?
+        .unwrap_or_else(|| LinkState::new(name.clone(), service_url.clone(), Some(bind.clone())));
+    link_state.name = name.clone();
+    link_state.service_url = service_url;
+    link_state.bind = Some(bind);
+
+    // Claim the name.
+    let prev_cid = auth_state.delegation_cid.clone();
+    let claim_res = client.put_name_claim(&keypair, &mut auth_state, &name, &lan_ip_strings);
+    sync_refreshed_auth(&paths, &prev_cid, &auth_state)?;
+    claim_res.map_err(|err| link_error_context(err, "PUT /v1/names/:name"))?;
+    link_state.last_lan_ips = lan_ip_strings;
     state::write_state(&paths, &link_state)?;
 
-    // 5. Issue cert.
-    let issuance = request_cert(&client, &keypair, &name, &node_did, &mut link_state, &paths)?;
+    // Issue cert.
+    let issuance = request_cert(
+        &client,
+        &keypair,
+        &mut auth_state,
+        &name,
+        &mut link_state,
+        &paths,
+    )?;
 
-    // 6. Compute a status report to hand back to the CLI.
-    build_status(&paths, &link_state, Some(&issuance))
+    build_status(
+        &paths,
+        &link_state,
+        Some(&issuance),
+        Some(&auth_state),
+        Some(&node_did),
+    )
 }
 
 pub fn disable(
@@ -154,50 +645,30 @@ pub fn disable(
 ) -> Result<LinkStatusReport> {
     let paths = LinkPaths::from_data_root(data_root);
     let _lock = StateLock::acquire(&paths)?;
-    let Some(mut link_state) = state::read_state(&paths)? else {
-        return Ok(disabled_report());
+    let Some(link_state) = state::read_state(&paths)? else {
+        return status_with_keys(data_root, keys);
     };
 
-    let identity_state =
-        key_provider::resolve_identity_state(keys, data_root, IdentityPurpose::Backup)?;
-    let secret = identity_state
-        .secret
-        .ok_or_else(|| anyhow!("node identity is not ready"))?;
-    let node_did = identity_state
-        .node_did
-        .ok_or_else(|| anyhow!("node identity is not ready"))?;
-    let keypair = secret.node_keypair();
-
+    let (node_did, keypair) = resolve_node_signing_identity(keys, data_root)?;
     let client = LinkClient::new(link_state.service_url.clone()).map_err(anyhow::Error::from)?;
     let name = link_state.name.clone();
-    let delete_result = send_with_sequence(
-        &mut link_state,
-        &paths,
-        "DELETE /v1/names/:name",
-        |sequence| {
-            let canonical = payload::canonical_delete_payload(&name, &node_did, sequence);
-            let signature = payload::sign_ed25519(&keypair, &canonical)?;
-            let body = NameDeleteBody {
-                version: payload::VERSION,
-                action: "delete",
-                name: name.clone(),
-                subject: node_did.clone(),
-                sequence,
-                signature,
-            };
-            // The name never existing at all is not a failure worth
-            // retrying/reporting — treat it the same as a successful delete.
-            match client.delete_name(&body) {
-                Ok(()) | Err(LinkError::UnexpectedStatus { status: 404, .. }) => Ok(()),
-                Err(err) => Err(err),
-            }
-        },
-    );
 
-    // Clean up local state regardless of the outcome above: keeping it
-    // around after a failed delete wedges the node under a name/cert it no
-    // longer controls on the service side (see
-    // docs/specs/node-control-plane-v1.md §3.9).
+    let delete_result =
+        match resolve_non_interactive_auth(&paths, &client, &link_state.service_url, &node_did) {
+            Ok(mut auth_state) => {
+                let prev_cid = auth_state.delegation_cid.clone();
+                let res = client.delete_name(&keypair, &mut auth_state, &name);
+                sync_refreshed_auth(&paths, &prev_cid, &auth_state)?;
+                match res {
+                    Ok(()) | Err(LinkError::UnexpectedStatus { status: 404, .. }) => Ok(()),
+                    Err(err) => Err(link_error_context(err, "DELETE /v1/names/:name")),
+                }
+            }
+            Err(err) => Err(err),
+        };
+
+    // Clean up local link state regardless of the outcome above while keeping
+    // `auth.json` intact (only `link revoke` deletes `auth.json`).
     state::remove_link_dir(&paths)?;
 
     if let Err(err) = delete_result {
@@ -205,28 +676,63 @@ pub fn disable(
         return Err(err);
     }
 
-    Ok(disabled_report())
+    disabled_report(&paths, Some(&node_did))
 }
 
-fn disabled_report() -> LinkStatusReport {
-    LinkStatusReport {
+fn disabled_report(paths: &LinkPaths, node_did: Option<&str>) -> Result<LinkStatusReport> {
+    let auth_state = state::read_auth_state(paths)?;
+    let delegation_status = auth::delegation_status(auth_state.as_ref());
+    let node_code = auth_state
+        .as_ref()
+        .map(|a| auth::node_code(&a.node_did))
+        .or_else(|| node_did.map(auth::node_code));
+
+    Ok(LinkStatusReport {
         enabled: false,
         link_name: None,
         local_url: None,
         cert_not_after: None,
         service_url: None,
         bind: None,
-        sequence: None,
         link_listener: LinkListenerState::Disabled,
-    }
+        delegation_cid: auth_state.as_ref().map(|a| a.delegation_cid.clone()),
+        owner_did: auth_state.as_ref().map(|a| a.root_did.clone()),
+        delegation_expires_at: auth_state.as_ref().map(|a| a.expires_at.clone()),
+        delegation_status,
+        node_code,
+    })
 }
 
 pub fn status(data_root: &Path) -> Result<LinkStatusReport> {
+    status_with_keys(data_root, None)
+}
+
+pub fn status_with_keys(
+    data_root: &Path,
+    keys: Option<&crate::config::KeysConfig>,
+) -> Result<LinkStatusReport> {
     let paths = LinkPaths::from_data_root(data_root);
-    let Some(link_state) = state::read_state(&paths)? else {
-        return Ok(disabled_report());
+    let auth_state = state::read_auth_state(&paths)?;
+    let probed_node_did = if auth_state.is_none() {
+        keys.and_then(|cfg| {
+            key_provider::resolve_identity_state(Some(cfg), data_root, IdentityPurpose::Probe)
+                .ok()
+                .and_then(|s| s.node_did)
+        })
+    } else {
+        None
     };
-    build_status(&paths, &link_state, None)
+
+    let Some(link_state) = state::read_state(&paths)? else {
+        return disabled_report(&paths, probed_node_did.as_deref());
+    };
+    build_status(
+        &paths,
+        &link_state,
+        None,
+        auth_state.as_ref(),
+        probed_node_did.as_deref(),
+    )
 }
 
 pub fn renew(
@@ -239,122 +745,57 @@ pub fn renew(
         anyhow!("link is not enabled — run `tinycloud-node node link enable <name>`")
     })?;
 
-    let identity_state =
-        key_provider::resolve_identity_state(keys, data_root, IdentityPurpose::Backup)?;
-    let secret = identity_state
-        .secret
-        .ok_or_else(|| anyhow!("node identity is not ready"))?;
-    let node_did = identity_state
-        .node_did
-        .ok_or_else(|| anyhow!("node identity is not ready"))?;
-    let keypair = secret.node_keypair();
-
+    let (node_did, keypair) = resolve_node_signing_identity(keys, data_root)?;
     let client = LinkClient::new(link_state.service_url.clone()).map_err(anyhow::Error::from)?;
+    let mut auth_state =
+        resolve_non_interactive_auth(&paths, &client, &link_state.service_url, &node_did)?;
 
     // Re-claim if the IP set has changed since the last claim.
     let current_ips = ip::discover_lan_ips().map_err(anyhow::Error::from)?;
     let current_ip_strings = ip::format_lan_ips(&current_ips);
     if current_ip_strings != link_state.last_lan_ips {
         let name = link_state.name.clone();
-        send_with_sequence(&mut link_state, &paths, "PUT /v1/names/:name", |sequence| {
-            let canonical =
-                payload::canonical_claim_payload(&name, &node_did, &current_ip_strings, sequence);
-            let signature = payload::sign_ed25519(&keypair, &canonical)?;
-            let body = NameClaimBody {
-                version: payload::VERSION,
-                action: "claim",
-                name: name.clone(),
-                subject: node_did.clone(),
-                lan_ips: current_ip_strings.clone(),
-                sequence,
-                signature,
-            };
-            client.put_name_claim(&body)
-        })?;
+        let prev_cid = auth_state.delegation_cid.clone();
+        let claim_res =
+            client.put_name_claim(&keypair, &mut auth_state, &name, &current_ip_strings);
+        sync_refreshed_auth(&paths, &prev_cid, &auth_state)?;
+        claim_res.map_err(|err| link_error_context(err, "PUT /v1/names/:name"))?;
         link_state.last_lan_ips = current_ip_strings;
         state::write_state(&paths, &link_state)?;
     }
 
+    let name = link_state.name.clone();
     let issuance = request_cert(
         &client,
         &keypair,
-        &link_state.name.clone(),
-        &node_did,
+        &mut auth_state,
+        &name,
         &mut link_state,
         &paths,
     )?;
-    build_status(&paths, &link_state, Some(&issuance))
-}
-
-/// How far to jump the local sequence counter when recovering from a
-/// stale-sequence 409. The link service does not expose its stored sequence
-/// via `GET /v1/names/:name` (see `tinycloud-link/src/server.ts`), so an
-/// exact resync isn't possible — jumping forward and retrying once is the
-/// documented recovery path (docs/specs/node-control-plane-v1.md §3.9).
-const SEQUENCE_RESYNC_JUMP: u64 = 100;
-
-/// Run a signed action against the link service using `link_state`'s next
-/// sequence value.
-///
-/// The sequence consumed for this attempt is persisted to `state.json`
-/// *before* `send` runs (see the module doc for why). If the service comes
-/// back with a stale-sequence 409 anyway, the local counter has fallen
-/// behind the service's record (e.g. `state.json` was restored from a
-/// backup, or a previous attempt crashed after the service's write landed
-/// but before we could see the response) — jump the counter forward by
-/// [`SEQUENCE_RESYNC_JUMP`] and retry once. A second failure is surfaced to
-/// the caller.
-fn send_with_sequence<T>(
-    link_state: &mut LinkState,
-    paths: &LinkPaths,
-    ctx: &'static str,
-    mut send: impl FnMut(u64) -> Result<T, LinkError>,
-) -> Result<(u64, T)> {
-    let sequence = link_state.next_sequence();
-    link_state.sequence = sequence;
-    state::write_state(paths, link_state)?;
-
-    match send(sequence) {
-        Ok(value) => Ok((sequence, value)),
-        Err(LinkError::StaleSequence { .. }) => {
-            let resynced = link_state.sequence.saturating_add(SEQUENCE_RESYNC_JUMP);
-            link_state.sequence = resynced;
-            state::write_state(paths, link_state)?;
-            match send(resynced) {
-                Ok(value) => Ok((resynced, value)),
-                Err(err) => Err(link_error_context(err, ctx)),
-            }
-        }
-        Err(err) => Err(link_error_context(err, ctx)),
-    }
+    build_status(
+        &paths,
+        &link_state,
+        Some(&issuance),
+        Some(&auth_state),
+        Some(&node_did),
+    )
 }
 
 /// Request a fresh cert for `name` and persist the resulting key/cert/notAfter.
 fn request_cert(
     client: &LinkClient,
-    keypair: &tinycloud_core::keys::Keypair,
+    keypair: &Keypair,
+    auth_state: &mut LinkAuthState,
     name: &str,
-    node_did: &str,
     link_state: &mut LinkState,
     paths: &LinkPaths,
 ) -> Result<CertIssuanceResponse> {
     let bundle = csr::generate_csr(name).map_err(anyhow::Error::from)?;
-    let (_sequence, issuance) =
-        send_with_sequence(link_state, paths, "POST /v1/certs/:name", |sequence| {
-            let canonical =
-                payload::canonical_cert_request_payload(name, node_did, &bundle.csr_pem, sequence);
-            let signature = payload::sign_ed25519(keypair, &canonical)?;
-            let body = CertRequestBody {
-                version: payload::VERSION,
-                action: "cert",
-                name: name.to_string(),
-                subject: node_did.to_string(),
-                csr: bundle.csr_pem.clone(),
-                sequence,
-                signature,
-            };
-            client.post_cert_request(&body)
-        })?;
+    let prev_cid = auth_state.delegation_cid.clone();
+    let cert_res = client.post_cert_request(keypair, auth_state, name, &bundle.csr_pem);
+    sync_refreshed_auth(paths, &prev_cid, auth_state)?;
+    let issuance = cert_res.map_err(|err| link_error_context(err, "POST /v1/certs/:name"))?;
 
     state::write_tls_material(paths, &bundle.private_key_pem, &issuance.cert_chain_pem)?;
     link_state.cert_not_after = Some(issuance.not_after.clone());
@@ -362,10 +803,27 @@ fn request_cert(
     Ok(issuance)
 }
 
+fn auth_report(auth_state: &LinkAuthState) -> LinkAuthReport {
+    LinkAuthReport {
+        authorized: true,
+        service_url: auth_state.service_url.clone(),
+        node_code: auth::node_code(&auth_state.node_did),
+        node_did: auth_state.node_did.clone(),
+        delegation_cid: auth_state.delegation_cid.clone(),
+        owner_did: auth_state.root_did.clone(),
+        issued_at: auth_state.issued_at.clone(),
+        expires_at: auth_state.expires_at.clone(),
+        tos_version: auth_state.tos_version.clone(),
+        delegation_status: auth::delegation_status(Some(auth_state)),
+    }
+}
+
 fn build_status(
     _paths: &LinkPaths,
     link_state: &LinkState,
     issuance: Option<&CertIssuanceResponse>,
+    auth_state: Option<&LinkAuthState>,
+    node_did: Option<&str>,
 ) -> Result<LinkStatusReport> {
     let bind_port = link_state
         .bind
@@ -376,6 +834,10 @@ fn build_status(
     let cert_not_after = issuance
         .map(|iss| iss.not_after.clone())
         .or_else(|| link_state.cert_not_after.clone());
+    let delegation_status = auth::delegation_status(auth_state);
+    let node_code = auth_state
+        .map(|a| auth::node_code(&a.node_did))
+        .or_else(|| node_did.map(auth::node_code));
 
     Ok(LinkStatusReport {
         enabled: true,
@@ -384,10 +846,14 @@ fn build_status(
         cert_not_after,
         service_url: Some(link_state.service_url.clone()),
         bind: link_state.bind.clone(),
-        sequence: Some(link_state.sequence),
         // The CLI can't observe the running serve process; report Stopped and
         // let `service status --json` fill in Running from within `serve`.
         link_listener: LinkListenerState::Stopped,
+        delegation_cid: auth_state.map(|a| a.delegation_cid.clone()),
+        owner_did: auth_state.map(|a| a.root_did.clone()),
+        delegation_expires_at: auth_state.map(|a| a.expires_at.clone()),
+        delegation_status,
+        node_code,
     })
 }
 

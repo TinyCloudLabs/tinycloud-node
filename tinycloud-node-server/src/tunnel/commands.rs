@@ -1,21 +1,25 @@
 //! High-level actions invoked by the CLI: `tunnel enable`, `tunnel disable`,
 //! `tunnel status`.
 //!
-//! Unlike `link enable`, these do not themselves make a network call: the
-//! actual WebSocket connect + auth handshake happens inside `serve`'s tunnel
-//! task (see `runtime::spawn_tunnel_task`), the same way `link enable`
-//! provisions state that the LAN TLS listener picks up on next `serve`
-//! (re)start. `enable`/`disable` here only read/write the shared
-//! `dataPath/link/state.json` under its existing advisory lock — see
-//! `link::state`'s module doc for why the tunnel flag lives on that same
-//! file rather than a separate one.
+//! `enable` ensures an active OpenKey delegation (checking `auth.json` and
+//! `GET /api/v1/nodes/{did}/delegation`, or running the browser approval flow)
+//! and persists `tunnelEnabled` on `dataPath/link/state.json` under its advisory
+//! lock. The actual WebSocket connect + compact UCAN auth handshake happens
+//! inside `serve`'s tunnel task (`runtime::spawn_tunnel_task`), the same way
+//! `link enable` provisions state that the LAN TLS listener picks up on next
+//! `serve` (re)start.
 use anyhow::{anyhow, Result};
 use serde::Serialize;
 use std::path::Path;
+use std::time::Duration;
 
-use crate::link::state::{self, LinkPaths, StateLock, TunnelRuntimeState};
+use crate::link::{
+    commands::{ensure_valid_auth, DEFAULT_WAIT_TIMEOUT_SECS},
+    state::{self, LinkPaths, StateLock, TunnelRuntimeState},
+};
+use crate::node_control::key_provider::{self, IdentityPurpose};
 
-/// Sentinel error message `bump_sequence_for_tunnel` returns when the tunnel
+/// Sentinel error message `read_enabled_tunnel_config` returns when the tunnel
 /// flag has been turned off (e.g. a concurrent `tunnel disable`). The
 /// connection loop (`tunnel::connection::run`) matches on this exact string
 /// to distinguish "stop reconnecting, this is permanent until re-enabled"
@@ -42,6 +46,12 @@ pub struct TunnelEnableArgs {
     /// Override for the tunnel relay base URL (defaults to the link
     /// service's own `serviceUrl`).
     pub service_url: Option<String>,
+    /// Optional requested delegation lifetime in days (1-365) when browser
+    /// authorization is needed.
+    pub days: Option<u16>,
+    /// Do not block polling if authorization is required; return
+    /// `DelegationRequired` with the start URL instead.
+    pub no_wait: bool,
 }
 
 /// The public HTTPS URL a tunnel-enabled node is reachable at, once
@@ -50,14 +60,51 @@ pub fn remote_url(name: &str) -> String {
     format!("https://{name}.{}", super::REMOTE_DOMAIN_SUFFIX)
 }
 
-pub fn enable(data_root: &Path, args: TunnelEnableArgs) -> Result<TunnelStatusReport> {
+pub fn enable(
+    data_root: &Path,
+    keys: Option<&crate::config::KeysConfig>,
+    args: TunnelEnableArgs,
+) -> Result<TunnelStatusReport> {
     let paths = LinkPaths::from_data_root(data_root);
-    let _lock = StateLock::acquire(&paths)?;
+    let existing_state = state::read_state(&paths)?.ok_or_else(|| {
+        anyhow!(
+            "link is not enabled — run `tinycloud-node node link enable <name>` first; \
+             the tunnel reuses that claimed name"
+        )
+    })?;
 
+    let identity_state =
+        key_provider::resolve_identity_state(keys, data_root, IdentityPurpose::Backup)?;
+    let secret = identity_state
+        .secret
+        .ok_or_else(|| anyhow!("node identity is not ready"))?;
+    let node_did = identity_state
+        .node_did
+        .ok_or_else(|| anyhow!("node identity is not ready"))?;
+    let keypair = secret.node_keypair();
+
+    let effective_service_url = args
+        .service_url
+        .clone()
+        .unwrap_or_else(|| existing_state.service_url.clone());
+    ensure_valid_auth(
+        &paths,
+        None,
+        &keypair,
+        &node_did,
+        &effective_service_url,
+        Some(&existing_state.name),
+        args.days,
+        false,
+        args.no_wait,
+        Duration::from_secs(DEFAULT_WAIT_TIMEOUT_SECS),
+    )?;
+
+    let _lock = StateLock::acquire(&paths)?;
     let mut link_state = state::read_state(&paths)?.ok_or_else(|| {
         anyhow!(
             "link is not enabled — run `tinycloud-node node link enable <name>` first; \
-             the tunnel reuses that claimed name and its sequence counter"
+             the tunnel reuses that claimed name"
         )
     })?;
 
@@ -80,13 +127,9 @@ pub fn disable(data_root: &Path) -> Result<TunnelStatusReport> {
     state::write_state(&paths, &link_state)?;
     // Clear the runtime marker so a stale `connected: true` doesn't linger.
     // If a tunnel task is running inside `serve`, it only notices the flag
-    // flipping off on its *next* connection attempt (`bump_sequence_for_tunnel`
-    // returns the `TUNNEL_DISABLED_ERROR` sentinel), at which point it stops
-    // reconnecting and clears this same marker itself — see
-    // `tunnel::connection::run`. A socket already live at the moment of this
-    // call keeps serving until its next reconnect or a `serve` restart; this
-    // call's removal here covers the window before that loop notices, and
-    // the case where no `serve` process is running at all.
+    // flipping off on its next connection attempt (`read_enabled_tunnel_config`
+    // returns `TUNNEL_DISABLED_ERROR`), at which point it stops reconnecting
+    // and clears this same marker itself — see `tunnel::connection::run`.
     state::remove_tunnel_runtime_state(&paths)?;
 
     Ok(disabled_report())
@@ -130,17 +173,14 @@ fn build_status(
 }
 
 /// Convenience for `serve`: load link state and, if the tunnel is enabled,
-/// return it — otherwise `None` (mirrors `link::commands::load_state` but
-/// additionally gates on the tunnel flag so `runtime.rs` doesn't need to
-/// duplicate that check).
+/// return it — otherwise `None`.
 pub fn load_enabled_state(data_root: &Path) -> Result<Option<crate::link::state::LinkState>> {
     let paths = LinkPaths::from_data_root(data_root);
     Ok(state::read_state(&paths)?.filter(|s| s.tunnel_enabled))
 }
 
 /// Record the tunnel connection's live state to disk so `service status
-/// --json` / `tunnel status --json` (run from a separate CLI invocation)
-/// can observe it. Called from the tunnel task in `runtime.rs`.
+/// --json` / `tunnel status --json` can observe it.
 pub fn record_runtime_state(data_root: &Path, state: &TunnelRuntimeState) -> Result<()> {
     let paths = LinkPaths::from_data_root(data_root);
     state::write_tunnel_runtime_state(&paths, state)
@@ -154,46 +194,35 @@ pub fn clear_runtime_state(data_root: &Path) -> Result<()> {
     state::remove_tunnel_runtime_state(&paths)
 }
 
-/// Bump-before-connect: consume the name's next shared sequence value
-/// (plus `extra_jump`, used only when resyncing after a stale-sequence
-/// close) and persist it to `state.json` *before* the caller dials the
-/// relay — mirrors `link::commands::send_with_sequence`. Returns the
-/// claimed `name`, the effective tunnel service URL, and the sequence to
-/// sign the auth frame with.
-///
-/// Fails if link is not enabled at all, or if the tunnel flag has been
-/// turned off since `serve` started (e.g. a concurrent `tunnel disable`) —
-/// the caller (the connection loop) treats this as fatal for this attempt,
-/// not one more thing to retry past.
-pub fn bump_sequence_for_tunnel(
-    data_root: &Path,
-    extra_jump: u64,
-) -> Result<(String, String, u64)> {
+/// Load the enabled tunnel's `(name, effective_tunnel_service_url)` before a
+/// connection attempt, failing with [`TUNNEL_DISABLED_ERROR`] if `tunnel
+/// disable` turned the flag off.
+pub fn read_enabled_tunnel_config(data_root: &Path) -> Result<(String, String)> {
     let paths = LinkPaths::from_data_root(data_root);
     let _lock = StateLock::acquire(&paths)?;
 
-    let mut link_state =
+    let link_state =
         state::read_state(&paths)?.ok_or_else(|| anyhow!("tunnel: link state.json is missing"))?;
     if !link_state.tunnel_enabled {
         return Err(anyhow!(TUNNEL_DISABLED_ERROR));
     }
 
-    let sequence = link_state.next_sequence().saturating_add(extra_jump);
-    link_state.sequence = sequence;
-    state::write_state(&paths, &link_state)?;
-
     Ok((
         link_state.name.clone(),
         link_state.effective_tunnel_service_url(),
-        sequence,
     ))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::link::state::LinkState;
+    use crate::config::Keys;
+    use crate::link::{
+        state::{LinkAuthState, LinkState, AUTH_STATE_VERSION},
+        LinkError,
+    };
     use tempfile::tempdir;
+    use tinycloud_core::keys::StaticSecret;
 
     fn seed_link_state(data_root: &Path, name: &str) {
         let paths = LinkPaths::from_data_root(data_root);
@@ -205,19 +234,62 @@ mod tests {
         state::write_state(&paths, &link_state).unwrap();
     }
 
+    fn seed_auth_state(data_root: &Path, service_url: &str, node_did: &str) {
+        let paths = LinkPaths::from_data_root(data_root);
+        let auth = LinkAuthState {
+            version: AUTH_STATE_VERSION,
+            service_url: service_url.to_string(),
+            delegation_cid: "bagaaiera_test_cid".to_string(),
+            root_did: "did:pkh:eip155:1:0x1111111111111111111111111111111111111111".to_string(),
+            node_did: node_did.to_string(),
+            issued_at: "2026-01-01T00:00:00Z".to_string(),
+            expires_at: "2099-01-01T00:00:00Z".to_string(),
+            tos_version: "2026-11-01".to_string(),
+        };
+        state::write_auth_state(&paths, &auth).unwrap();
+    }
+
+    fn test_node_did(seed: u8) -> String {
+        let encoded = base64::encode_config([seed; 32], base64::URL_SAFE_NO_PAD);
+        std::env::set_var("TINYCLOUD_KEYS_SECRET", encoded);
+        StaticSecret::new(vec![seed; 32]).unwrap().node_did()
+    }
+
     #[::core::prelude::v1::test]
     fn enable_fails_without_an_existing_link_claim() {
+        let _lock = crate::test_support::env_lock();
+        let _guard = crate::test_support::EnvGuard::set(
+            "TINYCLOUD_KEYS_SECRET",
+            base64::encode_config([7u8; 32], base64::URL_SAFE_NO_PAD),
+        );
         let tmp = tempdir().unwrap();
-        let err = enable(tmp.path(), TunnelEnableArgs::default()).unwrap_err();
+        let err = enable(
+            tmp.path(),
+            Some(&Keys::Auto.into()),
+            TunnelEnableArgs::default(),
+        )
+        .unwrap_err();
         assert!(err.to_string().contains("link is not enabled"));
     }
 
     #[::core::prelude::v1::test]
-    fn enable_persists_flag_on_the_shared_link_state_file() {
+    fn enable_persists_flag_when_valid_auth_json_exists() {
+        let _lock = crate::test_support::env_lock();
+        let _guard = crate::test_support::EnvGuard::set(
+            "TINYCLOUD_KEYS_SECRET",
+            base64::encode_config([8u8; 32], base64::URL_SAFE_NO_PAD),
+        );
+        let node_did = test_node_did(8);
         let tmp = tempdir().unwrap();
         seed_link_state(tmp.path(), "office");
+        seed_auth_state(tmp.path(), "https://api.tinycloud.link", &node_did);
 
-        let report = enable(tmp.path(), TunnelEnableArgs::default()).unwrap();
+        let report = enable(
+            tmp.path(),
+            Some(&Keys::Auto.into()),
+            TunnelEnableArgs::default(),
+        )
+        .unwrap();
         assert!(report.tunnel_enabled);
         assert!(!report.connected);
         assert_eq!(
@@ -228,20 +300,28 @@ mod tests {
         let paths = LinkPaths::from_data_root(tmp.path());
         let reloaded = state::read_state(&paths).unwrap().unwrap();
         assert!(reloaded.tunnel_enabled);
-        // The link name/sequence file must be untouched otherwise — no
-        // separate sequence bump for `tunnel enable` itself.
-        assert_eq!(reloaded.sequence, 0);
         assert_eq!(reloaded.name, "office");
     }
 
     #[::core::prelude::v1::test]
     fn enable_respects_service_url_override() {
+        let _lock = crate::test_support::env_lock();
+        let _guard = crate::test_support::EnvGuard::set(
+            "TINYCLOUD_KEYS_SECRET",
+            base64::encode_config([9u8; 32], base64::URL_SAFE_NO_PAD),
+        );
+        let node_did = test_node_did(9);
         let tmp = tempdir().unwrap();
         seed_link_state(tmp.path(), "office");
+        seed_auth_state(tmp.path(), "https://staging.tinycloud.link", &node_did);
+
         let report = enable(
             tmp.path(),
+            Some(&Keys::Auto.into()),
             TunnelEnableArgs {
                 service_url: Some("https://staging.tinycloud.link".to_string()),
+                days: None,
+                no_wait: false,
             },
         )
         .unwrap();
@@ -252,10 +332,75 @@ mod tests {
     }
 
     #[::core::prelude::v1::test]
-    fn disable_clears_flag_and_runtime_marker() {
+    fn enable_no_wait_returns_delegation_required_when_pending() {
+        let _lock = crate::test_support::env_lock();
+        let _guard = crate::test_support::EnvGuard::set(
+            "TINYCLOUD_KEYS_SECRET",
+            base64::encode_config([10u8; 32], base64::URL_SAFE_NO_PAD),
+        );
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_thread = std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            if let Ok((mut sock, _)) = listener.accept() {
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf);
+                let body = r#"{"error":"delegation_pending"}"#;
+                let resp = format!(
+                    "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes());
+            }
+        });
+
         let tmp = tempdir().unwrap();
         seed_link_state(tmp.path(), "office");
-        enable(tmp.path(), TunnelEnableArgs::default()).unwrap();
+        let err = enable(
+            tmp.path(),
+            Some(&Keys::Auto.into()),
+            TunnelEnableArgs {
+                service_url: Some(format!("http://{addr}")),
+                days: Some(30),
+                no_wait: true,
+            },
+        )
+        .unwrap_err();
+        let _ = server_thread.join();
+
+        let link_err = err
+            .downcast_ref::<LinkError>()
+            .expect("error should be LinkError::DelegationRequired");
+        match link_err {
+            LinkError::DelegationRequired {
+                start_url: Some(url),
+                ..
+            } => {
+                assert!(url.contains("name=office"));
+                assert!(url.contains("days=30"));
+            }
+            other => panic!("expected DelegationRequired with start_url, got {other:?}"),
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn disable_clears_flag_and_runtime_marker() {
+        let _lock = crate::test_support::env_lock();
+        let _guard = crate::test_support::EnvGuard::set(
+            "TINYCLOUD_KEYS_SECRET",
+            base64::encode_config([11u8; 32], base64::URL_SAFE_NO_PAD),
+        );
+        let node_did = test_node_did(11);
+        let tmp = tempdir().unwrap();
+        seed_link_state(tmp.path(), "office");
+        seed_auth_state(tmp.path(), "https://api.tinycloud.link", &node_did);
+        enable(
+            tmp.path(),
+            Some(&Keys::Auto.into()),
+            TunnelEnableArgs::default(),
+        )
+        .unwrap();
 
         let paths = LinkPaths::from_data_root(tmp.path());
         state::write_tunnel_runtime_state(
@@ -272,8 +417,7 @@ mod tests {
         assert!(!report.connected);
         assert!(state::read_tunnel_runtime_state(&paths).unwrap().is_none());
 
-        // The link claim itself (name/sequence) must survive `tunnel
-        // disable` — only `link disable` removes it.
+        // The link claim itself must survive `tunnel disable` — only `link disable` removes it.
         let reloaded = state::read_state(&paths).unwrap().unwrap();
         assert_eq!(reloaded.name, "office");
         assert!(!reloaded.tunnel_enabled);
@@ -296,16 +440,28 @@ mod tests {
 
     #[::core::prelude::v1::test]
     fn status_surfaces_runtime_connection_state() {
+        let _lock = crate::test_support::env_lock();
+        let _guard = crate::test_support::EnvGuard::set(
+            "TINYCLOUD_KEYS_SECRET",
+            base64::encode_config([12u8; 32], base64::URL_SAFE_NO_PAD),
+        );
+        let node_did = test_node_did(12);
         let tmp = tempdir().unwrap();
         seed_link_state(tmp.path(), "office");
-        enable(tmp.path(), TunnelEnableArgs::default()).unwrap();
+        seed_auth_state(tmp.path(), "https://api.tinycloud.link", &node_did);
+        enable(
+            tmp.path(),
+            Some(&Keys::Auto.into()),
+            TunnelEnableArgs::default(),
+        )
+        .unwrap();
 
         let paths = LinkPaths::from_data_root(tmp.path());
         state::write_tunnel_runtime_state(
             &paths,
             &TunnelRuntimeState {
                 connected: false,
-                last_error: Some("stale sequence".to_string()),
+                last_error: Some("delegation expired".to_string()),
             },
         )
         .unwrap();
@@ -313,56 +469,53 @@ mod tests {
         let report = status(tmp.path()).unwrap();
         assert!(report.tunnel_enabled);
         assert!(!report.connected);
-        assert_eq!(report.last_error.as_deref(), Some("stale sequence"));
+        assert_eq!(report.last_error.as_deref(), Some("delegation expired"));
     }
 
     #[::core::prelude::v1::test]
-    fn bump_sequence_for_tunnel_requires_tunnel_enabled() {
+    fn read_enabled_tunnel_config_requires_tunnel_enabled() {
+        let _lock = crate::test_support::env_lock();
+        let _guard = crate::test_support::EnvGuard::set(
+            "TINYCLOUD_KEYS_SECRET",
+            base64::encode_config([13u8; 32], base64::URL_SAFE_NO_PAD),
+        );
+        let node_did = test_node_did(13);
         let tmp = tempdir().unwrap();
         seed_link_state(tmp.path(), "office");
-        // Not yet enabled.
-        assert!(bump_sequence_for_tunnel(tmp.path(), 0).is_err());
-    }
+        assert!(read_enabled_tunnel_config(tmp.path()).is_err());
 
-    #[::core::prelude::v1::test]
-    fn bump_sequence_for_tunnel_persists_before_returning() {
-        let tmp = tempdir().unwrap();
-        seed_link_state(tmp.path(), "office");
-        enable(tmp.path(), TunnelEnableArgs::default()).unwrap();
+        seed_auth_state(tmp.path(), "https://api.tinycloud.link", &node_did);
+        enable(
+            tmp.path(),
+            Some(&Keys::Auto.into()),
+            TunnelEnableArgs::default(),
+        )
+        .unwrap();
 
-        let (name, service_url, sequence) = bump_sequence_for_tunnel(tmp.path(), 0).unwrap();
+        let (name, service_url) = read_enabled_tunnel_config(tmp.path()).unwrap();
         assert_eq!(name, "office");
         assert_eq!(service_url, "https://api.tinycloud.link");
-        assert_eq!(sequence, 1);
-
-        let paths = LinkPaths::from_data_root(tmp.path());
-        let reloaded = state::read_state(&paths).unwrap().unwrap();
-        assert_eq!(
-            reloaded.sequence, 1,
-            "sequence must be persisted before the network round-trip"
-        );
-
-        let (_, _, next) = bump_sequence_for_tunnel(tmp.path(), 0).unwrap();
-        assert_eq!(next, 2);
-    }
-
-    #[::core::prelude::v1::test]
-    fn bump_sequence_for_tunnel_applies_resync_jump() {
-        let tmp = tempdir().unwrap();
-        seed_link_state(tmp.path(), "office");
-        enable(tmp.path(), TunnelEnableArgs::default()).unwrap();
-
-        let (_, _, sequence) = bump_sequence_for_tunnel(tmp.path(), 100).unwrap();
-        assert_eq!(sequence, 101);
     }
 
     #[::core::prelude::v1::test]
     fn load_enabled_state_is_none_when_tunnel_disabled() {
+        let _lock = crate::test_support::env_lock();
+        let _guard = crate::test_support::EnvGuard::set(
+            "TINYCLOUD_KEYS_SECRET",
+            base64::encode_config([14u8; 32], base64::URL_SAFE_NO_PAD),
+        );
+        let node_did = test_node_did(14);
         let tmp = tempdir().unwrap();
         seed_link_state(tmp.path(), "office");
         assert!(load_enabled_state(tmp.path()).unwrap().is_none());
 
-        enable(tmp.path(), TunnelEnableArgs::default()).unwrap();
+        seed_auth_state(tmp.path(), "https://api.tinycloud.link", &node_did);
+        enable(
+            tmp.path(),
+            Some(&Keys::Auto.into()),
+            TunnelEnableArgs::default(),
+        )
+        .unwrap();
         assert!(load_enabled_state(tmp.path()).unwrap().is_some());
     }
 }

@@ -1,27 +1,27 @@
-// Integration tests for the `tunnel` module (TC-252): the outbound Rust
-// tunnel client against a mock relay (a small axum WebSocket server
-// standing in for tinycloud-link's `src/tunnel/upgrade.ts` +
-// `src/tunnel/protocol.ts`) and a mock loopback upstream server (standing in
-// for the node's own public API that a real relay request would be
-// forwarded to).
+// Integration tests for the `tunnel` module: the outbound Rust tunnel client
+// against a mock relay (standing in for tinycloud-link's OpenKey + compact
+// UCAN auth and WebSocket relay) and a mock loopback upstream server (standing
+// in for the node's own public API).
 //
 //   1. Full framing roundtrip: a >256KB request body is chunked across
 //      multiple `requestBody` frames, forwarded to the loopback upstream,
 //      and a >256KB response is chunked back across `responseBody` frames.
 //   2. Duplicate non-cookie response headers survive the round trip as
 //      distinct ordered pairs while Cookie/Set-Cookie headers are stripped.
-//   3. A stale-sequence (4409) close on the first connection attempt is
-//      recovered by resyncing the local sequence forward and retrying,
-//      landing a second, higher-sequence auth attempt that succeeds.
+//   3. A 4403 close triggers delegation refresh from
+//      `GET /api/v1/nodes/{did}/delegation`, records a renewal hint in
+//      `TunnelRuntimeState.last_error`, and retries with the refreshed
+//      delegation and a fresh nonce.
 //   4. A superseded (4410) close stops the tunnel task outright — exactly
 //      one connection attempt is made, never a second.
-//   5. The relay's ping is answered with a pong automatically (tungstenite's
-//      documented behavior, which the tinycloud-link README relies on).
+//   5. WebSocket Ping -> Pong and text `"pong"` heartbeat frames are handled
+//      without error.
 //
 // None of these tests touch the real tinycloud.link service or the network
 // — the mock relay and the mock upstream both run on 127.0.0.1 with
 // OS-assigned ports, mirroring `tests/link_service.rs`'s approach.
 use std::{
+    collections::HashSet,
     net::SocketAddr,
     sync::{
         atomic::{AtomicUsize, Ordering},
@@ -34,25 +34,36 @@ use axum::{
     body::Bytes,
     extract::{
         ws::{CloseFrame, Message as WsMessage, WebSocket, WebSocketUpgrade},
-        Path,
+        Path, State,
     },
-    http::{HeaderMap, StatusCode, Uri},
+    http::{header, HeaderMap, StatusCode, Uri},
     response::{AppendHeaders, IntoResponse},
-    routing::{any, get},
-    Router,
+    routing::{any, get, post},
+    Json, Router,
 };
+use ed25519_dalek::{Signature, VerifyingKey};
+use serde_json::{json, Value};
 use tempfile::tempdir;
 use tinycloud::{
     config::Keys,
-    link::state::{self as link_state, LinkPaths, LinkState},
+    link::{
+        auth::{
+            INVOCATION_AUDIENCE, INVOCATION_FACT_TYPE, NODE_PROOF_AUDIENCE, NODE_PROOF_DOMAIN,
+            NONCE_REQUEST_TYPE,
+        },
+        state::{self as link_state, LinkAuthState, LinkPaths, LinkState, AUTH_STATE_VERSION},
+    },
     tunnel::{
         commands::{disable as tunnel_disable, enable as tunnel_enable, TunnelEnableArgs},
         connection::{run as run_tunnel, TunnelContext},
-        protocol::{TunnelFrame, BODY_CHUNK_BYTES, CLOSE_STALE_SEQUENCE, CLOSE_SUPERSEDED},
+        protocol::{TunnelFrame, BODY_CHUNK_BYTES, CLOSE_NOT_OWNER, CLOSE_SUPERSEDED},
     },
 };
+use tinycloud_core::keys::StaticSecret;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{oneshot, watch};
+
+const EMPTY_BODY_SHA256: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 
 /// Serializes tests that mutate the process-wide `TINYCLOUD_KEYS_SECRET` env
 /// var — same rationale as `tests/link_service.rs`'s `env_lock`.
@@ -63,21 +74,53 @@ async fn env_lock() -> tokio::sync::MutexGuard<'static, ()> {
         .await
 }
 
-fn install_env_secret(seed: u8) {
+fn install_env_secret(seed: u8) -> String {
     let secret = [seed; 32];
     let encoded = base64::encode_config(secret, base64::URL_SAFE_NO_PAD);
     std::env::set_var("TINYCLOUD_KEYS_SECRET", &encoded);
+    StaticSecret::new(secret.to_vec()).unwrap().node_did()
 }
 
-/// Seeds a `link enable`d + `tunnel enable`d `state.json` directly on disk,
-/// bypassing the network calls `link::commands::enable` would make — these
-/// tests are about the tunnel connection, not the link claim flow (already
-/// covered by `tests/link_service.rs`).
-fn seed_enabled_tunnel_state(data_root: &std::path::Path, name: &str, relay_base_url: &str) {
+fn verifying_key_from_did_key(did: &str) -> VerifyingKey {
+    let multibase = did.strip_prefix("did:key:z").expect("did:key:z");
+    let bytes = bs58::decode(multibase)
+        .with_alphabet(bs58::Alphabet::BITCOIN)
+        .into_vec()
+        .expect("base58 decode");
+    assert_eq!(bytes.len(), 34);
+    assert_eq!(&bytes[..2], &[0xed, 0x01]);
+    let pk: [u8; 32] = bytes[2..].try_into().unwrap();
+    VerifyingKey::from_bytes(&pk).expect("valid Ed25519 key")
+}
+
+/// Seeds a `link enable`d + `auth.json` + `tunnel enable`d directory on disk,
+/// bypassing the network calls `link::commands::enable` would make.
+fn seed_enabled_tunnel_state(
+    data_root: &std::path::Path,
+    name: &str,
+    relay_base_url: &str,
+    node_did: &str,
+) {
     let paths = LinkPaths::from_data_root(data_root);
     let seeded = LinkState::new(name.to_string(), relay_base_url.to_string(), None);
     link_state::write_state(&paths, &seeded).unwrap();
-    tunnel_enable(data_root, TunnelEnableArgs::default()).unwrap();
+    let auth = LinkAuthState {
+        version: AUTH_STATE_VERSION,
+        service_url: relay_base_url.to_string(),
+        delegation_cid: "cid-initial".to_string(),
+        root_did: "did:pkh:eip155:1:0x1111111111111111111111111111111111111111".to_string(),
+        node_did: node_did.to_string(),
+        issued_at: "2026-12-01T00:00:00Z".to_string(),
+        expires_at: "2099-01-01T00:00:00Z".to_string(),
+        tos_version: "2026-11-01".to_string(),
+    };
+    link_state::write_auth_state(&paths, &auth).unwrap();
+    tunnel_enable(
+        data_root,
+        Some(&Keys::Auto.into()),
+        TunnelEnableArgs::default(),
+    )
+    .unwrap();
 }
 
 /// A minimal loopback "public API" upstream: echoes the request body back,
@@ -110,21 +153,108 @@ async fn spawn_upstream() -> SocketAddr {
     addr
 }
 
-/// Shared observations the mock relay records across connection attempts.
-#[derive(Default)]
+/// Shared observations and OpenKey nonce/delegation state on the mock relay.
 struct RelayObservations {
     attempts: usize,
-    sequences: Vec<u64>,
+    delegation_cids: Vec<String>,
+    nonces: Vec<String>,
     names: Vec<String>,
+    active_delegation_cid: String,
+    root_did: String,
+    nonce_counter: u64,
+    issued_nonces: HashSet<String>,
 }
 
-/// Reads the auth frame (recording it into `observations`) and returns the
-/// next queued [`AuthOutcome`] for this attempt (defaulting to `Ack` once
-/// the queue is exhausted).
+impl Default for RelayObservations {
+    fn default() -> Self {
+        Self {
+            attempts: 0,
+            delegation_cids: Vec::new(),
+            nonces: Vec::new(),
+            names: Vec::new(),
+            active_delegation_cid: "cid-initial".to_string(),
+            root_did: "did:pkh:eip155:1:0x1111111111111111111111111111111111111111".to_string(),
+            nonce_counter: 0,
+            issued_nonces: HashSet::new(),
+        }
+    }
+}
+
+async fn mock_get_delegation(
+    Path(did): Path<String>,
+    State(obs): State<Arc<Mutex<RelayObservations>>>,
+) -> impl IntoResponse {
+    let obs = obs.lock().unwrap();
+    (
+        StatusCode::OK,
+        Json(json!({
+            "cid": obs.active_delegation_cid,
+            "rootDid": obs.root_did,
+            "nodeDid": did,
+            "tosVersion": "2026-11-01",
+            "issuedAt": "2026-12-01T00:00:00Z",
+            "expiresAt": "2099-01-01T00:00:00Z",
+        })),
+    )
+}
+
+async fn mock_post_nonce(
+    State(obs): State<Arc<Mutex<RelayObservations>>>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    let bearer = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .expect("nonce request must carry Bearer token");
+    let parts: Vec<&str> = bearer.split('.').collect();
+    assert_eq!(parts.len(), 2, "node proof must have 2 segments");
+    let payload_bytes = base64::decode_config(parts[0], base64::URL_SAFE_NO_PAD).unwrap();
+    let payload: Value = serde_json::from_slice(&payload_bytes).unwrap();
+    assert_eq!(payload["typ"], NONCE_REQUEST_TYPE);
+    assert_eq!(payload["aud"], NODE_PROOF_AUDIENCE);
+    let iss = payload["iss"].as_str().unwrap();
+    let vk = verifying_key_from_did_key(iss);
+    let sig_bytes = base64::decode_config(parts[1], base64::URL_SAFE_NO_PAD).unwrap();
+    let sig = Signature::from_slice(&sig_bytes).unwrap();
+    let signing_input = format!("{NODE_PROOF_DOMAIN}{}", parts[0]);
+    vk.verify_strict(signing_input.as_bytes(), &sig)
+        .expect("nonce-request signature must verify");
+
+    let mut obs = obs.lock().unwrap();
+    obs.nonce_counter += 1;
+    let nonce = format!("tunnel-nonce-{}", obs.nonce_counter);
+    obs.issued_nonces.insert(nonce.clone());
+    (
+        StatusCode::OK,
+        Json(json!({
+            "nonce": nonce,
+            "expiresAt": "2099-01-01T00:00:00Z",
+            "audience": NODE_PROOF_AUDIENCE,
+        })),
+    )
+}
+
+fn build_mock_relay_router<H, T>(obs: Arc<Mutex<RelayObservations>>, ws_handler: H) -> Router
+where
+    H: axum::handler::Handler<T, ()> + Clone + Send + 'static,
+    T: 'static,
+{
+    Router::new()
+        .route(
+            "/api/v1/nodes/:did/delegation",
+            get(mock_get_delegation).with_state(obs.clone()),
+        )
+        .route("/api/v1/nonce", post(mock_post_nonce).with_state(obs))
+        .route("/v1/tunnel/:name", get(ws_handler))
+}
+
+/// Reads and verifies the compact UCAN auth frame (recording it into `observations`).
 async fn recv_auth_frame(
     socket: &mut WebSocket,
     observations: &Arc<Mutex<RelayObservations>>,
-) -> serde_json::Value {
+    expected_name: &str,
+) -> Value {
     let msg = socket
         .recv()
         .await
@@ -133,11 +263,49 @@ async fn recv_auth_frame(
     let WsMessage::Text(text) = msg else {
         panic!("expected a text auth frame, got {msg:?}");
     };
-    let auth: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let auth: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(auth["type"], "auth");
+    let token = auth["authorization"]
+        .as_str()
+        .expect("authorization must be a compact UCAN string");
+    let parts: Vec<&str> = token.split('.').collect();
+    assert_eq!(parts.len(), 3, "compact UCAN must have 3 segments");
+
+    let payload_bytes = base64::decode_config(parts[1], base64::URL_SAFE_NO_PAD).unwrap();
+    let payload: Value = serde_json::from_slice(&payload_bytes).unwrap();
+    assert_eq!(payload["aud"], INVOCATION_AUDIENCE);
+    assert_eq!(payload["fct"][0]["type"], INVOCATION_FACT_TYPE);
+    assert_eq!(payload["fct"][0]["method"], "CONNECT");
+    assert_eq!(
+        payload["fct"][0]["path"],
+        format!("/v1/tunnel/{expected_name}")
+    );
+    assert_eq!(payload["fct"][0]["bodySha256"], EMPTY_BODY_SHA256);
+
+    let iss = payload["iss"].as_str().unwrap();
+    let node_did = iss.split('#').next().unwrap();
+    let vk = verifying_key_from_did_key(node_did);
+    let sig_bytes = base64::decode_config(parts[2], base64::URL_SAFE_NO_PAD).unwrap();
+    let sig = Signature::from_slice(&sig_bytes).unwrap();
+    let signing_input = format!("{}.{}", parts[0], parts[1]);
+    vk.verify_strict(signing_input.as_bytes(), &sig)
+        .expect("tunnel UCAN signature must verify");
+
+    let nonce = payload["nnc"].as_str().unwrap().to_string();
+    let cid = payload["prf"][0].as_str().unwrap().to_string();
+
     let mut obs = observations.lock().unwrap();
+    assert!(
+        obs.issued_nonces.remove(&nonce),
+        "tunnel UCAN must use a freshly issued nonce"
+    );
+    let expected_res = format!("tinycloud:link:{}/names/{expected_name}", obs.root_did);
+    assert!(payload["att"][&expected_res]["tinycloud.link/tunnel"].is_array());
+
     obs.attempts += 1;
-    obs.sequences.push(auth["sequence"].as_u64().unwrap());
-    obs.names.push(auth["name"].as_str().unwrap().to_string());
+    obs.delegation_cids.push(cid);
+    obs.nonces.push(nonce);
+    obs.names.push(expected_name.to_string());
     auth
 }
 
@@ -185,7 +353,7 @@ async fn stop_and_join(shutdown_tx: watch::Sender<bool>, handle: tokio::task::Jo
 #[tokio::test]
 async fn framing_roundtrip_reassembles_chunked_request_and_response_bodies() {
     let _env_lock = env_lock().await;
-    install_env_secret(31);
+    let node_did = install_env_secret(31);
 
     let upstream_addr = spawn_upstream().await;
     let observations = Arc::new(Mutex::new(RelayObservations::default()));
@@ -193,12 +361,12 @@ async fn framing_roundtrip_reassembles_chunked_request_and_response_bodies() {
     let result_tx = Arc::new(Mutex::new(Some(result_tx)));
 
     let obs_for_ws = observations.clone();
-    let ws_handler = move |ws: WebSocketUpgrade, Path(_name): Path<String>| {
+    let ws_handler = move |ws: WebSocketUpgrade, Path(name): Path<String>| {
         let obs = obs_for_ws.clone();
         let result_tx = result_tx.clone();
         async move {
             ws.on_upgrade(move |mut socket| async move {
-                recv_auth_frame(&mut socket, &obs).await;
+                recv_auth_frame(&mut socket, &obs, &name).await;
                 send_ack(&mut socket).await;
 
                 // A body well over BODY_CHUNK_BYTES so the relay side (us,
@@ -276,7 +444,7 @@ async fn framing_roundtrip_reassembles_chunked_request_and_response_bodies() {
         }
     };
 
-    let app = Router::new().route("/v1/tunnel/:name", get(ws_handler));
+    let app = build_mock_relay_router(observations.clone(), ws_handler);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let relay_addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
@@ -288,6 +456,7 @@ async fn framing_roundtrip_reassembles_chunked_request_and_response_bodies() {
         data_root.path(),
         "echonode",
         &format!("http://{relay_addr}"),
+        &node_did,
     );
 
     let (shutdown_tx, handle) = spawn_tunnel_client(data_root.path(), upstream_addr).await;
@@ -314,7 +483,7 @@ async fn framing_roundtrip_reassembles_chunked_request_and_response_bodies() {
 #[tokio::test]
 async fn duplicate_response_headers_survive_and_set_cookie_is_stripped() {
     let _env_lock = env_lock().await;
-    install_env_secret(32);
+    let node_did = install_env_secret(32);
 
     let upstream_addr = spawn_upstream().await;
     let (result_tx, result_rx) = oneshot::channel::<Vec<(String, String)>>();
@@ -322,12 +491,12 @@ async fn duplicate_response_headers_survive_and_set_cookie_is_stripped() {
     let observations = Arc::new(Mutex::new(RelayObservations::default()));
     let obs_for_ws = observations.clone();
 
-    let ws_handler = move |ws: WebSocketUpgrade, Path(_name): Path<String>| {
+    let ws_handler = move |ws: WebSocketUpgrade, Path(name): Path<String>| {
         let obs = obs_for_ws.clone();
         let result_tx = result_tx.clone();
         async move {
             ws.on_upgrade(move |mut socket| async move {
-                recv_auth_frame(&mut socket, &obs).await;
+                recv_auth_frame(&mut socket, &obs, &name).await;
                 send_ack(&mut socket).await;
 
                 let id = "req-1".to_string();
@@ -377,7 +546,7 @@ async fn duplicate_response_headers_survive_and_set_cookie_is_stripped() {
         }
     };
 
-    let app = Router::new().route("/v1/tunnel/:name", get(ws_handler));
+    let app = build_mock_relay_router(observations.clone(), ws_handler);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let relay_addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
@@ -389,6 +558,7 @@ async fn duplicate_response_headers_survive_and_set_cookie_is_stripped() {
         data_root.path(),
         "cookienode",
         &format!("http://{relay_addr}"),
+        &node_did,
     );
     let (shutdown_tx, handle) = spawn_tunnel_client(data_root.path(), upstream_addr).await;
 
@@ -418,53 +588,79 @@ async fn duplicate_response_headers_survive_and_set_cookie_is_stripped() {
 }
 
 #[tokio::test]
-async fn stale_sequence_close_resyncs_and_the_retry_succeeds() {
+async fn not_owner_4403_refreshes_delegation_records_hint_and_retries() {
     let _env_lock = env_lock().await;
-    install_env_secret(33);
+    let node_did = install_env_secret(33);
 
     let upstream_addr = spawn_upstream().await;
     let observations = Arc::new(Mutex::new(RelayObservations::default()));
     let (ack_tx, ack_rx) = oneshot::channel::<()>();
     let ack_tx = Arc::new(Mutex::new(Some(ack_tx)));
+    let (closed_tx, closed_rx) = oneshot::channel::<()>();
+    let closed_tx = Arc::new(Mutex::new(Some(closed_tx)));
+
+    let data_root = tempdir().unwrap();
+    let data_root_path = data_root.path().to_path_buf();
 
     let obs_for_ws = observations.clone();
-    let ws_handler = move |ws: WebSocketUpgrade, Path(_name): Path<String>| {
+    let ws_handler = move |ws: WebSocketUpgrade, Path(name): Path<String>| {
         let obs = obs_for_ws.clone();
         let ack_tx = ack_tx.clone();
+        let closed_tx = closed_tx.clone();
         async move {
             ws.on_upgrade(move |mut socket| async move {
-                recv_auth_frame(&mut socket, &obs).await;
+                recv_auth_frame(&mut socket, &obs, &name).await;
                 let attempt_number = obs.lock().unwrap().attempts;
                 if attempt_number == 1 {
-                    send_close(&mut socket, CLOSE_STALE_SEQUENCE).await;
+                    obs.lock().unwrap().active_delegation_cid = "cid-refreshed".to_string();
+                    send_close(&mut socket, CLOSE_NOT_OWNER).await;
+                    if let Some(tx) = closed_tx.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
                     return;
                 }
                 send_ack(&mut socket).await;
                 if let Some(tx) = ack_tx.lock().unwrap().take() {
                     let _ = tx.send(());
                 }
-                // Keep the socket open (but idle) until the test shuts the
-                // client down — dropping it here would itself look like a
-                // disconnect and muddy the assertion.
                 let _ = socket.recv().await;
             })
         }
     };
 
-    let app = Router::new().route("/v1/tunnel/:name", get(ws_handler));
+    let app = build_mock_relay_router(observations.clone(), ws_handler);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let relay_addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
         let _ = axum::serve(listener, app).await;
     });
 
-    let data_root = tempdir().unwrap();
     seed_enabled_tunnel_state(
-        data_root.path(),
-        "staletunnel",
+        &data_root_path,
+        "refreshnode",
         &format!("http://{relay_addr}"),
+        &node_did,
     );
-    let (shutdown_tx, handle) = spawn_tunnel_client(data_root.path(), upstream_addr).await;
+    let (shutdown_tx, handle) = spawn_tunnel_client(&data_root_path, upstream_addr).await;
+
+    tokio::time::timeout(Duration::from_secs(10), closed_rx)
+        .await
+        .expect("first connection did not close in time")
+        .unwrap();
+
+    // Give the client a moment to record last_error after 4403 before attempt 2 acks.
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    let paths = LinkPaths::from_data_root(&data_root_path);
+    let mid_state = link_state::read_tunnel_runtime_state(&paths)
+        .unwrap()
+        .expect("runtime marker should exist after 4403");
+    let err_msg = mid_state
+        .last_error
+        .expect("4403 must record a descriptive renewal hint");
+    assert!(
+        err_msg.contains("4403") && err_msg.contains("auth --renew"),
+        "expected 4403 renewal hint, got: {err_msg}"
+    );
 
     tokio::time::timeout(Duration::from_secs(10), ack_rx)
         .await
@@ -474,42 +670,121 @@ async fn stale_sequence_close_resyncs_and_the_retry_succeeds() {
     stop_and_join(shutdown_tx, handle).await;
 
     let obs = observations.lock().unwrap();
-    assert_eq!(obs.attempts, 2, "expected exactly one resync retry");
-    assert_eq!(obs.sequences.len(), 2);
-    assert!(
-        obs.sequences[1] > obs.sequences[0],
-        "resync retry must use a strictly higher sequence: {:?}",
-        obs.sequences
+    assert_eq!(obs.attempts, 2);
+    assert_eq!(
+        obs.delegation_cids,
+        vec!["cid-initial".to_string(), "cid-refreshed".to_string()]
     );
-    // bump_sequence_for_tunnel jumps by SEQUENCE_RESYNC_JUMP (100) on top of
-    // the next ordinary sequence value on a stale-sequence retry.
-    assert!(
-        obs.sequences[1] - obs.sequences[0] >= 100,
-        "resync jump must be at least SEQUENCE_RESYNC_JUMP: {:?}",
-        obs.sequences
+    assert_ne!(obs.nonces[0], obs.nonces[1]);
+    let saved_auth = link_state::read_auth_state(&paths).unwrap().unwrap();
+    assert_eq!(saved_auth.delegation_cid, "cid-refreshed");
+}
+
+#[tokio::test]
+async fn text_pong_frame_is_handled_without_error() {
+    let _env_lock = env_lock().await;
+    let node_did = install_env_secret(45);
+
+    let upstream_addr = spawn_upstream().await;
+    let observations = Arc::new(Mutex::new(RelayObservations::default()));
+    let (result_tx, result_rx) = oneshot::channel::<u16>();
+    let result_tx = Arc::new(Mutex::new(Some(result_tx)));
+    let obs_for_ws = observations.clone();
+
+    let ws_handler = move |ws: WebSocketUpgrade, Path(name): Path<String>| {
+        let obs = obs_for_ws.clone();
+        let result_tx = result_tx.clone();
+        async move {
+            ws.on_upgrade(move |mut socket| async move {
+                recv_auth_frame(&mut socket, &obs, &name).await;
+                send_ack(&mut socket).await;
+
+                // Simulate DO hibernation pong text frame before normal proxied traffic.
+                socket.send(WsMessage::Text("pong".into())).await.unwrap();
+                let id = "req-pong-1".to_string();
+                socket
+                    .send(WsMessage::Text(
+                        TunnelFrame::Request {
+                            id: id.clone(),
+                            method: "GET".to_string(),
+                            path: "/healthz".to_string(),
+                            headers: vec![],
+                        }
+                        .encode(),
+                    ))
+                    .await
+                    .unwrap();
+                socket
+                    .send(WsMessage::Text(
+                        TunnelFrame::RequestBody {
+                            id: id.clone(),
+                            chunk: String::new(),
+                            done: true,
+                        }
+                        .encode(),
+                    ))
+                    .await
+                    .unwrap();
+
+                let mut status = 0u16;
+                while let Some(Ok(WsMessage::Text(text))) = socket.recv().await {
+                    match TunnelFrame::parse(&text).unwrap() {
+                        TunnelFrame::Response { status: s, .. } => status = s,
+                        TunnelFrame::ResponseBody { done: true, .. } => break,
+                        _ => {}
+                    }
+                }
+                if let Some(tx) = result_tx.lock().unwrap().take() {
+                    let _ = tx.send(status);
+                }
+            })
+        }
+    };
+
+    let app = build_mock_relay_router(observations.clone(), ws_handler);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let relay_addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let data_root = tempdir().unwrap();
+    seed_enabled_tunnel_state(
+        data_root.path(),
+        "pongtextnode",
+        &format!("http://{relay_addr}"),
+        &node_did,
     );
+    let (shutdown_tx, handle) = spawn_tunnel_client(data_root.path(), upstream_addr).await;
+
+    let status = tokio::time::timeout(Duration::from_secs(10), result_rx)
+        .await
+        .expect("timed out waiting for healthz response after pong")
+        .unwrap();
+    assert_eq!(status, 200);
+    stop_and_join(shutdown_tx, handle).await;
 }
 
 #[tokio::test]
 async fn superseded_close_stops_the_task_without_reconnecting() {
     let _env_lock = env_lock().await;
-    install_env_secret(34);
+    let node_did = install_env_secret(34);
 
     let upstream_addr = spawn_upstream().await;
     let observations = Arc::new(Mutex::new(RelayObservations::default()));
     let obs_for_ws = observations.clone();
 
-    let ws_handler = move |ws: WebSocketUpgrade, Path(_name): Path<String>| {
+    let ws_handler = move |ws: WebSocketUpgrade, Path(name): Path<String>| {
         let obs = obs_for_ws.clone();
         async move {
             ws.on_upgrade(move |mut socket| async move {
-                recv_auth_frame(&mut socket, &obs).await;
+                recv_auth_frame(&mut socket, &obs, &name).await;
                 send_close(&mut socket, CLOSE_SUPERSEDED).await;
             })
         }
     };
 
-    let app = Router::new().route("/v1/tunnel/:name", get(ws_handler));
+    let app = build_mock_relay_router(observations.clone(), ws_handler);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let relay_addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
@@ -521,6 +796,7 @@ async fn superseded_close_stops_the_task_without_reconnecting() {
         data_root.path(),
         "supersedednode",
         &format!("http://{relay_addr}"),
+        &node_did,
     );
     let (_shutdown_tx, handle) = spawn_tunnel_client(data_root.path(), upstream_addr).await;
 
@@ -542,7 +818,7 @@ async fn superseded_close_stops_the_task_without_reconnecting() {
 #[tokio::test]
 async fn relay_ping_is_answered_with_a_pong_automatically() {
     let _env_lock = env_lock().await;
-    install_env_secret(35);
+    let node_did = install_env_secret(35);
 
     let upstream_addr = spawn_upstream().await;
     let observations = Arc::new(Mutex::new(RelayObservations::default()));
@@ -550,12 +826,12 @@ async fn relay_ping_is_answered_with_a_pong_automatically() {
     let pong_tx = Arc::new(Mutex::new(Some(pong_tx)));
     let obs_for_ws = observations.clone();
 
-    let ws_handler = move |ws: WebSocketUpgrade, Path(_name): Path<String>| {
+    let ws_handler = move |ws: WebSocketUpgrade, Path(name): Path<String>| {
         let obs = obs_for_ws.clone();
         let pong_tx = pong_tx.clone();
         async move {
             ws.on_upgrade(move |mut socket| async move {
-                recv_auth_frame(&mut socket, &obs).await;
+                recv_auth_frame(&mut socket, &obs, &name).await;
                 send_ack(&mut socket).await;
 
                 socket.send(WsMessage::Ping(vec![7, 8, 9])).await.unwrap();
@@ -567,7 +843,7 @@ async fn relay_ping_is_answered_with_a_pong_automatically() {
         }
     };
 
-    let app = Router::new().route("/v1/tunnel/:name", get(ws_handler));
+    let app = build_mock_relay_router(observations.clone(), ws_handler);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let relay_addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
@@ -579,6 +855,7 @@ async fn relay_ping_is_answered_with_a_pong_automatically() {
         data_root.path(),
         "pingnode",
         &format!("http://{relay_addr}"),
+        &node_did,
     );
     let (shutdown_tx, handle) = spawn_tunnel_client(data_root.path(), upstream_addr).await;
 
@@ -605,7 +882,7 @@ async fn relay_ping_is_answered_with_a_pong_automatically() {
 #[tokio::test]
 async fn malicious_request_paths_are_rejected_without_reaching_any_upstream() {
     let _env_lock = env_lock().await;
-    install_env_secret(36);
+    let node_did = install_env_secret(36);
 
     let request_count = Arc::new(AtomicUsize::new(0));
     let counter_for_upstream = request_count.clone();
@@ -627,12 +904,12 @@ async fn malicious_request_paths_are_rejected_without_reaching_any_upstream() {
     let result_tx = Arc::new(Mutex::new(Some(result_tx)));
 
     let obs_for_ws = observations.clone();
-    let ws_handler = move |ws: WebSocketUpgrade, Path(_name): Path<String>| {
+    let ws_handler = move |ws: WebSocketUpgrade, Path(name): Path<String>| {
         let obs = obs_for_ws.clone();
         let result_tx = result_tx.clone();
         async move {
             ws.on_upgrade(move |mut socket| async move {
-                recv_auth_frame(&mut socket, &obs).await;
+                recv_auth_frame(&mut socket, &obs, &name).await;
                 send_ack(&mut socket).await;
 
                 let malicious_paths = [("req-a", "@evil.com/x"), ("req-b", "http://evil.com/")];
@@ -678,7 +955,7 @@ async fn malicious_request_paths_are_rejected_without_reaching_any_upstream() {
         }
     };
 
-    let app = Router::new().route("/v1/tunnel/:name", get(ws_handler));
+    let app = build_mock_relay_router(observations.clone(), ws_handler);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let relay_addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
@@ -690,6 +967,7 @@ async fn malicious_request_paths_are_rejected_without_reaching_any_upstream() {
         data_root.path(),
         "ssrfnode",
         &format!("http://{relay_addr}"),
+        &node_did,
     );
     let (shutdown_tx, handle) = spawn_tunnel_client(data_root.path(), upstream_addr).await;
 
@@ -728,7 +1006,7 @@ async fn malicious_request_paths_are_rejected_without_reaching_any_upstream() {
 #[tokio::test]
 async fn backoff_resets_after_a_successful_ack_so_a_later_failure_is_not_escalated() {
     let _env_lock = env_lock().await;
-    install_env_secret(37);
+    let node_did = install_env_secret(37);
 
     let upstream_addr = spawn_upstream().await;
     let observations = Arc::new(Mutex::new(RelayObservations::default()));
@@ -737,12 +1015,12 @@ async fn backoff_resets_after_a_successful_ack_so_a_later_failure_is_not_escalat
 
     let obs_for_ws = observations.clone();
     let times_for_ws = attempt_times.clone();
-    let ws_handler = move |ws: WebSocketUpgrade, Path(_name): Path<String>| {
+    let ws_handler = move |ws: WebSocketUpgrade, Path(name): Path<String>| {
         let obs = obs_for_ws.clone();
         let times = times_for_ws.clone();
         async move {
             ws.on_upgrade(move |mut socket| async move {
-                recv_auth_frame(&mut socket, &obs).await;
+                recv_auth_frame(&mut socket, &obs, &name).await;
                 times.lock().unwrap().push(Instant::now());
                 let attempt_number = obs.lock().unwrap().attempts;
 
@@ -769,7 +1047,7 @@ async fn backoff_resets_after_a_successful_ack_so_a_later_failure_is_not_escalat
         }
     };
 
-    let app = Router::new().route("/v1/tunnel/:name", get(ws_handler));
+    let app = build_mock_relay_router(observations.clone(), ws_handler);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let relay_addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
@@ -781,6 +1059,7 @@ async fn backoff_resets_after_a_successful_ack_so_a_later_failure_is_not_escalat
         data_root.path(),
         "backoffnode",
         &format!("http://{relay_addr}"),
+        &node_did,
     );
     let (shutdown_tx, handle) = spawn_tunnel_client(data_root.path(), upstream_addr).await;
 
@@ -834,7 +1113,7 @@ async fn backoff_resets_after_a_successful_ack_so_a_later_failure_is_not_escalat
 #[tokio::test]
 async fn disable_during_retry_loop_stops_the_task_and_does_not_resurrect_the_marker() {
     let _env_lock = env_lock().await;
-    install_env_secret(38);
+    let node_did = install_env_secret(38);
 
     let upstream_addr = spawn_upstream().await;
     let observations = Arc::new(Mutex::new(RelayObservations::default()));
@@ -842,17 +1121,17 @@ async fn disable_during_retry_loop_stops_the_task_and_does_not_resurrect_the_mar
 
     // Always reject the auth attempt so the client stays in the retry loop
     // until we disable it out from under it.
-    let ws_handler = move |ws: WebSocketUpgrade, Path(_name): Path<String>| {
+    let ws_handler = move |ws: WebSocketUpgrade, Path(name): Path<String>| {
         let obs = obs_for_ws.clone();
         async move {
             ws.on_upgrade(move |mut socket| async move {
-                recv_auth_frame(&mut socket, &obs).await;
+                recv_auth_frame(&mut socket, &obs, &name).await;
                 send_close(&mut socket, 4400).await;
             })
         }
     };
 
-    let app = Router::new().route("/v1/tunnel/:name", get(ws_handler));
+    let app = build_mock_relay_router(observations.clone(), ws_handler);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let relay_addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
@@ -864,6 +1143,7 @@ async fn disable_during_retry_loop_stops_the_task_and_does_not_resurrect_the_mar
         data_root.path(),
         "disablenode",
         &format!("http://{relay_addr}"),
+        &node_did,
     );
 
     let (_shutdown_tx, handle) = spawn_tunnel_client(data_root.path(), upstream_addr).await;
@@ -920,7 +1200,7 @@ async fn disable_during_retry_loop_stops_the_task_and_does_not_resurrect_the_mar
 #[tokio::test]
 async fn hop_by_hop_and_framing_headers_are_stripped_in_both_directions() {
     let _env_lock = env_lock().await;
-    install_env_secret(39);
+    let node_did = install_env_secret(39);
 
     let received_headers: Arc<Mutex<Option<HeaderMap>>> = Arc::new(Mutex::new(None));
     let headers_for_upstream = received_headers.clone();
@@ -928,13 +1208,6 @@ async fn hop_by_hop_and_framing_headers_are_stripped_in_both_directions() {
         let store = headers_for_upstream.clone();
         async move {
             *store.lock().unwrap() = Some(headers);
-            // A single safe extra header ("connection") — deliberately not
-            // also setting `transfer-encoding`/`content-length` by hand
-            // here, since combining those with axum's own auto-computed
-            // framing produces an actually malformed HTTP/1.1 response and
-            // would test transport brokenness rather than header stripping.
-            // axum still auto-computes an accurate `Content-Length` for this
-            // body, which is exactly what we assert gets stripped below.
             (
                 StatusCode::OK,
                 [
@@ -958,12 +1231,12 @@ async fn hop_by_hop_and_framing_headers_are_stripped_in_both_directions() {
     let result_tx = Arc::new(Mutex::new(Some(result_tx)));
 
     let obs_for_ws = observations.clone();
-    let ws_handler = move |ws: WebSocketUpgrade, Path(_name): Path<String>| {
+    let ws_handler = move |ws: WebSocketUpgrade, Path(name): Path<String>| {
         let obs = obs_for_ws.clone();
         let result_tx = result_tx.clone();
         async move {
             ws.on_upgrade(move |mut socket| async move {
-                recv_auth_frame(&mut socket, &obs).await;
+                recv_auth_frame(&mut socket, &obs, &name).await;
                 send_ack(&mut socket).await;
 
                 socket
@@ -1019,7 +1292,7 @@ async fn hop_by_hop_and_framing_headers_are_stripped_in_both_directions() {
         }
     };
 
-    let app = Router::new().route("/v1/tunnel/:name", get(ws_handler));
+    let app = build_mock_relay_router(observations.clone(), ws_handler);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let relay_addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
@@ -1031,6 +1304,7 @@ async fn hop_by_hop_and_framing_headers_are_stripped_in_both_directions() {
         data_root.path(),
         "headernode",
         &format!("http://{relay_addr}"),
+        &node_did,
     );
     let (shutdown_tx, handle) = spawn_tunnel_client(data_root.path(), upstream_addr).await;
 
@@ -1093,23 +1367,23 @@ async fn hop_by_hop_and_framing_headers_are_stripped_in_both_directions() {
 #[tokio::test]
 async fn superseded_close_preserves_the_descriptive_last_error() {
     let _env_lock = env_lock().await;
-    install_env_secret(40);
+    let node_did = install_env_secret(40);
 
     let upstream_addr = spawn_upstream().await;
     let observations = Arc::new(Mutex::new(RelayObservations::default()));
     let obs_for_ws = observations.clone();
 
-    let ws_handler = move |ws: WebSocketUpgrade, Path(_name): Path<String>| {
+    let ws_handler = move |ws: WebSocketUpgrade, Path(name): Path<String>| {
         let obs = obs_for_ws.clone();
         async move {
             ws.on_upgrade(move |mut socket| async move {
-                recv_auth_frame(&mut socket, &obs).await;
+                recv_auth_frame(&mut socket, &obs, &name).await;
                 send_close(&mut socket, CLOSE_SUPERSEDED).await;
             })
         }
     };
 
-    let app = Router::new().route("/v1/tunnel/:name", get(ws_handler));
+    let app = build_mock_relay_router(observations.clone(), ws_handler);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let relay_addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
@@ -1121,6 +1395,7 @@ async fn superseded_close_preserves_the_descriptive_last_error() {
         data_root.path(),
         "supersedederrornode",
         &format!("http://{relay_addr}"),
+        &node_did,
     );
     let (_shutdown_tx, handle) = spawn_tunnel_client(data_root.path(), upstream_addr).await;
 
@@ -1151,7 +1426,7 @@ async fn superseded_close_preserves_the_descriptive_last_error() {
 #[tokio::test]
 async fn requests_beyond_the_pending_cap_get_an_immediate_error_frame() {
     let _env_lock = env_lock().await;
-    install_env_secret(41);
+    let node_did = install_env_secret(41);
     const CAP: usize = 2;
     let _cap_guard = EnvVarGuard::set("TINYCLOUD_TUNNEL_MAX_PENDING_REQUESTS", &CAP.to_string());
 
@@ -1161,12 +1436,12 @@ async fn requests_beyond_the_pending_cap_get_an_immediate_error_frame() {
     let result_tx = Arc::new(Mutex::new(Some(result_tx)));
 
     let obs_for_ws = observations.clone();
-    let ws_handler = move |ws: WebSocketUpgrade, Path(_name): Path<String>| {
+    let ws_handler = move |ws: WebSocketUpgrade, Path(name): Path<String>| {
         let obs = obs_for_ws.clone();
         let result_tx = result_tx.clone();
         async move {
             ws.on_upgrade(move |mut socket| async move {
-                recv_auth_frame(&mut socket, &obs).await;
+                recv_auth_frame(&mut socket, &obs, &name).await;
                 send_ack(&mut socket).await;
 
                 // Open CAP + 1 requests, never completing their bodies, so
@@ -1212,7 +1487,7 @@ async fn requests_beyond_the_pending_cap_get_an_immediate_error_frame() {
         }
     };
 
-    let app = Router::new().route("/v1/tunnel/:name", get(ws_handler));
+    let app = build_mock_relay_router(observations.clone(), ws_handler);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let relay_addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
@@ -1220,7 +1495,12 @@ async fn requests_beyond_the_pending_cap_get_an_immediate_error_frame() {
     });
 
     let data_root = tempdir().unwrap();
-    seed_enabled_tunnel_state(data_root.path(), "capnode", &format!("http://{relay_addr}"));
+    seed_enabled_tunnel_state(
+        data_root.path(),
+        "capnode",
+        &format!("http://{relay_addr}"),
+        &node_did,
+    );
     let (shutdown_tx, handle) = spawn_tunnel_client(data_root.path(), upstream_addr).await;
 
     let errors = tokio::time::timeout(Duration::from_secs(10), result_rx)
@@ -1270,17 +1550,21 @@ async fn proxy_local_requests(
     upstream_addr: SocketAddr,
     paths: Vec<&'static str>,
     deadline: Duration,
+    seed: u8,
 ) -> Vec<Vec<TunnelFrame>> {
+    let secret = [seed; 32];
+    let node_did = StaticSecret::new(secret.to_vec()).unwrap().node_did();
     let observations = Arc::new(Mutex::new(RelayObservations::default()));
     let (result_tx, result_rx) = oneshot::channel();
     let result_tx = Arc::new(tokio::sync::Mutex::new(Some(result_tx)));
-    let ws_handler = move |ws: WebSocketUpgrade, Path(_name): Path<String>| {
-        let obs = observations.clone();
+    let obs_for_ws = observations.clone();
+    let ws_handler = move |ws: WebSocketUpgrade, Path(name): Path<String>| {
+        let obs = obs_for_ws.clone();
         let result_tx = result_tx.clone();
         let paths = paths.clone();
         async move {
             ws.on_upgrade(move |mut socket| async move {
-                recv_auth_frame(&mut socket, &obs).await;
+                recv_auth_frame(&mut socket, &obs, &name).await;
                 send_ack(&mut socket).await;
                 let mut results = Vec::new();
                 for (index, path) in paths.into_iter().enumerate() {
@@ -1312,6 +1596,10 @@ async fn proxy_local_requests(
                         let WsMessage::Text(text) = message else {
                             continue;
                         };
+                        if text == "ping" {
+                            let _ = socket.send(WsMessage::Text("pong".into())).await;
+                            continue;
+                        }
                         let frame = TunnelFrame::parse(&text).expect("tunnel frame");
                         let done = matches!(
                             frame,
@@ -1332,7 +1620,7 @@ async fn proxy_local_requests(
             })
         }
     };
-    let app = Router::new().route("/v1/tunnel/:name", get(ws_handler));
+    let app = build_mock_relay_router(observations.clone(), ws_handler);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let relay_addr = listener.local_addr().unwrap();
     let relay = tokio::spawn(async move {
@@ -1343,6 +1631,7 @@ async fn proxy_local_requests(
         data_root.path(),
         "egressnode",
         &format!("http://{relay_addr}"),
+        &node_did,
     );
     let (shutdown_tx, handle) = spawn_tunnel_client(data_root.path(), upstream_addr).await;
     let result = tokio::time::timeout(deadline, result_rx).await;
@@ -1407,6 +1696,7 @@ async fn tc1132_redirect_is_returned_without_requesting_target() {
         upstream_addr,
         vec!["/public/redirect"],
         Duration::from_secs(5),
+        41,
     )
     .await;
     upstream.abort();
@@ -1427,7 +1717,7 @@ async fn tc1132_redirect_is_returned_without_requesting_target() {
     ));
 }
 
-async fn stalled_upstream_times_out_and_socket_survives(send_headers: bool) {
+async fn stalled_upstream_times_out_and_socket_survives(send_headers: bool, seed: u8) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let upstream_addr = listener.local_addr().unwrap();
     let server = tokio::spawn(async move {
@@ -1463,6 +1753,7 @@ async fn stalled_upstream_times_out_and_socket_survives(send_headers: bool) {
         upstream_addr,
         vec!["/public/stall", "/public/healthy"],
         Duration::from_secs(35),
+        seed,
     )
     .await;
     server.await.unwrap();
@@ -1502,7 +1793,7 @@ async fn tc1132_stalled_upstream_headers_time_out_without_closing_tunnel() {
         "TINYCLOUD_KEYS_SECRET",
         &base64::encode_config([42; 32], base64::URL_SAFE_NO_PAD),
     );
-    stalled_upstream_times_out_and_socket_survives(false).await;
+    stalled_upstream_times_out_and_socket_survives(false, 42).await;
 }
 
 #[tokio::test]
@@ -1512,7 +1803,7 @@ async fn tc1132_stalled_upstream_body_time_out_without_closing_tunnel() {
         "TINYCLOUD_KEYS_SECRET",
         &base64::encode_config([43; 32], base64::URL_SAFE_NO_PAD),
     );
-    stalled_upstream_times_out_and_socket_survives(true).await;
+    stalled_upstream_times_out_and_socket_survives(true, 43).await;
 }
 
 #[tokio::test]
@@ -1536,6 +1827,7 @@ async fn non_protocol_admin_paths_return_403_without_reaching_upstream() {
         upstream_addr,
         vec!["/admin/stats", "/metrics"],
         Duration::from_secs(5),
+        44,
     )
     .await;
     upstream.abort();
