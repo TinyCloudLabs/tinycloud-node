@@ -3041,3 +3041,70 @@ async fn prefix_grant_decrypts_deterministic_keys_below_it_but_not_a_sibling() -
     assert_eq!(status, Status::Forbidden, "{text}");
     Ok(())
 }
+
+#[tokio::test]
+async fn public_get_under_biometrics_is_one_uniform_not_found() -> Result<()> {
+    let (fixture, network) = setup().await?;
+    let (status, text) = create(&fixture, &network, "biometrics/voiceprint/v1", true).await?;
+    assert_eq!(status, Status::Ok, "{text}");
+    let (status, text) = create(&fixture, &network, "biometrics/voiceprint/blocked", true).await?;
+    assert_eq!(status, Status::Ok, "{text}");
+    let (status, text) =
+        key_action(&fixture, &network, "biometrics/voiceprint/blocked", "block").await?;
+    assert_eq!(status, Status::Ok, "{text}");
+    let (status, text) = create(&fixture, &network, "biometrics/voiceprint/gone", true).await?;
+    assert_eq!(status, Status::Ok, "{text}");
+    force_key_row(
+        &fixture,
+        &network,
+        "biometrics/voiceprint/gone",
+        "deleted",
+        None,
+    )
+    .await;
+    let other_owner = other_owner_network(&fixture).await?;
+    let absent = NetworkId::new(owner_did(&fixture), "absent")?.to_string();
+
+    let mut seen = Vec::new();
+    for (net, path) in [
+        (&network, "biometrics/voiceprint/v1"),
+        (&network, "biometrics/voiceprint/blocked"),
+        (&network, "biometrics/voiceprint/gone"),
+        (&network, "biometrics/missing"),
+        (&network, "biometrics/voiceprint/v1/deeper"),
+        (&other_owner, "biometrics/voiceprint/v1"),
+        (&other_owner, "biometrics/missing"),
+        (&absent, "biometrics/voiceprint/v1"),
+    ] {
+        seen.push(get_full(&fixture, &key_url(net, path)).await);
+        let (status, _, body) = seen.last().unwrap();
+        assert_eq!(*status, Status::NotFound, "{net} {path}: {body}");
+    }
+    assert!(
+        seen.windows(2).all(|pair| pair[0] == pair[1]),
+        "answers differ: {seen:?}"
+    );
+    assert!(seen[0].2.starts_with("key_not_found"), "{}", seen[0].2);
+    assert!(!seen[0].2.contains("biometrics") && !seen[0].2.contains(&network));
+
+    // Sibling path `biometricsx/v1` stays deterministic with a public key.
+    created_key(&fixture, &network, "biometricsx/v1").await;
+    let (status, text) = public_get(&fixture, &network, "biometricsx/v1").await;
+    assert_eq!(status, Status::Ok, "{text}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn deleted_biometrics_key_rejects_block_and_unblock() -> Result<()> {
+    let (fixture, network) = setup().await?;
+    let path = "biometrics/voiceprint/v1";
+    let (status, text) = create(&fixture, &network, path, true).await?;
+    assert_eq!(status, Status::Ok, "{text}");
+    force_key_row(&fixture, &network, path, "deleted", None).await;
+    for action in ["block", "unblock"] {
+        let (status, text) = key_action(&fixture, &network, path, action).await?;
+        assert_eq!(status, Status::Forbidden, "{action}: {text}");
+        assert!(text.starts_with("key_deleted"), "{action}: {text}");
+    }
+    Ok(())
+}

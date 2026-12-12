@@ -1142,3 +1142,42 @@ async fn did_key_http_routes_create_decrypt_delete_and_reinstall_biometrics_key(
     assert_eq!(status, Status::Ok, "v2 after reinstall: {text}");
     Ok(())
 }
+
+#[tokio::test]
+async fn biometrics_prefix_delete_is_rejected_and_v1_ciphertext_with_v2_version_fails() -> Result<()>
+{
+    let (fixture, network) = setup().await?;
+    let bio_path = "biometrics/voiceprint/v1";
+    let (status, text) = super::encryption_keys::create(&fixture, &network, bio_path, true).await?;
+    assert_eq!(status, Status::Ok, "{text}");
+    let bio_pub_v1 =
+        super::encryption_keys::described_public_key(&fixture, &network, bio_path).await;
+
+    // Prefix deletes under biometrics/ are refused with 400 key_path_invalid.
+    for prefix in ["biometrics/", "biometrics/voiceprint/"] {
+        let auth = delete_auth(&fixture, &network, prefix)?;
+        let (status, text) = delete_with(&fixture, &network, prefix, &auth).await;
+        assert_eq!(status, Status::BadRequest, "{prefix}: {text}");
+        assert!(text.starts_with("key_path_invalid"), "{prefix}: {text}");
+    }
+
+    // Owner delete + reinstall at keyVersion 2.
+    let auth = delete_auth(&fixture, &network, bio_path)?;
+    let (status, text) = delete_with(&fixture, &network, bio_path, &auth).await;
+    assert_eq!(status, Status::Ok, "{text}");
+    let (status, text) = super::encryption_keys::create(&fixture, &network, bio_path, true).await?;
+    assert_eq!(status, Status::Ok, "{text}");
+
+    // Old v1 ciphertext submitted with claimed keyVersion 2 fails unwrap.
+    let (status, text) = super::encryption_keys::invoke_named_at_version(
+        &fixture,
+        &network,
+        bio_path,
+        &DecryptCase::wrapped_to(&bio_pub_v1),
+        2,
+    )
+    .await;
+    assert_eq!(status, Status::Forbidden, "{text}");
+    assert!(text.starts_with("key_unwrap_failed"), "{text}");
+    Ok(())
+}
