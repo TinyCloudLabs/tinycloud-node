@@ -137,10 +137,10 @@ impl MigratorTrait for Migrator {
             // forward-only on PostgreSQL, which stay last.
             Box::new(m20261204_000000_encryption_network_kem::Migration),
             Box::new(m20261206_000000_kv_erasure_counts::Migration),
-            Box::new(m20261210_000000_sql_store_freeze::Migration),
             // Reversible: listed ahead of the forward-only migrations below.
             Box::new(m20261118_000000_at_rest_keys::Migration),
             Box::new(m20261118_010000_artifact_payload_encoding::Migration),
+            Box::new(m20261210_000000_sql_store_freeze::Migration),
             Box::new(m20261113_020000_artifact_chunk_wal::Migration),
             Box::new(m20261113_030000_artifact_part_lifecycle::Migration),
         ]

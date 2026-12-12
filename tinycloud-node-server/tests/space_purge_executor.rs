@@ -541,6 +541,7 @@ async fn postgres_space_purge_during_store_master_clears_db_objects_local_and_ga
         sql_objects: Some(SqlPurgeStore::FileSystem(&sql_store)),
         keys: &keys,
         encryption: None,
+        at_rest_keyring: None,
     };
     let mut complete = false;
     for _ in 0..8 {
