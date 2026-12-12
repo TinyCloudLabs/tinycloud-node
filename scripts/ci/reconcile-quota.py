@@ -13,6 +13,12 @@ from urllib.parse import quote, urlsplit
 CONFIG_PATH = Path("ops/quota-overrides.json")
 OWNER = "tinycloud:pkh:eip155:1:0xd559CCd9EB87c530A9a349262669386dE93cf412"
 LIMITS = {"applications": 5368709120, "secrets": 1073741824}
+# Billing mode: billing grants the owner one account-wide budget shared by every space it owns and
+# serves each space's storage_limit_bytes as account_limit_bytes - other_spaces_usage. The reviewed
+# contract is an account budget of at least ACCOUNT_FLOOR_BYTES and, per target space, at least
+# HEADROOM_BYTES of write headroom above that space's current usage.
+ACCOUNT_FLOOR_BYTES = 5368709120
+HEADROOM_BYTES = 268435456
 NODE_HOST = "node.tinycloud.xyz"
 # Per-space and billing bodies are a few hundred bytes. GET /admin/usage lists
 # every space on the node, unpaginated, at ~107 bytes a row (~1,034 spaces,
@@ -33,13 +39,19 @@ class QuotaError(Exception):
 
 
 def load_configuration(path):
-    """Require an explicit reviewed authority and the two canonical targets."""
+    """Require an explicit reviewed authority, the reviewed billing policy and the two canonical targets."""
     try:
         document = json.loads(path.read_text())
-        if not isinstance(document, dict) or set(document) != {"authority", "overrides"}:
+        if not isinstance(document, dict) or set(document) != {"authority", "billing", "overrides"}:
             raise ValueError
         authority = document["authority"]
         if authority not in ("node-override", "billing"):
+            raise ValueError
+        billing = document["billing"]
+        if (not isinstance(billing, dict) or set(billing) != {"account_floor_bytes", "headroom_bytes", "_comment"}
+            or type(billing["account_floor_bytes"]) is not int or billing["account_floor_bytes"] != ACCOUNT_FLOOR_BYTES
+            or type(billing["headroom_bytes"]) is not int or billing["headroom_bytes"] != HEADROOM_BYTES
+            or not isinstance(billing["_comment"], str) or not billing["_comment"]):
             raise ValueError
         rows = document["overrides"]
         expected = {f"{OWNER}:{name}": limit for name, limit in LIMITS.items()}
@@ -50,7 +62,7 @@ def load_configuration(path):
                 or type(row["limit_bytes"]) is not int or row["limit_bytes"] != expected[space]
                 or not isinstance(row["_comment"], str) or not row["_comment"]):
                 raise ValueError
-        return authority, expected
+        return authority, expected, {"account_floor_bytes": ACCOUNT_FLOOR_BYTES, "headroom_bytes": HEADROOM_BYTES}
     except (OSError, ValueError, TypeError):
         raise QuotaError("reviewed quota configuration is invalid") from None
 
@@ -147,7 +159,7 @@ def prove_inventory(overrides, node_secret):
 
 
 def billing_comp(space, billing_secret, origin):
-    """Read PR48's absolute per-space limit, not incremental account comp_bytes."""
+    """Read billing's account budget and per-space effective limit, not incremental comp_bytes."""
     result = request_json(origin[0], "GET", "/api/admin/storage-comp/" + quote(space, safe=""),
                           billing_secret, port=origin[1], allow_404=True)
     if result is None:
@@ -198,25 +210,34 @@ def note(line):
     DIAGNOSTICS.append(line)
 
 
-def describe_authority(overrides, usage, comps):
-    """TC-4519: per space, what billing answered against the reviewed floor and the node's usage,
-    on success and on failure. Short space names only; never a URL, header, secret or identity."""
-    for space, floor in overrides.items():
+def billing_verdict(comp, usage_bytes, billing_policy):
+    """The first unmet billing-mode invariant for one space, or None when all hold."""
+    if comp is None:
+        return "billing unavailable (404)"
+    if comp["active"] is not True:
+        return "billing INACTIVE"
+    if type(comp.get("account_limit_bytes")) is not int:
+        return "billing active, NO account_limit_bytes"
+    if comp["account_limit_bytes"] < billing_policy["account_floor_bytes"]:
+        return "billing account_limit_bytes BELOW account_floor"
+    if type(comp.get("storage_limit_bytes")) is not int:
+        return "billing active, NO storage_limit_bytes"
+    if comp["storage_limit_bytes"] < usage_bytes + billing_policy["headroom_bytes"]:
+        return "billing storage_limit_bytes BELOW usage+headroom"
+    return None
+
+
+def describe_authority(overrides, usage, comps, billing_policy):
+    """TC-4519: per space, what billing answered against the reviewed account floor, the node's usage
+    and the reviewed headroom, on success and on failure. Short space names only; never a URL, header,
+    secret or identity."""
+    account_floor, headroom = billing_policy["account_floor_bytes"], billing_policy["headroom_bytes"]
+    for space in overrides:
         comp = comps[space]
-        if comp is None:
-            verdict, fields = "billing unavailable (404)", "-"
-        else:
-            limit = comp.get("storage_limit_bytes")
-            if not comp["active"]:
-                verdict = "billing INACTIVE"
-            elif type(limit) is not int:
-                verdict = "billing active, NO storage_limit_bytes"
-            elif limit < floor:
-                verdict = "billing limit BELOW floor"
-            else:
-                verdict = "billing limit covers floor"
-            fields = describe(comp)
-        note(f"quota {space.rsplit(':', 1)[1]}: floor={floor} usage_bytes={usage[space]}; {verdict}; billing fields: {fields}")
+        verdict = billing_verdict(comp, usage[space], billing_policy) or "billing account pool and space headroom verified"
+        fields = "-" if comp is None else describe(comp)
+        note(f"quota {space.rsplit(':', 1)[1]}: account_floor={account_floor} usage_bytes={usage[space]} "
+             f"headroom_bytes={headroom}; {verdict}; billing fields: {fields}")
 
 
 def describe_node_limits(overrides, node_secret):
@@ -234,11 +255,11 @@ def describe_node_limits(overrides, node_secret):
         note(f"quota {name}: node {fields or 'fields unavailable'}")
 
 
-def reconcile(authority, overrides, node_secret, billing_secret, billing_origin):
+def reconcile(authority, overrides, billing_policy, node_secret, billing_secret, billing_origin):
     """Prove both identities and both authority answers before any node PUT."""
     usage = prove_inventory(overrides, node_secret)
     comps = {space: billing_comp(space, billing_secret, billing_origin) for space in overrides}
-    describe_authority(overrides, usage, comps)
+    describe_authority(overrides, usage, comps, billing_policy)
     if authority == "node-override":
         if any(comp is not None and comp["active"] for comp in comps.values()):
             raise QuotaError("authority mismatch: flip to billing")
@@ -251,15 +272,12 @@ def reconcile(authority, overrides, node_secret, billing_secret, billing_origin)
                 or actual["effective_limit_bytes"] != limit):
                 raise QuotaError("quota override and effective limit did not both verify")
         return "Quota overrides verified: " + "; ".join(f"{name}={limit}" for name, limit in LIMITS.items()) + "."
-    failed = []
-    for space, floor in overrides.items():
-        comp = comps[space]
-        if (comp is None or not comp["active"] or type(comp["storage_limit_bytes"]) is not int
-            or comp["storage_limit_bytes"] < floor):
-            failed.append(space.rsplit(":", 1)[1])
+    # Billing mode is read-only: GET requests only, no node PUT or DELETE.
+    failed = [space.rsplit(":", 1)[1] for space in overrides
+              if billing_verdict(comps[space], usage[space], billing_policy) is not None]
     if failed:
         describe_node_limits(overrides, node_secret)
-        raise QuotaError("billing authority does not cover both reviewed quota floors (failed: "
+        raise QuotaError("billing authority does not cover reviewed account pool and space headroom (failed: "
                          + ", ".join(failed) + ")")
     for space in overrides:
         actual = request_json(NODE_HOST, "GET", "/admin/quota/" + quote(space, safe=""), node_secret)
@@ -278,7 +296,7 @@ def main(argv=None):
     args = parser.parse_args(argv)
     del DIAGNOSTICS[:]
     try:
-        authority, overrides = load_configuration(CONFIG_PATH)
+        authority, overrides, billing_policy = load_configuration(CONFIG_PATH)
         if args.validate_only:
             print("Reviewed quota authority and targets validated.")
             return 0
@@ -286,7 +304,7 @@ def main(argv=None):
         if args.preflight:
             print("Runner quota credentials and billing URL validated; no service requests.")
             return 0
-        message = reconcile(authority, overrides, node_secret, billing_secret, origin)
+        message = reconcile(authority, overrides, billing_policy, node_secret, billing_secret, origin)
         code = 0
     except QuotaError as error:
         message = f"Quota restoration FAILED: {error}. Authorized operator fallback required."

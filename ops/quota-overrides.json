@@ -1,13 +1,18 @@
 {
   "authority": "billing",
+  "billing": {
+    "account_floor_bytes": 5368709120,
+    "headroom_bytes": 268435456,
+    "_comment": "Billing-mode account-wide budget floor (5 GiB) and minimum per-space write headroom (256 MiB). Billing computes each space's storage_limit_bytes as account_limit_bytes - other_spaces_usage; in billing mode reconcile-quota.py verifies active=true, account_limit_bytes >= account_floor_bytes, storage_limit_bytes >= usage_bytes + headroom_bytes, and node override_bytes is null."
+  },
   "overrides": {
     "tinycloud:pkh:eip155:1:0xd559CCd9EB87c530A9a349262669386dE93cf412:applications": {
       "limit_bytes": 5368709120,
-      "_comment": "Billing-mode FLOOR, verified read-only after each authorized deploy: billing /api/admin/storage-comp storage_limit_bytes must be >= this floor and node override_bytes must be null. Value from internal D1 quota_overrides (applications 5368709120), migrated to a billing comp via /storage (TC-1162/TC-1164). Merge only after that migration is verified."
+      "_comment": "Canonical billing-mode target space and node-override fallback limit (5 GiB, TC-1162/TC-1164)."
     },
     "tinycloud:pkh:eip155:1:0xd559CCd9EB87c530A9a349262669386dE93cf412:secrets": {
       "limit_bytes": 1073741824,
-      "_comment": "Billing-mode FLOOR, verified read-only after each authorized deploy: billing /api/admin/storage-comp storage_limit_bytes must be >= this floor and node override_bytes must be null. Value from internal D1 quota_overrides (secrets 1073741824, set by Sam via /storage 2026-10-17T05:36:53Z), migrated to a billing comp via /storage (TC-1162/TC-1164). Merge only after that migration is verified."
+      "_comment": "Canonical billing-mode target space and node-override fallback limit (1 GiB, TC-1162/TC-1164)."
     }
   }
 }
