@@ -374,6 +374,16 @@ thread_local! {
     static FAIL_DIRECTORY_SYNC_AFTER_LINK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+#[cfg(test)]
+pub(crate) fn fail_next_directory_sync_after_link() {
+    FAIL_DIRECTORY_SYNC_AFTER_LINK.with(|f| f.set(true));
+}
+
+/// Whether `err` is the "seq file already exists" refusal from [`init_working_copy`].
+pub fn is_seq_already_exists_error(err: &SqlError) -> bool {
+    matches!(err, SqlError::Internal(msg) if msg == "the store-master seq file already exists")
+}
+
 /// fsync `path` and the directory that holds it.
 fn sync_file_and_directory(path: &Path) -> Result<(), SqlError> {
     std::fs::File::open(path)
@@ -523,6 +533,10 @@ pub trait StoreMasterGate: Send + Sync {
     fn enforces_leases(&self) -> bool {
         false
     }
+
+    /// Record a freshly reclaimed/acquired lease grant after store recovery so
+    /// subsequent local writes can proceed immediately.
+    fn record_lease(&self, _key: &super::shadow::DbKey, _grant: super::mode::LeaseGrant) {}
 }
 
 /// [`StoreMasterGate`] over the control database's `sql_store_mode`.
@@ -1043,6 +1057,10 @@ impl StoreMasterGate for LeasedModeGate {
     fn enforces_leases(&self) -> bool {
         true
     }
+
+    fn record_lease(&self, key: &DbKey, grant: LeaseGrant) {
+        self.record_lease_grant(key.clone(), grant);
+    }
 }
 
 /// Identity of a file as far as a cached hash may trust it.
@@ -1159,6 +1177,16 @@ impl LocalFiles {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .retain(|key, _| key.0 != space);
+    }
+
+    /// Forget everything known about one database: its working copy was
+    /// replaced wholesale (a recovery), so no hash, WAL mark, published
+    /// position or pending commit of the old file applies to the new one.
+    pub fn forget(&self, key: &DbKey) {
+        self.entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(key);
     }
 
     /// Whether anything is remembered about the databases of `space`.
