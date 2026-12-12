@@ -652,6 +652,14 @@ its branch policy before any workflow that names it runs.
      must be an ancestor of the dispatched commit. Every production revision is
      on `main`, so a normal release passes it. Do not set
      `allow_non_descendant` for a release.
+   - After a history rewrite of `main`, the running image's OCI revision label
+     names a commit id that is no longer on `main`. Record that id and its
+     `main` twin as one `<old> <new>` line in `ops/rewritten-revisions.txt`
+     in a reviewed PR. The guard (`scripts/ci/resolve-running-revision.sh`,
+     tested by `scripts/ci/test-resolve-running-revision.sh`) then compares
+     against the twin, and only when it is on `main` with the identical tree.
+     Find the twin with
+     `git log main --format='%H %T' | grep "$(git rev-parse <old>^{tree})"`.
 
 3. **Verify.** The workflow itself polls `node.tinycloud.xyz/version` and the
    Policy/v3 routes. Then check by hand:

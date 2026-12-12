@@ -169,6 +169,8 @@ jobs:
         run: bash scripts/ci/test-phala-os-guard.sh
       - name: Test the Phala CVM read retry
         run: bash scripts/ci/test-phala-cvm-json.sh
+      - name: Test the running revision resolution
+        run: bash scripts/ci/test-resolve-running-revision.sh
 
       - name: Validate image version against Cargo.toml
         id: check
@@ -754,8 +756,10 @@ jobs:
             echo "::error::Cannot determine the running production revision from its image label"
             exit 1
           fi
-          if ! git merge-base --is-ancestor "${RUNNING_REVISION}" HEAD; then
-            echo "::error::Running production revision ${RUNNING_REVISION} is not an ancestor of ${GITHUB_SHA}; refusing a non-descendant deployment"
+          # A revision from before a history rewrite of main resolves to its
+          # recorded main twin with the same tree (ops/rewritten-revisions.txt).
+          if ! RUNNING_REVISION="$(bash scripts/ci/resolve-running-revision.sh "${RUNNING_REVISION}")"; then
+            echo "::error::Running production revision is not an ancestor of ${GITHUB_SHA}; refusing a non-descendant deployment"
             exit 1
           fi
           echo "Running production revision ${RUNNING_REVISION} is an ancestor of ${GITHUB_SHA}."
