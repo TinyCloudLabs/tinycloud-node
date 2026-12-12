@@ -493,12 +493,12 @@ fn enrich_delegation_required(
     node_did: &str,
     name: Option<&str>,
 ) -> LinkError {
-    let LinkError::DelegationRequired { start_url, message } = err else {
+    let LinkError::DelegationRequired { message, .. } = err else {
         return err;
     };
-    if start_url.is_some() {
-        return LinkError::DelegationRequired { start_url, message };
-    }
+    // Approval URLs are always constructed locally with a fresh node-signed
+    // `start-request/v1` proof (`req=`); any `startUrl` in the response body
+    // is replaced (TC-4675).
     let built_url = sign_node_proof(
         keypair,
         node_did,
@@ -566,8 +566,6 @@ struct ErrorBody {
     code: String,
     #[serde(default)]
     message: String,
-    #[serde(default)]
-    start_url: Option<String>,
 }
 
 fn normalize_error_text(value: &str) -> String {
@@ -618,7 +616,7 @@ fn classify_auth_error(
             "delegation required".to_string()
         };
         return LinkError::DelegationRequired {
-            start_url: parsed.start_url.clone(),
+            start_url: None,
             message,
         };
     }
@@ -632,6 +630,7 @@ fn classify_auth_error(
         parsed,
         &[
             "not_permitted",
+            "not_delegated",
             "insufficient_capability",
             "unauthorized_capability",
             "capability_denied",
@@ -718,5 +717,122 @@ mod tests {
         assert_eq!(from_numbers.tos_version, "2");
         assert_eq!(from_numbers.issued_at, "2025-12-06T05:46:40Z");
         assert_eq!(from_numbers.expires_at, "2026-03-06T05:46:40Z");
+    }
+
+    fn seeded_node(seed: u8) -> (Keypair, String) {
+        let sk = libp2p_identity::ed25519::SecretKey::try_from_bytes([seed; 32]).expect("32 bytes");
+        let kp: Keypair = libp2p_identity::ed25519::Keypair::from(sk).into();
+        let did = tinycloud_core::keys::public_key_to_did_key(kp.public());
+        (kp, did)
+    }
+
+    fn query_param(url: &str, key: &str) -> Option<String> {
+        reqwest::Url::parse(url)
+            .unwrap()
+            .query_pairs()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.into_owned())
+    }
+
+    #[::core::prelude::v1::test]
+    fn delegation_required_start_url_is_built_locally_with_node_signed_req() {
+        let (kp, node_did) = seeded_node(0x21);
+        let response_url = format!(
+            "https://tinycloud.link/start?node={}",
+            node_did.replace(':', "%3A")
+        );
+        let enriched = enrich_delegation_required(
+            LinkError::DelegationRequired {
+                start_url: Some(response_url.clone()),
+                message: "delegation required".to_string(),
+            },
+            "https://api.tinycloud.link",
+            &kp,
+            &node_did,
+            Some("office"),
+        );
+        let LinkError::DelegationRequired { start_url, message } = enriched else {
+            panic!("expected DelegationRequired");
+        };
+        assert_eq!(message, "delegation required");
+        let url = start_url.expect("locally built start URL");
+        assert_ne!(url, response_url);
+        assert!(url.starts_with("https://tinycloud.link/start?"));
+        assert_eq!(
+            query_param(&url, "node").as_deref(),
+            Some(node_did.as_str())
+        );
+        assert_eq!(query_param(&url, "name").as_deref(), Some("office"));
+
+        let req = query_param(&url, "req").expect("req= query parameter");
+        let (payload_seg, sig_seg) = req.split_once('.').expect("payload.signature");
+        let payload: Value = serde_json::from_slice(
+            &base64::decode_config(payload_seg, base64::URL_SAFE_NO_PAD).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(payload["iss"], node_did);
+        assert_eq!(payload["typ"], START_REQUEST_TYPE);
+        assert_eq!(payload["aud"], super::super::auth::NODE_PROOF_AUDIENCE);
+        assert_eq!(
+            payload["exp"].as_u64().unwrap() - payload["iat"].as_u64().unwrap(),
+            START_REQUEST_LIFETIME_SECS
+        );
+        let sig = base64::decode_config(sig_seg, base64::URL_SAFE_NO_PAD).unwrap();
+        let signing_input = format!("{}{payload_seg}", super::super::auth::NODE_PROOF_DOMAIN);
+        assert!(kp.public().verify(signing_input.as_bytes(), &sig));
+    }
+
+    #[::core::prelude::v1::test]
+    fn delegation_required_without_start_url_gets_local_start_url() {
+        let (kp, node_did) = seeded_node(0x22);
+        let enriched = enrich_delegation_required(
+            LinkError::DelegationRequired {
+                start_url: None,
+                message: "delegation required".to_string(),
+            },
+            "https://api.tinycloud.link",
+            &kp,
+            &node_did,
+            None,
+        );
+        let LinkError::DelegationRequired {
+            start_url: Some(url),
+            ..
+        } = enriched
+        else {
+            panic!("expected DelegationRequired with start_url");
+        };
+        assert!(query_param(&url, "req").is_some());
+        assert!(query_param(&url, "name").is_none());
+    }
+
+    #[::core::prelude::v1::test]
+    fn classify_auth_error_maps_not_delegated_to_not_permitted() {
+        let parsed = ErrorBody {
+            error: "not_delegated".to_string(),
+            code: String::new(),
+            message: "capability not delegated".to_string(),
+        };
+        assert!(matches!(
+            classify_auth_error(StatusCode::FORBIDDEN, "office", &parsed, String::new()),
+            LinkError::NotPermitted
+        ));
+    }
+
+    #[::core::prelude::v1::test]
+    fn classify_auth_error_ignores_start_url_in_delegation_required_body() {
+        let parsed: ErrorBody = serde_json::from_value(serde_json::json!({
+            "error": "delegation_required",
+            "message": "delegation missing",
+            "startUrl": "https://tinycloud.link/start?node=did%3Akey%3Az6MkpTestNode"
+        }))
+        .unwrap();
+        match classify_auth_error(StatusCode::FORBIDDEN, "office", &parsed, String::new()) {
+            LinkError::DelegationRequired { start_url, message } => {
+                assert!(start_url.is_none());
+                assert_eq!(message, "delegation missing");
+            }
+            other => panic!("expected DelegationRequired, got {other:?}"),
+        }
     }
 }
