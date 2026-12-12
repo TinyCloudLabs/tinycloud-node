@@ -1,234 +1,209 @@
-//! Attribution of member-signed responses under the anchored certificate. Details: TC-2222
+//! Publicly checkable attribution of a malformed unwrap response.
+//!
+//! The reader discloses only the faulty member's transport seed; anyone can
+//! check that it matches the request, that the member signed the response,
+//! and that the opened values do not match the envelope's commitments.
 
-use crate::{
-    ceremony::{verify_signature, DidSignatureVerifier},
-    cert::VerifiedCertificate,
-    derive::{verify_share, DecryptRequest, EncryptedKeyShare},
-    error::ShareError,
-    ids::MemberIndex,
-};
+use crate::cert::VerifiedCertificate;
+use crate::derive::{open_response, verify_share, SealedSubsetShare, UnwrapRequest};
+use crate::encoding::{Decoder, Encoder, CEREMONY_MESSAGE_CAP, ESCROW_CAP, MESSAGE_CAP};
+use crate::error::{Error, ShareError};
+use crate::ids::MemberIndex;
+use crate::seal::xwing_pk_from_seed;
 
-/// Member response, supplied request and raw node signature. Details: TC-2222
-#[derive(Clone, Debug)]
+const VERSION: u8 = 2;
+
+/// A reader's evidence that a member returned a malformed response.
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct FaultProof {
-    /// Exact request answered by the encrypted share. Details: TC-2222
-    pub request: DecryptRequest,
-    /// Request-digest-bound encrypted response. Details: TC-2222
-    pub share: EncryptedKeyShare,
-    /// Signature over the amended fallible response preimage. Details: TC-2222
-    pub signature: Vec<u8>,
+    /// The request the member answered.
+    pub request: UnwrapRequest,
+    /// The signed response.
+    pub share: SealedSubsetShare,
+    /// The transport seed for the responding member only.
+    pub fault_transport_seed: [u8; 32],
 }
 
-/// Reason that evidence does not establish the named member's fault. Details: TC-2222
+impl FaultProof {
+    /// `02 || lp(request) || lp(share) || seed`.
+    pub fn encode(&self) -> Vec<u8> {
+        let mut e = Encoder::new();
+        e.u8(VERSION);
+        e.lp(&self.request.encode());
+        e.lp(&self.share.encode());
+        e.fixed(&self.fault_transport_seed);
+        e.finish()
+    }
+
+    /// Strict decoding.
+    pub fn decode(bytes: &[u8]) -> Result<Self, Error> {
+        let mut d = Decoder::with_cap(bytes, CEREMONY_MESSAGE_CAP)?;
+        if d.u8()? != VERSION {
+            return Err(Error::InvalidEncoding);
+        }
+        let request = UnwrapRequest::decode(d.lp(ESCROW_CAP.saturating_mul(2))?)?;
+        let share = SealedSubsetShare::decode(d.lp(MESSAGE_CAP)?)?;
+        let fault_transport_seed = d.fixed()?;
+        d.finish()?;
+        Ok(Self {
+            request,
+            share,
+            fault_transport_seed,
+        })
+    }
+}
+
+/// Why a proof does not establish a fault.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum NotAFaultReason {
-    /// Request, share, member or certificate bindings differ. Details: TC-2222
+    /// The request or response belongs to another context or request.
     ContextMismatch,
-    /// Matching member signature is absent or invalid. Details: TC-2222
+    /// The disclosed seed does not match the request's transport key.
+    InvalidTransportProof,
+    /// The response is not signed by the named member.
     InvalidSignature,
-    /// Both share equations hold. Details: TC-2222
+    /// The response opens to values matching the envelope.
     ValidShare,
 }
 
-/// Only a bound, member-signed response can produce attribution. Details: TC-2222
+/// Outcome of checking a fault proof.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FaultVerdict {
-    /// Correct-context signed share fails an equation for this member. Details: TC-2222
+    /// The named member signed a malformed response.
     Fault(MemberIndex),
-    /// The supplied evidence does not establish a fault. Details: TC-2222
+    /// The proof does not establish a fault.
     NotAFault(NotAFaultReason),
 }
 
-/// Check all bindings before the node signature, and the signature before algebra. Details: TC-2222
-pub fn verify_fault_proof(
-    cert: &VerifiedCertificate,
-    p: &FaultProof,
-    v: &impl DidSignatureVerifier,
-) -> FaultVerdict {
-    let context = cert.public_key_set().context();
-    let req = &p.request;
-    let share = &p.share;
-    let context_digest = context.digest();
-    if req.context_digest != context_digest
-        || req.network != *context.network()
-        || req.identity.network() != context.network()
-        || req.rekey != context.rekey()
-        || req.epoch != context.epoch()
-        || req.certificate != *context.certificate()
-        || share.context_digest != context_digest
+/// Check a fault proof against `cert`.
+pub fn verify_fault_proof(cert: &VerifiedCertificate, proof: &FaultProof) -> FaultVerdict {
+    let request = &proof.request;
+    let share = &proof.share;
+    let member = share.index();
+    let ctx = cert.key_context();
+    let digest = ctx.digest();
+    if request.context_digest() != &digest
+        || share.context_digest != digest
+        || share.request_digest != request.digest()
+        || request.identity().network() != ctx.network()
+        || request.ciphertext().header_body().check_cert(cert).is_err()
     {
         return FaultVerdict::NotAFault(NotAFaultReason::ContextMismatch);
     }
-    let Ok(member) = cert.member(share.index()) else {
-        return FaultVerdict::NotAFault(NotAFaultReason::ContextMismatch);
+    let bound = match (
+        xwing_pk_from_seed(&proof.fault_transport_seed),
+        request.tpk_for(member),
+    ) {
+        (Ok(derived), Ok(expected)) => derived == *expected,
+        _ => false,
     };
-    let Ok(preimage) = share.signing_preimage(req) else {
-        return FaultVerdict::NotAFault(NotAFaultReason::ContextMismatch);
-    };
-    if verify_signature(v, &member.node, &preimage, &p.signature).is_err() {
-        return FaultVerdict::NotAFault(NotAFaultReason::InvalidSignature);
+    if !bound {
+        return FaultVerdict::NotAFault(NotAFaultReason::InvalidTransportProof);
     }
-    match verify_share(cert.public_key_set(), req, share) {
-        Ok(()) => FaultVerdict::NotAFault(NotAFaultReason::ValidShare),
+    match verify_share(cert, request, share) {
+        Ok(()) => {}
         Err(ShareError::ContextMismatch) => {
-            FaultVerdict::NotAFault(NotAFaultReason::ContextMismatch)
+            return FaultVerdict::NotAFault(NotAFaultReason::ContextMismatch)
         }
-        Err(ShareError::Invalid { member }) => FaultVerdict::Fault(member),
+        Err(ShareError::Invalid { .. }) => {
+            return FaultVerdict::NotAFault(NotAFaultReason::InvalidSignature)
+        }
+    }
+    match open_response(request, share, &proof.fault_transport_seed, cert) {
+        Ok(_) => FaultVerdict::NotAFault(NotAFaultReason::ValidShare),
+        Err(_) => FaultVerdict::Fault(member),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        ceremony::{tests::Signers, CeremonyKind},
-        cert::tests,
-        curve::{G1, G2},
-        ids::Threshold,
-    };
+    use crate::derive::combine;
+    use crate::derive::tests::respond;
+    use crate::dst::UNWRAP_SHARE;
+    use crate::encoding::Encoder;
+    use crate::error::CombineError;
+    use crate::escrow::tests::{cohort, record_id};
+    use crate::escrow::{wrap_key, DataKey};
+    use crate::seal::seal;
+    use rand_chacha::rand_core::SeedableRng;
     use rand_chacha::ChaCha20Rng;
-    use rand_core::SeedableRng;
 
     #[test]
-    fn attribution_requires_exact_request_context_and_a_real_member_signature() {
-        let signers = Signers::new();
-        let (cert, shares) = tests::genesis(&signers);
-        let mut rng = ChaCha20Rng::from_seed([61; 32]);
-        let tsk = crate::TransportSecretKey::generate(&mut rng);
-        let req = DecryptRequest::new(
-            &cert.key_context(),
-            crate::checkpoint::identity(&cert.key_context(), "fault/key"),
-            tsk.public_key(),
-        )
-        .unwrap();
-        let valid = crate::issue_share(
-            &shares[0],
-            &crate::checkpoint::authorize(req.clone()),
-            &mut rng,
-        )
-        .unwrap();
-        let mut proof = FaultProof {
-            signature: signers.sign(&Signers::did(1), &valid.signing_preimage(&req).unwrap()),
+    fn malformed_responses_are_attributed_and_valid_ones_are_not() {
+        let mut rng = ChaCha20Rng::from_seed([0x90; 32]);
+        let c = cohort(2, 3, 0x90);
+        let id = record_id(&c.cert, 11);
+        let key = DataKey::generate(&mut rng);
+        let ct = wrap_key(&c.cert, &id, &key, &mut rng).unwrap();
+        let (req, keys) = UnwrapRequest::new(&c.cert, id, ct, &mut rng).unwrap();
+        let honest = respond(&c, &req, &[1, 2], &mut rng);
+        let m1 = honest[0].index();
+        let m2 = honest[1].index();
+
+        let valid = FaultProof {
             request: req.clone(),
-            share: valid.clone(),
+            share: honest[0].clone(),
+            fault_transport_seed: keys.fault_seed(m1).unwrap(),
         };
+        assert_eq!(FaultProof::decode(&valid.encode()).unwrap(), valid);
         assert_eq!(
-            verify_fault_proof(&cert, &proof, &signers),
+            verify_fault_proof(&c.cert, &valid),
             FaultVerdict::NotAFault(NotAFaultReason::ValidShare)
         );
-        for equation in 0..2 {
-            proof.share = valid.clone();
-            if equation == 0 {
-                proof.share.c2 = proof.share.c2.add(&G2::generator());
-            } else {
-                proof.share.c3 = proof.share.c3.add(&G1::generator());
-            }
-            proof.signature = signers.sign(
-                &Signers::did(1),
-                &proof.share.signing_preimage(&req).unwrap(),
-            );
-            assert_eq!(
-                verify_fault_proof(&cert, &proof, &signers),
-                FaultVerdict::Fault(shares[0].index())
-            );
-        }
-        proof.signature[0] ^= 1;
-        assert_eq!(
-            verify_fault_proof(&cert, &proof, &signers),
-            FaultVerdict::NotAFault(NotAFaultReason::InvalidSignature)
-        );
-        proof.share = valid.clone();
-        proof.signature = signers.sign(&Signers::did(1), &valid.signing_preimage(&req).unwrap());
-        let (next, _, _) = tests::successor(
-            &signers,
-            &cert,
-            CeremonyKind::Rekey,
-            Threshold::new(2, 3).unwrap(),
-            12,
-        );
-        let next = crate::cert::verify_successor(&cert, &next, &signers).unwrap();
-        assert_eq!(
-            verify_fault_proof(&next, &proof, &signers),
-            FaultVerdict::NotAFault(NotAFaultReason::ContextMismatch)
-        );
-        proof.request = DecryptRequest::new(
-            &cert.key_context(),
-            crate::checkpoint::identity(&cert.key_context(), "different/key"),
-            tsk.public_key(),
-        )
-        .unwrap();
-        assert_eq!(
-            verify_fault_proof(&cert, &proof, &signers),
-            FaultVerdict::NotAFault(NotAFaultReason::ContextMismatch)
-        );
-        assert!(matches!(
-            proof.share.signing_preimage(&proof.request),
-            Err(crate::Error::ContextMismatch)
-        ));
-        proof.request = DecryptRequest::new(
-            &cert.key_context(),
-            crate::checkpoint::identity(&cert.key_context(), "fault/key"),
-            crate::TransportSecretKey::generate(&mut rng).public_key(),
-        )
-        .unwrap();
-        assert_eq!(
-            verify_fault_proof(&cert, &proof, &signers),
-            FaultVerdict::NotAFault(NotAFaultReason::ContextMismatch)
-        );
-        proof.request = req;
-        proof.share.member = crate::ids::MemberIndex::new(4).unwrap();
-        assert_eq!(
-            verify_fault_proof(&cert, &proof, &signers),
-            FaultVerdict::NotAFault(NotAFaultReason::ContextMismatch)
-        );
-    }
-}
 
-#[cfg(test)]
-mod replay_tests {
-    use super::*;
-    use crate::{
-        ceremony::tests::Signers,
-        cert::{tests, CertificateBody},
-        ids::NetworkUrn,
-    };
-    use rand_chacha::ChaCha20Rng;
-    use rand_core::SeedableRng;
-
-    #[test]
-    fn genuine_response_is_not_a_fault_for_a_different_network_certificate() {
-        let signers = Signers::new();
-        let (cert, shares) = tests::genesis(&signers);
-        let mut rng = ChaCha20Rng::from_seed([62; 32]);
-        let req = DecryptRequest::new(
-            &cert.key_context(),
-            crate::checkpoint::identity(&cert.key_context(), "replay/key"),
-            crate::TransportSecretKey::generate(&mut rng).public_key(),
-        )
-        .unwrap();
-        let share = crate::issue_share(
-            &shares[0],
-            &crate::checkpoint::authorize(req.clone()),
+        // Member 2 seals garbage to its transport key and signs it.
+        let rd = req.digest();
+        let mut info = Encoder::new();
+        info.fixed(UNWRAP_SHARE);
+        info.fixed(rd.as_bytes());
+        info.u16(m2.get());
+        let sealed = seal(
+            req.tpk_for(m2).unwrap(),
+            &info.finish(),
+            rd.as_bytes(),
+            &[1, 3, 0, 0],
             &mut rng,
         )
         .unwrap();
-        let proof = FaultProof {
-            signature: signers.sign(&Signers::did(1), &share.signing_preimage(&req).unwrap()),
-            request: req,
-            share,
-        };
-        let mut encoded = cert.body().encode();
-        encoded[5] = b'x';
-        let body = CertificateBody::decode(&encoded).unwrap();
-        let anchor = crate::ceremony::TrustAnchor {
-            network: NetworkUrn::new("xinycloud:test:certificates").unwrap(),
-            ..signers.anchor()
-        };
-        let other =
-            crate::cert::verify_certificate(&anchor, &tests::sign(body, &signers), &signers)
-                .unwrap();
+        let mut bad = honest[1].clone();
+        bad.sealed = sealed;
+        bad.signature = c.keys[1]
+            .sign(
+                crate::derive::UNWRAP_SHARE_CONTEXT,
+                &bad.signed_message(&c.cert),
+            )
+            .unwrap();
         assert_eq!(
-            verify_fault_proof(&other, &proof, &signers),
+            combine(&c.cert, &req, &keys, &[honest[0].clone(), bad.clone()]).err(),
+            Some(CombineError::Invalid { member: m2 })
+        );
+        let proof = FaultProof {
+            request: req.clone(),
+            share: bad.clone(),
+            fault_transport_seed: keys.fault_seed(m2).unwrap(),
+        };
+        assert_eq!(verify_fault_proof(&c.cert, &proof), FaultVerdict::Fault(m2));
+
+        let wrong_seed = FaultProof {
+            fault_transport_seed: keys.fault_seed(m1).unwrap(),
+            ..proof.clone()
+        };
+        assert_eq!(
+            verify_fault_proof(&c.cert, &wrong_seed),
+            FaultVerdict::NotAFault(NotAFaultReason::InvalidTransportProof)
+        );
+
+        let mut unsigned = proof.clone();
+        unsigned.share.signature[5] ^= 1;
+        assert_eq!(
+            verify_fault_proof(&c.cert, &unsigned),
+            FaultVerdict::NotAFault(NotAFaultReason::InvalidSignature)
+        );
+
+        let c2 = cohort(2, 3, 0x91);
+        assert_eq!(
+            verify_fault_proof(&c2.cert, &proof),
             FaultVerdict::NotAFault(NotAFaultReason::ContextMismatch)
         );
     }

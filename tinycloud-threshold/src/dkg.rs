@@ -1,1577 +1,1051 @@
-//! GJKR New-DKG over owner-closed rounds, for genesis and for re-key. Details: TC-2220
+//! Five-round replicated-secret-sharing key generation for threshold ML-DSA-65.
 //!
-//! A re-key is a fresh genesis-style DKG: the same rounds, rules and fault
-//! budget, run under a re-key `AuthorizedCeremony` pinned to the current
-//! certificate. It uses no old share and produces a new master key. The
-//! ceremony digest binds the kind, so a genesis transcript never verifies under
-//! a re-key ceremony or the reverse.
+//! Every subset `U` of the shape's family has a leader `min(U)` that samples
+//! the subset seed, commits to it before the matrix seed is known, deals it
+//! to the other holders of `U` under their ceremony X-Wing keys and finally
+//! reveals the subset public vector `t_U`. Holders audit the opening and the
+//! lattice relation. Any complaint or audit failure aborts the ceremony; a
+//! completing ceremony never publishes a subset seed.
 //!
-//! Members consume owner-closed rounds in a fixed order through consume-self
-//! states; `dkg_verify_transcript` applies the same public rules to the
-//! authenticated round records. Liveness under the genesis budget assumes the
-//! trusted owner relay delivers every conforming member's message.
+//! | Round | Every member sends |
+//! |---|---|
+//! | 1 | `rho` commitment, fresh epoch X-Wing key, seed commitments `C_U` for led subsets |
+//! | 2 | `rho` reveal |
+//! | 3 | `H_tU` and sealed seeds for led subsets |
+//! | 4 | complaints, `t_U` reveals for led subsets |
+//! | 5 | audit status and the hash of the resulting quorum verifying key |
 
 use core::fmt;
-use std::collections::{btree_map::Entry, BTreeMap, BTreeSet};
 
-use rand_core::CryptoRngCore;
+use rand_core::CryptoRng;
+use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
-use crate::{
-    ceremony::{
-        ceremony_message_body, AuthorizedCeremony, CeremonyKind, ClosedRound, Decode,
-        DidSignatureVerifier, MemberCohort, RoundMessage, SignedStatement,
-    },
-    cert::{CandidateShare, PublicMaterial},
-    curve::{hash_g2, Scalar, G2},
-    dst,
-    encoding::{Decoder, Encoder},
-    error::Error,
-    ids::{MemberIndex, Threshold, TranscriptHash},
-    poly,
-    seal::{
-        open_dealing, seal_dealing, CeremonyHpkePublicKey, CeremonyHpkeSecretKey, DealingContext,
-        SealedDealing,
-    },
+use crate::ceremony::{
+    sign_ceremony_message, AuthorizedCeremony, CeremonyKind, ClosedRound, Decode, MemberCohort,
+    SignedStatement,
 };
+use crate::cert::{
+    subset_t_hash, CandidateShare, CertMember, CertificateBody, PublicMaterial, VerifiedCertificate,
+};
+use crate::dst::{
+    sha256, tagged_hash_parts, DEALING, DKG_RHO, DKG_RHO_COMMIT, DKG_SEED_COMMIT, DKG_TU_COMMIT,
+};
+use crate::encoding::{Decoder, Encoder, CEREMONY_MESSAGE_CAP};
+use crate::error::{CertError, Error};
+use crate::ids::{MemberIndex, SubsetMask, Threshold, TranscriptHash};
+use crate::lattice::{
+    expand_a, pack_poly_q_vec, unpack_poly_q_vec, vec_add_assign, zero_vec, Matrix, VecK, PK_LEN,
+    VECK_Q_BYTES,
+};
+use crate::mldsa_thresh::{quorum_verifying_key, subset_public, MemberSigningKey};
+use crate::seal::{
+    seal, xwing_pk_from_seed, CeremonyHpkeSecretKey, SealedDealing, XWingPublicKey,
+    XWING_PUBLIC_KEY_LEN,
+};
+use crate::subsets::{leader_of, subsets_containing, subsets_for};
 
-/// Initial transcript link tag; not part of the frozen S0.1 domain table. Details: TC-2220
-pub(crate) const DKG_START: &[u8] = b"TC-THRESHOLD-V1-DKG-START";
-const PEDERSEN_H_MESSAGE: &[u8] = b"pedersen-h";
-const VERSION: u8 = 1;
-const MAX_ENTRIES: u16 = 16;
-const MESSAGE_CAP: usize = 65_536;
-const TRANSCRIPT_CAP: usize = 4_194_304;
-const PLAINTEXT_LEN: usize = 64;
+const VERSION: u8 = 2;
+/// Number of closed rounds in a key ceremony.
+pub const DKG_ROUNDS: u8 = 5;
 
-const DEAL: u8 = 1;
-const COMPLAIN: u8 = 2;
-const ANSWER: u8 = 3;
-const EXTRACT: u8 = 4;
-const EXTRACTION_COMPLAINTS: u8 = 5;
-const RECONSTRUCT: u8 = 6;
-
-/// `TH(DKG_START, authorized_ceremony_digest)`, the link preceding closed R1. Details: TC-2220
-pub fn dkg_initial_transcript(c: &AuthorizedCeremony) -> TranscriptHash {
-    TranscriptHash::new(dst::tagged_hash(DKG_START, &c.digest()))
+fn led_subsets(member: MemberIndex, threshold: Threshold) -> Vec<SubsetMask> {
+    subsets_for(threshold)
+        .into_iter()
+        .filter(|mask| leader_of(*mask).ok() == Some(member))
+        .collect()
 }
 
-// ------------------------------------------------------------------ payloads
-
-/// A scalar value and its Pedersen blinding value at one member index. Details: TC-2220
-pub(crate) struct SharePair {
-    pub(crate) value: Scalar,
-    pub(crate) blinding: Scalar,
+fn co_holders(mask: SubsetMask) -> Vec<MemberIndex> {
+    let leader = leader_of(mask).ok();
+    mask.members().filter(|m| Some(*m) != leader).collect()
 }
 
-impl SharePair {
-    fn duplicate(&self) -> Self {
-        let zero = Scalar::from_u64(0);
-        Self {
-            value: self.value.add(&zero),
-            blinding: self.blinding.add(&zero),
-        }
-    }
+fn rho_commit(cd: &[u8; 32], member: MemberIndex, rho: &[u8; 32]) -> [u8; 32] {
+    tagged_hash_parts(DKG_RHO_COMMIT, &[cd, &member.get().to_be_bytes(), rho])
+}
 
-    fn encode_into(&self, e: &mut Encoder) {
-        e.fixed(Zeroizing::new(self.value.to_bytes()).as_slice());
-        e.fixed(Zeroizing::new(self.blinding.to_bytes()).as_slice());
-    }
+fn seed_commit(cd: &[u8; 32], mask: SubsetMask, seed: &[u8; 32]) -> [u8; 32] {
+    tagged_hash_parts(DKG_SEED_COMMIT, &[cd, &[mask.get()], seed])
+}
 
-    fn decode_from(d: &mut Decoder) -> Result<Self, Error> {
-        let value = Zeroizing::new(d.fixed::<32>()?);
-        let blinding = Zeroizing::new(d.fixed::<32>()?);
+fn t_commit(cd: &[u8; 32], mask: SubsetMask, packed: &[u8]) -> [u8; 32] {
+    tagged_hash_parts(DKG_TU_COMMIT, &[cd, &[mask.get()], packed])
+}
+
+fn dealing_info(cd: &[u8; 32], mask: SubsetMask, recipient: MemberIndex) -> Vec<u8> {
+    let mut e = Encoder::new();
+    e.fixed(DEALING);
+    e.fixed(cd);
+    e.u8(mask.get());
+    e.u16(recipient.get());
+    e.finish()
+}
+
+fn dealing_aad(c_u: &[u8; 32], h_tu: &[u8; 32]) -> Vec<u8> {
+    let mut aad = Vec::with_capacity(64);
+    aad.extend_from_slice(c_u);
+    aad.extend_from_slice(h_tu);
+    aad
+}
+
+fn pack_t(t_u: &VecK) -> Vec<u8> {
+    let mut packed = Vec::with_capacity(VECK_Q_BYTES);
+    pack_poly_q_vec(t_u, &mut packed);
+    packed
+}
+
+fn decoder(bytes: &[u8], round: u8) -> Result<Decoder<'_>, Error> {
+    let mut d = Decoder::with_cap(bytes, CEREMONY_MESSAGE_CAP)?;
+    if d.u8()? != VERSION || d.u8()? != round {
+        return Err(Error::InvalidEncoding);
+    }
+    Ok(d)
+}
+
+fn encoder(round: u8) -> Encoder {
+    let mut e = Encoder::new();
+    e.u8(VERSION);
+    e.u8(round);
+    e
+}
+
+fn decode_masked_hashes(d: &mut Decoder<'_>) -> Result<Vec<(SubsetMask, [u8; 32])>, Error> {
+    let count = d.u8()?;
+    let mut out = Vec::with_capacity(usize::from(count));
+    for _ in 0..count {
+        out.push((SubsetMask::new(d.u8()?)?, d.fixed()?));
+    }
+    Ok(out)
+}
+
+fn encode_masked_hashes(e: &mut Encoder, items: &[(SubsetMask, [u8; 32])]) {
+    e.u8(u8::try_from(items.len()).unwrap_or(u8::MAX));
+    for (mask, hash) in items {
+        e.u8(mask.get());
+        e.fixed(hash);
+    }
+}
+
+/// Round 1: commitments and the fresh epoch escrow key.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DkgRound1Msg {
+    /// `TH(DKG_RHO_COMMIT, ceremony || u16 member || rho_i)`.
+    pub rho_commit: [u8; 32],
+    /// Fresh epoch X-Wing key for this member.
+    pub epoch_xwing_pk: XWingPublicKey,
+    /// `(U, C_U)` for every subset led by the sender, ascending.
+    pub seed_commits: Vec<(SubsetMask, [u8; 32])>,
+}
+
+impl DkgRound1Msg {
+    /// Canonical encoding.
+    pub fn encode(&self) -> Vec<u8> {
+        let mut e = encoder(1);
+        e.fixed(&self.rho_commit);
+        e.fixed(self.epoch_xwing_pk.as_bytes());
+        encode_masked_hashes(&mut e, &self.seed_commits);
+        e.finish()
+    }
+}
+
+impl Decode for DkgRound1Msg {
+    fn decode(bytes: &[u8]) -> Result<Self, Error> {
+        let mut d = decoder(bytes, 1)?;
+        let rho_commit = d.fixed()?;
+        let epoch_xwing_pk = XWingPublicKey::from_bytes(&d.fixed::<XWING_PUBLIC_KEY_LEN>()?)?;
+        let seed_commits = decode_masked_hashes(&mut d)?;
+        d.finish()?;
         Ok(Self {
-            value: Scalar::from_bytes(value.as_slice())?,
-            blinding: Scalar::from_bytes(blinding.as_slice())?,
+            rho_commit,
+            epoch_xwing_pk,
+            seed_commits,
         })
     }
 }
 
-impl fmt::Debug for SharePair {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("SharePair([REDACTED])")
-    }
+/// Round 2: matrix-seed contribution reveal.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DkgRound2Msg {
+    /// The committed `rho_i`.
+    pub rho: [u8; 32],
 }
 
-fn version(d: &mut Decoder) -> Result<(), Error> {
-    if d.u8()? != VERSION {
-        return Err(Error::InvalidEncoding);
-    }
-    Ok(())
-}
-
-fn count(d: &mut Decoder) -> Result<usize, Error> {
-    let count = d.u16()?;
-    if count > MAX_ENTRIES {
-        return Err(Error::LimitExceeded);
-    }
-    Ok(usize::from(count))
-}
-
-fn index_after(d: &mut Decoder, previous: &mut Option<MemberIndex>) -> Result<MemberIndex, Error> {
-    let index = MemberIndex::new(d.u16()?)?;
-    if previous.is_some_and(|p| index <= p) {
-        return Err(Error::InvalidEncoding);
-    }
-    *previous = Some(index);
-    Ok(index)
-}
-
-fn encode_points(e: &mut Encoder, points: &[G2]) {
-    e.u16(points.len() as u16);
-    for point in points {
-        e.fixed(&point.encode());
-    }
-}
-
-fn decode_points(d: &mut Decoder) -> Result<Vec<G2>, Error> {
-    let count = count(d)?;
-    let mut points = Vec::with_capacity(count);
-    for _ in 0..count {
-        points.push(G2::decode(&d.fixed::<96>()?, true)?);
-    }
-    Ok(points)
-}
-
-fn encode_pairs(entries: &[(MemberIndex, SharePair)]) -> Vec<u8> {
-    let mut e = Encoder::new();
-    e.u8(VERSION);
-    e.u16(entries.len() as u16);
-    for (index, pair) in entries {
-        e.u16(index.get());
-        pair.encode_into(&mut e);
-    }
-    e.finish()
-}
-
-fn decode_pairs(bytes: &[u8]) -> Result<Vec<(MemberIndex, SharePair)>, Error> {
-    let mut d = Decoder::new(bytes)?;
-    version(&mut d)?;
-    let count = count(&mut d)?;
-    let mut entries = Vec::with_capacity(count);
-    let mut previous = None;
-    for _ in 0..count {
-        let index = index_after(&mut d, &mut previous)?;
-        entries.push((index, SharePair::decode_from(&mut d)?));
-    }
-    d.finish()?;
-    Ok(entries)
-}
-
-/// R1: Pedersen commitments and one sealed dealing per recipient. Details: TC-2220
-#[derive(Debug)]
-pub struct DkgDeal {
-    pub(crate) commitments: Vec<G2>,
-    pub(crate) dealings: Vec<(MemberIndex, SealedDealing)>,
-}
-
-impl DkgDeal {
-    /// `01 || t:u16 || C_k:96… || n:u16 || [(recipient:u16 || lp(sealed))]`. Details: TC-2220
+impl DkgRound2Msg {
+    /// Canonical encoding.
     pub fn encode(&self) -> Vec<u8> {
-        let mut e = Encoder::new();
-        e.u8(VERSION);
-        encode_points(&mut e, &self.commitments);
-        e.u16(self.dealings.len() as u16);
-        for (index, dealing) in &self.dealings {
-            e.u16(index.get());
-            e.lp(&dealing.encode());
+        let mut e = encoder(2);
+        e.fixed(&self.rho);
+        e.finish()
+    }
+}
+
+impl Decode for DkgRound2Msg {
+    fn decode(bytes: &[u8]) -> Result<Self, Error> {
+        let mut d = decoder(bytes, 2)?;
+        let rho = d.fixed()?;
+        d.finish()?;
+        Ok(Self { rho })
+    }
+}
+
+/// One sealed subset seed for one co-holder.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SubsetDealing {
+    /// Subset.
+    pub mask: SubsetMask,
+    /// Co-holder receiving the seed.
+    pub recipient: MemberIndex,
+    /// Seed sealed to the recipient's ceremony X-Wing key.
+    pub sealed: SealedDealing,
+}
+
+/// Round 3: `t_U` commitments and sealed seeds for led subsets.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DkgRound3Msg {
+    /// `(U, H_tU)` for led subsets, ascending.
+    pub t_commits: Vec<(SubsetMask, [u8; 32])>,
+    /// One dealing per led subset and co-holder, ascending by `(U, recipient)`.
+    pub dealings: Vec<SubsetDealing>,
+}
+
+impl DkgRound3Msg {
+    /// Canonical encoding.
+    pub fn encode(&self) -> Vec<u8> {
+        let mut e = encoder(3);
+        encode_masked_hashes(&mut e, &self.t_commits);
+        e.u16(u16::try_from(self.dealings.len()).unwrap_or(u16::MAX));
+        for dealing in &self.dealings {
+            e.u8(dealing.mask.get());
+            e.u16(dealing.recipient.get());
+            dealing.sealed.encode_into(&mut e);
         }
         e.finish()
     }
 }
 
-impl Decode for DkgDeal {
+impl Decode for DkgRound3Msg {
     fn decode(bytes: &[u8]) -> Result<Self, Error> {
-        let mut d = Decoder::new(bytes)?;
-        version(&mut d)?;
-        let commitments = decode_points(&mut d)?;
-        let count = count(&mut d)?;
-        let mut dealings = Vec::with_capacity(count);
-        let mut previous = None;
+        let mut d = decoder(bytes, 3)?;
+        let t_commits = decode_masked_hashes(&mut d)?;
+        let count = d.u16()?;
+        if count > u16::from(u8::MAX) {
+            return Err(Error::LimitExceeded);
+        }
+        let mut dealings = Vec::with_capacity(usize::from(count));
         for _ in 0..count {
-            let index = index_after(&mut d, &mut previous)?;
-            dealings.push((index, SealedDealing::decode(d.lp(MESSAGE_CAP)?)?));
+            let mask = SubsetMask::new(d.u8()?)?;
+            let recipient = MemberIndex::new(d.u16()?)?;
+            let sealed = SealedDealing::decode_from(&mut d)?;
+            dealings.push(SubsetDealing {
+                mask,
+                recipient,
+                sealed,
+            });
         }
         d.finish()?;
         Ok(Self {
-            commitments,
+            t_commits,
             dealings,
         })
     }
 }
 
-/// R2: dealers whose dealing failed for the sender. Details: TC-2220
-#[derive(Debug)]
-pub struct DkgComplaints {
-    pub(crate) dealers: Vec<MemberIndex>,
-}
-
-impl DkgComplaints {
-    /// `01 || count:u16 || [dealer:u16]`, strictly increasing. Details: TC-2220
-    pub fn encode(&self) -> Vec<u8> {
-        let mut e = Encoder::new();
-        e.u8(VERSION);
-        e.u16(self.dealers.len() as u16);
-        for dealer in &self.dealers {
-            e.u16(dealer.get());
-        }
-        e.finish()
-    }
-}
-
-impl Decode for DkgComplaints {
-    fn decode(bytes: &[u8]) -> Result<Self, Error> {
-        let mut d = Decoder::new(bytes)?;
-        version(&mut d)?;
-        let count = count(&mut d)?;
-        let mut dealers = Vec::with_capacity(count);
-        let mut previous = None;
-        for _ in 0..count {
-            dealers.push(index_after(&mut d, &mut previous)?);
-        }
-        d.finish()?;
-        Ok(Self { dealers })
-    }
-}
-
-/// R3: a dealer's published pairs for complaining recipients. Details: TC-2220
-#[derive(Debug)]
-pub struct DkgAnswers {
-    pub(crate) answers: Vec<(MemberIndex, SharePair)>,
-}
-
-impl DkgAnswers {
-    /// `01 || count:u16 || [(recipient:u16 || value:32 || blinding:32)]`. Details: TC-2220
-    pub fn encode(&self) -> Vec<u8> {
-        encode_pairs(&self.answers)
-    }
-}
-
-impl Decode for DkgAnswers {
-    fn decode(bytes: &[u8]) -> Result<Self, Error> {
-        Ok(Self {
-            answers: decode_pairs(bytes)?,
-        })
-    }
-}
-
-/// R4: a qualified dealer's Feldman coefficients. Details: TC-2220
-#[derive(Debug)]
-pub struct DkgFeldman {
-    pub(crate) commitments: Vec<G2>,
-}
-
-impl DkgFeldman {
-    /// `01 || t:u16 || A_k:96…`. Details: TC-2220
-    pub fn encode(&self) -> Vec<u8> {
-        let mut e = Encoder::new();
-        e.u8(VERSION);
-        encode_points(&mut e, &self.commitments);
-        e.finish()
-    }
-}
-
-impl Decode for DkgFeldman {
-    fn decode(bytes: &[u8]) -> Result<Self, Error> {
-        let mut d = Decoder::new(bytes)?;
-        version(&mut d)?;
-        let commitments = decode_points(&mut d)?;
-        d.finish()?;
-        Ok(Self { commitments })
-    }
-}
-
-/// R5: the sender's Pedersen-valid, Feldman-invalid pairs by dealer. Details: TC-2220
-#[derive(Debug)]
-pub struct DkgExtractionComplaints {
-    pub(crate) complaints: Vec<(MemberIndex, SharePair)>,
-}
-
-impl DkgExtractionComplaints {
-    /// Same layout as R3, keyed by dealer. Details: TC-2220
-    pub fn encode(&self) -> Vec<u8> {
-        encode_pairs(&self.complaints)
-    }
-}
-
-impl Decode for DkgExtractionComplaints {
-    fn decode(bytes: &[u8]) -> Result<Self, Error> {
-        Ok(Self {
-            complaints: decode_pairs(bytes)?,
-        })
-    }
-}
-
-/// R6: the sender's pairs for every reconstructed dealer. Details: TC-2220
-#[derive(Debug)]
-pub struct DkgReconstruction {
-    pub(crate) values: Vec<(MemberIndex, SharePair)>,
-}
-
-impl DkgReconstruction {
-    /// Same layout as R3, keyed by dealer. Details: TC-2220
-    pub fn encode(&self) -> Vec<u8> {
-        encode_pairs(&self.values)
-    }
-}
-
-impl Decode for DkgReconstruction {
-    fn decode(bytes: &[u8]) -> Result<Self, Error> {
-        Ok(Self {
-            values: decode_pairs(bytes)?,
-        })
-    }
-}
-
-/// An unsigned member envelope for one round; the node signs `signing_preimage`. Details: TC-2220
+/// Round 4: complaints and `t_U` reveals.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct DkgMessage {
-    round: u8,
-    body: Vec<u8>,
+pub struct DkgRound4Msg {
+    /// Subsets whose dealing to the sender failed to open or match `C_U`.
+    pub complaints: Vec<SubsetMask>,
+    /// `(U, PackPolyQVec(t_U))` for led subsets, ascending.
+    pub t_reveals: Vec<(SubsetMask, Vec<u8>)>,
 }
 
-impl DkgMessage {
-    fn new(
-        c: &AuthorizedCeremony,
-        round: u8,
-        me: MemberIndex,
-        payload: &[u8],
-    ) -> Result<Self, Error> {
+impl DkgRound4Msg {
+    /// Canonical encoding.
+    pub fn encode(&self) -> Vec<u8> {
+        let mut e = encoder(4);
+        e.u8(u8::try_from(self.complaints.len()).unwrap_or(u8::MAX));
+        for mask in &self.complaints {
+            e.u8(mask.get());
+        }
+        e.u8(u8::try_from(self.t_reveals.len()).unwrap_or(u8::MAX));
+        for (mask, packed) in &self.t_reveals {
+            e.u8(mask.get());
+            e.fixed(packed);
+        }
+        e.finish()
+    }
+}
+
+impl Decode for DkgRound4Msg {
+    fn decode(bytes: &[u8]) -> Result<Self, Error> {
+        let mut d = decoder(bytes, 4)?;
+        let count = d.u8()?;
+        let mut complaints = Vec::with_capacity(usize::from(count));
+        for _ in 0..count {
+            complaints.push(SubsetMask::new(d.u8()?)?);
+        }
+        let count = d.u8()?;
+        let mut t_reveals = Vec::with_capacity(usize::from(count));
+        for _ in 0..count {
+            let mask = SubsetMask::new(d.u8()?)?;
+            t_reveals.push((mask, d.fixed::<VECK_Q_BYTES>()?.to_vec()));
+        }
+        d.finish()?;
         Ok(Self {
-            round,
-            body: ceremony_message_body(c, round, MemberCohort::Recipients, me, payload)?,
+            complaints,
+            t_reveals,
         })
     }
-    /// Round number of this envelope. Details: TC-2220
-    pub fn round(&self) -> u8 {
-        self.round
-    }
-    /// Exact canonical member envelope bytes. Details: TC-2220
-    pub fn body(&self) -> &[u8] {
-        &self.body
-    }
-    /// `TH(CEREMONY_MSG, body)`, signed with the member's node key. Details: TC-2220
-    pub fn signing_preimage(&self) -> Vec<u8> {
-        dst::tagged_hash(dst::CEREMONY_MSG, &self.body).to_vec()
+}
+
+/// Round 5: audit outcome.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum DkgRound5Msg {
+    /// Every held subset audited; `SHA-256` of the computed quorum verifying key.
+    Ok([u8; 32]),
+    /// Held subsets whose revealed `t_U` differs from `A s1 + s2`.
+    LatticeMismatch(Vec<SubsetMask>),
+}
+
+impl DkgRound5Msg {
+    /// Canonical encoding.
+    pub fn encode(&self) -> Vec<u8> {
+        let mut e = encoder(5);
+        match self {
+            Self::Ok(hash) => {
+                e.u8(0);
+                e.fixed(hash);
+            }
+            Self::LatticeMismatch(masks) => {
+                e.u8(1);
+                e.u8(u8::try_from(masks.len()).unwrap_or(u8::MAX));
+                for mask in masks {
+                    e.u8(mask.get());
+                }
+            }
+        }
+        e.finish()
     }
 }
 
-// --------------------------------------------------------------- outputs
-
-/// Why a dealer is outside QUAL. Details: TC-2220
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum DisqualifyReason {
-    /// No R1 message in closed R1. Details: TC-2220
-    MissingDeal,
-    /// R1 failed to decode or had the wrong commitment count or recipient set. Details: TC-2220
-    MalformedDeal,
-    /// Conflicting authenticated content in R1, R2 or R3. Details: TC-2220
-    Equivocated {
-        /// Round of the conflicting messages. Details: TC-2220
-        round: u8,
-    },
-    /// At least t distinct recipients complained. Details: TC-2220
-    Complaints,
-    /// A required answer is absent from closed R3. Details: TC-2220
-    MissingAnswer,
-    /// A published answer fails the Pedersen relation. Details: TC-2220
-    InvalidAnswer,
+impl Decode for DkgRound5Msg {
+    fn decode(bytes: &[u8]) -> Result<Self, Error> {
+        let mut d = decoder(bytes, 5)?;
+        let out = match d.u8()? {
+            0 => Self::Ok(d.fixed()?),
+            1 => {
+                let count = d.u8()?;
+                let mut masks = Vec::with_capacity(usize::from(count));
+                for _ in 0..count {
+                    masks.push(SubsetMask::new(d.u8()?)?);
+                }
+                if masks.is_empty() {
+                    return Err(Error::InvalidEncoding);
+                }
+                Self::LatticeMismatch(masks)
+            }
+            _ => return Err(Error::InvalidEncoding),
+        };
+        d.finish()?;
+        Ok(out)
+    }
 }
 
-/// Public outcome shared by members and the transcript verifier. Details: TC-2220
-#[derive(Clone, Debug)]
+/// Public ceremony output.
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DkgOutput {
-    /// Summed Feldman polynomial, master key and public shares. Details: TC-2220
-    pub public: PublicMaterial,
-    /// Qualified dealers fixed after closed R3. Details: TC-2220
-    pub qual: BTreeSet<MemberIndex>,
-    /// Dealers outside QUAL with the first applicable reason. Details: TC-2220
-    pub disqualified: BTreeMap<MemberIndex, DisqualifyReason>,
-    /// QUAL dealers whose Feldman coefficients were recovered from R6. Details: TC-2220
-    pub reconstructed: BTreeSet<MemberIndex>,
-    /// Transcript link after the last closed round. Details: TC-2220
+    /// Quorum ML-DSA-65 verifying key `pkEncode(rho, t1)`.
+    pub quorum_verifying_key: Box<[u8; PK_LEN]>,
+    /// Fresh epoch X-Wing key per member, index-ordered.
+    pub member_epoch_xwing_pks: Vec<(MemberIndex, XWingPublicKey)>,
+    /// `SHA-256(PackPolyQVec(t_U))` per subset, canonical order.
+    pub subset_t_hashes: Vec<(SubsetMask, [u8; 32])>,
+    /// Hash of the fifth closed round.
     pub transcript_hash: TranscriptHash,
 }
 
-/// One owner closure and its exact ordered member statements. Details: TC-2220
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct DkgRoundRecord {
-    /// Signed owner closure. Details: TC-2220
-    pub closure: SignedStatement,
-    /// Member statements in owner order. Details: TC-2220
-    pub messages: Vec<SignedStatement>,
-}
-
-/// Raw signed rounds R1..R5, plus R6 when reconstruction is required. Details: TC-2220
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct DkgTranscript {
-    /// Round records in order. Details: TC-2220
-    pub rounds: Vec<DkgRoundRecord>,
-}
-
-// ------------------------------------------------------------ public rules
-
-enum Sent<'a, M> {
-    One(&'a RoundMessage<M>),
-    Conflicting,
-}
-impl<M> Clone for Sent<'_, M> {
-    fn clone(&self) -> Self {
-        *self
-    }
-}
-impl<M> Copy for Sent<'_, M> {}
-
-/// Group authenticated messages by sender; identical envelope bytes are one message.
-fn by_sender<M>(round: &ClosedRound<M>) -> BTreeMap<MemberIndex, Sent<'_, M>> {
-    let mut senders = BTreeMap::new();
-    for message in round.messages() {
-        match senders.entry(message.member()) {
-            Entry::Vacant(slot) => {
-                slot.insert(Sent::One(message));
-            }
-            Entry::Occupied(mut slot) => {
-                if let Sent::One(first) = *slot.get() {
-                    if first.statement().bytes != message.statement().bytes {
-                        slot.insert(Sent::Conflicting);
-                    }
-                }
-            }
+impl DkgOutput {
+    /// Certificate material: recipient identities and keys with the ceremony output.
+    pub fn public_material(
+        &self,
+        ceremony: &AuthorizedCeremony,
+    ) -> Result<PublicMaterial, CertError> {
+        let mut members = Vec::with_capacity(ceremony.recipients().len());
+        for r in ceremony.recipients() {
+            let epoch_xwing_pk = self
+                .member_epoch_xwing_pks
+                .iter()
+                .find(|(i, _)| *i == r.index)
+                .map(|(_, pk)| pk.clone())
+                .ok_or(CertError::InvalidMembers)?;
+            members.push(CertMember {
+                index: r.index,
+                node: r.node.clone(),
+                mldsa65_vk: r.mldsa65_vk.clone(),
+                epoch_xwing_pk,
+            });
         }
+        PublicMaterial::new(
+            ceremony.threshold(),
+            *self.quorum_verifying_key,
+            self.subset_t_hashes.clone(),
+            members,
+        )
     }
-    senders
-}
 
-fn decoded<'a, M>(sent: Option<Sent<'a, M>>) -> Option<&'a M> {
-    match sent {
-        Some(Sent::One(message)) => message.payload().as_ref().ok(),
-        _ => None,
-    }
-}
-
-fn single<M>(senders: &BTreeMap<MemberIndex, Sent<'_, M>>) -> BTreeSet<MemberIndex> {
-    senders
-        .iter()
-        .filter(|(_, sent)| matches!(sent, Sent::One(_)))
-        .map(|(i, _)| *i)
-        .collect()
-}
-
-fn evaluate_points(points: &[G2], x: MemberIndex) -> G2 {
-    let x = Scalar::from_u64(u64::from(x.get()));
-    points
-        .iter()
-        .rev()
-        .fold(G2::identity(), |acc, point| acc.mul(&x).add(point))
-}
-
-fn pedersen_h() -> G2 {
-    hash_g2(PEDERSEN_H_MESSAGE, dst::PEDERSEN_H)
-}
-
-fn commitment_hash(points: &[G2]) -> [u8; 32] {
-    let mut e = Encoder::new();
-    encode_points(&mut e, points);
-    dst::tagged_hash(dst::COMMITMENTS, &e.finish())
-}
-
-fn times_linear(polynomial: &[Scalar], root: &Scalar) -> Vec<Scalar> {
-    let zero = Scalar::from_u64(0);
-    let below = core::iter::once(&zero).chain(polynomial.iter());
-    let at = polynomial.iter().map(Some).chain(core::iter::once(None));
-    below
-        .zip(at)
-        .map(|(below, at)| match at {
-            Some(at) => below.sub(&at.mul(root)),
-            None => below.add(&zero),
-        })
-        .collect()
-}
-
-/// Coefficients of the unique polynomial through the supplied distinct points.
-fn interpolate(points: &[(Scalar, &Scalar)]) -> Result<Vec<Scalar>, Error> {
-    let mut coefficients: Vec<Scalar> = points.iter().map(|_| Scalar::from_u64(0)).collect();
-    for (m, (xm, ym)) in points.iter().enumerate() {
-        let mut basis = vec![Scalar::from_u64(1)];
-        let mut denominator = Scalar::from_u64(1);
-        for (l, (xl, _)) in points.iter().enumerate() {
-            if l != m {
-                basis = times_linear(&basis, xl);
-                denominator = denominator.mul(&xm.sub(xl));
+    /// Candidate certificate body with the lineage fields required by the ceremony kind.
+    pub fn candidate_body(
+        &self,
+        ceremony: &AuthorizedCeremony,
+        current: Option<&VerifiedCertificate>,
+    ) -> Result<CertificateBody, CertError> {
+        let statement = ceremony.statement();
+        let material = self.public_material(ceremony)?;
+        let t = ceremony.threshold().t();
+        let (genesis_t, previous) = match (ceremony.kind(), current) {
+            (CeremonyKind::Genesis, None) => (t, None),
+            (CeremonyKind::Rekey, Some(c)) => (t, Some((c.digest(), *c.quorum_verifying_key()))),
+            (CeremonyKind::Reshare | CeremonyKind::Refresh, Some(c)) => (
+                c.body().genesis_t(),
+                Some((c.digest(), *c.quorum_verifying_key())),
+            ),
+            _ => return Err(CertError::InvalidLineage),
+        };
+        if let Some(c) = current {
+            if statement.current != Some(c.digest()) {
+                return Err(CertError::InvalidLineage);
             }
         }
-        let scale = ym.mul(&denominator.inverse()?);
-        for (coefficient, b) in coefficients.iter_mut().zip(&basis) {
-            *coefficient = coefficient.add(&b.mul(&scale));
-        }
+        CertificateBody::new(
+            statement.network.clone(),
+            statement.owner.clone(),
+            statement.rekey,
+            statement.epoch,
+            genesis_t,
+            material,
+            self.transcript_hash,
+            previous,
+        )
     }
-    Ok(coefficients)
 }
 
-/// Public ceremony state; members and the verifier apply identical rules.
+/// Public state accumulated while replaying closed rounds.
 struct Public {
-    ceremony: AuthorizedCeremony,
-    h: G2,
-    previous: TranscriptHash,
-    /// Valid R1 commitments of dealers not yet disqualified; QUAL after R3.
-    commitments: BTreeMap<MemberIndex, Vec<G2>>,
-    disqualified: BTreeMap<MemberIndex, DisqualifyReason>,
-    complaints: BTreeMap<MemberIndex, BTreeSet<MemberIndex>>,
-    equivocated: BTreeSet<MemberIndex>,
-    feldman: BTreeMap<MemberIndex, Vec<G2>>,
-    faulted: BTreeSet<MemberIndex>,
-    /// Members with exactly one envelope in closed R4 and in closed R5.
-    single_r4: BTreeSet<MemberIndex>,
-    single_r5: BTreeSet<MemberIndex>,
+    cd: [u8; 32],
+    threshold: Threshold,
+    transcript: TranscriptHash,
+    rho_commits: Vec<[u8; 32]>,
+    epoch_pks: Vec<XWingPublicKey>,
+    seed_commits: Vec<(SubsetMask, [u8; 32])>,
+    rho: [u8; 32],
+    a_hat: Option<Box<Matrix>>,
+    t_commits: Vec<(SubsetMask, [u8; 32])>,
+    dealings: Vec<SubsetDealing>,
+    t_values: Vec<(SubsetMask, Vec<u8>)>,
+    qvk: Option<Box<[u8; PK_LEN]>>,
 }
 
 impl Public {
-    fn new(c: &AuthorizedCeremony) -> Result<Self, Error> {
-        if !matches!(c.kind(), CeremonyKind::Genesis | CeremonyKind::Rekey) {
-            return Err(Error::InvalidCeremony);
+    fn new(c: &AuthorizedCeremony) -> Self {
+        Self {
+            cd: c.digest(),
+            threshold: c.threshold(),
+            transcript: TranscriptHash::new(c.digest()),
+            rho_commits: Vec::new(),
+            epoch_pks: Vec::new(),
+            seed_commits: Vec::new(),
+            rho: [0; 32],
+            a_hat: None,
+            t_commits: Vec::new(),
+            dealings: Vec::new(),
+            t_values: Vec::new(),
+            qvk: None,
         }
-        c.threshold().check_genesis_budget()?;
-        Ok(Self {
-            ceremony: c.clone(),
-            h: pedersen_h(),
-            previous: dkg_initial_transcript(c),
-            commitments: BTreeMap::new(),
-            disqualified: BTreeMap::new(),
-            complaints: BTreeMap::new(),
-            equivocated: BTreeSet::new(),
-            feldman: BTreeMap::new(),
-            faulted: BTreeSet::new(),
-            single_r4: BTreeSet::new(),
-            single_r5: BTreeSet::new(),
-        })
     }
 
-    fn threshold(&self) -> Threshold {
-        self.ceremony.threshold()
-    }
-
-    fn t(&self) -> usize {
-        usize::from(self.threshold().t())
-    }
-
-    fn members(&self) -> impl Iterator<Item = MemberIndex> + '_ {
-        self.ceremony.recipients().iter().map(|r| r.index)
-    }
-
-    fn in_cohort(&self, index: MemberIndex) -> bool {
-        index.get() <= self.threshold().n()
-    }
-
-    /// The closed round must belong to this ceremony, phase and exact previous link.
-    fn bind<M>(&mut self, round: &ClosedRound<M>, expected: u8) -> Result<(), Error> {
-        if round.ceremony_digest() != self.ceremony.digest()
-            || round.round() != expected
-            || round.previous_hash() != self.previous
+    /// One decoded message per member, index-ordered; any gap or duplicate aborts.
+    fn collect<'a, M>(
+        &mut self,
+        closed: &'a ClosedRound<M>,
+        round: u8,
+        own: Option<(MemberIndex, &[u8])>,
+    ) -> Result<Vec<&'a M>, Error> {
+        if closed.ceremony_digest() != self.cd
+            || closed.round() != round
+            || closed.previous_hash() != self.transcript
         {
             return Err(Error::InvalidRound);
         }
-        self.previous = round.transcript_hash();
-        Ok(())
-    }
-
-    fn pedersen(&self, pair: &SharePair, commitments: &[G2], x: MemberIndex) -> bool {
-        G2::generator()
-            .mul(&pair.value)
-            .add(&self.h.mul(&pair.blinding))
-            == evaluate_points(commitments, x)
-    }
-
-    fn deals<'r>(
-        &mut self,
-        r1: &'r ClosedRound<DkgDeal>,
-    ) -> Result<BTreeMap<MemberIndex, &'r DkgDeal>, Error> {
-        self.bind(r1, DEAL)?;
-        let senders = by_sender(r1);
-        let t = self.t();
-        let n = self.threshold().n();
-        let mut valid = BTreeMap::new();
-        for i in self.members().collect::<Vec<_>>() {
-            let reason = match senders.get(&i).copied() {
-                None => Some(DisqualifyReason::MissingDeal),
-                Some(Sent::Conflicting) => Some(DisqualifyReason::Equivocated { round: DEAL }),
-                Some(Sent::One(message)) => match message.payload() {
-                    Ok(deal)
-                        if deal.commitments.len() == t
-                            && deal.dealings.iter().map(|(j, _)| j.get()).eq(1..=n) =>
-                    {
-                        self.commitments.insert(i, deal.commitments.clone());
-                        valid.insert(i, deal);
-                        None
-                    }
-                    _ => Some(DisqualifyReason::MalformedDeal),
-                },
-            };
-            if let Some(reason) = reason {
-                self.disqualified.insert(i, reason);
-            }
-        }
-        Ok(valid)
-    }
-
-    fn complaints(&mut self, r2: &ClosedRound<DkgComplaints>) -> Result<(), Error> {
-        self.bind(r2, COMPLAIN)?;
-        for (j, sent) in by_sender(r2) {
-            match sent {
-                Sent::Conflicting => {
-                    self.equivocated.insert(j);
-                }
-                Sent::One(message) => {
-                    let Ok(list) = message.payload() else {
-                        continue;
-                    };
-                    if !list.dealers.iter().all(|i| self.in_cohort(*i)) {
-                        continue;
-                    }
-                    for i in list.dealers.iter().filter(|i| **i != j) {
-                        self.complaints.entry(*i).or_default().insert(j);
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// Fix QUAL; return valid required answers addressed to `recipient`.
-    fn answers(
-        &mut self,
-        r3: &ClosedRound<DkgAnswers>,
-        recipient: Option<MemberIndex>,
-    ) -> Result<BTreeMap<MemberIndex, SharePair>, Error> {
-        self.bind(r3, ANSWER)?;
-        let senders = by_sender(r3);
-        let empty = BTreeSet::new();
-        let mut replacements = BTreeMap::new();
-        let mut removed = BTreeMap::new();
-        for (i, commitments) in &self.commitments {
-            let required = self.complaints.get(i).unwrap_or(&empty);
-            let answers = decoded(senders.get(i).copied())
-                .filter(|a| a.answers.iter().all(|(j, _)| self.in_cohort(*j)));
-            let reason = if self.equivocated.contains(i) {
-                Some(DisqualifyReason::Equivocated { round: COMPLAIN })
-            } else if matches!(senders.get(i), Some(Sent::Conflicting)) {
-                Some(DisqualifyReason::Equivocated { round: ANSWER })
-            } else if required.len() >= self.t() {
-                Some(DisqualifyReason::Complaints)
-            } else if answers.is_some_and(|a| {
-                a.answers
-                    .iter()
-                    .any(|(j, pair)| !self.pedersen(pair, commitments, *j))
-            }) {
-                Some(DisqualifyReason::InvalidAnswer)
-            } else if !required
+        if let Some((me, sent)) = own {
+            let mine: Vec<_> = closed
+                .messages()
                 .iter()
-                .all(|j| answers.is_some_and(|a| a.answers.iter().any(|(k, _)| k == j)))
-            {
-                Some(DisqualifyReason::MissingAnswer)
-            } else {
-                None
-            };
-            match reason {
-                Some(reason) => {
-                    removed.insert(*i, reason);
-                }
-                None => {
-                    if let (Some(me), Some(answers)) = (recipient, answers) {
-                        if required.contains(&me) {
-                            if let Some((_, pair)) = answers.answers.iter().find(|(j, _)| *j == me)
-                            {
-                                replacements.insert(*i, pair.duplicate());
-                            }
-                        }
-                    }
-                }
+                .filter(|m| m.member() == me && m.cohort() == MemberCohort::Recipients)
+                .collect();
+            match mine.as_slice() {
+                [only] if only.statement().bytes == sent => {}
+                _ => return Err(Error::OwnMessageOmitted),
             }
         }
-        for (i, reason) in removed {
-            self.commitments.remove(&i);
-            self.disqualified.insert(i, reason);
+        let mut out = Vec::with_capacity(usize::from(self.threshold.n()));
+        for i in 1..=self.threshold.n() {
+            let index = MemberIndex::new(i)?;
+            let mut found = closed
+                .messages()
+                .iter()
+                .filter(|m| m.member() == index && m.cohort() == MemberCohort::Recipients);
+            let first = found.next().ok_or(Error::InsufficientQualified)?;
+            if found.next().is_some() {
+                return Err(Error::InsufficientQualified);
+            }
+            out.push(
+                first
+                    .payload()
+                    .as_ref()
+                    .map_err(|_| Error::InsufficientQualified)?,
+            );
         }
-        if self.commitments.len() < self.t() {
+        if closed.messages().len() != out.len() {
             return Err(Error::InsufficientQualified);
         }
-        Ok(replacements)
+        self.transcript = closed.transcript_hash();
+        Ok(out)
     }
 
-    fn qual(&self) -> BTreeSet<MemberIndex> {
-        self.commitments.keys().copied().collect()
-    }
-
-    fn extract(&mut self, r4: &ClosedRound<DkgFeldman>) -> Result<(), Error> {
-        self.bind(r4, EXTRACT)?;
-        let senders = by_sender(r4);
-        self.single_r4 = single(&senders);
-        let t = self.t();
-        for i in self.qual() {
-            match decoded(senders.get(&i).copied()) {
-                Some(feldman) if feldman.commitments.len() == t => {
-                    self.feldman.insert(i, feldman.commitments.clone());
-                }
-                _ => {
-                    self.faulted.insert(i);
-                }
+    fn round1(&mut self, msgs: &[&DkgRound1Msg]) -> Result<(), Error> {
+        for (position, msg) in msgs.iter().enumerate() {
+            let index = MemberIndex::new(
+                u16::try_from(position)
+                    .map_err(|_| Error::InvalidIndex)?
+                    .saturating_add(1),
+            )?;
+            let masks: Vec<SubsetMask> = msg.seed_commits.iter().map(|(m, _)| *m).collect();
+            if masks != led_subsets(index, self.threshold)
+                || self.epoch_pks.contains(&msg.epoch_xwing_pk)
+            {
+                return Err(Error::CeremonyAborted);
             }
+            self.rho_commits.push(msg.rho_commit);
+            self.epoch_pks.push(msg.epoch_xwing_pk.clone());
+            self.seed_commits.extend(msg.seed_commits.iter().cloned());
         }
+        self.seed_commits.sort_by_key(|(m, _)| m.get());
         Ok(())
     }
 
-    /// Apply closed R5; return whether R6 is required.
-    fn barrier(&mut self, r5: &ClosedRound<DkgExtractionComplaints>) -> Result<bool, Error> {
-        self.bind(r5, EXTRACTION_COMPLAINTS)?;
-        let senders = by_sender(r5);
-        self.single_r5 = single(&senders);
-        let mut upheld = BTreeSet::new();
-        for (j, sent) in &senders {
-            let Some(list) = decoded(Some(*sent)) else {
-                continue;
-            };
-            for (i, pair) in &list.complaints {
-                if i == j || self.faulted.contains(i) {
-                    continue;
-                }
-                let (Some(commitments), Some(feldman)) =
-                    (self.commitments.get(i), self.feldman.get(i))
-                else {
-                    continue;
-                };
-                if self.pedersen(pair, commitments, *j)
-                    && G2::generator().mul(&pair.value) != evaluate_points(feldman, *j)
-                {
-                    upheld.insert(*i);
-                }
+    fn round2(&mut self, msgs: &[&DkgRound2Msg]) -> Result<(), Error> {
+        let mut parts: Vec<&[u8]> = vec![&self.cd];
+        for ((position, msg), commit) in msgs.iter().enumerate().zip(&self.rho_commits) {
+            let index = MemberIndex::new(
+                u16::try_from(position)
+                    .map_err(|_| Error::InvalidIndex)?
+                    .saturating_add(1),
+            )?;
+            if !bool::from(rho_commit(&self.cd, index, &msg.rho).ct_eq(commit)) {
+                return Err(Error::CommitmentMismatch);
             }
+            parts.push(&msg.rho);
         }
-        self.faulted.extend(upheld);
-        // At least t QUAL dealers must remain unreconstructed before any R6.
-        if self.commitments.len().saturating_sub(self.faulted.len()) < self.t() {
-            return Err(Error::ExcessiveReconstruction);
-        }
-        Ok(!self.faulted.is_empty())
-    }
-
-    fn reconstruct(&mut self, r6: &ClosedRound<DkgReconstruction>) -> Result<(), Error> {
-        self.bind(r6, RECONSTRUCT)?;
-        let senders = by_sender(r6);
-        // A member publishes R6 only after finding its own R4 and R5 in the
-        // closed rounds; an R6 sender without exactly one of each contributes
-        // no values.
-        let t = self.t();
-        for i in self.faulted.clone() {
-            let commitments = self.commitments.get(&i).ok_or(Error::InvalidRound)?;
-            let points: Vec<(Scalar, &Scalar)> = senders
-                .iter()
-                .filter(|(m, _)| self.single_r4.contains(m) && self.single_r5.contains(m))
-                .filter_map(|(m, sent)| {
-                    let list = decoded(Some(*sent))?;
-                    let (_, pair) = list.values.iter().find(|(k, _)| *k == i)?;
-                    self.pedersen(pair, commitments, *m)
-                        .then(|| (Scalar::from_u64(u64::from(m.get())), &pair.value))
-                })
-                .take(t)
-                .collect();
-            if points.len() < t {
-                return Err(Error::InsufficientRecovery);
-            }
-            let coefficients = interpolate(&points)?;
-            let recovered = coefficients
-                .iter()
-                .map(|a| G2::generator().mul(a))
-                .collect();
-            self.feldman.insert(i, recovered);
-        }
+        self.rho = tagged_hash_parts(DKG_RHO, &parts);
+        self.a_hat = Some(expand_a(&self.rho));
         Ok(())
     }
 
-    fn output(&self) -> Result<DkgOutput, Error> {
-        let mut sums: Vec<G2> = (0..self.t()).map(|_| G2::identity()).collect();
-        for i in self.commitments.keys() {
-            let feldman = self.feldman.get(i).ok_or(Error::InvalidRound)?;
-            for (sum, coefficient) in sums.iter_mut().zip(feldman) {
-                *sum = sum.add(coefficient);
+    fn round3(&mut self, msgs: &[&DkgRound3Msg]) -> Result<(), Error> {
+        for (position, msg) in msgs.iter().enumerate() {
+            let index = MemberIndex::new(
+                u16::try_from(position)
+                    .map_err(|_| Error::InvalidIndex)?
+                    .saturating_add(1),
+            )?;
+            let led = led_subsets(index, self.threshold);
+            let masks: Vec<SubsetMask> = msg.t_commits.iter().map(|(m, _)| *m).collect();
+            let expected: Vec<(SubsetMask, MemberIndex)> = led
+                .iter()
+                .flat_map(|mask| co_holders(*mask).into_iter().map(move |j| (*mask, j)))
+                .collect();
+            let got: Vec<(SubsetMask, MemberIndex)> =
+                msg.dealings.iter().map(|d| (d.mask, d.recipient)).collect();
+            if masks != led || got != expected {
+                return Err(Error::CeremonyAborted);
             }
+            self.t_commits.extend(msg.t_commits.iter().cloned());
+            self.dealings.extend(msg.dealings.iter().cloned());
+        }
+        self.t_commits.sort_by_key(|(m, _)| m.get());
+        Ok(())
+    }
+
+    fn round4(&mut self, msgs: &[&DkgRound4Msg]) -> Result<(), Error> {
+        if msgs.iter().any(|m| !m.complaints.is_empty()) {
+            return Err(Error::CeremonyAborted);
+        }
+        let mut t_sum: VecK = zero_vec();
+        for (position, msg) in msgs.iter().enumerate() {
+            let index = MemberIndex::new(
+                u16::try_from(position)
+                    .map_err(|_| Error::InvalidIndex)?
+                    .saturating_add(1),
+            )?;
+            let masks: Vec<SubsetMask> = msg.t_reveals.iter().map(|(m, _)| *m).collect();
+            if masks != led_subsets(index, self.threshold) {
+                return Err(Error::CeremonyAborted);
+            }
+            for (mask, packed) in &msg.t_reveals {
+                let committed = self
+                    .t_commits
+                    .iter()
+                    .find(|(m, _)| m == mask)
+                    .map(|(_, h)| h)
+                    .ok_or(Error::CeremonyAborted)?;
+                if !bool::from(t_commit(&self.cd, *mask, packed).ct_eq(committed)) {
+                    return Err(Error::CommitmentMismatch);
+                }
+                let t_u: VecK = unpack_poly_q_vec(packed).ok_or(Error::CeremonyAborted)?;
+                vec_add_assign(&mut t_sum, &t_u);
+                self.t_values.push((*mask, packed.clone()));
+            }
+        }
+        self.t_values.sort_by_key(|(m, _)| m.get());
+        self.qvk = Some(Box::new(quorum_verifying_key(&self.rho, &t_sum)));
+        Ok(())
+    }
+
+    fn qvk(&self) -> Result<&[u8; PK_LEN], Error> {
+        self.qvk.as_deref().ok_or(Error::InvalidRound)
+    }
+
+    fn round5(&self, msgs: &[&DkgRound5Msg]) -> Result<DkgOutput, Error> {
+        let hash = sha256(self.qvk()?);
+        for msg in msgs {
+            match msg {
+                DkgRound5Msg::Ok(h) if bool::from(h.ct_eq(&hash)) => {}
+                _ => return Err(Error::CeremonyAborted),
+            }
+        }
+        let mut member_epoch_xwing_pks = Vec::with_capacity(self.epoch_pks.len());
+        for (position, pk) in self.epoch_pks.iter().enumerate() {
+            let index = MemberIndex::new(
+                u16::try_from(position)
+                    .map_err(|_| Error::InvalidIndex)?
+                    .saturating_add(1),
+            )?;
+            member_epoch_xwing_pks.push((index, pk.clone()));
+        }
+        let mut subset_t_hashes = Vec::with_capacity(self.t_values.len());
+        for (mask, packed) in &self.t_values {
+            let t_u: VecK = unpack_poly_q_vec(packed).ok_or(Error::CeremonyAborted)?;
+            subset_t_hashes.push((*mask, subset_t_hash(&t_u)));
         }
         Ok(DkgOutput {
-            public: PublicMaterial::from_commitments(self.threshold(), sums)?,
-            qual: self.qual(),
-            disqualified: self.disqualified.clone(),
-            reconstructed: self.faulted.clone(),
-            transcript_hash: self.previous,
+            quorum_verifying_key: Box::new(*self.qvk()?),
+            member_epoch_xwing_pks,
+            subset_t_hashes,
+            transcript_hash: self.transcript,
         })
     }
 }
 
-// ------------------------------------------------------------ member states
-
-struct Polynomial {
-    values: Vec<Scalar>,
-    blinding: Vec<Scalar>,
+/// Member secrets held across rounds.
+struct Secrets {
+    key: MemberSigningKey,
+    ceremony_secret: CeremonyHpkeSecretKey,
+    epoch_seed: Zeroizing<[u8; 32]>,
+    rho: Zeroizing<[u8; 32]>,
+    held: Vec<(SubsetMask, Zeroizing<[u8; 32]>)>,
 }
 
-impl Polynomial {
-    fn at(&self, x: MemberIndex) -> SharePair {
-        let x = Scalar::from_u64(u64::from(x.get()));
-        SharePair {
-            value: poly::evaluate(&self.values, &x),
-            blinding: poly::evaluate(&self.blinding, &x),
-        }
+/// A member's ceremony state between rounds; each step consumes it.
+pub struct DkgMember {
+    ceremony: AuthorizedCeremony,
+    me: MemberIndex,
+    round: u8,
+    sent: Vec<u8>,
+    public: Public,
+    secrets: Secrets,
+}
+
+impl fmt::Debug for DkgMember {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DkgMember")
+            .field("member", &self.me)
+            .field("round", &self.round)
+            .finish_non_exhaustive()
     }
 }
 
-macro_rules! redacted {
-    ($($name:ident),*) => {$(
-        impl fmt::Debug for $name {
-            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str(concat!(stringify!($name), "([REDACTED])"))
+/// Start a ceremony: sample fresh secrets and sign the round-one message.
+pub fn dkg_start(
+    ceremony: &AuthorizedCeremony,
+    me: MemberIndex,
+    key: &MemberSigningKey,
+    ceremony_secret: CeremonyHpkeSecretKey,
+    rng: &mut impl CryptoRng,
+) -> Result<(DkgMember, SignedStatement), Error> {
+    let recipient = ceremony.recipient(me)?;
+    if recipient.mldsa65_vk != key.verifying_key()
+        || ceremony_secret.public_key()? != recipient.ceremony_xwing_pk
+    {
+        return Err(Error::WrongIdentity);
+    }
+    let cd = ceremony.digest();
+    let mut epoch_seed = Zeroizing::new([0u8; 32]);
+    rng.fill_bytes(epoch_seed.as_mut_slice());
+    let mut rho = Zeroizing::new([0u8; 32]);
+    rng.fill_bytes(rho.as_mut_slice());
+    let mut held = Vec::new();
+    let mut seed_commits = Vec::new();
+    for mask in led_subsets(me, ceremony.threshold()) {
+        let mut seed = Zeroizing::new([0u8; 32]);
+        rng.fill_bytes(seed.as_mut_slice());
+        seed_commits.push((mask, seed_commit(&cd, mask, &seed)));
+        held.push((mask, seed));
+    }
+    let msg = DkgRound1Msg {
+        rho_commit: rho_commit(&cd, me, &rho),
+        epoch_xwing_pk: xwing_pk_from_seed(&epoch_seed)?,
+        seed_commits,
+    };
+    let member = DkgMember {
+        public: Public::new(ceremony),
+        ceremony: ceremony.clone(),
+        me,
+        round: 1,
+        sent: Vec::new(),
+        secrets: Secrets {
+            key: key.clone(),
+            ceremony_secret,
+            epoch_seed,
+            rho,
+            held,
+        },
+    };
+    member.send(msg.encode())
+}
+
+impl DkgMember {
+    fn send(mut self, payload: Vec<u8>) -> Result<(Self, SignedStatement), Error> {
+        let signed = sign_ceremony_message(
+            &self.ceremony,
+            self.round,
+            MemberCohort::Recipients,
+            self.me,
+            &payload,
+            &self.secrets.key,
+        )?;
+        self.sent = signed.bytes.clone();
+        Ok((self, signed))
+    }
+
+    fn expect(&self, round: u8) -> Result<(), Error> {
+        if self.round != round {
+            return Err(Error::InvalidRound);
+        }
+        Ok(())
+    }
+
+    /// Member position.
+    pub fn member(&self) -> MemberIndex {
+        self.me
+    }
+
+    /// Consume closed round 1 and reveal `rho_i`.
+    pub fn round2(
+        mut self,
+        closed: &ClosedRound<DkgRound1Msg>,
+    ) -> Result<(Self, SignedStatement), Error> {
+        self.expect(1)?;
+        let msgs = self
+            .public
+            .collect(closed, 1, Some((self.me, &self.sent)))?;
+        self.public.round1(&msgs)?;
+        self.round = 2;
+        let payload = DkgRound2Msg {
+            rho: *self.secrets.rho,
+        }
+        .encode();
+        self.send(payload)
+    }
+
+    /// Consume closed round 2, derive `A`, commit to `t_U` and deal led seeds.
+    pub fn round3(
+        mut self,
+        closed: &ClosedRound<DkgRound2Msg>,
+        rng: &mut impl CryptoRng,
+    ) -> Result<(Self, SignedStatement), Error> {
+        self.expect(2)?;
+        let msgs = self
+            .public
+            .collect(closed, 2, Some((self.me, &self.sent)))?;
+        self.public.round2(&msgs)?;
+        let a_hat = self.public.a_hat.as_deref().ok_or(Error::InvalidRound)?;
+        let cd = self.public.cd;
+        let mut t_commits = Vec::new();
+        let mut dealings = Vec::new();
+        for (mask, seed) in &self.secrets.held {
+            let h_tu = t_commit(&cd, *mask, &pack_t(&subset_public(a_hat, seed)));
+            let c_u = seed_commit(&cd, *mask, seed);
+            t_commits.push((*mask, h_tu));
+            for j in co_holders(*mask) {
+                let pk = &self.ceremony.recipient(j)?.ceremony_xwing_pk;
+                let sealed = seal(
+                    pk,
+                    &dealing_info(&cd, *mask, j),
+                    &dealing_aad(&c_u, &h_tu),
+                    seed.as_slice(),
+                    rng,
+                )?;
+                dealings.push(SubsetDealing {
+                    mask: *mask,
+                    recipient: j,
+                    sealed,
+                });
             }
         }
-    )*};
-}
-
-/// Holds this member's polynomials and recipient key until closed R1. Details: TC-2220
-pub struct DkgDealt {
-    public: Public,
-    me: MemberIndex,
-    hpke: CeremonyHpkeSecretKey,
-    polynomial: Polynomial,
-}
-
-/// Holds the polynomials and private pairs until closed R2. Details: TC-2220
-pub struct DkgComplained {
-    public: Public,
-    me: MemberIndex,
-    polynomial: Polynomial,
-    pairs: BTreeMap<MemberIndex, SharePair>,
-}
-
-/// Holds the polynomials and private pairs until closed R3 fixes QUAL. Details: TC-2220
-pub struct DkgAnswered {
-    public: Public,
-    me: MemberIndex,
-    polynomial: Polynomial,
-    pairs: BTreeMap<MemberIndex, SharePair>,
-}
-
-/// Holds one private pair per QUAL dealer until closed R4. Details: TC-2220
-pub struct DkgExtracting {
-    public: Public,
-    me: MemberIndex,
-    pairs: BTreeMap<MemberIndex, SharePair>,
-}
-
-/// Holds the private pairs until the common closed R5. Details: TC-2220
-pub struct DkgAwaitingBarrier {
-    public: Public,
-    me: MemberIndex,
-    pairs: BTreeMap<MemberIndex, SharePair>,
-}
-
-/// Holds the private pairs until closed R6. Details: TC-2220
-pub struct DkgReconstructing {
-    public: Public,
-    me: MemberIndex,
-    pairs: BTreeMap<MemberIndex, SharePair>,
-}
-
-redacted!(
-    DkgDealt,
-    DkgComplained,
-    DkgAnswered,
-    DkgExtracting,
-    DkgAwaitingBarrier,
-    DkgReconstructing
-);
-
-/// The outcome of consuming the common closed R5. Details: TC-2220
-#[derive(Debug)]
-#[allow(
-    clippy::large_enum_variant,
-    reason = "Returned once per ceremony and moved immediately; variants mirror the R5 outcome."
-)]
-pub enum AfterBarrier {
-    /// No extraction fault or upheld R5 complaint. Details: TC-2220
-    Finished(CandidateShare, DkgOutput),
-    /// R6 is required; send the message and consume closed R6. Details: TC-2220
-    Reconstruct(DkgReconstructing, DkgMessage),
-}
-
-/// Validate the genesis or re-key context and local recipient key, then deal R1. Details: TC-2220
-pub fn dkg_start(
-    c: &AuthorizedCeremony,
-    me: MemberIndex,
-    hpke_sk: CeremonyHpkeSecretKey,
-    rng: &mut impl CryptoRngCore,
-) -> Result<(DkgDealt, DkgMessage), Error> {
-    let public = Public::new(c)?;
-    let own = c
-        .recipients()
-        .iter()
-        .find(|r| r.index == me)
-        .ok_or(Error::InvalidIndex)?;
-    if hpke_sk.public_key()?.encode() != own.hpke_public_key {
-        return Err(Error::ContextMismatch);
+        self.round = 3;
+        self.send(
+            DkgRound3Msg {
+                t_commits,
+                dealings,
+            }
+            .encode(),
+        )
     }
-    let t = public.t();
-    let polynomial = Polynomial {
-        values: (0..t).map(|_| Scalar::random(&mut *rng, true)).collect(),
-        blinding: (0..t).map(|_| Scalar::random(&mut *rng, true)).collect(),
-    };
-    let commitments: Vec<G2> = polynomial
-        .values
-        .iter()
-        .zip(&polynomial.blinding)
-        .map(|(a, b)| G2::generator().mul(a).add(&public.h.mul(b)))
-        .collect();
-    let hash = commitment_hash(&commitments);
-    let mut dealings = Vec::with_capacity(c.recipients().len());
-    for recipient in c.recipients() {
-        let pair = polynomial.at(recipient.index);
-        let value = Zeroizing::new(pair.value.to_bytes());
-        let blinding = Zeroizing::new(pair.blinding.to_bytes());
-        let mut plaintext = Zeroizing::new([0u8; PLAINTEXT_LEN]);
-        for (out, byte) in plaintext
-            .iter_mut()
-            .zip(value.iter().chain(blinding.iter()))
-        {
-            *out = *byte;
+
+    /// Consume closed round 3, open dealings, complain on failure and reveal `t_U`.
+    pub fn round4(
+        mut self,
+        closed: &ClosedRound<DkgRound3Msg>,
+    ) -> Result<(Self, SignedStatement), Error> {
+        self.expect(3)?;
+        let msgs = self
+            .public
+            .collect(closed, 3, Some((self.me, &self.sent)))?;
+        self.public.round3(&msgs)?;
+        let cd = self.public.cd;
+        let mut complaints = Vec::new();
+        let mut received = Vec::new();
+        for mask in subsets_containing(self.me, self.public.threshold) {
+            if leader_of(mask)? == self.me {
+                continue;
+            }
+            match self.open_dealing(&cd, mask) {
+                Some(seed) => received.push((mask, seed)),
+                None => complaints.push(mask),
+            }
         }
-        let context = DealingContext {
-            ceremony_digest: c.digest(),
-            round: DEAL,
-            sender: me,
-            recipient: recipient.index,
-            commitment_hash: hash,
-        };
-        let key = CeremonyHpkePublicKey::decode(&recipient.hpke_public_key)?;
-        dealings.push((
-            recipient.index,
-            seal_dealing(&key, &context, plaintext.as_slice(), &mut *rng)?,
-        ));
+        self.secrets.held.extend(received);
+        self.secrets.held.sort_by_key(|(m, _)| m.get());
+        let a_hat = self.public.a_hat.as_deref().ok_or(Error::InvalidRound)?;
+        let t_reveals = self
+            .secrets
+            .held
+            .iter()
+            .filter(|(mask, _)| leader_of(*mask).ok() == Some(self.me))
+            .map(|(mask, seed)| (*mask, pack_t(&subset_public(a_hat, seed))))
+            .collect();
+        self.round = 4;
+        self.send(
+            DkgRound4Msg {
+                complaints,
+                t_reveals,
+            }
+            .encode(),
+        )
     }
-    let deal = DkgDeal {
-        commitments,
-        dealings,
-    };
-    let message = DkgMessage::new(c, DEAL, me, &deal.encode())?;
-    Ok((
-        DkgDealt {
-            public,
-            me,
-            hpke: hpke_sk,
-            polynomial,
-        },
-        message,
-    ))
-}
 
-impl DkgDealt {
-    fn open(&self, dealer: MemberIndex, deal: &DkgDeal) -> Result<SharePair, Error> {
-        let (_, sealed) = deal
+    fn open_dealing(&self, cd: &[u8; 32], mask: SubsetMask) -> Option<Zeroizing<[u8; 32]>> {
+        let c_u = self.public.seed_commits.iter().find(|(m, _)| *m == mask)?.1;
+        let h_tu = self.public.t_commits.iter().find(|(m, _)| *m == mask)?.1;
+        let dealing = self
+            .public
             .dealings
             .iter()
-            .find(|(j, _)| *j == self.me)
-            .ok_or(Error::InvalidSealedDealing)?;
-        let context = DealingContext {
-            ceremony_digest: self.public.ceremony.digest(),
-            round: DEAL,
-            sender: dealer,
-            recipient: self.me,
-            commitment_hash: commitment_hash(&deal.commitments),
-        };
-        let plaintext = open_dealing(&self.hpke, &context, sealed)?;
-        if plaintext.len() != PLAINTEXT_LEN {
-            return Err(Error::InvalidSealedDealing);
-        }
-        let (value, blinding) = plaintext.split_at(32);
-        Ok(SharePair {
-            value: Scalar::from_bytes(value)?,
-            blinding: Scalar::from_bytes(blinding)?,
-        })
+            .find(|d| d.mask == mask && d.recipient == self.me)?;
+        let opened = self
+            .secrets
+            .ceremony_secret
+            .open(
+                &dealing_info(cd, mask, self.me),
+                &dealing_aad(&c_u, &h_tu),
+                &dealing.sealed,
+            )
+            .ok()?;
+        let seed: [u8; 32] = opened.as_slice().try_into().ok()?;
+        let seed = Zeroizing::new(seed);
+        bool::from(seed_commit(cd, mask, &seed).ct_eq(&c_u)).then_some(seed)
     }
 
-    /// Open and check every valid dealing; complain about failures (R2). Details: TC-2220
-    pub fn complain(
+    /// Consume closed round 4: abort on any complaint, audit held subsets, compute the key.
+    pub fn round5(
         mut self,
-        r1: &ClosedRound<DkgDeal>,
-    ) -> Result<(DkgComplained, DkgMessage), Error> {
-        let deals = self.public.deals(r1)?;
-        let mut pairs = BTreeMap::new();
-        let mut dealers = Vec::new();
-        for (i, deal) in deals {
-            match self.open(i, deal) {
-                Ok(pair) if self.public.pedersen(&pair, &deal.commitments, self.me) => {
-                    pairs.insert(i, pair);
-                }
-                _ if i != self.me => dealers.push(i),
-                _ => {}
+        closed: &ClosedRound<DkgRound4Msg>,
+    ) -> Result<(Self, SignedStatement), Error> {
+        self.expect(4)?;
+        let msgs = self
+            .public
+            .collect(closed, 4, Some((self.me, &self.sent)))?;
+        self.public.round4(&msgs)?;
+        let a_hat = self.public.a_hat.as_deref().ok_or(Error::InvalidRound)?;
+        let mut mismatched = Vec::new();
+        for (mask, seed) in &self.secrets.held {
+            let revealed = self
+                .public
+                .t_values
+                .iter()
+                .find(|(m, _)| m == mask)
+                .map(|(_, p)| p)
+                .ok_or(Error::CeremonyAborted)?;
+            if !bool::from(pack_t(&subset_public(a_hat, seed)).ct_eq(revealed)) {
+                mismatched.push(*mask);
             }
         }
-        let message = DkgMessage::new(
-            &self.public.ceremony,
-            COMPLAIN,
-            self.me,
-            &DkgComplaints { dealers }.encode(),
-        )?;
-        let Self {
-            public,
-            me,
-            hpke,
-            polynomial,
-        } = self;
-        drop(hpke);
-        Ok((
-            DkgComplained {
-                public,
-                me,
-                polynomial,
-                pairs,
-            },
-            message,
-        ))
-    }
-}
-
-impl DkgComplained {
-    /// Publish this dealer's pairs for every counted complaint against it (R3). Details: TC-2220
-    pub fn answer(
-        mut self,
-        r2: &ClosedRound<DkgComplaints>,
-    ) -> Result<(DkgAnswered, DkgMessage), Error> {
-        self.public.complaints(r2)?;
-        let answers = match (
-            self.public.commitments.contains_key(&self.me),
-            self.public.complaints.get(&self.me),
-        ) {
-            (true, Some(required)) => required
-                .iter()
-                .map(|j| (*j, self.polynomial.at(*j)))
-                .collect(),
-            _ => Vec::new(),
+        let msg = if mismatched.is_empty() {
+            DkgRound5Msg::Ok(sha256(self.public.qvk()?))
+        } else {
+            DkgRound5Msg::LatticeMismatch(mismatched)
         };
-        let message = DkgMessage::new(
-            &self.public.ceremony,
-            ANSWER,
-            self.me,
-            &DkgAnswers { answers }.encode(),
-        )?;
-        Ok((
-            DkgAnswered {
-                public: self.public,
-                me: self.me,
-                polynomial: self.polynomial,
-                pairs: self.pairs,
-            },
-            message,
-        ))
+        self.round = 5;
+        self.send(msg.encode())
     }
-}
 
-impl DkgAnswered {
-    /// Fix QUAL, apply valid answers and publish Feldman coefficients (R4). Details: TC-2220
-    pub fn extract(
-        mut self,
-        r3: &ClosedRound<DkgAnswers>,
-    ) -> Result<(DkgExtracting, DkgMessage), Error> {
-        let replacements = self.public.answers(r3, Some(self.me))?;
-        self.pairs.extend(replacements);
-        let qual = self.public.qual();
-        self.pairs.retain(|i, _| qual.contains(i));
-        if self.pairs.len() != qual.len() {
-            return Err(Error::LocalShareUnavailable);
-        }
-        let feldman = DkgFeldman {
-            commitments: self
-                .polynomial
-                .values
-                .iter()
-                .map(|a| G2::generator().mul(a))
-                .collect(),
-        };
-        let message = DkgMessage::new(&self.public.ceremony, EXTRACT, self.me, &feldman.encode())?;
-        Ok((
-            DkgExtracting {
-                public: self.public,
-                me: self.me,
-                pairs: self.pairs,
-            },
-            message,
-        ))
-    }
-}
-
-impl DkgExtracting {
-    /// Report Feldman-invalid pairs; R5 is always sent, possibly empty. Details: TC-2220
-    pub fn extraction_complaints(
-        mut self,
-        r4: &ClosedRound<DkgFeldman>,
-    ) -> Result<(DkgAwaitingBarrier, DkgMessage), Error> {
-        self.public.extract(r4)?;
-        let complaints = self
-            .public
-            .feldman
-            .iter()
-            .filter(|(i, _)| **i != self.me)
-            .filter_map(|(i, feldman)| {
-                let pair = self.pairs.get(i)?;
-                (G2::generator().mul(&pair.value) != evaluate_points(feldman, self.me))
-                    .then(|| (*i, pair.duplicate()))
-            })
-            .collect();
-        let message = DkgMessage::new(
-            &self.public.ceremony,
-            EXTRACTION_COMPLAINTS,
-            self.me,
-            &DkgExtractionComplaints { complaints }.encode(),
-        )?;
-        Ok((
-            DkgAwaitingBarrier {
-                public: self.public,
-                me: self.me,
-                pairs: self.pairs,
-            },
-            message,
-        ))
-    }
-}
-
-fn candidate(
-    public: &Public,
-    me: MemberIndex,
-    pairs: &BTreeMap<MemberIndex, SharePair>,
-) -> Result<(CandidateShare, DkgOutput), Error> {
-    let output = public.output()?;
-    let mut scalar = Scalar::from_u64(0);
-    for i in &output.qual {
-        let pair = pairs.get(i).ok_or(Error::LocalShareUnavailable)?;
-        scalar = scalar.add(&pair.value);
-    }
-    Ok((
-        CandidateShare {
-            transcript: output.transcript_hash,
-            index: me,
-            scalar,
-        },
-        output,
-    ))
-}
-
-impl DkgAwaitingBarrier {
-    /// Consume the common closed R5; finish or publish R6 values. A member
-    /// without exactly one envelope of its own in closed R4 and in closed R5
-    /// stops without R6. Details: TC-2220, TC-2226
-    pub fn after_barrier(
-        mut self,
-        r5: &ClosedRound<DkgExtractionComplaints>,
-    ) -> Result<AfterBarrier, Error> {
-        let reconstruct = self.public.barrier(r5)?;
-        if !self.public.single_r4.contains(&self.me) || !self.public.single_r5.contains(&self.me) {
-            return Err(Error::OwnMessageOmitted);
-        }
-        if !reconstruct {
-            let (share, output) = candidate(&self.public, self.me, &self.pairs)?;
-            return Ok(AfterBarrier::Finished(share, output));
-        }
-        let values = self
-            .public
-            .faulted
-            .iter()
-            .filter_map(|i| Some((*i, self.pairs.get(i)?.duplicate())))
-            .collect();
-        let message = DkgMessage::new(
-            &self.public.ceremony,
-            RECONSTRUCT,
-            self.me,
-            &DkgReconstruction { values }.encode(),
-        )?;
-        Ok(AfterBarrier::Reconstruct(
-            DkgReconstructing {
-                public: self.public,
-                me: self.me,
-                pairs: self.pairs,
-            },
-            message,
-        ))
-    }
-}
-
-impl DkgReconstructing {
-    /// Recover every faulted QUAL dealer from closed R6 and finish. Details: TC-2220
+    /// Consume closed round 5 and emit the public output and this member's candidate share.
     pub fn finish(
         mut self,
-        r6: &ClosedRound<DkgReconstruction>,
-    ) -> Result<(CandidateShare, DkgOutput), Error> {
-        self.public.reconstruct(r6)?;
-        candidate(&self.public, self.me, &self.pairs)
+        closed: &ClosedRound<DkgRound5Msg>,
+    ) -> Result<(DkgOutput, CandidateShare), Error> {
+        self.expect(5)?;
+        let msgs = self
+            .public
+            .collect(closed, 5, Some((self.me, &self.sent)))?;
+        let output = self.public.round5(&msgs)?;
+        let held = core::mem::take(&mut self.secrets.held);
+        let share = CandidateShare::new(
+            output.transcript_hash,
+            self.me,
+            held,
+            self.secrets.epoch_seed.clone(),
+        )?;
+        Ok((output, share))
     }
 }
 
-/// Recompute the outcome from raw signed rounds; no expected output is trusted. Details: TC-2220
+/// The five owner-closed rounds of one ceremony.
+pub struct DkgTranscript<'a> {
+    /// Round 1.
+    pub r1: &'a ClosedRound<DkgRound1Msg>,
+    /// Round 2.
+    pub r2: &'a ClosedRound<DkgRound2Msg>,
+    /// Round 3.
+    pub r3: &'a ClosedRound<DkgRound3Msg>,
+    /// Round 4.
+    pub r4: &'a ClosedRound<DkgRound4Msg>,
+    /// Round 5.
+    pub r5: &'a ClosedRound<DkgRound5Msg>,
+}
+
+/// Deterministically replay a completed ceremony from its closed rounds.
 pub fn dkg_verify_transcript(
-    c: &AuthorizedCeremony,
-    t: &DkgTranscript,
-    v: &impl DidSignatureVerifier,
+    ceremony: &AuthorizedCeremony,
+    t: &DkgTranscript<'_>,
 ) -> Result<DkgOutput, Error> {
-    let mut size = 0usize;
-    for record in &t.rounds {
-        let statements = core::iter::once(&record.closure).chain(record.messages.iter());
-        for statement in statements {
-            size = size
-                .checked_add(statement.bytes.len())
-                .and_then(|s| s.checked_add(statement.signature.len()))
-                .ok_or(Error::LimitExceeded)?;
-            if size > TRANSCRIPT_CAP {
-                return Err(Error::LimitExceeded);
-            }
-        }
-    }
-    let mut public = Public::new(c)?;
-    let mut records = t.rounds.iter();
-    let r1 = verified_round::<DkgDeal>(c, records.next(), DEAL, public.previous, v)?;
-    public.deals(&r1)?;
-    let r2 = verified_round::<DkgComplaints>(c, records.next(), COMPLAIN, public.previous, v)?;
-    public.complaints(&r2)?;
-    let r3 = verified_round::<DkgAnswers>(c, records.next(), ANSWER, public.previous, v)?;
-    public.answers(&r3, None)?;
-    let r4 = verified_round::<DkgFeldman>(c, records.next(), EXTRACT, public.previous, v)?;
-    public.extract(&r4)?;
-    let r5 = verified_round::<DkgExtractionComplaints>(
-        c,
-        records.next(),
-        EXTRACTION_COMPLAINTS,
-        public.previous,
-        v,
-    )?;
-    if public.barrier(&r5)? {
-        let r6 = verified_round::<DkgReconstruction>(
-            c,
-            records.next(),
-            RECONSTRUCT,
-            public.previous,
-            v,
-        )?;
-        public.reconstruct(&r6)?;
-    }
-    if records.next().is_some() {
+    let mut p = Public::new(ceremony);
+    let m1 = p.collect(t.r1, 1, None)?;
+    p.round1(&m1)?;
+    let m2 = p.collect(t.r2, 2, None)?;
+    p.round2(&m2)?;
+    let m3 = p.collect(t.r3, 3, None)?;
+    p.round3(&m3)?;
+    let m4 = p.collect(t.r4, 4, None)?;
+    p.round4(&m4)?;
+    let m5 = p.collect(t.r5, 5, None)?;
+    p.round5(&m5)
+}
+
+/// The first four owner-closed rounds of an aborted ceremony.
+pub struct DkgAbortedTranscript<'a> {
+    /// Round 1.
+    pub r1: &'a ClosedRound<DkgRound1Msg>,
+    /// Round 2.
+    pub r2: &'a ClosedRound<DkgRound2Msg>,
+    /// Round 3.
+    pub r3: &'a ClosedRound<DkgRound3Msg>,
+    /// Round 4, containing the complaint.
+    pub r4: &'a ClosedRound<DkgRound4Msg>,
+}
+
+/// Attribution of an aborted ceremony.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DkgBlame {
+    /// The subset leader dealt a seed that does not open or match `C_U`.
+    Leader(MemberIndex),
+    /// The complainant's dealing opens and matches `C_U`.
+    Complainant(MemberIndex),
+}
+
+/// Attribute a round-four complaint in an aborted ceremony.
+///
+/// The complainant discloses its ceremony-scoped X-Wing seed; the ceremony
+/// has aborted, so nothing dealt under that key is ever used. This helper
+/// never returns key material or a ceremony output.
+pub fn dkg_verify_abort_blame(
+    ceremony: &AuthorizedCeremony,
+    t: &DkgAbortedTranscript<'_>,
+    complainant: MemberIndex,
+    mask: SubsetMask,
+    complainant_ceremony_seed: &[u8; 32],
+) -> Result<DkgBlame, Error> {
+    let mut p = Public::new(ceremony);
+    let m1 = p.collect(t.r1, 1, None)?;
+    p.round1(&m1)?;
+    let m2 = p.collect(t.r2, 2, None)?;
+    p.round2(&m2)?;
+    let m3 = p.collect(t.r3, 3, None)?;
+    p.round3(&m3)?;
+    let m4 = p.collect(t.r4, 4, None)?;
+    let complained = m4
+        .get(usize::from(complainant.get()).wrapping_sub(1))
+        .is_some_and(|m| m.complaints.contains(&mask));
+    if !complained || !mask.contains(complainant) || leader_of(mask)? == complainant {
         return Err(Error::InvalidRound);
     }
-    public.output()
-}
-
-fn verified_round<M: Decode>(
-    c: &AuthorizedCeremony,
-    record: Option<&DkgRoundRecord>,
-    round: u8,
-    previous: TranscriptHash,
-    v: &impl DidSignatureVerifier,
-) -> Result<ClosedRound<M>, Error> {
-    let record = record.ok_or(Error::InvalidRound)?;
-    ClosedRound::verify(c, round, &previous, &record.closure, &record.messages, v)
+    if xwing_pk_from_seed(complainant_ceremony_seed)?
+        != ceremony.recipient(complainant)?.ceremony_xwing_pk
+    {
+        return Err(Error::WrongIdentity);
+    }
+    let leader = leader_of(mask)?;
+    let secrets = Secrets {
+        key: MemberSigningKey::from_seed([0; 32]),
+        ceremony_secret: CeremonyHpkeSecretKey::from_seed(*complainant_ceremony_seed),
+        epoch_seed: Zeroizing::new([0; 32]),
+        rho: Zeroizing::new([0; 32]),
+        held: Vec::new(),
+    };
+    let probe = DkgMember {
+        ceremony: ceremony.clone(),
+        me: complainant,
+        round: 4,
+        sent: Vec::new(),
+        public: p,
+        secrets,
+    };
+    let cd = probe.public.cd;
+    Ok(match probe.open_dealing(&cd, mask) {
+        Some(_) => DkgBlame::Complainant(complainant),
+        None => DkgBlame::Leader(leader),
+    })
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::{
-        ceremony::{tests::Signers, AuthorizedCeremony, CeremonyKind, Decode},
-        curve::{Scalar, G2},
-        dst,
-        error::Error,
-        ids::*,
-        seal::{seal_dealing, CeremonyHpkeSecretKey, DealingContext},
-    };
-    use proptest::prelude::*;
-    use rand_chacha::ChaCha20Rng;
-    use rand_core::SeedableRng;
-    use sha2::{Digest, Sha256};
+#[path = "dkg_relay.rs"]
+pub(crate) mod relay;
 
-    fn idx(i: u16) -> MemberIndex {
-        MemberIndex::new(i).unwrap()
-    }
+#[cfg(test)]
+#[path = "dkg_scenarios.rs"]
+mod scenarios;
 
-    fn pair(value: u64, blinding: u64) -> SharePair {
-        SharePair {
-            value: Scalar::from_u64(value),
-            blinding: Scalar::from_u64(blinding),
-        }
-    }
-
-    const R: [u8; 32] = [
-        0x73, 0xed, 0xa7, 0x53, 0x29, 0x9d, 0x7d, 0x48, 0x33, 0x39, 0xd8, 0x08, 0x09, 0xa1, 0xd8,
-        0x05, 0x53, 0xbd, 0xa4, 0x02, 0xff, 0xfe, 0x5b, 0xfe, 0xff, 0xff, 0xff, 0xff, 0x00, 0x00,
-        0x00, 0x01,
-    ];
-
-    fn sealed(recipient: u16, seed: u8) -> crate::seal::SealedDealing {
-        let mut rng = ChaCha20Rng::from_seed([seed; 32]);
-        let (_, public) = CeremonyHpkeSecretKey::generate(&mut rng);
-        let context = DealingContext {
-            ceremony_digest: [seed; 32],
-            round: 1,
-            sender: idx(1),
-            recipient: idx(recipient),
-            commitment_hash: [7; 32],
-        };
-        seal_dealing(&public, &context, &[0; 64], &mut rng).unwrap()
-    }
-
-    fn deal() -> DkgDeal {
-        let g = G2::generator();
-        DkgDeal {
-            commitments: vec![g.clone(), g.mul(&Scalar::from_u64(2))],
-            dealings: vec![(idx(1), sealed(1, 3)), (idx(2), sealed(2, 4))],
-        }
-    }
-
-    fn rejects_every_truncation_and_trailing_byte<M: Decode>(bytes: &[u8]) {
-        for cut in 0..bytes.len() {
-            assert!(M::decode(&bytes[..cut]).is_err(), "truncated at {cut}");
-        }
-        let mut trailing = bytes.to_vec();
-        trailing.push(0);
-        assert!(M::decode(&trailing).is_err());
-        let mut version = bytes.to_vec();
-        version[0] = 2;
-        assert!(matches!(M::decode(&version), Err(Error::InvalidEncoding)));
-    }
-
-    #[test]
-    fn dkg_start_label_is_distinct_from_and_not_a_prefix_of_every_frozen_tag() {
-        assert_eq!(DKG_START, b"TC-THRESHOLD-V1-DKG-START");
-        assert_eq!(dst::DOMAINS.len(), 19);
-        for tag in dst::DOMAINS {
-            assert_ne!(*tag, DKG_START);
-            assert!(!tag.starts_with(DKG_START));
-            assert!(!DKG_START.starts_with(tag));
-        }
-    }
-
-    #[test]
-    fn initial_transcript_hashes_the_exact_ceremony_digest() {
-        let signers = Signers::new();
-        let ceremony = signers.genesis();
-        let mut hash = Sha256::new();
-        hash.update(25u32.to_be_bytes());
-        hash.update(b"TC-THRESHOLD-V1-DKG-START");
-        hash.update(ceremony.digest());
-        let expected: [u8; 32] = hash.finalize().into();
-        assert_eq!(dkg_initial_transcript(&ceremony).as_bytes(), &expected);
-        assert_ne!(expected, [0; 32]);
-        assert_ne!(expected, ceremony.digest());
-
-        let mut body = signers.body(CeremonyKind::Genesis, ceremony.threshold());
-        body.id = CeremonyId::new([42; 32]);
-        let other = AuthorizedCeremony::verify_genesis(
-            &signers.anchor(),
-            &signers.statement(&body),
-            &signers,
-        )
-        .unwrap();
-        assert_ne!(
-            dkg_initial_transcript(&other),
-            dkg_initial_transcript(&ceremony)
-        );
-    }
-
-    #[test]
-    fn deal_payload_has_the_exact_layout_and_rejects_noncanonical_bytes() {
-        let deal = deal();
-        let bytes = deal.encode();
-        let mut expected = vec![1, 0, 2];
-        for c in &deal.commitments {
-            expected.extend_from_slice(&c.encode());
-        }
-        expected.extend_from_slice(&[0, 2]);
-        for (index, dealing) in &deal.dealings {
-            let envelope = dealing.encode();
-            expected.extend_from_slice(&index.get().to_be_bytes());
-            expected.extend_from_slice(&(envelope.len() as u32).to_be_bytes());
-            expected.extend_from_slice(&envelope);
-        }
-        assert_eq!(bytes, expected);
-        assert_eq!(DkgDeal::decode(&bytes).unwrap().encode(), bytes);
-        rejects_every_truncation_and_trailing_byte::<DkgDeal>(&bytes);
-
-        let swapped = DkgDeal {
-            commitments: deal.commitments.clone(),
-            dealings: vec![(idx(2), sealed(2, 4)), (idx(1), sealed(1, 3))],
-        };
-        assert!(DkgDeal::decode(&swapped.encode()).is_err());
-        let duplicate = DkgDeal {
-            commitments: deal.commitments.clone(),
-            dealings: vec![(idx(1), sealed(1, 3)), (idx(1), sealed(1, 4))],
-        };
-        assert!(DkgDeal::decode(&duplicate.encode()).is_err());
-
-        let mut bad_point = bytes.clone();
-        // Setting the infinity flag on a nonzero compressed x is invalid.
-        bad_point[3] ^= 0x40;
-        assert!(DkgDeal::decode(&bad_point).is_err());
-        let mut bad_envelope = bytes.clone();
-        let envelope_version = 3 + 2 * 96 + 2 + 2 + 4;
-        bad_envelope[envelope_version] = 2;
-        assert!(DkgDeal::decode(&bad_envelope).is_err());
-        let mut index_zero = bytes.clone();
-        index_zero[3 + 2 * 96 + 2..3 + 2 * 96 + 4].copy_from_slice(&[0, 0]);
-        assert!(DkgDeal::decode(&index_zero).is_err());
-
-        assert!(matches!(
-            DkgDeal::decode(&[1, 0, 17]),
-            Err(Error::LimitExceeded)
-        ));
-        let mut many_dealings = vec![1, 0, 0];
-        many_dealings.extend_from_slice(&[0, 17]);
-        assert!(matches!(
-            DkgDeal::decode(&many_dealings),
-            Err(Error::LimitExceeded)
-        ));
-    }
-
-    #[test]
-    fn complaint_payload_is_a_sorted_unique_index_list() {
-        let complaints = DkgComplaints {
-            dealers: vec![idx(2), idx(5)],
-        };
-        let bytes = complaints.encode();
-        assert_eq!(bytes, vec![1, 0, 2, 0, 2, 0, 5]);
-        assert_eq!(DkgComplaints::decode(&bytes).unwrap().encode(), bytes);
-        assert_eq!(
-            DkgComplaints::decode(&[1, 0, 0]).unwrap().dealers,
-            Vec::<MemberIndex>::new()
-        );
-        rejects_every_truncation_and_trailing_byte::<DkgComplaints>(&bytes);
-        for invalid in [
-            vec![1, 0, 2, 0, 5, 0, 2],
-            vec![1, 0, 2, 0, 2, 0, 2],
-            vec![1, 0, 1, 0, 0],
-            vec![1, 0, 1, 0, 17],
-        ] {
-            assert!(DkgComplaints::decode(&invalid).is_err());
-        }
-        assert!(matches!(
-            DkgComplaints::decode(&[1, 0, 17]),
-            Err(Error::LimitExceeded)
-        ));
-    }
-
-    #[test]
-    fn published_pair_payloads_share_one_canonical_layout() {
-        let entries = || vec![(idx(1), pair(7, 8)), (idx(3), pair(9, 10))];
-        let answers = DkgAnswers { answers: entries() }.encode();
-        let extraction = DkgExtractionComplaints {
-            complaints: entries(),
-        }
-        .encode();
-        let reconstruction = DkgReconstruction { values: entries() }.encode();
-        let mut expected = vec![1, 0, 2];
-        for (index, value, blinding) in [(1u16, 7u8, 8u8), (3, 9, 10)] {
-            expected.extend_from_slice(&index.to_be_bytes());
-            let mut scalar = [0; 32];
-            scalar[31] = value;
-            expected.extend_from_slice(&scalar);
-            scalar[31] = blinding;
-            expected.extend_from_slice(&scalar);
-        }
-        assert_eq!(answers, expected);
-        assert_eq!(extraction, expected);
-        assert_eq!(reconstruction, expected);
-        assert_eq!(DkgAnswers::decode(&answers).unwrap().encode(), answers);
-        assert_eq!(
-            DkgExtractionComplaints::decode(&extraction)
-                .unwrap()
-                .encode(),
-            extraction
-        );
-        assert_eq!(
-            DkgReconstruction::decode(&reconstruction).unwrap().encode(),
-            reconstruction
-        );
-        rejects_every_truncation_and_trailing_byte::<DkgAnswers>(&answers);
-        rejects_every_truncation_and_trailing_byte::<DkgExtractionComplaints>(&extraction);
-        rejects_every_truncation_and_trailing_byte::<DkgReconstruction>(&reconstruction);
-
-        let mut noncanonical = expected.clone();
-        noncanonical[5..37].copy_from_slice(&R);
-        assert!(matches!(
-            DkgAnswers::decode(&noncanonical),
-            Err(Error::InvalidScalar)
-        ));
-        let mut blinding = expected.clone();
-        blinding[37..69].copy_from_slice(&R);
-        assert!(matches!(
-            DkgReconstruction::decode(&blinding),
-            Err(Error::InvalidScalar)
-        ));
-        let mut unsorted = expected.clone();
-        unsorted[3..5].copy_from_slice(&[0, 3]);
-        unsorted[69..71].copy_from_slice(&[0, 1]);
-        assert!(DkgExtractionComplaints::decode(&unsorted).is_err());
-        let mut duplicate = expected;
-        duplicate[69..71].copy_from_slice(&[0, 1]);
-        assert!(DkgAnswers::decode(&duplicate).is_err());
-        assert!(matches!(
-            DkgAnswers::decode(&[1, 0, 17]),
-            Err(Error::LimitExceeded)
-        ));
-    }
-
-    #[test]
-    fn feldman_payload_allows_individual_identity_coefficients() {
-        let g = G2::generator();
-        let feldman = DkgFeldman {
-            commitments: vec![g.clone(), G2::identity(), g.mul(&Scalar::from_u64(3))],
-        };
-        let bytes = feldman.encode();
-        assert_eq!(bytes.len(), 3 + 3 * 96);
-        assert_eq!(&bytes[..3], &[1, 0, 3]);
-        assert_eq!(&bytes[3 + 96..3 + 192], &G2::identity().encode());
-        assert_eq!(DkgFeldman::decode(&bytes).unwrap().encode(), bytes);
-        rejects_every_truncation_and_trailing_byte::<DkgFeldman>(&bytes);
-        let mut off_curve = bytes.clone();
-        off_curve[3 + 95] ^= 1;
-        assert!(DkgFeldman::decode(&off_curve).is_err());
-        assert!(matches!(
-            DkgFeldman::decode(&[1, 0, 17]),
-            Err(Error::LimitExceeded)
-        ));
-    }
-
-    proptest! {
-        #[test]
-        fn random_payload_bytes_reject_or_reencode_canonically(
-            bytes in proptest::collection::vec(any::<u8>(), 0..1400)
-        ) {
-            if let Ok(v) = DkgDeal::decode(&bytes) { prop_assert_eq!(v.encode(), bytes.clone()); }
-            if let Ok(v) = DkgComplaints::decode(&bytes) { prop_assert_eq!(v.encode(), bytes.clone()); }
-            if let Ok(v) = DkgAnswers::decode(&bytes) { prop_assert_eq!(v.encode(), bytes.clone()); }
-            if let Ok(v) = DkgFeldman::decode(&bytes) { prop_assert_eq!(v.encode(), bytes.clone()); }
-            if let Ok(v) = DkgExtractionComplaints::decode(&bytes) { prop_assert_eq!(v.encode(), bytes.clone()); }
-            if let Ok(v) = DkgReconstruction::decode(&bytes) { prop_assert_eq!(v.encode(), bytes.clone()); }
-        }
-
-        #[test]
-        fn structured_payload_mutations_reject_or_reencode_canonically(
-            offset in 0usize..2048,
-            mask in 1u8..=255
-        ) {
-            let valid = [
-                deal().encode(),
-                DkgComplaints { dealers: vec![idx(1), idx(4)] }.encode(),
-                DkgAnswers { answers: vec![(idx(2), pair(3, 4))] }.encode(),
-                DkgFeldman { commitments: vec![G2::generator(), G2::identity()] }.encode(),
-            ];
-            for bytes in valid {
-                let mut mutated = bytes.clone();
-                let n = mutated.len();
-                mutated[offset % n] ^= mask;
-                if let Ok(v) = DkgDeal::decode(&mutated) { prop_assert_eq!(v.encode(), mutated.clone()); }
-                if let Ok(v) = DkgComplaints::decode(&mutated) { prop_assert_eq!(v.encode(), mutated.clone()); }
-                if let Ok(v) = DkgAnswers::decode(&mutated) { prop_assert_eq!(v.encode(), mutated.clone()); }
-                if let Ok(v) = DkgFeldman::decode(&mutated) { prop_assert_eq!(v.encode(), mutated.clone()); }
-            }
-        }
-    }
-}
+#[cfg(test)]
+#[path = "dkg_omission.rs"]
+mod omission;

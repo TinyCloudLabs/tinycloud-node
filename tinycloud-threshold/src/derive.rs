@@ -1,460 +1,584 @@
-//! Context-bound encrypted key shares (SPEC §3.6).
-use crate::{
-    context::{AuthorizedDerivation, KeyContext},
-    curve::{hash_g1, pairing_check, Scalar, G1, G2},
-    dst,
-    encoding::{Decoder, Encoder},
-    error::{CombineError, Error, ShareError},
-    identity::IbeIdentity,
-    ids::*,
+//! Interactive unwrap: a reader asks members to re-seal their subset values
+//! to per-member transport keys, then combines a covering set of responses.
+
+use rand_core::CryptoRng;
+
+use crate::cert::{KeyShare, VerifiedCertificate};
+use crate::context::AuthorizedDerivation;
+use crate::dst::{tagged_hash, tagged_hash_parts, UNWRAP_REQUEST, UNWRAP_SHARE};
+use crate::encoding::{Decoder, Encoder, CEREMONY_MESSAGE_CAP, MESSAGE_CAP};
+use crate::error::{CombineError, Error, ShareError};
+use crate::escrow::{
+    check_bundle, decode_bundle, encode_bundle, open_member_slots, unwrap_key, DataKey, EscrowMode,
+    EscrowedCiphertext, RecoveredSubsets, SubsetValue,
 };
-use core::fmt;
-use rand_core::CryptoRngCore;
-use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
+use crate::identity::KeyIdentity;
+use crate::ids::{MemberIndex, RequestDigest};
+use crate::mldsa_thresh::{MemberSigningKey, MLDSA65_SIGNATURE_LEN};
+use crate::seal::{open, seal, SealedDealing, TransportSecretKey, XWingPublicKey};
+use crate::subsets::{subsets_containing, subsets_for};
 
-/// Master public key in G2, never the identity.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct MasterPublicKey(pub(crate) G2);
-impl MasterPublicKey {
-    /// Decodes a canonical non-identity prime-order point.
-    pub fn decode(bytes: &[u8]) -> Result<Self, Error> {
-        Ok(Self(G2::decode(bytes, false)?))
-    }
-    /// Returns the canonical compressed point.
-    pub fn encode(&self) -> [u8; 96] {
-        self.0.encode()
-    }
+const VERSION: u8 = 2;
+/// FIPS 204 context of a member's unwrap response signature.
+pub const UNWRAP_SHARE_CONTEXT: &[u8] = b"TC-THRESHOLD-V2-UNWRAP-SHARE";
+
+/// The reader's per-member transport secrets for one request.
+pub struct TransportKeys {
+    keys: Vec<(MemberIndex, TransportSecretKey)>,
 }
 
-/// Public shares for exactly one key context; constructed by a certificate path.
-#[derive(Clone, Debug)]
-pub struct PublicKeySet {
-    pub(crate) context: KeyContext,
-    pub(crate) mpk: MasterPublicKey,
-    pub(crate) public_shares: Vec<(MemberIndex, G2)>,
-}
-impl PublicKeySet {
-    /// The exact context from which this set was constructed.
-    pub fn context(&self) -> &KeyContext {
-        &self.context
+impl TransportKeys {
+    fn generate(n: u16, rng: &mut impl CryptoRng) -> Result<Self, Error> {
+        let mut keys = Vec::with_capacity(usize::from(n));
+        for i in 1..=n {
+            keys.push((MemberIndex::new(i)?, TransportSecretKey::generate(rng)));
+        }
+        Ok(Self { keys })
     }
-    /// The master public key.
-    pub fn master_public_key(&self) -> &MasterPublicKey {
-        &self.mpk
+
+    fn key(&self, member: MemberIndex) -> Option<&TransportSecretKey> {
+        self.keys.iter().find(|(i, _)| *i == member).map(|(_, k)| k)
     }
-    fn public_share(&self, index: MemberIndex) -> Option<&G2> {
-        self.public_shares
-            .iter()
-            .find(|(i, _)| *i == index)
-            .map(|(_, p)| p)
+
+    /// The transport seed for `member`, disclosed only inside a fault proof.
+    pub fn fault_seed(&self, member: MemberIndex) -> Option<[u8; 32]> {
+        self.key(member).map(|k| *k.seed())
     }
 }
 
-/// One member's context-bound scalar, with no public S0.1 constructor.
-#[derive(Zeroize, ZeroizeOnDrop)]
-pub struct KeyShare {
-    #[zeroize(skip)]
-    pub(crate) context: KeyContext,
-    #[zeroize(skip)]
-    pub(crate) index: MemberIndex,
-    pub(crate) scalar: Scalar,
-}
-impl KeyShare {
-    /// Context under which this scalar may issue shares.
-    pub fn context(&self) -> &KeyContext {
-        &self.context
-    }
-    /// The Shamir x-coordinate.
-    pub fn index(&self) -> MemberIndex {
-        self.index
-    }
-}
-impl fmt::Debug for KeyShare {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("KeyShare([REDACTED])")
-    }
-}
-
-/// Reader transport scalar; generated from 64 CSPRNG bytes reduced modulo r.
-#[derive(Zeroize, ZeroizeOnDrop)]
-pub struct TransportSecretKey(pub(crate) Scalar);
-impl TransportSecretKey {
-    /// Samples a nonzero transport scalar.
-    pub fn generate(rng: &mut impl CryptoRngCore) -> Self {
-        Self(Scalar::random(rng, true))
-    }
-    /// Corresponding non-identity G1 point.
-    pub fn public_key(&self) -> TransportPublicKey {
-        TransportPublicKey(G1::generator().mul(&self.0))
-    }
-}
-impl fmt::Debug for TransportSecretKey {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("TransportSecretKey([REDACTED])")
-    }
-}
-
-/// Reader transport point in G1.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct TransportPublicKey(pub(crate) G1);
-impl TransportPublicKey {
-    /// Decodes and checks the transport point's non-identity field role.
-    pub fn decode(bytes: &[u8]) -> Result<Self, Error> {
-        Ok(Self(G1::decode(bytes, false)?))
-    }
-    /// Returns its canonical compressed bytes.
-    pub fn encode(&self) -> [u8; 48] {
-        self.0.encode()
-    }
-}
-
-/// Raw request; possession of this type does not authorize issuing a share.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct DecryptRequest {
+/// A reader's request to unwrap one envelope.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct UnwrapRequest {
     pub(crate) context_digest: [u8; 32],
-    pub(crate) network: NetworkUrn,
-    pub(crate) rekey: RekeyCounter,
-    pub(crate) epoch: Epoch,
-    pub(crate) certificate: CertDigest,
-    pub(crate) identity: IbeIdentity,
-    pub(crate) tpk: TransportPublicKey,
+    pub(crate) identity: KeyIdentity,
+    pub(crate) ciphertext: EscrowedCiphertext,
+    pub(crate) tpks: Vec<(MemberIndex, XWingPublicKey)>,
 }
-impl DecryptRequest {
-    /// Builds a request for a context, requiring the identity's outer network.
+
+impl UnwrapRequest {
+    /// Build a request with fresh per-member transport keys.
     pub fn new(
-        ctx: &KeyContext,
-        identity: IbeIdentity,
-        tpk: TransportPublicKey,
-    ) -> Result<Self, Error> {
+        cert: &VerifiedCertificate,
+        identity: KeyIdentity,
+        ciphertext: EscrowedCiphertext,
+        rng: &mut impl CryptoRng,
+    ) -> Result<(Self, TransportKeys), Error> {
+        let ctx = cert.key_context();
         if identity.network() != ctx.network() {
             return Err(Error::ContextMismatch);
         }
-        Ok(Self {
-            context_digest: ctx.digest(),
-            network: ctx.network().clone(),
-            rekey: ctx.rekey(),
-            epoch: ctx.epoch(),
-            certificate: *ctx.certificate(),
-            identity,
-            tpk,
-        })
+        ciphertext.header_body().check_cert(cert)?;
+        if ciphertext.header_body().mode() == EscrowMode::QuorumReshared {
+            ciphertext.verify_attestation(cert)?;
+        }
+        let keys = TransportKeys::generate(ctx.threshold().n(), rng)?;
+        let mut tpks = Vec::with_capacity(keys.keys.len());
+        for (i, k) in &keys.keys {
+            tpks.push((*i, k.public_key()?));
+        }
+        Ok((
+            Self {
+                context_digest: ctx.digest(),
+                identity,
+                ciphertext,
+                tpks,
+            },
+            keys,
+        ))
     }
-    /// The identity to derive.
-    pub fn identity(&self) -> &IbeIdentity {
-        &self.identity
-    }
-    /// The request's canonical digest.
-    pub fn digest(&self) -> RequestDigest {
-        RequestDigest::new(dst::tagged_hash(dst::DECRYPT_REQUEST, &self.encode()))
-    }
-    /// Canonical request layout documented in SPEC.
+
+    /// `02 || ctx || lp(identity) || lp(ciphertext) || u8 count || (u16 i || tpk)*`.
     pub fn encode(&self) -> Vec<u8> {
         let mut e = Encoder::new();
-        e.u8(1);
+        e.u8(VERSION);
         e.fixed(&self.context_digest);
-        e.lp(self.network.as_bytes());
-        e.u64(self.rekey.get());
-        e.u64(self.epoch.get());
-        e.fixed(self.certificate.as_bytes());
         e.lp(self.identity.as_bytes());
-        e.fixed(&self.tpk.encode());
+        e.lp(&self.ciphertext.encode());
+        e.u8(u8::try_from(self.tpks.len()).unwrap_or(u8::MAX));
+        for (i, pk) in &self.tpks {
+            e.u16(i.get());
+            e.fixed(pk.as_bytes());
+        }
         e.finish()
     }
-    /// Bounded decoding checks the identity/network relation before returning.
+
+    /// Strict decoding.
     pub fn decode(bytes: &[u8]) -> Result<Self, Error> {
-        let mut d = Decoder::new(bytes)?;
-        if d.u8()? != 1 {
+        let mut d = Decoder::with_cap(bytes, CEREMONY_MESSAGE_CAP)?;
+        if d.u8()? != VERSION {
             return Err(Error::InvalidEncoding);
         }
         let context_digest = d.fixed()?;
-        let network = NetworkUrn::new(
-            core::str::from_utf8(d.lp(1024)?).map_err(|_| Error::InvalidEncoding)?,
-        )?;
-        let rekey = RekeyCounter::new(d.u64()?);
-        let epoch = Epoch::new(d.u64()?);
-        let certificate = CertDigest::new(d.fixed()?);
-        let identity = IbeIdentity::decode(d.lp(4096)?)?;
-        let tpk = TransportPublicKey::decode(&d.fixed::<48>()?)?;
-        d.finish()?;
-        if identity.network() != &network {
-            return Err(Error::ContextMismatch);
+        let identity = KeyIdentity::decode(d.lp(4096)?)?;
+        let ciphertext = EscrowedCiphertext::decode(d.lp(crate::encoding::ESCROW_CAP)?)?;
+        let count = d.u8()?;
+        let mut tpks: Vec<(MemberIndex, XWingPublicKey)> = Vec::with_capacity(usize::from(count));
+        for _ in 0..count {
+            let i = MemberIndex::new(d.u16()?)?;
+            if tpks.last().is_some_and(|(p, _)| p.get() >= i.get()) {
+                return Err(Error::InvalidEncoding);
+            }
+            let pk: [u8; crate::seal::XWING_PUBLIC_KEY_LEN] = d.fixed()?;
+            tpks.push((i, XWingPublicKey::from_bytes(&pk)?));
         }
+        d.finish()?;
         Ok(Self {
             context_digest,
-            network,
-            rekey,
-            epoch,
-            certificate,
             identity,
-            tpk,
+            ciphertext,
+            tpks,
         })
     }
-    fn matches(&self, ctx: &KeyContext) -> bool {
-        self.context_digest == ctx.digest()
-            && self.network == *ctx.network()
-            && self.rekey == ctx.rekey()
-            && self.epoch == ctx.epoch()
-            && self.certificate == *ctx.certificate()
-            && self.identity.network() == &self.network
-    }
-}
-impl TryFrom<&[u8]> for DecryptRequest {
-    type Error = Error;
-    fn try_from(v: &[u8]) -> Result<Self, Error> {
-        Self::decode(v)
-    }
-}
 
-/// Encrypted member share. Both context and request digest are checked first.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct EncryptedKeyShare {
-    pub(crate) member: MemberIndex,
-    pub(crate) context_digest: [u8; 32],
-    pub(crate) request_digest: [u8; 32],
-    pub(crate) c1: G1,
-    pub(crate) c2: G2,
-    pub(crate) c3: G1,
-}
-impl EncryptedKeyShare {
-    /// The issuing member's index.
-    pub fn index(&self) -> MemberIndex {
-        self.member
+    /// `TH(UNWRAP_REQUEST, encode)`.
+    pub fn digest(&self) -> RequestDigest {
+        RequestDigest::new(tagged_hash(UNWRAP_REQUEST, &self.encode()))
     }
-    /// Canonical layout, including the approved request-digest amendment.
-    pub fn encode(&self) -> Vec<u8> {
-        let mut e = Encoder::new();
-        e.u8(1);
-        e.u16(self.member.get());
-        e.fixed(&self.context_digest);
-        e.fixed(&self.request_digest);
-        e.fixed(&self.c1.encode());
-        e.fixed(&self.c2.encode());
-        e.fixed(&self.c3.encode());
-        e.finish()
-    }
-    /// Decodes c1/c2 as non-identity and c3 with identity permitted.
-    pub fn decode(bytes: &[u8]) -> Result<Self, Error> {
-        let mut d = Decoder::new(bytes)?;
-        if d.u8()? != 1 {
-            return Err(Error::InvalidEncoding);
-        }
-        let member = MemberIndex::new(d.u16()?)?;
-        let context_digest = d.fixed()?;
-        let request_digest = d.fixed()?;
-        let c1 = G1::decode(&d.fixed::<48>()?, false)?;
-        let c2 = G2::decode(&d.fixed::<96>()?, false)?;
-        let c3 = G1::decode(&d.fixed::<48>()?, true)?;
-        d.finish()?;
-        Ok(Self {
-            member,
-            context_digest,
-            request_digest,
-            c1,
-            c2,
-            c3,
-        })
-    }
-    /// Tagged 32-byte preimage for a node-key signature; request digest is explicit.
-    /// Returns `ContextMismatch` if the supplied request differs from the issued request.
-    pub fn signing_preimage(&self, req: &DecryptRequest) -> Result<Vec<u8>, Error> {
-        let request_digest = req.digest();
-        if self.request_digest != *request_digest.as_bytes() {
-            return Err(Error::ContextMismatch);
-        }
-        let mut e = Encoder::new();
-        e.fixed(request_digest.as_bytes());
-        e.fixed(req.certificate.as_bytes());
-        e.u16(self.member.get());
-        e.fixed(&self.encode());
-        Ok(dst::tagged_hash(dst::DECRYPT_SHARE, &e.finish()).to_vec())
-    }
-    fn matches(&self, ctx: &KeyContext, req: &DecryptRequest) -> bool {
-        self.context_digest == ctx.digest()
-            && self.request_digest == *req.digest().as_bytes()
-            && self.member.get() <= ctx.threshold().n()
-    }
-}
-impl TryFrom<&[u8]> for EncryptedKeyShare {
-    type Error = Error;
-    fn try_from(v: &[u8]) -> Result<Self, Error> {
-        Self::decode(v)
-    }
-}
 
-/// Issues an encrypted share only for the exact authorized request context.
-pub fn issue_share(
-    share: &KeyShare,
-    auth: &AuthorizedDerivation,
-    rng: &mut impl CryptoRngCore,
-) -> Result<EncryptedKeyShare, Error> {
-    let req = &auth.request;
-    if !req.matches(&share.context) || share.index.get() > share.context.threshold().n() {
-        return Err(Error::ContextMismatch);
-    }
-    let r = Scalar::random(rng, true);
-    let contribution = Zeroizing::new(hash_g1(req.identity.as_bytes(), dst::H1).mul(&share.scalar));
-    let mask = Zeroizing::new(req.tpk.0.mul(&r));
-    Ok(EncryptedKeyShare {
-        member: share.index,
-        context_digest: share.context.digest(),
-        request_digest: *req.digest().as_bytes(),
-        c1: G1::generator().mul(&r),
-        c2: G2::generator().mul(&r),
-        c3: contribution.add(&mask),
-    })
-}
-
-/// Checks context before separately checking both member-share equations.
-pub fn verify_share(
-    public: &PublicKeySet,
-    req: &DecryptRequest,
-    share: &EncryptedKeyShare,
-) -> Result<(), ShareError> {
-    if !req.matches(&public.context) || !share.matches(&public.context, req) {
-        return Err(ShareError::ContextMismatch);
-    }
-    let pk = public
-        .public_share(share.member)
-        .ok_or(ShareError::ContextMismatch)?;
-    let g1 = G1::generator();
-    let g2 = G2::generator();
-    let neg_g1 = G1::identity().sub(&g1);
-    if !pairing_check(&[(&share.c1, &g2), (&neg_g1, &share.c2)]) {
-        return Err(ShareError::Invalid {
-            member: share.member,
-        });
-    }
-    let h = hash_g1(req.identity.as_bytes(), dst::H1);
-    let neg_h = G1::identity().sub(&h);
-    let neg_tpk = G1::identity().sub(&req.tpk.0);
-    if !pairing_check(&[(&share.c3, &g2), (&neg_h, pk), (&neg_tpk, &share.c2)]) {
-        return Err(ShareError::Invalid {
-            member: share.member,
-        });
-    }
-    Ok(())
-}
-
-/// An aggregate for one request; identity intermediate components are permitted.
-#[derive(Debug)]
-pub struct EncryptedDerivedKey {
-    context_digest: [u8; 32],
-    request_digest: [u8; 32],
-    pub(crate) c1: G1,
-    // SPEC retains all three aggregate components; unmasking uses C1 and C3.
-    #[allow(dead_code)]
-    pub(crate) c2: G2,
-    pub(crate) c3: G1,
-}
-
-/// Verifies every input, counts each member once, then uses the lowest t indices.
-/// Refuses more than `2 * n` entries, including duplicates, before context checks
-/// or algebra, where `n` is the validated current member count.
-pub fn combine(
-    public: &PublicKeySet,
-    req: &DecryptRequest,
-    shares: &[EncryptedKeyShare],
-) -> Result<EncryptedDerivedKey, CombineError> {
-    let maximum = usize::from(public.context.threshold().n()).saturating_mul(2);
-    if shares.len() > maximum {
-        return Err(CombineError::TooManyShares);
-    }
-    if !req.matches(&public.context) {
-        return Err(CombineError::ContextMismatch);
-    }
-    // This entire pass precedes *every* pairing, including shares not selected.
-    if shares.iter().any(|s| !s.matches(&public.context, req)) {
-        return Err(CombineError::MixedContexts);
-    }
-    let mut distinct: [Option<&EncryptedKeyShare>; 16] = [None; 16];
-    for s in shares {
-        verify_share(public, req, s).map_err(|e| match e {
-            ShareError::ContextMismatch => CombineError::MixedContexts,
-            ShareError::Invalid { member } => CombineError::Invalid { member },
-        })?;
-        let index = usize::from(s.member.get())
-            .checked_sub(1)
-            .ok_or(CombineError::MixedContexts)?;
-        let entry = distinct.get_mut(index).ok_or(CombineError::MixedContexts)?;
-        if entry.is_none() {
-            *entry = Some(s)
-        }
-    }
-    let t = usize::from(public.context.threshold().t());
-    if distinct.iter().flatten().count() < t {
-        return Err(CombineError::NotEnoughShares);
-    }
-    let mut c1 = G1::identity();
-    let mut c2 = G2::identity();
-    let mut c3 = G1::identity();
-    for s in distinct.iter().flatten().take(t) {
-        let lambda = crate::poly::lagrange(
-            s.member,
-            distinct.iter().flatten().take(t).map(|s| s.member),
-        )
-        .map_err(|_| CombineError::MixedContexts)?;
-        c1 = c1.add(&s.c1.mul(&lambda));
-        c2 = c2.add(&s.c2.mul(&lambda));
-        c3 = c3.add(&s.c3.mul(&lambda));
-    }
-    Ok(EncryptedDerivedKey {
-        context_digest: public.context.digest(),
-        request_digest: *req.digest().as_bytes(),
-        c1,
-        c2,
-        c3,
-    })
-}
-
-/// A derived G1 key carrying its exact identity and key-context digest.
-#[derive(Zeroize, ZeroizeOnDrop)]
-pub struct DerivedKey {
-    #[zeroize(skip)]
-    pub(crate) identity: IbeIdentity,
-    #[zeroize(skip)]
-    context_digest: [u8; 32],
-    pub(crate) key: Zeroizing<G1>,
-}
-impl DerivedKey {
-    /// The identity associated with the key.
-    pub fn identity(&self) -> &IbeIdentity {
+    /// Identity being unwrapped.
+    pub fn identity(&self) -> &KeyIdentity {
         &self.identity
     }
-    /// Context to which the derivation belongs.
+
+    /// Envelope being unwrapped.
+    pub fn ciphertext(&self) -> &EscrowedCiphertext {
+        &self.ciphertext
+    }
+
+    /// Key-context digest the request is bound to.
     pub fn context_digest(&self) -> &[u8; 32] {
         &self.context_digest
     }
-}
-impl fmt::Debug for DerivedKey {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("DerivedKey([REDACTED])")
+
+    /// Transport public key for `member`.
+    pub fn tpk_for(&self, member: MemberIndex) -> Result<&XWingPublicKey, Error> {
+        self.tpks
+            .iter()
+            .find(|(i, _)| *i == member)
+            .map(|(_, pk)| pk)
+            .ok_or(Error::InvalidIndex)
     }
 }
 
-/// Removes the reader's mask and checks the resulting key against id and mpk.
-pub fn decrypt_derived_key(
-    ek: &EncryptedDerivedKey,
-    tsk: &TransportSecretKey,
-    public: &PublicKeySet,
-    req: &DecryptRequest,
-) -> Result<DerivedKey, Error> {
-    if !req.matches(&public.context)
-        || ek.context_digest != public.context.digest()
-        || ek.request_digest != *req.digest().as_bytes()
-        || tsk.public_key() != req.tpk
-    {
+/// One member's signed, re-sealed subset values.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SealedSubsetShare {
+    pub(crate) index: MemberIndex,
+    pub(crate) context_digest: [u8; 32],
+    pub(crate) request_digest: RequestDigest,
+    pub(crate) sealed: SealedDealing,
+    pub(crate) signature: Box<[u8; MLDSA65_SIGNATURE_LEN]>,
+}
+
+impl SealedSubsetShare {
+    /// `02 || u16 i || ctx || request || sealed || signature`.
+    pub fn encode(&self) -> Vec<u8> {
+        let mut e = Encoder::new();
+        e.u8(VERSION);
+        e.u16(self.index.get());
+        e.fixed(&self.context_digest);
+        e.fixed(self.request_digest.as_bytes());
+        self.sealed.encode_into(&mut e);
+        e.fixed(self.signature.as_slice());
+        e.finish()
+    }
+
+    /// Strict decoding.
+    pub fn decode(bytes: &[u8]) -> Result<Self, Error> {
+        let mut d = Decoder::with_cap(bytes, MESSAGE_CAP)?;
+        if d.u8()? != VERSION {
+            return Err(Error::InvalidEncoding);
+        }
+        let index = MemberIndex::new(d.u16()?)?;
+        let context_digest = d.fixed()?;
+        let request_digest = RequestDigest::new(d.fixed()?);
+        let sealed = SealedDealing::decode_from(&mut d)?;
+        let signature = Box::new(d.fixed::<MLDSA65_SIGNATURE_LEN>()?);
+        d.finish()?;
+        Ok(Self {
+            index,
+            context_digest,
+            request_digest,
+            sealed,
+            signature,
+        })
+    }
+
+    /// Responding member.
+    pub fn index(&self) -> MemberIndex {
+        self.index
+    }
+
+    pub(crate) fn signed_message(&self, cert: &VerifiedCertificate) -> [u8; 32] {
+        share_preimage(&self.request_digest, cert, self.index, &self.sealed)
+    }
+}
+
+fn share_preimage(
+    request: &RequestDigest,
+    cert: &VerifiedCertificate,
+    index: MemberIndex,
+    sealed: &SealedDealing,
+) -> [u8; 32] {
+    tagged_hash_parts(
+        UNWRAP_SHARE,
+        &[
+            request.as_bytes(),
+            cert.digest().as_bytes(),
+            &index.get().to_be_bytes(),
+            &sealed.encode(),
+        ],
+    )
+}
+
+pub(crate) fn transport_info(request: &RequestDigest, index: MemberIndex) -> Vec<u8> {
+    let mut e = Encoder::new();
+    e.fixed(UNWRAP_SHARE);
+    e.fixed(request.as_bytes());
+    e.u16(index.get());
+    e.finish()
+}
+
+/// Open a response with the member's transport seed and check its values.
+pub(crate) fn open_response(
+    request: &UnwrapRequest,
+    share: &SealedSubsetShare,
+    transport_seed: &[u8; 32],
+    cert: &VerifiedCertificate,
+) -> Result<Vec<SubsetValue>, Error> {
+    let pt = open(
+        transport_seed,
+        &transport_info(&share.request_digest, share.index),
+        share.request_digest.as_bytes(),
+        &share.sealed,
+    )?;
+    let values = decode_bundle(&pt)?;
+    let expected = subsets_containing(share.index, cert.key_context().threshold());
+    check_bundle(
+        request.ciphertext.header_body(),
+        &request.identity,
+        &values,
+        &expected,
+    )?;
+    Ok(values)
+}
+
+/// Answer an authorized request with this member's re-sealed subset values.
+pub fn issue_share(
+    auth: &AuthorizedDerivation,
+    cert: &VerifiedCertificate,
+    share: &KeyShare,
+    key: &MemberSigningKey,
+    rng: &mut impl CryptoRng,
+) -> Result<SealedSubsetShare, Error> {
+    let request = &auth.request;
+    let ctx = cert.key_context();
+    if share.context() != ctx || request.context_digest != ctx.digest() {
         return Err(Error::ContextMismatch);
     }
-    let mask = Zeroizing::new(ek.c1.mul(&tsk.0));
-    let key = Zeroizing::new(ek.c3.sub(&mask));
-    let g2 = G2::generator();
-    let neg_h = G1::identity().sub(&hash_g1(req.identity.as_bytes(), dst::H1));
-    if key.is_identity() || !pairing_check(&[(&key, &g2), (&neg_h, &public.mpk.0)]) {
-        return Err(Error::InvalidDerivedKey);
+    let me = share.index();
+    if key.verifying_key() != cert.member(me)?.mldsa65_vk {
+        return Err(Error::WrongIdentity);
     }
-    Ok(DerivedKey {
-        identity: req.identity.clone(),
-        context_digest: public.context.digest(),
-        key,
+    let ct = &request.ciphertext;
+    ct.header_body().check_cert(cert)?;
+    if ct.header_body().mode() == EscrowMode::QuorumReshared {
+        ct.verify_attestation(cert)?;
+    }
+    let values = open_member_slots(
+        ct,
+        &request.identity,
+        me,
+        share.epoch_xwing_secret().seed(),
+        ctx.threshold(),
+    )?;
+    let request_digest = request.digest();
+    let sealed = seal(
+        request.tpk_for(me)?,
+        &transport_info(&request_digest, me),
+        request_digest.as_bytes(),
+        &encode_bundle(&values),
+        rng,
+    )?;
+    let signature = key.sign(
+        UNWRAP_SHARE_CONTEXT,
+        &share_preimage(&request_digest, cert, me, &sealed),
+    )?;
+    Ok(SealedSubsetShare {
+        index: me,
+        context_digest: request.context_digest,
+        request_digest,
+        sealed,
+        signature,
     })
+}
+
+/// Check a response's binding and member signature.
+pub fn verify_share(
+    cert: &VerifiedCertificate,
+    request: &UnwrapRequest,
+    share: &SealedSubsetShare,
+) -> Result<(), ShareError> {
+    let ctx = cert.key_context().digest();
+    if request.context_digest != ctx
+        || share.context_digest != ctx
+        || share.request_digest != request.digest()
+    {
+        return Err(ShareError::ContextMismatch);
+    }
+    let invalid = ShareError::Invalid {
+        member: share.index,
+    };
+    let member = cert.member(share.index).map_err(|_| invalid.clone())?;
+    member
+        .mldsa65_vk
+        .verify(
+            UNWRAP_SHARE_CONTEXT,
+            &share.signed_message(cert),
+            &share.signature,
+        )
+        .map_err(|_| invalid)
+}
+
+/// Combine responses covering every subset into the data key.
+pub fn combine(
+    cert: &VerifiedCertificate,
+    request: &UnwrapRequest,
+    keys: &TransportKeys,
+    shares: &[SealedSubsetShare],
+) -> Result<DataKey, CombineError> {
+    let th = cert.key_context().threshold();
+    if shares.len() > usize::from(th.n()).saturating_mul(2) {
+        return Err(CombineError::TooManyShares);
+    }
+    let ctx = cert.key_context().digest();
+    if request.context_digest != ctx {
+        return Err(CombineError::ContextMismatch);
+    }
+    let request_digest = request.digest();
+    if let Some(first) = shares.first() {
+        if shares.iter().any(|s| {
+            s.context_digest != first.context_digest || s.request_digest != first.request_digest
+        }) {
+            return Err(CombineError::MixedContexts);
+        }
+        if first.context_digest != ctx || first.request_digest != request_digest {
+            return Err(CombineError::ContextMismatch);
+        }
+    }
+    let mut seen: Vec<MemberIndex> = Vec::with_capacity(shares.len());
+    let mut values: Vec<SubsetValue> = Vec::new();
+    for share in shares {
+        let member = share.index;
+        verify_share(cert, request, share).map_err(|e| match e {
+            ShareError::ContextMismatch => CombineError::ContextMismatch,
+            ShareError::Invalid { member } => CombineError::Invalid { member },
+        })?;
+        if seen.contains(&member) {
+            continue;
+        }
+        seen.push(member);
+        let seed = keys
+            .key(member)
+            .map(|k| *k.seed())
+            .ok_or(CombineError::Invalid { member })?;
+        let opened = open_response(request, share, &seed, cert)
+            .map_err(|_| CombineError::Invalid { member })?;
+        for v in opened {
+            match values.iter().find(|x| x.mask == v.mask) {
+                Some(existing) => {
+                    if !bool::from(existing.same(&v)) {
+                        return Err(CombineError::Invalid { member });
+                    }
+                }
+                None => values.push(v),
+            }
+        }
+    }
+    values.sort_by_key(|v| v.mask.get());
+    let masks: Vec<_> = values.iter().map(|v| v.mask).collect();
+    if masks != subsets_for(th) {
+        return Err(CombineError::NotEnoughShares);
+    }
+    unwrap_key(
+        cert,
+        &request.identity,
+        &request.ciphertext,
+        &RecoveredSubsets { values },
+    )
+    .map_err(|_| CombineError::InvalidCiphertext)
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use crate::escrow::tests::{cohort, record_id, session_id, Cohort};
+    use crate::escrow::wrap_key;
+    use crate::ids::{KeyPath, KeyVersion};
+    use rand_chacha::rand_core::SeedableRng;
+    use rand_chacha::ChaCha20Rng;
+
+    pub(crate) fn authorize(req: &UnwrapRequest) -> AuthorizedDerivation {
+        let id = req.identity();
+        AuthorizedDerivation::from_capability_check(
+            req.clone(),
+            id.network(),
+            id.key_path(),
+            id.key_version(),
+        )
+        .unwrap()
+    }
+
+    pub(crate) fn respond(
+        c: &Cohort,
+        req: &UnwrapRequest,
+        members: &[u16],
+        rng: &mut ChaCha20Rng,
+    ) -> Vec<SealedSubsetShare> {
+        let auth = authorize(req);
+        members
+            .iter()
+            .map(|&i| {
+                let p = usize::from(i - 1);
+                issue_share(&auth, &c.cert, &c.shares[p], &c.keys[p], rng).unwrap()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn any_quorum_unwraps_record_and_session_keys() {
+        let mut rng = ChaCha20Rng::from_seed([0x80; 32]);
+        for (t, n) in [(2u16, 3u16), (3, 4)] {
+            let c = cohort(t, n, 0x80);
+            for id in [record_id(&c.cert, 7), session_id(&c.cert)] {
+                let key = DataKey::generate(&mut rng);
+                let ct = wrap_key(&c.cert, &id, &key, &mut rng).unwrap();
+                let (req, keys) = UnwrapRequest::new(&c.cert, id, ct, &mut rng).unwrap();
+                assert_eq!(UnwrapRequest::decode(&req.encode()).unwrap(), req);
+                for active in crate::subsets::active_sets(c.cert.key_context().threshold()) {
+                    let members: Vec<u16> = active.members().map(|m| m.get()).collect();
+                    let shares = respond(&c, &req, &members, &mut rng);
+                    for s in &shares {
+                        assert_eq!(SealedSubsetShare::decode(&s.encode()).unwrap(), *s);
+                        verify_share(&c.cert, &req, s).unwrap();
+                    }
+                    assert_eq!(combine(&c.cert, &req, &keys, &shares).unwrap(), key);
+                    if members.len() > 1 {
+                        assert_eq!(
+                            combine(&c.cert, &req, &keys, &shares[1..]).err(),
+                            Some(CombineError::NotEnoughShares)
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn combine_bounds_and_context_checks() {
+        let mut rng = ChaCha20Rng::from_seed([0x81; 32]);
+        let c = cohort(2, 3, 0x81);
+        let id = record_id(&c.cert, 8);
+        let key = DataKey::generate(&mut rng);
+        let ct = wrap_key(&c.cert, &id, &key, &mut rng).unwrap();
+        let (req, keys) = UnwrapRequest::new(&c.cert, id.clone(), ct.clone(), &mut rng).unwrap();
+        let shares = respond(&c, &req, &[1, 2], &mut rng);
+        let many: Vec<_> = shares.iter().cycle().take(7).cloned().collect();
+        assert_eq!(
+            combine(&c.cert, &req, &keys, &many).err(),
+            Some(CombineError::TooManyShares)
+        );
+        let dup: Vec<_> = shares.iter().cycle().take(4).cloned().collect();
+        assert_eq!(combine(&c.cert, &req, &keys, &dup).unwrap(), key);
+
+        let (req2, _) = UnwrapRequest::new(&c.cert, id, ct, &mut rng).unwrap();
+        let other = respond(&c, &req2, &[3], &mut rng);
+        let mixed = vec![shares[0].clone(), other[0].clone()];
+        assert_eq!(
+            combine(&c.cert, &req, &keys, &mixed).err(),
+            Some(CombineError::MixedContexts)
+        );
+        assert_eq!(
+            combine(&c.cert, &req, &keys, &other).err(),
+            Some(CombineError::ContextMismatch)
+        );
+        assert_eq!(
+            verify_share(&c.cert, &req, &other[0]),
+            Err(ShareError::ContextMismatch)
+        );
+
+        let mut forged = shares[1].clone();
+        forged.signature[0] ^= 1;
+        let member = forged.index;
+        assert_eq!(
+            verify_share(&c.cert, &req, &forged),
+            Err(ShareError::Invalid { member })
+        );
+        assert_eq!(
+            combine(&c.cert, &req, &keys, &[shares[0].clone(), forged]).err(),
+            Some(CombineError::Invalid { member })
+        );
+    }
+
+    #[test]
+    fn members_refuse_wrong_keys_and_foreign_envelopes() {
+        let mut rng = ChaCha20Rng::from_seed([0x82; 32]);
+        let c = cohort(2, 3, 0x82);
+        let id = session_id(&c.cert);
+        let ct = wrap_key(&c.cert, &id, &DataKey::generate(&mut rng), &mut rng).unwrap();
+        let (req, _) = UnwrapRequest::new(&c.cert, id.clone(), ct.clone(), &mut rng).unwrap();
+        let auth = authorize(&req);
+        assert_eq!(
+            issue_share(&auth, &c.cert, &c.shares[0], &c.keys[1], &mut rng).err(),
+            Some(Error::WrongIdentity)
+        );
+        let c2 = cohort(2, 3, 0x83);
+        assert_eq!(
+            UnwrapRequest::new(&c2.cert, id, ct, &mut rng).err(),
+            Some(Error::ContextMismatch)
+        );
+        assert_eq!(
+            issue_share(&auth, &c2.cert, &c2.shares[0], &c2.keys[0], &mut rng).err(),
+            Some(Error::ContextMismatch)
+        );
+    }
+
+    #[test]
+    fn capability_check_rejects_a_different_tuple() {
+        let mut rng = ChaCha20Rng::from_seed([0x84; 32]);
+        let c = cohort(2, 3, 0x84);
+        let id = record_id(&c.cert, 9);
+        let ct = wrap_key(&c.cert, &id, &DataKey::generate(&mut rng), &mut rng).unwrap();
+        let (req, _) = UnwrapRequest::new(&c.cert, id.clone(), ct, &mut rng).unwrap();
+        assert!(AuthorizedDerivation::from_capability_check(
+            req.clone(),
+            id.network(),
+            &KeyPath::new("kv/other").unwrap(),
+            id.key_version(),
+        )
+        .is_err());
+        assert!(AuthorizedDerivation::from_capability_check(
+            req,
+            id.network(),
+            id.key_path(),
+            KeyVersion::new(2),
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn decoders_reject_trailing_bytes() {
+        let mut rng = ChaCha20Rng::from_seed([0x85; 32]);
+        let c = cohort(2, 3, 0x85);
+        let id = record_id(&c.cert, 10);
+        let ct = wrap_key(&c.cert, &id, &DataKey::generate(&mut rng), &mut rng).unwrap();
+        let (req, _) = UnwrapRequest::new(&c.cert, id, ct, &mut rng).unwrap();
+        let share = respond(&c, &req, &[2], &mut rng).remove(0);
+        let mut b = req.encode();
+        b.push(0);
+        assert!(UnwrapRequest::decode(&b).is_err());
+        let mut b = share.encode();
+        b.push(0);
+        assert!(SealedSubsetShare::decode(&b).is_err());
+    }
 }

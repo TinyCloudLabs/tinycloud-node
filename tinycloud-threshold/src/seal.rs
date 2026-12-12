@@ -1,646 +1,554 @@
-//! Ceremony-scoped RFC 9180 base-mode dealing envelopes. Details: TC-2220
+//! Hybrid X-Wing HPKE sealing (RFC 9180 base mode, X-Wing KEM with
+//! non-contributory rejection, HKDF-SHA256, ChaCha20-Poly1305).
+//!
+//! Secret keys are stored as 32-byte X-Wing seeds. Public keys are the
+//! 1216-byte X-Wing encapsulation keys derived from those seeds.
 
+use core::convert::Infallible;
 use core::fmt;
 
-use hpke::{
-    aead::{AeadTag, ChaCha20Poly1305},
-    kdf::HkdfSha256,
-    kem::X25519HkdfSha256,
-    Deserializable, HpkeError, Kem, OpModeR, OpModeS, Serializable,
-};
-use rand_core::CryptoRngCore;
+use hpke::rand_core::{CryptoRng, TryCryptoRng, TryRng};
+use hpke::{Deserializable, Kem as _, OpModeR, OpModeS, Serializable};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
-use crate::{
-    dst,
-    encoding::{Decoder, Encoder},
-    Error, MemberIndex,
-};
+use crate::encoding::{Decoder, Encoder, CEREMONY_MESSAGE_CAP};
+use crate::error::Error;
 
-type HpkeKem = X25519HkdfSha256;
-type HpkeKdf = HkdfSha256;
-type HpkeAead = ChaCha20Poly1305;
+type HpkeKem = hpke::kem::XWingRejectNonContrib;
+type HpkeKdf = hpke::kdf::HkdfSha256;
+type HpkeAead = hpke::aead::ChaCha20Poly1305;
+type HpkeSecretKey = <HpkeKem as hpke::Kem>::PrivateKey;
+type HpkePublicKey = <HpkeKem as hpke::Kem>::PublicKey;
+type HpkeEncappedKey = <HpkeKem as hpke::Kem>::EncappedKey;
 
-const VERSION: u8 = 1;
-const TAG_LEN: usize = 16;
-const CIPHERTEXT_CAP: usize = 65_499;
-const INFO_LEN: usize = dst::DEALING.len() + 32 + 1 + 2 + 2;
+/// Bytes in an X-Wing seed.
+pub const XWING_SEED_LEN: usize = 32;
+/// Bytes in an X-Wing public key.
+pub const XWING_PUBLIC_KEY_LEN: usize = 1216;
+/// Bytes in an X-Wing encapsulation.
+pub const XWING_ENC_LEN: usize = 1120;
+/// Bytes of encapsulation randomness consumed per seal.
+pub const SEAL_IKM_LEN: usize = 64;
+/// Bytes added by the AEAD tag.
+pub const AEAD_TAG_LEN: usize = 16;
+const DEALING_VERSION: u8 = 2;
 
-/// A fresh recipient key's owned bytes, cleared on explicit zeroization or drop.
-///
-/// Generate independently for each ceremony. The ceremony owner retains this
-/// value through the required rounds and drops it on completion or abort.
-/// This type describes its own byte storage, not opaque dependency internals.
-/// Details: TC-2220
-#[derive(Zeroize, ZeroizeOnDrop)]
-pub struct CeremonyHpkeSecretKey {
-    bytes: [u8; 32],
+/// Canonical Curve25519 points of small order, top bit cleared.
+const LOW_ORDER_X25519: [[u8; 32]; 7] = [
+    [0; 32],
+    {
+        let mut one = [0u8; 32];
+        one[0] = 1;
+        one
+    },
+    [
+        0xe0, 0xeb, 0x7a, 0x7c, 0x3b, 0x41, 0xb8, 0xae, 0x16, 0x56, 0xe3, 0xfa, 0xf1, 0x9f, 0xc4,
+        0x6a, 0xda, 0x09, 0x8d, 0xeb, 0x9c, 0x32, 0xb1, 0xfd, 0x86, 0x62, 0x05, 0x16, 0x5f, 0x49,
+        0xb8, 0x00,
+    ],
+    [
+        0x5f, 0x9c, 0x95, 0xbc, 0xa3, 0x50, 0x8c, 0x24, 0xb1, 0xd0, 0xb1, 0x55, 0x9c, 0x83, 0xef,
+        0x5b, 0x04, 0x44, 0x5c, 0xc4, 0x58, 0x1c, 0x8e, 0x86, 0xd8, 0x22, 0x4e, 0xdd, 0xd0, 0x9f,
+        0x11, 0x57,
+    ],
+    high_prime_form(0xec),
+    high_prime_form(0xed),
+    high_prime_form(0xee),
+];
+
+const fn high_prime_form(low: u8) -> [u8; 32] {
+    let mut out = [0xffu8; 32];
+    out[0] = low;
+    out[31] = 0x7f;
+    out
 }
 
-impl CeremonyHpkeSecretKey {
-    /// Generate a recipient key from the caller's CSPRNG. Details: TC-2220
-    pub fn generate(rng: &mut impl CryptoRngCore) -> (Self, CeremonyHpkePublicKey) {
-        let (secret, public) = HpkeKem::gen_keypair(rng);
-        let mut owned = Self { bytes: [0; 32] };
-        secret.write_exact(&mut owned.bytes);
-        let mut public_bytes = [0; 32];
-        public.write_exact(&mut public_bytes);
-        (owned, CeremonyHpkePublicKey(public_bytes))
+/// An X-Wing encapsulation key whose ML-KEM part is canonical and whose
+/// X25519 part is not a small-order point.
+#[derive(Clone, PartialEq, Eq)]
+pub struct XWingPublicKey(Box<[u8; XWING_PUBLIC_KEY_LEN]>);
+
+impl XWingPublicKey {
+    /// Validate and wrap a 1216-byte public key.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, Error> {
+        let array: [u8; XWING_PUBLIC_KEY_LEN] =
+            bytes.try_into().map_err(|_| Error::InvalidKemKey)?;
+        let key = Self(Box::new(array));
+        key.hpke()?;
+        Ok(key)
     }
 
-    /// Derive this ceremony recipient's public key. Details: TC-2220
-    pub(crate) fn public_key(&self) -> Result<CeremonyHpkePublicKey, Error> {
-        let secret = <HpkeKem as Kem>::PrivateKey::from_bytes(&self.bytes)
-            .map_err(|_| Error::InvalidHpkeKey)?;
-        let public = HpkeKem::sk_to_pk(&secret);
-        let mut public_bytes = [0; 32];
-        public.write_exact(&mut public_bytes);
-        Ok(CeremonyHpkePublicKey(public_bytes))
+    /// Borrow the canonical 1216 bytes.
+    pub fn as_bytes(&self) -> &[u8; XWING_PUBLIC_KEY_LEN] {
+        &self.0
+    }
+
+    fn hpke(&self) -> Result<HpkePublicKey, Error> {
+        let x25519 = self
+            .0
+            .get(XWING_PUBLIC_KEY_LEN.saturating_sub(32)..)
+            .ok_or(Error::InvalidKemKey)?;
+        let mut masked = [0u8; 32];
+        masked.copy_from_slice(x25519);
+        if let Some(top) = masked.last_mut() {
+            *top &= 0x7f;
+        }
+        if LOW_ORDER_X25519.contains(&masked) {
+            return Err(Error::InvalidKemKey);
+        }
+        HpkePublicKey::from_bytes(self.0.as_slice()).map_err(|_| Error::InvalidKemKey)
     }
 }
 
-impl fmt::Debug for CeremonyHpkeSecretKey {
+impl fmt::Debug for XWingPublicKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("CeremonyHpkeSecretKey([REDACTED])")
+        let prefix = self.0.get(..8).unwrap_or_default();
+        f.debug_tuple("XWingPublicKey").field(&prefix).finish()
     }
 }
 
-/// The exact 32 recipient-public-key bytes carried by a ceremony directory.
-/// Details: TC-2220
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct CeremonyHpkePublicKey([u8; 32]);
-
-impl CeremonyHpkePublicKey {
-    /// Decode exactly 32 bytes; the KEM validates agreement when used.
-    /// Details: TC-2220
-    pub fn decode(bytes: &[u8]) -> Result<Self, Error> {
-        Ok(Self(bytes.try_into().map_err(|_| Error::InvalidLength)?))
-    }
-
-    /// Return the directory's exact public bytes. Details: TC-2220
-    pub fn encode(&self) -> [u8; 32] {
-        self.0
-    }
+/// Derive the X-Wing public key for a 32-byte seed.
+pub fn xwing_pk_from_seed(seed: &[u8; XWING_SEED_LEN]) -> Result<XWingPublicKey, Error> {
+    let sk = HpkeSecretKey::from_bytes(seed).map_err(|_| Error::InvalidHpkeKey)?;
+    let pk = HpkeKem::sk_to_pk(&sk);
+    let bytes = pk.to_bytes();
+    XWingPublicKey::from_bytes(bytes.as_slice())
 }
 
-/// A construction-bounded `01 || enc:32 || lp(ciphertext)` envelope.
-/// Details: TC-2220
-#[derive(Debug, Eq, PartialEq)]
+macro_rules! xwing_secret {
+    ($name:ident, $doc:literal) => {
+        #[doc = $doc]
+        #[derive(Clone, Zeroize, ZeroizeOnDrop, PartialEq, Eq)]
+        pub struct $name([u8; XWING_SEED_LEN]);
+
+        impl $name {
+            /// Wrap a stored 32-byte X-Wing seed.
+            pub fn from_seed(seed: [u8; XWING_SEED_LEN]) -> Self {
+                Self(seed)
+            }
+
+            /// Draw a fresh seed from a cryptographic generator.
+            pub fn generate(rng: &mut impl CryptoRng) -> Self {
+                let mut seed = [0u8; XWING_SEED_LEN];
+                rng.fill_bytes(&mut seed);
+                Self(seed)
+            }
+
+            /// Borrow the stored seed.
+            pub fn seed(&self) -> &[u8; XWING_SEED_LEN] {
+                &self.0
+            }
+
+            /// Derive the matching public key.
+            pub fn public_key(&self) -> Result<XWingPublicKey, Error> {
+                xwing_pk_from_seed(&self.0)
+            }
+
+            /// Open a dealing sealed to this key.
+            pub fn open(
+                &self,
+                info: &[u8],
+                aad: &[u8],
+                dealing: &SealedDealing,
+            ) -> Result<Zeroizing<Vec<u8>>, Error> {
+                open(&self.0, info, aad, dealing)
+            }
+        }
+
+        impl fmt::Debug for $name {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str(concat!(stringify!($name), "(..)"))
+            }
+        }
+    };
+}
+
+xwing_secret!(
+    CeremonyHpkeSecretKey,
+    "A member's long-lived ceremony X-Wing seed."
+);
+xwing_secret!(
+    EpochXWingSecretKey,
+    "A member's per-epoch X-Wing seed for escrow slots."
+);
+xwing_secret!(
+    TransportSecretKey,
+    "A requester's per-request X-Wing transport seed."
+);
+
+/// `02 || enc:1120 || lp(ciphertext)`.
+#[derive(Clone, PartialEq, Eq)]
 pub struct SealedDealing {
-    enc: [u8; 32],
+    enc: Box<[u8; XWING_ENC_LEN]>,
     ciphertext: Vec<u8>,
 }
 
+impl fmt::Debug for SealedDealing {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SealedDealing")
+            .field("ciphertext_len", &self.ciphertext.len())
+            .finish_non_exhaustive()
+    }
+}
+
 impl SealedDealing {
-    /// Encode an envelope whose complete length is at most 64 KiB.
-    /// Details: TC-2220
+    /// Canonical encoding.
     pub fn encode(&self) -> Vec<u8> {
         let mut encoder = Encoder::new();
-        encoder.u8(VERSION);
-        encoder.fixed(&self.enc);
-        encoder.lp(&self.ciphertext);
+        self.encode_into(&mut encoder);
         encoder.finish()
     }
 
-    /// Check the version, whole-message cap, ciphertext cap and tag length
-    /// before allocating; consume all input bytes. Details: TC-2220
+    pub(crate) fn encode_into(&self, encoder: &mut Encoder) {
+        encoder.u8(DEALING_VERSION);
+        encoder.fixed(self.enc.as_slice());
+        encoder.lp(&self.ciphertext);
+    }
+
+    /// Decode a complete canonical dealing.
     pub fn decode(bytes: &[u8]) -> Result<Self, Error> {
-        let mut decoder = Decoder::new(bytes)?;
-        if decoder.u8()? != VERSION {
-            return Err(Error::InvalidEncoding);
+        let mut decoder = Decoder::with_cap(bytes, CEREMONY_MESSAGE_CAP)?;
+        let dealing = Self::decode_from(&mut decoder)?;
+        decoder.finish().map_err(|_| Error::InvalidSealedDealing)?;
+        Ok(dealing)
+    }
+
+    pub(crate) fn decode_from(decoder: &mut Decoder<'_>) -> Result<Self, Error> {
+        if decoder.u8()? != DEALING_VERSION {
+            return Err(Error::InvalidSealedDealing);
         }
-        let enc = decoder.fixed()?;
-        let ciphertext = decoder.lp(CIPHERTEXT_CAP)?;
-        if ciphertext.len() < TAG_LEN {
-            return Err(Error::InvalidLength);
+        let enc = Box::new(decoder.fixed::<XWING_ENC_LEN>()?);
+        let ciphertext = decoder.lp(CEREMONY_MESSAGE_CAP)?;
+        if ciphertext.len() < AEAD_TAG_LEN {
+            return Err(Error::InvalidSealedDealing);
         }
-        decoder.finish()?;
         Ok(Self {
             enc,
             ciphertext: ciphertext.to_vec(),
         })
     }
+
+    /// Length of the sealed plaintext.
+    pub fn plaintext_len(&self) -> usize {
+        self.ciphertext.len().saturating_sub(AEAD_TAG_LEN)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn ciphertext_mut(&mut self) -> &mut Vec<u8> {
+        &mut self.ciphertext
+    }
+
+    #[cfg(test)]
+    pub(crate) fn enc_mut(&mut self) -> &mut [u8; XWING_ENC_LEN] {
+        &mut self.enc
+    }
 }
 
-/// Bind transport bytes to the caller's selected ceremony and closed round.
-/// Details: TC-2220
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct DealingContext {
-    pub(crate) ceremony_digest: [u8; 32],
-    pub(crate) round: u8,
-    pub(crate) sender: MemberIndex,
-    pub(crate) recipient: MemberIndex,
-    pub(crate) commitment_hash: [u8; 32],
+/// A one-shot generator that yields exactly the supplied 64 bytes.
+struct FixedIkmRng<'a> {
+    buf: &'a [u8; SEAL_IKM_LEN],
+    pos: usize,
+    overrun: bool,
 }
 
-impl DealingContext {
-    fn info(&self) -> [u8; INFO_LEN] {
-        let sender = self.sender.get().to_be_bytes();
-        let recipient = self.recipient.get().to_be_bytes();
-        let fields: [&[u8]; 5] = [
-            dst::DEALING,
-            &self.ceremony_digest,
-            core::slice::from_ref(&self.round),
-            &sender,
-            &recipient,
-        ];
-        let mut info = [0; INFO_LEN];
-        for (output, byte) in info.iter_mut().zip(fields.into_iter().flatten()) {
-            *output = *byte;
+impl FixedIkmRng<'_> {
+    fn fill(&mut self, dst: &mut [u8]) {
+        let end = self.pos.saturating_add(dst.len());
+        match self.buf.get(self.pos..end) {
+            Some(src) => {
+                dst.copy_from_slice(src);
+                self.pos = end;
+            }
+            None => {
+                dst.fill(0);
+                self.overrun = true;
+            }
         }
-        info
     }
 }
 
-/// Seal one dealing with fresh encapsulation randomness and a one-shot context.
-///
-/// The caller owns the input slice; only the internal copy is cleared here.
-/// Authorization and closed-round verification belong to the ceremony API.
-/// Details: TC-2220
-pub(crate) fn seal_dealing(
-    public: &CeremonyHpkePublicKey,
-    context: &DealingContext,
-    plaintext: &[u8],
-    rng: &mut impl CryptoRngCore,
-) -> Result<SealedDealing, Error> {
-    let ciphertext_len = plaintext
-        .len()
-        .checked_add(TAG_LEN)
-        .ok_or(Error::LimitExceeded)?;
-    if ciphertext_len > CIPHERTEXT_CAP {
-        return Err(Error::LimitExceeded);
+impl TryRng for FixedIkmRng<'_> {
+    type Error = Infallible;
+
+    fn try_next_u32(&mut self) -> Result<u32, Infallible> {
+        let mut out = [0u8; 4];
+        self.fill(&mut out);
+        Ok(u32::from_le_bytes(out))
     }
-    let public =
-        <HpkeKem as Kem>::PublicKey::from_bytes(&public.0).map_err(|_| Error::InvalidHpkeKey)?;
-    let info = context.info();
-    let mut buffer = Zeroizing::new(Vec::with_capacity(ciphertext_len));
-    buffer.extend_from_slice(plaintext);
-    let (enc, tag) = hpke::single_shot_seal_in_place_detached::<HpkeAead, HpkeKdf, HpkeKem, _>(
+
+    fn try_next_u64(&mut self) -> Result<u64, Infallible> {
+        let mut out = [0u8; 8];
+        self.fill(&mut out);
+        Ok(u64::from_le_bytes(out))
+    }
+
+    fn try_fill_bytes(&mut self, dst: &mut [u8]) -> Result<(), Infallible> {
+        self.fill(dst);
+        Ok(())
+    }
+}
+
+impl TryCryptoRng for FixedIkmRng<'_> {}
+
+/// Seal `plaintext` to `pk` with caller-supplied encapsulation randomness.
+///
+/// The same `(pk, info, aad, plaintext, ikm)` always yields the same dealing.
+pub fn seal_with_ikm(
+    pk: &XWingPublicKey,
+    info: &[u8],
+    aad: &[u8],
+    plaintext: &[u8],
+    ikm: &[u8; SEAL_IKM_LEN],
+) -> Result<SealedDealing, Error> {
+    let kem_pk = pk.hpke()?;
+    let mut rng = FixedIkmRng {
+        buf: ikm,
+        pos: 0,
+        overrun: false,
+    };
+    let (enc, ciphertext) = hpke::single_shot_seal_with_rng::<HpkeAead, HpkeKdf, HpkeKem>(
         &OpModeS::Base,
-        &public,
-        &info,
-        &mut buffer,
-        &context.commitment_hash,
-        rng,
+        &kem_pk,
+        info,
+        plaintext,
+        aad,
+        &mut rng,
     )
-    .map_err(dealing_error)?;
-    buffer.extend_from_slice(&tag.to_bytes());
-    let mut encapsulation = [0; 32];
-    enc.write_exact(&mut encapsulation);
+    .map_err(|_| Error::InvalidSealedDealing)?;
+    if rng.overrun || rng.pos != SEAL_IKM_LEN {
+        return Err(Error::InvalidSealedDealing);
+    }
+    let enc_bytes = enc.to_bytes();
+    let enc: [u8; XWING_ENC_LEN] = enc_bytes
+        .as_slice()
+        .try_into()
+        .map_err(|_| Error::InvalidSealedDealing)?;
     Ok(SealedDealing {
-        enc: encapsulation,
-        ciphertext: core::mem::take(&mut *buffer),
+        enc: Box::new(enc),
+        ciphertext,
     })
 }
 
-/// Open one envelope into owned storage cleared when the caller drops it.
-///
-/// The in-place candidate is also cleared on error. Opaque HPKE key/context
-/// lifecycle behavior is outside this module's owned-storage description.
-/// Details: TC-2220
-pub(crate) fn open_dealing(
-    secret: &CeremonyHpkeSecretKey,
-    context: &DealingContext,
-    sealed: &SealedDealing,
-) -> Result<Zeroizing<Vec<u8>>, Error> {
-    let body_len = sealed
-        .ciphertext
-        .len()
-        .checked_sub(TAG_LEN)
-        .ok_or(Error::InvalidLength)?;
-    let (body, tag) = sealed.ciphertext.split_at(body_len);
-    let tag = AeadTag::<HpkeAead>::from_bytes(tag).map_err(|_| Error::InvalidSealedDealing)?;
-    let enc = <HpkeKem as Kem>::EncappedKey::from_bytes(&sealed.enc)
-        .map_err(|_| Error::InvalidHpkeKey)?;
-    let secret = <HpkeKem as Kem>::PrivateKey::from_bytes(&secret.bytes)
-        .map_err(|_| Error::InvalidHpkeKey)?;
-    let info = context.info();
-    let mut plaintext = Zeroizing::new(body.to_vec());
-    hpke::single_shot_open_in_place_detached::<HpkeAead, HpkeKdf, HpkeKem>(
-        &OpModeR::Base,
-        &secret,
-        &enc,
-        &info,
-        &mut plaintext,
-        &context.commitment_hash,
-        &tag,
-    )
-    .map_err(dealing_error)?;
-    Ok(plaintext)
+/// Seal with fresh randomness from a cryptographic generator.
+pub fn seal(
+    pk: &XWingPublicKey,
+    info: &[u8],
+    aad: &[u8],
+    plaintext: &[u8],
+    rng: &mut impl CryptoRng,
+) -> Result<SealedDealing, Error> {
+    let mut ikm = Zeroizing::new([0u8; SEAL_IKM_LEN]);
+    rng.fill_bytes(ikm.as_mut_slice());
+    seal_with_ikm(pk, info, aad, plaintext, &ikm)
 }
 
-fn dealing_error(error: HpkeError) -> Error {
-    match error {
-        HpkeError::ValidationError | HpkeError::EncapError | HpkeError::DecapError => {
-            Error::InvalidHpkeKey
-        }
-        _ => Error::InvalidSealedDealing,
-    }
+/// Open a dealing with a raw 32-byte X-Wing seed.
+pub fn open(
+    sk_seed: &[u8; XWING_SEED_LEN],
+    info: &[u8],
+    aad: &[u8],
+    dealing: &SealedDealing,
+) -> Result<Zeroizing<Vec<u8>>, Error> {
+    let sk = HpkeSecretKey::from_bytes(sk_seed).map_err(|_| Error::InvalidHpkeKey)?;
+    let enc = HpkeEncappedKey::from_bytes(dealing.enc.as_slice())
+        .map_err(|_| Error::InvalidSealedDealing)?;
+    hpke::single_shot_open::<HpkeAead, HpkeKdf, HpkeKem>(
+        &OpModeR::Base,
+        &sk,
+        &enc,
+        info,
+        &dealing.ciphertext,
+        aad,
+    )
+    .map(Zeroizing::new)
+    .map_err(|_| Error::InvalidSealedDealing)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hpke::{aead::AeadTag, Deserializable, Kem, OpModeR, OpModeS, Serializable};
+    use rand_chacha::rand_core::SeedableRng;
     use rand_chacha::ChaCha20Rng;
-    use rand_core::{CryptoRng, RngCore, SeedableRng};
-    use serde_json::Value;
-    use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
+    use sha2::{Digest, Sha256};
 
-    fn context() -> DealingContext {
-        DealingContext {
-            ceremony_digest: [0x11; 32],
-            round: 1,
-            sender: MemberIndex::new(1).unwrap(),
-            recipient: MemberIndex::new(2).unwrap(),
-            commitment_hash: [0x22; 32],
-        }
-    }
-
-    fn bytes(value: &Value, field: &str) -> Vec<u8> {
-        hex::decode(value[field].as_str().unwrap()).unwrap()
-    }
-
-    struct FixedIkm {
-        bytes: [u8; 32],
-        consumed: bool,
-    }
-
-    impl RngCore for FixedIkm {
-        fn next_u32(&mut self) -> u32 {
-            panic!("RFC test supplies exactly one 32-byte IKM")
-        }
-
-        fn next_u64(&mut self) -> u64 {
-            panic!("RFC test supplies exactly one 32-byte IKM")
-        }
-
-        fn fill_bytes(&mut self, dest: &mut [u8]) {
-            assert!(!self.consumed);
-            assert_eq!(dest.len(), self.bytes.len());
-            dest.copy_from_slice(&self.bytes);
-            self.consumed = true;
-        }
-
-        fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), rand_core::Error> {
-            self.fill_bytes(dest);
-            Ok(())
-        }
-    }
-
-    impl CryptoRng for FixedIkm {}
+    /// Public keys for seeds filled with one byte, recomputed independently
+    /// with `@noble/post-quantum` 0.8.0 `ml_kem768_x25519.keygen(seed)`.
+    const KATS: [(u8, &str, &str); 3] = [
+        (
+            0x00,
+            "3bb0b003f553f49f38bab31546b7f4fdd323c74cbf4aaf97d9703ede4e83eff7",
+            "f63601b7f85accfeea2d17964c66b5194b0f08e18519faaee194e3c102823062",
+        ),
+        (
+            0x01,
+            "f37b99b2db732a7df55f61fa442606133b1aeea462df9f8225fb5c82674523db",
+            "979aaa76aaed9e76fa61e2a0a9aff50c054b3f819ee2da1cc9134008b9f5ec05",
+        ),
+        (
+            0x42,
+            "7d710330a772125b75ce0175d359fb345afef6fa87a47596ccd75116ffb61056",
+            "393af45f850ebe5b319e3001e3b65ada92bebe28ebfc5980cce5a3c5a77e6946",
+        ),
+    ];
 
     #[test]
-    fn rfc9180_appendix_a2_1_base_suite() {
-        let vector: Value =
-            serde_json::from_str(include_str!("../vectors/v1/hpke-rfc9180-a2-1.json")).unwrap();
-        let case = &vector["cases"][0];
-        let input = &case["inputs"];
-        let output = &case["outputs"];
-        assert_eq!(input["mode"], 0);
-        assert_eq!(input["kem_id"], HpkeKem::KEM_ID);
-        assert_eq!(input["kdf_id"], 1);
-        assert_eq!(input["aead_id"], 3);
-        let (_sk_e, pk_e) = HpkeKem::derive_keypair(&bytes(input, "ikmE"));
-        let (sk_r, pk_r) = HpkeKem::derive_keypair(&bytes(input, "ikmR"));
-        assert_eq!(&*pk_e.to_bytes(), bytes(output, "pkEm"));
-        assert_eq!(&*pk_r.to_bytes(), bytes(output, "pkRm"));
-        let mut rng = FixedIkm {
-            bytes: bytes(input, "ikmE").try_into().unwrap(),
-            consumed: false,
-        };
-        let info = bytes(input, "info");
-        let (enc, mut sender) = hpke::setup_sender::<HpkeAead, HpkeKdf, HpkeKem, _>(
-            &OpModeS::Base,
-            &pk_r,
-            &info,
-            &mut rng,
-        )
-        .unwrap();
-        assert!(rng.consumed);
-        assert_eq!(&*enc.to_bytes(), bytes(output, "enc"));
-        let mut receiver =
-            hpke::setup_receiver::<HpkeAead, HpkeKdf, HpkeKem>(&OpModeR::Base, &sk_r, &enc, &info)
-                .unwrap();
-        let encryptions = output["encryptions"].as_array().unwrap();
-        let mut sequence = 0;
-        for kat in encryptions {
-            let wanted = kat["sequence"].as_u64().unwrap();
-            while sequence < wanted {
-                let mut padding = [];
-                let aad = b"advance RFC sequence";
-                let tag = sender.seal_in_place_detached(&mut padding, aad).unwrap();
-                receiver
-                    .open_in_place_detached(&mut padding, aad, &tag)
-                    .unwrap();
-                sequence += 1;
-            }
-            let plaintext = bytes(kat, "pt");
-            let aad = bytes(kat, "aad");
-            let mut ciphertext = Zeroizing::new(plaintext.clone());
-            let tag = sender
-                .seal_in_place_detached(&mut ciphertext, &aad)
-                .unwrap();
-            let mut joined = ciphertext.to_vec();
-            joined.extend_from_slice(&tag.to_bytes());
-            assert_eq!(joined, bytes(kat, "ct"), "RFC sequence {wanted}");
-            receiver
-                .open_in_place_detached(&mut ciphertext, &aad, &tag)
-                .unwrap();
-            assert_eq!(*ciphertext, plaintext);
-            sequence += 1;
+    fn public_keys_match_independent_known_answers() {
+        for (fill, digest, x25519) in KATS {
+            let pk = xwing_pk_from_seed(&[fill; 32]).unwrap();
+            assert_eq!(hex::encode(Sha256::digest(pk.as_bytes())), digest);
+            assert_eq!(hex::encode(&pk.as_bytes()[1184..]), x25519);
         }
-        for kat in output["exports"].as_array().unwrap() {
-            let expected = bytes(kat, "value");
-            let mut sender_value = Zeroizing::new(vec![0; expected.len()]);
-            let mut receiver_value = Zeroizing::new(vec![0; expected.len()]);
-            sender
-                .export(&bytes(kat, "context"), &mut sender_value)
-                .unwrap();
-            receiver
-                .export(&bytes(kat, "context"), &mut receiver_value)
-                .unwrap();
-            assert_eq!(*sender_value, expected);
-            assert_eq!(*receiver_value, expected);
-        }
-        let kat = &encryptions[0];
-        let mut plaintext = Zeroizing::new(bytes(kat, "pt"));
-        let mut rng = FixedIkm {
-            bytes: bytes(input, "ikmE").try_into().unwrap(),
-            consumed: false,
-        };
-        let (enc, tag) = hpke::single_shot_seal_in_place_detached::<HpkeAead, HpkeKdf, HpkeKem, _>(
-            &OpModeS::Base,
-            &pk_r,
-            &info,
-            &mut plaintext,
-            &bytes(kat, "aad"),
-            &mut rng,
-        )
-        .unwrap();
-        let mut joined = plaintext.to_vec();
-        joined.extend_from_slice(&tag.to_bytes());
-        assert_eq!(joined, bytes(kat, "ct"));
-        hpke::single_shot_open_in_place_detached::<HpkeAead, HpkeKdf, HpkeKem>(
-            &OpModeR::Base,
-            &sk_r,
-            &enc,
-            &info,
-            &mut plaintext,
-            &bytes(kat, "aad"),
-            &tag,
-        )
-        .unwrap();
-        assert_eq!(*plaintext, bytes(kat, "pt"));
     }
 
     #[test]
-    fn generated_recipient_keys_are_independent_and_redacted() {
-        let mut rng = ChaCha20Rng::from_seed([0x31; 32]);
-        let (mut secret, public) = CeremonyHpkeSecretKey::generate(&mut rng);
-        let (other_secret, other_public) = CeremonyHpkeSecretKey::generate(&mut rng);
-        assert_ne!(public, other_public);
-        assert_eq!(format!("{secret:?}"), "CeremonyHpkeSecretKey([REDACTED])");
-        fn zeroized_on_drop<T: Zeroize + ZeroizeOnDrop>(_: &T) {}
-        zeroized_on_drop(&secret);
-        let sealed = seal_dealing(&public, &context(), b"private dealing", &mut rng).unwrap();
+    fn seal_open_roundtrip_is_deterministic_in_ikm() {
+        let sk = TransportSecretKey::from_seed([7; 32]);
+        let pk = sk.public_key().unwrap();
+        let a = seal_with_ikm(&pk, b"info", b"aad", b"plaintext", &[9; 64]).unwrap();
+        let b = seal_with_ikm(&pk, b"info", b"aad", b"plaintext", &[9; 64]).unwrap();
+        let c = seal_with_ikm(&pk, b"info", b"aad", b"plaintext", &[8; 64]).unwrap();
+        assert_eq!(a, b);
+        assert_ne!(a, c);
+        assert_eq!(a.plaintext_len(), 9);
+        let encoded = a.encode();
+        assert_eq!(encoded.len(), 1 + 1120 + 4 + 9 + 16);
+        assert_eq!(encoded[0], 2);
+        let decoded = SealedDealing::decode(&encoded).unwrap();
+        assert_eq!(decoded, a);
+        assert_eq!(&*sk.open(b"info", b"aad", &decoded).unwrap(), b"plaintext");
+    }
+
+    #[test]
+    fn info_aad_key_and_ciphertext_mutations_are_rejected() {
+        let mut rng = ChaCha20Rng::from_seed([1; 32]);
+        let sk = CeremonyHpkeSecretKey::generate(&mut rng);
+        let pk = sk.public_key().unwrap();
+        let dealing = seal(&pk, b"info", b"aad", b"secret bytes", &mut rng).unwrap();
+        assert!(sk.open(b"info", b"aad", &dealing).is_ok());
         assert_eq!(
-            open_dealing(&secret, &context(), &sealed)
-                .unwrap()
-                .as_slice(),
-            b"private dealing"
+            sk.open(b"infO", b"aad", &dealing),
+            Err(Error::InvalidSealedDealing)
         );
-        assert!(open_dealing(&other_secret, &context(), &sealed).is_err());
-        secret.zeroize();
-        assert!(open_dealing(&secret, &context(), &sealed).is_err());
-        let encoded = public.encode();
-        assert_eq!(encoded.len(), 32);
-        assert_eq!(CeremonyHpkePublicKey::decode(&encoded).unwrap(), public);
-        for length in [0, 31, 33, 65537] {
-            assert!(CeremonyHpkePublicKey::decode(&vec![0; length]).is_err());
-        }
+        assert_eq!(
+            sk.open(b"info", b"aaD", &dealing),
+            Err(Error::InvalidSealedDealing)
+        );
+        let other = EpochXWingSecretKey::from_seed([2; 32]);
+        assert_eq!(
+            other.open(b"info", b"aad", &dealing),
+            Err(Error::InvalidSealedDealing)
+        );
+        let mut flipped = dealing.clone();
+        flipped.ciphertext_mut()[0] ^= 1;
+        assert_eq!(
+            sk.open(b"info", b"aad", &flipped),
+            Err(Error::InvalidSealedDealing)
+        );
+        let mut enc_flipped = dealing.clone();
+        enc_flipped.enc_mut()[5] ^= 1;
+        assert!(sk.open(b"info", b"aad", &enc_flipped).is_err());
     }
 
     #[test]
-    fn hpke_seal_open_wrong_context_smoke() {
-        let mut rng = ChaCha20Rng::from_seed([0x32; 32]);
-        let (secret, public) = CeremonyHpkeSecretKey::generate(&mut rng);
-        let ctx = context();
-        let plaintext = b"two scalar values for a ceremony recipient";
-        let sealed = seal_dealing(&public, &ctx, plaintext, &mut rng).unwrap();
-        let wire = sealed.encode();
-        let decoded = SealedDealing::decode(&wire).unwrap();
-        let opened: Zeroizing<Vec<u8>> = open_dealing(&secret, &ctx, &decoded).unwrap();
-        assert_eq!(opened.as_slice(), plaintext);
-        let mut wrong = ctx;
-        wrong.ceremony_digest[0] ^= 1;
-        assert!(open_dealing(&secret, &wrong, &decoded).is_err());
-        println!("seal/open: original plaintext recovered; canonical envelope: {} bytes; changed ceremony: rejected", wire.len());
-    }
-
-    #[test]
-    fn every_context_field_and_recipient_key_is_bound() {
-        let mut rng = ChaCha20Rng::from_seed([0x33; 32]);
-        let (secret, public) = CeremonyHpkeSecretKey::generate(&mut rng);
-        let (other_secret, _) = CeremonyHpkeSecretKey::generate(&mut rng);
-        let ctx = context();
-        let sealed = seal_dealing(&public, &ctx, b"dealing", &mut rng).unwrap();
-        let mut ceremony = ctx;
-        ceremony.ceremony_digest[0] ^= 1;
-        let mut round = ctx;
-        round.round = 2;
-        let mut sender = ctx;
-        sender.sender = MemberIndex::new(3).unwrap();
-        let mut recipient = ctx;
-        recipient.recipient = MemberIndex::new(3).unwrap();
-        let mut commitments = ctx;
-        commitments.commitment_hash[0] ^= 1;
-        for changed in [ceremony, round, sender, recipient, commitments] {
-            assert!(
-                open_dealing(&secret, &changed, &sealed).is_err(),
-                "{changed:?}"
+    fn non_contributory_x25519_encapsulations_are_rejected() {
+        let sk = TransportSecretKey::from_seed([3; 32]);
+        let pk = sk.public_key().unwrap();
+        let dealing = seal_with_ikm(&pk, b"i", b"a", b"m", &[4; 64]).unwrap();
+        for point in LOW_ORDER_X25519 {
+            let mut forged = dealing.clone();
+            forged.enc_mut()[1088..].copy_from_slice(&point);
+            assert_eq!(
+                sk.open(b"i", b"a", &forged),
+                Err(Error::InvalidSealedDealing)
             );
         }
-        assert!(open_dealing(&other_secret, &ctx, &sealed).is_err());
     }
 
     #[test]
-    fn encapsulation_ciphertext_and_tag_mutations_are_rejected() {
-        let mut rng = ChaCha20Rng::from_seed([0x34; 32]);
-        let (secret, public) = CeremonyHpkeSecretKey::generate(&mut rng);
-        let ctx = context();
-        let sealed = seal_dealing(&public, &ctx, b"dealing", &mut rng).unwrap();
-        let wire = sealed.encode();
-        for offset in [1, 32, 37, wire.len() - 1] {
-            let mut changed = wire.clone();
-            changed[offset] ^= 1;
-            let changed = SealedDealing::decode(&changed).unwrap();
-            assert!(open_dealing(&secret, &ctx, &changed).is_err());
+    fn small_order_and_unreduced_public_keys_are_rejected() {
+        let pk = xwing_pk_from_seed(&[5; 32]).unwrap();
+        for point in LOW_ORDER_X25519 {
+            let mut bytes = *pk.as_bytes();
+            bytes[1184..].copy_from_slice(&point);
+            assert_eq!(
+                XWingPublicKey::from_bytes(&bytes),
+                Err(Error::InvalidKemKey)
+            );
+            bytes[1215] |= 0x80;
+            assert_eq!(
+                XWingPublicKey::from_bytes(&bytes),
+                Err(Error::InvalidKemKey)
+            );
         }
-        let again = seal_dealing(&public, &ctx, b"dealing", &mut rng).unwrap();
-        assert_ne!(sealed.enc, again.enc);
-    }
-
-    #[test]
-    fn low_order_recipient_and_encapsulation_fail() {
-        let mut rng = ChaCha20Rng::from_seed([0x35; 32]);
-        let (secret, public) = CeremonyHpkeSecretKey::generate(&mut rng);
-        let ctx = context();
-        let sealed = seal_dealing(&public, &ctx, b"dealing", &mut rng).unwrap();
-        let mut one = [0; 32];
-        one[0] = 1;
-        let mut p_minus_one = [0xff; 32];
-        p_minus_one[0] = 0xec;
-        p_minus_one[31] = 0x7f;
-        for low_order in [[0; 32], one, p_minus_one] {
-            let key = CeremonyHpkePublicKey::decode(&low_order).unwrap();
-            assert!(seal_dealing(&key, &ctx, b"dealing", &mut rng).is_err());
-            let mut wire = sealed.encode();
-            wire[1..33].copy_from_slice(&low_order);
-            let changed = SealedDealing::decode(&wire).unwrap();
-            assert!(open_dealing(&secret, &ctx, &changed).is_err());
-        }
-    }
-
-    #[test]
-    fn envelope_has_exact_layout_and_canonical_lengths() {
-        let mut rng = ChaCha20Rng::from_seed([0x36; 32]);
-        let (secret, public) = CeremonyHpkeSecretKey::generate(&mut rng);
-        let ctx = context();
-        let sealed = seal_dealing(&public, &ctx, b"dealing", &mut rng).unwrap();
-        let wire = sealed.encode();
-        assert_eq!(wire[0], 1);
-        assert_eq!(&wire[1..33], sealed.enc);
-        assert_eq!(&wire[33..37], &(7u32 + 16).to_be_bytes());
-        assert_eq!(&wire[37..], sealed.ciphertext);
-        assert_eq!(SealedDealing::decode(&wire).unwrap().encode(), wire);
-        for length in 0..wire.len() {
-            assert!(SealedDealing::decode(&wire[..length]).is_err());
-        }
-        let mut trailing = wire.clone();
-        trailing.push(0);
-        assert!(matches!(
-            SealedDealing::decode(&trailing),
-            Err(Error::InvalidEncoding)
-        ));
-        let mut version = wire.clone();
-        version[0] = 2;
-        assert!(matches!(
-            SealedDealing::decode(&version),
-            Err(Error::InvalidEncoding)
-        ));
-        let mut oversized_length = wire.clone();
-        oversized_length[33..37].copy_from_slice(&u32::MAX.to_be_bytes());
-        assert!(matches!(
-            SealedDealing::decode(&oversized_length),
-            Err(Error::LimitExceeded)
-        ));
-        let mut short_tag = wire[..37].to_vec();
-        short_tag[33..37].copy_from_slice(&15u32.to_be_bytes());
-        short_tag.extend_from_slice(&[0; 15]);
-        assert!(matches!(
-            SealedDealing::decode(&short_tag),
-            Err(Error::InvalidLength)
-        ));
-        for size in [0, 65_483] {
-            let plaintext = Zeroizing::new(vec![0x5a; size]);
-            let sealed = seal_dealing(&public, &ctx, &plaintext, &mut rng).unwrap();
-            assert_eq!(sealed.encode().len(), size + 53);
-            assert_eq!(open_dealing(&secret, &ctx, &sealed).unwrap(), plaintext);
-        }
-        assert!(matches!(
-            seal_dealing(&public, &ctx, &vec![0; 65_484], &mut rng),
-            Err(Error::LimitExceeded)
-        ));
-        assert!(matches!(
-            SealedDealing::decode(&vec![0; 65_537]),
-            Err(Error::LimitExceeded)
-        ));
-    }
-
-    #[test]
-    fn deterministic_binding_matches_direct_rfc_api() {
-        let mut rng = ChaCha20Rng::from_seed([0x37; 32]);
-        let (secret, public) = CeremonyHpkeSecretKey::generate(&mut rng);
-        let (other_secret, other_public) = CeremonyHpkeSecretKey::generate(&mut rng);
-        let ctx = context();
-        let mut direct_info = b"TC-THRESHOLD-V1-DEALING".to_vec();
-        direct_info.extend_from_slice(&[0x11; 32]);
-        direct_info.extend_from_slice(&[1, 0, 1, 0, 2]);
-        let mut rng = ChaCha20Rng::from_seed([0x38; 32]);
-        let sealed = seal_dealing(&public, &ctx, b"bound dealing", &mut rng).unwrap();
-        let pk = <HpkeKem as Kem>::PublicKey::from_bytes(&public.encode()).unwrap();
-        let enc = <HpkeKem as Kem>::EncappedKey::from_bytes(&sealed.enc).unwrap();
-        let ciphertext = &sealed.ciphertext;
-        let (body, tag) = ciphertext.split_at(ciphertext.len() - 16);
-        let tag = AeadTag::<HpkeAead>::from_bytes(tag).unwrap();
-        let mut direct = Zeroizing::new(b"bound dealing".to_vec());
-        let mut direct_rng = ChaCha20Rng::from_seed([0x38; 32]);
-        let (expected_enc, expected_tag) =
-            hpke::single_shot_seal_in_place_detached::<HpkeAead, HpkeKdf, HpkeKem, _>(
-                &OpModeS::Base,
-                &pk,
-                &direct_info,
-                &mut direct,
-                &[0x22; 32],
-                &mut direct_rng,
-            )
-            .unwrap();
-        assert_eq!(&*expected_enc.to_bytes(), sealed.enc);
-        assert_eq!(expected_tag.to_bytes(), tag.to_bytes());
-        assert_eq!(direct.as_slice(), body);
-        let mut other_ctx = ctx;
-        other_ctx.recipient = MemberIndex::new(3).unwrap();
-        let mut rng = ChaCha20Rng::from_seed([0x38; 32]);
-        let for_other =
-            seal_dealing(&other_public, &other_ctx, b"bound dealing", &mut rng).unwrap();
-        assert_ne!(sealed.ciphertext, for_other.ciphertext);
+        let mut unreduced = *pk.as_bytes();
+        // First 12-bit ML-KEM coefficient set to 0xfff >= 3329.
+        unreduced[0] = 0xff;
+        unreduced[1] |= 0x0f;
         assert_eq!(
-            open_dealing(&other_secret, &other_ctx, &for_other)
-                .unwrap()
-                .as_slice(),
-            b"bound dealing"
+            XWingPublicKey::from_bytes(&unreduced),
+            Err(Error::InvalidKemKey)
         );
-        assert!(open_dealing(&secret, &ctx, &for_other).is_err());
-        let mut other_ceremony = ctx;
-        other_ceremony.ceremony_digest[0] ^= 1;
-        let mut rng = ChaCha20Rng::from_seed([0x38; 32]);
-        let other = seal_dealing(&public, &other_ceremony, b"bound dealing", &mut rng).unwrap();
-        assert_ne!(sealed.ciphertext, other.ciphertext);
-        assert!(open_dealing(&secret, &ctx, &other).is_err());
-        assert_eq!(&*enc.to_bytes(), sealed.enc);
-    }
-
-    proptest::proptest! {
-        #[test]
-        fn arbitrary_envelopes_are_rejected_or_canonical(
-            wire in proptest::collection::vec(proptest::prelude::any::<u8>(), 0..70_000)
-        ) {
-            if let Ok(sealed) = SealedDealing::decode(&wire) {
-                proptest::prop_assert_eq!(sealed.encode(), wire);
-            }
-        }
-
-        #[test]
-        fn structured_envelopes_preserve_all_public_bytes(
-            enc in proptest::prelude::any::<[u8; 32]>(),
-            ciphertext in proptest::collection::vec(proptest::prelude::any::<u8>(), 16..256)
-        ) {
-            let mut wire = vec![1];
-            wire.extend_from_slice(&enc);
-            wire.extend_from_slice(&(ciphertext.len() as u32).to_be_bytes());
-            wire.extend_from_slice(&ciphertext);
-            let decoded = SealedDealing::decode(&wire).unwrap();
-            proptest::prop_assert_eq!(decoded.enc, enc);
-            proptest::prop_assert_eq!(&decoded.ciphertext, &ciphertext);
-            proptest::prop_assert_eq!(decoded.encode(), wire);
-        }
+        assert_eq!(
+            XWingPublicKey::from_bytes(&pk.as_bytes()[..1215]),
+            Err(Error::InvalidKemKey)
+        );
     }
 
     #[test]
-    fn secret_public_key_matches_generated_recipient() {
-        let mut rng = ChaCha20Rng::from_seed([0x39; 32]);
-        let (secret, public) = CeremonyHpkeSecretKey::generate(&mut rng);
-        assert_eq!(secret.public_key(), Ok(public));
+    fn fixed_ikm_generator_consumes_exactly_its_buffer() {
+        let ikm = [6u8; 64];
+        let mut rng = FixedIkmRng {
+            buf: &ikm,
+            pos: 0,
+            overrun: false,
+        };
+        let mut first = [0u8; 60];
+        rng.try_fill_bytes(&mut first).unwrap();
+        assert_eq!(rng.try_next_u32().unwrap(), u32::from_le_bytes([6; 4]));
+        assert_eq!(rng.pos, 64);
+        assert!(!rng.overrun);
+        assert_eq!(rng.try_next_u32().unwrap(), 0);
+        assert!(rng.overrun);
+    }
+
+    #[test]
+    fn decoding_rejects_bad_versions_truncation_and_trailing_bytes() {
+        let pk = xwing_pk_from_seed(&[1; 32]).unwrap();
+        let encoded = seal_with_ikm(&pk, b"", b"", b"", &[0; 64])
+            .unwrap()
+            .encode();
+        let mut bad = encoded.clone();
+        bad[0] = 1;
+        assert_eq!(
+            SealedDealing::decode(&bad),
+            Err(Error::InvalidSealedDealing)
+        );
+        assert!(SealedDealing::decode(&encoded[..encoded.len() - 1]).is_err());
+        let mut long = encoded.clone();
+        long.push(0);
+        assert!(SealedDealing::decode(&long).is_err());
+        let mut short_ct = encoded[..1121].to_vec();
+        short_ct.extend_from_slice(&[0, 0, 0, 1, 0]);
+        assert_eq!(
+            SealedDealing::decode(&short_ct),
+            Err(Error::InvalidSealedDealing)
+        );
+    }
+
+    #[test]
+    fn secret_keys_redact_debug_and_zeroize() {
+        let mut sk = TransportSecretKey::from_seed([9; 32]);
+        assert_eq!(format!("{sk:?}"), "TransportSecretKey(..)");
+        sk.zeroize();
+        assert_eq!(sk.seed(), &[0; 32]);
+        let dealing = seal_with_ikm(
+            &xwing_pk_from_seed(&[1; 32]).unwrap(),
+            b"",
+            b"",
+            b"x",
+            &[0; 64],
+        )
+        .unwrap();
+        assert!(!format!("{dealing:?}").contains("enc"));
     }
 }

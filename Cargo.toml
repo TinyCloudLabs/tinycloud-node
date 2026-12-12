@@ -26,6 +26,7 @@ exclude = [
     "test/w5-policy-runtime-node-e2e",
     "test/caveat-probe",
     "test/named-key-probe",
+    "tinycloud-threshold/fuzz",
 ]
 
 [workspace.dependencies]

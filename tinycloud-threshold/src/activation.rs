@@ -1,153 +1,166 @@
-//! Candidate-bound readiness claims and owner-authorized activation. Details: TC-2222
+//! Candidate readiness receipts and quorum-attested owner activation.
+//!
+//! Each new holder signs a [`ReadinessReceipt`] with its ML-DSA-65 member key
+//! once its candidate share is durably installed and bound. Activation needs
+//! the ready quorum, the owner's approval of the exact receipt set and a
+//! threshold signature by the candidate quorum over the same preimage.
 
-use crate::{
-    ceremony::{verify_signature, DidSignatureVerifier, SignedStatement},
-    cert::{CertificateBody, VerifiedCertificate},
-    dst,
-    encoding::Encoder,
-    error::Error,
-    ids::{CertDigest, MemberIndex, TranscriptHash},
-};
+use crate::ceremony::{verify_signature, DidSignatureVerifier, SignedStatement};
+use crate::cert::{CertificateBody, VerifiedCertificate};
+use crate::dst::{sha256, tagged_hash, ACTIVATE, READY};
+use crate::encoding::{Decoder, Encoder};
+use crate::error::Error;
+use crate::ids::MemberIndex;
+use crate::lattice::SIG_LEN;
+use crate::mldsa_thresh::{verify_mldsa65, MemberSigningKey};
 
-/// Member-signed claim of durable candidate installation. Details: TC-2222
+/// FIPS 204 context of readiness receipts.
+pub const READY_CONTEXT: &[u8] = READY;
+/// FIPS 204 context of the candidate quorum's activation signature.
+pub const ACTIVATION_CONTEXT: &[u8] = ACTIVATE;
+const VERSION: u8 = 2;
+const RECEIPT_LEN: usize = 1 + 2 + SIG_LEN;
+
+/// Member-signed claim of durable candidate installation.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ReadinessReceipt {
-    /// Candidate member coordinate. Details: TC-2222
+    /// Candidate member position.
     pub index: MemberIndex,
-    /// Node signature over the exact candidate readiness preimage. Details: TC-2222
-    pub signature: Vec<u8>,
+    /// Member ML-DSA-65 signature over [`readiness_preimage`].
+    pub signature: Box<[u8; SIG_LEN]>,
 }
 
-/// Explicit ready-holder quorum policy. Details: TC-2222
+impl ReadinessReceipt {
+    /// Sign the readiness preimage for `index` with the member key.
+    pub fn sign(
+        candidate: &CertificateBody,
+        index: MemberIndex,
+        key: &MemberSigningKey,
+    ) -> Result<Self, Error> {
+        let preimage = readiness_preimage(candidate, index)?;
+        Ok(Self {
+            index,
+            signature: key.sign(READY_CONTEXT, &preimage)?,
+        })
+    }
+
+    /// `02 || index:u16 || signature:3309`.
+    pub fn encode(&self) -> Vec<u8> {
+        let mut e = Encoder::new();
+        e.u8(VERSION);
+        e.u16(self.index.get());
+        e.fixed(self.signature.as_slice());
+        e.finish()
+    }
+
+    /// Strict decoding.
+    pub fn decode(bytes: &[u8]) -> Result<Self, Error> {
+        let mut d = Decoder::with_cap(bytes, RECEIPT_LEN)?;
+        if d.u8()? != VERSION {
+            return Err(Error::InvalidEncoding);
+        }
+        let index = MemberIndex::new(d.u16()?)?;
+        let signature = Box::new(d.fixed()?);
+        d.finish()?;
+        Ok(Self { index, signature })
+    }
+}
+
+/// Ready-holder quorum policy.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ReadyQuorum {
-    /// Every new holder must supply a receipt. Details: TC-2222
+    /// Every new holder must supply a receipt.
     AllHolders,
-    /// Require t plus this positive total unavailable-ready-signer budget, including dishonest claims.
-    /// For a genesis or re-key candidate the budget must cover the shape's genesis fault budget
-    /// (one for 3-of-4, otherwise t − 1). Details: TC-2222, TC-2226
+    /// Require `t + b` receipts, where `b` covers the shape's fault budget.
     WithOutageBudget(u16),
 }
 
-/// Exact candidate/transcript/member/public-share readiness signing preimage. Details: TC-2222
+/// `TH(READY, digest || transcript || u16 index || SHA-256(mldsa65_vk || epoch_xwing_pk))`.
 pub fn readiness_preimage(
     candidate: &CertificateBody,
     index: MemberIndex,
-) -> Result<Vec<u8>, Error> {
-    let point = candidate.public_material().public_share(index)?;
-    Ok(readiness_hash(
-        &candidate.digest(),
-        candidate.transcript_hash(),
-        index,
-        &point,
-    )
-    .to_vec())
-}
-
-fn readiness_hash(
-    digest: &CertDigest,
-    transcript: TranscriptHash,
-    index: MemberIndex,
-    point: &[u8; 96],
-) -> [u8; 32] {
+) -> Result<[u8; 32], Error> {
+    let member = candidate
+        .members()
+        .iter()
+        .find(|m| m.index == index)
+        .ok_or(Error::InvalidReadiness)?;
+    let mut keys = Vec::with_capacity(1952 + 1216);
+    keys.extend_from_slice(member.mldsa65_vk.as_bytes());
+    keys.extend_from_slice(member.epoch_xwing_pk.as_bytes());
     let mut e = Encoder::new();
-    e.fixed(digest.as_bytes());
-    e.fixed(transcript.as_bytes());
+    e.fixed(candidate.digest().as_bytes());
+    e.fixed(candidate.transcript().as_bytes());
     e.u16(index.get());
-    e.fixed(point);
-    dst::tagged_hash(dst::READY, &e.finish())
+    e.fixed(&sha256(&keys));
+    Ok(tagged_hash(READY, &e.finish()))
 }
 
 fn receipt_indices(
     candidate: &CertificateBody,
     receipts: &[ReadinessReceipt],
 ) -> Result<(), Error> {
-    if receipts.len() > usize::from(candidate.public_material().threshold().n()) {
+    let n = candidate.material().threshold().n();
+    if receipts.len() > usize::from(n) {
         return Err(Error::InvalidReadiness);
     }
-    let mut seen = [false; 16];
+    let mut seen = 0u8;
     for receipt in receipts {
-        if !candidate.members().iter().any(|m| m.index == receipt.index)
-            || receipt.signature.is_empty()
-            || receipt.signature.len() > 512
-        {
+        if receipt.index.get() > n || seen & receipt.index.bit() != 0 {
             return Err(Error::InvalidReadiness);
         }
-        let position = usize::from(receipt.index.get())
-            .checked_sub(1)
-            .ok_or(Error::InvalidReadiness)?;
-        let entry = seen.get_mut(position).ok_or(Error::InvalidReadiness)?;
-        if *entry {
-            return Err(Error::InvalidReadiness);
-        }
-        *entry = true;
+        seen |= receipt.index.bit();
     }
     Ok(())
 }
 
-fn activation_hash(digest: &CertDigest, receipts: &[ReadinessReceipt]) -> Vec<u8> {
-    let mut hashes: Vec<_> = receipts
-        .iter()
-        .map(|receipt| {
-            let mut e = Encoder::new();
-            e.u8(1);
-            e.u16(receipt.index.get());
-            e.lp(&receipt.signature);
-            dst::tagged_hash(dst::READY, &e.finish())
-        })
-        .collect();
-    hashes.sort_unstable();
-    let mut e = Encoder::new();
-    e.fixed(digest.as_bytes());
-    for hash in hashes {
-        e.fixed(&hash);
-    }
-    dst::tagged_hash(dst::ACTIVATE, &e.finish()).to_vec()
-}
-
-/// Build the owner's 32-byte activation preimage; this helper does not authenticate receipt claims. Details: TC-2222
+/// `TH(ACTIVATE, 02 || digest || sorted receipt hashes)`; does not authenticate receipts.
 pub fn activation_preimage(
     candidate: &CertificateBody,
     receipts: &[ReadinessReceipt],
-) -> Result<Vec<u8>, Error> {
+) -> Result<[u8; 32], Error> {
     receipt_indices(candidate, receipts)?;
-    Ok(activation_hash(&candidate.digest(), receipts))
+    let mut hashes: Vec<[u8; 32]> = receipts
+        .iter()
+        .map(|r| tagged_hash(READY, &r.encode()))
+        .collect();
+    hashes.sort_unstable();
+    let mut e = Encoder::new();
+    e.u8(VERSION);
+    e.fixed(candidate.digest().as_bytes());
+    for hash in hashes {
+        e.fixed(&hash);
+    }
+    Ok(tagged_hash(ACTIVATE, &e.finish()))
 }
 
-/// Verify every unique member claim before quorum counting, hashing and owner approval. Details: TC-2222
-pub fn verify_activation(
+/// Verify every receipt under its certified member key and the ready quorum.
+pub(crate) fn verify_receipts(
     candidate: &VerifiedCertificate,
     receipts: &[ReadinessReceipt],
     q: ReadyQuorum,
-    activation: &SignedStatement,
-    v: &impl DidSignatureVerifier,
 ) -> Result<(), Error> {
-    receipt_indices(candidate.body(), receipts)?;
-    let digest = candidate.digest();
-    let transcript = candidate.body().transcript_hash();
+    let body = candidate.body();
+    receipt_indices(body, receipts)?;
     for receipt in receipts {
         let member = candidate
             .member(receipt.index)
             .map_err(|_| Error::InvalidReadiness)?;
-        let point = candidate
-            .body()
-            .public_material()
-            .public_share(receipt.index)?;
-        let preimage = readiness_hash(&digest, transcript, receipt.index, &point);
-        verify_signature(v, &member.node, &preimage, &receipt.signature)?;
+        let preimage = readiness_preimage(body, receipt.index)?;
+        member
+            .mldsa65_vk
+            .verify(READY_CONTEXT, &preimage, &receipt.signature)
+            .map_err(|_| Error::InvalidReadiness)?;
     }
-    let threshold = candidate.public_key_set().context().threshold();
+    let threshold = body.material().threshold();
     let required = match q {
         ReadyQuorum::AllHolders => threshold.n(),
-        ReadyQuorum::WithOutageBudget(0) => return Err(Error::InvalidReadiness),
         ReadyQuorum::WithOutageBudget(budget) => {
             let required = threshold
                 .t()
                 .checked_add(budget)
                 .ok_or(Error::InvalidReadiness)?;
-            if required > threshold.n()
-                || (candidate.body().is_dkg_output() && budget < threshold.genesis_faults())
-            {
+            if budget == 0 || budget < threshold.faults() || required > threshold.n() {
                 return Err(Error::InvalidReadiness);
             }
             required
@@ -156,265 +169,203 @@ pub fn verify_activation(
     if receipts.len() < usize::from(required) {
         return Err(Error::NotEnoughReady);
     }
-    let expected = activation_hash(&digest, receipts);
-    if activation.bytes != expected {
-        return Err(Error::InvalidReadiness);
+    Ok(())
+}
+
+/// Verify receipts, the ready quorum, the owner approval and the quorum signature.
+pub fn verify_activation(
+    candidate: &VerifiedCertificate,
+    receipts: &[ReadinessReceipt],
+    q: ReadyQuorum,
+    owner_activation: &SignedStatement,
+    quorum_activation_signature: &[u8; SIG_LEN],
+    v: &impl DidSignatureVerifier,
+) -> Result<(), Error> {
+    verify_receipts(candidate, receipts, q)?;
+    let body = candidate.body();
+    let expected = activation_preimage(body, receipts)?;
+    if owner_activation.bytes != expected {
+        return Err(Error::InvalidActivationContext);
     }
     verify_signature(
         v,
         &candidate.anchor().expected_owner,
         &expected,
-        &activation.signature,
-    )
+        &owner_activation.signature,
+    )?;
+    if !verify_mldsa65(
+        candidate.quorum_verifying_key(),
+        ACTIVATION_CONTEXT,
+        &expected,
+        quorum_activation_signature,
+    ) {
+        return Err(Error::InvalidSignature);
+    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{ceremony::tests::Signers, cert::tests};
+    use crate::ceremony::tests::{owner, signers};
+    use crate::cert::tests::{bound, dealt_generation, genesis};
+    use crate::ids::{SubsetMask, Threshold};
+    use crate::mldsa_thresh::tests::{assert_fips204_valid, sign_with_retries};
+    use proptest::prelude::*;
+    use rand_chacha::rand_core::SeedableRng;
+    use rand_chacha::ChaCha20Rng;
 
-    fn receipts(cert: &VerifiedCertificate, signers: &Signers) -> Vec<ReadinessReceipt> {
-        (1..=cert.key_context().threshold().n())
+    #[test]
+    fn activation_requires_receipts_quorum_owner_and_candidate_quorum() {
+        let s = signers();
+        let th = Threshold::new(3, 4).unwrap();
+        let g = dealt_generation(th, 20);
+        let cert = genesis(&s, &g);
+        let keys: Vec<MemberSigningKey> = g
+            .keys
+            .iter()
+            .map(|k| MemberSigningKey::from_seed(*k.seed()))
+            .collect();
+        let d = bound(&cert, g);
+        let receipts: Vec<ReadinessReceipt> = (1..=4)
             .map(|i| {
                 let index = MemberIndex::new(i).unwrap();
-                ReadinessReceipt {
-                    index,
-                    signature: signers.sign(
-                        &Signers::did(i as u8),
-                        &readiness_preimage(cert.body(), index).unwrap(),
-                    ),
-                }
+                ReadinessReceipt::sign(cert.body(), index, &keys[usize::from(i - 1)]).unwrap()
             })
-            .collect()
-    }
-    fn activation(
-        cert: &VerifiedCertificate,
-        receipts: &[ReadinessReceipt],
-        signers: &Signers,
-    ) -> SignedStatement {
-        let bytes = activation_preimage(cert.body(), receipts).unwrap();
-        SignedStatement {
-            signature: signers.sign(&cert.anchor().expected_owner, &bytes),
-            bytes,
+            .collect();
+        for r in &receipts {
+            assert_eq!(ReadinessReceipt::decode(&r.encode()).unwrap(), *r);
         }
-    }
-
-    #[test]
-    fn activation_requires_unique_exact_candidate_receipts_and_owner_approval() {
-        let signers = Signers::new();
-        let (cert, _) = tests::genesis(&signers);
-        let mut receipts = receipts(&cert, &signers);
-        let signed = activation(&cert, &receipts, &signers);
-        assert!(
-            verify_activation(&cert, &receipts, ReadyQuorum::AllHolders, &signed, &signers).is_ok()
+        let pre = activation_preimage(cert.body(), &receipts).unwrap();
+        let owner_act = s.statement(&owner(), pre.to_vec(), &pre);
+        let mut rng = ChaCha20Rng::from_seed([20; 32]);
+        let (qsig, _) = sign_with_retries(
+            &d,
+            SubsetMask::new(0b0111).unwrap(),
+            &pre,
+            ACTIVATION_CONTEXT,
+            &mut rng,
         );
-        receipts.reverse();
-        assert!(
-            verify_activation(&cert, &receipts, ReadyQuorum::AllHolders, &signed, &signers).is_ok()
-        );
-        assert!(verify_activation(
+        assert_fips204_valid(cert.quorum_verifying_key(), &pre, ACTIVATION_CONTEXT, &qsig);
+        verify_activation(
             &cert,
-            &receipts[..2],
-            ReadyQuorum::AllHolders,
-            &signed,
-            &signers
-        )
-        .is_err());
-        assert!(verify_activation(
-            &cert,
-            &receipts,
-            ReadyQuorum::WithOutageBudget(0),
-            &signed,
-            &signers
-        )
-        .is_err());
-        assert!(verify_activation(
-            &cert,
-            &receipts,
-            ReadyQuorum::WithOutageBudget(1),
-            &signed,
-            &signers
-        )
-        .is_ok());
-        assert!(verify_activation(
-            &cert,
-            &receipts,
-            ReadyQuorum::WithOutageBudget(2),
-            &signed,
-            &signers
-        )
-        .is_err());
-        assert!(verify_activation(
-            &cert,
-            &receipts,
-            ReadyQuorum::WithOutageBudget(u16::MAX),
-            &signed,
-            &signers
-        )
-        .is_err());
-        let duplicate = vec![
-            receipts[0].clone(),
-            receipts[0].clone(),
-            receipts[1].clone(),
-        ];
-        assert!(verify_activation(
-            &cert,
-            &duplicate,
-            ReadyQuorum::AllHolders,
-            &signed,
-            &signers
-        )
-        .is_err());
-        let mut wrong = receipts.clone();
-        wrong[0].index = MemberIndex::new(4).unwrap();
-        assert!(
-            verify_activation(&cert, &wrong, ReadyQuorum::AllHolders, &signed, &signers).is_err()
-        );
-        let mut wrong = receipts.clone();
-        wrong[0].signature[0] ^= 1;
-        assert!(
-            verify_activation(&cert, &wrong, ReadyQuorum::AllHolders, &signed, &signers).is_err()
-        );
-        let mut wrong = signed.clone();
-        wrong.signature[0] ^= 1;
-        assert!(
-            verify_activation(&cert, &receipts, ReadyQuorum::AllHolders, &wrong, &signers).is_err()
-        );
-        let (other, _, _) = tests::successor(
-            &signers,
-            &cert,
-            crate::ceremony::CeremonyKind::Refresh,
-            cert.key_context().threshold(),
-            11,
-        );
-        let other = crate::cert::verify_successor(&cert, &other, &signers).unwrap();
-        assert!(verify_activation(
-            &other,
             &receipts,
             ReadyQuorum::AllHolders,
-            &signed,
-            &signers
+            &owner_act,
+            &qsig,
+            &s,
         )
-        .is_err());
-    }
-
-    #[test]
-    fn declared_budget_counts_every_unavailable_ready_holder() {
-        let signers = Signers::new();
-        let (genesis, _) = tests::genesis(&signers);
-        let (candidate, _, _) = tests::successor(
-            &signers,
-            &genesis,
-            crate::ceremony::CeremonyKind::Reshare,
-            crate::ids::Threshold::new(3, 4).unwrap(),
-            11,
-        );
-        let cert = crate::cert::verify_successor(&genesis, &candidate, &signers).unwrap();
-        let receipts = receipts(&cert, &signers);
-        let signed = activation(&cert, &receipts, &signers);
-        assert!(verify_activation(
+        .unwrap();
+        // Order of receipts does not matter.
+        let mut rev = receipts.clone();
+        rev.reverse();
+        verify_activation(
             &cert,
-            &receipts,
+            &rev,
             ReadyQuorum::WithOutageBudget(1),
-            &signed,
-            &signers
+            &owner_act,
+            &qsig,
+            &s,
         )
-        .is_ok());
-        assert!(verify_activation(
-            &cert,
-            &receipts,
-            ReadyQuorum::WithOutageBudget(2),
-            &signed,
-            &signers
-        )
-        .is_err());
-        assert!(verify_activation(
-            &cert,
-            &receipts[..3],
-            ReadyQuorum::WithOutageBudget(1),
-            &signed,
-            &signers
-        )
-        .is_err());
-    }
-}
+        .unwrap();
 
-#[cfg(test)]
-mod verification_order_tests {
-    use super::*;
-    use crate::ceremony::tests::Signers;
-    use crate::error::SignatureError;
-    use crate::ids::Did;
-    use std::cell::Cell;
-
-    struct Observed<'a> {
-        signers: &'a Signers,
-        calls: Cell<usize>,
-    }
-    impl DidSignatureVerifier for Observed<'_> {
-        fn verify(
-            &self,
-            signer: &Did,
-            message: &[u8],
-            signature: &[u8],
-        ) -> Result<(), SignatureError> {
-            self.calls.set(self.calls.get() + 1);
-            self.signers.verify(signer, message, signature)
+        // Budget below the fault budget, too large, or zero.
+        for b in [0, 2] {
+            assert_eq!(
+                verify_activation(
+                    &cert,
+                    &receipts,
+                    ReadyQuorum::WithOutageBudget(b),
+                    &owner_act,
+                    &qsig,
+                    &s
+                ),
+                Err(Error::InvalidReadiness)
+            );
         }
-    }
-    #[test]
-    fn under_quorum_or_zero_budget_never_skips_supplied_member_signatures() {
-        let signers = Signers::new();
-        let (cert, _) = crate::cert::tests::genesis(&signers);
-        let receipt = ReadinessReceipt {
-            index: MemberIndex::new(1).unwrap(),
-            signature: signers.sign(
-                &Signers::did(1),
-                &readiness_preimage(cert.body(), MemberIndex::new(1).unwrap()).unwrap(),
-            ),
-        };
-        let observed = Observed {
-            signers: &signers,
-            calls: Cell::new(0),
-        };
-        let dummy = SignedStatement {
-            bytes: vec![0; 32],
-            signature: vec![0; 64],
-        };
+        // Too few receipts.
+        let three = &receipts[..3];
+        let pre3 = activation_preimage(cert.body(), three).unwrap();
+        let owner3 = s.statement(&owner(), pre3.to_vec(), &pre3);
         assert_eq!(
-            verify_activation(
-                &cert,
-                std::slice::from_ref(&receipt),
-                ReadyQuorum::AllHolders,
-                &dummy,
-                &observed
-            ),
+            verify_activation(&cert, three, ReadyQuorum::AllHolders, &owner3, &qsig, &s),
             Err(Error::NotEnoughReady)
         );
-        assert_eq!(observed.calls.get(), 1);
-        observed.calls.set(0);
+        // Duplicate, forged and misattributed receipts.
+        let mut dup = receipts.clone();
+        dup[3] = dup[2].clone();
         assert_eq!(
-            verify_activation(
-                &cert,
-                std::slice::from_ref(&receipt),
-                ReadyQuorum::WithOutageBudget(0),
-                &dummy,
-                &observed
-            ),
+            verify_activation(&cert, &dup, ReadyQuorum::AllHolders, &owner_act, &qsig, &s),
             Err(Error::InvalidReadiness)
         );
-        assert_eq!(observed.calls.get(), 1);
-        observed.calls.set(0);
+        let mut forged = receipts.clone();
+        forged[0].signature[9] ^= 1;
         assert_eq!(
             verify_activation(
                 &cert,
-                &[receipt.clone(), receipt],
+                &forged,
                 ReadyQuorum::AllHolders,
-                &dummy,
-                &observed
+                &owner_act,
+                &qsig,
+                &s
             ),
             Err(Error::InvalidReadiness)
         );
-        assert_eq!(observed.calls.get(), 0);
+        let mut swapped = receipts.clone();
+        swapped[0].index = MemberIndex::new(2).unwrap();
+        swapped[1].index = MemberIndex::new(1).unwrap();
+        assert_eq!(
+            verify_activation(
+                &cert,
+                &swapped,
+                ReadyQuorum::AllHolders,
+                &owner_act,
+                &qsig,
+                &s
+            ),
+            Err(Error::InvalidReadiness)
+        );
+        // Owner approval of different bytes, bad owner signature, bad quorum signature.
+        let wrong = s.statement(&owner(), pre3.to_vec(), &pre3);
+        assert_eq!(
+            verify_activation(&cert, &receipts, ReadyQuorum::AllHolders, &wrong, &qsig, &s),
+            Err(Error::InvalidActivationContext)
+        );
+        let mut bad_owner = owner_act.clone();
+        bad_owner.signature[3] ^= 1;
+        assert_eq!(
+            verify_activation(
+                &cert,
+                &receipts,
+                ReadyQuorum::AllHolders,
+                &bad_owner,
+                &qsig,
+                &s
+            ),
+            Err(Error::InvalidSignature)
+        );
+        let mut bad_q = qsig.clone();
+        bad_q[50] ^= 1;
+        assert_eq!(
+            verify_activation(
+                &cert,
+                &receipts,
+                ReadyQuorum::AllHolders,
+                &owner_act,
+                &bad_q,
+                &s
+            ),
+            Err(Error::InvalidSignature)
+        );
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(64))]
+        #[test]
+        fn receipt_decoder_is_strict(bytes in proptest::collection::vec(any::<u8>(), 0..3400)) {
+            if let Ok(r) = ReadinessReceipt::decode(&bytes) {
+                prop_assert_eq!(r.encode(), bytes);
+            }
+        }
     }
 }

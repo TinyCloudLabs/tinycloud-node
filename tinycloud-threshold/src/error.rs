@@ -1,7 +1,7 @@
-//! Errors at decoding, context and algebra boundaries.
+//! Errors at decoding, context, lattice and ceremony boundaries.
 use crate::ids::MemberIndex;
 
-/// Failure before a key or ciphertext can be returned.
+/// Failure before a key, signature or ciphertext can be returned.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum Error {
     #[error("invalid encoding")]
@@ -10,17 +10,11 @@ pub enum Error {
     InvalidLength,
     #[error("input exceeds its size cap")]
     LimitExceeded,
-    #[error("non-canonical scalar")]
-    InvalidScalar,
-    #[error("invalid curve point")]
-    InvalidPoint,
-    #[error("identity point is not allowed for this field")]
-    IdentityPoint,
-    #[error("member index outside 1..=16")]
+    #[error("member index outside 1..=6")]
     InvalidIndex,
-    #[error("threshold must satisfy 2 <= t <= n <= 16")]
+    #[error("threshold is not one of the admissible shapes")]
     InvalidThreshold,
-    #[error("genesis requires n >= 2t-1 or exactly 3-of-4")]
+    #[error("cohort shape requires n >= 2t-1 or exactly 3-of-4")]
     UnsupportedFaultBudget,
     #[error("counter overflow")]
     CounterOverflow,
@@ -30,18 +24,38 @@ pub enum Error {
     UnauthorizedIdentity,
     #[error("derived key belongs to another identity")]
     WrongIdentity,
-    #[error("randomness reduced to zero")]
-    DegenerateRandomness,
-    #[error("invalid IBE ciphertext")]
+    #[error("invalid escrowed ciphertext")]
     InvalidCiphertext,
     #[error("invalid HPKE key")]
     InvalidHpkeKey,
+    #[error("invalid KEM key")]
+    InvalidKemKey,
     #[error("invalid sealed dealing")]
     InvalidSealedDealing,
     #[error("derived key does not match the request")]
     InvalidDerivedKey,
     #[error("invalid signature")]
     InvalidSignature,
+    #[error("invalid verifying key")]
+    InvalidVerifyingKey,
+    #[error("invalid subset mask")]
+    InvalidSubsetMask,
+    #[error("subset share does not match its commitment")]
+    InvalidShareCommitment,
+    #[error("conflicting values for one subset")]
+    SubsetConflict,
+    #[error("signing state already consumed")]
+    SigningStateConsumed,
+    #[error("commitment mismatch")]
+    CommitmentMismatch,
+    #[error("no batch slot satisfied the norm bounds; start a new signing session")]
+    RejectionRetryNeeded,
+    #[error("ceremony aborted")]
+    CeremonyAborted,
+    #[error("message digest mismatch")]
+    MessageDigestMismatch,
+    #[error("invalid activation context")]
+    InvalidActivationContext,
     #[error("invalid ceremony")]
     InvalidCeremony,
     #[error("invalid round")]
@@ -54,17 +68,17 @@ pub enum Error {
     CandidateMismatch,
     #[error("fewer than t qualified dealers")]
     InsufficientQualified,
-    #[error("fewer than t valid reconstruction values")]
+    #[error("not enough valid subset values")]
     InsufficientRecovery,
-    #[error("no valid private value from a qualified dealer")]
+    #[error("no valid local share")]
     LocalShareUnavailable,
-    #[error("a member's own R4 or R5 is absent from its closed round")]
+    #[error("a member's own message is absent from its closed round")]
     OwnMessageOmitted,
-    #[error("fewer than t qualified dealers would remain unreconstructed")]
+    #[error("reconstruction exceeds the cohort fault budget")]
     ExcessiveReconstruction,
 }
 
-/// Verification distinguishes context selection from a member's share equation.
+/// Verification distinguishes context selection from a member's share check.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ShareError {
     #[error("key context mismatch")]
@@ -87,6 +101,9 @@ pub enum CombineError {
     Invalid { member: MemberIndex },
     #[error("not enough distinct shares")]
     NotEnoughShares,
+    /// Every response verified but the envelope failed its consistency check.
+    #[error("invalid escrowed ciphertext")]
+    InvalidCiphertext,
 }
 
 /// Failure reported by the caller's DID signature verifier.

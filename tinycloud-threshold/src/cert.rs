@@ -1,353 +1,258 @@
-//! Canonical anchored certificates and candidate-share binding. Details: TC-2222
+//! Network certificates, certificate lineage and bound key shares.
+//!
+//! A [`CertificateBody`] commits to the cohort, the quorum ML-DSA-65 verifying
+//! key and one hash per subset public vector. The owner signs the body digest;
+//! successors within one escrow root also carry a quorum signature from the
+//! preceding cohort, kept outside the body in [`SignedCertificate`].
 
-use crate::{
-    ceremony::{text, AuthorizedCeremony, CeremonyKind, DidSignatureVerifier, TrustAnchor},
-    context::KeyContext,
-    curve::{Scalar, G2},
-    derive::{KeyShare, MasterPublicKey, PublicKeySet},
-    dst,
-    encoding::{Decoder, Encoder},
-    error::{CertError, Error},
-    ids::*,
-};
 use core::fmt;
-use zeroize::{Zeroize, ZeroizeOnDrop};
 
-/// Context-free public polynomial output shared by certificate and ceremony APIs. Details: TC-2222
-#[derive(Clone, Debug)]
+use subtle::ConstantTimeEq;
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
+
+use crate::ceremony::{
+    decode_opt_digest, encode_opt_digest, len_u16, text, verify_signature, DidSignatureVerifier,
+    TrustAnchor, SIGNATURE_CAP,
+};
+use crate::context::KeyContext;
+use crate::dst::{
+    sha256, tagged_hash, tagged_hash_parts, CERT_STATEMENT, NETWORK_CERT, SUCCESSION_ATTEST,
+};
+use crate::encoding::{Decoder, Encoder, CEREMONY_MESSAGE_CAP};
+use crate::error::{CertError, Error};
+use crate::ids::{
+    CertDigest, Did, Epoch, MemberIndex, NetworkUrn, RekeyCounter, SubsetMask, Threshold,
+    TranscriptHash,
+};
+use crate::lattice::{expand_a, pack_poly_q_vec, PK_LEN, SIG_LEN, VECK_Q_BYTES};
+use crate::mldsa_thresh::{
+    subset_public, verify_mldsa65, MemberVerifyingKey, SigningCohort, SigningShare,
+};
+use crate::seal::{xwing_pk_from_seed, EpochXWingSecretKey, XWingPublicKey, XWING_PUBLIC_KEY_LEN};
+use crate::subsets::{subsets_containing, subsets_for};
+
+const VERSION: u8 = 2;
+/// FIPS 204 context of the predecessor quorum's succession signature.
+pub const SUCCESSION_CONTEXT: &[u8] = SUCCESSION_ATTEST;
+/// Largest encoded [`CandidateShare`].
+pub const CANDIDATE_SHARE_CAP: usize = 398;
+/// Largest encoded [`SignedCertificate`].
+pub const SIGNED_CERTIFICATE_CAP: usize = CEREMONY_MESSAGE_CAP;
+
+/// A certified member: identity, long-term signing key and epoch escrow key.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CertMember {
+    /// Member position.
+    pub index: MemberIndex,
+    /// Member node identity.
+    pub node: Did,
+    /// Member signing key.
+    pub mldsa65_vk: MemberVerifyingKey,
+    /// Epoch escrow encapsulation key generated in the ceremony.
+    pub epoch_xwing_pk: XWingPublicKey,
+}
+
+/// Public output of a key ceremony.
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PublicMaterial {
     threshold: Threshold,
-    mpk: MasterPublicKey,
-    commitments: Vec<G2>,
-    public_shares: Vec<(MemberIndex, G2)>,
+    quorum_verifying_key: Box<[u8; PK_LEN]>,
+    subset_t_hashes: Vec<(SubsetMask, [u8; 32])>,
+    members: Vec<CertMember>,
 }
+
 impl PublicMaterial {
-    pub(crate) fn from_commitments(
+    /// Assemble and validate ceremony output.
+    pub(crate) fn new(
         threshold: Threshold,
-        commitments: Vec<G2>,
-    ) -> Result<Self, Error> {
-        if commitments.len() != usize::from(threshold.t()) {
-            return Err(Error::InvalidLength);
-        }
-        let constant = commitments.first().ok_or(Error::InvalidLength)?;
-        let top = commitments.last().ok_or(Error::InvalidLength)?;
-        if constant.is_identity() || top.is_identity() {
-            return Err(Error::IdentityPoint);
-        }
-        let mut public_shares = Vec::with_capacity(usize::from(threshold.n()));
-        for i in 1..=threshold.n() {
-            let x = Scalar::from_u64(u64::from(i));
-            let point = commitments
-                .iter()
-                .rev()
-                .fold(G2::identity(), |sum, coefficient| {
-                    sum.mul(&x).add(coefficient)
-                });
-            if point.is_identity() {
-                return Err(Error::IdentityPoint);
-            }
-            public_shares.push((MemberIndex::new(i)?, point));
-        }
-        Ok(Self {
+        quorum_verifying_key: [u8; PK_LEN],
+        subset_t_hashes: Vec<(SubsetMask, [u8; 32])>,
+        members: Vec<CertMember>,
+    ) -> Result<Self, CertError> {
+        let material = Self {
             threshold,
-            mpk: MasterPublicKey(constant.clone()),
-            commitments,
-            public_shares,
-        })
+            quorum_verifying_key: Box::new(quorum_verifying_key),
+            subset_t_hashes,
+            members,
+        };
+        material.validate()?;
+        Ok(material)
     }
 
-    /// Threshold and cohort size. Details: TC-2222
+    fn validate(&self) -> Result<(), CertError> {
+        self.threshold.check_cohort_budget()?;
+        let n = self.threshold.n();
+        if self.members.len() != usize::from(n) {
+            return Err(CertError::InvalidMembers);
+        }
+        for (position, member) in self.members.iter().enumerate() {
+            if usize::from(member.index.get()) != position.wrapping_add(1) {
+                return Err(CertError::InvalidMembers);
+            }
+            let duplicate = self.members.iter().take(position).any(|other| {
+                other.node == member.node
+                    || other.mldsa65_vk == member.mldsa65_vk
+                    || other.epoch_xwing_pk == member.epoch_xwing_pk
+            });
+            if duplicate {
+                return Err(CertError::InvalidMembers);
+            }
+        }
+        let masks: Vec<SubsetMask> = self.subset_t_hashes.iter().map(|(m, _)| *m).collect();
+        if masks != subsets_for(self.threshold) {
+            return Err(CertError::InvalidCommitments);
+        }
+        Ok(())
+    }
+
+    /// Threshold and cohort size.
     pub fn threshold(&self) -> Threshold {
         self.threshold
     }
-    /// Non-identity master public key. Details: TC-2222
-    pub fn master_public_key(&self) -> &MasterPublicKey {
-        &self.mpk
+
+    /// Quorum ML-DSA-65 verifying key.
+    pub fn quorum_verifying_key(&self) -> &[u8; PK_LEN] {
+        &self.quorum_verifying_key
     }
-    /// Encoded coefficients in ascending polynomial degree. Details: TC-2222
-    pub fn commitments(&self) -> impl ExactSizeIterator<Item = [u8; 96]> + '_ {
-        self.commitments.iter().map(G2::encode)
+
+    /// `SHA-256(pack(t_U))` per subset in canonical order.
+    pub fn subset_t_hashes(&self) -> &[(SubsetMask, [u8; 32])] {
+        &self.subset_t_hashes
     }
-    /// Canonical evaluated public share at the given coordinate. Details: TC-2222
-    pub fn public_share(&self, index: MemberIndex) -> Result<[u8; 96], Error> {
-        self.public_shares
-            .iter()
-            .find(|(i, _)| *i == index)
-            .map(|(_, point)| point.encode())
-            .ok_or(Error::InvalidIndex)
+
+    /// Index-ordered members.
+    pub fn members(&self) -> &[CertMember] {
+        &self.members
     }
 }
 
-/// Ceremony output scalar awaiting transcript and certificate binding. Details: TC-2222
-#[derive(Zeroize, ZeroizeOnDrop)]
-pub struct CandidateShare {
-    #[zeroize(skip)]
-    pub(crate) transcript: TranscriptHash,
-    #[zeroize(skip)]
-    pub(crate) index: MemberIndex,
-    pub(crate) scalar: Scalar,
-}
-impl CandidateShare {
-    #[cfg(test)]
-    pub(crate) fn new(transcript: TranscriptHash, index: MemberIndex, scalar: Scalar) -> Self {
-        Self {
-            transcript,
-            index,
-            scalar,
-        }
-    }
-    /// Transcript from which the candidate was produced. Details: TC-2222
-    pub fn transcript_hash(&self) -> TranscriptHash {
-        self.transcript
-    }
-    /// Candidate's Shamir coordinate. Details: TC-2222
-    pub fn index(&self) -> MemberIndex {
-        self.index
-    }
-    /// Secret bytes: version(1) ‖ transcript hash(32) ‖ index u16be(2) ‖ scalar(32). Details: TC-2221
-    ///
-    /// The caller owns the returned buffer's erasure; it is wrapped in
-    /// [`zeroize::Zeroizing`] so a dropped copy clears itself. [`CandidateShare::from_bytes`]
-    /// restores the candidate for [`KeyShare::bind`] against the pinned certificate.
-    /// The encoding is written directly into the guarded output and the raw
-    /// scalar is guarded; no unguarded secret copy is produced.
-    pub fn to_bytes(&self) -> zeroize::Zeroizing<[u8; 67]> {
-        let mut out = zeroize::Zeroizing::new([0u8; 67]);
-        let scalar = zeroize::Zeroizing::new(self.scalar.to_bytes());
-        let (version, rest) = out.split_at_mut(1);
-        version.copy_from_slice(&[1u8]);
-        let (transcript, rest) = rest.split_at_mut(32);
-        transcript.copy_from_slice(self.transcript.as_bytes());
-        let (index, scalar_slot) = rest.split_at_mut(2);
-        index.copy_from_slice(&self.index.get().to_be_bytes());
-        scalar_slot.copy_from_slice(&*scalar);
-        out
-    }
-
-    /// Canonical decode only: version 1, index 1..=16, scalar < r and != 0, exact length. Details: TC-2221
-    pub fn from_bytes(bytes: &[u8]) -> Result<Self, Error> {
-        if bytes.len() != 67 || bytes.first() != Some(&1) {
-            return Err(Error::InvalidEncoding);
-        }
-        let mut transcript = [0u8; 32];
-        transcript.copy_from_slice(bytes.get(1..33).ok_or(Error::InvalidEncoding)?);
-        let index = MemberIndex::new(u16::from_be_bytes([
-            *bytes.get(33).ok_or(Error::InvalidEncoding)?,
-            *bytes.get(34).ok_or(Error::InvalidEncoding)?,
-        ]))?;
-        let raw = zeroize::Zeroizing::new(
-            <[u8; 32]>::try_from(bytes.get(35..67).ok_or(Error::InvalidEncoding)?)
-                .map_err(|_| Error::InvalidEncoding)?,
-        );
-        let scalar = Scalar::from_bytes(&*raw)?;
-        if scalar.is_zero() {
-            return Err(Error::InvalidScalar);
-        }
-        Ok(Self {
-            transcript: TranscriptHash::new(transcript),
-            index,
-            scalar,
-        })
-    }
+/// Hash of a packed subset public vector.
+pub(crate) fn subset_t_hash(t_u: &crate::lattice::VecK) -> [u8; 32] {
+    let mut packed = Vec::with_capacity(VECK_Q_BYTES);
+    pack_poly_q_vec(t_u, &mut packed);
+    sha256(&packed)
 }
 
-impl fmt::Debug for CandidateShare {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("CandidateShare([REDACTED])")
-    }
-}
-
-impl KeyShare {
-    /// Bind the candidate's transcript, coordinate and scalar to the verified certificate. Details: TC-2222
-    pub fn bind(mut candidate: CandidateShare, cert: &VerifiedCertificate) -> Result<Self, Error> {
-        if candidate.transcript != cert.body.transcript {
-            return Err(Error::CandidateMismatch);
-        }
-        let public_share = cert
-            .public
-            .public_shares
-            .iter()
-            .find(|(i, _)| *i == candidate.index)
-            .map(|(_, point)| point)
-            .ok_or(Error::CandidateMismatch)?;
-        if G2::generator().mul(&candidate.scalar) != *public_share {
-            return Err(Error::CandidateMismatch);
-        }
-        let scalar = core::mem::replace(&mut candidate.scalar, Scalar::from_u64(0));
-        Ok(Self {
-            context: cert.key_context(),
-            index: candidate.index,
-            scalar,
-        })
-    }
-}
-
-/// A certificate's authenticated member identity. Details: TC-2222
+/// Immutable certificate body.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct CertMember {
-    /// Shamir coordinate. Details: TC-2222
-    pub index: MemberIndex,
-    /// Node identity for response and readiness signatures. Details: TC-2222
-    pub node: Did,
-}
-
-/// Canonical certificate body without an owner signature or freshness assertion. Details: TC-2222
-#[derive(Clone, Debug)]
 pub struct CertificateBody {
     network: NetworkUrn,
     owner: Did,
     rekey: RekeyCounter,
     epoch: Epoch,
     genesis_t: u16,
-    members: Vec<CertMember>,
-    public: PublicMaterial,
+    material: PublicMaterial,
     transcript: TranscriptHash,
     previous: Option<CertDigest>,
-    previous_mpk: Option<MasterPublicKey>,
+    previous_qvk: Option<Box<[u8; PK_LEN]>>,
 }
 
 impl CertificateBody {
-    /// Build genesis from an anchored ceremony and its public output. Details: TC-2222
-    pub fn genesis(
-        anchor: &TrustAnchor,
-        ceremony: &AuthorizedCeremony,
-        public: &PublicMaterial,
-        t: &TranscriptHash,
-    ) -> Result<Self, Error> {
-        if ceremony.kind() != CeremonyKind::Genesis || ceremony.anchor() != anchor {
-            return Err(Error::ContextMismatch);
-        }
-        Self::from_ceremony(ceremony, public, t, public.threshold.t(), None, None)
-    }
-
-    /// Build a successor of the exact pinned certificate authorized by the ceremony. Details: TC-2222
-    pub fn successor(
-        prev: &VerifiedCertificate,
-        ceremony: &AuthorizedCeremony,
-        public: &PublicMaterial,
-        t: &TranscriptHash,
-    ) -> Result<Self, Error> {
-        if ceremony.anchor() != prev.anchor()
-            || ceremony.statement().current != Some(prev.digest)
-            || ceremony.statement().epoch != prev.body.epoch.checked_next()?
-        {
-            return Err(Error::ContextMismatch);
-        }
-        let (genesis_t, previous_mpk) = match ceremony.kind() {
-            CeremonyKind::Genesis => return Err(Error::InvalidCeremony),
-            CeremonyKind::Rekey => {
-                if public.mpk == prev.body.public.mpk
-                    || ceremony.statement().rekey != prev.body.rekey.checked_next()?
-                {
-                    return Err(Error::ContextMismatch);
-                }
-                (public.threshold.t(), Some(prev.body.public.mpk.clone()))
-            }
-            CeremonyKind::Reshare | CeremonyKind::Refresh => {
-                if public.mpk != prev.body.public.mpk
-                    || ceremony.statement().rekey != prev.body.rekey
-                {
-                    return Err(Error::ContextMismatch);
-                }
-                (prev.body.genesis_t, None)
-            }
-        };
-        Self::from_ceremony(
-            ceremony,
-            public,
-            t,
-            genesis_t,
-            Some(prev.digest),
-            previous_mpk,
-        )
-    }
-
-    fn from_ceremony(
-        c: &AuthorizedCeremony,
-        public: &PublicMaterial,
-        transcript: &TranscriptHash,
+    /// Assemble a body; structural rules are enforced here and on decode.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new(
+        network: NetworkUrn,
+        owner: Did,
+        rekey: RekeyCounter,
+        epoch: Epoch,
         genesis_t: u16,
-        previous: Option<CertDigest>,
-        previous_mpk: Option<MasterPublicKey>,
-    ) -> Result<Self, Error> {
-        if c.threshold() != public.threshold {
-            return Err(Error::ContextMismatch);
-        }
+        material: PublicMaterial,
+        transcript: TranscriptHash,
+        previous: Option<(CertDigest, [u8; PK_LEN])>,
+    ) -> Result<Self, CertError> {
+        let (previous, previous_qvk) = match previous {
+            Some((digest, qvk)) => (Some(digest), Some(Box::new(qvk))),
+            None => (None, None),
+        };
         let body = Self {
-            network: c.anchor().network.clone(),
-            owner: c.anchor().expected_owner.clone(),
-            epoch: c.statement().epoch,
-            rekey: c.statement().rekey,
+            network,
+            owner,
+            rekey,
+            epoch,
             genesis_t,
-            members: c
-                .recipients()
-                .iter()
-                .map(|r| CertMember {
-                    index: r.index,
-                    node: r.node.clone(),
-                })
-                .collect(),
-            public: public.clone(),
-            transcript: *transcript,
+            material,
+            transcript,
             previous,
-            previous_mpk,
+            previous_qvk,
         };
         body.validate()?;
         Ok(body)
     }
 
-    fn validate(&self) -> Result<(), Error> {
-        let threshold = self.public.threshold;
-        if self.members.len() != usize::from(threshold.n()) || !(2..=16).contains(&self.genesis_t) {
-            return Err(Error::InvalidEncoding);
+    fn validate(&self) -> Result<(), CertError> {
+        self.material.validate()?;
+        let t = self.material.threshold.t();
+        if self.genesis_t == 0
+            || self.genesis_t > self.material.threshold.n().max(crate::ids::MAX_MEMBERS)
+        {
+            return Err(CertError::InvalidLineage);
         }
-        for (index, member) in (1..=threshold.n()).zip(&self.members) {
-            if member.index.get() != index
-                || self
-                    .members
-                    .iter()
-                    .filter(|m| m.node == member.node)
-                    .count()
-                    != 1
-            {
-                return Err(Error::InvalidEncoding);
-            }
-        }
-        if self.public.commitments.first() != Some(&self.public.mpk.0) {
-            return Err(Error::InvalidPoint);
-        }
-        match (&self.previous, &self.previous_mpk) {
+        match (&self.previous, &self.previous_qvk) {
             (None, None) => {
-                if self.epoch.get() != 0 || self.rekey.get() != 0 || self.genesis_t != threshold.t()
+                if self.epoch.get() != 0 || self.rekey.get() != 0 || self.genesis_t != t {
+                    return Err(CertError::InvalidLineage);
+                }
+            }
+            (Some(_), Some(prev_qvk)) => {
+                if self.epoch.get() == 0
+                    || bool::from(
+                        prev_qvk
+                            .as_slice()
+                            .ct_eq(self.material.quorum_verifying_key.as_slice()),
+                    )
                 {
-                    return Err(Error::InvalidEncoding);
-                }
-                threshold.check_genesis_budget()?;
-            }
-            (Some(_), old_mpk) => {
-                if self.epoch.get() == 0 || self.rekey.get() > self.epoch.get() {
-                    return Err(Error::InvalidEncoding);
-                }
-                if let Some(old_mpk) = old_mpk {
-                    if self.rekey.get() == 0
-                        || old_mpk == &self.public.mpk
-                        || self.genesis_t != threshold.t()
-                    {
-                        return Err(Error::InvalidEncoding);
-                    }
-                    threshold.check_genesis_budget()?;
+                    return Err(CertError::InvalidLineage);
                 }
             }
-            _ => return Err(Error::InvalidEncoding),
+            _ => return Err(CertError::InvalidLineage),
         }
         Ok(())
     }
 
-    /// Decode bounded canonical fields and validate every evaluated public share. Details: TC-2222
-    pub fn decode(bytes: &[u8]) -> Result<Self, Error> {
-        let mut d = Decoder::new(bytes)?;
-        if d.u8()? != 1 {
-            return Err(Error::InvalidEncoding);
+    /// Canonical version-two encoding.
+    pub fn encode(&self) -> Vec<u8> {
+        let mut e = Encoder::new();
+        e.u8(VERSION);
+        e.lp(self.network.as_bytes());
+        e.lp(self.owner.as_bytes());
+        e.u64(self.rekey.get());
+        e.u64(self.epoch.get());
+        e.u16(self.genesis_t);
+        e.u16(self.material.threshold.t());
+        e.u16(self.material.threshold.n());
+        e.u16(len_u16(self.material.members.len()).unwrap_or(u16::MAX));
+        for m in &self.material.members {
+            e.u16(m.index.get());
+            e.lp(m.node.as_bytes());
+            e.fixed(m.mldsa65_vk.as_bytes());
+            e.fixed(m.epoch_xwing_pk.as_bytes());
+        }
+        e.fixed(self.material.quorum_verifying_key.as_slice());
+        e.u16(len_u16(self.material.subset_t_hashes.len()).unwrap_or(u16::MAX));
+        for (mask, hash) in &self.material.subset_t_hashes {
+            e.u8(mask.get());
+            e.fixed(hash);
+        }
+        e.fixed(self.transcript.as_bytes());
+        encode_opt_digest(&mut e, self.previous.as_ref());
+        e.u8(u8::from(self.previous_qvk.is_some()));
+        if let Some(qvk) = &self.previous_qvk {
+            e.fixed(qvk.as_slice());
+        }
+        e.finish()
+    }
+
+    /// Strict canonical decoding with every structural rule applied.
+    pub fn decode(bytes: &[u8]) -> Result<Self, CertError> {
+        let mut d = Decoder::with_cap(bytes, CEREMONY_MESSAGE_CAP)?;
+        let body = Self::decode_from(&mut d)?;
+        d.finish()?;
+        Ok(body)
+    }
+
+    fn decode_from(d: &mut Decoder<'_>) -> Result<Self, CertError> {
+        if d.u8()? != VERSION {
+            return Err(Error::InvalidEncoding.into());
         }
         let network = NetworkUrn::new(text(d.lp(1024)?)?)?;
         let owner = Did::new(text(d.lp(256)?)?)?;
@@ -357,943 +262,874 @@ impl CertificateBody {
         let threshold = Threshold::new(d.u16()?, d.u16()?)?;
         let count = d.u16()?;
         if count != threshold.n() {
-            return Err(Error::InvalidLength);
+            return Err(CertError::InvalidMembers);
         }
         let mut members = Vec::with_capacity(usize::from(count));
         for _ in 0..count {
+            let index = MemberIndex::new(d.u16()?)?;
+            let node = Did::new(text(d.lp(256)?)?)?;
+            let mldsa65_vk = MemberVerifyingKey::from_bytes(d.fixed()?);
+            let epoch_xwing_pk = XWingPublicKey::from_bytes(&d.fixed::<XWING_PUBLIC_KEY_LEN>()?)?;
             members.push(CertMember {
-                index: MemberIndex::new(d.u16()?)?,
-                node: Did::new(text(d.lp(256)?)?)?,
+                index,
+                node,
+                mldsa65_vk,
+                epoch_xwing_pk,
             });
         }
-        let mpk = MasterPublicKey::decode(&d.fixed::<96>()?)?;
-        let count = d.u16()?;
-        if count != threshold.t() {
-            return Err(Error::InvalidLength);
+        let qvk: [u8; PK_LEN] = d.fixed()?;
+        let subset_count = d.u16()?;
+        if usize::from(subset_count) != subsets_for(threshold).len() {
+            return Err(CertError::InvalidCommitments);
         }
-        let mut commitments = Vec::with_capacity(usize::from(count));
-        for _ in 0..count {
-            commitments.push(G2::decode(&d.fixed::<96>()?, true)?);
-        }
-        let public = PublicMaterial::from_commitments(threshold, commitments)?;
-        if public.mpk != mpk {
-            return Err(Error::InvalidPoint);
+        let mut subset_t_hashes = Vec::with_capacity(usize::from(subset_count));
+        for _ in 0..subset_count {
+            let mask = SubsetMask::new(d.u8()?)?;
+            subset_t_hashes.push((mask, d.fixed()?));
         }
         let transcript = TranscriptHash::new(d.fixed()?);
-        let previous = match d.u8()? {
+        let previous = decode_opt_digest(d)?;
+        let previous_qvk = match d.u8()? {
             0 => None,
-            1 => Some(CertDigest::new(d.fixed()?)),
-            _ => return Err(Error::InvalidEncoding),
+            1 => Some(Box::new(d.fixed::<PK_LEN>()?)),
+            _ => return Err(Error::InvalidEncoding.into()),
         };
-        let previous_mpk = match d.u8()? {
-            0 => None,
-            1 => Some(MasterPublicKey::decode(&d.fixed::<96>()?)?),
-            _ => return Err(Error::InvalidEncoding),
-        };
-        d.finish()?;
         let body = Self {
             network,
             owner,
             rekey,
             epoch,
             genesis_t,
-            members,
-            public,
+            material: PublicMaterial {
+                threshold,
+                quorum_verifying_key: Box::new(qvk),
+                subset_t_hashes,
+                members,
+            },
             transcript,
             previous,
-            previous_mpk,
+            previous_qvk,
         };
         body.validate()?;
         Ok(body)
     }
 
-    /// Encode the normative fixed certificate field order. Details: TC-2222
-    pub fn encode(&self) -> Vec<u8> {
-        let mut e = Encoder::new();
-        e.u8(1);
-        e.lp(self.network.as_bytes());
-        e.lp(self.owner.as_bytes());
-        e.u64(self.rekey.get());
-        e.u64(self.epoch.get());
-        e.u16(self.genesis_t);
-        e.u16(self.public.threshold.t());
-        e.u16(self.public.threshold.n());
-        e.u16(self.members.len() as u16);
-        for member in &self.members {
-            e.u16(member.index.get());
-            e.lp(member.node.as_bytes());
-        }
-        e.fixed(&self.public.mpk.encode());
-        e.u16(self.public.commitments.len() as u16);
-        for commitment in &self.public.commitments {
-            e.fixed(&commitment.encode());
-        }
-        e.fixed(self.transcript.as_bytes());
-        e.u8(u8::from(self.previous.is_some()));
-        if let Some(previous) = self.previous {
-            e.fixed(previous.as_bytes());
-        }
-        e.u8(u8::from(self.previous_mpk.is_some()));
-        if let Some(previous_mpk) = &self.previous_mpk {
-            e.fixed(&previous_mpk.encode());
-        }
-        e.finish()
-    }
-    /// Certificate digest under its dedicated domain. Details: TC-2222
+    /// `TH(NETWORK_CERT, encode())`.
     pub fn digest(&self) -> CertDigest {
-        CertDigest::new(dst::tagged_hash(dst::NETWORK_CERT, &self.encode()))
+        CertDigest::new(tagged_hash(NETWORK_CERT, &self.encode()))
     }
-    /// Exact owner signing preimage. Details: TC-2222
-    pub fn owner_statement(&self) -> Vec<u8> {
-        dst::tagged_hash(dst::CERT_STATEMENT, self.digest().as_bytes()).to_vec()
+
+    /// Owner signing preimage `TH(CERT_STATEMENT, digest)`.
+    pub fn owner_statement(&self) -> [u8; 32] {
+        tagged_hash(CERT_STATEMENT, self.digest().as_bytes())
     }
-    /// Threshold of the genesis or re-key ceremony that created this master key. Details: TC-2223
-    pub fn genesis_t(&self) -> u16 {
-        self.genesis_t
+
+    /// Certified network.
+    pub fn network(&self) -> &NetworkUrn {
+        &self.network
     }
-    /// Ordered node identity directory. Details: TC-2222
-    pub fn members(&self) -> &[CertMember] {
-        &self.members
+
+    /// Certifying owner.
+    pub fn owner(&self) -> &Did {
+        &self.owner
     }
-    /// Context-free public polynomial. Details: TC-2222
-    pub fn public_material(&self) -> &PublicMaterial {
-        &self.public
-    }
-    /// Transcript committed by this certificate. Details: TC-2222
-    pub fn transcript_hash(&self) -> TranscriptHash {
-        self.transcript
-    }
-    /// Pinned predecessor digest, absent only at genesis. Details: TC-2221
-    pub fn previous(&self) -> Option<&CertDigest> {
-        self.previous.as_ref()
-    }
-    /// Certificate epoch. Details: TC-2221
-    pub fn epoch(&self) -> Epoch {
-        self.epoch
-    }
-    /// Re-key counter. Details: TC-2221
+
+    /// Escrow root counter.
     pub fn rekey(&self) -> RekeyCounter {
         self.rekey
     }
-    /// Whether this generation's master key came from a genesis or re-key DKG.
-    pub(crate) fn is_dkg_output(&self) -> bool {
-        self.previous.is_none() || self.previous_mpk.is_some()
+
+    /// Epoch.
+    pub fn epoch(&self) -> Epoch {
+        self.epoch
+    }
+
+    /// Threshold of the cohort that created the current escrow root.
+    pub fn genesis_t(&self) -> u16 {
+        self.genesis_t
+    }
+
+    /// Ceremony output.
+    pub fn material(&self) -> &PublicMaterial {
+        &self.material
+    }
+
+    /// Index-ordered members.
+    pub fn members(&self) -> &[CertMember] {
+        &self.material.members
+    }
+
+    /// Final ceremony transcript hash.
+    pub fn transcript(&self) -> TranscriptHash {
+        self.transcript
+    }
+
+    /// Predecessor digest, absent only at genesis.
+    pub fn previous(&self) -> Option<CertDigest> {
+        self.previous
+    }
+
+    /// Predecessor quorum verifying key, absent only at genesis.
+    pub fn previous_qvk(&self) -> Option<&[u8; PK_LEN]> {
+        self.previous_qvk.as_deref()
     }
 }
 
-/// Raw owner-signed certificate. Details: TC-2222
-#[derive(Clone, Debug)]
-pub struct SignedCertificate {
-    /// Decoded canonical body. Details: TC-2222
-    pub body: CertificateBody,
-    /// Owner signature over body.owner_statement(). Details: TC-2222
-    pub owner_signature: Vec<u8>,
+/// Predecessor quorum signing preimage: `TH(SUCCESSION_ATTEST, previous || next)`.
+pub fn succession_preimage(previous: &CertDigest, next: &CertDigest) -> [u8; 32] {
+    tagged_hash_parts(SUCCESSION_ATTEST, &[previous.as_bytes(), next.as_bytes()])
 }
 
-/// Anchored verified certificate; newest-head selection remains with the caller. Details: TC-2222
-#[derive(Clone, Debug)]
+/// Certificate body plus owner signature and optional predecessor quorum signature.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SignedCertificate {
+    /// Immutable body.
+    pub body: CertificateBody,
+    /// Owner signature over [`CertificateBody::owner_statement`].
+    pub owner_signature: Vec<u8>,
+    /// Predecessor quorum signature over [`succession_preimage`].
+    pub previous_quorum_signature: Option<Box<[u8; SIG_LEN]>>,
+}
+
+impl SignedCertificate {
+    /// `lp(body) || lp(owner_signature) || opt(previous_quorum_signature)`.
+    pub fn encode(&self) -> Vec<u8> {
+        let mut e = Encoder::new();
+        e.lp(&self.body.encode());
+        e.lp(&self.owner_signature);
+        e.u8(u8::from(self.previous_quorum_signature.is_some()));
+        if let Some(sig) = &self.previous_quorum_signature {
+            e.fixed(sig.as_slice());
+        }
+        e.finish()
+    }
+
+    /// Strict canonical decoding.
+    pub fn decode(bytes: &[u8]) -> Result<Self, CertError> {
+        let mut d = Decoder::with_cap(bytes, SIGNED_CERTIFICATE_CAP)?;
+        let body = CertificateBody::decode(d.lp(SIGNED_CERTIFICATE_CAP)?)?;
+        let owner_signature = d.lp(SIGNATURE_CAP)?.to_vec();
+        let previous_quorum_signature = match d.u8()? {
+            0 => None,
+            1 => Some(Box::new(d.fixed::<SIG_LEN>()?)),
+            _ => return Err(Error::InvalidEncoding.into()),
+        };
+        d.finish()?;
+        Ok(Self {
+            body,
+            owner_signature,
+            previous_quorum_signature,
+        })
+    }
+}
+
+/// A certificate whose owner signature, anchor and quorum attestation verified.
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct VerifiedCertificate {
-    body: CertificateBody,
+    signed: SignedCertificate,
     anchor: TrustAnchor,
     digest: CertDigest,
-    public: PublicKeySet,
+    context: KeyContext,
 }
 
-/// Validate the decoded body and owner signature under the external anchor. Details: TC-2222
+/// Verify one certificate under the caller's anchor.
+///
+/// Checks the anchor, the owner signature and, when present, the predecessor
+/// quorum signature under the body's `previous_qvk`. Genesis and rekey forms
+/// carry no quorum signature and require `genesis_t == t`.
 pub fn verify_certificate(
     anchor: &TrustAnchor,
     signed: &SignedCertificate,
     v: &impl DidSignatureVerifier,
 ) -> Result<VerifiedCertificate, CertError> {
     let body = &signed.body;
+    body.validate()?;
     if body.owner != anchor.expected_owner || body.network != anchor.network {
         return Err(CertError::AnchorMismatch);
     }
-    body.validate()?;
     let digest = body.digest();
-    let owner_preimage = dst::tagged_hash(dst::CERT_STATEMENT, digest.as_bytes());
-    if signed.owner_signature.is_empty()
-        || signed.owner_signature.len() > 512
-        || v.verify(
-            &anchor.expected_owner,
-            &owner_preimage,
-            &signed.owner_signature,
-        )
-        .is_err()
-    {
-        return Err(CertError::InvalidSignature);
+    verify_signature(
+        v,
+        &anchor.expected_owner,
+        &body.owner_statement(),
+        &signed.owner_signature,
+    )
+    .map_err(|_| CertError::InvalidSignature)?;
+    match (
+        &signed.previous_quorum_signature,
+        body.previous,
+        body.previous_qvk(),
+    ) {
+        (None, None, None) => {}
+        (None, Some(_), Some(_)) => {
+            if body.genesis_t != body.material.threshold.t() || body.rekey.get() == 0 {
+                return Err(CertError::InvalidLineage);
+            }
+        }
+        (Some(sig), Some(previous), Some(prev_qvk)) => {
+            let preimage = succession_preimage(&previous, &digest);
+            if !verify_mldsa65(prev_qvk, SUCCESSION_CONTEXT, &preimage, sig) {
+                return Err(CertError::InvalidSignature);
+            }
+        }
+        _ => return Err(CertError::InvalidLineage),
     }
     let context = KeyContext {
         network: body.network.clone(),
         rekey: body.rekey,
         epoch: body.epoch,
         certificate: digest,
-        threshold: body.public.threshold,
-    };
-    let public = PublicKeySet {
-        context,
-        mpk: body.public.mpk.clone(),
-        public_shares: body.public.public_shares.clone(),
+        threshold: body.material.threshold,
     };
     Ok(VerifiedCertificate {
-        body: body.clone(),
+        signed: signed.clone(),
         anchor: anchor.clone(),
         digest,
-        public,
+        context,
     })
 }
 
-/// Verify one checked-generation transition from an externally pinned predecessor. Details: TC-2222
+/// Verify `next` as the exact successor of the pinned `previous` certificate.
 pub fn verify_successor(
-    pinned: &VerifiedCertificate,
+    previous: &VerifiedCertificate,
     next: &SignedCertificate,
     v: &impl DidSignatureVerifier,
 ) -> Result<VerifiedCertificate, CertError> {
-    let epoch = pinned.body.epoch.checked_next()?;
-    let body = &next.body;
-    if body.previous != Some(pinned.digest) || body.epoch != epoch {
+    let verified = verify_certificate(&previous.anchor, next, v)?;
+    let p = previous.body();
+    let b = verified.body();
+    let epoch = p.epoch.checked_next()?;
+    if b.previous != Some(previous.digest)
+        || b.previous_qvk() != Some(p.material.quorum_verifying_key.as_ref())
+        || b.epoch != epoch
+    {
         return Err(CertError::InvalidLineage);
     }
-    match &body.previous_mpk {
-        None => {
-            if body.public.mpk != pinned.body.public.mpk
-                || body.rekey != pinned.body.rekey
-                || body.genesis_t != pinned.body.genesis_t
-            {
-                return Err(CertError::InvalidLineage);
-            }
+    let succession = next.previous_quorum_signature.is_some();
+    if succession {
+        if b.rekey != p.rekey || b.genesis_t != p.genesis_t {
+            return Err(CertError::InvalidLineage);
         }
-        Some(previous_mpk) => {
-            if body.rekey != pinned.body.rekey.checked_next()?
-                || previous_mpk != &pinned.body.public.mpk
-                || body.public.mpk == pinned.body.public.mpk
-                || body.genesis_t != body.public.threshold.t()
-            {
-                return Err(CertError::InvalidLineage);
-            }
-        }
+    } else if b.rekey != p.rekey.checked_next()? {
+        return Err(CertError::InvalidLineage);
     }
-    verify_certificate(&pinned.anchor, next, v)
+    Ok(verified)
 }
 
 impl VerifiedCertificate {
-    /// Canonical body authenticated by the owner. Details: TC-2222
+    /// Verified body.
     pub fn body(&self) -> &CertificateBody {
-        &self.body
+        &self.signed.body
     }
-    /// External anchor used during verification. Details: TC-2222
-    pub fn anchor(&self) -> &TrustAnchor {
-        &self.anchor
+
+    /// Verified signed certificate.
+    pub fn signed(&self) -> &SignedCertificate {
+        &self.signed
     }
-    /// Canonical body digest. Details: TC-2222
+
+    /// Body digest.
     pub fn digest(&self) -> CertDigest {
         self.digest
     }
-    /// Certificate-bound key context. Details: TC-2222
-    pub fn key_context(&self) -> KeyContext {
-        self.public.context.clone()
+
+    /// Anchor supplied at verification.
+    pub fn anchor(&self) -> &TrustAnchor {
+        &self.anchor
     }
-    /// Certificate-bound public shares. Details: TC-2222
-    pub fn public_key_set(&self) -> &PublicKeySet {
-        &self.public
+
+    /// Key context established by this certificate.
+    pub fn key_context(&self) -> &KeyContext {
+        &self.context
     }
-    /// Resolve the specified member in this certificate only. Details: TC-2222
-    pub fn member(&self, index: MemberIndex) -> Result<&CertMember, CertError> {
-        self.body
-            .members
+
+    /// Member by index.
+    pub fn member(&self, index: MemberIndex) -> Result<&CertMember, Error> {
+        self.body()
+            .members()
             .iter()
             .find(|m| m.index == index)
-            .ok_or(CertError::InvalidMembers)
+            .ok_or(Error::InvalidIndex)
+    }
+
+    /// Quorum ML-DSA-65 verifying key.
+    pub fn quorum_verifying_key(&self) -> &[u8; PK_LEN] {
+        self.body().material.quorum_verifying_key()
+    }
+
+    /// Signing cohort for threshold signing under this certificate.
+    pub fn signing_cohort(&self) -> Result<SigningCohort, Error> {
+        SigningCohort::new(
+            self.digest,
+            self.body().material.threshold,
+            *self.quorum_verifying_key(),
+            self.body()
+                .members()
+                .iter()
+                .map(|m| (m.index, m.mldsa65_vk.clone()))
+                .collect(),
+        )
+    }
+}
+
+/// Private ceremony output for one member, pending certificate binding.
+pub struct CandidateShare {
+    transcript: TranscriptHash,
+    index: MemberIndex,
+    subsets: Vec<(SubsetMask, Zeroizing<[u8; 32]>)>,
+    epoch_xwing_seed: Zeroizing<[u8; 32]>,
+}
+
+impl ZeroizeOnDrop for CandidateShare {}
+
+impl fmt::Debug for CandidateShare {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CandidateShare")
+            .field("transcript", &self.transcript)
+            .field("index", &self.index)
+            .finish_non_exhaustive()
+    }
+}
+
+impl CandidateShare {
+    pub(crate) fn new(
+        transcript: TranscriptHash,
+        index: MemberIndex,
+        subsets: Vec<(SubsetMask, Zeroizing<[u8; 32]>)>,
+        epoch_xwing_seed: Zeroizing<[u8; 32]>,
+    ) -> Result<Self, Error> {
+        let share = Self {
+            transcript,
+            index,
+            subsets,
+            epoch_xwing_seed,
+        };
+        share.check_masks()?;
+        Ok(share)
+    }
+
+    fn check_masks(&self) -> Result<(), Error> {
+        if self.subsets.is_empty() {
+            return Err(Error::InvalidSubsetMask);
+        }
+        let mut previous = 0u8;
+        for (mask, _) in &self.subsets {
+            if mask.get() <= previous || !mask.contains(self.index) {
+                return Err(Error::InvalidSubsetMask);
+            }
+            previous = mask.get();
+        }
+        Ok(())
+    }
+
+    /// Ceremony transcript this share came from.
+    pub fn transcript(&self) -> TranscriptHash {
+        self.transcript
+    }
+
+    /// Member position.
+    pub fn index(&self) -> MemberIndex {
+        self.index
+    }
+
+    /// `02 || transcript || index || count || [(mask, seed)] || epoch_xwing_seed`.
+    pub fn encode(&self) -> Zeroizing<Vec<u8>> {
+        let mut e = Encoder::new();
+        e.u8(VERSION);
+        e.fixed(self.transcript.as_bytes());
+        e.u16(self.index.get());
+        e.u8(u8::try_from(self.subsets.len()).unwrap_or(u8::MAX));
+        for (mask, seed) in &self.subsets {
+            e.u8(mask.get());
+            e.fixed(seed.as_slice());
+        }
+        e.fixed(self.epoch_xwing_seed.as_slice());
+        Zeroizing::new(e.finish())
+    }
+
+    /// Strict decoding of at most [`CANDIDATE_SHARE_CAP`] bytes.
+    pub fn decode(bytes: &[u8]) -> Result<Self, Error> {
+        let mut d = Decoder::with_cap(bytes, CANDIDATE_SHARE_CAP)?;
+        if d.u8()? != VERSION {
+            return Err(Error::InvalidEncoding);
+        }
+        let transcript = TranscriptHash::new(d.fixed()?);
+        let index = MemberIndex::new(d.u16()?)?;
+        let count = d.u8()?;
+        let mut subsets = Vec::with_capacity(usize::from(count));
+        for _ in 0..count {
+            let mask = SubsetMask::new(d.u8()?)?;
+            subsets.push((mask, Zeroizing::new(d.fixed()?)));
+        }
+        let epoch_xwing_seed = Zeroizing::new(d.fixed()?);
+        d.finish()?;
+        Self::new(transcript, index, subsets, epoch_xwing_seed)
+    }
+}
+
+/// A member share bound to a verified certificate.
+pub struct KeyShare {
+    context: KeyContext,
+    index: MemberIndex,
+    subsets: Vec<(SubsetMask, Zeroizing<[u8; 32]>)>,
+    epoch_xwing_seed: Zeroizing<[u8; 32]>,
+}
+
+impl ZeroizeOnDrop for KeyShare {}
+
+impl fmt::Debug for KeyShare {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("KeyShare")
+            .field("context", &self.context)
+            .field("index", &self.index)
+            .finish_non_exhaustive()
+    }
+}
+
+impl KeyShare {
+    /// Bind a candidate to its certificate after re-deriving every public value.
+    pub fn bind(candidate: CandidateShare, cert: &VerifiedCertificate) -> Result<Self, Error> {
+        let body = cert.body();
+        if candidate.transcript != body.transcript {
+            return Err(Error::CandidateMismatch);
+        }
+        let threshold = body.material.threshold;
+        let member = cert.member(candidate.index)?;
+        let masks: Vec<SubsetMask> = candidate.subsets.iter().map(|(m, _)| *m).collect();
+        if masks != subsets_containing(candidate.index, threshold) {
+            return Err(Error::InvalidSubsetMask);
+        }
+        let mut rho = [0u8; 32];
+        rho.copy_from_slice(
+            body.material
+                .quorum_verifying_key
+                .get(..32)
+                .unwrap_or(&[0; 32]),
+        );
+        let a_hat = expand_a(&rho);
+        for (mask, seed) in &candidate.subsets {
+            let expected = body
+                .material
+                .subset_t_hashes
+                .iter()
+                .find(|(m, _)| m == mask)
+                .map(|(_, h)| h)
+                .ok_or(Error::InvalidSubsetMask)?;
+            let mut t_u = subset_public(&a_hat, seed);
+            let hash = subset_t_hash(&t_u);
+            t_u.zeroize();
+            if !bool::from(hash.ct_eq(expected)) {
+                return Err(Error::InvalidShareCommitment);
+            }
+        }
+        if xwing_pk_from_seed(&candidate.epoch_xwing_seed)? != member.epoch_xwing_pk {
+            return Err(Error::InvalidKemKey);
+        }
+        Ok(Self {
+            context: cert.key_context().clone(),
+            index: candidate.index,
+            subsets: candidate.subsets,
+            epoch_xwing_seed: candidate.epoch_xwing_seed,
+        })
+    }
+
+    /// Context of the certificate this share is bound to.
+    pub fn context(&self) -> &KeyContext {
+        &self.context
+    }
+
+    /// Member position.
+    pub fn index(&self) -> MemberIndex {
+        self.index
+    }
+
+    /// Expanded signing material for threshold signing.
+    pub fn signing_share(&self) -> Result<SigningShare, Error> {
+        let seeds: Vec<(SubsetMask, &[u8; 32])> =
+            self.subsets.iter().map(|(m, s)| (*m, &**s)).collect();
+        SigningShare::from_subset_seeds(self.index, self.context.threshold, &seeds)
+    }
+
+    /// Epoch escrow decapsulation key.
+    pub fn epoch_xwing_secret(&self) -> EpochXWingSecretKey {
+        EpochXWingSecretKey::from_seed(*self.epoch_xwing_seed)
     }
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::ceremony::{tests::Signers, CeremonyKind, CeremonyStatement};
+    use crate::ceremony::tests::{anchor, owner, signers, Signers};
+    use crate::lattice::{shake256, vec_add_assign, zero_vec, VecK};
+    use crate::mldsa_thresh::tests::{assert_fips204_valid, sign_with_retries, Dealt};
+    use crate::mldsa_thresh::{quorum_verifying_key, MemberSigningKey};
+    use proptest::prelude::*;
+    use rand_chacha::rand_core::SeedableRng;
+    use rand_chacha::ChaCha20Rng;
 
-    pub(crate) fn material(seed: u8, threshold: Threshold) -> (PublicMaterial, Vec<KeyShare>) {
-        let context = KeyContext::test(
-            Signers::new().anchor().network,
-            RekeyCounter::new(0),
-            Epoch::new(0),
-            CertDigest::new([0; 32]),
-            threshold,
-        );
-        let (public, shares, _) = crate::checkpoint::dealer(seed, context);
-        let constant = public.mpk.0.clone();
-        let first = public.public_shares[0].1.sub(&constant);
-        let commitments = if threshold.t() == 2 {
-            vec![constant, first]
-        } else {
-            assert_eq!(threshold.t(), 3);
-            let second = public.public_shares[1].1.sub(&constant);
-            let two = Scalar::from_u64(2);
-            let quadratic = second.sub(&first.mul(&two)).mul(&two.inverse().unwrap());
-            let linear = first.sub(&quadratic);
-            vec![constant, linear, quadratic]
-        };
-        let material = PublicMaterial::from_commitments(threshold, commitments).unwrap();
-        for (i, pk) in &material.public_shares {
-            assert_eq!(
-                pk,
-                &public.public_shares.iter().find(|(j, _)| j == i).unwrap().1
+    /// Trusted-dealer generation: public material, candidate shares and member keys.
+    pub(crate) struct Generation {
+        pub(crate) material: PublicMaterial,
+        pub(crate) transcript: TranscriptHash,
+        pub(crate) candidates: Vec<CandidateShare>,
+        pub(crate) keys: Vec<MemberSigningKey>,
+    }
+
+    pub(crate) fn dealt_generation(threshold: Threshold, tag: u8) -> Generation {
+        let mut rho = [0u8; 32];
+        shake256(&[b"cert-dealer-rho", &[tag]], &mut rho);
+        let a_hat = expand_a(&rho);
+        let masks = subsets_for(threshold);
+        let seeds: Vec<(SubsetMask, [u8; 32])> = masks
+            .iter()
+            .map(|mask| {
+                let mut seed = [0u8; 32];
+                shake256(&[b"cert-dealer-seed", &[tag, mask.get()]], &mut seed);
+                (*mask, seed)
+            })
+            .collect();
+        let mut t_sum: VecK = zero_vec();
+        let mut hashes = Vec::new();
+        for (mask, seed) in &seeds {
+            let t_u = subset_public(&a_hat, seed);
+            hashes.push((*mask, subset_t_hash(&t_u)));
+            vec_add_assign(&mut t_sum, &t_u);
+        }
+        let qvk = quorum_verifying_key(&rho, &t_sum);
+        let transcript = TranscriptHash::new([tag ^ 0x77; 32]);
+        let mut members = Vec::new();
+        let mut candidates = Vec::new();
+        let mut keys = Vec::new();
+        for i in 1..=threshold.n() {
+            let index = MemberIndex::new(i).unwrap();
+            let key = MemberSigningKey::from_seed([tag ^ (i as u8) ^ 0x5c; 32]);
+            let epoch_seed = [tag.wrapping_mul(3) ^ (i as u8) ^ 0x33; 32];
+            members.push(CertMember {
+                index,
+                node: Did::new(format!("did:key:node-{tag}-{i}")).unwrap(),
+                mldsa65_vk: key.verifying_key(),
+                epoch_xwing_pk: xwing_pk_from_seed(&epoch_seed).unwrap(),
+            });
+            keys.push(key);
+            let mine = seeds
+                .iter()
+                .filter(|(m, _)| m.contains(index))
+                .map(|(m, s)| (*m, Zeroizing::new(*s)))
+                .collect();
+            candidates.push(
+                CandidateShare::new(transcript, index, mine, Zeroizing::new(epoch_seed)).unwrap(),
             );
         }
-        (material, shares)
+        Generation {
+            material: PublicMaterial::new(threshold, qvk, hashes, members).unwrap(),
+            transcript,
+            candidates,
+            keys,
+        }
     }
-    pub(crate) fn sign(body: CertificateBody, signers: &Signers) -> SignedCertificate {
-        let owner_signature = signers.sign(&body.owner, &body.owner_statement());
+
+    pub(crate) fn sign_cert(
+        s: &Signers,
+        body: CertificateBody,
+        prev_sig: Option<Box<[u8; SIG_LEN]>>,
+    ) -> SignedCertificate {
         SignedCertificate {
+            owner_signature: s.sign(&owner(), &body.owner_statement()),
             body,
-            owner_signature,
+            previous_quorum_signature: prev_sig,
         }
     }
-    pub(crate) fn genesis(signers: &Signers) -> (VerifiedCertificate, Vec<KeyShare>) {
-        let (public, raw) = material(11, Threshold::new(2, 3).unwrap());
-        let transcript = TranscriptHash::new([51; 32]);
-        let body =
-            CertificateBody::genesis(&signers.anchor(), &signers.genesis(), &public, &transcript)
-                .unwrap();
-        let cert = verify_certificate(&signers.anchor(), &sign(body, signers), signers).unwrap();
-        let bound = raw
-            .into_iter()
-            .map(|mut raw| {
-                let scalar = core::mem::replace(&mut raw.scalar, Scalar::from_u64(0));
-                KeyShare::bind(CandidateShare::new(transcript, raw.index, scalar), &cert).unwrap()
-            })
-            .collect();
-        (cert, bound)
+
+    pub(crate) fn genesis(s: &Signers, g: &Generation) -> VerifiedCertificate {
+        let a = anchor();
+        let body = CertificateBody::new(
+            a.network.clone(),
+            a.expected_owner.clone(),
+            RekeyCounter::new(0),
+            Epoch::new(0),
+            g.material.threshold().t(),
+            g.material.clone(),
+            g.transcript,
+            None,
+        )
+        .unwrap();
+        verify_certificate(&a, &sign_cert(s, body, None), s).unwrap()
     }
-    pub(crate) fn successor(
-        signers: &Signers,
+
+    /// Bind every candidate of `g` and package for threshold signing.
+    pub(crate) fn bound(cert: &VerifiedCertificate, g: Generation) -> Dealt {
+        let mut shares = Vec::new();
+        for c in g.candidates {
+            let ks = KeyShare::bind(c, cert).unwrap();
+            shares.push(ks.signing_share().unwrap());
+        }
+        Dealt {
+            cohort: cert.signing_cohort().unwrap(),
+            shares,
+            keys: g.keys,
+        }
+    }
+
+    pub(crate) fn successor_body(
         prev: &VerifiedCertificate,
-        kind: CeremonyKind,
-        threshold: Threshold,
-        seed: u8,
-    ) -> (SignedCertificate, Vec<KeyShare>, AuthorizedCeremony) {
-        let mut stmt = signers.body(kind, threshold);
-        stmt.id = CeremonyId::new([52; 32]);
-        stmt.current = Some(prev.digest());
-        stmt.epoch = prev.body.epoch.checked_next().unwrap();
-        stmt.rekey = if kind == CeremonyKind::Rekey {
-            prev.body.rekey.checked_next().unwrap()
-        } else {
-            prev.body.rekey
-        };
-        let ceremony =
-            AuthorizedCeremony::verify_for(prev, &signers.statement(&stmt), signers).unwrap();
-        let (public, shares) = material(seed, threshold);
-        let body =
-            CertificateBody::successor(prev, &ceremony, &public, &TranscriptHash::new([53; 32]))
-                .unwrap();
-        (sign(body, signers), shares, ceremony)
+        g: &Generation,
+        rekey: bool,
+    ) -> CertificateBody {
+        let p = prev.body();
+        CertificateBody::new(
+            p.network().clone(),
+            p.owner().clone(),
+            if rekey {
+                p.rekey().checked_next().unwrap()
+            } else {
+                p.rekey()
+            },
+            p.epoch().checked_next().unwrap(),
+            if rekey {
+                g.material.threshold().t()
+            } else {
+                p.genesis_t()
+            },
+            g.material.clone(),
+            g.transcript,
+            Some((prev.digest(), *prev.quorum_verifying_key())),
+        )
+        .unwrap()
     }
 
     #[test]
-    fn dealer_certificate_chain_preserves_master_until_rekey_and_binds_candidates() {
-        let signers = Signers::new();
-        let (genesis, shares) = genesis(&signers);
-        assert_eq!(shares[0].context(), &genesis.key_context());
-        let (reshare, raw, _) = successor(
-            &signers,
-            &genesis,
-            CeremonyKind::Reshare,
-            Threshold::new(3, 4).unwrap(),
-            11,
-        );
-        let reshare = verify_successor(&genesis, &reshare, &signers).unwrap();
+    fn genesis_binds_shares_and_signs_triple_verified() {
+        let s = signers();
+        let th = Threshold::new(2, 3).unwrap();
+        let g = dealt_generation(th, 1);
+        let cert = genesis(&s, &g);
+        assert_eq!(cert.key_context().epoch(), Epoch::new(0));
+        let encoded = cert.signed().encode();
+        assert_eq!(SignedCertificate::decode(&encoded).unwrap(), *cert.signed());
         assert_eq!(
-            reshare.public_key_set().master_public_key(),
-            genesis.public_key_set().master_public_key()
+            CertificateBody::decode(&cert.body().encode()).unwrap(),
+            *cert.body()
         );
-        assert_eq!(reshare.key_context().epoch().get(), 1);
+        let d = bound(&cert, g);
+        let mut rng = ChaCha20Rng::from_seed([1; 32]);
+        let (sig, _) = sign_with_retries(&d, SubsetMask::new(0b011).unwrap(), b"m", b"c", &mut rng);
+        assert_fips204_valid(cert.quorum_verifying_key(), b"m", b"c", &sig);
+    }
+
+    #[test]
+    fn verification_rejects_anchor_signature_and_structure_faults() {
+        let s = signers();
+        let th = Threshold::new(2, 3).unwrap();
+        let g = dealt_generation(th, 2);
+        let cert = genesis(&s, &g);
+        let signed = cert.signed().clone();
+        let mut other = anchor();
+        other.network = NetworkUrn::new("urn:other").unwrap();
         assert_eq!(
-            reshare.key_context().threshold(),
-            Threshold::new(3, 4).unwrap()
+            verify_certificate(&other, &signed, &s).unwrap_err(),
+            CertError::AnchorMismatch
         );
-        for mut raw in raw {
-            let scalar = core::mem::replace(&mut raw.scalar, Scalar::from_u64(0));
-            assert!(KeyShare::bind(
-                CandidateShare::new(reshare.body.transcript, raw.index, scalar),
-                &reshare
+        let mut bad = signed.clone();
+        bad.owner_signature[0] ^= 1;
+        assert_eq!(
+            verify_certificate(&anchor(), &bad, &s).unwrap_err(),
+            CertError::InvalidSignature
+        );
+        let mut extra = signed.clone();
+        extra.previous_quorum_signature = Some(Box::new([0; SIG_LEN]));
+        assert_eq!(
+            verify_certificate(&anchor(), &extra, &s).unwrap_err(),
+            CertError::InvalidLineage
+        );
+        // Structural faults on decode.
+        let mut members = g.material.members().to_vec();
+        members.swap(0, 1);
+        assert!(PublicMaterial::new(
+            th,
+            *g.material.quorum_verifying_key(),
+            g.material.subset_t_hashes().to_vec(),
+            members
+        )
+        .is_err());
+        let mut dup = g.material.members().to_vec();
+        dup[1].epoch_xwing_pk = dup[0].epoch_xwing_pk.clone();
+        assert_eq!(
+            PublicMaterial::new(
+                th,
+                *g.material.quorum_verifying_key(),
+                g.material.subset_t_hashes().to_vec(),
+                dup
             )
-            .is_ok());
-        }
-        let (rekey, _, _) = successor(
-            &signers,
-            &reshare,
-            CeremonyKind::Rekey,
-            Threshold::new(2, 3).unwrap(),
-            12,
+            .unwrap_err(),
+            CertError::InvalidMembers
         );
-        let rekey = verify_successor(&reshare, &rekey, &signers).unwrap();
-        assert_ne!(
-            rekey.public_key_set().master_public_key(),
-            reshare.public_key_set().master_public_key()
-        );
-        assert_eq!(rekey.key_context().epoch().get(), 2);
-        assert_eq!(rekey.key_context().rekey().get(), 1);
-        assert!(verify_successor(&rekey, &sign(genesis.body.clone(), &signers), &signers).is_err());
-        assert!(KeyShare::bind(
-            CandidateShare::new(
-                genesis.body.transcript,
-                shares[0].index,
-                Scalar::from_u64(1)
-            ),
-            &genesis
-        )
-        .is_err());
-        assert!(KeyShare::bind(
-            CandidateShare::new(
-                TranscriptHash::new([99; 32]),
-                shares[0].index,
-                Scalar::from_u64(1)
-            ),
-            &genesis
-        )
-        .is_err());
-    }
-
-    #[test]
-    fn certificate_rejects_wrong_owner_signature() {
-        let signers = Signers::new();
-        let (cert, _) = genesis(&signers);
-        let non_owner = Signers::did(9);
-        let preimage = cert.body.owner_statement();
-        let wrong_owner = SignedCertificate {
-            body: cert.body.clone(),
-            owner_signature: signers.sign(&non_owner, &preimage),
-        };
-        signers
-            .verify(&non_owner, &preimage, &wrong_owner.owner_signature)
-            .unwrap();
-        assert!(matches!(
-            verify_certificate(&signers.anchor(), &wrong_owner, &signers),
-            Err(CertError::InvalidSignature)
-        ));
-
-        let mut tampered = sign(cert.body.clone(), &signers);
-        tampered.owner_signature[0] ^= 1;
-        assert!(matches!(
-            verify_certificate(&signers.anchor(), &tampered, &signers),
-            Err(CertError::InvalidSignature)
-        ));
-    }
-
-    #[test]
-    fn decoded_certificate_invariants_apply_before_verified_contexts_exist() {
-        let signers = Signers::new();
-        let (cert, _) = genesis(&signers);
+        let mut hashes = g.material.subset_t_hashes().to_vec();
+        hashes.pop();
         assert_eq!(
-            CertificateBody::decode(&cert.body.encode())
-                .unwrap()
-                .encode(),
-            cert.body.encode()
+            PublicMaterial::new(
+                th,
+                *g.material.quorum_verifying_key(),
+                hashes,
+                g.material.members().to_vec()
+            )
+            .unwrap_err(),
+            CertError::InvalidCommitments
         );
-        let threshold_offset = 1
-            + 4
-            + cert.body.network.as_bytes().len()
-            + 4
-            + cert.body.owner.as_bytes().len()
-            + 8
-            + 8
-            + 2;
-        for (t, n) in [(1u16, 3u16), (4, 3), (2, 17)] {
-            let mut bytes = cert.body.encode();
-            bytes[threshold_offset..threshold_offset + 2].copy_from_slice(&t.to_be_bytes());
-            bytes[threshold_offset + 2..threshold_offset + 4].copy_from_slice(&n.to_be_bytes());
-            assert!(CertificateBody::decode(&bytes).is_err());
-        }
-        for mutation in 0..8 {
-            let mut body = cert.body.clone();
-            match mutation {
-                0 => body.members.swap(0, 1),
-                1 => body.members[1].node = body.members[0].node.clone(),
-                2 => body.public.commitments.pop().map(|_| ()).unwrap(),
-                3 => body.public.commitments[0] = G2::generator(),
-                4 => body.public.commitments[1] = G2::identity(),
-                5 => body.epoch = Epoch::new(1),
-                6 => body.rekey = RekeyCounter::new(1),
-                _ => body.genesis_t = 1,
-            }
-            assert!(CertificateBody::decode(&body.encode()).is_err());
-        }
-        let mut body = cert.body.clone();
-        body.public.commitments = vec![G2::generator(), G2::identity().sub(&G2::generator())];
-        body.public.mpk = MasterPublicKey(G2::generator());
-        assert!(CertificateBody::decode(&body.encode()).is_err());
-        let mut bytes = cert.body.encode();
+        let mut bytes = cert.body().encode();
         bytes.push(0);
         assert!(CertificateBody::decode(&bytes).is_err());
-        for length in 0..cert.body.encode().len() {
-            assert!(CertificateBody::decode(&cert.body.encode()[..length]).is_err());
+        let a = anchor();
+        assert_eq!(
+            CertificateBody::new(
+                a.network.clone(),
+                a.expected_owner.clone(),
+                RekeyCounter::new(0),
+                Epoch::new(1),
+                2,
+                g.material.clone(),
+                g.transcript,
+                None
+            )
+            .unwrap_err(),
+            CertError::InvalidLineage
+        );
+        assert_eq!(
+            CertificateBody::new(
+                a.network,
+                a.expected_owner,
+                RekeyCounter::new(0),
+                Epoch::new(1),
+                2,
+                g.material.clone(),
+                g.transcript,
+                Some((cert.digest(), *g.material.quorum_verifying_key()))
+            )
+            .unwrap_err(),
+            CertError::InvalidLineage
+        );
+    }
+
+    #[test]
+    fn bind_rejects_wrong_seeds_transcripts_and_epoch_keys() {
+        let s = signers();
+        let th = Threshold::new(2, 3).unwrap();
+        let cert = genesis(&s, &dealt_generation(th, 3));
+        let fresh = || dealt_generation(th, 3).candidates;
+        let mut c = fresh();
+        let x = c.remove(0);
+        let mut wrong = CandidateShare::decode(&x.encode()).unwrap();
+        wrong.subsets[0].1[0] ^= 1;
+        assert_eq!(
+            KeyShare::bind(wrong, &cert).unwrap_err(),
+            Error::InvalidShareCommitment
+        );
+        let mut wrong = CandidateShare::decode(&x.encode()).unwrap();
+        wrong.transcript = TranscriptHash::new([0; 32]);
+        assert_eq!(
+            KeyShare::bind(wrong, &cert).unwrap_err(),
+            Error::CandidateMismatch
+        );
+        let mut wrong = CandidateShare::decode(&x.encode()).unwrap();
+        wrong.epoch_xwing_seed[0] ^= 1;
+        assert_eq!(
+            KeyShare::bind(wrong, &cert).unwrap_err(),
+            Error::InvalidKemKey
+        );
+        let mut wrong = CandidateShare::decode(&x.encode()).unwrap();
+        wrong.subsets.pop();
+        assert_eq!(
+            KeyShare::bind(wrong, &cert).unwrap_err(),
+            Error::InvalidSubsetMask
+        );
+        let other = dealt_generation(th, 4).candidates.remove(0);
+        assert!(KeyShare::bind(other, &cert).is_err());
+        assert!(KeyShare::bind(x, &cert).is_ok());
+    }
+
+    #[test]
+    fn candidate_codec_is_bounded_and_strict() {
+        let th = Threshold::new(3, 6).unwrap();
+        let g = dealt_generation(th, 5);
+        for c in &g.candidates {
+            let bytes = c.encode();
+            assert_eq!(bytes.len(), CANDIDATE_SHARE_CAP);
+            let back = CandidateShare::decode(&bytes).unwrap();
+            assert_eq!(back.encode(), bytes);
+            let mut long = bytes.to_vec();
+            long.push(0);
+            assert_eq!(
+                CandidateShare::decode(&long).unwrap_err(),
+                Error::LimitExceeded
+            );
         }
-        // Genesis budget on decoded bytes: 3-of-4 is admitted, 3-of-3 is not.
-        let mut three_of_four = cert.body.clone();
-        three_of_four.public = material(11, Threshold::new(3, 4).unwrap()).0;
-        three_of_four.genesis_t = 3;
-        three_of_four.members.push(CertMember {
-            index: MemberIndex::new(4).unwrap(),
-            node: Signers::did(4),
-        });
-        let decoded = CertificateBody::decode(&three_of_four.encode()).unwrap();
-        assert_eq!(decoded.encode(), three_of_four.encode());
-        let mut three_of_three = cert.body.clone();
-        three_of_three.public = material(11, Threshold::new(3, 3).unwrap()).0;
-        three_of_three.genesis_t = 3;
+        let mut swapped = g.candidates[0].encode().to_vec();
+        // Swap the first two (mask, seed) entries to break strict ordering.
+        let first: Vec<u8> = swapped[36..69].to_vec();
+        let second: Vec<u8> = swapped[69..102].to_vec();
+        swapped[36..69].copy_from_slice(&second);
+        swapped[69..102].copy_from_slice(&first);
         assert_eq!(
-            CertificateBody::decode(&three_of_three.encode()).err(),
-            Some(Error::UnsupportedFaultBudget)
+            CandidateShare::decode(&swapped).unwrap_err(),
+            Error::InvalidSubsetMask
         );
-        let mut impostor = cert.body.clone();
-        impostor.owner = Signers::did(9);
-        assert!(matches!(
-            verify_certificate(&signers.anchor(), &sign(impostor, &signers), &signers),
-            Err(CertError::AnchorMismatch)
-        ));
+        assert!(!format!("{:?}", g.candidates[0]).contains("subsets"));
     }
 
     #[test]
-    fn a_rekey_must_change_the_master_key_at_every_certificate_layer() {
-        let signers = Signers::new();
-        let (prev, _) = genesis(&signers);
-        let threshold = Threshold::new(2, 3).unwrap();
-        let (valid, _, ceremony) = successor(&signers, &prev, CeremonyKind::Rekey, threshold, 12);
-        assert_ne!(valid.body.public.mpk, prev.body.public.mpk);
-        verify_successor(&prev, &valid, &signers).unwrap();
-        let kept = prev.body.public.clone();
-        assert_eq!(kept.mpk, prev.body.public.mpk);
-
-        // Building: the successor constructor refuses a re-key output that keeps mpk.
-        assert_eq!(
-            CertificateBody::successor(&prev, &ceremony, &kept, &TranscriptHash::new([53; 32]))
-                .err(),
-            Some(Error::ContextMismatch)
-        );
-
-        // Decoding: a re-key body naming its own master key as the previous one.
-        let mut body = valid.body.clone();
-        body.public = kept.clone();
-        assert_eq!(
-            CertificateBody::decode(&body.encode()).err(),
-            Some(Error::InvalidEncoding)
-        );
-
-        // Pinned succession: every other re-key field is correct, only mpk is kept.
-        assert_eq!(body.previous_mpk, Some(prev.body.public.mpk.clone()));
-        assert_eq!(body.rekey, prev.body.rekey.checked_next().unwrap());
-        assert_eq!(body.genesis_t, body.public.threshold.t());
-        assert_eq!(
-            verify_successor(&prev, &sign(body, &signers), &signers).err(),
-            Some(CertError::InvalidLineage)
-        );
-    }
-
-    #[test]
-    fn pinned_lineage_checks_every_generation_field_and_overflow() {
-        let signers = Signers::new();
-        let (prev, _) = genesis(&signers);
-        let (valid, _, _) = successor(
-            &signers,
-            &prev,
-            CeremonyKind::Reshare,
-            Threshold::new(2, 3).unwrap(),
-            11,
-        );
-        for mutation in 0..6 {
-            let mut body = valid.body.clone();
-            match mutation {
-                0 => body.previous = Some(CertDigest::new([99; 32])),
-                1 => body.epoch = Epoch::new(2),
-                2 => body.rekey = RekeyCounter::new(1),
-                3 => body.genesis_t = 3,
-                4 => body.public = material(12, body.public.threshold).0,
-                _ => body.network = NetworkUrn::new("other").unwrap(),
-            }
-            assert!(verify_successor(&prev, &sign(body, &signers), &signers).is_err());
-        }
-        let (rekey, _, _) = successor(
-            &signers,
-            &prev,
-            CeremonyKind::Rekey,
-            Threshold::new(2, 3).unwrap(),
-            12,
-        );
-        let mut missing = rekey.body.clone();
-        missing.previous_mpk = None;
-        assert!(verify_successor(&prev, &sign(missing, &signers), &signers).is_err());
-        let mut body = valid.body.clone();
-        body.epoch = Epoch::new(u64::MAX);
-        let max = verify_certificate(&signers.anchor(), &sign(body, &signers), &signers).unwrap();
-        assert!(matches!(
-            verify_successor(&max, &valid, &signers),
-            Err(CertError::Invalid(Error::CounterOverflow))
-        ));
-        let mut body = rekey.body.clone();
-        body.epoch = Epoch::new(u64::MAX);
-        body.rekey = RekeyCounter::new(u64::MAX);
-        let max = verify_certificate(&signers.anchor(), &sign(body, &signers), &signers).unwrap();
-        let mut stmt: CeremonyStatement =
-            signers.body(CeremonyKind::Rekey, Threshold::new(2, 3).unwrap());
-        stmt.current = Some(max.digest());
-        assert!(matches!(
-            AuthorizedCeremony::verify_for(&max, &signers.statement(&stmt), &signers),
-            Err(Error::CounterOverflow)
-        ));
-    }
-}
-
-#[cfg(test)]
-mod smoke {
-    use super::*;
-    use crate::{
-        activation::{
-            activation_preimage, readiness_preimage, verify_activation, ReadinessReceipt,
-            ReadyQuorum,
-        },
-        ceremony::tests::Signers,
-        fault::{verify_fault_proof, FaultProof, FaultVerdict, NotAFaultReason},
-        *,
-    };
-    use rand_chacha::ChaCha20Rng;
-    use rand_core::SeedableRng;
-
-    #[test]
-    fn certificate_authorization_share_fault_activation_smoke() {
-        let signers = Signers::new();
-        let ceremony = signers.genesis();
-        let (cert, shares) = tests::genesis(&signers);
-        assert_eq!(ceremony.threshold(), cert.key_context().threshold());
-        println!("1. PASS: owner-signed ceremony and anchored test-dealer certificate");
-        let mut rng = ChaCha20Rng::from_seed([71; 32]);
-        let tsk = TransportSecretKey::generate(&mut rng);
-        let request = DecryptRequest::new(
-            &cert.key_context(),
-            crate::checkpoint::identity(&cert.key_context(), "smoke/key"),
-            tsk.public_key(),
-        )
-        .unwrap();
-        let auth = crate::checkpoint::authorize(request.clone());
-        let issued: Vec<_> = shares
-            .iter()
-            .map(|s| issue_share(s, &auth, &mut rng).unwrap())
-            .collect();
-        let encrypted = combine(cert.public_key_set(), &request, &issued).unwrap();
-        let derived =
-            decrypt_derived_key(&encrypted, &tsk, cert.public_key_set(), &request).unwrap();
-        let data = DataKey::new([0x42; 32]);
-        let wrapped = wrap_key(
-            cert.public_key_set().master_public_key(),
-            request.identity(),
-            &data,
+    fn successors_follow_lineage_rules() {
+        let s = signers();
+        let th = Threshold::new(2, 3).unwrap();
+        let g0 = dealt_generation(th, 6);
+        let c0 = genesis(&s, &g0);
+        let d0 = bound(&c0, g0);
+        let th1 = Threshold::new(3, 4).unwrap();
+        let g1 = dealt_generation(th1, 7);
+        let body1 = successor_body(&c0, &g1, false);
+        let pre = succession_preimage(&c0.digest(), &body1.digest());
+        let mut rng = ChaCha20Rng::from_seed([7; 32]);
+        let (sig, _) = sign_with_retries(
+            &d0,
+            SubsetMask::new(0b101).unwrap(),
+            &pre,
+            SUCCESSION_CONTEXT,
             &mut rng,
-        )
-        .unwrap();
-        assert_eq!(
-            unwrap_key(&derived, request.identity(), &wrapped)
-                .unwrap()
-                .as_bytes(),
-            data.as_bytes()
         );
-        println!("2. PASS: certificate-bound shares issue, combine, derive and unwrap");
-        let mut bad = issued[0].clone();
-        bad.c3 = bad.c3.add(&crate::curve::G1::generator());
-        let signature = signers.sign(&Signers::did(1), &bad.signing_preimage(&request).unwrap());
-        let proof = FaultProof {
-            request: request.clone(),
-            share: bad,
-            signature,
-        };
-        assert_eq!(
-            verify_fault_proof(&cert, &proof, &signers),
-            FaultVerdict::Fault(shares[0].index())
-        );
-        println!("3. PASS: genuine correctly bound signed bad response attributes its signer");
-        let (reshared, raw, _) = tests::successor(
-            &signers,
-            &cert,
-            crate::ceremony::CeremonyKind::Reshare,
-            Threshold::new(3, 4).unwrap(),
-            11,
-        );
-        let reshared = verify_successor(&cert, &reshared, &signers).unwrap();
-        let bound: Vec<_> = raw
-            .into_iter()
-            .map(|mut raw| {
-                let scalar = core::mem::replace(&mut raw.scalar, Scalar::from_u64(0));
-                KeyShare::bind(
-                    CandidateShare::new(reshared.body.transcript, raw.index, scalar),
-                    &reshared,
-                )
-                .unwrap()
-            })
-            .collect();
-        let ready: Vec<_> = bound
-            .iter()
-            .map(|share| ReadinessReceipt {
-                index: share.index(),
-                signature: signers.sign(
-                    &reshared.member(share.index()).unwrap().node,
-                    &readiness_preimage(reshared.body(), share.index()).unwrap(),
-                ),
-            })
-            .collect();
-        let bytes = activation_preimage(reshared.body(), &ready).unwrap();
-        let activate_reshare = crate::ceremony::SignedStatement {
-            signature: signers.sign(&reshared.anchor().expected_owner, &bytes),
-            bytes,
-        };
-        verify_activation(
-            &reshared,
-            &ready,
-            ReadyQuorum::AllHolders,
-            &activate_reshare,
-            &signers,
-        )
-        .unwrap();
-        assert_eq!(
-            reshared.public_key_set().master_public_key(),
-            cert.public_key_set().master_public_key()
-        );
-        println!("3a. PASS: 2-of-3 genesis to 3-of-4 reshare; four bound candidate shares and all-holder activation");
-        let (next, _, _) = tests::successor(
-            &signers,
-            &reshared,
-            crate::ceremony::CeremonyKind::Rekey,
-            cert.key_context().threshold(),
-            12,
-        );
-        let next = verify_successor(&reshared, &next, &signers).unwrap();
-        assert_eq!(
-            verify_fault_proof(&next, &proof, &signers),
-            FaultVerdict::NotAFault(NotAFaultReason::ContextMismatch)
-        );
-        println!("4. PASS: old response under re-keyed certificate is NotAFault");
-        let receipts: Vec<_> = shares
-            .iter()
-            .map(|share| ReadinessReceipt {
-                index: share.index(),
-                signature: signers.sign(
-                    &cert.member(share.index()).unwrap().node,
-                    &readiness_preimage(cert.body(), share.index()).unwrap(),
-                ),
-            })
-            .collect();
-        let bytes = activation_preimage(cert.body(), &receipts).unwrap();
-        let activation = crate::ceremony::SignedStatement {
-            signature: signers.sign(&cert.anchor().expected_owner, &bytes),
-            bytes,
-        };
-        verify_activation(
-            &cert,
-            &receipts,
-            ReadyQuorum::AllHolders,
-            &activation,
-            &signers,
-        )
-        .unwrap();
-        assert!(verify_activation(
-            &cert,
-            &receipts[..2],
-            ReadyQuorum::AllHolders,
-            &activation,
-            &signers
-        )
-        .is_err());
-        println!("5. PASS: all-holder receipts activate; under-quorum receipt set does not");
-    }
-}
+        assert_fips204_valid(c0.quorum_verifying_key(), &pre, SUCCESSION_CONTEXT, &sig);
+        let signed1 = sign_cert(&s, body1.clone(), Some(sig.clone()));
+        let c1 = verify_successor(&c0, &signed1, &s).unwrap();
+        assert_eq!(c1.key_context().epoch(), Epoch::new(1));
+        assert_eq!(c1.body().genesis_t(), 2);
 
-#[cfg(test)]
-mod vector_contracts {
-    use super::*;
-    use crate::{
-        activation::{verify_activation, ReadinessReceipt, ReadyQuorum},
-        ceremony::{tests::Signers, ClosedRound, Decode, SignedStatement},
-        derive::{DecryptRequest, EncryptedKeyShare},
-        fault::{verify_fault_proof, FaultProof, FaultVerdict, NotAFaultReason},
-    };
-    use serde_json::Value;
-
-    fn bytes(value: &Value) -> Vec<u8> {
-        hex::decode(value.as_str().unwrap()).unwrap()
-    }
-    fn statement(body: &Value, signature: &Value) -> SignedStatement {
-        SignedStatement {
-            bytes: bytes(body),
-            signature: bytes(signature),
-        }
-    }
-    fn fixed(value: &Value) -> [u8; 32] {
-        bytes(value).try_into().unwrap()
-    }
-    struct Payload;
-    impl Decode for Payload {
-        fn decode(_: &[u8]) -> Result<Self, Error> {
-            Ok(Self)
-        }
+        // Missing or forged succession signature.
+        let unsigned = sign_cert(&s, body1.clone(), None);
+        assert_eq!(
+            verify_successor(&c0, &unsigned, &s).unwrap_err(),
+            CertError::InvalidLineage
+        );
+        let mut forged = sig.clone();
+        forged[10] ^= 1;
+        assert_eq!(
+            verify_successor(&c0, &sign_cert(&s, body1, Some(forged)), &s).unwrap_err(),
+            CertError::InvalidSignature
+        );
+        // Rekey: counter advances, no quorum signature, genesis_t resets.
+        let g2 = dealt_generation(th, 8);
+        let rekey = sign_cert(&s, successor_body(&c1, &g2, true), None);
+        let c2 = verify_successor(&c1, &rekey, &s).unwrap();
+        assert_eq!(c2.key_context().rekey(), RekeyCounter::new(1));
+        // A successor of the wrong predecessor fails.
+        assert_eq!(
+            verify_successor(&c0, &rekey, &s).unwrap_err(),
+            CertError::InvalidLineage
+        );
     }
 
-    #[test]
-    fn published_certificate_vectors_execute_the_real_verification_contracts() {
-        let vectors: Value =
-            serde_json::from_str(include_str!("../vectors/v1/cert-core.json")).unwrap();
-        let signers = Signers::new();
-        let mut certificates = Vec::<VerifiedCertificate>::new();
-        for case in vectors["cases"].as_array().unwrap() {
-            let inputs = &case["inputs"];
-            let outputs = &case["outputs"];
-            match case["operation"].as_str().unwrap() {
-                "verify_certificate" => {
-                    let body = CertificateBody::decode(&bytes(&inputs["body"])).unwrap();
-                    let anchor = TrustAnchor {
-                        expected_owner: Did::new(inputs["expected_owner"].as_str().unwrap())
-                            .unwrap(),
-                        network: NetworkUrn::new(inputs["network"].as_str().unwrap()).unwrap(),
-                    };
-                    let signed = SignedCertificate {
-                        body,
-                        owner_signature: bytes(&inputs["owner_signature"]),
-                    };
-                    let cert = if let Some(prev) = inputs["pinned_predecessor"].as_str() {
-                        let pinned = certificates
-                            .iter()
-                            .find(|c| hex::encode(c.digest.as_bytes()) == prev)
-                            .unwrap();
-                        verify_successor(pinned, &signed, &signers).unwrap()
-                    } else {
-                        verify_certificate(&anchor, &signed, &signers).unwrap()
-                    };
-                    assert_eq!(cert.digest.as_bytes(), &fixed(&outputs["digest"]));
-                    assert_eq!(
-                        cert.body.owner_statement(),
-                        bytes(&outputs["owner_statement"])
-                    );
-                    for share in outputs["public_shares"].as_array().unwrap() {
-                        let index =
-                            MemberIndex::new(share["index"].as_u64().unwrap() as u16).unwrap();
-                        assert_eq!(
-                            cert.body.public.public_share(index).unwrap().as_slice(),
-                            bytes(&share["point"])
-                        );
-                    }
-                    certificates.push(cert);
-                }
-                "decode_certificate" => {
-                    let error = CertificateBody::decode(&bytes(&inputs["body"])).unwrap_err();
-                    assert_eq!(format!("{error:?}"), case["error"].as_str().unwrap());
-                }
-                "authorize_ceremony" => {
-                    let signed = statement(&inputs["body"], &inputs["signature"]);
-                    let result = if let Some(prev) = inputs["pinned_predecessor"].as_str() {
-                        let pinned = certificates
-                            .iter()
-                            .find(|c| hex::encode(c.digest.as_bytes()) == prev)
-                            .unwrap();
-                        AuthorizedCeremony::verify_for(pinned, &signed, &signers)
-                    } else {
-                        AuthorizedCeremony::verify_genesis(&signers.anchor(), &signed, &signers)
-                    };
-                    if let Some(error) = case["error"].as_str() {
-                        assert_eq!(format!("{:?}", result.unwrap_err()), error);
-                    } else {
-                        assert_eq!(result.unwrap().digest(), fixed(&outputs["digest"]));
-                    }
-                }
-                "verify_closed_round" => {
-                    let ceremony = signers.genesis();
-                    let previous = TranscriptHash::new(fixed(&inputs["previous"]));
-                    let closure = statement(&inputs["closure"], &inputs["owner_signature"]);
-                    let messages: Vec<_> = inputs["messages"]
-                        .as_array()
-                        .unwrap()
-                        .iter()
-                        .map(|m| statement(&m["body"], &m["signature"]))
-                        .collect();
-                    let closed = ClosedRound::<Payload>::verify(
-                        &ceremony,
-                        inputs["round"].as_u64().unwrap() as u8,
-                        &previous,
-                        &closure,
-                        &messages,
-                        &signers,
-                    )
-                    .unwrap();
-                    assert_eq!(
-                        closed.transcript_hash().as_bytes(),
-                        &fixed(&outputs["transcript_hash"])
-                    );
-                }
-                "verify_activation" => {
-                    let cert = certificates
-                        .iter()
-                        .find(|c| c.digest.as_bytes() == &fixed(&inputs["candidate"]))
-                        .unwrap();
-                    let receipts: Vec<_> = inputs["receipts"]
-                        .as_array()
-                        .unwrap()
-                        .iter()
-                        .map(|r| ReadinessReceipt {
-                            index: MemberIndex::new(r["index"].as_u64().unwrap() as u16).unwrap(),
-                            signature: bytes(&r["signature"]),
-                        })
-                        .collect();
-                    let preimage = if case["error"].is_string() {
-                        &inputs["activation_preimage"]
-                    } else {
-                        &outputs["activation_preimage"]
-                    };
-                    let signed = statement(preimage, &inputs["owner_signature"]);
-                    let q = inputs["budget"]
-                        .as_u64()
-                        .map(|b| ReadyQuorum::WithOutageBudget(b as u16))
-                        .unwrap_or(ReadyQuorum::AllHolders);
-                    let result = verify_activation(cert, &receipts, q, &signed, &signers);
-                    if let Some(error) = case["error"].as_str() {
-                        assert_eq!(format!("{:?}", result.unwrap_err()), error);
-                    } else {
-                        result.unwrap();
-                    }
-                }
-                "verify_fault_proof" => {
-                    let extra = if inputs["certificate_body"].is_string() {
-                        let signed = SignedCertificate {
-                            body: CertificateBody::decode(&bytes(&inputs["certificate_body"]))
-                                .unwrap(),
-                            owner_signature: bytes(&inputs["owner_signature"]),
-                        };
-                        Some(verify_certificate(&signers.anchor(), &signed, &signers).unwrap())
-                    } else {
-                        None
-                    };
-                    let cert = extra.as_ref().unwrap_or_else(|| {
-                        certificates
-                            .iter()
-                            .find(|c| c.digest.as_bytes() == &fixed(&inputs["certificate"]))
-                            .unwrap()
-                    });
-                    let proof = FaultProof {
-                        request: DecryptRequest::decode(&bytes(&inputs["request"])).unwrap(),
-                        share: EncryptedKeyShare::decode(&bytes(&inputs["share"])).unwrap(),
-                        signature: bytes(&inputs["signature"]),
-                    };
-                    let verdict = verify_fault_proof(cert, &proof, &signers);
-                    let expected = if outputs["verdict"] == "Fault" {
-                        FaultVerdict::Fault(
-                            MemberIndex::new(outputs["member"].as_u64().unwrap() as u16).unwrap(),
-                        )
-                    } else {
-                        FaultVerdict::NotAFault(match outputs["reason"].as_str().unwrap() {
-                            "ValidShare" => NotAFaultReason::ValidShare,
-                            "ContextMismatch" => NotAFaultReason::ContextMismatch,
-                            _ => panic!("unknown vector reason"),
-                        })
-                    };
-                    assert_eq!(verdict, expected);
-                }
-                _ => panic!("unknown vector operation"),
-            }
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(64))]
+        #[test]
+        fn certificate_and_candidate_decoders_never_panic(bytes in proptest::collection::vec(any::<u8>(), 0..600)) {
+            let _ = CertificateBody::decode(&bytes);
+            let _ = SignedCertificate::decode(&bytes);
+            let _ = CandidateShare::decode(&bytes);
         }
     }
 }
