@@ -609,6 +609,7 @@ name = "tinycloud-threshold"
 version = "0.1.0"
 dependencies = [
  "hpke",
+ "libc",
  "ml-dsa",
  "rand_core",
  "sha2 0.10.9",

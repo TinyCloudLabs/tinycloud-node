@@ -3261,8 +3261,8 @@
       "message": "74696e79636c6f75642d7468726573686f6c642d7632"
     },
     {
-      "digest": "5499789872b13a82a6dd2551551a973149a411ee9f1db54bfcfde859b3b2635b",
-      "domain": "TC-THRESHOLD-V2-SIGN-MU",
+      "digest": "2f4ce3d54660efe44a11b2384f406b8d2d3fa87ead6e272ba32bf6ed4f498c8c",
+      "domain": "TC-THRESHOLD-V2-SIGN-VIEW",
       "message": "74696e79636c6f75642d7468726573686f6c642d7632"
     },
     {

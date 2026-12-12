@@ -1,4 +1,4 @@
-// Byte helpers, the SPEC.md §2 field encoding and the tagged hash domains.
+// Byte helpers, the SPEC.md §3 field encoding and the tagged hash domains.
 import { sha256 } from "@noble/hashes/sha2.js";
 import { shake256 } from "@noble/hashes/sha3.js";
 
@@ -111,7 +111,7 @@ export class Reader {
   }
 }
 
-/** Version-two domain tags (SPEC.md §2.2). */
+/** Version-two domain tags (SPEC.md §3.1). */
 export const DOMAIN_NAMES = [
   "KEY-ID-ENC",
   "KEY-CONTEXT",
@@ -128,7 +128,7 @@ export const DOMAIN_NAMES = [
   "CERT-STATEMENT",
   "SIGN-R1",
   "SIGN-ENV",
-  "SIGN-MU",
+  "SIGN-VIEW",
   "HYPERBALL",
   "SUBSET-SEED",
   "READY",

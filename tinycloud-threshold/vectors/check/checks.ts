@@ -1,8 +1,10 @@
 // One independent check per committed `vectors/v2/` document.
+import { shake256 } from "@noble/hashes/sha3.js";
 import { ml_dsa65 } from "@noble/post-quantum/ml-dsa.js";
 import { ml_kem768_x25519 } from "@noble/post-quantum/hybrid.js";
 import {
   DOMAIN_NAMES,
+  Reader,
   arr,
   check,
   concat,
@@ -15,16 +17,35 @@ import {
   taggedHash,
   taggedXof,
   u8,
+  u16,
   unhex,
   utf8,
 } from "./bytes.ts";
+import { checkKeyGeneration } from "./dkg.ts";
+import {
+  type Migration,
+  buildDirect,
+  buildReshared,
+  checkDealings,
+  checkPhaseB,
+  decodeHeader,
+  migratedValues,
+  openAll,
+  recover,
+} from "./escrow.ts";
+import { acceptsPublicKey, decapsulates, decodeSealed, open, sealWithIkm, xwingPublicKey } from "./hpke.ts";
+import { VECK_BYTES, VECL_BYTES } from "./ring.ts";
 import { gaussianPairQ45, negLnU1Q60, sinCosU2Q60 } from "./fixed.ts";
 import {
   ADMISSIBLE_SHAPES,
   OWNER_CONTEXT,
   PK_LEN,
   SIG_LEN,
+  VERSION,
+  XWING_PK_LEN,
   type CertificateBody,
+  type CeremonyStatement,
+  type Envelope,
   type SignedCert,
   type Statement,
   activeSets,
@@ -34,6 +55,7 @@ import {
   decodeEnvelope,
   decodeStatement,
   escrowAttestation,
+  members as membersOf,
   mldsaVerify,
   partition,
   requireSig,
@@ -126,7 +148,64 @@ export function checkXwing(doc: Doc): number {
     check(equal(ml_kem768_x25519.decapsulate(enc.cipherText, kp.secretKey), unhex(x.ss)), `xwing[${i}] decapsulation`);
     n++;
   }
-  return n;
+  for (const [i, raw] of arr(doc.public_keys, "public_keys").entries()) {
+    const k = obj(raw, `public_keys[${i}]`);
+    const pk = unhex(k.pk);
+    check(equal(xwingPublicKey(unhex(k.fixture_seed)), pk) && acceptsPublicKey(pk), `public_keys[${i}]`);
+    n++;
+  }
+  for (const [i, raw] of arr(doc.sealed, "sealed").entries()) {
+    const s = obj(raw, `sealed[${i}]`);
+    const seed = unhex(s.fixture_seed);
+    const [info, aad, message] = [unhex(s.info), unhex(s.aad), unhex(s.message)];
+    const sealed = unhex(s.sealed);
+    check(equal(sealWithIkm(xwingPublicKey(seed), info, aad, message, unhex(s.ikm)), sealed), `sealed[${i}] bytes`);
+    check(equal(open(seed, info, aad, decodeSealed(sealed)), message), `sealed[${i}] opening`);
+    n++;
+  }
+  const refusedKeys = arr(doc.refused_public_keys, "refused_public_keys").map((raw) => obj(raw, "refused_public_keys"));
+  check(refusedKeys.map((k) => k.case).join(",") === REFUSED_KEYS.join(","), "refused key cases");
+  for (const [i, k] of refusedKeys.entries()) {
+    const pk = unhex(k.pk);
+    check(pk.length === XWING_PK_LEN && !acceptsPublicKey(pk), `refused_public_keys[${i}]`);
+    n++;
+  }
+  const refusedEnc = arr(doc.refused_encapsulations, "refused_encapsulations");
+  check(refusedEnc.length === 7, "refused encapsulation cases");
+  for (const [i, raw] of refusedEnc.entries()) {
+    const r = obj(raw, `refused_encapsulations[${i}]`);
+    check(r.case === "x25519-small-order", "refused encapsulation case");
+    const sealed = decodeSealed(unhex(r.sealed));
+    check(!decapsulates(unhex(r.fixture_seed), sealed), `refused_encapsulations[${i}]`);
+    n++;
+  }
+  checkDirectEnvelope(obj(doc.direct_envelope, "direct_envelope"));
+  return n + 1;
+}
+
+const REFUSED_KEYS = [
+  ...new Array<string>(7).fill("x25519-small-order"),
+  "mlkem-first-coefficient-q",
+  "mlkem-last-coefficient-4095",
+];
+
+/** The fixed-randomness direct envelope, rebuilt byte for byte and then opened. */
+function checkDirectEnvelope(d: Doc): void {
+  const cert = signedCert(d.certificate, "direct_envelope.certificate").body;
+  const id = unhex(d.identity);
+  const [sigma, dataKey] = [unhex(d.sigma), unhex(d.unwrapped_hex)];
+  const e = envelopeParts(d.envelope, "direct_envelope.envelope");
+  const built = buildDirect(cert, id, sigma, dataKey);
+  check(equal(built.header, e.header), "direct header");
+  check(equal(built.slots, e.slots), "direct slots");
+  check(equal(built.encoded, e.encoded), "direct envelope");
+  const header = decodeHeader(e.header, cert);
+  const opened = recover(cert, id, header, openAll(cert, id, header, e.slots, seeds(d.epoch_fixture_seeds)));
+  check(equal(opened.sigma, sigma) && equal(opened.dataKey, dataKey), "direct envelope opening");
+}
+
+function seeds(value: unknown): Uint8Array[] {
+  return arr(value, "fixture seeds").map((s) => unhex(s));
 }
 
 // ------------------------------------------------------------- primitives
@@ -230,7 +309,15 @@ export function checkCertCore(doc: Doc): number {
 
 // ------------------------------------------------------------- key ceremonies
 
-type CeremonyResult = { cert: SignedCert; messages: number; transcripts: Uint8Array[]; rounds: Statement[][] };
+type CeremonyResult = {
+  digest: Uint8Array;
+  statement: CeremonyStatement;
+  cert: SignedCert;
+  messages: number;
+  transcripts: Uint8Array[];
+  rounds: Statement[][];
+  envelopes: Envelope[][];
+};
 
 /** SPEC.md §6: authorization, every closure and member signature, transcript chain and certificate binding. */
 export function verifyCeremony(raw: unknown, o: Owner, previous: CertificateBody | null): CeremonyResult {
@@ -253,6 +340,7 @@ export function verifyCeremony(raw: unknown, o: Owner, previous: CertificateBody
   let transcript = digest;
   const transcripts = [transcript];
   const rounds: Statement[][] = [];
+  const envelopes: Envelope[][] = [];
   let messages = 0;
   for (const [i, rr] of arr(c.rounds, "rounds").entries()) {
     const r = obj(rr, "round");
@@ -262,6 +350,7 @@ export function verifyCeremony(raw: unknown, o: Owner, previous: CertificateBody
     const msgs = arr(r.messages, "messages").map((m) => statement(m, "message"));
     check(equal(closure.bytes, closureBody(digest, round, transcript, msgs)), `round ${round} closure body`);
     requireSig(o.vk, taggedHash(domain("ROUND-CLOSE"), closure.bytes), OWNER_CONTEXT, closure.signature, `round ${round} closure`);
+    const decoded: Envelope[] = [];
     for (const m of msgs) {
       const env = decodeEnvelope(m.bytes);
       check(equal(env.ceremony, digest) && env.round === round, "message binding");
@@ -275,8 +364,10 @@ export function verifyCeremony(raw: unknown, o: Owner, previous: CertificateBody
         m.signature,
         `round ${round} member ${env.member}`,
       );
+      decoded.push(env);
       messages++;
     }
+    envelopes.push(decoded);
     transcript = chainTranscript(transcript, closure);
     transcripts.push(transcript);
     rounds.push(msgs);
@@ -294,13 +385,20 @@ export function verifyCeremony(raw: unknown, o: Owner, previous: CertificateBody
   }
   if (previous === null) check(b.previous === null, "genesis certificate");
   else verifySuccessor(previous, cert);
-  return { cert, messages, transcripts, rounds };
+  return { digest, statement: st, cert, messages, transcripts, rounds, envelopes };
+}
+
+function checkCeremony(raw: unknown, o: Owner, previous: CertificateBody | null): CeremonyResult {
+  const r = verifyCeremony(raw, o, previous);
+  const fixtureSeeds = seeds(obj(raw, "ceremony").ceremony_fixture_seeds);
+  checkKeyGeneration(r.digest, r.statement, r.envelopes, fixtureSeeds, r.cert.body);
+  return r;
 }
 
 export function checkDkgGenesis(doc: Doc): number {
   version2(doc);
   contexts(doc);
-  return verifyCeremony(doc.ceremony, owner(doc), null).messages;
+  return checkCeremony(doc.ceremony, owner(doc), null).messages;
 }
 
 export function checkDkgRekey(doc: Doc): number {
@@ -309,7 +407,7 @@ export function checkDkgRekey(doc: Doc): number {
   const o = owner(doc);
   const prev = signedCert(doc.previous_certificate, "previous_certificate");
   verifyCertificate(prev, o.vk, o.did);
-  const r = verifyCeremony(doc.ceremony, o, prev.body);
+  const r = checkCeremony(doc.ceremony, o, prev.body);
   check(r.cert.previousQuorumSignature === null && r.cert.body.rekey === 1n, "re-key certificate");
   check(!equal(r.cert.body.qvk, prev.body.qvk), "re-key replaces the quorum key");
   return r.messages;
@@ -361,16 +459,13 @@ export function checkReshare(doc: Doc): number {
   verifyCertificate(next, o.vk, o.did);
   check(verifySuccessor(old.body, next) === "succession", "reshare lineage");
   check(old.body.t === 2 && old.body.n === 3 && next.body.t === 3 && next.body.n === 4, "reshare shapes");
-  check(unhex(doc.unwrapped_hex).length === 32, "data key length");
-  check(unhex(doc.identity).length > 0, "record identity");
   const before = envelopeParts(doc.old_envelope, "old_envelope");
   const after = envelopeParts(doc.new_envelope, "new_envelope");
-  const field = (h: Uint8Array) => ({ version: h[0], mode: h[1], cert: h.slice(2, 34) });
-  const hb = field(before.header);
-  const ha = field(after.header);
-  check(hb.version === 2 && hb.mode === 1 && equal(hb.cert, old.body.digest), "direct header");
-  check(ha.version === 2 && ha.mode === 2 && equal(ha.cert, next.body.digest), "reshared header");
-  check(equal(before.header.slice(34 + 16, 34 + 16 + 96), after.header.slice(34 + 16, 34 + 16 + 96)), "V, W and payload commitment carried forward");
+  const id = unhex(doc.identity);
+  const dataKey = unhex(doc.unwrapped_hex);
+  const oldHeader = decodeHeader(before.header, old.body);
+  const newHeader = decodeHeader(after.header, next.body);
+  check(oldHeader.mode === 1 && newHeader.mode === 2, "header modes");
   check(equal(before.encoded, concat(before.header, before.slots, u8(0))), "direct envelope layout");
   const sig = after.encoded.slice(after.encoded.length - SIG_LEN);
   check(equal(after.encoded, concat(after.header, after.slots, u8(1), sig)), "reshared envelope layout");
@@ -378,12 +473,89 @@ export function checkReshare(doc: Doc): number {
   check(!mldsaVerify(old.body.qvk, escrowAttestation(after.header, after.slots), domain("ESCROW-ATTEST"), sig), "attestation bound to the successor quorum");
   const online = num(doc.online, "online");
   check(activeSets(3, 4).includes(online), "online set");
-  check(arr(doc.commits, "commits").length === 3 && arr(doc.slot_messages, "slot_messages").length === 3, "one commit and slot message per online member");
-  check(arr(doc.dealings, "dealings").length === 3, "one dealing per old member");
-  return 2 + arr(doc.dealings, "dealings").length;
+  const list = (name: string) => arr(doc[name], name).map((m) => unhex(m));
+  const dealings = list("dealings");
+  check(dealings.length === old.body.n, "one dealing per old member");
+  const nextSeeds = seeds(doc.next_epoch_fixture_seeds);
+  const oldValues = openAll(old.body, id, oldHeader, before.slots, seeds(doc.old_epoch_fixture_seeds));
+  const migration: Migration = { old: old.body, next: next.body, id, oldHeader, oldValues, nextSeeds, online };
+  const direct = recover(old.body, id, oldHeader, oldValues);
+  check(equal(direct.dataKey, dataKey), "data key before migration");
+  check(equal(buildDirect(old.body, id, direct.sigma, dataKey).encoded, before.encoded), "direct envelope");
+  checkDealings(migration, dealings);
+  const built = buildReshared(migration);
+  check(equal(built.header, after.header), "reshared header");
+  check(equal(built.slots, after.slots), "reshared slots");
+  checkPhaseB(migration, after.header, list("commits"), list("slot_messages"));
+  const newValues = openAll(next.body, id, newHeader, after.slots, nextSeeds);
+  check(
+    migratedValues(migration).every((v, i) => equal(v.s, newValues[i]!.s) && equal(v.beta, newValues[i]!.beta)),
+    "migrated subset values",
+  );
+  check(equal(recover(next.body, id, newHeader, newValues).dataKey, dataKey), "data key after migration");
+  return 2 + dealings.length + 2 * membersOf(online).length;
 }
 
 // ------------------------------------------------------------- signing
+
+const MESSAGE_CAP = 4_194_304;
+
+type Session = {
+  active: number;
+  certDigest: Uint8Array;
+  qvk: Uint8Array;
+  message: Uint8Array;
+  context: Uint8Array;
+};
+
+/** SPEC.md §5: round payloads, commitment openings, `mu` and the signing view. */
+function checkSigningRounds(envs: Uint8Array[], s: Session): void {
+  const signers = membersOf(s.active);
+  const tr = shake256(s.qvk, { dkLen: 64 });
+  const mu = shake256(concat(tr, u8(0), u8(s.context.length), s.context, s.message), { dkLen: 64 });
+  const session = envs[0]!.slice(1, 33);
+  const payloads = envs.map((e, j) => {
+    const r = new Reader(e.slice(0, e.length - SIG_LEN));
+    check(r.u8() === VERSION && equal(r.take(32), session), "envelope session");
+    check(equal(r.take(32), s.certDigest), "envelope certificate");
+    check(r.u8() === Math.floor(j / signers.length) + 1, "envelope round");
+    check(r.u16() === signers[j % signers.length], "envelope sender order");
+    const p = new Reader(r.lp(MESSAGE_CAP));
+    r.finish();
+    check(p.u8() === VERSION && equal(p.take(32), session) && p.u8() === s.active, "payload header");
+    return p;
+  });
+  const round = (k: number) => payloads.slice(k * signers.length, (k + 1) * signers.length);
+  const commitments = round(0).map((p) => {
+    const c = p.take(32);
+    p.finish();
+    return c;
+  });
+  for (const [i, p] of round(1).entries()) {
+    check(equal(p.take(64), mu), "message representative");
+    const w = readBatch(p, VECK_BYTES);
+    const opened = concat(domain("SIGN-R1"), session, s.certDigest, tr, u16(signers[i]!), u8(s.active), w);
+    check(equal(shake256(opened, { dkLen: 32 }), commitments[i]!), "round 1 commitment opening");
+    p.finish();
+  }
+  const view = taggedHash(
+    domain("SIGN-VIEW"), session, s.certDigest, u8(s.active), mu,
+    ...commitments.flatMap((c, i) => [u16(signers[i]!), c]),
+  );
+  for (const p of round(2)) {
+    check(equal(p.take(32), view), "signing view");
+    readBatch(p, VECL_BYTES);
+    p.finish();
+  }
+}
+
+/** `u16 K || lp(K packed vectors)`. */
+function readBatch(p: Reader, unit: number): Uint8Array {
+  const k = p.u16();
+  const buffer = p.lp(MESSAGE_CAP);
+  check(k > 0 && buffer.length === k * unit, "batch length");
+  return buffer;
+}
 
 export function checkSigning(doc: Doc): number {
   version2(doc);
@@ -412,15 +584,14 @@ export function checkSigning(doc: Doc): number {
       const active = num(g.active, "active");
       const envs = arr(g.envelopes, "envelopes").map((e) => unhex(e));
       check(envs.length === 3 * t, "three rounds of envelopes");
-      for (const [j, e] of envs.entries()) {
+      for (const e of envs) {
+        const member = (e[66]! << 8) | e[67]!;
+        check(member >= 1 && member <= nn, "envelope sender");
         const body = e.slice(0, e.length - SIG_LEN);
-        const member = (body[66]! << 8) | body[67]!;
-        check(body[0] === 2 && equal(body.slice(33, 65), certDigest), "envelope binding");
-        check(body[65] === Math.floor(j / t) + 1, "envelope round");
-        check((active >> (member - 1)) & 1 ? true : false, "envelope sender is active");
         requireSig(members[member - 1]!, body, domain("SIGN-ENV"), e.slice(e.length - SIG_LEN), "sign envelope");
         n++;
       }
+      checkSigningRounds(envs, { active, certDigest, qvk, message: unhex(g.message), context: unhex(g.context) });
     }
   }
   return n;

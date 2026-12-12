@@ -18,8 +18,8 @@ use crate::dkg::relay::{
 };
 use crate::dst::{shake256_xof, tagged_hash, DOMAINS};
 use crate::error::Error;
-use crate::escrow::tests::{cohort, record_id};
-use crate::escrow::{wrap_key, DataKey, EscrowedCiphertext, ESCROW_ATTEST_CONTEXT};
+use crate::escrow::tests::{cohort, record_id, Cohort};
+use crate::escrow::{build_direct, wrap_key, DataKey, EscrowedCiphertext, ESCROW_ATTEST_CONTEXT};
 use crate::ids::{SignSessionId, Threshold, ADMISSIBLE_SHAPES};
 use crate::lattice::{gaussian_pair_q45, neg_ln_u1_q60, sincos_u2_q60};
 use crate::mldsa_thresh::tests::{assert_fips204_valid, deal, sign_with_retries, Dealt};
@@ -33,7 +33,10 @@ use crate::reshare::{
     reshare_escrow_finish, reshare_escrow_header, reshare_escrow_slots, RESHARE_COMMIT_CONTEXT,
     RESHARE_DEAL_CONTEXT, RESHARE_SLOTS_CONTEXT,
 };
-use crate::seal::xwing_pk_from_seed;
+use crate::seal::{
+    open, seal_with_ikm, xwing_pk_from_seed, SealedDealing, XWingPublicKey, LOW_ORDER_X25519,
+    XWING_ENC_LEN, XWING_PUBLIC_KEY_LEN,
+};
 use crate::subsets::{active_sets, partition, subsets_for};
 
 const OWNER_CONTEXT: &[u8] = b"owner";
@@ -136,6 +139,7 @@ fn ceremony_json(f: &Fixture, seed: u64) -> (Value, VerifiedCertificate) {
         "ceremony_digest": h(&f.ceremony.digest()),
         "rounds": rounds_json(&r.raw),
         "certificate": cert_json(&cert),
+        "ceremony_fixture_seeds": f.members.iter().map(|m| h(&m.ceremony_xwing_seed)).collect::<Vec<_>>(),
     });
     (doc, cert)
 }
@@ -254,6 +258,169 @@ fn primitives() -> Value {
 #[test]
 fn primitives_v2() {
     check_file("primitives-v2.json", &primitives());
+}
+
+// ------------------------------------------------------------- X-Wing and HPKE
+
+/// Epoch X-Wing seeds of every member, in index order.
+fn epoch_seeds(c: &Cohort) -> Vec<String> {
+    c.shares
+        .iter()
+        .map(|s| h(s.epoch_xwing_secret().seed()))
+        .collect()
+}
+
+fn envelope_json(c: &EscrowedCiphertext) -> Value {
+    json!({
+        "encoded": h(&c.encode()),
+        "header": h(&c.header_body().encode()),
+        "slots": h(&c.slots().encode()),
+    })
+}
+
+/// `(seed fill, info, aad, message)`.
+type SealedInput<'a> = (u8, &'a [u8], &'a [u8], &'a [u8]);
+
+fn sealed_cases() -> Vec<Value> {
+    let long: Vec<u8> = (0u8..=255).cycle().take(1500).collect();
+    let cases: [SealedInput<'_>; 4] = [
+        (0x01, b"", b"", b""),
+        (0x42, b"tc-info", b"", &[0x5a; 32]),
+        (0x42, b"", b"tc-aad", &[0xa5; 64]),
+        (0xfe, b"tc-info", b"tc-aad", &long),
+    ];
+    cases
+        .iter()
+        .zip(0x10u8..)
+        .map(|((fill, info, aad, message), k)| {
+            let seed = [*fill; 32];
+            let pk = xwing_pk_from_seed(&seed).unwrap();
+            let mut ikm = [0u8; 64];
+            shake256_xof(DOMAINS[0], &[b"vector-ikm", &[k]], &mut ikm);
+            let dealing = seal_with_ikm(&pk, info, aad, message, &ikm).unwrap();
+            assert_eq!(
+                seal_with_ikm(&pk, info, aad, message, &ikm).unwrap(),
+                dealing
+            );
+            assert_eq!(&*open(&seed, info, aad, &dealing).unwrap(), message);
+            json!({
+                "fixture_seed": h(&seed),
+                "info": h(info),
+                "aad": h(aad),
+                "message": h(message),
+                "ikm": h(&ikm),
+                "sealed": h(&dealing.encode()),
+            })
+        })
+        .collect()
+}
+
+fn refused_public_keys() -> Vec<Value> {
+    let pk = *xwing_pk_from_seed(&[0x42; 32]).unwrap().as_bytes();
+    let mut cases: Vec<(&str, [u8; XWING_PUBLIC_KEY_LEN])> = LOW_ORDER_X25519
+        .iter()
+        .map(|point| {
+            let mut bytes = pk;
+            bytes[XWING_PUBLIC_KEY_LEN - 32..].copy_from_slice(point);
+            ("x25519-small-order", bytes)
+        })
+        .collect();
+    // ML-KEM coefficients are 12-bit little-endian; q = 3329 = 0xd01.
+    let mut first = pk;
+    first[0] = 0x01;
+    first[1] = (first[1] & 0xf0) | 0x0d;
+    cases.push(("mlkem-first-coefficient-q", first));
+    let mut last = pk;
+    last[1150] = (last[1150] & 0x0f) | 0xf0;
+    last[1151] = 0xff;
+    cases.push(("mlkem-last-coefficient-4095", last));
+    cases
+        .into_iter()
+        .map(|(case, bytes)| {
+            assert_eq!(
+                XWingPublicKey::from_bytes(&bytes),
+                Err(Error::InvalidKemKey),
+                "{case}"
+            );
+            json!({"case": case, "pk": h(&bytes)})
+        })
+        .collect()
+}
+
+fn refused_encapsulations() -> Vec<Value> {
+    let seed = [0x42; 32];
+    let pk = xwing_pk_from_seed(&seed).unwrap();
+    let sealed = seal_with_ikm(&pk, b"tc-info", b"tc-aad", b"message", &[0x24; 64])
+        .unwrap()
+        .encode();
+    LOW_ORDER_X25519
+        .iter()
+        .map(|point| {
+            let mut bytes = sealed.clone();
+            // `02 || ML-KEM ciphertext || X25519 share || lp(ciphertext)`.
+            bytes[1 + XWING_ENC_LEN - 32..1 + XWING_ENC_LEN].copy_from_slice(point);
+            let dealing = SealedDealing::decode(&bytes).unwrap();
+            assert_eq!(
+                open(&seed, b"tc-info", b"tc-aad", &dealing),
+                Err(Error::InvalidSealedDealing)
+            );
+            json!({
+                "case": "x25519-small-order",
+                "fixture_seed": h(&seed),
+                "info": h(b"tc-info"),
+                "aad": h(b"tc-aad"),
+                "sealed": h(&bytes),
+            })
+        })
+        .collect()
+}
+
+fn direct_envelope() -> Value {
+    let c = cohort(2, 3, 0x9d);
+    let id = record_id(&c.cert, 0x9d);
+    let (sigma, key) = ([0x51; 32], DataKey::from_bytes([0x3c; 32]));
+    let ct = build_direct(&c.cert, &id, &sigma, &key).unwrap();
+    let mut rng = ChaCha20Rng::from_seed([0x9d; 32]);
+    for active in active_sets(c.cert.key_context().threshold()) {
+        assert_eq!(unwrap_with(&c, &id, &ct, active, &mut rng), key);
+    }
+    json!({
+        "certificate": cert_json(&c.cert),
+        "epoch_fixture_seeds": epoch_seeds(&c),
+        "identity": h(id.as_bytes()),
+        "sigma": h(&sigma),
+        "unwrapped_hex": h(key.as_bytes()),
+        "envelope": envelope_json(&ct),
+    })
+}
+
+/// The published X-Wing answers are carried over; every other section is
+/// generated.
+#[test]
+fn xwing_hpke() {
+    let published: Value =
+        serde_json::from_str(include_str!("../vectors/v2/xwing-hpke.json")).unwrap();
+    let keys: Vec<Value> = [0x00u8, 0x01, 0x42]
+        .iter()
+        .map(|s| {
+            let pk = xwing_pk_from_seed(&[*s; 32]).unwrap();
+            json!({"fixture_seed": h(&[*s; 32]), "pk": h(pk.as_bytes())})
+        })
+        .collect();
+    check_file(
+        "xwing-hpke.json",
+        &json!({
+            "version": 2,
+            "suite": "X-Wing KEM 0x647a, HKDF-SHA256 0x0001, ChaCha20-Poly1305 0x0003, RFC 9180 base mode",
+            "source": published["source"],
+            "xwing": published["xwing"],
+            "public_keys": keys,
+            "sealed": sealed_cases(),
+            "refused_public_keys": refused_public_keys(),
+            "refused_encapsulations": refused_encapsulations(),
+            "direct_envelope": direct_envelope(),
+        }),
+    );
 }
 
 // ------------------------------------------------------------- certificates
@@ -434,13 +601,6 @@ fn reshare_v2() {
     for active in active_sets(next.cert.key_context().threshold()) {
         assert_eq!(unwrap_with(&next, &id, &migrated, active, &mut rng), key);
     }
-    let envelope = |c: &EscrowedCiphertext| {
-        json!({
-            "encoded": h(&c.encode()),
-            "header": h(&c.header_body().encode()),
-            "slots": h(&c.slots().encode()),
-        })
-    };
     check_file(
         "reshare-v2.json",
         &json!({
@@ -452,12 +612,14 @@ fn reshare_v2() {
             "next_certificate": cert_json(&next.cert),
             "identity": h(id.as_bytes()),
             "unwrapped_hex": h(key.as_bytes()),
-            "old_envelope": envelope(&ct),
+            "old_epoch_fixture_seeds": epoch_seeds(&old),
+            "next_epoch_fixture_seeds": epoch_seeds(&next),
+            "old_envelope": envelope_json(&ct),
             "dealings": dealings.iter().map(|d| h(&d.encode())).collect::<Vec<_>>(),
             "online": online.get(),
             "commits": commits.iter().map(|m| h(&m.encode())).collect::<Vec<_>>(),
             "slot_messages": slot_msgs.iter().map(|m| h(&m.encode())).collect::<Vec<_>>(),
-            "new_envelope": envelope(&migrated),
+            "new_envelope": envelope_json(&migrated),
         }),
     );
 }
@@ -573,7 +735,7 @@ fn chain_v2() {
     let f0 = genesis_fixture(2, 3, 0xc0);
     let mut cur = generation(&f0, 0xc0, None);
     let mut gens = Vec::new();
-    let sign = |c: &crate::escrow::tests::Cohort, g: usize, rng: &mut ChaCha20Rng| {
+    let sign = |c: &Cohort, g: usize, rng: &mut ChaCha20Rng| {
         let sets = active_sets(c.cert.key_context().threshold());
         let msg = format!("chain-generation-{g}").into_bytes();
         let (sig, _) = sign_with_retries(&dealt(c), sets[g % sets.len()], &msg, b"tc-chain", rng);

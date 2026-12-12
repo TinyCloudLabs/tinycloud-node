@@ -1,4 +1,4 @@
-// Integer reference for the SPEC.md §4.3 fixed-point Gaussian sampler.
+// Integer reference for the SPEC.md §5 fixed-point Gaussian sampler.
 // All arithmetic is BigInt with explicit two's-complement wrapping.
 
 const i64 = (x: bigint) => BigInt.asIntN(64, x);
@@ -16,7 +16,7 @@ function roundQ60(x: number): bigint {
   return BigInt(Math.round(x * Q60));
 }
 
-/** `round(2^60 * 32 / (33 + 2j))` and `round(2^60 * ln((33 + 2j) / 32))`, per SPEC.md §4.3. */
+/** `round(2^60 * 32 / (33 + 2j))` and `round(2^60 * ln((33 + 2j) / 32))`, per SPEC.md §5. */
 export const INV_C_Q60: readonly bigint[] = [
   1_117_984_489_315_730_401n, 1_054_099_661_354_831_521n, 997_121_301_281_597_385n,
   945_986_875_574_848_801n, 899_841_174_327_295_201n, 857_988_096_451_607_052n,

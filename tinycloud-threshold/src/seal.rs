@@ -34,7 +34,7 @@ pub const AEAD_TAG_LEN: usize = 16;
 const DEALING_VERSION: u8 = 2;
 
 /// Canonical Curve25519 points of small order, top bit cleared.
-const LOW_ORDER_X25519: [[u8; 32]; 7] = [
+pub(crate) const LOW_ORDER_X25519: [[u8; 32]; 7] = [
     [0; 32],
     {
         let mut one = [0u8; 32];

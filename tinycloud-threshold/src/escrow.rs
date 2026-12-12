@@ -517,7 +517,7 @@ pub(crate) fn xor_into(acc: &mut [u8; 32], v: &[u8; 32]) {
 }
 
 /// Deterministic `Direct` envelope for `(sigma, key)` under `cert`.
-fn build_direct(
+pub(crate) fn build_direct(
     cert: &VerifiedCertificate,
     id: &KeyIdentity,
     sigma: &[u8; 32],

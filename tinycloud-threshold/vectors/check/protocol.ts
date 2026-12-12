@@ -1,4 +1,4 @@
-// Version-two structures from SPEC.md §5–§9, decoded independently of the crate.
+// Version-two structures from SPEC.md §2–§10, decoded independently of the crate.
 import { ml_dsa65 } from "@noble/post-quantum/ml-dsa.js";
 import {
   Reader,
@@ -49,6 +49,11 @@ export function requireSig(pk: Uint8Array, msg: Uint8Array, ctx: Uint8Array, sig
 
 // ------------------------------------------------------------- subsets
 
+/** The 1-based member indices of a mask, ascending. */
+export function members(mask: number): number[] {
+  return Array.from({ length: 8 }, (_, i) => i + 1).filter((i) => (mask >> (i - 1)) & 1);
+}
+
 export function popcount(x: number): number {
   let c = 0;
   for (let v = x; v; v &= v - 1) c++;
@@ -68,7 +73,7 @@ export function activeSets(t: number, n: number): number[] {
   return out;
 }
 
-/** SPEC.md §3.3 balanced assignment of subsets to active members, as `[mask, owner]` by mask. */
+/** SPEC.md §2 balanced assignment of subsets to active members, as `[mask, owner]` by mask. */
 export function partition(active: number, t: number, n: number): [number, number][] {
   check(popcount(active) === t && active < 1 << n, "active set shape");
   const order = subsetsFor(t, n).sort(
@@ -134,7 +139,8 @@ export function decodeStatement(bytes: Uint8Array): CeremonyStatement {
     const vk = r.take(PK_LEN);
     const xwingPk = r.take(XWING_PK_LEN);
     check(index === i, "recipient order");
-    check(!recipients.some((x) => x.node === node || equal(x.vk, vk)), "duplicate recipient");
+    const repeated = recipients.some((x) => x.node === node || equal(x.vk, vk) || equal(x.xwingPk, xwingPk));
+    check(!repeated, "duplicate recipient");
     recipients.push({ index, node, vk, xwingPk });
   }
   r.finish();
@@ -177,15 +183,15 @@ export function decodeCertificate(bytes: Uint8Array): CertificateBody {
   const n = r.u16();
   check(admissible(t, n), "inadmissible shape");
   check(r.u16() === n, "member count");
-  const members: CertMember[] = [];
+  const directory: CertMember[] = [];
   for (let i = 1; i <= n; i++) {
     const index = r.u16();
     const node = r.text(256);
     const vk = r.take(PK_LEN);
     const epochXwingPk = r.take(XWING_PK_LEN);
     check(index === i, "member order");
-    check(!members.some((m) => m.node === node || equal(m.vk, vk)), "duplicate member");
-    members.push({ index, node, vk, epochXwingPk });
+    check(!directory.some((m) => m.node === node || equal(m.vk, vk)), "duplicate member");
+    directory.push({ index, node, vk, epochXwingPk });
   }
   const qvk = r.take(PK_LEN);
   const family = subsetsFor(t, n);
@@ -202,7 +208,7 @@ export function decodeCertificate(bytes: Uint8Array): CertificateBody {
   check(flag === 0 || flag === 1, "option flag");
   const previousQvk = flag === 1 ? r.take(PK_LEN) : null;
   r.finish();
-  check(genesisT >= 1 && genesisT <= Math.max(n, 6), "genesis threshold");
+  check(genesisT >= 1 && genesisT <= 6, "genesis threshold");
   if (previous === null) {
     check(previousQvk === null && epoch === 0n && rekey === 0n && genesisT === t, "genesis lineage");
   } else {
@@ -210,7 +216,7 @@ export function decodeCertificate(bytes: Uint8Array): CertificateBody {
   }
   const digest = taggedHash(domain("NETWORK-CERT"), bytes);
   return {
-    bytes, network, owner, rekey, epoch, genesisT, t, n, members, qvk, subsetHashes,
+    bytes, network, owner, rekey, epoch, genesisT, t, n, members: directory, qvk, subsetHashes,
     transcript, previous, previousQvk, digest,
   };
 }
@@ -232,7 +238,7 @@ export function successionPreimage(previous: Uint8Array, next: Uint8Array): Uint
 }
 
 /**
- * SPEC.md §7.3: owner signature, then the predecessor quorum signature when
+ * SPEC.md §7: owner signature, then the predecessor quorum signature when
  * present. A body with a predecessor and no quorum signature is a re-key.
  */
 export function verifyCertificate(cert: SignedCert, ownerVk: Uint8Array, ownerDid: string): void {
@@ -253,7 +259,7 @@ export function verifyCertificate(cert: SignedCert, ownerVk: Uint8Array, ownerDi
   }
 }
 
-/** Successor rules of SPEC.md §7.4 against the pinned predecessor. */
+/** Successor rules of SPEC.md §7 against the pinned predecessor. */
 export function verifySuccessor(prev: CertificateBody, next: SignedCert): "succession" | "rekey" {
   const b = next.body;
   check(b.previous !== null && equal(b.previous, prev.digest), "predecessor digest");
@@ -272,10 +278,11 @@ export function verifySuccessor(prev: CertificateBody, next: SignedCert): "succe
 
 export type Statement = { bytes: Uint8Array; signature: Uint8Array };
 
+/** Covers the ordered message bytes; every signature is verified on its own. */
 export function messageListHash(messages: Statement[]): Uint8Array {
   return taggedHash(
     domain("TRANSCRIPT"),
-    concat(u16(messages.length), ...messages.flatMap((m) => [lp(m.bytes), lp(m.signature)])),
+    concat(u16(messages.length), ...messages.map((m) => lp(m.bytes))),
   );
 }
 
@@ -284,7 +291,7 @@ export function closureBody(ceremony: Uint8Array, round: number, previous: Uint8
 }
 
 export function chainTranscript(previous: Uint8Array, closure: Statement): Uint8Array {
-  return taggedHash(domain("TRANSCRIPT"), concat(previous, lp(closure.bytes), lp(closure.signature)));
+  return taggedHash(domain("TRANSCRIPT"), concat(previous, lp(closure.bytes)));
 }
 
 export type Envelope = { ceremony: Uint8Array; round: number; cohort: number; member: number; payload: Uint8Array };
@@ -302,7 +309,7 @@ export function decodeEnvelope(bytes: Uint8Array): Envelope {
   return { ceremony, round, cohort, member, payload };
 }
 
-/** Escrow header digest and quorum attestation preimage (SPEC.md §8.4). */
+/** Escrow header digest and quorum attestation preimage (SPEC.md §10). */
 export function escrowAttestation(header: Uint8Array, slots: Uint8Array): Uint8Array {
   return taggedHash(domain("ESCROW-ATTEST"), taggedHash(domain("ESCROW-HDR"), header), sha256(slots));
 }
