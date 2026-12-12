@@ -551,6 +551,10 @@ mod tests {
                 generation: sea_orm::ActiveValue::NotSet,
                 metadata: Set(Metadata(BTreeMap::new())),
                 size: sea_orm::ActiveValue::NotSet,
+                stamp_l: sea_orm::ActiveValue::NotSet,
+                stamp_c: sea_orm::ActiveValue::NotSet,
+                stamp_h: sea_orm::ActiveValue::NotSet,
+                origin_host: sea_orm::ActiveValue::NotSet,
             }
             .insert(db)
             .await?;

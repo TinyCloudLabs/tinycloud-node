@@ -122,6 +122,19 @@ impl HeaderEncode for TinyCloudRevocation {
     }
 }
 
+impl TinyCloudRevocation {
+    pub fn from_bytes(b: &[u8]) -> Result<Self, EncodingError> {
+        if let Ok(s) = std::str::from_utf8(b) {
+            if s.contains('.') {
+                if let Ok(ucan) = Ucan::decode(s) {
+                    return Ok(Self::Ucan(Box::new(ucan)));
+                }
+            }
+        }
+        Ok(Self::Cacao(Box::new(serde_ipld_dagcbor::from_slice(b)?)))
+    }
+}
+
 /// Optional parameters for creating an invocation.
 #[derive(Default)]
 pub struct InvocationOptions {

@@ -242,11 +242,19 @@ mod tests {
             generation: 0,
             metadata: Metadata(BTreeMap::from([("label".to_string(), label.to_string())])),
             size: None,
+            stamp_l: None,
+            stamp_c: None,
+            stamp_h: None,
+            origin_host: None,
         };
         let mut legacy = kv_write::ActiveModel::from(write.clone());
         // The column is omitted here; a fresh table defaults it to zero.
         legacy.generation = sea_orm::ActiveValue::NotSet;
         legacy.size = sea_orm::ActiveValue::NotSet;
+        legacy.stamp_l = sea_orm::ActiveValue::NotSet;
+        legacy.stamp_c = sea_orm::ActiveValue::NotSet;
+        legacy.stamp_h = sea_orm::ActiveValue::NotSet;
+        legacy.origin_host = sea_orm::ActiveValue::NotSet;
         legacy.insert(db).await.unwrap();
         write
     }
