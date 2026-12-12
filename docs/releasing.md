@@ -562,27 +562,33 @@ authorization or missing/unknown authority fails before any compose,
 CVM or whitelist mutation.
 
 `authority=billing` is current (TC-1162/TC-1164): billing is the quota
-authority for both of Sam's spaces, and the reviewed limits are floors,
-applications `5368709120` and secrets `1073741824` (internal D1
-`quota_overrides`). Billing mode is read-only after the last restart and
+authority for both of Sam's spaces, verifying the reviewed account-wide
+budget floor (`account_floor_bytes=5368709120`, 5 GiB) and minimum
+per-space write headroom (`headroom_bytes=268435456`, 256 MiB) in
+`ops/quota-overrides.json` (`overrides` keeps `applications=5368709120`
+and `secrets=1073741824` as the canonical targets and `node-override`
+fallback limits). Billing mode is read-only after the last restart and
 required health: both exact spaces must exist once with positive usage in
 authenticated `/admin/usage`, which lists every space on the node
 unpaginated (~107 bytes a space); the script reads up to 16 MiB of it and
 fails closed above that, while other quota bodies stay capped at 64 KiB.
-It never PUTs/DELETEs a node override. Each
-active absolute per-space `storage_limit_bytes` must cover its floor, and
-node GET must show `override_bytes=null`. Missing, inactive or insufficient
-comps fail `billing authority does not cover both reviewed quota floors`; a
-non-null override fails `stale legacy override`. A cold node cache is not a
-failure: billing is authoritative and the node fetches on the next write
+It never PUTs/DELETEs a node override. Billing grants one shared
+account-wide budget and computes each space's `storage_limit_bytes` as
+`account_limit_bytes - other_spaces_usage`; for each target space, the
+script requires `active=true`, `account_limit_bytes >= account_floor_bytes`,
+`storage_limit_bytes >= usage_bytes + headroom_bytes`, and node GET
+`override_bytes=null`. Missing, inactive or insufficient comps fail
+`billing authority does not cover reviewed account pool and space headroom (failed: …)`;
+a non-null override fails `stale legacy override`. A cold node cache is not
+a failure: billing is authoritative and the node fetches on the next write
 (≤60 s TTL). Do not compare incremental account `comp_bytes` with absolute
-space limits.
+account or space limits.
 
 Ordering rule: the flip to `billing` is merged only after both spaces are
 billing comps with their node overrides cleared, and before any further
 `deploy_phala` dispatch. Merged before that migration, the next dispatch
 restarts the node (wiping its in-memory overrides) and billing-mode
-reconcile then fails without restoring them (no comp covers the floors).
+reconcile then fails without restoring them (no comp covers the reviewed account pool and space headroom).
 Left unmerged after the migration, the next dispatch refuses in
 node-override mode with `authority mismatch: flip to billing`.
 Reverting to `authority=node-override` requires a

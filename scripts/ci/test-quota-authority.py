@@ -20,6 +20,14 @@ exec(compile(SCRIPT.read_text(), str(SCRIPT), "exec"), NS)
 
 OWNER = "tinycloud:pkh:eip155:1:0xd559CCd9EB87c530A9a349262669386dE93cf412"
 LIMITS = {OWNER + ":applications": 5368709120, OWNER + ":secrets": 1073741824}
+APPLICATIONS, SECRETS = OWNER + ":applications", OWNER + ":secrets"
+ACCOUNT_FLOOR_BYTES = 5368709120
+HEADROOM_BYTES = 268435456
+BILLING_POLICY = {"account_floor_bytes": ACCOUNT_FLOOR_BYTES, "headroom_bytes": HEADROOM_BYTES,
+                  "_comment": "Reviewed synthetic billing policy"}
+MIB = 1024 * 1024
+GIB = 1024 * MIB
+SYNTHETIC_ACCOUNT_LIMIT = 6 * GIB
 CANARIES = []
 USAGE_CAP = 16 * 1024 * 1024
 
@@ -92,11 +100,12 @@ class AuthorityTests(unittest.TestCase):
             patcher.start()
             self.addCleanup(patcher.stop)
 
-    def configure(self, authority):
-        self.config.write_text(json.dumps({"authority": authority, "overrides": {
+    def configure(self, authority, billing=BILLING_POLICY):
+        document = {"authority": authority, "billing": dict(billing), "overrides": {
             space: {"limit_bytes": limit, "_comment": "Reviewed synthetic target"}
             for space, limit in LIMITS.items()
-        }}))
+        }}
+        self.config.write_text(json.dumps(document))
 
     def connection(self, host, timeout, **kwargs):
         test = self
@@ -157,7 +166,7 @@ class AuthorityTests(unittest.TestCase):
             with contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
                 code = NS["main"](list(args))
         logs = output.getvalue() + (self.summary.read_text() if self.summary.exists() else "")
-        self.assertFalse(any(value in logs for value in [*CANARIES, *LIMITS]),
+        self.assertFalse(any(value in logs for value in [*CANARIES, *LIMITS, OWNER]),
                          "Secret, raw response or full space identity leaked")
         return code, logs
 
@@ -165,12 +174,26 @@ class AuthorityTests(unittest.TestCase):
         return [call for call in self.calls if call[1] in ("PUT", "DELETE")]
 
     def billing_active(self):
-        for space, limit in LIMITS.items():
+        # One shared account pool (floor + 100 MiB); each space's effective limit is the pool minus
+        # its siblings' usage, well above its own usage + headroom. Incremental comp_bytes is
+        # intentionally tiny: only account_limit_bytes and storage_limit_bytes are authoritative.
+        account_limit = ACCOUNT_FLOOR_BYTES + 104857600
+        usage = {row["space_id"]: row["usage_bytes"] for row in self.usage}
+        for space in LIMITS:
+            siblings = sum(value for other, value in usage.items() if other != space and type(value) is int)
             self.billing_status[space] = 200
-            # Incremental comp intentionally below the absolute per-space floor.
             self.billing_body[space] = {"active": True, "comp_bytes": 1,
-                                        "account_limit_bytes": limit + 100,
-                                        "storage_limit_bytes": limit + 100}
+                                        "account_limit_bytes": account_limit,
+                                        "storage_limit_bytes": account_limit - siblings}
+
+    def shared_pool(self, account_limit, spaces):
+        """Billing-mode scenario: {space: (usage_bytes, storage_limit_bytes)} under one account pool."""
+        self.configure("billing")
+        self.usage = [{"space_id": space, "usage_bytes": usage} for space, (usage, _) in spaces.items()]
+        for space, (_, limit) in spaces.items():
+            self.billing_status[space] = 200
+            self.billing_body[space] = {"active": True, "comp_bytes": ACCOUNT_FLOOR_BYTES,
+                                        "account_limit_bytes": account_limit, "storage_limit_bytes": limit}
 
     def test_legacy_404_checks_both_authorities_before_any_put(self):
         code, logs = self.run_main()
@@ -236,19 +259,24 @@ class AuthorityTests(unittest.TestCase):
 
     def test_billing_absent_inactive_or_insufficient_fails_without_mutation(self):
         self.configure("billing")
-        for variant in ("404", "inactive", "insufficient", "unknown-limit"):
+        for variant in ("404", "inactive", "account-below-floor", "insufficient-headroom", "unknown-limit"):
             with self.subTest(case=variant):
+                self.calls.clear()
                 self.billing_active()
                 first = next(iter(LIMITS))
                 if variant == "404":
                     self.billing_status[first] = 404
                 elif variant == "inactive":
                     self.billing_body[first]["active"] = False
-                elif variant == "insufficient":
-                    self.billing_body[first]["storage_limit_bytes"] = LIMITS[first] - 1
+                elif variant == "account-below-floor":
+                    self.billing_body[first]["account_limit_bytes"] = ACCOUNT_FLOOR_BYTES - 1
+                elif variant == "insufficient-headroom":
+                    self.billing_body[first]["storage_limit_bytes"] = 10 + HEADROOM_BYTES - 1
                 else:
                     self.billing_body[first]["storage_limit_bytes"] = None
-                self.assertEqual(self.run_main()[0], 1)
+                code, logs = self.run_main()
+                self.assertEqual(code, 1)
+                self.assertIn("(failed: applications)", logs)
                 self.assertEqual(self.puts(), [])
 
     def test_failure_names_the_space_and_prints_only_non_secret_billing_fields(self):
@@ -263,13 +291,16 @@ class AuthorityTests(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertEqual(self.puts(), [])
         self.assertIn("(failed: applications)", logs)
-        self.assertIn("quota applications: floor=5368709120 usage_bytes=10; billing active, NO storage_limit_bytes;", logs)
+        self.assertIn("quota applications: account_floor=5368709120 usage_bytes=10 headroom_bytes=268435456; "
+                      "billing active, NO storage_limit_bytes;", logs)
         self.assertIn("expires_at=2026-12-04T00:00:00Z", logs)
         self.assertIn("plan=comp-pro", logs)
         self.assertIn("storage_limit_bytes=null", logs)
         self.assertIn("other_fields=api_token,contact", logs)
         self.assertNotIn("person@example.invalid", logs)
-        self.assertIn("quota secrets: floor=1073741824 usage_bytes=10; billing limit covers floor;", logs)
+        self.assertIn("quota secrets: account_floor=5368709120 usage_bytes=10 headroom_bytes=268435456; "
+                      "billing account pool and space headroom verified;", logs)
+        self.assertIn("billing authority does not cover reviewed account pool and space headroom (failed: applications)", logs)
         # The node's own view is read on failure too (GET only), so impact is visible.
         self.assertIn("quota applications: node override_bytes=null effective_limit_bytes=123", logs)
         self.assertIn("quota secrets: node override_bytes=null effective_limit_bytes=123", logs)
@@ -453,31 +484,192 @@ class AuthorityTests(unittest.TestCase):
         self.assertEqual(self.calls, [])
 
     def test_checked_in_full_target_and_value_contract(self):
-        authority, overrides = NS["load_configuration"](ROOT / "ops/quota-overrides.json")
+        authority, overrides, billing_policy = NS["load_configuration"](ROOT / "ops/quota-overrides.json")
         self.assertIn(authority, ("node-override", "billing"))
         self.assertTrue(overrides == LIMITS, "Canonical Sam targets/values changed")
+        self.assertEqual(billing_policy, {"account_floor_bytes": ACCOUNT_FLOOR_BYTES, "headroom_bytes": HEADROOM_BYTES})
+        self.assertEqual((NS["ACCOUNT_FLOOR_BYTES"], NS["HEADROOM_BYTES"]), (ACCOUNT_FLOOR_BYTES, HEADROOM_BYTES))
 
-    def test_shipped_billing_config_reconciles_against_exact_floors(self):
+    def test_shipped_billing_config_reconciles_against_account_floor_and_headroom(self):
         shipped = ROOT / "ops/quota-overrides.json"
         document = json.loads(shipped.read_text())
         self.assertEqual(document["authority"], "billing")
+        self.assertEqual(document["billing"]["account_floor_bytes"], ACCOUNT_FLOOR_BYTES)
+        self.assertEqual(document["billing"]["headroom_bytes"], HEADROOM_BYTES)
         self.billing_active()
-        for space, limit in LIMITS.items():
-            self.billing_body[space]["storage_limit_bytes"] = limit
+        for space in LIMITS:
+            self.billing_body[space]["account_limit_bytes"] = ACCOUNT_FLOOR_BYTES
+            self.billing_body[space]["storage_limit_bytes"] = 10 + HEADROOM_BYTES
+        secrets_space = OWNER + ":secrets"
         with patch.dict(NS, {"CONFIG_PATH": shipped}):
             code, logs = self.run_main()
             self.assertEqual(code, 0)
             self.assertIn("billing-authoritative", logs)
             self.assertEqual(self.puts(), [])
-            secrets_space = OWNER + ":secrets"
-            self.billing_body[secrets_space]["storage_limit_bytes"] = 1073741823
+            self.billing_body[secrets_space]["storage_limit_bytes"] = 10 + HEADROOM_BYTES - 1
             code, logs = self.run_main()
             self.assertEqual(code, 1)
-            self.assertIn("billing authority does not cover both reviewed quota floors", logs)
+            self.assertIn("billing authority does not cover reviewed account pool and space headroom (failed: secrets)", logs)
             self.assertEqual(self.puts(), [])
-        self.billing_body[secrets_space]["storage_limit_bytes"] = 1073741824
+            self.billing_body[secrets_space]["storage_limit_bytes"] = 10 + HEADROOM_BYTES
+            self.billing_body[secrets_space]["account_limit_bytes"] = ACCOUNT_FLOOR_BYTES - 1
+            code, logs = self.run_main()
+            self.assertEqual(code, 1)
+            self.assertIn("quota secrets: account_floor=5368709120 usage_bytes=10 headroom_bytes=268435456; "
+                          "billing account_limit_bytes BELOW account_floor;", logs)
+            self.assertEqual(self.puts(), [])
+        self.billing_body[secrets_space]["account_limit_bytes"] = ACCOUNT_FLOOR_BYTES
         document["authority"] = "node-override"
         self.config.write_text(json.dumps(document))
+        code, logs = self.run_main()
+        self.assertEqual(code, 1)
+        self.assertIn("authority mismatch: flip to billing", logs)
+        self.assertEqual(self.puts(), [])
+
+    def test_shared_account_pool_passes_read_only(self):
+        # Synthetic shared pool: 6 GiB account pool with 2 GiB used by other spaces, so
+        # applications has a 4 GiB - 16 MiB effective limit (below 5 GiB, well above usage + headroom).
+        apps_usage, secrets_usage = 1 * GIB, 16 * MIB
+        apps_limit, secrets_limit = 4 * GIB - 16 * MIB, 3 * GIB
+        self.shared_pool(SYNTHETIC_ACCOUNT_LIMIT, {APPLICATIONS: (apps_usage, apps_limit),
+                                                   SECRETS: (secrets_usage, secrets_limit)})
+        code, logs = self.run_main()
+        self.assertEqual(code, 0)
+        self.assertEqual(self.puts(), [])
+        self.assertTrue(all(call[1] == "GET" for call in self.calls))
+        self.assertIn("billing-authoritative; the node fetches on the next write (≤60 s TTL)", logs)
+        self.assertIn(f"quota applications: account_floor=5368709120 usage_bytes={apps_usage} headroom_bytes=268435456; "
+                      "billing account pool and space headroom verified;", logs)
+        self.assertIn(f"quota secrets: account_floor=5368709120 usage_bytes={secrets_usage} headroom_bytes=268435456; "
+                      "billing account pool and space headroom verified;", logs)
+        self.assertIn(f"account_limit_bytes={SYNTHETIC_ACCOUNT_LIMIT}", logs)
+        self.assertIn(f"storage_limit_bytes={apps_limit}", logs)
+
+    def test_shared_account_pool_below_legacy_per_space_limits_passes(self):
+        # Synthetic shared pool under heavier sibling usage: both target limits sit below their
+        # node-override fallback values (5 GiB / 1 GiB) while still clearing usage + headroom.
+        apps_usage, secrets_usage = 2 * GIB, 16 * MIB
+        apps_limit, secrets_limit = 2 * GIB + 496 * MIB, 512 * MIB
+        self.assertLess(apps_limit, LIMITS[APPLICATIONS])
+        self.assertLess(secrets_limit, LIMITS[SECRETS])
+        self.shared_pool(SYNTHETIC_ACCOUNT_LIMIT, {APPLICATIONS: (apps_usage, apps_limit),
+                                                   SECRETS: (secrets_usage, secrets_limit)})
+        code, logs = self.run_main()
+        self.assertEqual(code, 0)
+        self.assertEqual(self.puts(), [])
+        self.assertIn(f"storage_limit_bytes={secrets_limit}", logs)
+
+    def test_account_floor_and_headroom_boundaries_are_exact(self):
+        usage = {APPLICATIONS: 1 * GIB, SECRETS: 16 * MIB}
+        exact = {space: (value, value + HEADROOM_BYTES) for space, value in usage.items()}
+        for name, account_limit, short, expected in (
+                ("exact", ACCOUNT_FLOOR_BYTES, None, 0),
+                ("account-floor-minus-one", ACCOUNT_FLOOR_BYTES - 1, None, 1),
+                ("applications-headroom-minus-one", ACCOUNT_FLOOR_BYTES, APPLICATIONS, 1),
+                ("secrets-headroom-minus-one", ACCOUNT_FLOOR_BYTES, SECRETS, 1)):
+            with self.subTest(case=name):
+                self.calls.clear()
+                spaces = dict(exact)
+                if short is not None:
+                    spaces[short] = (usage[short], usage[short] + HEADROOM_BYTES - 1)
+                self.shared_pool(account_limit, spaces)
+                code, logs = self.run_main()
+                self.assertEqual(code, expected)
+                self.assertEqual(self.puts(), [])
+                if name == "account-floor-minus-one":
+                    self.assertIn("(failed: applications, secrets)", logs)
+                    self.assertIn("billing account_limit_bytes BELOW account_floor", logs)
+                elif short is not None:
+                    self.assertIn(f"(failed: {short.rsplit(':', 1)[1]})", logs)
+                    self.assertIn("billing storage_limit_bytes BELOW usage+headroom", logs)
+
+    def test_invalid_billing_policy_fails_validate_only_without_requests(self):
+        variants = {
+            "missing": None,
+            "not-object": [ACCOUNT_FLOOR_BYTES, HEADROOM_BYTES],
+            "wrong-account-floor": dict(BILLING_POLICY, account_floor_bytes=ACCOUNT_FLOOR_BYTES - 1),
+            "wrong-headroom": dict(BILLING_POLICY, headroom_bytes=HEADROOM_BYTES + 1),
+            "string-account-floor": dict(BILLING_POLICY, account_floor_bytes=str(ACCOUNT_FLOOR_BYTES)),
+            "float-headroom": dict(BILLING_POLICY, headroom_bytes=float(HEADROOM_BYTES)),
+            "bool-account-floor": dict(BILLING_POLICY, account_floor_bytes=True),
+            "bool-headroom": dict(BILLING_POLICY, headroom_bytes=True),
+            "empty-comment": dict(BILLING_POLICY, _comment=""),
+            "missing-comment": {key: value for key, value in BILLING_POLICY.items() if key != "_comment"},
+            "extra-field": dict(BILLING_POLICY, storage_floor_bytes=ACCOUNT_FLOOR_BYTES),
+        }
+        for authority in ("billing", "node-override"):
+            for name, billing in variants.items():
+                with self.subTest(authority=authority, case=name):
+                    self.calls.clear()
+                    self.configure(authority)
+                    document = json.loads(self.config.read_text())
+                    if billing is None:
+                        del document["billing"]
+                    else:
+                        document["billing"] = billing
+                    self.config.write_text(json.dumps(document))
+                    for args in (["--validate-only"], ["--preflight"], []):
+                        code, logs = self.run_main(args)
+                        self.assertEqual(code, 1)
+                        self.assertIn("reviewed quota configuration is invalid", logs)
+                    self.assertEqual(self.calls, [])
+        self.configure("billing")
+        self.assertEqual(self.run_main(["--validate-only"])[0], 0)
+
+    def test_billing_mode_failures_never_mutate(self):
+        pool = {APPLICATIONS: (1 * GIB, 4 * GIB - 16 * MIB), SECRETS: (16 * MIB, 3 * GIB)}
+        for name, change, message in (
+                ("404", {"status": 404}, "billing unavailable (404)"),
+                ("inactive", {"active": False}, "billing INACTIVE"),
+                ("null-storage-limit", {"storage_limit_bytes": None}, "billing active, NO storage_limit_bytes"),
+                ("bool-account-limit", {"account_limit_bytes": True}, "billing storage-comp returned an unexpected body"),
+                ("string-account-limit", {"account_limit_bytes": str(SYNTHETIC_ACCOUNT_LIMIT)}, "billing storage-comp returned an unexpected body"),
+                ("float-account-limit", {"account_limit_bytes": float(SYNTHETIC_ACCOUNT_LIMIT)}, "billing storage-comp returned an unexpected body"),
+                ("null-account-limit", {"account_limit_bytes": None}, "billing storage-comp returned an unexpected body"),
+                ("negative-account-limit", {"account_limit_bytes": -1}, "billing storage-comp returned an unexpected body"),
+                ("missing-account-limit", {"account_limit_bytes": KeyError}, "billing storage-comp returned an unexpected body"),
+                ("bool-storage-limit", {"storage_limit_bytes": False}, "billing storage-comp returned an unexpected body"),
+                ("string-storage-limit", {"storage_limit_bytes": str(4 * GIB)}, "billing storage-comp returned an unexpected body"),
+                ("float-storage-limit", {"storage_limit_bytes": float(4 * GIB)}, "billing storage-comp returned an unexpected body"),
+                ("missing-storage-limit", {"storage_limit_bytes": KeyError}, "billing storage-comp returned an unexpected body")):
+            with self.subTest(case=name):
+                self.calls.clear()
+                self.shared_pool(SYNTHETIC_ACCOUNT_LIMIT, pool)
+                if "status" in change:
+                    self.billing_status[APPLICATIONS] = change["status"]
+                for key, value in change.items():
+                    if key == "status":
+                        continue
+                    if value is KeyError:
+                        del self.billing_body[APPLICATIONS][key]
+                    else:
+                        self.billing_body[APPLICATIONS][key] = value
+                code, logs = self.run_main()
+                self.assertEqual(code, 1)
+                self.assertIn(message, logs)
+                self.assertEqual(self.puts(), [])
+                self.assertTrue(all(call[1] == "GET" for call in self.calls))
+        for space in (APPLICATIONS, SECRETS):
+            with self.subTest(case="stale-override", space=space.rsplit(":", 1)[1]):
+                self.calls.clear(); self.values.clear()
+                self.shared_pool(SYNTHETIC_ACCOUNT_LIMIT, pool)
+                self.values[space] = LIMITS[space]
+                code, logs = self.run_main()
+                self.assertEqual(code, 1)
+                self.assertIn("stale legacy override", logs)
+                self.assertEqual(self.puts(), [])
+
+    def test_node_override_mode_keeps_exact_limits_and_rejects_active_billing(self):
+        self.configure("node-override")
+        code, logs = self.run_main()
+        self.assertEqual(code, 0)
+        self.assertIn("Quota overrides verified: applications=5368709120; secrets=1073741824.", logs)
+        self.assertEqual(self.values, LIMITS)
+        self.assertEqual([call[1] for call in self.calls], ["GET"] * 3 + ["PUT", "GET", "PUT", "GET"])
+        self.calls.clear(); self.values.clear()
+        self.shared_pool(SYNTHETIC_ACCOUNT_LIMIT, {APPLICATIONS: (1 * GIB, 4 * GIB - 16 * MIB),
+                                                   SECRETS: (16 * MIB, 3 * GIB)})
+        self.configure("node-override")
         code, logs = self.run_main()
         self.assertEqual(code, 1)
         self.assertIn("authority mismatch: flip to billing", logs)
