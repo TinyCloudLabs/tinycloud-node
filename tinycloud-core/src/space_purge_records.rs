@@ -775,7 +775,7 @@ async fn write_tombstones(
 /// Shared by the `revocation` rows and the Policy/v3 revocation stores
 /// (`policy::remove`'s caller). Must run while the delegation and alias rows
 /// still exist.
-pub(super) async fn insert_tombstones(
+pub(crate) async fn insert_tombstones(
     tx: &DatabaseTransaction,
     revoked: Vec<(Hash, Option<OffsetDateTime>)>,
 ) -> Result<(), DbErr> {

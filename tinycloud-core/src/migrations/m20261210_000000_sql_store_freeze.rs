@@ -648,7 +648,10 @@ mod tests {
             return;
         };
         let db = &fixture.conn;
-        let base_count = (Migrator::migrations().len() - 3) as u32;
+        let base_count = Migrator::migrations()
+            .iter()
+            .position(|m| m.name() == "m20261210_000000_sql_store_freeze")
+            .expect("m20261210 registered") as u32;
         Migrator::up(db, Some(base_count)).await.unwrap();
         let mgr = SchemaManager::new(db);
         // Simulate prod where artifact_chunk_wal (`m20261113_020000`) already ran BEFORE `m20261210`.
