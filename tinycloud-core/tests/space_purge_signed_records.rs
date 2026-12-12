@@ -1440,6 +1440,10 @@ async fn postgres_parent_edge_prune_retains_cross_space_current_kv_proof_closure
         generation: Set(0),
         metadata: Set(tinycloud_core::types::Metadata(BTreeMap::new())),
         deleted: Set(false),
+        stamp_l: Set(None),
+        stamp_c: Set(None),
+        stamp_h: Set(None),
+        origin_host: Set(None),
     }
     .insert(&f.db)
     .await

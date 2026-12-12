@@ -17477,6 +17477,10 @@ mod test {
             generation: Set(0),
             metadata: Set(Metadata(std::collections::BTreeMap::new())),
             size: Set(None),
+            stamp_l: Set(None),
+            stamp_c: Set(None),
+            stamp_h: Set(None),
+            origin_host: Set(None),
         }
         .insert(conn)
         .await
@@ -17494,6 +17498,10 @@ mod test {
             generation: Set(0),
             metadata: Set(Metadata(std::collections::BTreeMap::new())),
             size: Set(None),
+            stamp_l: Set(None),
+            stamp_c: Set(None),
+            stamp_h: Set(None),
+            origin_host: Set(None),
         }
         .insert(conn)
         .await
@@ -17521,6 +17529,10 @@ mod test {
             metadata: Set(Metadata(std::collections::BTreeMap::new())),
             size: Set(None),
             deleted: Set(false),
+            stamp_l: Set(None),
+            stamp_c: Set(None),
+            stamp_h: Set(None),
+            origin_host: Set(None),
         }
         .insert(conn)
         .await
