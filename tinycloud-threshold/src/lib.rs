@@ -23,10 +23,13 @@ pub mod activation;
 pub mod ceremony;
 pub mod cert;
 pub mod context;
+pub mod derive;
 pub mod dkg;
 pub mod dst;
 pub(crate) mod encoding;
 pub mod error;
+pub mod escrow;
+pub mod fault;
 pub mod identity;
 pub mod ids;
 pub(crate) mod lattice;
@@ -45,7 +48,11 @@ pub use cert::{
     succession_preimage, verify_certificate, verify_successor, CandidateShare, CertMember,
     CertificateBody, KeyShare, PublicMaterial, SignedCertificate, VerifiedCertificate,
 };
-pub use context::KeyContext;
+pub use context::{AuthorizedDerivation, KeyContext};
+pub use derive::{
+    combine, issue_share, verify_share, SealedSubsetShare, TransportKeys, UnwrapRequest,
+    UNWRAP_SHARE_CONTEXT,
+};
 pub use dkg::{
     dkg_start, dkg_verify_abort_blame, dkg_verify_transcript, DkgAbortedTranscript, DkgBlame,
     DkgMember, DkgOutput, DkgRound1Msg, DkgRound2Msg, DkgRound3Msg, DkgRound4Msg, DkgRound5Msg,
@@ -55,6 +62,11 @@ pub use encoding::{
     CEREMONY_MESSAGE_CAP, ESCROW_CAP, MESSAGE_CAP, SIGN_MESSAGE_CAP, TRANSCRIPT_CAP,
 };
 pub use error::{CertError, CombineError, Error, ShareError, SignatureError};
+pub use escrow::{
+    attestation_preimage, wrap_key, DataKey, EscrowHeaderBody, EscrowMode, EscrowSlots,
+    EscrowedCiphertext, DATA_KEY_LEN, ESCROW_ATTEST_CONTEXT,
+};
+pub use fault::{verify_fault_proof, FaultProof, FaultVerdict, NotAFaultReason};
 pub use identity::KeyIdentity;
 pub use ids::{
     CeremonyId, CertDigest, Did, Epoch, KeyPath, KeyVersion, MemberIndex, NetworkUrn, RekeyCounter,
