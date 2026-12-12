@@ -1179,6 +1179,16 @@ impl LocalFiles {
             .retain(|key, _| key.0 != space);
     }
 
+    /// Forget everything known about one database: its working copy was
+    /// replaced wholesale (a recovery), so no hash, WAL mark, published
+    /// position or pending commit of the old file applies to the new one.
+    pub fn forget(&self, key: &DbKey) {
+        self.entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(key);
+    }
+
     /// Whether anything is remembered about the databases of `space`.
     #[cfg(test)]
     pub fn knows_space(&self, space: &str) -> bool {

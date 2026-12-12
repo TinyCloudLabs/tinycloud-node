@@ -291,6 +291,16 @@ struct HydrationFlight {
 
 type HydrationRegistry = Arc<std::sync::Mutex<HashMap<(String, String), HydrationFlight>>>;
 
+/// In-flight store-master hydrations, each with a receiver that turns `true`
+/// once it has finished (see `store_master::StoreHydrationGuard`).
+type StoreHydrationRegistry =
+    Arc<std::sync::Mutex<HashMap<(String, String), tokio::sync::watch::Receiver<bool>>>>;
+
+/// Test-only pause point: `(reached, resume)`.
+#[cfg(test)]
+type RecoveryPause =
+    Arc<std::sync::Mutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>>;
+
 /// Hydrations one [`SqlService::handle`] call may run before it gives up.
 const MAX_HYDRATIONS: usize = 2;
 
@@ -436,7 +446,9 @@ pub struct SqlService {
     /// Active store-master frontier hydrations (`TC-1491 P4.3`), enforcing
     /// single-flight coordination per `(space, db)` and returning
     /// `SqlError::Busy(SqlBusyStage::Hydration)` to concurrent requests.
-    store_hydrations: Arc<std::sync::Mutex<std::collections::HashSet<(String, String)>>>,
+    /// Each entry's receiver turns `true` when that hydration has finished,
+    /// so a space purge or a restore inventory can wait for it.
+    store_hydrations: StoreHydrationRegistry,
     store_hydration_config: crate::sql::store::hydrate::HydrationConfig,
     store_hydration_metrics: Arc<dyn crate::sql::store::shadow::metrics::StoreHydrationMetrics>,
     /// What the local working copies of store-master databases are known to
@@ -447,6 +459,10 @@ pub struct SqlService {
     /// keyed by `(space, db_name)`. Refused until an explicit integrity check
     /// (`verify_suspect_working_copy`) closes, reopens, and verifies them.
     suspect_working_copies: Arc<DashMap<(String, String), String>>,
+    /// Test-only pause point in store recovery, just before it takes the
+    /// lease: `(reached, resume)`.
+    #[cfg(test)]
+    recovery_before_lease: RecoveryPause,
     sql_sizes: Option<crate::sql_sizes::SqlSizes>,
     purge_fence: Option<(
         Arc<crate::space_purge_fence::SpacePurgeFence>,
@@ -479,11 +495,13 @@ impl SqlService {
             checkpoint_backoff_bounds: (CHECKPOINT_BACKOFF, CHECKPOINT_BACKOFF_MAX),
             shadow: Arc::new(crate::sql::store::NoopSink),
             store_gate: None,
-            store_hydrations: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
+            store_hydrations: Arc::new(std::sync::Mutex::new(HashMap::new())),
             store_hydration_config: crate::sql::store::hydrate::HydrationConfig::default(),
             store_hydration_metrics: Arc::new(crate::sql::store::shadow::metrics::NoopMetrics),
             local: Arc::new(crate::sql::store::local::LocalFiles::default()),
             suspect_working_copies: Arc::new(DashMap::new()),
+            #[cfg(test)]
+            recovery_before_lease: Arc::new(std::sync::Mutex::new(None)),
             sql_sizes: None,
             purge_fence: None,
             store_backlog_bounds: None,

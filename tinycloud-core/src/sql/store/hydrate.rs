@@ -100,6 +100,8 @@ pub enum HydrateStoreError {
     WorkingCopyExists,
     #[error("a store-master seq file exists without a valid working copy")]
     OrphanSeqFile,
+    #[error("a -wal, -shm or -journal file sits next to the missing working copy")]
+    StraySibling,
     #[error(
         "stale store-master seq counter {existing} is below required SEED {required}; failing closed"
     )]
@@ -218,6 +220,11 @@ pub struct PreparedStoreHydration {
 }
 
 impl PreparedStoreHydration {
+    /// The manifest frontier the staged copy was restored from.
+    pub fn frontier(&self) -> &super::manifest::Frontier {
+        &self.staged.frontier
+    }
+
     pub fn frontier_seq(&self) -> u64 {
         self.staged.frontier.last_seq
     }
@@ -330,20 +337,18 @@ pub async fn hydrate_from_store(
 ) -> Result<HydrateFromStoreReport, HydrateStoreError> {
     ensure_target_absent(target_db_path, None)?;
 
+    // `prepare_store_hydration` bounds the download by `config.timeout`. The
+    // install that follows runs to completion once started: it is checked
+    // against the remaining budget first and never cancelled midway, so a
+    // timeout can never leave its blocking task linking files in the
+    // background.
     let started = Instant::now();
-    let prepared = tokio::time::timeout(config.timeout, async {
-        let prepared =
-            prepare_store_hydration(control, store, disk, db, frozen_pg_revision, config).await?;
-        let remaining = config.timeout.saturating_sub(started.elapsed());
-        if remaining.is_zero() {
-            return Err(HydrateStoreError::TimedOut(config.timeout));
-        }
-        prepared.install(target_db_path).await
-    })
-    .await
-    .map_err(|_| HydrateStoreError::TimedOut(config.timeout))??;
-
-    Ok(prepared)
+    let prepared =
+        prepare_store_hydration(control, store, disk, db, frozen_pg_revision, config).await?;
+    if config.timeout.saturating_sub(started.elapsed()).is_zero() {
+        return Err(HydrateStoreError::TimedOut(config.timeout));
+    }
+    prepared.install(target_db_path).await
 }
 
 /// Materialize a Postgres `database_artifact` (`< 10 MiB` inline
@@ -437,7 +442,10 @@ pub async fn materialize_pg_artifact_to_working_copy(
     })
 }
 
-fn ensure_target_absent(
+/// Refuse to install at `target_db_path` unless nothing of a working copy sits
+/// there: no main file, no `.seq` counter, and no `-wal`, `-shm` or `-journal`
+/// file that SQLite would pick up beside a freshly linked main file.
+pub(crate) fn ensure_target_absent(
     target_db_path: &Path,
     seed_seq: Option<u64>,
 ) -> Result<(), HydrateStoreError> {
@@ -458,7 +466,19 @@ fn ensure_target_absent(
         }
         return Err(HydrateStoreError::OrphanSeqFile);
     }
+    if has_stray_sibling(target_db_path) {
+        return Err(HydrateStoreError::StraySibling);
+    }
     Ok(())
+}
+
+/// Whether a `-wal`, `-shm` or `-journal` file sits next to `db_path`.
+pub(crate) fn has_stray_sibling(db_path: &Path) -> bool {
+    ["-wal", "-shm", "-journal"].iter().any(|suffix| {
+        let mut name = db_path.as_os_str().to_owned();
+        name.push(suffix);
+        PathBuf::from(name).exists()
+    })
 }
 
 /// Stream-copy a verified materialized SQLite file into a temp file beside
@@ -574,7 +594,10 @@ fn is_sqlite_wal(payload: &[u8]) -> bool {
 }
 
 fn map_artifact_error(err: DatabaseArtifactError) -> HydrateStoreError {
-    HydrateStoreError::DatabaseArtifact(err.to_string())
+    match err {
+        DatabaseArtifactError::SpaceDeleted => HydrateStoreError::Sql(SqlError::SpaceDeleted),
+        other => HydrateStoreError::DatabaseArtifact(other.to_string()),
+    }
 }
 
 #[cfg(test)]
@@ -1167,5 +1190,36 @@ mod tests {
                 .unwrap();
             assert_eq!(count, 17);
         }
+    }
+
+    #[test]
+    fn ensure_target_absent_refuses_a_stray_sibling_beside_a_missing_working_copy() {
+        let dir = TempDir::new().unwrap();
+        let target = dir.path().join("main.db");
+        ensure_target_absent(&target, None).unwrap();
+        for suffix in ["-wal", "-shm", "-journal"] {
+            let stray = PathBuf::from(format!("{}{suffix}", target.display()));
+            std::fs::write(&stray, b"left over").unwrap();
+            assert!(
+                matches!(
+                    ensure_target_absent(&target, None),
+                    Err(HydrateStoreError::StraySibling)
+                ),
+                "{suffix} must be refused"
+            );
+            // Nothing is deleted: the stray file is left for an operator.
+            assert!(stray.exists());
+            assert!(!target.exists());
+            std::fs::remove_file(&stray).unwrap();
+        }
+        ensure_target_absent(&target, None).unwrap();
+    }
+
+    #[test]
+    fn an_artifact_read_for_a_deleted_space_keeps_its_meaning() {
+        assert!(matches!(
+            map_artifact_error(DatabaseArtifactError::SpaceDeleted).into_sql_error(),
+            SqlError::SpaceDeleted
+        ));
     }
 }

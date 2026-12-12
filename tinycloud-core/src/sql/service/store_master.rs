@@ -26,12 +26,14 @@ use crate::request_telemetry;
 use crate::sql::database::{spawn_store_master_actor, DatabaseHandle, GrowthPolicy};
 use crate::sql::storage::{open_store_master_connection, StorageMode};
 use crate::sql::store::hydrate::{
-    compute_seed_seq, prepare_store_hydration, HydrateStoreError, HydrationConfig,
+    compute_seed_seq, ensure_target_absent, has_stray_sibling, prepare_store_hydration,
+    HydrateStoreError, HydrationConfig,
 };
 use crate::sql::store::key::DbRef;
 use crate::sql::store::local::{
     seq_path, validate_working_copy, LocalFiles, ModeAccess, StoreMasterGate, WAL_BACKSTOP_BYTES,
 };
+use crate::sql::store::manifest::{DbSqlManifest, SqlManifest};
 use crate::sql::store::mode::{
     acquire_or_renew_lease, read_mode, reclaim_owner_lost, ReclaimSource, StoreMode,
 };
@@ -75,17 +77,29 @@ pub struct RecoveryReport {
     pub owner_lost_elapsed_secs: Option<u64>,
 }
 
+/// Holds one `(space, db)` slot of the store-hydration registry. Dropping it
+/// marks the hydration finished for anyone waiting on it, then frees the slot.
 pub(super) struct StoreHydrationGuard {
-    registry: Arc<std::sync::Mutex<std::collections::HashSet<(String, String)>>>,
+    registry: super::StoreHydrationRegistry,
     key: (String, String),
+    done: tokio::sync::watch::Sender<bool>,
 }
 
 impl Drop for StoreHydrationGuard {
     fn drop(&mut self) {
+        let _ = self.done.send(true);
         self.registry
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(&self.key);
+    }
+}
+
+/// Wait until every hydration behind `pending` has finished. A closed
+/// channel means its guard is gone, which is finished too.
+pub(super) async fn wait_for_store_hydrations(pending: Vec<tokio::sync::watch::Receiver<bool>>) {
+    for mut done in pending {
+        let _ = done.wait_for(|finished| *finished).await;
     }
 }
 
@@ -120,7 +134,7 @@ impl SqlService {
             .store_hydrations
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .contains(&key);
+            .contains_key(&key);
         if active {
             log_busy(
                 SqlBusyStage::Hydration,
@@ -139,11 +153,20 @@ impl SqlService {
         db_name: &str,
     ) -> Result<StoreHydrationGuard, SqlError> {
         let key = (space.to_string(), db_name.to_string());
-        let inserted = self
-            .store_hydrations
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(key.clone());
+        let (done, finished) = tokio::sync::watch::channel(false);
+        let inserted = {
+            let mut registry = self
+                .store_hydrations
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match registry.entry(key.clone()) {
+                std::collections::hash_map::Entry::Occupied(_) => false,
+                std::collections::hash_map::Entry::Vacant(slot) => {
+                    slot.insert(finished);
+                    true
+                }
+            }
+        };
         if !inserted {
             log_busy(
                 SqlBusyStage::Hydration,
@@ -158,7 +181,22 @@ impl SqlService {
         Ok(StoreHydrationGuard {
             registry: Arc::clone(&self.store_hydrations),
             key,
+            done,
         })
+    }
+
+    /// The completion receivers of the store hydrations whose key matches.
+    pub(super) fn store_hydrations_matching(
+        &self,
+        matches: impl Fn(&(String, String)) -> bool,
+    ) -> Vec<((String, String), tokio::sync::watch::Receiver<bool>)> {
+        self.store_hydrations
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .filter(|(key, _)| matches(key))
+            .map(|(key, done)| (key.clone(), done.clone()))
+            .collect()
     }
 
     /// What this service knows about its local working copies; shared with
@@ -303,6 +341,7 @@ impl SqlService {
         db_name: &str,
         manifest_frontier_seq: Option<i64>,
     ) -> Result<u64, SqlError> {
+        self.ensure_not_store_hydrating(space, db_name)?;
         let guard = self.acquire_operation(space, db_name).await?;
         let key = (space.to_string(), db_name.to_string());
         if let Some((_, handle)) = self.databases.remove(&key) {
@@ -723,6 +762,13 @@ impl SqlService {
                 );
                 return Err(HydrateStoreError::OrphanSeqFile.into_sql_error());
             }
+            if has_stray_sibling(&main_path) {
+                tracing::warn!(
+                    db_hash = %db_hash,
+                    "sql_store local source could not read a working copy"
+                );
+                return Err(HydrateStoreError::StraySibling.into_sql_error());
+            }
             main_path
         };
 
@@ -759,7 +805,15 @@ impl SqlService {
             Ok(Some(meta)) => Some(meta.revision),
             Ok(None) => None,
             Err(DatabaseArtifactError::SpaceDeleted) => return Err(SqlError::SpaceDeleted),
-            Err(_) => None,
+            // SEED needs the frozen Postgres revision; without a readable
+            // artifact row it cannot be computed, so recovery refuses.
+            Err(_) => {
+                tracing::warn!(
+                    db_hash = %db_hash,
+                    "sql store mode unreadable; refusing the request"
+                );
+                return Err(SqlError::Unavailable);
+            }
         };
         let frozen_pg_revision = [pg_revision, initial_mode.cutover_revision]
             .into_iter()
@@ -813,8 +867,13 @@ impl SqlService {
             .map_err(HydrateStoreError::into_sql_error)?;
         debug_assert_eq!(expected_seed, prepared.seed_seq());
 
-        // 4. Re-lock for purge-fence recheck, atomic install with SEED, mode reclaim,
-        // and metadata registration.
+        // 4. Re-lock, then confirm nothing moved while the download ran: the
+        // purge fence, the time budget, the mode row (mode, epoch, owner and
+        // cutover revision exactly as read in step 2), the manifest frontier
+        // the staged copy was restored from, and an empty target. Only then
+        // take the lease at the step-2 epoch, and only with the lease held
+        // place the files, so a lost race or a control-DB error leaves
+        // nothing on disk.
         let _guard = self.lock_local(space, db_name).await?;
         self.check_store_master_purge_fence(space).await?;
         self.close_store_master_actor_locked(&key).await;
@@ -834,51 +893,69 @@ impl SqlService {
             .await
             .map_err(|_| SqlError::Unavailable)?
             .ok_or(SqlError::Unavailable)?;
-        let expected_epoch = current_mode.epoch;
-        match current_mode.mode {
-            StoreMode::OwnerLost => {}
-            StoreMode::StoreMaster
-                if current_mode.owner_node.as_deref() == Some(ctx.node_id.as_str()) => {}
-            _ => return Err(SqlError::Unavailable),
+        if current_mode.mode != initial_mode.mode
+            || current_mode.epoch != initial_mode.epoch
+            || current_mode.owner_node != initial_mode.owner_node
+            || current_mode.cutover_revision != initial_mode.cutover_revision
+        {
+            tracing::warn!(
+                db_hash = %db_hash,
+                "sql store mode unreadable; refusing the request"
+            );
+            return Err(SqlError::Unavailable);
         }
 
-        let installed = match prepared.install(&main_path).await {
-            Ok(installed) => installed,
-            Err(err) => {
-                tracing::warn!(
-                    db_hash = %db_hash,
-                    error = %err,
-                    "sql_store local source could not read a working copy"
-                );
-                return Err(err.into_sql_error());
-            }
-        };
+        let current_frontier = DbSqlManifest::new(ctx.control.clone())
+            .current(&db_ref)
+            .await
+            .map_err(|_| SqlError::Unavailable)?;
+        if current_frontier.as_ref() != Some(prepared.frontier()) {
+            tracing::warn!(
+                db_hash = %db_hash,
+                "sql store mode unreadable; refusing the request"
+            );
+            return Err(SqlError::Unavailable);
+        }
 
-        let grant = match current_mode.mode {
-            StoreMode::OwnerLost => {
-                reclaim_owner_lost(
-                    &ctx.control,
-                    &db_ref,
-                    expected_epoch,
-                    &ctx.node_id,
-                    ReclaimSource::StoreFrontier,
-                    ctx.lease_ttl,
-                    ctx.lease_safety_margin,
-                )
-                .await
+        if let Err(err) = ensure_target_absent(&main_path, None) {
+            tracing::warn!(
+                db_hash = %db_hash,
+                error = %err,
+                "sql_store local source could not read a working copy"
+            );
+            return Err(err.into_sql_error());
+        }
+
+        #[cfg(test)]
+        {
+            let pause = self.recovery_before_lease.lock().unwrap().clone();
+            if let Some((reached, resume)) = pause {
+                reached.notify_one();
+                resume.notified().await;
             }
-            StoreMode::StoreMaster => {
-                acquire_or_renew_lease(
-                    &ctx.control,
-                    &db_ref,
-                    &ctx.node_id,
-                    expected_epoch,
-                    ctx.lease_ttl,
-                    ctx.lease_safety_margin,
-                )
-                .await
-            }
-            _ => return Err(SqlError::Unavailable),
+        }
+
+        let grant = if reclaimed_from_owner_lost {
+            reclaim_owner_lost(
+                &ctx.control,
+                &db_ref,
+                initial_mode.epoch,
+                &ctx.node_id,
+                ReclaimSource::StoreFrontier,
+                ctx.lease_ttl,
+                ctx.lease_safety_margin,
+            )
+            .await
+        } else {
+            acquire_or_renew_lease(
+                &ctx.control,
+                &db_ref,
+                &ctx.node_id,
+                initial_mode.epoch,
+                ctx.lease_ttl,
+                ctx.lease_safety_margin,
+            )
+            .await
         }
         .map_err(|e| {
             tracing::warn!(
@@ -889,8 +966,30 @@ impl SqlService {
             SqlError::Unavailable
         })?;
 
-        let key = (space_str.clone(), db_name.to_owned());
+        // The lease is ours from here. If the install fails, the database is
+        // store-master on this node with no working copy: requests are refused
+        // until a retried recovery installs one, and the cached gate entry is
+        // dropped so nothing serves from the old decision.
+        let installed = match prepared.install(&main_path).await {
+            Ok(installed) => installed,
+            Err(err) => {
+                if let Some(gate) = &self.store_gate {
+                    gate.invalidate(&db_ref);
+                }
+                tracing::warn!(
+                    db_hash = %db_hash,
+                    error = %err,
+                    "sql_store local source could not read a working copy"
+                );
+                return Err(err.into_sql_error());
+            }
+        };
+
         self.suspect_working_copies.remove(&key);
+        // The working copy is new: nothing remembered about the old one (its
+        // hash, WAL marks, pending commits or lineage) applies to it.
+        self.lineage.remove(&key);
+        self.local.forget(&key);
         self.local.invalidate(&key);
         self.local
             .set_published(&key, &frontier_cid, installed.frontier_seq);

@@ -73,9 +73,18 @@ pub struct MaterialisedFrontier {
     pub wal_frames_replayed: u64,
     pub segments_verified: u64,
     pub base_snapshot_bytes: u64,
-    // Keep `scratch_dir` before `_reservation` so the temp files are deleted
-    // before returning the reserved capacity to `DiskBudget`.
-    _scratch_dir: tempfile::TempDir,
+    _scratch: Arc<ScratchHold>,
+}
+
+/// A scratch directory and the [`DiskBudget`] reservation that pays for it.
+///
+/// Shared by the frontier and any blocking task still working inside the
+/// directory, so neither the files nor the reserved capacity go away while
+/// SQLite has them open, even when the future awaiting that task is dropped.
+struct ScratchHold {
+    // Keep `dir` before `_reservation` so the temp files are deleted before
+    // the reserved capacity returns to `DiskBudget`.
+    dir: tempfile::TempDir,
     _reservation: super::budget::Reservation,
 }
 
@@ -324,13 +333,21 @@ pub async fn stream_frontier_to_scratch(
     let reservation = disk
         .try_reserve(need)
         .ok_or_else(|| RestoreFrontierError::DiskBudget("the scratch budget is in use".into()))?;
-    let _scratch_dir = reservation
+    let dir = reservation
         .scratch_dir()
         .map_err(|e| RestoreFrontierError::Unreadable(format!("scratch dir: {:?}", e.kind())))?;
-    let (db_path, meta, wal_frames_replayed) =
-        stream_chain_into_dir(store, &chain, _scratch_dir.path())
-            .await
-            .map_err(|v| RestoreFrontierError::Unreadable(v.reason))?;
+    let scratch = Arc::new(ScratchHold {
+        dir,
+        _reservation: reservation,
+    });
+    let (db_path, meta, wal_frames_replayed) = stream_chain_into_dir(
+        store,
+        &chain,
+        scratch.dir.path(),
+        Some(Arc::clone(&scratch)),
+    )
+    .await
+    .map_err(|v| RestoreFrontierError::Unreadable(v.reason))?;
     Ok(MaterialisedFrontier {
         frontier,
         meta,
@@ -338,8 +355,7 @@ pub async fn stream_frontier_to_scratch(
         wal_frames_replayed,
         segments_verified: chain.segments.len() as u64,
         base_snapshot_bytes,
-        _scratch_dir,
-        _reservation: reservation,
+        _scratch: scratch,
     })
 }
 
@@ -347,14 +363,19 @@ async fn stream_chain_into_dir(
     store: &dyn SqlObjectStore,
     chain: &Chain,
     dir: &Path,
+    keep_alive: Option<Arc<ScratchHold>>,
 ) -> Result<(PathBuf, ObjectMeta, u64), Verdict> {
     let db_path = dir.join(DB_FILE);
     download(store, &chain.snapshot, &db_path).await?;
     assemble_wal(store, &chain.segments, &db_path).await?;
-    let (meta, wal_frames) =
-        materialise_file_with_frames(db_path.clone(), !chain.segments.is_empty(), true)
-            .await
-            .map_err(|e| unreadable(format!("restored copy: {e}")))?;
+    let (meta, wal_frames) = materialise_file_with_frames(
+        db_path.clone(),
+        !chain.segments.is_empty(),
+        true,
+        keep_alive,
+    )
+    .await
+    .map_err(|e| unreadable(format!("restored copy: {e}")))?;
     Ok((db_path, meta, wal_frames))
 }
 
@@ -414,7 +435,7 @@ async fn check(deps: &RestoreDeps, db: &DbRef<'_>, report: &mut DbReport) -> Res
     let restored = {
         let dir = reservation.scratch_dir().map_err(scratch_verdict)?;
         let (_db_path, restored, _frames) =
-            stream_chain_into_dir(&*deps.store, &chain, dir.path()).await?;
+            stream_chain_into_dir(&*deps.store, &chain, dir.path(), None).await?;
         report.segments_verified = chain.segments.len() as u64;
         restored
     };
@@ -755,19 +776,25 @@ async fn materialise_file(
     with_wal: bool,
     integrity: bool,
 ) -> Result<ObjectMeta, MaterialiseError> {
-    let (meta, _) = materialise_file_with_frames(db_path, with_wal, integrity).await?;
+    let (meta, _) = materialise_file_with_frames(db_path, with_wal, integrity, None).await?;
     Ok(meta)
 }
 
+/// `keep_alive`, when given, moves into the blocking task so the scratch
+/// directory outlives it even if this future is dropped first.
 async fn materialise_file_with_frames(
     db_path: PathBuf,
     with_wal: bool,
     integrity: bool,
+    keep_alive: Option<Arc<ScratchHold>>,
 ) -> Result<(ObjectMeta, u64), MaterialiseError> {
     let path = db_path.clone();
-    let wal_frames = tokio::task::spawn_blocking(move || materialise(&path, with_wal, integrity))
-        .await
-        .map_err(|_| MaterialiseError::Io("the materialise task failed".into()))??;
+    let wal_frames = tokio::task::spawn_blocking(move || {
+        let _keep_alive = keep_alive;
+        materialise(&path, with_wal, integrity)
+    })
+    .await
+    .map_err(|_| MaterialiseError::Io("the materialise task failed".into()))??;
     let meta = sha256_file(&db_path)
         .await
         .map_err(|_| MaterialiseError::Io("hashing the materialised file failed".into()))?;

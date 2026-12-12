@@ -2966,6 +2966,12 @@ async fn p43_missing_working_copy_never_auto_hydrates_and_recover_from_store_rec
     // Capture structured recovery logs cleanly without PII or db/space plaintext.
     let capture = LogCapture::default();
     let subscriber = tracing_subscriber::registry().with(CaptureLayer(capture.clone()));
+    // With a single registered dispatcher, tracing-core lets whichever thread
+    // first reaches a callsite decide its interest from that thread's own
+    // default. Other tests reach these callsites from their own threads, so a
+    // second dispatcher stays registered to make every callsite's interest
+    // account for this thread's subscriber.
+    let _second_dispatch = tracing::Dispatch::new(tracing_subscriber::registry());
     let _sub_guard = tracing::subscriber::set_default(subscriber);
 
     let ctx = super::StoreRecoveryContext {
@@ -3506,4 +3512,483 @@ async fn p43_recover_from_store_fails_closed_on_orphan_seq_without_downloading()
         metrics.counts.lock().unwrap().as_slice(),
         &[(StoreHydrationResult::Failed, 0)]
     );
+}
+
+/// A store-master database written by `node-a`, published to the store at
+/// `seq`, then lost: the mode row is `owner_lost` at epoch 2 and none of its
+/// local files are left.
+async fn p43_lost_database(name: &str, seq: u64) -> (Rig, Arc<BarrierObjectStore>) {
+    use crate::sql::store::mode::mark_owner_lost;
+    use std::time::Duration;
+
+    let rig = Rig::new(name).await;
+    rig.create_working_copy(5);
+    rig.make_store_master().await;
+    let seed = rig.service(Arc::new(ProbeSink::default()), plain());
+    insert(&seed, &rig.space, "kept-row").await.unwrap();
+    seed.stop_actor(&rig.space, DB).await;
+
+    let store = Arc::new(BarrierObjectStore {
+        inner: crate::sql::store::MemorySqlObjectStore::default(),
+        entered: tokio::sync::Notify::new(),
+        release: tokio::sync::Notify::new(),
+        gated: AtomicBool::new(false),
+    });
+    publish_local_copy_to_store(&rig, &*store, seq, "node-a").await;
+
+    let space = rig.space.to_string();
+    let db_ref = DbRef {
+        space: &space,
+        db_id: DB,
+    };
+    let epoch = mark_owner_lost(&rig.control, &db_ref, 1, Duration::ZERO, Some("disk_loss"))
+        .await
+        .unwrap();
+    assert_eq!(epoch, 2);
+    for path in [rig.main_path(), seq_path(&rig.main_path()), rig.wal_path()] {
+        let _ = std::fs::remove_file(path);
+    }
+    (rig, store)
+}
+
+fn p43_recovery_service(rig: &Rig, node: &str) -> SqlService {
+    use crate::sql::store::local::LeasedModeGate;
+    SqlService::new(rig.base(), 0, rig.repo.clone())
+        .with_durability(plain())
+        .with_shadow(Arc::new(ProbeSink::default()))
+        .with_store_master_gate(Arc::new(LeasedModeGate::new(rig.control.clone(), node)))
+}
+
+fn p43_recovery_context(
+    rig: &Rig,
+    store: Arc<dyn crate::sql::store::object::SqlObjectStore>,
+    node: &str,
+    disk: Arc<crate::sql::store::shadow::budget::DiskBudget>,
+) -> super::StoreRecoveryContext {
+    use std::time::Duration;
+    super::StoreRecoveryContext {
+        control: rig.control.clone(),
+        store,
+        disk,
+        node_id: node.to_owned(),
+        lease_ttl: Duration::from_secs(30),
+        lease_safety_margin: Duration::from_secs(5),
+        hydration: None,
+    }
+}
+
+fn p43_scratch(rig: &Rig, name: &str) -> Arc<crate::sql::store::shadow::budget::DiskBudget> {
+    crate::sql::store::shadow::budget::DiskBudget::new(rig.dir.path().join(name), 32 * 1024 * 1024)
+}
+
+/// None of the files of a working copy exists.
+fn assert_no_working_copy_files(rig: &Rig) {
+    let main = rig.main_path();
+    for path in [
+        main.clone(),
+        seq_path(&main),
+        rig.wal_path(),
+        PathBuf::from(format!("{}-shm", main.display())),
+        PathBuf::from(format!("{}-journal", main.display())),
+    ] {
+        assert!(!path.exists(), "{} must not exist", path.display());
+    }
+}
+
+fn p43_no_store_hydrations(svc: &SqlService) -> bool {
+    svc.store_hydrations.lock().unwrap().is_empty()
+}
+
+/// Pause `svc`'s next recovery just before it takes the lease; returns
+/// `(reached, resume)`.
+fn p43_pause_before_lease(
+    svc: &SqlService,
+) -> (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>) {
+    let reached = Arc::new(tokio::sync::Notify::new());
+    let resume = Arc::new(tokio::sync::Notify::new());
+    *svc.recovery_before_lease.lock().unwrap() = Some((reached.clone(), resume.clone()));
+    (reached, resume)
+}
+
+#[tokio::test]
+async fn p43_recovery_that_loses_the_reclaim_race_leaves_no_files_and_retries_cleanly() {
+    use crate::sql::store::mode::StoreMode;
+    use crate::sql::store::mode::{mark_owner_lost, read_mode, reclaim_owner_lost, ReclaimSource};
+    use std::time::Duration;
+
+    let (rig, store) = p43_lost_database("p43-reclaim-race", 6).await;
+    let space = rig.space.to_string();
+    let db_ref = DbRef {
+        space: &space,
+        db_id: DB,
+    };
+    let svc = Arc::new(p43_recovery_service(&rig, "node-b"));
+    let disk = p43_scratch(&rig, "race-scratch");
+    let ctx = Arc::new(p43_recovery_context(
+        &rig,
+        store.clone(),
+        "node-b",
+        disk.clone(),
+    ));
+
+    // node-b passes every check, then node-c reclaims the database first.
+    let (reached, resume) = p43_pause_before_lease(&svc);
+    let svc_bg = Arc::clone(&svc);
+    let ctx_bg = Arc::clone(&ctx);
+    let space_bg = rig.space.clone();
+    let recovery =
+        tokio::spawn(async move { svc_bg.recover_from_store(&space_bg, DB, &ctx_bg).await });
+    reached.notified().await;
+    let won = reclaim_owner_lost(
+        &rig.control,
+        &db_ref,
+        2,
+        "node-c",
+        ReclaimSource::StoreFrontier,
+        Duration::from_secs(30),
+        Duration::from_secs(5),
+    )
+    .await
+    .unwrap();
+    assert_eq!(won.epoch, 3);
+    resume.notify_one();
+
+    let err = recovery
+        .await
+        .unwrap()
+        .expect_err("the lost race must refuse");
+    assert!(matches!(err, SqlError::Unavailable), "{err:?}");
+    assert_no_working_copy_files(&rig);
+    assert_eq!(disk.reserved(), 0);
+    assert!(p43_no_store_hydrations(&svc));
+    let mode = read_mode(&rig.control, &db_ref).await.unwrap().unwrap();
+    assert_eq!(mode.mode, StoreMode::StoreMaster);
+    assert_eq!(mode.epoch, 3);
+    assert_eq!(mode.owner_node.as_deref(), Some("node-c"));
+
+    // While node-c owns it, a retry on node-b refuses and still writes nothing.
+    *svc.recovery_before_lease.lock().unwrap() = None;
+    let err = svc
+        .recover_from_store(&rig.space, DB, &ctx)
+        .await
+        .expect_err("a database another node owns is not recovered");
+    assert!(matches!(err, SqlError::Unavailable), "{err:?}");
+    assert_no_working_copy_files(&rig);
+
+    // Once node-c is lost too, node-b recovers with no cleanup in between.
+    mark_owner_lost(&rig.control, &db_ref, 3, Duration::ZERO, Some("disk_loss"))
+        .await
+        .unwrap();
+    let report = svc.recover_from_store(&rig.space, DB, &ctx).await.unwrap();
+    assert_eq!(report.frontier_seq, 6);
+    assert_eq!(report.seed_seq, 7);
+    assert_eq!(report.epoch, 5);
+    assert_eq!(validate_working_copy(&rig.main_path()).unwrap(), 7);
+    assert_eq!(count(&svc, &rig.space).await, 1);
+    assert_eq!(disk.reserved(), 0);
+}
+
+#[tokio::test]
+async fn p43_recovery_refuses_when_the_mode_epoch_moves_during_download() {
+    use crate::sql::store::mode::StoreMode;
+    use crate::sql::store::mode::{mark_owner_lost, read_mode, reclaim_owner_lost, ReclaimSource};
+    use std::time::Duration;
+
+    let (rig, store) = p43_lost_database("p43-epoch-moves", 6).await;
+    let space = rig.space.to_string();
+    let db_ref = DbRef {
+        space: &space,
+        db_id: DB,
+    };
+    let svc = Arc::new(p43_recovery_service(&rig, "node-b"));
+    let disk = p43_scratch(&rig, "epoch-scratch");
+    let ctx = Arc::new(p43_recovery_context(
+        &rig,
+        store.clone(),
+        "node-b",
+        disk.clone(),
+    ));
+
+    store.gated.store(true, Ordering::Release);
+    let entered = store.entered.notified();
+    let svc_bg = Arc::clone(&svc);
+    let ctx_bg = Arc::clone(&ctx);
+    let space_bg = rig.space.clone();
+    let recovery =
+        tokio::spawn(async move { svc_bg.recover_from_store(&space_bg, DB, &ctx_bg).await });
+    entered.await;
+
+    // While the download runs, node-c takes the database and is then lost
+    // again: the mode reads `owner_lost` once more, two epochs later.
+    reclaim_owner_lost(
+        &rig.control,
+        &db_ref,
+        2,
+        "node-c",
+        ReclaimSource::StoreFrontier,
+        Duration::from_secs(30),
+        Duration::from_secs(5),
+    )
+    .await
+    .unwrap();
+    let epoch = mark_owner_lost(&rig.control, &db_ref, 3, Duration::ZERO, Some("disk_loss"))
+        .await
+        .unwrap();
+    assert_eq!(epoch, 4);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    store.release.notify_waiters();
+
+    let err = recovery
+        .await
+        .unwrap()
+        .expect_err("a moved epoch must refuse");
+    assert!(matches!(err, SqlError::Unavailable), "{err:?}");
+    assert_no_working_copy_files(&rig);
+    assert_eq!(disk.reserved(), 0);
+    assert!(p43_no_store_hydrations(&svc));
+    let mode = read_mode(&rig.control, &db_ref).await.unwrap().unwrap();
+    assert_eq!(mode.mode, StoreMode::OwnerLost);
+    assert_eq!(
+        mode.epoch, 4,
+        "the refused recovery must not take the lease"
+    );
+}
+
+#[tokio::test]
+async fn p43_recovery_refuses_when_the_manifest_frontier_moves_during_download() {
+    use crate::sql::store::mode::{read_mode, StoreMode};
+    use sea_orm::ConnectionTrait;
+    use std::time::Duration;
+
+    let (rig, store) = p43_lost_database("p43-frontier-moves", 6).await;
+    let space = rig.space.to_string();
+    let db_ref = DbRef {
+        space: &space,
+        db_id: DB,
+    };
+    let svc = Arc::new(p43_recovery_service(&rig, "node-b"));
+    let disk = p43_scratch(&rig, "frontier-scratch");
+    let ctx = Arc::new(p43_recovery_context(
+        &rig,
+        store.clone(),
+        "node-b",
+        disk.clone(),
+    ));
+
+    store.gated.store(true, Ordering::Release);
+    let entered = store.entered.notified();
+    let svc_bg = Arc::clone(&svc);
+    let ctx_bg = Arc::clone(&ctx);
+    let space_bg = rig.space.clone();
+    let recovery =
+        tokio::spawn(async move { svc_bg.recover_from_store(&space_bg, DB, &ctx_bg).await });
+    entered.await;
+
+    // The frontier moves on while the mode row stays exactly as it was read.
+    rig.control
+        .execute_unprepared("UPDATE sql_store_manifest SET last_seq = last_seq + 5")
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    store.release.notify_waiters();
+
+    let err = recovery
+        .await
+        .unwrap()
+        .expect_err("a moved frontier must refuse");
+    assert!(matches!(err, SqlError::Unavailable), "{err:?}");
+    assert_no_working_copy_files(&rig);
+    assert_eq!(disk.reserved(), 0);
+    assert!(p43_no_store_hydrations(&svc));
+    let mode = read_mode(&rig.control, &db_ref).await.unwrap().unwrap();
+    assert_eq!(mode.mode, StoreMode::OwnerLost);
+    assert_eq!(
+        mode.epoch, 2,
+        "the refused recovery must not take the lease"
+    );
+}
+
+#[tokio::test]
+async fn p43_space_purge_waits_for_an_in_flight_recovery_and_leaves_nothing_behind() {
+    use crate::space_purge_fence::SpacePurgeFence;
+    use crate::space_purge_ledger::LedgerKeys;
+    use sea_orm::TransactionTrait;
+    use std::time::Duration;
+
+    let (rig, store) = p43_lost_database("p43-purge-race", 6).await;
+    let keys = Arc::new(
+        LedgerKeys::new(
+            "test".into(),
+            std::collections::BTreeMap::from([("test".into(), vec![9; 32])]),
+        )
+        .unwrap(),
+    );
+    let fence = Arc::new(SpacePurgeFence::new(keys.clone()));
+    fence.set_serving_ready(true);
+    let svc = Arc::new(
+        p43_recovery_service(&rig, "node-b")
+            .with_space_purge_fence(fence.clone(), rig.control.clone().into()),
+    );
+    let disk = p43_scratch(&rig, "purge-scratch");
+    let ctx = Arc::new(p43_recovery_context(
+        &rig,
+        store.clone(),
+        "node-b",
+        disk.clone(),
+    ));
+
+    // The recovery passes its last fence check, then the purge fences the
+    // space and starts evicting it.
+    let (reached, resume) = p43_pause_before_lease(&svc);
+    let svc_bg = Arc::clone(&svc);
+    let ctx_bg = Arc::clone(&ctx);
+    let space_bg = rig.space.clone();
+    let recovery =
+        tokio::spawn(async move { svc_bg.recover_from_store(&space_bg, DB, &ctx_bg).await });
+    reached.notified().await;
+
+    let digest = keys
+        .target_hmac("test", "space", &rig.space.to_string())
+        .unwrap();
+    let tx = rig.control.begin().await.unwrap();
+    fence
+        .fence_hmac(&tx, "space", "test", &digest)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+
+    let svc_purge = Arc::clone(&svc);
+    let space_purge = rig.space.clone();
+    let purge = tokio::spawn(async move { svc_purge.drain_and_evict_space(&space_purge).await });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        !purge.is_finished(),
+        "the purge must wait for the in-flight recovery"
+    );
+
+    resume.notify_one();
+    recovery
+        .await
+        .unwrap()
+        .expect("the recovery past its fence check completes");
+    purge.await.unwrap().expect("the purge completes after it");
+
+    assert_no_working_copy_files(&rig);
+    assert!(!rig.main_path().parent().unwrap().exists());
+    assert!(p43_no_store_hydrations(&svc));
+    assert!(!svc.local.knows_space(&rig.space.to_string()));
+    assert!(!svc
+        .databases
+        .iter()
+        .any(|e| e.key().0 == rig.space.to_string()));
+    assert!(!svc
+        .lineage
+        .iter()
+        .any(|e| e.key().0 == rig.space.to_string()));
+    assert_eq!(disk.reserved(), 0);
+
+    // And the purged space stays gone.
+    let err = svc
+        .recover_from_store(&rig.space, DB, &ctx)
+        .await
+        .expect_err("a purged space is not recovered");
+    assert!(matches!(err, SqlError::SpaceDeleted), "{err:?}");
+    assert_no_working_copy_files(&rig);
+}
+
+#[tokio::test]
+async fn p43_recovery_refuses_when_artifact_metadata_cannot_be_read() {
+    use sea_orm::ConnectionTrait;
+
+    let (rig, store) = p43_lost_database("p43-meta-error", 6).await;
+    let svc = p43_recovery_service(&rig, "node-b");
+    let disk = p43_scratch(&rig, "meta-scratch");
+    let ctx = p43_recovery_context(&rig, store.clone(), "node-b", disk.clone());
+
+    rig.control
+        .execute_unprepared("ALTER TABLE database_artifact RENAME TO database_artifact_away")
+        .await
+        .unwrap();
+    let err = svc
+        .recover_from_store(&rig.space, DB, &ctx)
+        .await
+        .expect_err("SEED cannot be computed without the artifact row");
+    assert!(matches!(err, SqlError::Unavailable), "{err:?}");
+    assert_no_working_copy_files(&rig);
+    assert_eq!(disk.reserved(), 0);
+    assert!(p43_no_store_hydrations(&svc));
+
+    rig.control
+        .execute_unprepared("ALTER TABLE database_artifact_away RENAME TO database_artifact")
+        .await
+        .unwrap();
+    let report = svc.recover_from_store(&rig.space, DB, &ctx).await.unwrap();
+    assert_eq!(report.frontier_seq, 6);
+    assert_eq!(disk.reserved(), 0);
+}
+
+#[tokio::test]
+async fn p43_recovery_refuses_a_stray_wal_beside_the_missing_working_copy() {
+    let (rig, store) = p43_lost_database("p43-stray-wal", 6).await;
+    let svc = p43_recovery_service(&rig, "node-b");
+    let disk = p43_scratch(&rig, "stray-scratch");
+    let ctx = p43_recovery_context(&rig, store.clone(), "node-b", disk.clone());
+
+    std::fs::write(rig.wal_path(), b"left over").unwrap();
+    let err = svc
+        .recover_from_store(&rig.space, DB, &ctx)
+        .await
+        .expect_err("a stray -wal must refuse");
+    assert!(
+        matches!(
+            err,
+            SqlError::Internal(ref msg)
+                if msg == "a -wal, -shm or -journal file sits next to the missing working copy"
+        ),
+        "{err:?}"
+    );
+    assert!(!rig.main_path().exists());
+    assert!(!seq_path(&rig.main_path()).exists());
+    assert_eq!(std::fs::read(rig.wal_path()).unwrap(), b"left over");
+    assert_eq!(disk.reserved(), 0);
+}
+
+#[tokio::test]
+async fn p43_recovery_forgets_what_was_remembered_about_the_lost_copy() {
+    use crate::database_artifacts::ArtifactExpectation;
+    use std::time::{Duration, Instant};
+
+    let (rig, store) = p43_lost_database("p43-stale-entry", 6).await;
+    let svc = p43_recovery_service(&rig, "node-b");
+    let disk = p43_scratch(&rig, "stale-scratch");
+    let ctx = p43_recovery_context(&rig, store.clone(), "node-b", disk.clone());
+    let key = key(&rig);
+
+    // What this process remembers of the lost file: a commit past the
+    // store frontier that was never uploaded, and a lineage entry.
+    let then = Instant::now();
+    svc.local
+        .record_local_commit(&key, 40, "lost-copy", 4 * 1024 * 1024, 0, then);
+    svc.lineage.insert(
+        key.clone(),
+        super::super::LoadedLineage {
+            expectation: ArtifactExpectation::Absent,
+            checkpoint_size_bytes: 0,
+        },
+    );
+    let later = then + Duration::from_secs(3_600);
+    assert!(svc
+        .local
+        .backlog_exceeded(&key, later, Duration::from_secs(1), 1));
+
+    let report = svc.recover_from_store(&rig.space, DB, &ctx).await.unwrap();
+    assert_eq!(report.frontier_seq, 6);
+    assert!(
+        !svc.local
+            .backlog_exceeded(&key, later, Duration::from_secs(1), 1),
+        "nothing of the lost copy may count against the recovered one"
+    );
+    assert!(!svc.lineage.contains_key(&key));
+    insert(&svc, &rig.space, "after-recovery").await.unwrap();
+    assert_eq!(count(&svc, &rig.space).await, 2);
 }
