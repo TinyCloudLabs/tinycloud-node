@@ -3476,17 +3476,31 @@ mod tests {
             }
         }
 
-        let exact_default = format!("urn:tinycloud:encryption:{KEY_OWNER}:default/biometrics/voiceprint/v1");
+        let exact_default =
+            format!("urn:tinycloud:encryption:{KEY_OWNER}:default/biometrics/voiceprint/v1");
         let decrypt = "tinycloud.encryption/decrypt";
         let create = "tinycloud.encryption/key.create";
 
         // 1. Valid owner grant (decrypt) and owner grant (key.create) admit invocation.
         let owner_decrypt = crate::hash::hash(b"bio-inv-owner-decrypt");
-        insert_grant(&db, owner_decrypt, KEY_OWNER, KEY_OTHER, &exact_default, decrypt, &[]).await;
+        insert_grant(
+            &db,
+            owner_decrypt,
+            KEY_OWNER,
+            KEY_OTHER,
+            &exact_default,
+            decrypt,
+            &[],
+        )
+        .await;
         crate::models::invocation::authorize_holder(
             &db,
             KEY_OTHER,
-            &[caveat_capability(&exact_default, decrypt, Caveats::default())],
+            &[caveat_capability(
+                &exact_default,
+                decrypt,
+                Caveats::default(),
+            )],
             &[owner_decrypt.to_cid(0x55)],
             OffsetDateTime::now_utc(),
         )
@@ -3494,11 +3508,24 @@ mod tests {
         .expect("owner decrypt grant admits exact voiceprint decrypt");
 
         let owner_create = crate::hash::hash(b"bio-inv-owner-create");
-        insert_grant(&db, owner_create, KEY_OWNER, KEY_OTHER, &exact_default, create, &[]).await;
+        insert_grant(
+            &db,
+            owner_create,
+            KEY_OWNER,
+            KEY_OTHER,
+            &exact_default,
+            create,
+            &[],
+        )
+        .await;
         crate::models::invocation::authorize_holder(
             &db,
             KEY_OTHER,
-            &[caveat_capability(&exact_default, create, Caveats::default())],
+            &[caveat_capability(
+                &exact_default,
+                create,
+                Caveats::default(),
+            )],
             &[owner_create.to_cid(0x55)],
             OffsetDateTime::now_utc(),
         )
@@ -3508,12 +3535,34 @@ mod tests {
         // 2. Valid owner -> child (decrypt) chain admits invocation.
         let owner_to_mid = crate::hash::hash(b"bio-inv-owner-mid-decrypt");
         let mid_to_other = crate::hash::hash(b"bio-inv-mid-other-decrypt");
-        insert_grant(&db, owner_to_mid, KEY_OWNER, KEY_MIDDLE, &exact_default, decrypt, &[]).await;
-        insert_grant(&db, mid_to_other, KEY_MIDDLE, KEY_OTHER, &exact_default, decrypt, &[owner_to_mid]).await;
+        insert_grant(
+            &db,
+            owner_to_mid,
+            KEY_OWNER,
+            KEY_MIDDLE,
+            &exact_default,
+            decrypt,
+            &[],
+        )
+        .await;
+        insert_grant(
+            &db,
+            mid_to_other,
+            KEY_MIDDLE,
+            KEY_OTHER,
+            &exact_default,
+            decrypt,
+            &[owner_to_mid],
+        )
+        .await;
         crate::models::invocation::authorize_holder(
             &db,
             KEY_OTHER,
-            &[caveat_capability(&exact_default, decrypt, Caveats::default())],
+            &[caveat_capability(
+                &exact_default,
+                decrypt,
+                Caveats::default(),
+            )],
             &[mid_to_other.to_cid(0x55)],
             OffsetDateTime::now_utc(),
         )
@@ -3524,40 +3573,152 @@ mod tests {
         //    are all rejected during proof evaluation.
         let bio_prefix = format!("urn:tinycloud:encryption:{KEY_OWNER}:default/biometrics/");
         let bad_prefix_decrypt = crate::hash::hash(b"bio-inv-bad-prefix-decrypt");
-        insert_grant(&db, bad_prefix_decrypt, KEY_OWNER, KEY_OTHER, &bio_prefix, decrypt, &[]).await;
+        insert_grant(
+            &db,
+            bad_prefix_decrypt,
+            KEY_OWNER,
+            KEY_OTHER,
+            &bio_prefix,
+            decrypt,
+            &[],
+        )
+        .await;
 
         let bad_prefix_create = crate::hash::hash(b"bio-inv-bad-prefix-create");
-        insert_grant(&db, bad_prefix_create, KEY_OWNER, KEY_OTHER, &bio_prefix, create, &[]).await;
+        insert_grant(
+            &db,
+            bad_prefix_create,
+            KEY_OWNER,
+            KEY_OTHER,
+            &bio_prefix,
+            create,
+            &[],
+        )
+        .await;
 
-        let bad_work = format!("urn:tinycloud:encryption:{KEY_OWNER}:work/biometrics/voiceprint/v1");
+        let bad_work =
+            format!("urn:tinycloud:encryption:{KEY_OWNER}:work/biometrics/voiceprint/v1");
         let bad_work_grant = crate::hash::hash(b"bio-inv-bad-work");
-        insert_grant(&db, bad_work_grant, KEY_OWNER, KEY_OTHER, &bad_work, decrypt, &[]).await;
+        insert_grant(
+            &db,
+            bad_work_grant,
+            KEY_OWNER,
+            KEY_OTHER,
+            &bad_work,
+            decrypt,
+            &[],
+        )
+        .await;
 
         let bad_other = format!("urn:tinycloud:encryption:{KEY_OWNER}:default/biometrics/other");
         let bad_other_grant = crate::hash::hash(b"bio-inv-bad-other");
-        insert_grant(&db, bad_other_grant, KEY_OWNER, KEY_OTHER, &bad_other, decrypt, &[]).await;
+        insert_grant(
+            &db,
+            bad_other_grant,
+            KEY_OWNER,
+            KEY_OTHER,
+            &bad_other,
+            decrypt,
+            &[],
+        )
+        .await;
 
         let bad_block_grant = crate::hash::hash(b"bio-inv-bad-block");
-        insert_grant(&db, bad_block_grant, KEY_OWNER, KEY_OTHER, &exact_default, "tinycloud.encryption/key.block", &[]).await;
+        insert_grant(
+            &db,
+            bad_block_grant,
+            KEY_OWNER,
+            KEY_OTHER,
+            &exact_default,
+            "tinycloud.encryption/key.block",
+            &[],
+        )
+        .await;
 
         let owner_create_mid = crate::hash::hash(b"bio-inv-owner-mid-create");
         let bad_child_create = crate::hash::hash(b"bio-inv-bad-child-create");
-        insert_grant(&db, owner_create_mid, KEY_OWNER, KEY_MIDDLE, &exact_default, create, &[]).await;
-        insert_grant(&db, bad_child_create, KEY_MIDDLE, KEY_OTHER, &exact_default, create, &[owner_create_mid]).await;
+        insert_grant(
+            &db,
+            owner_create_mid,
+            KEY_OWNER,
+            KEY_MIDDLE,
+            &exact_default,
+            create,
+            &[],
+        )
+        .await;
+        insert_grant(
+            &db,
+            bad_child_create,
+            KEY_MIDDLE,
+            KEY_OTHER,
+            &exact_default,
+            create,
+            &[owner_create_mid],
+        )
+        .await;
 
         let bad_ancestor_root = crate::hash::hash(b"bio-inv-bad-ancestor-root");
         let child_of_bad_root = crate::hash::hash(b"bio-inv-child-of-bad-root");
-        insert_grant(&db, bad_ancestor_root, KEY_OWNER, KEY_MIDDLE, &bio_prefix, decrypt, &[]).await;
-        insert_grant(&db, child_of_bad_root, KEY_MIDDLE, KEY_OTHER, &exact_default, decrypt, &[bad_ancestor_root]).await;
+        insert_grant(
+            &db,
+            bad_ancestor_root,
+            KEY_OWNER,
+            KEY_MIDDLE,
+            &bio_prefix,
+            decrypt,
+            &[],
+        )
+        .await;
+        insert_grant(
+            &db,
+            child_of_bad_root,
+            KEY_MIDDLE,
+            KEY_OTHER,
+            &exact_default,
+            decrypt,
+            &[bad_ancestor_root],
+        )
+        .await;
 
         for (label, proof, resource, ability) in [
-            ("prefix decrypt", bad_prefix_decrypt, exact_default.as_str(), decrypt),
-            ("prefix key.create", bad_prefix_create, exact_default.as_str(), create),
+            (
+                "prefix decrypt",
+                bad_prefix_decrypt,
+                exact_default.as_str(),
+                decrypt,
+            ),
+            (
+                "prefix key.create",
+                bad_prefix_create,
+                exact_default.as_str(),
+                create,
+            ),
             ("work network", bad_work_grant, bad_work.as_str(), decrypt),
-            ("other biometrics path", bad_other_grant, bad_other.as_str(), decrypt),
-            ("key.block on voiceprint", bad_block_grant, exact_default.as_str(), "tinycloud.encryption/key.block"),
-            ("child holding key.create", bad_child_create, exact_default.as_str(), create),
-            ("valid child with prefix ancestor", child_of_bad_root, exact_default.as_str(), decrypt),
+            (
+                "other biometrics path",
+                bad_other_grant,
+                bad_other.as_str(),
+                decrypt,
+            ),
+            (
+                "key.block on voiceprint",
+                bad_block_grant,
+                exact_default.as_str(),
+                "tinycloud.encryption/key.block",
+            ),
+            (
+                "child holding key.create",
+                bad_child_create,
+                exact_default.as_str(),
+                create,
+            ),
+            (
+                "valid child with prefix ancestor",
+                child_of_bad_root,
+                exact_default.as_str(),
+                decrypt,
+            ),
         ] {
             let err = crate::models::invocation::authorize_holder(
                 &db,

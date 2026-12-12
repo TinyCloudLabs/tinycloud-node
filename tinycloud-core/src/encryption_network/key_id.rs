@@ -736,13 +736,21 @@ mod tests {
         assert!(is_biometrics_path("biometrics"));
         assert!(!is_biometrics_path("apps/foo/biometrics/v1"));
         assert!(!is_biometrics_path("biometricsx/y"));
-        assert!(is_biometrics_resource(&uri("default/biometrics/voiceprint/v1")));
-        assert!(is_biometrics_resource(&uri("work/biometrics/voiceprint/v1")));
+        assert!(is_biometrics_resource(&uri(
+            "default/biometrics/voiceprint/v1"
+        )));
+        assert!(is_biometrics_resource(&uri(
+            "work/biometrics/voiceprint/v1"
+        )));
         assert!(is_biometrics_resource(&uri("default/biometrics/")));
         assert!(!is_biometrics_resource(&uri("default/biometricsx/v1")));
         assert!(!is_biometrics_resource(&uri("default")));
-        assert!(is_default_voiceprint_key(&uri("default/biometrics/voiceprint/v1")));
-        assert!(!is_default_voiceprint_key(&uri("work/biometrics/voiceprint/v1")));
+        assert!(is_default_voiceprint_key(&uri(
+            "default/biometrics/voiceprint/v1"
+        )));
+        assert!(!is_default_voiceprint_key(&uri(
+            "work/biometrics/voiceprint/v1"
+        )));
         assert!(!is_default_voiceprint_key(&uri("default/biometrics/")));
         assert!(!is_default_voiceprint_key(&uri("default/biometrics/other")));
         assert_eq!(app_id_of("apps/foo/x"), Some("foo"));

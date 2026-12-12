@@ -900,9 +900,7 @@ async fn validate_with_encryption<C: ConnectionTrait>(
                 let mut candidates = parents
                     .iter()
                     .zip(&parent_abilities)
-                    .flat_map(|(parent, abilities)| {
-                        abilities.iter().map(move |pc| (parent, pc))
-                    })
+                    .flat_map(|(parent, abilities)| abilities.iter().map(move |pc| (parent, pc)))
                     .filter(|(parent, pc)| {
                         c.resource.extends(&pc.resource)
                             && crate::policy_capability::ability_matches(
@@ -3923,13 +3921,10 @@ mod tests {
     async fn biometrics_grants_enforce_exact_default_voiceprint_key_and_actions() {
         use crate::events::SerializedEvent;
         let db = database().await;
-        let bio_key = format!("urn:tinycloud:encryption:{KEY_OWNER}:default/biometrics/voiceprint/v1");
+        let bio_key =
+            format!("urn:tinycloud:encryption:{KEY_OWNER}:default/biometrics/voiceprint/v1");
 
-        async fn assert_both_accept(
-            db: &sea_orm::DbConn,
-            info: util::DelegationInfo,
-            label: &str,
-        ) {
+        async fn assert_both_accept(db: &sea_orm::DbConn, info: util::DelegationInfo, label: &str) {
             precheck_standing(
                 db,
                 &SerializedEvent(info.clone(), Vec::new()),
@@ -4066,7 +4061,15 @@ mod tests {
 
         // Child delegations: decrypt is allowed, key.create and wider targets/actions are refused.
         let owner_parent = crate::hash::hash(b"bio-owner-parent");
-        insert_parent_grant(&db, owner_parent, KEY_OWNER, OTHER_DID, &bio_key, KEY_DECRYPT).await;
+        insert_parent_grant(
+            &db,
+            owner_parent,
+            KEY_OWNER,
+            OTHER_DID,
+            &bio_key,
+            KEY_DECRYPT,
+        )
+        .await;
         abilities::Entity::insert(abilities::ActiveModel {
             delegation: Set(owner_parent),
             resource: Set(bio_key.parse().unwrap()),
@@ -4126,17 +4129,28 @@ mod tests {
     #[tokio::test]
     async fn biometrics_child_delegation_rejects_preexisting_invalid_stored_proofs() {
         let db = database().await;
-        let bio_key = format!("urn:tinycloud:encryption:{KEY_OWNER}:default/biometrics/voiceprint/v1");
+        let bio_key =
+            format!("urn:tinycloud:encryption:{KEY_OWNER}:default/biometrics/voiceprint/v1");
         let bio_prefix = format!("urn:tinycloud:encryption:{KEY_OWNER}:default/biometrics/");
         const MIDDLE: &str = "did:key:z6MkpTHR8VNsBxYAAWHut2Geadd9jSwuBV8xRoAnwWsdvktH";
 
         // 1. Direct stored parent with a biometrics/ prefix.
         let bad_parent = crate::hash::hash(b"bio-stored-bad-prefix-parent");
-        insert_parent_grant(&db, bad_parent, KEY_OWNER, OTHER_DID, &bio_prefix, KEY_DECRYPT).await;
+        insert_parent_grant(
+            &db,
+            bad_parent,
+            KEY_OWNER,
+            OTHER_DID,
+            &bio_prefix,
+            KEY_DECRYPT,
+        )
+        .await;
         let child = key_grant_info(OTHER_DID, &bio_key, KEY_DECRYPT, &[bad_parent]);
         assert!(matches!(
             validate(&db, &child).await,
-            Err(Error::InvalidDelegation(DelegationError::UnauthorizedCapability(_, _)))
+            Err(Error::InvalidDelegation(
+                DelegationError::UnauthorizedCapability(_, _)
+            ))
         ));
 
         // 2. Stored valid child whose stored root ancestor held a biometrics/ prefix.
@@ -4155,7 +4169,9 @@ mod tests {
         let grandchild = key_grant_info(OTHER_DID, &bio_key, KEY_DECRYPT, &[mid_grant]);
         assert!(matches!(
             validate(&db, &grandchild).await,
-            Err(Error::InvalidDelegation(DelegationError::UnauthorizedCapability(_, _)))
+            Err(Error::InvalidDelegation(
+                DelegationError::UnauthorizedCapability(_, _)
+            ))
         ));
     }
 }
