@@ -1,11 +1,8 @@
-//! Key-context commitments and the node's capability-check boundary.
+//! Key-context commitments.
 
-use crate::derive::UnwrapRequest;
 use crate::dst::{tagged_hash, KEY_CONTEXT};
 use crate::encoding::Encoder;
-use crate::error::Error;
-use crate::identity::KeyIdentity;
-use crate::ids::{CertDigest, Epoch, KeyPath, KeyVersion, NetworkUrn, RekeyCounter, Threshold};
+use crate::ids::{CertDigest, Epoch, NetworkUrn, RekeyCounter, Threshold};
 
 /// A key context established by the crate's certificate path.
 ///
@@ -82,45 +79,9 @@ impl KeyContext {
     }
 }
 
-/// A request paired with the identity tuple authorized by the node.
-///
-/// This is a node assertion, not a certificate or an independent authorization
-/// check. Its only public constructor checks the supplied authorized tuple
-/// against the request's complete, rebuilt identity bytes.
-pub struct AuthorizedDerivation {
-    pub(crate) request: UnwrapRequest,
-}
-
-impl AuthorizedDerivation {
-    /// Construct only after the node's capability check authorized exactly
-    /// `(authorized_urn, authorized_path, version)` for this caller.
-    ///
-    /// The request's record/session mode and record nonce are preserved when
-    /// rebuilding the identity. Any mismatch returns `UnauthorizedIdentity`.
-    pub fn from_capability_check(
-        request: UnwrapRequest,
-        authorized_urn: &NetworkUrn,
-        authorized_path: &KeyPath,
-        version: KeyVersion,
-    ) -> Result<Self, Error> {
-        let rebuilt = match request.identity.nonce() {
-            Some(nonce) => KeyIdentity::record(authorized_urn, authorized_path, version, nonce)?,
-            None => KeyIdentity::session(authorized_urn, authorized_path, version)?,
-        };
-        if rebuilt.as_bytes() != request.identity.as_bytes() {
-            return Err(Error::UnauthorizedIdentity);
-        }
-        Ok(Self { request })
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::derive::{DecryptRequest, TransportSecretKey};
-    use crate::identity::KeyIdentity;
-    use crate::ids::WriteNonce;
-    use rand_chacha::{rand_core::SeedableRng, ChaCha20Rng};
     use sha2::{Digest, Sha256};
 
     fn context() -> KeyContext {
@@ -131,29 +92,6 @@ mod tests {
             CertDigest::new([3; 32]),
             Threshold::new(2, 3).unwrap(),
         )
-    }
-
-    fn request(record: bool) -> DecryptRequest {
-        let ctx = context();
-        let path = KeyPath::new("path").unwrap();
-        let id = if record {
-            KeyIdentity::record(
-                ctx.network(),
-                &path,
-                KeyVersion::new(7),
-                &WriteNonce::new([9; 16]),
-            )
-            .unwrap()
-        } else {
-            KeyIdentity::session(ctx.network(), &path, KeyVersion::new(7)).unwrap()
-        };
-        let mut rng = ChaCha20Rng::from_seed([11; 32]);
-        DecryptRequest::new(
-            &ctx,
-            id,
-            TransportSecretKey::generate(&mut rng).public_key(),
-        )
-        .unwrap()
     }
 
     #[test]
@@ -202,37 +140,6 @@ mod tests {
         mutations.push(changed);
         for changed in mutations {
             assert_ne!(ctx.digest(), changed.digest());
-        }
-    }
-
-    #[test]
-    fn capability_check_binds_exact_authorized_tuple_preserving_mode_and_nonce() {
-        for record in [false, true] {
-            let req = request(record);
-            let expected_identity = req.identity().clone();
-            let auth = AuthorizedDerivation::from_capability_check(
-                req,
-                &NetworkUrn::new("net").unwrap(),
-                &KeyPath::new("path").unwrap(),
-                KeyVersion::new(7),
-            )
-            .unwrap();
-            assert_eq!(auth.request.identity(), &expected_identity);
-            for (network, path, version) in [
-                ("other", "path", 7),
-                ("net", "other", 7),
-                ("net", "path", 8),
-            ] {
-                assert!(matches!(
-                    AuthorizedDerivation::from_capability_check(
-                        request(record),
-                        &NetworkUrn::new(network).unwrap(),
-                        &KeyPath::new(path).unwrap(),
-                        KeyVersion::new(version)
-                    ),
-                    Err(Error::UnauthorizedIdentity)
-                ));
-            }
         }
     }
 }
