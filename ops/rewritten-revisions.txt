@@ -1,0 +1,5 @@
+# Released revisions whose commit id changed in a history rewrite of main.
+# One "<old> <new>" pair per line: <old> is the id in the image's OCI
+# revision label, <new> its commit on main with the identical tree.
+# Read by scripts/ci/resolve-running-revision.sh; see docs/releasing.md.
+f8463322e5420d9bdb653ffdf124a2ce69db6a4c a1ccb6221f199c5790aa35a396edb62694cd9ffc
