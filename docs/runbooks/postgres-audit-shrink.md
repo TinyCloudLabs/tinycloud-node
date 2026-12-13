@@ -75,7 +75,7 @@ After deploying the node image, bounded retention sweeps are controlled under `[
 | `TINYCLOUD_RETENTION__MAX_BATCHES_PER_SWEEP` | `10` | Maximum transaction batches run per hourly sweep for legacy invocation edge pruning, read-audit pruning, and expired/revoked delegation pruning. |
 | `TINYCLOUD_RETENTION__PRUNE_INVOCATION_PARENT_EDGES` | `false` | Deletes historical `parent_delegation` edges whose `child` is not a stored `delegation` or `revocation`. Never deletes delegation or revocation edges. |
 | `TINYCLOUD_RETENTION__READ_AUDIT_DAYS` | unset (`None`) | When set to an integer day count, deletes unreferenced `invocation` rows (and their `invoked_abilities` and `parent_delegation` child edges) older than the retention window while preserving all writes, deletes, ordering, erasures, shared purge residue, and replay rows. |
-| `TINYCLOUD_RETENTION__DELEGATION_EXPIRED_DAYS` | unset (`None`) | When set to an integer day count, deletes expired or revoked leaf `delegation` rows past the grace window while honoring all renewal, policy, session-graph, shared-residue, and revocation-tombstone safety guards. |
+| `TINYCLOUD_RETENTION__DELEGATION_EXPIRED_DAYS` | unset (`None`) | When set to an integer day count, deletes expired or revoked leaf `delegation` rows past the grace window while honoring all renewal, policy, session-graph, shared-residue, and revocation-tombstone safety guards. Deletes commit in transactions of at most 250 whole alias families each, so the purge lock is held briefly at any `BATCH_ROWS`. |
 
 ### Rollout Sequence
 

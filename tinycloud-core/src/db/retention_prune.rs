@@ -10,13 +10,13 @@ use crate::relationships::{invoked_abilities, parent_delegations};
 use sea_orm::{
     sea_query::{Condition, Expr},
     ColumnTrait, ConnectionTrait, DbBackend, DbErr, EntityTrait, QueryFilter, QueryOrder,
-    QuerySelect, Statement, TransactionTrait,
+    QuerySelect, QueryTrait, Statement, TransactionTrait,
 };
 use std::collections::{BTreeSet, HashMap, HashSet};
 use time::OffsetDateTime;
 use tinycloud_auth::ipld_core::cid::Cid;
 
-const DELETE_CHUNK_SIZE: usize = 200;
+pub(super) const DELETE_CHUNK_SIZE: usize = 200;
 
 /// Bounded deletion of unreferenced `invocation` rows older than `older_than`
 /// under [`crate::space_purge_records::operation`].
@@ -98,6 +98,11 @@ const DISCOVERY_PAGES_PER_BATCH: u32 = 4;
 /// CID codecs under which policy tables record a delegation hash.
 const POLICY_CID_CODECS: [u64; 2] = [0x55, 0x71];
 
+/// Whole families deleted per exclusive purge-lock transaction. Each group
+/// takes the lock, reloads and re-checks its own families, and commits, so
+/// one lock hold covers a bounded amount of work at any `batch_rows`.
+pub(super) const FAMILIES_PER_LOCK: usize = 250;
+
 fn discovery_page_rows(batch_rows: u64) -> u64 {
     batch_rows.clamp(100, 1000)
 }
@@ -175,9 +180,11 @@ fn insert_cid_hash(set: &mut HashSet<Hash>, value: &str) {
     }
 }
 
-async fn policy_column_hits<C, E>(
+/// Every CID string in `columns` of the `E` rows where any of `columns`
+/// holds one of `values`: one query per table.
+async fn policy_table_hits<C, E>(
     conn: &C,
-    column: E::Column,
+    columns: &[E::Column],
     values: &[String],
     hits: &mut HashSet<Hash>,
 ) -> Result<(), DbErr>
@@ -185,15 +192,21 @@ where
     C: ConnectionTrait,
     E: EntityTrait,
 {
-    for value in E::find()
+    let mut condition = Condition::any();
+    for column in columns {
+        condition = condition.add(column.is_in(values.iter().cloned()));
+    }
+    let statement = E::find()
         .select_only()
-        .column(column)
-        .filter(column.is_in(values.iter().cloned()))
-        .into_tuple::<String>()
-        .all(conn)
-        .await?
-    {
-        insert_cid_hash(hits, &value);
+        .columns(columns.iter().copied())
+        .filter(condition)
+        .build(conn.get_database_backend());
+    for row in conn.query_all(statement).await? {
+        for index in 0..columns.len() {
+            if let Some(value) = row.try_get_by_index::<Option<String>>(index)? {
+                insert_cid_hash(hits, &value);
+            }
+        }
     }
     Ok(())
 }
@@ -214,66 +227,66 @@ async fn load_policy_references<C: ConnectionTrait>(
                     .map(move |codec| hash.to_cid(*codec).to_string())
             })
             .collect();
-        policy_column_hits::<_, policy_v3_root::Entity>(
+        policy_table_hits::<_, policy_v3_root::Entity>(
             conn,
-            policy_v3_root::Column::RootCid,
+            &[
+                policy_v3_root::Column::RootCid,
+                policy_v3_root::Column::PolicyCid,
+            ],
             &values,
             &mut hits,
         )
         .await?;
-        policy_column_hits::<_, policy_v3_root::Entity>(
+        policy_table_hits::<_, policy_v3_session::Entity>(
             conn,
-            policy_v3_root::Column::PolicyCid,
+            &[
+                policy_v3_session::Column::SessionCid,
+                policy_v3_session::Column::PolicyCid,
+            ],
             &values,
             &mut hits,
         )
         .await?;
-        policy_column_hits::<_, policy_v3_session::Entity>(
+        policy_table_hits::<_, policy_v3_registration::Entity>(
             conn,
-            policy_v3_session::Column::SessionCid,
+            &[
+                policy_v3_registration::Column::PolicyCid,
+                policy_v3_registration::Column::PolicyRootCid,
+                policy_v3_registration::Column::EnforcementRootCid,
+            ],
             &values,
             &mut hits,
         )
         .await?;
-        policy_column_hits::<_, policy_v3_session::Entity>(
+        policy_table_hits::<_, owner_share_policy::Entity>(
             conn,
-            policy_v3_session::Column::PolicyCid,
+            &[
+                owner_share_policy::Column::PolicyCid,
+                owner_share_policy::Column::RegistrationCid,
+                owner_share_policy::Column::OwnerDelegationCid,
+                owner_share_policy::Column::EnforcementDelegationCid,
+            ],
             &values,
             &mut hits,
         )
         .await?;
-        for column in [
-            policy_v3_registration::Column::PolicyCid,
-            policy_v3_registration::Column::PolicyRootCid,
-            policy_v3_registration::Column::EnforcementRootCid,
-        ] {
-            policy_column_hits::<_, policy_v3_registration::Entity>(
-                conn, column, &values, &mut hits,
-            )
-            .await?;
-        }
-        for column in [
-            owner_share_policy::Column::PolicyCid,
-            owner_share_policy::Column::RegistrationCid,
-            owner_share_policy::Column::OwnerDelegationCid,
-            owner_share_policy::Column::EnforcementDelegationCid,
-        ] {
-            policy_column_hits::<_, owner_share_policy::Entity>(conn, column, &values, &mut hits)
-                .await?;
-        }
-        policy_column_hits::<_, policy_delegation::Entity>(
+        policy_table_hits::<_, policy_delegation::Entity>(
             conn,
-            policy_delegation::Column::DelegationCid,
+            &[policy_delegation::Column::DelegationCid],
             &values,
             &mut hits,
         )
         .await?;
-        for column in [
-            policy_edge::Column::ChildCid,
-            policy_edge::Column::ParentCid,
-        ] {
-            policy_column_hits::<_, policy_edge::Entity>(conn, column, &values, &mut hits).await?;
-        }
+        policy_table_hits::<_, policy_edge::Entity>(
+            conn,
+            &[
+                policy_edge::Column::ChildCid,
+                policy_edge::Column::ParentCid,
+            ],
+            &values,
+            &mut hits,
+        )
+        .await?;
     }
     Ok(hits)
 }
@@ -803,10 +816,46 @@ pub(super) async fn select_batch<C: ConnectionTrait>(
     Ok(batch)
 }
 
-/// Deletes `families` in one short transaction under the exclusive purge
-/// lock. Each family is reloaded and every guard re-checked inside the
-/// transaction; a family that no longer passes is left whole.
+/// Deletes `families` in short transactions of at most [`FAMILIES_PER_LOCK`]
+/// whole families, each under the exclusive purge lock. Each family is
+/// reloaded and every guard re-checked inside its transaction; a family that
+/// no longer passes is left whole.
 pub(super) async fn prune_families<C: ConnectionTrait + TransactionTrait>(
+    conn: &C,
+    families: &[ApprovedFamily],
+    expired_before: OffsetDateTime,
+    tombstone_floor: OffsetDateTime,
+) -> Result<u64, DbErr> {
+    let (deleted, _) = prune_families_in_groups(
+        conn,
+        families,
+        expired_before,
+        tombstone_floor,
+        FAMILIES_PER_LOCK,
+    )
+    .await?;
+    Ok(deleted)
+}
+
+/// [`prune_families`] with `families_per_lock` whole families per lock
+/// transaction. Returns the rows deleted and the transactions committed.
+pub(super) async fn prune_families_in_groups<C: ConnectionTrait + TransactionTrait>(
+    conn: &C,
+    families: &[ApprovedFamily],
+    expired_before: OffsetDateTime,
+    tombstone_floor: OffsetDateTime,
+    families_per_lock: usize,
+) -> Result<(u64, usize), DbErr> {
+    let mut deleted = 0u64;
+    let mut transactions = 0usize;
+    for group in families.chunks(families_per_lock.max(1)) {
+        deleted += prune_family_group(conn, group, expired_before, tombstone_floor).await?;
+        transactions += 1;
+    }
+    Ok((deleted, transactions))
+}
+
+async fn prune_family_group<C: ConnectionTrait + TransactionTrait>(
     conn: &C,
     families: &[ApprovedFamily],
     expired_before: OffsetDateTime,
@@ -826,7 +875,7 @@ pub(super) async fn prune_families<C: ConnectionTrait + TransactionTrait>(
     }
 
     // Tombstones before aliases, renewal rows or revocations go.
-    let tombstones = approved
+    let tombstones: Vec<_> = approved
         .iter()
         .filter(|item| {
             item.revoked
@@ -842,7 +891,9 @@ pub(super) async fn prune_families<C: ConnectionTrait + TransactionTrait>(
             )
         })
         .collect();
-    crate::space_purge_records::insert_tombstones_with_expiry(&tx, tombstones).await?;
+    for chunk in tombstones.chunks(DELETE_CHUNK_SIZE) {
+        crate::space_purge_records::insert_tombstones_with_expiry(&tx, chunk.to_vec()).await?;
+    }
 
     let member_ids: Vec<Hash> = approved.iter().flat_map(|f| f.member_ids()).collect();
     let family_hashes: Vec<Hash> = approved
@@ -909,9 +960,10 @@ pub(super) async fn prune_families<C: ConnectionTrait + TransactionTrait>(
 ///   `4 * clamp(batch_rows, 100, 1000)` ids are read from a cursor that
 ///   advances across the sweep, grouped into `delegation_cid_alias` families
 ///   (every stored encoding sharing a canonical hash) and pre-checked.
-/// - Deletion ([`prune_families`]): one short transaction under the exclusive
-///   [`crate::space_purge_records::lock`] reloads each family, re-checks every
-///   guard and deletes whole families only.
+/// - Deletion ([`prune_families`]): short transactions of at most
+///   [`FAMILIES_PER_LOCK`] whole families, each under the exclusive
+///   [`crate::space_purge_records::lock`], reload each family, re-check every
+///   guard and delete whole families only.
 ///
 /// A family is pruned only when every member passes all guards:
 /// 1. Leaf-only: no family hash is a `parent_delegation.parent`.

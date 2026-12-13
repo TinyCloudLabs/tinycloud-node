@@ -2042,3 +2042,224 @@ async fn retention_prune_bounds_discovery_and_scopes_policy_lookup_sqlite_and_pg
         assert_bounded_discovery_and_scoped_policy_lookup(&pg.conn).await;
     }
 }
+
+/// A batch of revoked families larger than one insert chunk writes every
+/// family's tombstone, across chunk boundaries, in one transaction.
+async fn assert_tombstones_chunked_across_boundaries<C: ConnectionTrait + TransactionTrait>(
+    conn: &C,
+) {
+    let f = prune_fixture(conn, 0x8b).await;
+    let floor = f.now - Duration::seconds(60);
+    let revoked_long_ago = f.now - Duration::days(40);
+    let count = 2 * super::retention_prune::DELETE_CHUNK_SIZE + 1;
+    let mut ids = Vec::with_capacity(count);
+    for i in 0..count as u32 {
+        let mut label = b"chunked-tombstone-".to_vec();
+        label.extend_from_slice(&i.to_be_bytes());
+        let id = f.delegation(conn, &label, f.future).await;
+        label.extend_from_slice(b"-rev");
+        insert_revocation(conn, &label, &f.owner, id, revoked_long_ago).await;
+        ids.push(id);
+    }
+
+    let mut cursor = super::retention_prune::DiscoveryCursor::default();
+    let batch = super::retention_prune::select_batch(conn, &mut cursor, f.cutoff, 1000, 1000, 1)
+        .await
+        .unwrap();
+    assert_eq!(batch.families.len(), count);
+    let (deleted, transactions) = super::retention_prune::prune_families_in_groups(
+        conn,
+        &batch.families,
+        f.cutoff,
+        floor,
+        count,
+    )
+    .await
+    .unwrap();
+    assert_eq!((deleted, transactions), (count as u64, 1));
+
+    let mut tombstoned = 0;
+    for chunk in ids.chunks(100) {
+        for tombstone in revocation_tombstone::Entity::find()
+            .filter(revocation_tombstone::Column::DelegationCanonical.is_in(chunk.iter().copied()))
+            .all(conn)
+            .await
+            .unwrap()
+        {
+            assert_eq!(
+                tombstone.delegation_expiry.map(|t| t.unix_timestamp()),
+                Some(f.future.unix_timestamp())
+            );
+            tombstoned += 1;
+        }
+    }
+    assert_eq!(tombstoned, count);
+    assert_eq!(
+        delegation::Entity::find()
+            .filter(delegation::Column::Id.is_in(ids[..100].iter().copied()))
+            .count(conn)
+            .await
+            .unwrap(),
+        0
+    );
+    assert!(!exists(conn, ids[count - 1]).await);
+}
+
+#[tokio::test]
+async fn retention_prune_chunks_tombstones_across_chunk_boundaries_sqlite_and_pg() {
+    let sqlite = fresh_sqlite_db().await;
+    assert_tombstones_chunked_across_boundaries(&sqlite).await;
+    if let Some(pg) =
+        crate::test_support::PostgresTestSchema::new("retention_prune_chunked_tombstones").await
+    {
+        assert_tombstones_chunked_across_boundaries(&pg.conn).await;
+    }
+}
+
+/// Deletion commits whole families in lock groups; each group re-checks its
+/// own families. One lookup per policy table still matches every column.
+async fn assert_families_pruned_in_lock_groups<C: ConnectionTrait + TransactionTrait>(conn: &C) {
+    let f = prune_fixture(conn, 0x8d).await;
+    let floor = f.now - Duration::seconds(60);
+    let revoked_long_ago = f.now - Duration::days(40);
+    let old_s = f.old.format(&Rfc3339).unwrap();
+    let now_s = f.now.format(&Rfc3339).unwrap();
+
+    // Family A: two expired encodings.
+    let canon_a = crate::hash::hash(b"group-a-canon");
+    let a1 = f.delegation(conn, b"group-a-1", f.old).await;
+    let a2 = f.delegation(conn, b"group-a-2", f.old).await;
+    seed_alias_row(conn, a1, canon_a).await;
+    seed_alias_row(conn, a2, canon_a).await;
+
+    // Family C: two unexpired encodings, one revoked past grace.
+    let canon_c = crate::hash::hash(b"group-c-canon");
+    let c1 = f.delegation(conn, b"group-c-1", f.future).await;
+    let c2 = f.delegation(conn, b"group-c-2", f.future).await;
+    seed_alias_row(conn, c1, canon_c).await;
+    seed_alias_row(conn, c2, canon_c).await;
+    insert_revocation(conn, b"group-c-rev", &f.owner, c1, revoked_long_ago).await;
+
+    // Singles; `d` gains a child after discovery.
+    let b = f.delegation(conn, b"group-b", f.old).await;
+    let d = f.delegation(conn, b"group-d", f.old).await;
+    let e = f.delegation(conn, b"group-e", f.old).await;
+
+    // Referenced only by the last column of their table's lookup.
+    let reg_ref = f.delegation(conn, b"group-reg-enforcement", f.old).await;
+    let share_ref = f.delegation(conn, b"group-share-enforcement", f.old).await;
+    policy_v3_registration::ActiveModel {
+        policy_cid: Set(crate::hash::hash(b"group-p").to_cid(0x55).to_string()),
+        policy_bytes: Set(b"{}".to_vec()),
+        policy_digest_hex: Set("00".into()),
+        owner_did: Set(f.owner.clone()),
+        policy_root_cid: Set(crate::hash::hash(b"group-pr").to_cid(0x55).to_string()),
+        enforcement_root_cid: Set(reg_ref.to_cid(0x71).to_string()),
+        content_source_digest_hex: Set("00".into()),
+        native_projection_hash_hex: Set("00".into()),
+        attested_enforcer_binding_bytes: Set(vec![1]),
+        registered_at: Set(old_s.clone()),
+        expires_at: Set(now_s.clone()),
+    }
+    .insert(conn)
+    .await
+    .unwrap();
+    owner_share_policy::ActiveModel {
+        policy_cid: Set(crate::hash::hash(b"group-osp-pol").to_cid(0x55).to_string()),
+        registration_cid: Set(crate::hash::hash(b"group-osp-reg").to_cid(0x55).to_string()),
+        owner_delegation_cid: Set(crate::hash::hash(b"group-osp-own").to_cid(0x55).to_string()),
+        enforcement_delegation_cid: Set(share_ref.to_cid(0x55).to_string()),
+        policy_bytes: Set(vec![1]),
+        policy_bytes_format: Set(0),
+        enforcement_delegation_bytes: Set(vec![1]),
+        enforcement_delegation_bytes_format: Set(0),
+        policy_proof: Set("p".into()),
+        policy_digest: Set("d".into()),
+        matcher_digest: Set("m".into()),
+        content_source_digest: Set("s".into()),
+        owner_did: Set(f.owner.clone()),
+        share_key_did: Set(f.holder.clone()),
+        enforcer_did: Set(f.holder.clone()),
+        node_audience: Set(f.owner.clone()),
+        target_origin: Set("https://example.com".into()),
+        space_id: Set(f.kv.trim_end_matches("/kv").to_string()),
+        resource_kind: Set("kv".into()),
+        resource_path: Set("doc".into()),
+        actions: Set(serde_json::json!([])),
+        registered_at: Set(old_s.clone()),
+        expires_at: Set(now_s.clone()),
+        revoked_at: Set(None),
+    }
+    .insert(conn)
+    .await
+    .unwrap();
+
+    let mut cursor = super::retention_prune::DiscoveryCursor::default();
+    let batch = super::retention_prune::select_batch(conn, &mut cursor, f.cutoff, 100, 100, 4)
+        .await
+        .unwrap();
+    assert_eq!(batch.families.len(), 5);
+    let mut selected: Vec<Hash> = batch.families.iter().flat_map(|x| x.member_ids()).collect();
+    selected.sort();
+    let mut expected = vec![a1, a2, b, c1, c2, d, e];
+    expected.sort();
+    assert_eq!(selected, expected);
+
+    let child = f.delegation(conn, b"group-d-child", f.future).await;
+    parent_delegations::ActiveModel {
+        parent: Set(d),
+        child: Set(child),
+    }
+    .insert(conn)
+    .await
+    .unwrap();
+
+    let (deleted, transactions) =
+        super::retention_prune::prune_families_in_groups(conn, &batch.families, f.cutoff, floor, 2)
+            .await
+            .unwrap();
+    assert_eq!(transactions, 3, "5 families, 2 per lock transaction");
+    assert_eq!(deleted, 6);
+    for gone in [a1, a2, b, c1, c2, e] {
+        assert!(!exists(conn, gone).await);
+    }
+    for kept in [d, child, reg_ref, share_ref] {
+        assert!(exists(conn, kept).await);
+    }
+    for canon in [canon_a, canon_c] {
+        assert_eq!(
+            delegation_cid_alias::Entity::find()
+                .filter(delegation_cid_alias::Column::Canonical.eq(canon))
+                .count(conn)
+                .await
+                .unwrap(),
+            0
+        );
+    }
+    for key in [canon_c, c1, c2] {
+        assert!(revocation_tombstone::Entity::find_by_id(key)
+            .one(conn)
+            .await
+            .unwrap()
+            .is_some());
+    }
+
+    // What remains is still guarded on the default path.
+    assert_eq!(
+        prune_expired_delegations(conn, f.cutoff, f.now, Duration::seconds(60), 100, 5)
+            .await
+            .unwrap(),
+        0
+    );
+}
+
+#[tokio::test]
+async fn retention_prune_commits_whole_families_per_lock_group_sqlite_and_pg() {
+    let sqlite = fresh_sqlite_db().await;
+    assert_families_pruned_in_lock_groups(&sqlite).await;
+    if let Some(pg) =
+        crate::test_support::PostgresTestSchema::new("retention_prune_lock_groups").await
+    {
+        assert_families_pruned_in_lock_groups(&pg.conn).await;
+    }
+}
