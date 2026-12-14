@@ -787,12 +787,17 @@ async fn validate_capabilities<C: ConnectionTrait>(
                 // alias/implication pairs are added.
                 let mut candidates = parents
                     .iter()
-                    .flat_map(|(_, a)| a.iter())
-                    .filter(|pc| {
+                    .flat_map(|(parent, a)| a.iter().map(move |pc| (*parent, pc)))
+                    .filter(|(parent, pc)| {
                         c.resource.extends(&pc.resource)
                             && crate::policy_capability::ability_matches(
                                 pc.ability.as_ref().as_ref(),
                                 c.ability.as_ref().as_ref(),
+                            )
+                            && crate::models::delegation::biometrics_grant_capability_allowed(
+                                &pc.resource,
+                                pc.ability.as_ref().as_ref(),
+                                &parent.delegator,
                             )
                     })
                     .peekable();
@@ -807,7 +812,7 @@ async fn validate_capabilities<C: ConnectionTrait>(
 
                 let mut last_reason: Option<String> = None;
                 let mut authorized = false;
-                for pc in candidates {
+                for (_, pc) in candidates {
                     match ability_caveats_contain_child(
                         c.ability.as_ref().as_ref(),
                         &pc.caveats,
@@ -838,11 +843,16 @@ async fn validate_capabilities<C: ConnectionTrait>(
                 ) {
                     return Err(InvocationError::UnsupportedCaveat(reason).into());
                 }
-                let covers = |ability: &abilities::Model| {
+                let covers = |row: &delegation::Model, ability: &abilities::Model| {
                     c.resource.extends(&ability.resource)
                         && crate::policy_capability::ability_matches(
                             ability.ability.as_ref().as_ref(),
                             c.ability.as_ref().as_ref(),
+                        )
+                        && crate::models::delegation::biometrics_grant_capability_allowed(
+                            &ability.resource,
+                            ability.ability.as_ref().as_ref(),
+                            &row.delegator,
                         )
                         && ability_caveats_contain_child(
                             c.ability.as_ref().as_ref(),
@@ -3393,6 +3403,336 @@ mod tests {
                 matches!(
                     &err,
                     Error::InvalidInvocation(InvocationError::MissingParents)
+                ),
+                "{label}: unexpected rejection: {err:?}"
+            );
+        }
+    }
+
+    /// Delegated biometrics invocations allow exact `default/biometrics/voiceprint/v1`
+    /// from valid owner/child chains and refuse pre-existing stored proofs that violate
+    /// the biometrics grant contract.
+    #[tokio::test]
+    async fn biometrics_invocation_enforces_grant_rules_across_stored_proofs() {
+        const KEY_MIDDLE: &str = "did:pkh:eip155:1:0x0000000000000000000000000000000000000001";
+        let db = empty_db().await;
+        for actor_id in [KEY_OWNER, KEY_MIDDLE, KEY_OTHER] {
+            actor::ActiveModel {
+                id: Set(actor_id.to_string()),
+            }
+            .insert(&db)
+            .await
+            .unwrap();
+        }
+
+        async fn insert_grant(
+            db: &sea_orm::DatabaseConnection,
+            id: Hash,
+            delegator: &str,
+            delegatee: &str,
+            resource: &str,
+            ability: &str,
+            parents: &[Hash],
+        ) {
+            delegation::ActiveModel {
+                id: Set(id),
+                delegator: Set(delegator.to_string()),
+                delegatee: Set(delegatee.to_string()),
+                expiry: Set(None),
+                issued_at: Set(None),
+                not_before: Set(None),
+                facts: Set(None),
+                serialization: Set(id.as_ref().to_vec()),
+                serialization_format: Set(0),
+                first_seen_at: Default::default(),
+            }
+            .insert(db)
+            .await
+            .unwrap();
+            delegation_mode::ActiveModel {
+                delegation_id: Set(id),
+                mode: Set("attenuable".to_string()),
+            }
+            .insert(db)
+            .await
+            .unwrap();
+            abilities::ActiveModel {
+                delegation: Set(id),
+                resource: Set(resource.parse().unwrap()),
+                ability: Set(ability.to_string().try_into().unwrap()),
+                caveats: Set(Caveats::default()),
+            }
+            .insert(db)
+            .await
+            .unwrap();
+            for p in parents {
+                parent_delegations::ActiveModel {
+                    parent: Set(*p),
+                    child: Set(id),
+                }
+                .insert(db)
+                .await
+                .unwrap();
+            }
+        }
+
+        let exact_default =
+            format!("urn:tinycloud:encryption:{KEY_OWNER}:default/biometrics/voiceprint/v1");
+        let decrypt = "tinycloud.encryption/decrypt";
+        let create = "tinycloud.encryption/key.create";
+
+        // 1. Valid owner grant (decrypt) and owner grant (key.create) admit invocation.
+        let owner_decrypt = crate::hash::hash(b"bio-inv-owner-decrypt");
+        insert_grant(
+            &db,
+            owner_decrypt,
+            KEY_OWNER,
+            KEY_OTHER,
+            &exact_default,
+            decrypt,
+            &[],
+        )
+        .await;
+        crate::models::invocation::authorize_holder(
+            &db,
+            KEY_OTHER,
+            &[caveat_capability(
+                &exact_default,
+                decrypt,
+                Caveats::default(),
+            )],
+            &[owner_decrypt.to_cid(0x55)],
+            OffsetDateTime::now_utc(),
+        )
+        .await
+        .expect("owner decrypt grant admits exact voiceprint decrypt");
+
+        let owner_create = crate::hash::hash(b"bio-inv-owner-create");
+        insert_grant(
+            &db,
+            owner_create,
+            KEY_OWNER,
+            KEY_OTHER,
+            &exact_default,
+            create,
+            &[],
+        )
+        .await;
+        crate::models::invocation::authorize_holder(
+            &db,
+            KEY_OTHER,
+            &[caveat_capability(
+                &exact_default,
+                create,
+                Caveats::default(),
+            )],
+            &[owner_create.to_cid(0x55)],
+            OffsetDateTime::now_utc(),
+        )
+        .await
+        .expect("owner key.create grant admits exact voiceprint key.create");
+
+        // 2. Valid owner -> child (decrypt) chain admits invocation.
+        let owner_to_mid = crate::hash::hash(b"bio-inv-owner-mid-decrypt");
+        let mid_to_other = crate::hash::hash(b"bio-inv-mid-other-decrypt");
+        insert_grant(
+            &db,
+            owner_to_mid,
+            KEY_OWNER,
+            KEY_MIDDLE,
+            &exact_default,
+            decrypt,
+            &[],
+        )
+        .await;
+        insert_grant(
+            &db,
+            mid_to_other,
+            KEY_MIDDLE,
+            KEY_OTHER,
+            &exact_default,
+            decrypt,
+            &[owner_to_mid],
+        )
+        .await;
+        crate::models::invocation::authorize_holder(
+            &db,
+            KEY_OTHER,
+            &[caveat_capability(
+                &exact_default,
+                decrypt,
+                Caveats::default(),
+            )],
+            &[mid_to_other.to_cid(0x55)],
+            OffsetDateTime::now_utc(),
+        )
+        .await
+        .expect("child decrypt chain admits exact voiceprint decrypt");
+
+        // 3. Stored non-conforming grants (prefixes, non-default, other path, disallowed action, child key.create)
+        //    are all rejected during proof evaluation.
+        let bio_prefix = format!("urn:tinycloud:encryption:{KEY_OWNER}:default/biometrics/");
+        let bad_prefix_decrypt = crate::hash::hash(b"bio-inv-bad-prefix-decrypt");
+        insert_grant(
+            &db,
+            bad_prefix_decrypt,
+            KEY_OWNER,
+            KEY_OTHER,
+            &bio_prefix,
+            decrypt,
+            &[],
+        )
+        .await;
+
+        let bad_prefix_create = crate::hash::hash(b"bio-inv-bad-prefix-create");
+        insert_grant(
+            &db,
+            bad_prefix_create,
+            KEY_OWNER,
+            KEY_OTHER,
+            &bio_prefix,
+            create,
+            &[],
+        )
+        .await;
+
+        let bad_work =
+            format!("urn:tinycloud:encryption:{KEY_OWNER}:work/biometrics/voiceprint/v1");
+        let bad_work_grant = crate::hash::hash(b"bio-inv-bad-work");
+        insert_grant(
+            &db,
+            bad_work_grant,
+            KEY_OWNER,
+            KEY_OTHER,
+            &bad_work,
+            decrypt,
+            &[],
+        )
+        .await;
+
+        let bad_other = format!("urn:tinycloud:encryption:{KEY_OWNER}:default/biometrics/other");
+        let bad_other_grant = crate::hash::hash(b"bio-inv-bad-other");
+        insert_grant(
+            &db,
+            bad_other_grant,
+            KEY_OWNER,
+            KEY_OTHER,
+            &bad_other,
+            decrypt,
+            &[],
+        )
+        .await;
+
+        let bad_block_grant = crate::hash::hash(b"bio-inv-bad-block");
+        insert_grant(
+            &db,
+            bad_block_grant,
+            KEY_OWNER,
+            KEY_OTHER,
+            &exact_default,
+            "tinycloud.encryption/key.block",
+            &[],
+        )
+        .await;
+
+        let owner_create_mid = crate::hash::hash(b"bio-inv-owner-mid-create");
+        let bad_child_create = crate::hash::hash(b"bio-inv-bad-child-create");
+        insert_grant(
+            &db,
+            owner_create_mid,
+            KEY_OWNER,
+            KEY_MIDDLE,
+            &exact_default,
+            create,
+            &[],
+        )
+        .await;
+        insert_grant(
+            &db,
+            bad_child_create,
+            KEY_MIDDLE,
+            KEY_OTHER,
+            &exact_default,
+            create,
+            &[owner_create_mid],
+        )
+        .await;
+
+        let bad_ancestor_root = crate::hash::hash(b"bio-inv-bad-ancestor-root");
+        let child_of_bad_root = crate::hash::hash(b"bio-inv-child-of-bad-root");
+        insert_grant(
+            &db,
+            bad_ancestor_root,
+            KEY_OWNER,
+            KEY_MIDDLE,
+            &bio_prefix,
+            decrypt,
+            &[],
+        )
+        .await;
+        insert_grant(
+            &db,
+            child_of_bad_root,
+            KEY_MIDDLE,
+            KEY_OTHER,
+            &exact_default,
+            decrypt,
+            &[bad_ancestor_root],
+        )
+        .await;
+
+        for (label, proof, resource, ability) in [
+            (
+                "prefix decrypt",
+                bad_prefix_decrypt,
+                exact_default.as_str(),
+                decrypt,
+            ),
+            (
+                "prefix key.create",
+                bad_prefix_create,
+                exact_default.as_str(),
+                create,
+            ),
+            ("work network", bad_work_grant, bad_work.as_str(), decrypt),
+            (
+                "other biometrics path",
+                bad_other_grant,
+                bad_other.as_str(),
+                decrypt,
+            ),
+            (
+                "key.block on voiceprint",
+                bad_block_grant,
+                exact_default.as_str(),
+                "tinycloud.encryption/key.block",
+            ),
+            (
+                "child holding key.create",
+                bad_child_create,
+                exact_default.as_str(),
+                create,
+            ),
+            (
+                "valid child with prefix ancestor",
+                child_of_bad_root,
+                exact_default.as_str(),
+                decrypt,
+            ),
+        ] {
+            let err = crate::models::invocation::authorize_holder(
+                &db,
+                KEY_OTHER,
+                &[caveat_capability(resource, ability, Caveats::default())],
+                &[proof.to_cid(0x55)],
+                OffsetDateTime::now_utc(),
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                matches!(
+                    &err,
+                    Error::InvalidInvocation(InvocationError::UnauthorizedAction(_, _))
                 ),
                 "{label}: unexpected rejection: {err:?}"
             );
