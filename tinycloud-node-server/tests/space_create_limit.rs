@@ -1,5 +1,8 @@
 //! TC-4519: the optional node-wide limit on NEW space creation through
-//! `POST /delegate`. Runs the real node (`tinycloud::app`) on in-memory SQLite.
+//! `POST /delegate`. Runs the real node (`tinycloud::app`) on in-memory SQLite and,
+//! when the PostgreSQL gate is open (CI), on a private PostgreSQL schema.
+
+mod common;
 
 use anyhow::{anyhow, Context, Result};
 use k256::ecdsa::SigningKey;
@@ -14,7 +17,7 @@ use tinycloud_auth::{
     cacaos::siwe::{encode_eip55, Message},
     resource::SpaceId,
 };
-use tinycloud_core::sea_orm::{ConnectionTrait, Statement};
+use tinycloud_core::sea_orm::{ConnectionTrait, Database, Statement};
 use tinycloud_sdk_wasm::host::{
     generate_host_siwe_message, siwe_to_delegation_headers, SignedMessage,
 };
@@ -94,11 +97,40 @@ impl Account {
     }
 }
 
-async fn node(limit: Option<(u32, u32)>) -> Result<(Client, tempfile::TempDir)> {
+/// A node on in-memory SQLite, or (`postgres_test`) on a private schema of the
+/// gated PostgreSQL server; `None` when that gate skips the test. The second
+/// value is the PostgreSQL URL and schema to drop afterwards.
+async fn node(
+    limit: Option<(u32, u32)>,
+    postgres_test: Option<&str>,
+) -> Result<Option<(Client, tempfile::TempDir, Option<(String, String)>)>> {
     let dir = tempfile::tempdir()?;
     let mut config = tinycloud::config::Config::default();
     config.storage.datadir = dir.path().into();
-    config.storage.database = Some("sqlite::memory:".into());
+    let mut schema = None;
+    config.storage.database = Some(match postgres_test {
+        None => "sqlite::memory:".into(),
+        Some(test) => {
+            let Some(url) = common::postgres_test_url(test) else {
+                return Ok(None);
+            };
+            let name = format!(
+                "tc4519_{}_{}",
+                std::process::id(),
+                time::OffsetDateTime::now_utc().unix_timestamp_nanos() % 1_000_000_000_000
+            );
+            Database::connect(url.as_str())
+                .await?
+                .execute_unprepared(&format!("CREATE SCHEMA {name}"))
+                .await?;
+            let mut scoped = reqwest::Url::parse(&url)?;
+            scoped
+                .query_pairs_mut()
+                .append_pair("options", &format!("-c search_path={name}"));
+            schema = Some((url, name));
+            scoped.to_string()
+        }
+    });
     config.keys = serde_json::from_value(json!({
         "type": "static",
         "secret": base64::encode_config([57; 32], base64::URL_SAFE_NO_PAD),
@@ -113,10 +145,11 @@ async fn node(limit: Option<(u32, u32)>) -> Result<(Client, tempfile::TempDir)> 
         ..rocket::Config::default()
     })
     .merge(Serialized::defaults(&config));
-    Ok((Client::tracked(tinycloud::app(&figment).await?).await?, dir))
+    let client = Client::tracked(tinycloud::app(&figment).await?).await?;
+    Ok(Some((client, dir, schema)))
 }
 
-async fn space_rows(client: &Client) -> Result<i64> {
+async fn rows(client: &Client, table: &str) -> Result<i64> {
     let conn = client
         .rocket()
         .state::<tinycloud::TinyCloud>()
@@ -125,44 +158,72 @@ async fn space_rows(client: &Client) -> Result<i64> {
     let row = conn
         .query_one(Statement::from_string(
             conn.get_database_backend(),
-            "SELECT COUNT(*) AS n FROM space".to_string(),
+            format!("SELECT COUNT(*) AS n FROM {table}"),
         ))
         .await?
         .context("count row")?;
     Ok(row.try_get("", "n")?)
 }
 
-#[tokio::test]
-async fn an_empty_bucket_refuses_a_new_space_writes_nothing_and_spares_a_rehost() -> Result<()> {
-    let (client, _dir) = node(Some((1, 1))).await?;
+/// Burst 1: the first new space is hosted, the second is refused with 429 and
+/// nothing is written for it, and a re-host of the first still succeeds.
+async fn empty_bucket_scenario(client: &Client) -> Result<()> {
     let account = Account::new()?;
     let (first, second) = (account.space("first")?, account.space("second")?);
 
-    let (status, body) = account.host(&client, &first, 3).await?;
+    let (status, body) = account.host(client, &first, 3).await?;
     assert_eq!(status, Status::Ok, "{body}");
-    assert_eq!(space_rows(&client).await?, 1);
+    assert_eq!(rows(client, "space").await?, 1);
 
-    // The bucket (burst 1) is now empty: a NEW space is refused, nothing written.
-    let (status, body) = account.host(&client, &second, 3).await?;
+    let delegations = rows(client, "delegation").await?;
+    let (status, body) = account.host(client, &second, 3).await?;
     assert_eq!(status, Status::TooManyRequests, "{body}");
     assert_eq!(body, "space_creation_rate_limited");
-    assert_eq!(space_rows(&client).await?, 1);
+    assert_eq!(rows(client, "space").await?, 1);
+    assert_eq!(rows(client, "delegation").await?, delegations);
 
-    // A re-host of the existing space costs no token and still succeeds.
-    let (status, body) = account.host(&client, &first, 2).await?;
+    let (status, body) = account.host(client, &first, 2).await?;
     assert_eq!(status, Status::Ok, "{body}");
-    assert_eq!(space_rows(&client).await?, 1);
+    assert_eq!(rows(client, "space").await?, 1);
     Ok(())
 }
 
 #[tokio::test]
+async fn an_empty_bucket_refuses_a_new_space_writes_nothing_and_spares_a_rehost() -> Result<()> {
+    let (client, _dir, _) = node(Some((1, 1)), None).await?.context("sqlite node")?;
+    empty_bucket_scenario(&client).await
+}
+
+#[tokio::test]
+async fn postgres_an_empty_bucket_refuses_a_new_space_writes_nothing_and_spares_a_rehost(
+) -> Result<()> {
+    let Some((client, _dir, schema)) = node(
+        Some((1, 1)),
+        Some("postgres_an_empty_bucket_refuses_a_new_space_writes_nothing_and_spares_a_rehost"),
+    )
+    .await?
+    else {
+        return Ok(());
+    };
+    let outcome = empty_bucket_scenario(&client).await;
+    if let Some((url, name)) = schema {
+        drop(client);
+        Database::connect(url.as_str())
+            .await?
+            .execute_unprepared(&format!("DROP SCHEMA {name} CASCADE"))
+            .await?;
+    }
+    outcome
+}
+
+#[tokio::test]
 async fn with_the_limit_off_every_new_space_is_hosted() -> Result<()> {
-    let (client, _dir) = node(None).await?;
+    let (client, _dir, _) = node(None, None).await?.context("sqlite node")?;
     let account = Account::new()?;
     for name in ["a", "b", "c"] {
         let (status, body) = account.host(&client, &account.space(name)?, 3).await?;
         assert_eq!(status, Status::Ok, "{body}");
     }
-    assert_eq!(space_rows(&client).await?, 3);
+    assert_eq!(rows(&client, "space").await?, 3);
     Ok(())
 }

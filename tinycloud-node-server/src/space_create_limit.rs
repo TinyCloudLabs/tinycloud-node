@@ -42,6 +42,25 @@ struct State {
     reported: Instant,
 }
 
+/// Request guard for the managed limiter that never fails and never aborts launch.
+///
+/// A `&State<SpaceCreateLimiter>` parameter would make every Rocket instance that
+/// mounts `/delegate` (every test harness included) refuse to launch unless it
+/// managed the limiter. This guard reads the state off the Rocket instance
+/// instead: no managed limiter means no limit.
+pub struct MaybeLimiter<'r>(pub Option<&'r SpaceCreateLimiter>);
+
+#[rocket::async_trait]
+impl<'r> rocket::request::FromRequest<'r> for MaybeLimiter<'r> {
+    type Error = std::convert::Infallible;
+
+    async fn from_request(
+        request: &'r rocket::Request<'_>,
+    ) -> rocket::request::Outcome<Self, Self::Error> {
+        rocket::request::Outcome::Success(Self(request.rocket().state::<SpaceCreateLimiter>()))
+    }
+}
+
 #[derive(Debug)]
 pub struct SpaceCreateLimiter {
     enabled: bool,
