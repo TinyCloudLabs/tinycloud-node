@@ -2263,3 +2263,344 @@ async fn retention_prune_commits_whole_families_per_lock_group_sqlite_and_pg() {
         assert_families_pruned_in_lock_groups(&pg.conn).await;
     }
 }
+
+async fn insert_space<C: ConnectionTrait>(conn: &C, owner: &str, name: &str) -> SpaceIdWrap {
+    let space: SpaceId = format!("tinycloud:{}:{name}", owner.strip_prefix("did:").unwrap())
+        .parse()
+        .unwrap();
+    let space = SpaceIdWrap(space);
+    space::ActiveModel {
+        id: Set(space.clone()),
+    }
+    .insert(conn)
+    .await
+    .unwrap();
+    space
+}
+
+async fn insert_epoch<C: ConnectionTrait>(
+    conn: &C,
+    space: &SpaceIdWrap,
+    label: &[u8],
+    seq: i64,
+) -> Hash {
+    let id = crate::hash::hash(label);
+    epoch::ActiveModel {
+        seq: Set(seq),
+        id: Set(id),
+        space: Set(space.clone()),
+    }
+    .insert(conn)
+    .await
+    .unwrap();
+    id
+}
+
+async fn insert_history_entry<C: ConnectionTrait>(
+    conn: &C,
+    space: &SpaceIdWrap,
+    (epoch, seq): (Hash, i64),
+    epoch_seq: i64,
+    event: Hash,
+) {
+    event_order::ActiveModel {
+        seq: Set(seq),
+        epoch: Set(epoch),
+        epoch_seq: Set(epoch_seq),
+        event: Set(event),
+        space: Set(space.clone()),
+    }
+    .insert(conn)
+    .await
+    .unwrap();
+}
+
+async fn history_entries<C: ConnectionTrait>(conn: &C, event: Hash) -> usize {
+    event_order::Entity::find()
+        .filter(event_order::Column::Event.eq(event))
+        .all(conn)
+        .await
+        .unwrap()
+        .len()
+}
+
+async fn newest_seq<C: ConnectionTrait>(conn: &C, space: &SpaceIdWrap) -> Option<i64> {
+    event_order::Entity::find()
+        .filter(event_order::Column::Space.eq(space.clone()))
+        .select_only()
+        .column_as(event_order::Column::Seq.max(), "max_seq")
+        .into_tuple::<Option<i64>>()
+        .one(conn)
+        .await
+        .unwrap()
+        .flatten()
+}
+
+/// Pruned delegations and revocations take their `event_order` entries with
+/// them, in every space. Live records, unrelated events, epochs and each
+/// space's newest entry stay; a family whose entry is its space's newest
+/// waits for a later sweep.
+async fn assert_history_entries_pruned_with_records<C: ConnectionTrait + TransactionTrait>(
+    conn: &C,
+) {
+    let f = prune_fixture(conn, 0x8f).await;
+    let revoked_long_ago = f.now - Duration::days(40);
+    let space = insert_space(conn, &f.owner, "history-a").await;
+    let other = insert_space(conn, &f.owner, "history-b").await;
+    let e0 = (insert_epoch(conn, &space, b"history-a-0", 0).await, 0);
+    let e1 = (insert_epoch(conn, &space, b"history-a-1", 1).await, 1);
+    let e2 = (insert_epoch(conn, &space, b"history-a-2", 2).await, 2);
+    let e3 = (insert_epoch(conn, &space, b"history-a-3", 3).await, 3);
+    let o0 = (insert_epoch(conn, &other, b"history-b-0", 0).await, 0);
+    let o1 = (insert_epoch(conn, &other, b"history-b-1", 1).await, 1);
+
+    // Expired, ordered in both spaces.
+    let expired = f.delegation(conn, b"history-expired", f.old).await;
+    insert_history_entry(conn, &space, e0, 0, expired).await;
+    insert_history_entry(conn, &other, o0, 0, expired).await;
+    // Alias family: both encodings ordered.
+    let canon = crate::hash::hash(b"history-twin-canon");
+    let twin_a = f.delegation(conn, b"history-twin-a", f.old).await;
+    let twin_b = f.delegation(conn, b"history-twin-b", f.old).await;
+    seed_alias_row(conn, twin_a, canon).await;
+    seed_alias_row(conn, twin_b, canon).await;
+    insert_history_entry(conn, &space, e0, 1, twin_a).await;
+    insert_history_entry(conn, &space, e1, 0, twin_b).await;
+    // Revoked past grace; delegation and revocation both ordered.
+    let revoked = f.delegation(conn, b"history-revoked", f.future).await;
+    let rev = insert_revocation(
+        conn,
+        b"history-revoked-rev",
+        &f.owner,
+        revoked,
+        revoked_long_ago,
+    )
+    .await;
+    insert_history_entry(conn, &space, e1, 1, revoked).await;
+    insert_history_entry(conn, &space, e2, 0, rev).await;
+    // Live delegation and an unrelated event stay.
+    let live = f.delegation(conn, b"history-live", f.future).await;
+    insert_history_entry(conn, &space, e2, 1, live).await;
+    let unrelated = crate::hash::hash(b"history-unrelated-event");
+    insert_history_entry(conn, &space, e2, 2, unrelated).await;
+    insert_history_entry(conn, &other, o1, 0, unrelated).await;
+    // Expired, but its entry is the space's newest.
+    let head = f.delegation(conn, b"history-head", f.old).await;
+    insert_history_entry(conn, &space, e3, 0, head).await;
+
+    let deleted = prune_expired_delegations(conn, f.cutoff, f.now, Duration::seconds(60), 100, 5)
+        .await
+        .unwrap();
+    assert_eq!(deleted, 4);
+    for gone in [expired, twin_a, twin_b, revoked] {
+        assert!(!exists(conn, gone).await);
+        assert_eq!(history_entries(conn, gone).await, 0);
+    }
+    assert!(revocation::Entity::find_by_id(rev)
+        .one(conn)
+        .await
+        .unwrap()
+        .is_none());
+    assert_eq!(history_entries(conn, rev).await, 0);
+    assert!(revocation_tombstone::Entity::find_by_id(revoked)
+        .one(conn)
+        .await
+        .unwrap()
+        .is_some());
+
+    assert!(exists(conn, live).await);
+    assert_eq!(history_entries(conn, live).await, 1);
+    assert_eq!(history_entries(conn, unrelated).await, 2);
+    assert!(exists(conn, head).await);
+    assert_eq!(history_entries(conn, head).await, 1);
+    assert_eq!(newest_seq(conn, &space).await, Some(3));
+    assert_eq!(newest_seq(conn, &other).await, Some(1));
+    assert_eq!(epoch::Entity::find().count(conn).await.unwrap(), 6);
+
+    // A newer event lands; the next sweep takes the former head.
+    let e4 = (insert_epoch(conn, &space, b"history-a-4", 4).await, 4);
+    let newer = crate::hash::hash(b"history-newer-event");
+    insert_history_entry(conn, &space, e4, 0, newer).await;
+    let deleted = prune_expired_delegations(conn, f.cutoff, f.now, Duration::seconds(60), 100, 5)
+        .await
+        .unwrap();
+    assert_eq!(deleted, 1);
+    assert!(!exists(conn, head).await);
+    assert_eq!(history_entries(conn, head).await, 0);
+    assert_eq!(history_entries(conn, newer).await, 1);
+    assert!(exists(conn, live).await);
+    assert_eq!(history_entries(conn, live).await, 1);
+    assert_eq!(newest_seq(conn, &space).await, Some(4));
+    assert_eq!(epoch::Entity::find().count(conn).await.unwrap(), 7);
+}
+
+#[tokio::test]
+async fn retention_prune_deletes_history_entries_with_records_sqlite_and_pg() {
+    let sqlite = fresh_sqlite_db().await;
+    assert_history_entries_pruned_with_records(&sqlite).await;
+    if let Some(pg) =
+        crate::test_support::PostgresTestSchema::new("retention_prune_history_entries").await
+    {
+        assert_history_entries_pruned_with_records(&pg.conn).await;
+    }
+}
+
+/// History entries are looked up and deleted in chunks across family and
+/// lock-group boundaries.
+async fn assert_history_entries_chunked<C: ConnectionTrait + TransactionTrait>(conn: &C) {
+    let f = prune_fixture(conn, 0x91).await;
+    let space = insert_space(conn, &f.owner, "history-chunks").await;
+    let e0 = (insert_epoch(conn, &space, b"history-chunks-0", 0).await, 0);
+    let e1 = (insert_epoch(conn, &space, b"history-chunks-1", 1).await, 1);
+    let count = 2 * super::retention_prune::DELETE_CHUNK_SIZE + 1;
+    let mut ids = Vec::with_capacity(count);
+    for i in 0..count {
+        let id = f
+            .delegation(conn, format!("history-chunk-{i}").as_bytes(), f.old)
+            .await;
+        insert_history_entry(conn, &space, e0, i as i64, id).await;
+        ids.push(id);
+    }
+    let newest = crate::hash::hash(b"history-chunks-newest");
+    insert_history_entry(conn, &space, e1, 0, newest).await;
+
+    let deleted = prune_expired_delegations(
+        conn,
+        f.cutoff,
+        f.now,
+        Duration::seconds(60),
+        count as u64,
+        1,
+    )
+    .await
+    .unwrap();
+    assert_eq!(deleted, count as u64);
+    assert_eq!(
+        event_order::Entity::find()
+            .filter(event_order::Column::Space.eq(space.clone()))
+            .count(conn)
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(history_entries(conn, newest).await, 1);
+    assert_eq!(newest_seq(conn, &space).await, Some(1));
+}
+
+#[tokio::test]
+async fn retention_prune_chunks_history_entries_sqlite_and_pg() {
+    let sqlite = fresh_sqlite_db().await;
+    assert_history_entries_chunked(&sqlite).await;
+    if let Some(pg) =
+        crate::test_support::PostgresTestSchema::new("retention_prune_history_chunks").await
+    {
+        assert_history_entries_chunked(&pg.conn).await;
+    }
+}
+
+/// Signed delegations and revocations committed through `transact` are
+/// ordered under the hashes the pruner deletes by.
+async fn assert_transacted_history_pruned(conn: DatabaseConnection) {
+    let db = SpaceDatabase::new(
+        conn.clone(),
+        MemoryStore::default(),
+        StaticSecret::new(vec![0x42; 32]).unwrap(),
+    )
+    .await
+    .unwrap();
+    let (_, owner_did, _) = key(0x93);
+    let (_, holder, _) = key(0x94);
+    insert_actor(&conn, &owner_did).await;
+    let space = insert_space(&conn, &owner_did, "default").await;
+    let kv = format!("{}/kv/doc", space.0);
+    let now = OffsetDateTime::now_utc();
+    let future_exp = (now + Duration::days(30)).unix_timestamp();
+
+    let signed = token(
+        0x93,
+        &holder,
+        &kv,
+        "tinycloud.kv/get",
+        &[],
+        "history-transacted",
+        future_exp,
+    );
+    let del_id = cid_of(&signed);
+    db.delegate(deleg(&signed))
+        .await
+        .map_err(|e| e.to_string())
+        .unwrap();
+    let rev_tok = token(
+        0x93,
+        &owner_did,
+        &format!("urn:cid:{}", del_id.to_cid(0x55)),
+        "tinycloud.delegation/revoke",
+        &[],
+        "history-transacted-revoke",
+        (now + Duration::minutes(10)).unix_timestamp(),
+    );
+    db.revoke(Revocation::from_header_ser::<TinyCloudRevocation>(&rev_tok).unwrap())
+        .await
+        .map_err(|e| e.to_string())
+        .unwrap();
+    let rev_id = revocation::Entity::find()
+        .filter(revocation::Column::Revoked.eq(del_id))
+        .one(&conn)
+        .await
+        .unwrap()
+        .unwrap()
+        .id;
+    let later = token(
+        0x93,
+        &holder,
+        &kv,
+        "tinycloud.kv/get",
+        &[],
+        "history-transacted-later",
+        future_exp,
+    );
+    let later_id = cid_of(&later);
+    db.delegate(deleg(&later))
+        .await
+        .map_err(|e| e.to_string())
+        .unwrap();
+    assert_eq!(history_entries(&conn, del_id).await, 1);
+    assert_eq!(history_entries(&conn, rev_id).await, 1);
+    assert_eq!(history_entries(&conn, later_id).await, 1);
+    let newest = newest_seq(&conn, &space).await;
+
+    revocation::Entity::update_many()
+        .col_expr(
+            revocation::Column::RevokedAt,
+            sea_orm::sea_query::Expr::value(now - Duration::days(40)),
+        )
+        .filter(revocation::Column::Revoked.eq(del_id))
+        .exec(&conn)
+        .await
+        .unwrap();
+    let pruned = prune_expired_delegations(
+        &conn,
+        now - Duration::days(30),
+        now,
+        Duration::seconds(60),
+        50,
+        5,
+    )
+    .await
+    .unwrap();
+    assert_eq!(pruned, 1);
+    assert_eq!(history_entries(&conn, del_id).await, 0);
+    assert_eq!(history_entries(&conn, rev_id).await, 0);
+    assert_eq!(history_entries(&conn, later_id).await, 1);
+    assert_eq!(newest_seq(&conn, &space).await, newest);
+}
+
+#[tokio::test]
+async fn retention_prune_deletes_transacted_history_entries_sqlite_and_pg() {
+    assert_transacted_history_pruned(fresh_sqlite_db().await).await;
+    if let Some(pg) =
+        crate::test_support::PostgresTestSchema::new("retention_prune_transacted_history").await
+    {
+        assert_transacted_history_pruned(pg.conn.clone()).await;
+    }
+}

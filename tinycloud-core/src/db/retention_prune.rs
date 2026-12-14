@@ -1,4 +1,6 @@
 //! Bounded read-audit invocation and expired/revoked leaf delegation pruners.
+//! The delegation pruner also deletes the `event_order` history entries of
+//! the delegations and revocations it deletes.
 
 use crate::hash::Hash;
 use crate::models::{
@@ -455,6 +457,75 @@ async fn load_renewal_rows<C: ConnectionTrait>(
     Ok((stamps, leases))
 }
 
+fn hash_values(hashes: &[Hash]) -> (String, Vec<sea_orm::Value>) {
+    let placeholders = (1..=hashes.len())
+        .map(|i| format!("${i}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let values = hashes
+        .iter()
+        .copied()
+        .map(|h| Vec::<u8>::from(h).into())
+        .collect();
+    (placeholders, values)
+}
+
+/// Hashes among `events` with an `event_order` entry at its space's newest
+/// `seq`. A space's next event takes `MAX(event_order.seq) + 1`, so such an
+/// entry, and the records it orders, stay until a newer event lands there.
+async fn load_history_heads<C: ConnectionTrait>(
+    conn: &C,
+    events: &[Hash],
+) -> Result<HashSet<Hash>, DbErr> {
+    let backend = conn.get_database_backend();
+    let mut heads = HashSet::new();
+    for chunk in events.chunks(DELETE_CHUNK_SIZE) {
+        let (placeholders, values) = hash_values(chunk);
+        for row in conn
+            .query_all(Statement::from_sql_and_values(
+                backend,
+                format!(
+                    "SELECT DISTINCT e.event FROM event_order e \
+                     WHERE e.event IN ({placeholders}) \
+                       AND e.seq >= (SELECT MAX(m.seq) FROM event_order m WHERE m.space = e.space)"
+                ),
+                values,
+            ))
+            .await?
+        {
+            heads.insert(row.try_get::<Hash>("", "event")?);
+        }
+    }
+    Ok(heads)
+}
+
+/// Deletes the `event_order` entries of `events`, in chunks. An entry at its
+/// space's newest `seq` is never deleted, so every space keeps its sequence.
+async fn delete_history_entries<C: ConnectionTrait>(
+    conn: &C,
+    events: &[Hash],
+) -> Result<u64, DbErr> {
+    let backend = conn.get_database_backend();
+    let mut deleted = 0u64;
+    for chunk in events.chunks(DELETE_CHUNK_SIZE) {
+        let (placeholders, values) = hash_values(chunk);
+        deleted += conn
+            .execute(Statement::from_sql_and_values(
+                backend,
+                format!(
+                    "DELETE FROM event_order \
+                     WHERE event IN ({placeholders}) \
+                       AND seq < (SELECT MAX(m.seq) FROM event_order m \
+                                  WHERE m.space = event_order.space)"
+                ),
+                values,
+            ))
+            .await?
+            .rows_affected();
+    }
+    Ok(deleted)
+}
+
 async fn delete_renewal_rows_for_keys<C: ConnectionTrait>(
     conn: &C,
     keys: &[Hash],
@@ -571,6 +642,10 @@ async fn evaluate_families<C: ConnectionTrait>(
         );
     }
 
+    // Guard 6 input: history entries at their space's newest sequence, for
+    // family hashes and the ids of their revocations.
+    let history_heads = load_history_heads(conn, &residue_keys).await?;
+
     // Guard 5 input: members granting `tinycloud.delegation/list`.
     let mut list_granters = HashSet::new();
     for chunk in member_ids.chunks(DELETE_CHUNK_SIZE) {
@@ -592,7 +667,10 @@ async fn evaluate_families<C: ConnectionTrait>(
             continue;
         }
         if family.hashes.iter().any(|h| {
-            parents_with_children.contains(h) || policy_refs.contains(h) || residue.contains(h)
+            parents_with_children.contains(h)
+                || policy_refs.contains(h)
+                || residue.contains(h)
+                || history_heads.contains(h)
         }) {
             continue;
         }
@@ -600,7 +678,10 @@ async fn evaluate_families<C: ConnectionTrait>(
             .iter()
             .filter(|r| family.hashes.contains(&r.revoked))
             .collect();
-        if family_revocations.iter().any(|r| residue.contains(&r.id)) {
+        if family_revocations
+            .iter()
+            .any(|r| residue.contains(&r.id) || history_heads.contains(&r.id))
+        {
             continue;
         }
 
@@ -919,6 +1000,7 @@ async fn prune_family_group<C: ConnectionTrait + TransactionTrait>(
             .await?;
     }
     for chunk in family_hashes.chunks(DELETE_CHUNK_SIZE) {
+        delete_history_entries(&tx, chunk).await?;
         delegation_cid_alias::Entity::delete_many()
             .filter(delegation_cid_alias::Column::Id.is_in(chunk.iter().copied()))
             .exec(&tx)
@@ -931,6 +1013,7 @@ async fn prune_family_group<C: ConnectionTrait + TransactionTrait>(
             .all(&tx)
             .await?;
         for rev_chunk in rev_ids.chunks(DELETE_CHUNK_SIZE) {
+            delete_history_entries(&tx, rev_chunk).await?;
             parent_delegations::Entity::delete_many()
                 .filter(parent_delegations::Column::Child.is_in(rev_chunk.iter().copied()))
                 .exec(&tx)
@@ -982,9 +1065,14 @@ async fn prune_family_group<C: ConnectionTrait + TransactionTrait>(
 ///    hash nor by the id of a revocation of one.
 /// 5. If granting `tinycloud.delegation/list`, skipped while `delegatee` still
 ///    appears as `delegator` on any delegation outside the family.
-/// 6. Deletes in FK order: tombstones -> `renewal_stamp` -> `renewal_lease` ->
+/// 6. No `event_order` entry of a family hash or of a revocation of one is at
+///    its space's newest `seq` (the next event's `seq` derives from it); such
+///    a family is pruned by a later sweep once a newer event lands.
+/// 7. Deletes in FK order: tombstones -> `renewal_stamp` -> `renewal_lease` ->
 ///    `ability` -> `parent_delegation WHERE child` -> `delegation_mode` ->
-///    `delegation_cid_alias` -> `revocation` -> `delegation`.
+///    `event_order` (family hashes) -> `delegation_cid_alias` ->
+///    `event_order` (revocation ids) -> `revocation` -> `delegation`.
+///    `epoch` and `epoch_order` rows stay, so each space keeps its sequence.
 ///
 /// A batch holds at most `batch_rows` stored rows unless a single family is
 /// larger; families are never split across batches.
