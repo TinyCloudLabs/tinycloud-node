@@ -68,6 +68,8 @@ impl BlobOperationLocks {
     }
 }
 
+pub mod deletion_ledger_backup;
+
 pub mod purge_ledger;
 
 pub mod purge_completion;

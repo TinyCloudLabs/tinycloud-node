@@ -1,12 +1,13 @@
 name: logship-ledger
 
-# TC-3284: the shipper's deletion ledger allowlist is pinned to the node's emit sites (lib.rs, deletion_ledger.rs, the
-# `tinycloud` crate name in Cargo.toml). Node-only edits run just this test, not the full Vector boundary job.
+# TC-3284: the shipper's deletion ledger allowlist is pinned to the node's emit sites (lib.rs, deletion_ledger.rs,
+# deletion_ledger_backup.rs, Cargo.toml). Node-only edits run these tests without waiting for the full Vector job.
 on:
   pull_request:
     branches: [main]
     paths:
       - 'tinycloud-core/src/encryption_network/deletion_ledger.rs'
+      - 'tinycloud-node-server/src/storage/deletion_ledger_backup.rs'
       - 'tinycloud-node-server/src/lib.rs'
       - 'tinycloud-node-server/Cargo.toml'
       - '.github/workflows/logship-ledger.yml'
@@ -14,6 +15,7 @@ on:
     branches: [main]
     paths:
       - 'tinycloud-core/src/encryption_network/deletion_ledger.rs'
+      - 'tinycloud-node-server/src/storage/deletion_ledger_backup.rs'
       - 'tinycloud-node-server/src/lib.rs'
       - 'tinycloud-node-server/Cargo.toml'
       - '.github/workflows/logship-ledger.yml'
@@ -38,4 +40,4 @@ jobs:
         with:
           node-version: 22
       - name: Pin the shipper's ledger events, targets and kinds to the node's emit sites
-        run: node --test log-shipper/ledger.test.mjs
+        run: node --test log-shipper/ledger.test.mjs log-shipper/ledger-backup.test.mjs

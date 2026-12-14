@@ -59,6 +59,15 @@ enum DeletionLedgerCommand {
     /// Re-apply the deletion ledger to the database (seed NULL, state
     /// `deleted`). Idempotent.
     Replay(ReplayArgs),
+    /// Snapshot the deletion ledger and upload a verified backup to the
+    /// configured `[encryption_network.deletion_ledger_backup]` store.
+    Backup(DeletionLedgerBackupArgs),
+    /// Verify the latest off-CVM deletion-ledger backup without SSH
+    /// (checks manifest schema, SHA-256, bytes, lines, and operations).
+    VerifyBackup(DeletionLedgerConfigArgs),
+    /// Download, verify, and atomically write the latest backup to the
+    /// deletion ledger path. Run with the node stopped.
+    RestoreBackup(RestoreBackupArgs),
 }
 
 #[derive(Debug, Args)]
@@ -70,6 +79,48 @@ struct ReplayArgs {
     /// Ledger file; defaults to `encryption_network.deletion_ledger_path`.
     #[arg(long)]
     ledger: Option<PathBuf>,
+
+    #[command(flatten)]
+    json: JsonArgs,
+}
+
+#[derive(Debug, Args)]
+struct DeletionLedgerConfigArgs {
+    /// Base config file to load.
+    #[arg(long)]
+    config: Option<PathBuf>,
+
+    #[command(flatten)]
+    json: JsonArgs,
+}
+
+#[derive(Debug, Args)]
+struct DeletionLedgerBackupArgs {
+    /// Base config file to load.
+    #[arg(long)]
+    config: Option<PathBuf>,
+
+    /// Ledger file; defaults to `encryption_network.deletion_ledger_path`.
+    #[arg(long)]
+    ledger: Option<PathBuf>,
+
+    #[command(flatten)]
+    json: JsonArgs,
+}
+
+#[derive(Debug, Args)]
+struct RestoreBackupArgs {
+    /// Base config file to load.
+    #[arg(long)]
+    config: Option<PathBuf>,
+
+    /// Destination path; defaults to `encryption_network.deletion_ledger_path`.
+    #[arg(long)]
+    output: Option<PathBuf>,
+
+    /// Overwrite an existing non-empty destination file.
+    #[arg(long)]
+    force: bool,
 
     #[command(flatten)]
     json: JsonArgs,
@@ -678,15 +729,37 @@ fn run_service(command: ServiceCommand) -> Result<()> {
 fn run_deletion_ledger(command: DeletionLedgerCommand) -> Result<()> {
     match command {
         DeletionLedgerCommand::Replay(args) => block_on(replay_deletion_ledger(args)),
+        DeletionLedgerCommand::Backup(args) => block_on(backup_deletion_ledger(args)),
+        DeletionLedgerCommand::VerifyBackup(args) => block_on(verify_deletion_ledger_backup(args)),
+        DeletionLedgerCommand::RestoreBackup(args) => {
+            block_on(restore_deletion_ledger_backup(args))
+        }
     }
 }
 
-async fn replay_deletion_ledger(args: ReplayArgs) -> Result<()> {
-    let config_path = args
-        .config
-        .unwrap_or_else(|| runtime::serve_profile_config_path(Profile::default_for_host()));
+fn load_runtime_config(config: Option<PathBuf>) -> Result<crate::config::Config> {
+    let config_path =
+        config.unwrap_or_else(|| runtime::serve_profile_config_path(Profile::default_for_host()));
     let figment = runtime::serve_config_figment(&config_path)?;
-    let config = crate::resolve_runtime_config(&figment.extract::<crate::config::Config>()?)?;
+    crate::resolve_runtime_config(&figment.extract::<crate::config::Config>()?)
+}
+
+fn open_configured_ledger_backup_store(
+    config: &crate::config::Config,
+) -> Result<&crate::storage::deletion_ledger_backup::DeletionLedgerBackupConfig> {
+    config
+        .encryption_network
+        .deletion_ledger_backup
+        .as_ref()
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "no deletion ledger backup store: set encryption_network.deletion_ledger_backup"
+            )
+        })
+}
+
+async fn replay_deletion_ledger(args: ReplayArgs) -> Result<()> {
+    let config = load_runtime_config(args.config)?;
     let ledger = args
         .ledger
         .or_else(|| config.encryption_network.deletion_ledger_path.clone())
@@ -705,6 +778,55 @@ async fn replay_deletion_ledger(args: ReplayArgs) -> Result<()> {
         );
     }
     Ok(())
+}
+
+async fn backup_deletion_ledger(args: DeletionLedgerBackupArgs) -> Result<()> {
+    let config = load_runtime_config(args.config)?;
+    let backup_cfg = open_configured_ledger_backup_store(&config)?;
+    let ledger_path = args
+        .ledger
+        .or_else(|| config.encryption_network.deletion_ledger_path.clone())
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "no deletion ledger: pass --ledger or set encryption_network.deletion_ledger_path"
+            )
+        })?;
+    let ledger = std::sync::Arc::new(
+        tokio::task::spawn_blocking(move || {
+            tinycloud_core::encryption_network::deletion_ledger::DeletionLedger::open(&ledger_path)
+        })
+        .await??,
+    );
+    let store = backup_cfg.open().await?;
+    let receipt = store
+        .backup_ledger(
+            &ledger,
+            crate::storage::deletion_ledger_backup::BackupReason::Manual,
+        )
+        .await?;
+    emit_json(&receipt, args.json.json)
+}
+
+async fn verify_deletion_ledger_backup(args: DeletionLedgerConfigArgs) -> Result<()> {
+    let config = load_runtime_config(args.config)?;
+    let store = open_configured_ledger_backup_store(&config)?.open().await?;
+    let verification = store.verify_latest_backup().await?;
+    emit_json(&verification, args.json.json)
+}
+
+async fn restore_deletion_ledger_backup(args: RestoreBackupArgs) -> Result<()> {
+    let config = load_runtime_config(args.config)?;
+    let store = open_configured_ledger_backup_store(&config)?.open().await?;
+    let dest = args
+        .output
+        .or_else(|| config.encryption_network.deletion_ledger_path.clone())
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "no destination path: pass --output or set encryption_network.deletion_ledger_path"
+            )
+        })?;
+    let verification = store.restore_latest_backup(&dest, args.force).await?;
+    emit_json(&verification, args.json.json)
 }
 
 /// Re-apply the space purge ledger to the restored database and stores. Run

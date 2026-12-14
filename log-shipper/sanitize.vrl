@@ -185,6 +185,35 @@ if label == "tinycloud-node" {
       ledger = {"event": l_event, "svc": "api", "level": "error", "error_kind": l_kind}
     }
   }
+  # Durable deletion-ledger backup events (target `tinycloud::deletion_ledger_backup`).
+  # Success ships as info with fixed backup_reason, deduplicated flag, sha256, and six bounded integer counts;
+  # failure ships as error with fixed backup_reason and fixed backup_error_kind. Anything else falls through (info
+  # dropped, error unclassified). The message is never copied.
+  ledger_backup = null
+  if target == __LEDGER_BACKUP_TARGET__ {
+    lb_event = string(f.event) ?? ""
+    lb_reason = string(f.backup_reason) ?? ""
+    if level == "info" && lb_event == __LEDGER_BACKUP_SUCCEEDED_EVENT__ && msg == __LEDGER_BACKUP_SUCCEEDED_MESSAGE__ && length(f) == 11 && includes(__LEDGER_BACKUP_REASONS__, lb_reason) && is_boolean(f.deduplicated) {
+      lb_sha = string(f.sha256) ?? ""
+      if match(lb_sha, r'^[0-9a-f]{64}$') {
+        lb_counts = {}
+        for_each(__LEDGER_BACKUP_COUNTERS__) -> |_index, field| {
+          value = int(get(f, [field]) ?? null) ?? -1
+          if value >= 0 && value <= 9007199254740991 {
+            lb_counts = set!(lb_counts, [field], value)
+          }
+        }
+        if length(lb_counts) == length(__LEDGER_BACKUP_COUNTERS__) {
+          ledger_backup = merge(lb_counts, {"event": __LEDGER_BACKUP_SUCCEEDED_EVENT__, "svc": "api", "level": "info", "backup_reason": lb_reason, "deduplicated": bool!(f.deduplicated), "sha256": lb_sha})
+        }
+      }
+    } else if level == "error" && lb_event == __LEDGER_BACKUP_FAILED_EVENT__ && msg == __LEDGER_BACKUP_FAILED_MESSAGE__ && length(f) == 4 && includes(__LEDGER_BACKUP_REASONS__, lb_reason) {
+      lb_kind = string(f.backup_error_kind) ?? ""
+      if includes(__LEDGER_BACKUP_ERROR_KINDS__, lb_kind) {
+        ledger_backup = {"event": __LEDGER_BACKUP_FAILED_EVENT__, "svc": "api", "level": "error", "backup_reason": lb_reason, "backup_error_kind": lb_kind}
+      }
+    }
+  }
   if target == "tinycloud::request" && level == "info" && msg == "request" {
     method = string!(f.method)
     if includes(["TRACE", "CONNECT"], method) { method = "<other>" }
@@ -276,6 +305,8 @@ if label == "tinycloud-node" {
     out = health
   } else if is_object(ledger) {
     out = ledger
+  } else if is_object(ledger_backup) {
+    out = ledger_backup
   } else {
     if !includes(["warn", "error"], level) { abort }
     code = "unclassified"

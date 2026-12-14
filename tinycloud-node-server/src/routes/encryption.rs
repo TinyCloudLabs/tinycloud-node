@@ -66,6 +66,22 @@ impl<'r> FromRequest<'r> for ManagedMemberKeys<'r> {
     }
 }
 
+/// Optional off-CVM deletion-ledger backup coordinator. Plain request guard so
+/// unit tests without backup state keep running unchanged.
+pub struct ManagedDeletionLedgerBackup<'r>(
+    Option<
+        &'r std::sync::Arc<crate::storage::deletion_ledger_backup::DeletionLedgerBackupCoordinator>,
+    >,
+);
+
+#[rocket::async_trait]
+impl<'r> FromRequest<'r> for ManagedDeletionLedgerBackup<'r> {
+    type Error = std::convert::Infallible;
+    async fn from_request(request: &'r Request<'_>) -> Outcome<Self, Self::Error> {
+        Outcome::Success(Self(request.rocket().state()))
+    }
+}
+
 #[derive(Debug, Serialize)]
 pub struct DescriptorView {
     pub descriptor: NetworkDescriptor,
@@ -768,6 +784,7 @@ pub async fn delete_encryption_key(
     body: Json<serde_json::Value>,
     service: &State<EncryptionService>,
     tinycloud: &State<TinyCloud>,
+    ledger_backup: ManagedDeletionLedgerBackup<'_>,
 ) -> Result<Json<KeyDeleteView>, InvokeError> {
     let body_value = body.into_inner();
     let body: DeleteKeyBody = serde_json::from_value(body_value.clone()).map_err(|err| {
@@ -799,6 +816,11 @@ pub async fn delete_encryption_key(
         .delete_keys(&network, &target, &verified)
         .await
         .map_err(map_key_service_err)?;
+    if !outcome.deleted.is_empty() {
+        if let Some(backup) = ledger_backup.0 {
+            backup.trigger_async(crate::storage::deletion_ledger_backup::BackupReason::Delete);
+        }
+    }
     Ok(Json(KeyDeleteView {
         key_path: outcome.key_path,
         state: "deleted",

@@ -834,6 +834,7 @@ async fn reconcile_purge_ledger_inner(
             }
             None => None,
         },
+        deletion_ledger_backup: None,
     };
     let runtime = runtime.with_storage_layout(stores.layout().map_err(anyhow::Error::msg)?);
     Box::pin(runtime.reconcile(&stores))
@@ -937,6 +938,9 @@ pub fn resolve_runtime_config(tinycloud_config: &Config) -> Result<Config> {
     resolved
         .storage
         .validate_purge_ledger()
+        .map_err(anyhow::Error::msg)?;
+    resolved
+        .validate_deletion_ledger_backup()
         .map_err(anyhow::Error::msg)?;
     resolved
         .validate_space_lifecycle()
@@ -1552,6 +1556,47 @@ async fn app_with_control_inner(
             }
         }
     }
+    let deletion_ledger_backup = match (
+        &deletion_ledger,
+        &tinycloud_config.encryption_network.deletion_ledger_backup,
+    ) {
+        (Some(ledger), Some(backup_cfg)) => match backup_cfg.open().await {
+            Ok(store) => {
+                let coordinator = Arc::new(
+                    storage::deletion_ledger_backup::DeletionLedgerBackupCoordinator::new(
+                        Arc::clone(ledger),
+                        Arc::new(store),
+                    ),
+                );
+                match coordinator
+                    .backup_now(storage::deletion_ledger_backup::BackupReason::Startup)
+                    .await
+                {
+                    Ok(receipt) => {
+                        storage::deletion_ledger_backup::log_backup_succeeded(
+                            storage::deletion_ledger_backup::BackupReason::Startup,
+                            &receipt,
+                        );
+                    }
+                    Err(error) => {
+                        storage::deletion_ledger_backup::log_backup_failed(
+                            storage::deletion_ledger_backup::BackupReason::Startup,
+                            &error,
+                        );
+                    }
+                }
+                Some(coordinator)
+            }
+            Err(error) => {
+                storage::deletion_ledger_backup::log_backup_failed(
+                    storage::deletion_ledger_backup::BackupReason::Startup,
+                    &error,
+                );
+                None
+            }
+        },
+        _ => None,
+    };
     let tinycloud = tinycloud.with_named_keys(named_keys_enabled);
     let routes = production_routes(named_keys_enabled);
     #[cfg(feature = "tc-bench-v1")]
@@ -1750,6 +1795,7 @@ async fn app_with_control_inner(
                     .await?,
                 encryption: Some(column_encryption),
                 deletions: deletion_ledger.clone(),
+                deletion_ledger_backup: deletion_ledger_backup.clone(),
                 at_rest_keyring: at_rest_runtime.keyring().cloned(),
             });
             let runtime = runtime.with_storage_layout(stores.layout().map_err(anyhow::Error::msg)?);
@@ -1825,6 +1871,7 @@ async fn app_with_control_inner(
         staging_store,
         lifecycle,
         threshold_share_guard,
+        deletion_ledger_backup,
     }))
 }
 
@@ -1869,6 +1916,8 @@ struct RocketBuildInputs<'a> {
         Arc<space_purge_executor::PurgeStores>,
     )>,
     threshold_share_guard: Option<threshold_share::ThresholdShareGuard>,
+    deletion_ledger_backup:
+        Option<Arc<storage::deletion_ledger_backup::DeletionLedgerBackupCoordinator>>,
 }
 
 fn build_rocket(inputs: RocketBuildInputs<'_>) -> Rocket<Build> {
@@ -1910,6 +1959,7 @@ fn build_rocket(inputs: RocketBuildInputs<'_>) -> Rocket<Build> {
         staging_store,
         lifecycle,
         threshold_share_guard,
+        deletion_ledger_backup,
     } = inputs;
 
     let sql_service_for_leases = sql_service.clone();
@@ -2400,6 +2450,25 @@ fn build_rocket(inputs: RocketBuildInputs<'_>) -> Rocket<Build> {
     // guard.
     let rocket = match threshold_share_guard {
         Some(guard) => rocket.manage(guard),
+        None => rocket,
+    };
+    let rocket = match deletion_ledger_backup {
+        Some(coordinator) => {
+            let periodic = Arc::clone(&coordinator);
+            rocket.manage(coordinator).attach(AdHoc::on_liftoff(
+                "deletion-ledger-backup-periodic",
+                move |rocket| {
+                    let coordinator = Arc::clone(&periodic);
+                    let shutdown = rocket.shutdown();
+                    Box::pin(async move {
+                        coordinator.spawn_periodic_refresh(
+                            storage::deletion_ledger_backup::PERIODIC_REFRESH_INTERVAL,
+                            shutdown,
+                        );
+                    })
+                },
+            ))
+        }
         None => rocket,
     };
 
