@@ -227,3 +227,17 @@ async fn with_the_limit_off_every_new_space_is_hosted() -> Result<()> {
     assert_eq!(rows(&client, "space").await?, 3);
     Ok(())
 }
+
+/// The real node manages the limiter it was configured with: a missing
+/// `.manage(...)` would leave `/delegate` unlimited with the flag on.
+#[tokio::test]
+async fn the_node_manages_an_enabled_limiter_only_when_configured() -> Result<()> {
+    use tinycloud::space_create_limit::SpaceCreateLimiter;
+    let (on, _on_dir, _) = node(Some((30, 15)), None).await?.context("sqlite node")?;
+    let managed = on.rocket().state::<SpaceCreateLimiter>();
+    assert!(managed.is_some_and(SpaceCreateLimiter::enabled));
+    let (off, _off_dir, _) = node(None, None).await?.context("sqlite node")?;
+    let managed = off.rocket().state::<SpaceCreateLimiter>();
+    assert!(!managed.is_some_and(SpaceCreateLimiter::enabled));
+    Ok(())
+}
