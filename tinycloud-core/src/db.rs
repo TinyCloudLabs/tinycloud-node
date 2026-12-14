@@ -396,10 +396,38 @@ mod meeting_snapshot_fence_tests {
     }
 }
 
+/// Shared by clones of one store. Cache only the query plan choice, never
+/// keys or page results. Refresh both answers to notice online index changes.
+#[derive(Debug, Default)]
+struct ChildSeekCache {
+    entry: tokio::sync::Mutex<Option<(Instant, bool)>>,
+}
+
+impl ChildSeekCache {
+    async fn supported<C: ConnectionTrait>(&self, db: &C) -> Result<bool, DbErr> {
+        // Serialize the infrequent refresh so concurrent listings share one probe.
+        let mut entry = self.entry.lock().await;
+        if let Some((expires, supported)) = *entry {
+            if Instant::now() < expires {
+                return Ok(supported);
+            }
+        }
+        let supported =
+            crate::migrations::m20261020_000000_current_kv_key_c_index::supports_child_seeks(db)
+                .await?;
+        *entry = Some((
+            Instant::now() + std::time::Duration::from_secs(60),
+            supported,
+        ));
+        Ok(supported)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct SpaceDatabase<C, B, S> {
     conn: C,
     candidate_conn: RecoveringConnection,
+    child_seeks: Arc<ChildSeekCache>,
     storage: B,
     secrets: S,
     renewal_identity: Option<crate::renewal::RenewalNodeIdentity>,
@@ -1009,6 +1037,7 @@ where
         let read_audit = ReadAuditPipeline::start(pool.clone(), writer_lock.clone(), 1);
         Ok(Self {
             candidate_conn: pool,
+            child_seeks: Arc::default(),
             conn,
             storage,
             secrets,
@@ -2607,7 +2636,12 @@ where
         self.check_registry_space(space_id, false)
             .await
             .map_err(|e| DbErr::Custom(e.to_string()))?;
-        list_direct_children_bounded(&self.conn, space_id, prefix, limit, after).await
+        let seek = match self.conn.get_database_backend() {
+            DbBackend::Postgres if limit != 0 => self.child_seeks.supported(&self.conn).await?,
+            DbBackend::Sqlite => true,
+            _ => false,
+        };
+        list_children_with_plan(&self.conn, space_id, prefix, limit, after, seek).await
     }
 
     /// For each of `keys`, in order, whether [`Self::kv_get`] would return a
@@ -6747,7 +6781,7 @@ fn child_seeks(
     base: &str,
     limit: usize,
     after: Option<&Path>,
-) -> Statement {
+) -> Result<Statement, DbErr> {
     let start = after.map_or(base, Path::as_str).max(base);
     let budget = limit
         .saturating_add(1)
@@ -6781,7 +6815,9 @@ fn child_seeks(
     let mut args = vec![
         SpaceIdWrap(space.clone()).into(),
         start.into(),
-        (width as i32).into(),
+        i32::try_from(width)
+            .map_err(|_| DbErr::Custom("KV prefix exceeds SQL substring range".into()))?
+            .into(),
         (budget.min(i64::MAX as usize) as i64).into(),
     ];
     let mut scope = format!("space = {param}1 AND deleted = FALSE");
@@ -6789,53 +6825,101 @@ fn child_seeks(
         scope.push_str(&format!(" AND {key} < {param}5"));
         args.push(format!("{parent}0").into());
     }
+    // On wide PostgreSQL pages a single bounded range read is cheaper than
+    // seeking for every sibling. Send one representative per child (the
+    // last key, so we can resume from the maximum). Only resume if the
+    // raw range filled, counting distinct children toward the budget.
+    let (head, seed, rows) = if backend == DbBackend::Postgres {
+        (
+            format!("head(k, hits) AS (
+                SELECT max(k), count(*) FROM (
+                    SELECT {key} AS k FROM current_kv WHERE {scope} AND {key} > $2
+                    ORDER BY {key} LIMIT $4
+                ) first_keys
+                GROUP BY split_part(substr(k, $3 + 1), '/', 1)
+            ),"),
+            "SELECT max(k), count(*) FROM head HAVING sum(hits) = $4".to_owned(),
+            "SELECT k AS key FROM head UNION ALL SELECT k FROM walk WHERE k > (SELECT max(k) FROM head)",
+        )
+    } else {
+        (
+            String::new(),
+            format!(
+                "SELECT (SELECT {key} FROM current_kv WHERE {scope} AND {key} > ?2
+                     ORDER BY {key} LIMIT 1), 1"
+            ),
+            "SELECT k AS key FROM walk WHERE k IS NOT NULL",
+        )
+    };
     // A folder's descendants occupy [name + '/', name + '0'). Jump over
     // them only after seeing the slash, so punctuation siblings survive.
-    // Limit prefix probes on unusually long boundary keys. In that case
+    // Bound probes by the immediate child alone, excluding the parent
+    // and any nested suffix. For an unusually long child name,
     // finish the remaining range linearly in the same snapshot. A NULL
     // lower bound makes that last arm empty on the normal seek path.
     const MAX_BOUNDARY: usize = 512;
     let sql = format!(
-        "WITH RECURSIVE walk(k, n) AS (
-           SELECT (SELECT {key} FROM current_kv WHERE {scope} AND {key} > {param}2
-                   ORDER BY {key} LIMIT 1), 1
+        "WITH RECURSIVE {head} walk(k, n) AS (
+           {seed}
            UNION ALL
            SELECT (SELECT {key} FROM current_kv WHERE {scope} AND {key} >=
                      CASE WHEN {slash} = 0 THEN {successor}
                           ELSE CAST(substr({text}, 1, {param}3 + {slash} - 1) AS TEXT) || '0' END
                    ORDER BY {key} LIMIT 1), n + 1
            FROM walk WHERE k IS NOT NULL AND n < {param}4
-         ), boundary(k, pos) AS (
-           SELECT k, {param}3 FROM walk WHERE n = {param}4 AND length({text}) <= {MAX_BOUNDARY}
+         ), cutoff(k, size) AS (
+           SELECT k, CASE WHEN {slash} = 0 THEN length({text}) - {param}3 ELSE {slash} - 1 END
+           FROM walk WHERE n = {param}4
+         ), boundary(k, pos, last_pos) AS (
+           SELECT k, {param}3, {param}3 + size FROM cutoff WHERE size <= {MAX_BOUNDARY}
            UNION ALL
-           SELECT k, pos + 1 FROM boundary
-           WHERE pos < length({text}) AND pos + 1 - {param}3 <> {slash}
+           SELECT k, pos + 1, last_pos FROM boundary WHERE pos + 1 < last_pos
          )
-         SELECT k AS key FROM walk WHERE k IS NOT NULL
+         {rows}
          UNION ALL
          SELECT CAST(substr({text}, 1, pos) AS TEXT) || '/' FROM boundary
-         WHERE pos < length({text}) AND {before_slash}
+         WHERE pos < last_pos AND {before_slash}
            AND EXISTS (SELECT 1 FROM current_kv WHERE {scope}
              AND {key} >= CAST(substr({text}, 1, pos) AS TEXT) || '/'
              AND {key} < CAST(substr({text}, 1, pos) AS TEXT) || '0')
          UNION ALL
          SELECT {key} FROM current_kv WHERE {scope} AND {key} >
-           (SELECT k FROM walk WHERE n = {param}4 AND length({text}) > {MAX_BOUNDARY})"
+           (SELECT k FROM cutoff WHERE size > {MAX_BOUNDARY})"
     );
-    Statement::from_sql_and_values(backend, sql, args)
+    Ok(Statement::from_sql_and_values(backend, sql, args))
 }
 
 /// Return stable direct children of a KV folder. Unlike list_bounded, this
 /// never exposes descendants as if they were children and de-duplicates keys
 /// that share the same folder prefix. after is an exclusive lexical keyset
 /// cursor, so immutable fixtures cannot produce duplicates or skips between
-/// pages.
+/// pages. A bare connection has no store-scoped index state, so PostgreSQL
+/// uses the original scan here. Share routes call the cached store method.
 pub async fn list_direct_children_bounded<C: ConnectionTrait>(
     db: &C,
     space_id: &SpaceId,
     prefix: &Path,
     limit: usize,
     after: Option<&Path>,
+) -> Result<(Vec<Path>, bool, Option<Path>), DbErr> {
+    list_children_with_plan(
+        db,
+        space_id,
+        prefix,
+        limit,
+        after,
+        db.get_database_backend() == DbBackend::Sqlite,
+    )
+    .await
+}
+
+async fn list_children_with_plan<C: ConnectionTrait>(
+    db: &C,
+    space_id: &SpaceId,
+    prefix: &Path,
+    limit: usize,
+    after: Option<&Path>,
+    seek: bool,
 ) -> Result<(Vec<Path>, bool, Option<Path>), DbErr> {
     if limit == 0 {
         return Ok((Vec::new(), false, None));
@@ -6846,18 +6930,10 @@ pub async fn list_direct_children_bounded<C: ConnectionTrait>(
         format!("{}/", prefix.as_str())
     };
     let backend = db.get_database_backend();
-    let seek = match backend {
-        DbBackend::Sqlite => true,
-        DbBackend::Postgres => {
-            crate::migrations::m20261020_000000_current_kv_key_c_index::supports_child_seeks(db)
-                .await?
-        }
-        DbBackend::MySql => false,
-    };
     let descendants = if !seek {
         list_bounded(db, space_id, prefix, None).await?.0
     } else {
-        db.query_all(child_seeks(backend, space_id, &base, limit, after))
+        db.query_all(child_seeks(backend, space_id, &base, limit, after)?)
             .await?
             .into_iter()
             .map(|row| row.try_get::<crate::types::Path>("", "key").map(|p| p.0))
@@ -11750,6 +11826,15 @@ mod test {
             "long/a/x".into(),
             "z".into(),
         ]);
+        // A whole initial range can belong to one subtree. We must
+        // continue past it for lookahead, including after a cursor.
+        all.extend((0..20).map(|i| format!("dense/b/{i}")));
+        all.extend([
+            "dense/a".into(),
+            "dense/b".into(),
+            "dense/c".into(),
+            "dense/d".into(),
+        ]);
         let space = seed_kv_keys(
             conn,
             "child-seeks",
@@ -11759,7 +11844,7 @@ mod test {
         conn.execute_unprepared("UPDATE current_kv SET deleted = TRUE WHERE key = 'é_%/gone'")
             .await
             .unwrap();
-        for folder in ["", "é_%", "é_%/", "é_%/a", "long", "empty"] {
+        for folder in ["", "é_%", "é_%/", "é_%/a", "long", "dense", "empty"] {
             let prefix: Path = folder.parse().unwrap();
             let base = if folder.is_empty() {
                 String::new()
@@ -11780,7 +11865,7 @@ mod test {
                 let mut got = Vec::new();
                 loop {
                     let (page, more, next) =
-                        list_direct_children_bounded(conn, &space, &prefix, size, after.as_ref())
+                        list_children_with_plan(conn, &space, &prefix, size, after.as_ref(), true)
                             .await
                             .unwrap();
                     assert!(page.len() <= size);
@@ -11796,6 +11881,127 @@ mod test {
                 assert_eq!(got, expected);
             }
         }
+    }
+
+    async fn assert_child_seeks_long_paths<C: ConnectionTrait>(conn: &C) {
+        let long = "x".repeat(600);
+        let mut keys = Vec::new();
+        for folder in [&long[..], "short"] {
+            // With a one-child page, the fifth key is the cutoff. The later
+            // "a/x" sorts before every "a!" child after grouping.
+            keys.extend((0..4).map(|i| format!("{folder}/a!{i}")));
+            if folder == "short" {
+                keys.push(format!("{folder}/a-/{long}"));
+            } else {
+                keys.push(format!("{folder}/a-"));
+            }
+            keys.push(format!("{folder}/a/x"));
+            keys.extend((0..16).map(|i| format!("{folder}/tail{i:02}")));
+        }
+        let space = seed_kv_keys(
+            conn,
+            "long-paths",
+            &keys.iter().map(String::as_str).collect::<Vec<_>>(),
+        )
+        .await;
+        for folder in [&long[..], "short"] {
+            let prefix: Path = folder.parse().unwrap();
+            let sql = child_seeks(
+                conn.get_database_backend(),
+                &space,
+                &format!("{folder}/"),
+                1,
+                None,
+            )
+            .unwrap();
+            // Five representatives and one recovered prefix. No linear tail.
+            assert_eq!(conn.query_all(sql).await.unwrap().len(), 6);
+            let page = list_children_with_plan(conn, &space, &prefix, 1, None, true)
+                .await
+                .unwrap();
+            let expected = list_children_with_plan(conn, &space, &prefix, 1, None, false)
+                .await
+                .unwrap();
+            assert_eq!(page, expected);
+            assert_eq!(page.0[0].as_str(), format!("{folder}/a"));
+        }
+    }
+
+    #[tokio::test]
+    async fn sqlite_child_seeks_long_paths() {
+        assert_child_seeks_long_paths(&get_db().await.unwrap().conn).await;
+    }
+
+    #[tokio::test]
+    async fn postgres_child_seeks_long_paths() {
+        let Some(fixture) =
+            crate::test_support::PostgresTestSchema::new("postgres_child_seeks_long_paths").await
+        else {
+            return;
+        };
+        assert_child_seeks_long_paths(&fixture.conn).await;
+    }
+
+    #[tokio::test]
+    async fn postgres_child_seeks_cache_tracks_index_changes() {
+        let Some(fixture) =
+            crate::test_support::PostgresTestSchema::new("postgres_child_seeks_cache").await
+        else {
+            return;
+        };
+        let mut db = SpaceDatabase::new(
+            fixture.conn.clone(),
+            MemoryStore::default(),
+            StaticSecret::new(vec![0; 32]).unwrap(),
+        )
+        .await
+        .unwrap();
+        let space = seed_kv_keys(&db.conn, "cache", &["a/1", "a/2", "b", "c"]).await;
+        let root: Path = "".parse().unwrap();
+        let expected = list_children_with_plan(&db.conn, &space, &root, 2, None, false)
+            .await
+            .unwrap();
+        let probes = Arc::new(AtomicU64::new(0));
+        let seeks = Arc::new(AtomicU64::new(0));
+        let (p, s) = (probes.clone(), seeks.clone());
+        db.conn.set_metric_callback(move |info| {
+            if info.statement.sql.contains("FROM pg_class c") {
+                p.fetch_add(1, Ordering::SeqCst);
+            }
+            if info.statement.sql.contains("WITH RECURSIVE") {
+                s.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        let clone = db.clone();
+        let list = || db.list_direct_children_bounded(&space, &root, 2, None);
+        let (a, b) = tokio::join!(
+            list(),
+            clone.list_direct_children_bounded(&space, &root, 2, None)
+        );
+        assert_eq!(a.unwrap(), expected);
+        assert_eq!(b.unwrap(), expected);
+        assert_eq!(probes.load(Ordering::SeqCst), 1);
+        assert_eq!(seeks.load(Ordering::SeqCst), 2);
+
+        // Expire the deadline directly instead of sleeping during the test.
+        db.conn
+            .execute_unprepared("DROP INDEX idx_current_kv_space_deleted_key_c")
+            .await
+            .unwrap();
+        db.child_seeks.entry.lock().await.as_mut().unwrap().0 = Instant::now();
+        assert_eq!(list().await.unwrap(), expected);
+        assert_eq!(list().await.unwrap(), expected);
+        assert_eq!(probes.load(Ordering::SeqCst), 2);
+        assert_eq!(seeks.load(Ordering::SeqCst), 2);
+
+        db.conn.execute_unprepared(r#"CREATE INDEX CONCURRENTLY idx_current_kv_space_deleted_key_c ON current_kv (space, deleted, (key COLLATE "C"))"#).await.unwrap();
+        assert_eq!(list().await.unwrap(), expected);
+        assert_eq!(probes.load(Ordering::SeqCst), 2);
+        assert_eq!(seeks.load(Ordering::SeqCst), 2);
+        db.child_seeks.entry.lock().await.as_mut().unwrap().0 = Instant::now();
+        assert_eq!(list().await.unwrap(), expected);
+        assert_eq!(probes.load(Ordering::SeqCst), 3);
+        assert_eq!(seeks.load(Ordering::SeqCst), 3);
     }
 
     #[tokio::test]
