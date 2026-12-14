@@ -54,6 +54,7 @@ pub mod runtime;
 pub mod share_email;
 #[cfg(tinycloud_legacy_share_v2)]
 pub mod share_v2;
+pub mod space_create_limit;
 #[cfg(not(tinycloud_legacy_share_v2))]
 pub mod share_v2 {
     #[derive(serde::Serialize)]
@@ -886,6 +887,10 @@ pub fn resolve_runtime_config(tinycloud_config: &Config) -> Result<Config> {
     resolved.spaces.validate().map_err(anyhow::Error::msg)?;
     resolved
         .session_retire
+        .validate()
+        .map_err(anyhow::Error::msg)?;
+    resolved
+        .space_create_limit
         .validate()
         .map_err(anyhow::Error::msg)?;
     resolved
@@ -1760,6 +1765,8 @@ async fn app_with_control_inner(
     let invocation_replay_cache = node_replay_cache(&tinycloud);
 
     let rate_limiter = RateLimiter::new(&tinycloud_config.public_spaces);
+    let space_create_limiter =
+        space_create_limit::SpaceCreateLimiter::new(&tinycloud_config.space_create_limit);
     // TC-3443: the retire request's audience is this node's DID, the one
     // owner-signed key deletes are addressed to.
     let session_retire_runtime = SessionRetireRuntime::new(
@@ -1805,6 +1812,7 @@ async fn app_with_control_inner(
         webhook_encryption,
         rate_limiter,
         session_retire_runtime,
+        space_create_limiter,
         tee_context,
         at_rest_runtime,
         encryption_service,
@@ -1845,6 +1853,7 @@ struct RocketBuildInputs<'a> {
     webhook_encryption: ColumnEncryption,
     rate_limiter: RateLimiter,
     session_retire_runtime: SessionRetireRuntime,
+    space_create_limiter: space_create_limit::SpaceCreateLimiter,
     tee_context: Option<TeeContext>,
     at_rest_runtime: Arc<at_rest::AtRestRuntime>,
     encryption_service: EncryptionService,
@@ -1888,6 +1897,7 @@ fn build_rocket(inputs: RocketBuildInputs<'_>) -> Rocket<Build> {
         webhook_encryption,
         rate_limiter,
         session_retire_runtime,
+        space_create_limiter,
         tee_context,
         at_rest_runtime,
         encryption_service,
@@ -2172,6 +2182,7 @@ fn build_rocket(inputs: RocketBuildInputs<'_>) -> Rocket<Build> {
         .manage(egress_policy)
         .manage(rate_limiter)
         .manage(session_retire_runtime)
+        .manage(space_create_limiter)
         .manage(tee_context)
         .manage(at_rest_runtime)
         .manage(encryption_service)
