@@ -1160,6 +1160,67 @@ all recorded revisions must remain in main history. Binary rollback across
 a database schema migration still needs a separate DB-safety decision.
 
 
+## macOS signing and notarization
+
+On a `vX.Y.Z` tag, `release.yml` signs the `aarch64-apple-darwin` and
+`x86_64-apple-darwin` binaries with Developer ID, the hardened runtime and a
+secure timestamp, and notarizes them, before the GitHub Release and the
+Homebrew formula are written. Pull request runs build no release artifacts and
+never see these secrets.
+
+`build-local-artifacts` builds every target, including macOS, with no
+`environment:`; `dist build` itself does not sign. For each macOS artifact the
+`sign-macos-artifacts` job, on `macos-15` in the `macos-release` environment,
+then replaces it with a signed one before `build-global-artifacts` runs.
+`macos-release` holds the same secret names as tinychat's `desktop-release`
+environment:
+
+| Secret | Used for |
+| --- | --- |
+| `APPLE_CERTIFICATE` | base64 of the Developer ID Application certificate and key (`.p12`) |
+| `APPLE_CERTIFICATE_PASSWORD` | the `.p12` export password |
+| `APPLE_SIGNING_IDENTITY` | `Developer ID Application: <name> (<APPLE_TEAM_ID>)` |
+| `APPLE_TEAM_ID` | the 10-character Team ID the signature must carry |
+| `APPLE_API_KEY` | App Store Connect API key ID, for `notarytool` |
+| `APPLE_API_ISSUER` | App Store Connect issuer ID (UUID), for `notarytool` |
+| `APPLE_API_PRIVATE_KEY` | contents of the App Store Connect `AuthKey_<id>.p8` (`-----BEGIN PRIVATE KEY-----`) |
+
+`scripts/ci/macos-signing.sh` does the work and never prints a secret value.
+Each step gets only the secrets it uses, and none is written to `$GITHUB_ENV`.
+
+1. `check`: with all seven secrets set it checks their shapes and the job goes
+   on to sign. With none set, the release keeps the binaries as `dist build`
+   wrote them. A partial or malformed set fails the job with the names
+   involved.
+2. `sign`: imports the certificate into a temporary keychain, signs every
+   Mach-O binary in each `*-apple-darwin.tar.xz` with
+   `codesign --force --options runtime --timestamp`, verifies it, re-packs the
+   archive, and rewrites the archive's `.sha256` file and its `sha256` in the
+   artifact's `dist-manifest.json`. `build-global-artifacts` reads those
+   checksums for `sha256.sum`, the installers and the Homebrew formula, so
+   they match the signed archives. The keychain is deleted when the step ends.
+3. `notarize`: checks each binary in the signed archives with
+   `codesign --verify --strict` and `codesign -dvvv` (Developer ID authority,
+   `TeamIdentifier`, hardened runtime, `Timestamp=`), submits them with
+   `xcrun notarytool submit --wait`, and requires the status `Accepted` and no
+   issues in `xcrun notarytool log`. Notarization does not change the binaries.
+   Gatekeeper reads the ticket of a standalone binary online; `stapler` applies
+   to app bundles, disk images and installer packages.
+4. The job uploads the signed artifact under the same name, and
+   `build-global-artifacts` and `host` run only after every macOS artifact has
+   been signed.
+
+`scripts/ci/test-macos-signing.sh` (run by `rust.yml`) covers all three
+subcommands, with stand-ins for `codesign`, `security`, `xcrun` and `ditto`.
+
+The data-protection keychain items described in `docs/at-rest-escrow.md` need
+the `keychain-access-groups` entitlement, which macOS accepts only when a
+Developer ID provisioning profile for the node's App ID authorizes it, and
+macOS reads that profile from an app bundle
+(`Contents/embedded.provisionprofile`). The binaries in the release archives
+are standalone, so they are signed without that entitlement and keep node keys
+in `<datadir>/keys/`.
+
 ## Why the version bump is manual
 
 release-plz decides the next version by comparing the local crate against the

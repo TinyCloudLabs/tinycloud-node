@@ -58,6 +58,7 @@ jobs:
       tag: ${{ !github.event.pull_request && github.ref_name || '' }}
       tag-flag: ${{ !github.event.pull_request && format('--tag={0}', github.ref_name) || '' }}
       publishing: ${{ !github.event.pull_request }}
+      macos-artifacts: ${{ steps.macos.outputs.artifacts }}
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     steps:
@@ -86,6 +87,10 @@ jobs:
           echo "dist ran successfully"
           cat plan-dist-manifest.json
           echo "manifest=$(jq -c "." plan-dist-manifest.json)" >> "$GITHUB_OUTPUT"
+      # The build-local-artifacts artifact names of the macOS targets, for sign-macos-artifacts.
+      - id: macos
+        run: |
+          echo "artifacts=$(jq -c '[.ci.github.artifacts_matrix.include[]? | select(any(.targets[]; endswith("-apple-darwin"))) | .targets | join("_")]' plan-dist-manifest.json)" >> "$GITHUB_OUTPUT"
       - name: "Upload dist-manifest.json"
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
@@ -170,11 +175,79 @@ jobs:
             ${{ steps.cargo-dist.outputs.paths }}
             ${{ env.BUILD_MANIFEST_NAME }}
 
+  # Developer ID signing and notarization of the macOS archives of a tag build.
+  # Its own job, so only it reads the macos-release environment. It replaces each
+  # macOS build-local-artifacts artifact with signed archives and matching checksums
+  # before build-global-artifacts writes the checksum file, installers and formula.
+  # See docs/releasing.md, "macOS signing and notarization".
+  sign-macos-artifacts:
+    name: sign-macos-artifacts (${{ matrix.artifact }})
+    needs:
+      - plan
+      - build-local-artifacts
+    if: ${{ needs.plan.outputs.publishing == 'true' && needs.plan.outputs.macos-artifacts != '[]' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        artifact: ${{ fromJson(needs.plan.outputs.macos-artifacts) }}
+    runs-on: "macos-15"
+    environment: macos-release
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Check macOS signing secrets
+        id: secrets
+        shell: bash
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          APPLE_API_PRIVATE_KEY: ${{ secrets.APPLE_API_PRIVATE_KEY }}
+        run: bash scripts/ci/macos-signing.sh check
+      - name: Fetch macOS artifacts
+        if: ${{ steps.secrets.outputs.signed == 'true' }}
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: artifacts-build-local-${{ matrix.artifact }}
+          path: target/distrib/
+      - name: Sign macOS binaries
+        if: ${{ steps.secrets.outputs.signed == 'true' }}
+        shell: bash
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: bash scripts/ci/macos-signing.sh sign target/distrib
+      - name: Notarize macOS binaries
+        if: ${{ steps.secrets.outputs.signed == 'true' }}
+        shell: bash
+        env:
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          APPLE_API_PRIVATE_KEY: ${{ secrets.APPLE_API_PRIVATE_KEY }}
+        run: bash scripts/ci/macos-signing.sh notarize target/distrib
+      - name: Replace the macOS artifacts
+        if: ${{ steps.secrets.outputs.signed == 'true' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: artifacts-build-local-${{ matrix.artifact }}
+          path: target/distrib/
+          overwrite: true
+
   # Build and package all the platform-agnostic(ish) things
   build-global-artifacts:
     needs:
       - plan
       - build-local-artifacts
+      - sign-macos-artifacts
+    # Like the default success(), but sign-macos-artifacts is skipped outside tag builds.
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.build-local-artifacts.result == 'success' && (needs.sign-macos-artifacts.result == 'success' || needs.sign-macos-artifacts.result == 'skipped') }}
     runs-on: "ubuntu-22.04"
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -221,9 +294,10 @@ jobs:
     needs:
       - plan
       - build-local-artifacts
+      - sign-macos-artifacts
       - build-global-artifacts
-    # Only run if we're "publishing", and only if plan, local and global didn't fail (skipped is fine)
-    if: ${{ always() && needs.plan.result == 'success' && needs.plan.outputs.publishing == 'true' && (needs.build-global-artifacts.result == 'skipped' || needs.build-global-artifacts.result == 'success') && (needs.build-local-artifacts.result == 'skipped' || needs.build-local-artifacts.result == 'success') }}
+    # Only run if we're "publishing", and only if plan, local, macOS signing and global didn't fail (skipped is fine)
+    if: ${{ always() && needs.plan.result == 'success' && needs.plan.outputs.publishing == 'true' && (needs.build-global-artifacts.result == 'skipped' || needs.build-global-artifacts.result == 'success') && (needs.build-local-artifacts.result == 'skipped' || needs.build-local-artifacts.result == 'success') && (needs.sign-macos-artifacts.result == 'skipped' || needs.sign-macos-artifacts.result == 'success') }}
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     runs-on: "ubuntu-22.04"
