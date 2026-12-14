@@ -389,7 +389,7 @@ pub fn node_logs_body(lines: Option<u32>) -> Result<String> {
 /// node's key provider.
 pub fn node_key_restore(bundle: &Path, passphrase: &[u8], force: bool) -> Result<RestoreResult> {
     let paths = installed_or_current_paths()?;
-    let config = effective_config(&paths)?;
+    let config = effective_config(&paths.config_path)?;
     key_provider::restore_keys(
         Some(&config.keys),
         &config.storage.datadir,
