@@ -239,6 +239,9 @@ impl Chunked {
             updated_at: "2026-11-24T00:00:00Z".into(),
             storage_mode: "chunked".into(),
             backend: "test".into(),
+            payload_encoding: None,
+            delta_encoding: None,
+            manifest: None,
         }
     }
 }

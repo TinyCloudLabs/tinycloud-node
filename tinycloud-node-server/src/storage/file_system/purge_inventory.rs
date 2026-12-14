@@ -19,7 +19,8 @@ impl FileSystemStore {
             if kind.is_symlink() {
                 return Err(IoError::new(ErrorKind::InvalidData, "unsafe owner path"));
             }
-            if !kind.is_dir() {
+            // Sealed objects (`v1/{space_tag}/…`) are not named by space.
+            if !kind.is_dir() || suffix == SEALED_DIR {
                 continue;
             }
             let mut spaces = tokio::fs::read_dir(owner.path()).await?;

@@ -92,6 +92,13 @@ jobs:
     - name: Add the wasm32 target
       run: rustup target add wasm32-unknown-unknown
 
+    - name: Free runner disk for the workspace build
+      run: |
+        set -euo pipefail
+        df -h /
+        sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+        df -h /
+
     - name: Build the workspace
       run: cargo build --workspace --all-targets
 
@@ -136,15 +143,34 @@ jobs:
         components: clippy, rustfmt
 
     # The DuckDB leg builds the core, node binaries and node lib test targets
-    # with bundled DuckDB into one target dir; linking the node lib test
-    # binary ran the runner out of disk (ld bus error / ENOSPC). Drop the
-    # preinstalled SDKs this job never uses before building.
+    # with bundled DuckDB into one target dir; linking the node test binaries
+    # ran the runner out of disk (ld bus error / ENOSPC). Drop the preinstalled
+    # SDKs, tool caches, browsers, and package caches this job never uses
+    # before restoring the Rust cache and building.
     - name: Free runner disk for the DuckDB leg
       if: matrix.group == 'duckdb'
       run: |
         set -euo pipefail
         df -h /
-        sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+        sudo rm -rf \
+          /usr/share/dotnet \
+          /usr/local/lib/android \
+          /opt/ghc \
+          /usr/local/.ghcup \
+          /opt/hostedtoolcache \
+          /usr/share/swift \
+          /usr/lib/jvm \
+          /usr/lib/google-cloud-sdk \
+          /opt/google \
+          /opt/microsoft \
+          /opt/az \
+          /usr/local/share/powershell \
+          /usr/local/share/chromium \
+          /usr/local/aws-cli \
+          /usr/local/aws-sam-cli \
+          /usr/local/lib/node_modules \
+          /home/linuxbrew \
+          /var/cache/apt
         df -h /
 
     # TC-381: this job used to run `cargo test -p tinycloud-core postgres_`.
@@ -320,6 +346,10 @@ jobs:
       if: matrix.group == 'duckdb'
       timeout-minutes: 20
       run: cargo test -p tinycloud-node --features duckdb --lib
+
+    - name: Report remaining runner disk after DuckDB leg
+      if: always() && matrix.group == 'duckdb'
+      run: df -h /
 
     # A hung PostgreSQL test holds row locks until its step is killed by the
     # timeout above. This dumps the sessions and what blocks them, so the
@@ -558,6 +588,12 @@ jobs:
       run: |
         (set -a; . "$TC887_RUN_DIR/harness.env"; set +a
          cargo test --locked -p tinycloud-node --test s3_block_store -- --ignored)
+
+    - name: S3 block store with encryption at rest (against the harness MinIO)
+      timeout-minutes: 10
+      run: |
+        (set -a; . "$TC887_RUN_DIR/harness.env"; set +a
+         cargo test --locked -p tinycloud-node --test at_rest_s3_store -- --ignored)
 
     - name: SQL object store (against the harness MinIO)
       timeout-minutes: 10

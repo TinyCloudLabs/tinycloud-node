@@ -76,6 +76,7 @@ use tinycloud_core::{
 
 pub mod admin;
 pub mod admin_stats;
+pub mod at_rest;
 pub mod attestation;
 #[cfg(all(test, feature = "duckdb"))]
 mod duckdb_replacement_busy_tests;
@@ -280,6 +281,36 @@ pub(crate) fn database_failure(
     (status, body)
 }
 
+/// TC-887: the status for an invocation whose block-store step failed for
+/// at-rest reasons (503 keys unavailable, 500 integrity/unsupported), if so.
+pub(crate) fn at_rest_invoke_status(
+    e: &TxStoreError<BlockStores, BlockStage, tinycloud_core::keys::StaticSecret>,
+) -> Option<Status> {
+    match e {
+        TxStoreError::StoreRead(err) | TxStoreError::StoreWrite(err) => {
+            crate::storage::sealed::block_store_at_rest_error(err).map(|e| e.status())
+        }
+        _ => None,
+    }
+}
+
+/// A KV read failure: 503/500 for at-rest causes (TC-887), else as
+/// [`store_internal_error`].
+pub(crate) fn kv_read_failure(
+    e: tinycloud_core::storage::either::EitherError<
+        DbErr,
+        <BlockStores as ImmutableReadStore>::Error,
+    >,
+) -> (Status, String) {
+    use tinycloud_core::storage::either::EitherError;
+    if let EitherError::B(err) = &e {
+        if let Some(at_rest) = crate::storage::sealed::block_store_at_rest_error(err) {
+            return (at_rest.status(), e.to_string());
+        }
+    }
+    store_internal_error(e)
+}
+
 /// The database error inside a [`TxError`], for [`retry_owner`].
 fn tx_database_error<S: StorageSetup, K: Secrets>(error: &TxError<S, K>) -> Option<&DbErr> {
     match error {
@@ -451,6 +482,18 @@ pub struct NodeInfo {
     /// sealed it this boot). Omitted for every other key source.
     #[serde(rename = "identityRoot", skip_serializing_if = "Option::is_none")]
     pub identity_root: Option<&'static str>,
+    /// Encryption at rest (TC-887): omitted unless the node is configured
+    /// for it. Details at `/at-rest/status`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub at_rest: Option<AtRestInfo>,
+}
+
+#[derive(Serialize)]
+pub struct AtRestInfo {
+    pub mode: &'static str,
+    /// `locked` means encrypted data is unavailable until recovery.
+    pub state: &'static str,
+    pub encrypting: bool,
 }
 
 /// Process-wide PostgreSQL connection counters in [`NodeInfo`].
@@ -468,6 +511,7 @@ fn build_info(
     encryption: &State<EncryptionService>,
     config: &State<crate::config::Config>,
     database: Option<&tinycloud_core::RecoveringConnection>,
+    at_rest: Option<&crate::at_rest::AtRestRuntime>,
 ) -> NodeInfo {
     #[allow(unused_mut)]
     let mut features = vec!["kv", "delegation", "sharing", "sql"];
@@ -514,6 +558,13 @@ fn build_info(
                 connections_opened: crate::postgres_connections_opened(),
             }),
         identity_root: identity_root(),
+        at_rest: at_rest
+            .filter(|r| r.keyring().is_some())
+            .map(|r| AtRestInfo {
+                mode: r.mode_name(),
+                state: r.state_name(),
+                encrypting: r.encrypting(),
+            }),
     }
 }
 
@@ -550,8 +601,16 @@ pub fn info(
     encryption: &State<EncryptionService>,
     config: &State<crate::config::Config>,
     pool: NodePool<'_>,
+    at_rest: crate::at_rest::AtRestState<'_>,
 ) -> Json<NodeInfo> {
-    Json(build_info(tee, quota_cache, encryption, config, pool.0))
+    Json(build_info(
+        tee,
+        quota_cache,
+        encryption,
+        config,
+        pool.0,
+        at_rest.0,
+    ))
 }
 
 #[get("/version")]
@@ -561,8 +620,16 @@ pub fn version(
     encryption: &State<EncryptionService>,
     config: &State<crate::config::Config>,
     pool: NodePool<'_>,
+    at_rest: crate::at_rest::AtRestState<'_>,
 ) -> Json<NodeInfo> {
-    Json(build_info(tee, quota_cache, encryption, config, pool.0))
+    Json(build_info(
+        tee,
+        quota_cache,
+        encryption,
+        config,
+        pool.0,
+        at_rest.0,
+    ))
 }
 
 #[allow(clippy::let_unit_value)]
@@ -674,7 +741,7 @@ pub async fn signed_kv_get(
             if kv_result.is_ok() { "ok" } else { "error" },
             kv_start.elapsed(),
         );
-        return match kv_result.map_err(store_internal_error)? {
+        return match kv_result.map_err(kv_read_failure)? {
             Some((metadata, hash, content)) => {
                 validate_signed_kv_hash_binding(&ticket, &hash)?;
                 Ok(SignedKvReadResponse::from_range(metadata, hash, content))
@@ -689,7 +756,7 @@ pub async fn signed_kv_get(
         if kv_result.is_ok() { "ok" } else { "error" },
         kv_start.elapsed(),
     );
-    match kv_result.map_err(store_internal_error)? {
+    match kv_result.map_err(kv_read_failure)? {
         Some((md, hash, content)) => {
             validate_signed_kv_hash_binding(&ticket, &hash)?;
             Ok(SignedKvReadResponse::Full {
@@ -2978,6 +3045,9 @@ async fn invoke_impl(
                             .into()
                     );
                 }
+                if let Some(status) = at_rest_invoke_status(&e) {
+                    return Err((status, e.to_string()).into());
+                }
                 if let Some(code) = e.revocation_code() {
                     return Err(InvokeError::Revoked(code, e.to_string()));
                 }
@@ -4452,7 +4522,7 @@ fn duckdb_error_to_status(err: &DuckDbError) -> Status {
             note_error_code(ErrorCode::DiskHeadroom);
             Status::new(507)
         }
-        DuckDbError::Unavailable => Status::ServiceUnavailable,
+        DuckDbError::Unavailable | DuckDbError::AtRestUnavailable => Status::ServiceUnavailable,
         DuckDbError::IngestError(_)
         | DuckDbError::ExportError(_)
         | DuckDbError::ImportError(_)

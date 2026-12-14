@@ -170,12 +170,22 @@ struct ServiceArgs {
 
 #[derive(Debug, Subcommand)]
 enum ServiceCommand {
-    Install,
+    Install(InstallArgs),
     Uninstall,
     Start,
     Stop,
     Restart,
     Status(JsonArgs),
+}
+
+#[derive(Debug, Args, Default)]
+struct InstallArgs {
+    /// Write a configuration with encryption at rest off. Personal profiles
+    /// (macOS user, Linux user) otherwise turn it on, with the at-rest root
+    /// kept by the node's key provider. Applies to the configuration this
+    /// install writes; an existing configuration is left as it is.
+    #[arg(long = "no-encryption-at-rest")]
+    no_encryption_at_rest: bool,
 }
 
 #[derive(Debug, Args)]
@@ -186,8 +196,13 @@ struct KeyArgs {
 
 #[derive(Debug, Subcommand)]
 enum KeyCommand {
+    /// Write a passphrase-sealed bundle of the node identity and, when kept
+    /// by the key provider, the at-rest root.
     Backup(BackupArgs),
     Export(JsonArgs),
+    /// Restore a `node key backup` bundle into the key provider: the node
+    /// identity and the at-rest root it carries. Run with the node stopped.
+    Restore(RestoreArgs),
 }
 
 #[derive(Debug, Args)]
@@ -280,6 +295,24 @@ struct BackupArgs {
     /// Read the passphrase from a file instead of prompting.
     #[arg(long = "passphrase-file")]
     passphrase_file: Option<PathBuf>,
+
+    #[command(flatten)]
+    json: JsonArgs,
+}
+
+#[derive(Debug, Args, Default)]
+struct RestoreArgs {
+    /// The bundle written by `node key backup`.
+    bundle: PathBuf,
+
+    /// Read the passphrase from a file instead of prompting.
+    #[arg(long = "passphrase-file")]
+    passphrase_file: Option<PathBuf>,
+
+    /// Replace a different identity or at-rest root already in the key
+    /// provider.
+    #[arg(long)]
+    force: bool,
 
     #[command(flatten)]
     json: JsonArgs,
@@ -400,12 +433,21 @@ fn run_key(command: KeyCommand) -> Result<()> {
             emit_json(&result, args.json.json)
         }
         KeyCommand::Export(args) => emit_control_json(service::node_key_export_body()?, args.json),
+        KeyCommand::Restore(args) => {
+            let passphrase = load_passphrase(args.passphrase_file)?;
+            let result = service::node_key_restore(&args.bundle, &passphrase, args.force)?;
+            emit_json(&result, args.json.json)
+        }
     }
 }
 
 fn run_service(command: ServiceCommand) -> Result<()> {
     match command {
-        ServiceCommand::Install => service::install(),
+        ServiceCommand::Install(args) => service::install(if args.no_encryption_at_rest {
+            service::EncryptionAtRest::Off
+        } else {
+            service::EncryptionAtRest::ProfileDefault
+        }),
         ServiceCommand::Uninstall => service::uninstall(),
         ServiceCommand::Start => service::start(),
         ServiceCommand::Stop => service::stop(),
