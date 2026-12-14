@@ -946,6 +946,9 @@ pub fn resolve_runtime_config(tinycloud_config: &Config) -> Result<Config> {
         .validate_deletion_ledger_backup()
         .map_err(anyhow::Error::msg)?;
     resolved
+        .validate_retention_read_audit_archive()
+        .map_err(anyhow::Error::msg)?;
+    resolved
         .validate_space_lifecycle()
         .map_err(anyhow::Error::msg)?;
     resolved
@@ -1450,6 +1453,31 @@ async fn app_with_control_inner(
         ),
         None => tinycloud,
     };
+    let tinycloud = tinycloud
+        .with_read_audit_storage_mode(tinycloud_config.retention.read_audit_archive.storage_mode);
+    if tinycloud_config.retention.read_audit_archive.storage_mode
+        == tinycloud_core::ReadAuditStorageMode::Partitioned
+    {
+        let boot_now = time::OffsetDateTime::now_utc();
+        let boot_cutoff = tinycloud_config
+            .retention
+            .read_audit_archive
+            .enabled
+            .then_some(tinycloud_config.retention.read_audit_archive.retention_days)
+            .flatten()
+            .map(|days| archive_cutoff_utc(boot_now, days));
+        tinycloud_core::read_audit_partition::ensure_weekly_partitions_after(
+            &seed_conn,
+            boot_now,
+            1,
+            tinycloud_config
+                .retention
+                .read_audit_archive
+                .partition_lookahead_weeks,
+            boot_cutoff,
+        )
+        .await?;
+    }
     let renewer_epoch = tinycloud
         .renewal_identity()
         .map(|identity| identity.epoch)
@@ -1938,6 +1966,22 @@ async fn app_with_control_inner(
         staging_store.clone(),
         tinycloud_config.replication.clone(),
     )?;
+    let archive_provider = validate_read_audit_archive_boot(&tinycloud_config, &at_rest_runtime)?;
+    let archive_store = if tinycloud_config.retention.enabled
+        && tinycloud_config.retention.read_audit_archive.enabled
+    {
+        match &tinycloud_config.retention.read_audit_archive.store {
+            Some(store_cfg) => Some(
+                store_cfg
+                    .open()
+                    .await
+                    .map_err(|error| anyhow::anyhow!("open read-audit archive store: {error}"))?,
+            ),
+            None => None,
+        }
+    } else {
+        None
+    };
     Ok(build_rocket(RocketBuildInputs {
         config,
         tinycloud_config: &tinycloud_config,
@@ -1980,7 +2024,41 @@ async fn app_with_control_inner(
         lifecycle,
         threshold_share_guard,
         deletion_ledger_backup,
+        archive_store,
+        archive_provider,
     }))
+}
+
+fn validate_read_audit_archive_boot(
+    cfg: &config::Config,
+    at_rest_runtime: &at_rest::AtRestRuntime,
+) -> anyhow::Result<Option<Arc<dyn tinycloud_core::at_rest::DataKeyProvider>>> {
+    if !cfg.retention.read_audit_archive.enabled {
+        return Ok(None);
+    }
+    if !at_rest::enabled(&cfg.at_rest) {
+        anyhow::bail!(
+            "retention.read_audit_archive.enabled = true requires at_rest encryption to be enabled and unlocked"
+        );
+    }
+    let provider = at_rest_runtime.provider().ok_or_else(|| {
+        anyhow::anyhow!(
+            "retention.read_audit_archive.enabled = true requires an initialized at_rest DataKeyProvider"
+        )
+    })?;
+    if let Some(keyring) = at_rest_runtime.keyring() {
+        if keyring.state() != tinycloud_core::at_rest::KeyringState::Unlocked {
+            anyhow::bail!(
+                "retention.read_audit_archive.enabled = true refuses to boot while at_rest keyring is locked"
+            );
+        }
+    }
+    provider.object_name_key().map_err(|e| {
+        anyhow::anyhow!(
+            "retention.read_audit_archive.enabled = true requires an unlocked at_rest DataKeyProvider: {e}"
+        )
+    })?;
+    Ok(Some(provider))
 }
 
 struct RocketBuildInputs<'a> {
@@ -2029,6 +2107,8 @@ struct RocketBuildInputs<'a> {
     threshold_share_guard: Option<threshold_share::ThresholdShareGuard>,
     deletion_ledger_backup:
         Option<Arc<storage::deletion_ledger_backup::DeletionLedgerBackupCoordinator>>,
+    archive_store: Option<crate::storage::read_audit_archive::ReadAuditArchiveStoreHandle>,
+    archive_provider: Option<Arc<dyn tinycloud_core::at_rest::DataKeyProvider>>,
 }
 
 fn build_rocket(inputs: RocketBuildInputs<'_>) -> Rocket<Build> {
@@ -2074,6 +2154,8 @@ fn build_rocket(inputs: RocketBuildInputs<'_>) -> Rocket<Build> {
         lifecycle,
         threshold_share_guard,
         deletion_ledger_backup,
+        archive_store,
+        archive_provider,
     } = inputs;
 
     let sql_service_for_leases = sql_service.clone();
@@ -2091,6 +2173,7 @@ fn build_rocket(inputs: RocketBuildInputs<'_>) -> Rocket<Build> {
     let telemetry_tinycloud = tinycloud.clone();
     let backfill_tinycloud = tinycloud.clone();
     let renewal_scheduler_tinycloud = tinycloud.clone();
+    let retention_purge_fence = tinycloud.space_purge_fence().cloned();
 
     let rocket = rocket::custom(config)
         .attach(AdHoc::on_liftoff("artifact-part-collector", move |rocket| {
@@ -2397,15 +2480,32 @@ fn build_rocket(inputs: RocketBuildInputs<'_>) -> Rocket<Build> {
     let rocket = if tinycloud_config.retention.enabled {
         let retention_conn = seed_conn.clone();
         let retention_config = tinycloud_config.retention.clone();
+        let archive_store = archive_store.clone();
+        let archive_provider = archive_provider.clone();
+        let archive_purge_fence = retention_purge_fence.clone();
         rocket.attach(AdHoc::on_liftoff("retention-sweeper", move |rocket| {
             let retention_conn = retention_conn.clone();
             let retention_config = retention_config.clone();
+            let archive_store = archive_store.clone();
+            let archive_provider = archive_provider.clone();
+            let archive_purge_fence = archive_purge_fence.clone();
             let shutdown = rocket.shutdown();
             Box::pin(async move {
                 tokio::spawn(async move {
+                    let store_ref = archive_store
+                        .as_ref()
+                        .map(|store| store as &dyn tinycloud_core::db::ReadAuditArchiveStore);
+                    let provider_ref = archive_provider.as_deref();
+                    let fence_ref = archive_purge_fence.as_deref();
                     node_health::track(
                         node_health::Job::Retention,
-                        run_retention_sweep(&retention_conn, &retention_config),
+                        run_retention_sweep_with_archive(
+                            &retention_conn,
+                            &retention_config,
+                            store_ref,
+                            provider_ref,
+                            fence_ref,
+                        ),
                     )
                     .await;
                     let period = std::time::Duration::from_secs(300);
@@ -2417,7 +2517,13 @@ fn build_rocket(inputs: RocketBuildInputs<'_>) -> Rocket<Build> {
                             _ = interval.tick() => {
                                 node_health::track(
                                     node_health::Job::Retention,
-                                    run_retention_sweep(&retention_conn, &retention_config),
+                                    run_retention_sweep_with_archive(
+                                        &retention_conn,
+                                        &retention_config,
+                                        store_ref,
+                                        provider_ref,
+                                        fence_ref,
+                                    ),
                                 )
                                 .await;
                             }
@@ -2427,6 +2533,68 @@ fn build_rocket(inputs: RocketBuildInputs<'_>) -> Rocket<Build> {
                 });
             })
         }))
+    } else if tinycloud_config.retention.read_audit_archive.storage_mode
+        == tinycloud_core::ReadAuditStorageMode::Partitioned
+    {
+        let partition_conn = seed_conn.clone();
+        let lookahead = tinycloud_config
+            .retention
+            .read_audit_archive
+            .partition_lookahead_weeks;
+        rocket.attach(AdHoc::on_liftoff(
+            "read-audit-partition-maintainer",
+            move |rocket| {
+                let partition_conn = partition_conn.clone();
+                let shutdown = rocket.shutdown();
+                Box::pin(async move {
+                    tokio::spawn(async move {
+                        let ensure_partitions = || async {
+                            match tinycloud_core::read_audit_partition::ensure_weekly_partitions(
+                                &partition_conn,
+                                time::OffsetDateTime::now_utc(),
+                                1,
+                                lookahead,
+                            )
+                            .await
+                            {
+                                Ok(created) => {
+                                    if created > 0 {
+                                        ::tracing::info!(
+                                            created,
+                                            "retention: ensured weekly read-audit partitions"
+                                        );
+                                    }
+                                    true
+                                }
+                                Err(error) => {
+                                    ::tracing::info!(
+                                        error_class = tinycloud_core::db_pool::transient_error_class(&error)
+                                            .unwrap_or("database"),
+                                        "retention: weekly read-audit partition ensure failed"
+                                    );
+                                    false
+                                }
+                            }
+                        };
+                        node_health::track(node_health::Job::Retention, ensure_partitions()).await;
+                        let period = std::time::Duration::from_secs(3600);
+                        let mut interval = tokio::time::interval_at(
+                            tokio::time::Instant::now() + period,
+                            period,
+                        );
+                        tokio::pin!(shutdown);
+                        loop {
+                            tokio::select! {
+                                _ = interval.tick() => {
+                                    node_health::track(node_health::Job::Retention, ensure_partitions()).await;
+                                }
+                                _ = &mut shutdown => break,
+                            }
+                        }
+                    });
+                })
+            },
+        ))
     } else {
         rocket
     };
@@ -3274,6 +3442,218 @@ async fn run_retention_sweep<
             }
         }
     }
+    succeeded
+}
+
+pub const RETENTION_ARCHIVE_LOG_TARGET: &str = "tinycloud::retention_archive";
+pub const RETENTION_ARCHIVE_FAILED_EVENT: &str = "retention_archive_failed";
+pub const RETENTION_ARCHIVE_FAILED_MESSAGE: &str = "retention: read-audit archive failed";
+
+fn archive_error_class(error: &tinycloud_core::db::RetentionArchiveError) -> &'static str {
+    match error {
+        tinycloud_core::db::RetentionArchiveError::Db(db_err) => {
+            tinycloud_core::db_pool::transient_error_class(db_err).unwrap_or("database")
+        }
+        tinycloud_core::db::RetentionArchiveError::Store(_) => "archive_store",
+        tinycloud_core::db::RetentionArchiveError::Integrity(_) => "archive_integrity",
+        tinycloud_core::db::RetentionArchiveError::Serialize(_) => "archive_serialize",
+        tinycloud_core::db::RetentionArchiveError::Io(_) => "archive_io",
+        tinycloud_core::db::RetentionArchiveError::Key(_)
+        | tinycloud_core::db::RetentionArchiveError::Envelope(_)
+        | tinycloud_core::db::RetentionArchiveError::Crypto(_) => "archive_crypto",
+        tinycloud_core::db::RetentionArchiveError::InvalidPrefix(_)
+        | tinycloud_core::db::RetentionArchiveError::InvalidPartition(_)
+        | tinycloud_core::db::RetentionArchiveError::InvalidConfig(_) => "archive_config",
+    }
+}
+
+fn archive_cutoff_utc(now: time::OffsetDateTime, retention_days: u32) -> time::OffsetDateTime {
+    (now - time::Duration::days(retention_days as i64))
+        .to_offset(time::UtcOffset::UTC)
+        .date()
+        .midnight()
+        .assume_utc()
+}
+
+fn emit_retention_archive_failed(error_class: &'static str) {
+    ::tracing::warn!(
+        target: RETENTION_ARCHIVE_LOG_TARGET,
+        event = RETENTION_ARCHIVE_FAILED_EVENT,
+        error_class = error_class,
+        RETENTION_ARCHIVE_FAILED_MESSAGE
+    );
+}
+
+async fn run_retention_sweep_with_archive<
+    C: tinycloud_core::sea_orm::ConnectionTrait + tinycloud_core::sea_orm::TransactionTrait,
+>(
+    conn: &C,
+    retention: &config::RetentionConfig,
+    archive_store: Option<&dyn tinycloud_core::db::ReadAuditArchiveStore>,
+    archive_provider: Option<&dyn tinycloud_core::at_rest::DataKeyProvider>,
+    purge_fence: Option<&tinycloud_core::space_purge_fence::SpacePurgeFence>,
+) -> bool {
+    let mut succeeded = true;
+    let now = time::OffsetDateTime::now_utc();
+    let cfg = &retention.read_audit_archive;
+    let older_than = cfg
+        .enabled
+        .then_some(cfg.retention_days)
+        .flatten()
+        .map(|days| archive_cutoff_utc(now, days));
+
+    if cfg.storage_mode == tinycloud_core::ReadAuditStorageMode::Partitioned {
+        match tinycloud_core::read_audit_partition::ensure_weekly_partitions_after(
+            conn,
+            now,
+            1,
+            cfg.partition_lookahead_weeks,
+            older_than,
+        )
+        .await
+        {
+            Ok(created) if created > 0 => {
+                ::tracing::info!(created, "retention: ensured weekly read-audit partitions");
+            }
+            Ok(_) => {}
+            Err(error) => {
+                succeeded = false;
+                ::tracing::info!(
+                    error_class = tinycloud_core::db_pool::transient_error_class(&error)
+                        .unwrap_or("database"),
+                    "retention: weekly read-audit partition ensure failed"
+                );
+            }
+        }
+    }
+
+    if cfg.enabled {
+        match (older_than, archive_store, archive_provider) {
+            (Some(cutoff), Some(store), Some(provider)) => {
+                if conn.get_database_backend() == tinycloud_core::sea_orm::DbBackend::Postgres {
+                    let opts = tinycloud_core::db::PartitionArchiveOptions {
+                        older_than: cutoff,
+                        prefix: cfg.prefix.clone(),
+                        max_partitions_per_sweep: cfg.max_partitions_per_sweep,
+                        drop_after_verify: cfg.drop_after_verify,
+                        page_rows: retention.batch_rows,
+                        max_part_rows: cfg.max_part_rows,
+                        max_part_uncompressed_bytes: cfg.max_part_uncompressed_bytes,
+                    };
+                    match tinycloud_core::db::archive_and_drop_expired_pg_partitions(
+                        conn,
+                        store,
+                        provider,
+                        purge_fence,
+                        &opts,
+                    )
+                    .await
+                    {
+                        Ok(report)
+                            if report.partitions_archived > 0
+                                || report.partitions_dropped > 0
+                                || report.rows_skipped_purged > 0 =>
+                        {
+                            ::tracing::info!(
+                                partitions_archived = report.partitions_archived,
+                                partitions_dropped = report.partitions_dropped,
+                                rows_archived = report.rows_archived,
+                                rows_skipped_purged = report.rows_skipped_purged,
+                                compressed_bytes = report.compressed_bytes_archived,
+                                "retention: archived weekly read-audit partitions"
+                            );
+                        }
+                        Ok(_) => {}
+                        Err(error) => {
+                            succeeded = false;
+                            emit_retention_archive_failed(archive_error_class(&error));
+                        }
+                    }
+                } else {
+                    let opts = tinycloud_core::db::BatchArchiveOptions {
+                        older_than: cutoff,
+                        prefix: cfg.prefix.clone(),
+                        batch_rows: retention.batch_rows,
+                        max_batches_per_sweep: retention.max_batches_per_sweep,
+                        drop_after_verify: cfg.drop_after_verify,
+                        max_part_rows: cfg.max_part_rows,
+                        max_part_uncompressed_bytes: cfg.max_part_uncompressed_bytes,
+                    };
+                    match tinycloud_core::db::archive_and_prune_read_audit_event_batches(
+                        conn,
+                        store,
+                        provider,
+                        purge_fence,
+                        &opts,
+                    )
+                    .await
+                    {
+                        Ok(report) if report.batches_archived > 0 || report.rows_deleted > 0 => {
+                            ::tracing::info!(
+                                batches_archived = report.batches_archived,
+                                rows_archived = report.rows_archived,
+                                rows_skipped_purged = report.rows_skipped_purged,
+                                rows_deleted = report.rows_deleted,
+                                compressed_bytes = report.compressed_bytes_archived,
+                                "retention: archived read-audit batches"
+                            );
+                        }
+                        Ok(_) => {}
+                        Err(error) => {
+                            succeeded = false;
+                            emit_retention_archive_failed(archive_error_class(&error));
+                        }
+                    }
+                }
+
+                if cfg.archive_legacy_invocations {
+                    let opts = tinycloud_core::db::BatchArchiveOptions {
+                        older_than: cutoff,
+                        prefix: cfg.prefix.clone(),
+                        batch_rows: retention.batch_rows,
+                        max_batches_per_sweep: retention.max_batches_per_sweep,
+                        drop_after_verify: cfg.drop_after_verify,
+                        max_part_rows: cfg.max_part_rows,
+                        max_part_uncompressed_bytes: cfg.max_part_uncompressed_bytes,
+                    };
+                    match tinycloud_core::db::archive_and_prune_legacy_read_invocations(
+                        conn,
+                        store,
+                        provider,
+                        purge_fence,
+                        &opts,
+                    )
+                    .await
+                    {
+                        Ok(report) if report.batches_archived > 0 || report.rows_deleted > 0 => {
+                            ::tracing::info!(
+                                batches_archived = report.batches_archived,
+                                rows_archived = report.rows_archived,
+                                rows_skipped_purged = report.rows_skipped_purged,
+                                rows_deleted = report.rows_deleted,
+                                compressed_bytes = report.compressed_bytes_archived,
+                                "retention: archived legacy read invocations"
+                            );
+                        }
+                        Ok(_) => {}
+                        Err(error) => {
+                            succeeded = false;
+                            emit_retention_archive_failed(archive_error_class(&error));
+                        }
+                    }
+                }
+            }
+            _ => {
+                succeeded = false;
+                emit_retention_archive_failed("archive_config");
+            }
+        }
+    }
+
+    if !run_retention_sweep(conn, retention).await {
+        succeeded = false;
+    }
+
     succeeded
 }
 
@@ -4874,6 +5254,686 @@ mod retention_sweep_parent_edge_tests {
                 .unwrap(),
             0
         );
+    }
+}
+
+#[cfg(test)]
+mod retention_archive_sweep_tests {
+    use super::*;
+    use crate::storage::purge_ledger::DataStoreLocation;
+    use crate::storage::read_audit_archive::{
+        FsReadAuditArchiveStore, ReadAuditArchiveStoreConfig, S3ReadAuditArchiveConfig,
+    };
+    use tinycloud_core::{
+        hash::hash,
+        migrations::Migrator,
+        models::{actor, invocation, read_audit_event},
+        sea_orm::{ActiveModelTrait, ActiveValue::Set, Database, EntityTrait, PaginatorTrait},
+        sea_orm_migration::MigratorTrait,
+        types::SpaceIdWrap,
+    };
+
+    #[test]
+    fn read_audit_archive_defaults_are_completely_disabled() {
+        let cfg = config::RetentionConfig::default();
+        let archive = &cfg.read_audit_archive;
+        assert!(!cfg.enabled);
+        assert!(!archive.enabled);
+        assert_eq!(
+            archive.storage_mode,
+            tinycloud_core::ReadAuditStorageMode::LegacyInvocation
+        );
+        assert_eq!(archive.retention_days, None);
+        assert!(!archive.archive_legacy_invocations);
+        assert!(!archive.drop_after_verify);
+        assert_eq!(archive.partition_lookahead_weeks, 4);
+        assert_eq!(archive.max_partitions_per_sweep, 2);
+        assert_eq!(archive.max_part_rows, 25_000);
+        assert_eq!(archive.max_part_uncompressed_bytes, 32 * 1024 * 1024);
+        assert_eq!(archive.prefix, "read-audit/v1/");
+        assert!(archive.store.is_none());
+    }
+
+    #[test]
+    fn read_audit_archive_validation_rejects_contradictory_and_incomplete_configs() {
+        let blocks = std::path::PathBuf::from("/srv/tinycloud/blocks");
+        let data = DataStoreLocation::Local(&blocks);
+        let valid_store = ReadAuditArchiveStoreConfig::Local {
+            path: "/srv/tinycloud/read-audit-archive".into(),
+        };
+
+        let default_cfg = config::RetentionConfig::default();
+        assert!(default_cfg.validate_read_audit_archive(&data).is_ok());
+
+        // Enabled without store.
+        let mut missing_store = config::RetentionConfig::default();
+        missing_store.read_audit_archive.enabled = true;
+        missing_store.read_audit_archive.retention_days = Some(30);
+        assert!(missing_store.validate_read_audit_archive(&data).is_err());
+
+        // Enabled without retention_days or with retention_days < 7 is rejected.
+        let mut missing_days = config::RetentionConfig::default();
+        missing_days.read_audit_archive.enabled = true;
+        missing_days.read_audit_archive.store = Some(valid_store.clone());
+        assert!(missing_days.validate_read_audit_archive(&data).is_err());
+        for bad_days in [0, 1, 6] {
+            missing_days.read_audit_archive.retention_days = Some(bad_days);
+            assert!(
+                missing_days.validate_read_audit_archive(&data).is_err(),
+                "retention_days={bad_days} must be rejected (< 7)"
+            );
+        }
+        missing_days.read_audit_archive.retention_days = Some(7);
+        assert!(missing_days.validate_read_audit_archive(&data).is_ok());
+
+        // Zero part caps rejected.
+        let mut zero_part_rows = missing_days.clone();
+        zero_part_rows.read_audit_archive.max_part_rows = 0;
+        assert!(zero_part_rows.validate_read_audit_archive(&data).is_err());
+        let mut zero_part_bytes = missing_days.clone();
+        zero_part_bytes
+            .read_audit_archive
+            .max_part_uncompressed_bytes = 0;
+        assert!(zero_part_bytes.validate_read_audit_archive(&data).is_err());
+
+        // drop_after_verify / archive_legacy_invocations without enabled.
+        let mut drop_without_enable = config::RetentionConfig::default();
+        drop_without_enable.read_audit_archive.drop_after_verify = true;
+        assert!(drop_without_enable
+            .validate_read_audit_archive(&data)
+            .is_err());
+
+        let mut legacy_without_enable = config::RetentionConfig::default();
+        legacy_without_enable
+            .read_audit_archive
+            .archive_legacy_invocations = true;
+        assert!(legacy_without_enable
+            .validate_read_audit_archive(&data)
+            .is_err());
+
+        // Contradiction guard: archive_legacy_invocations cannot combine with unarchived read_audit_days.
+        let mut conflict = config::RetentionConfig {
+            read_audit_days: Some(30),
+            ..Default::default()
+        };
+        conflict.read_audit_archive.enabled = true;
+        conflict.read_audit_archive.retention_days = Some(30);
+        conflict.read_audit_archive.archive_legacy_invocations = true;
+        conflict.read_audit_archive.store = Some(valid_store.clone());
+        assert!(conflict.validate_read_audit_archive(&data).is_err());
+
+        // Invalid prefix / lookahead / max_partitions.
+        let mut bad_prefix = config::RetentionConfig::default();
+        bad_prefix.read_audit_archive.prefix = "/bad/../prefix".into();
+        assert!(bad_prefix.validate_read_audit_archive(&data).is_err());
+
+        let mut bad_lookahead = config::RetentionConfig::default();
+        bad_lookahead.read_audit_archive.partition_lookahead_weeks = 0;
+        assert!(bad_lookahead.validate_read_audit_archive(&data).is_err());
+
+        let mut bad_max_parts = config::RetentionConfig::default();
+        bad_max_parts.read_audit_archive.max_partitions_per_sweep = 99;
+        assert!(bad_max_parts.validate_read_audit_archive(&data).is_err());
+
+        // S3 store same bucket as block storage is rejected.
+        let s3_data = DataStoreLocation::S3 {
+            bucket: "shared-bucket",
+            endpoint: None,
+        };
+        let mut same_bucket = config::RetentionConfig::default();
+        same_bucket.read_audit_archive.enabled = true;
+        same_bucket.read_audit_archive.retention_days = Some(30);
+        same_bucket.read_audit_archive.store =
+            Some(ReadAuditArchiveStoreConfig::S3(S3ReadAuditArchiveConfig {
+                bucket: "shared-bucket".into(),
+                endpoint: None,
+                region: None,
+                access_key_id: None,
+                secret_access_key: None,
+            }));
+        assert!(same_bucket.validate_read_audit_archive(&s3_data).is_err());
+    }
+
+    #[tokio::test]
+    async fn run_retention_sweep_with_archive_honors_dry_run_and_verified_drop() {
+        let conn = Database::connect("sqlite::memory:").await.unwrap();
+        Migrator::up(&conn, None).await.unwrap();
+
+        let actor_id = "did:key:sweep-archive-test".to_string();
+        actor::ActiveModel {
+            id: Set(actor_id.clone()),
+        }
+        .insert(&conn)
+        .await
+        .unwrap();
+
+        let now = time::OffsetDateTime::now_utc();
+        let old = now - time::Duration::days(45);
+        let recent = now - time::Duration::days(10);
+
+        let old_event_id = hash(b"sweep-old-event");
+        read_audit_event::ActiveModel {
+            issued_at: Set(old),
+            id: Set(old_event_id),
+            invoker: Set(actor_id.clone()),
+            space: Set(None),
+            abilities: Set(serde_json::json!([])),
+            serialization: Set(b"old-event".to_vec()),
+            serialization_format: Set(0),
+        }
+        .insert(&conn)
+        .await
+        .unwrap();
+
+        let recent_event_id = hash(b"sweep-recent-event");
+        read_audit_event::ActiveModel {
+            issued_at: Set(recent),
+            id: Set(recent_event_id),
+            invoker: Set(actor_id.clone()),
+            space: Set(None),
+            abilities: Set(serde_json::json!([])),
+            serialization: Set(b"recent-event".to_vec()),
+            serialization_format: Set(0),
+        }
+        .insert(&conn)
+        .await
+        .unwrap();
+
+        let old_inv_id = hash(b"sweep-old-legacy-inv");
+        invocation::ActiveModel {
+            id: Set(old_inv_id),
+            invoker: Set(actor_id),
+            issued_at: Set(old),
+            facts: Set(None),
+            serialization: Set(b"old-inv".to_vec()),
+            serialization_format: Set(0),
+        }
+        .insert(&conn)
+        .await
+        .unwrap();
+        let _ = SpaceIdWrap;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = FsReadAuditArchiveStore::new(dir.path().to_path_buf()).unwrap();
+        let key_provider = tinycloud_core::at_rest::FixedKeyProvider::new([0x51u8; 32]);
+
+        // Default-off archive config leaves everything untouched.
+        let mut cfg = config::RetentionConfig {
+            enabled: true,
+            batch_rows: 100,
+            max_batches_per_sweep: 5,
+            ..Default::default()
+        };
+        assert!(
+            run_retention_sweep_with_archive(&conn, &cfg, Some(&store), Some(&key_provider), None)
+                .await
+        );
+        assert_eq!(
+            read_audit_event::Entity::find().count(&conn).await.unwrap(),
+            2
+        );
+        assert_eq!(invocation::Entity::find().count(&conn).await.unwrap(), 1);
+
+        // Stage 2: archive-only leaves rows in DB while writing verified archives.
+        cfg.read_audit_archive.enabled = true;
+        cfg.read_audit_archive.storage_mode = tinycloud_core::ReadAuditStorageMode::Partitioned;
+        cfg.read_audit_archive.retention_days = Some(30);
+        cfg.read_audit_archive.archive_legacy_invocations = true;
+        cfg.read_audit_archive.drop_after_verify = false;
+        assert!(
+            run_retention_sweep_with_archive(&conn, &cfg, Some(&store), Some(&key_provider), None)
+                .await
+        );
+        assert_eq!(
+            read_audit_event::Entity::find().count(&conn).await.unwrap(),
+            2
+        );
+        assert_eq!(invocation::Entity::find().count(&conn).await.unwrap(), 1);
+        assert_eq!(
+            tinycloud_core::db::archive_manifest_status_counts(&conn)
+                .await
+                .unwrap()
+                .get("verified"),
+            Some(&2)
+        );
+
+        // Stage 3: verified drop removes ONLY old rows and preserves recent 10d read.
+        cfg.read_audit_archive.drop_after_verify = true;
+        assert!(
+            run_retention_sweep_with_archive(&conn, &cfg, Some(&store), Some(&key_provider), None)
+                .await
+        );
+        assert_eq!(
+            read_audit_event::Entity::find().count(&conn).await.unwrap(),
+            1
+        );
+        assert_eq!(invocation::Entity::find().count(&conn).await.unwrap(), 0);
+        assert_eq!(
+            tinycloud_core::db::archive_manifest_status_counts(&conn)
+                .await
+                .unwrap()
+                .get("dropped"),
+            Some(&2)
+        );
+    }
+
+    #[tokio::test]
+    async fn run_retention_sweep_with_archive_aligns_legacy_archive_and_event_order_history_prune()
+    {
+        use tinycloud_core::{
+            models::{delegation, epoch, space},
+            relationships::{event_order, parent_delegations},
+        };
+
+        let conn = Database::connect("sqlite::memory:").await.unwrap();
+        Migrator::up(&conn, None).await.unwrap();
+
+        let actor_id = "did:key:sweep-history-align".to_string();
+        actor::ActiveModel {
+            id: Set(actor_id.clone()),
+        }
+        .insert(&conn)
+        .await
+        .unwrap();
+
+        let space_id: tinycloud_auth::resource::SpaceId = format!(
+            "tinycloud:{}:default",
+            actor_id.strip_prefix("did:").unwrap()
+        )
+        .parse()
+        .unwrap();
+        let space_wrap = SpaceIdWrap(space_id);
+        space::ActiveModel {
+            id: Set(space_wrap.clone()),
+        }
+        .insert(&conn)
+        .await
+        .unwrap();
+
+        let epoch_id = hash(b"sweep-align-epoch-0");
+        epoch::ActiveModel {
+            seq: Set(0),
+            id: Set(epoch_id),
+            space: Set(space_wrap.clone()),
+        }
+        .insert(&conn)
+        .await
+        .unwrap();
+
+        let now = time::OffsetDateTime::now_utc();
+        let old = now - time::Duration::days(45);
+        let recent = now - time::Duration::days(10);
+
+        let old_del = hash(b"sweep-align-old-del");
+        delegation::ActiveModel {
+            id: Set(old_del),
+            delegator: Set(actor_id.clone()),
+            delegatee: Set(actor_id.clone()),
+            expiry: Set(Some(old)),
+            issued_at: Set(None),
+            not_before: Set(None),
+            facts: Set(None),
+            serialization: Set(b"old-del".to_vec()),
+            serialization_format: Set(0),
+            first_seen_at: Default::default(),
+        }
+        .insert(&conn)
+        .await
+        .unwrap();
+        event_order::ActiveModel {
+            seq: Set(1),
+            epoch: Set(epoch_id),
+            epoch_seq: Set(1),
+            event: Set(old_del),
+            space: Set(space_wrap.clone()),
+        }
+        .insert(&conn)
+        .await
+        .unwrap();
+
+        let ordered_inv = hash(b"sweep-align-ordered-inv");
+        invocation::ActiveModel {
+            id: Set(ordered_inv),
+            invoker: Set(actor_id.clone()),
+            issued_at: Set(old),
+            facts: Set(None),
+            serialization: Set(b"ordered-inv".to_vec()),
+            serialization_format: Set(0),
+        }
+        .insert(&conn)
+        .await
+        .unwrap();
+        event_order::ActiveModel {
+            seq: Set(2),
+            epoch: Set(epoch_id),
+            epoch_seq: Set(2),
+            event: Set(ordered_inv),
+            space: Set(space_wrap.clone()),
+        }
+        .insert(&conn)
+        .await
+        .unwrap();
+
+        let legacy_read = hash(b"sweep-align-legacy-read");
+        invocation::ActiveModel {
+            id: Set(legacy_read),
+            invoker: Set(actor_id.clone()),
+            issued_at: Set(old),
+            facts: Set(None),
+            serialization: Set(b"legacy-read".to_vec()),
+            serialization_format: Set(0),
+        }
+        .insert(&conn)
+        .await
+        .unwrap();
+        parent_delegations::ActiveModel {
+            child: Set(legacy_read),
+            parent: Set(old_del),
+        }
+        .insert(&conn)
+        .await
+        .unwrap();
+
+        read_audit_event::ActiveModel {
+            issued_at: Set(old),
+            id: Set(hash(b"sweep-align-old-event")),
+            invoker: Set(actor_id.clone()),
+            space: Set(None),
+            abilities: Set(serde_json::json!([])),
+            serialization: Set(b"old-event".to_vec()),
+            serialization_format: Set(0),
+        }
+        .insert(&conn)
+        .await
+        .unwrap();
+        read_audit_event::ActiveModel {
+            issued_at: Set(recent),
+            id: Set(hash(b"sweep-align-recent-event")),
+            invoker: Set(actor_id),
+            space: Set(None),
+            abilities: Set(serde_json::json!([])),
+            serialization: Set(b"recent-event".to_vec()),
+            serialization_format: Set(0),
+        }
+        .insert(&conn)
+        .await
+        .unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = FsReadAuditArchiveStore::new(dir.path().to_path_buf()).unwrap();
+        let key_provider = tinycloud_core::at_rest::FixedKeyProvider::new([0x61u8; 32]);
+
+        // Stage 0: all retention and archive flags default OFF.
+        let default_cfg = config::RetentionConfig::default();
+        assert!(
+            run_retention_sweep_with_archive(
+                &conn,
+                &default_cfg,
+                Some(&store),
+                Some(&key_provider),
+                None,
+            )
+            .await
+        );
+        assert_eq!(
+            read_audit_event::Entity::find().count(&conn).await.unwrap(),
+            2
+        );
+        assert_eq!(invocation::Entity::find().count(&conn).await.unwrap(), 2);
+        assert_eq!(delegation::Entity::find().count(&conn).await.unwrap(), 1);
+        assert_eq!(event_order::Entity::find().count(&conn).await.unwrap(), 2);
+        assert_eq!(
+            parent_delegations::Entity::find()
+                .count(&conn)
+                .await
+                .unwrap(),
+            1
+        );
+
+        // Stage 2: archive-only keeps legacy_read + parent_delegation intact, holding old_del + its event_order entry.
+        let mut cfg = config::RetentionConfig {
+            enabled: true,
+            batch_rows: 100,
+            max_batches_per_sweep: 5,
+            delegation_expired_days: Some(30),
+            ..Default::default()
+        };
+        cfg.read_audit_archive.enabled = true;
+        cfg.read_audit_archive.storage_mode = tinycloud_core::ReadAuditStorageMode::Partitioned;
+        cfg.read_audit_archive.retention_days = Some(30);
+        cfg.read_audit_archive.archive_legacy_invocations = true;
+        cfg.read_audit_archive.drop_after_verify = false;
+        assert!(
+            run_retention_sweep_with_archive(&conn, &cfg, Some(&store), Some(&key_provider), None)
+                .await
+        );
+        assert_eq!(
+            read_audit_event::Entity::find().count(&conn).await.unwrap(),
+            2
+        );
+        assert_eq!(invocation::Entity::find().count(&conn).await.unwrap(), 2);
+        assert_eq!(delegation::Entity::find().count(&conn).await.unwrap(), 1);
+        assert_eq!(event_order::Entity::find().count(&conn).await.unwrap(), 2);
+        assert_eq!(
+            parent_delegations::Entity::find()
+                .count(&conn)
+                .await
+                .unwrap(),
+            1
+        );
+
+        // Stage 3: verified drop removes old_event, legacy_read, and parent_delegation first, unblocking old_del + its non-head event_order in the same sweep.
+        cfg.read_audit_archive.drop_after_verify = true;
+        assert!(
+            run_retention_sweep_with_archive(&conn, &cfg, Some(&store), Some(&key_provider), None)
+                .await
+        );
+        assert_eq!(
+            read_audit_event::Entity::find().count(&conn).await.unwrap(),
+            1
+        );
+        assert_eq!(invocation::Entity::find().count(&conn).await.unwrap(), 1);
+        assert!(invocation::Entity::find_by_id(ordered_inv)
+            .one(&conn)
+            .await
+            .unwrap()
+            .is_some());
+        assert_eq!(
+            parent_delegations::Entity::find()
+                .count(&conn)
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(delegation::Entity::find().count(&conn).await.unwrap(), 0);
+        assert_eq!(event_order::Entity::find().count(&conn).await.unwrap(), 1);
+        assert_eq!(epoch::Entity::find().count(&conn).await.unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn archive_requires_unlocked_at_rest_and_rejects_off_or_locked_boot() {
+        let valid_store = ReadAuditArchiveStoreConfig::Local {
+            path: "/srv/tinycloud/read-audit-archive".into(),
+        };
+        let mut cfg = config::Config::default();
+        cfg.retention.enabled = true;
+        cfg.retention.read_audit_archive.enabled = true;
+        cfg.retention.read_audit_archive.retention_days = Some(30);
+        cfg.retention.read_audit_archive.store = Some(valid_store);
+
+        // Fail closed in config validation when at_rest is off (no plaintext mode).
+        cfg.at_rest.mode = tinycloud_core::at_rest::AtRestMode::Off;
+        let cfg_err = cfg.validate_retention_read_audit_archive().unwrap_err();
+        assert!(cfg_err.contains("at_rest"), "{cfg_err}");
+
+        // Fail closed at boot when at_rest_runtime has no provider yet.
+        cfg.at_rest.mode = tinycloud_core::at_rest::AtRestMode::Encrypt;
+        cfg.at_rest.escrow_none = true;
+        let uninitialized = at_rest::AtRestRuntime::new(&cfg.at_rest);
+        assert!(validate_read_audit_archive_boot(&cfg, &uninitialized).is_err());
+
+        let tmp = tempfile::tempdir().unwrap();
+        cfg.storage.datadir = tmp.path().to_path_buf();
+
+        let db = Database::connect("sqlite::memory:").await.unwrap();
+        Migrator::up(&db, None).await.unwrap();
+        let seed_conn = tinycloud_core::RecoveringConnection::new(db.clone());
+        let root_env = at_rest::RootEnv::new(None, None);
+
+        // Boot 1 with node_root = [0x11; 32] succeeds and provisions unlocked ARK.
+        let unlocked_runtime = at_rest::AtRestRuntime::new(&cfg.at_rest);
+        unlocked_runtime.declare_seal_path(at_rest::SealPath::Blocks);
+        unlocked_runtime.declare_seal_path(at_rest::SealPath::SqlArtifacts);
+        at_rest::setup(
+            &unlocked_runtime,
+            &cfg.at_rest,
+            &cfg.storage,
+            &[0x11u8; 32],
+            &root_env,
+            seed_conn.clone(),
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(validate_read_audit_archive_boot(&cfg, &unlocked_runtime)
+            .unwrap()
+            .is_some());
+
+        // Boot 2 against same DB with wrong node_root = [0x22; 32] leaves keyring Locked -> fail closed!
+        let locked_runtime = at_rest::AtRestRuntime::new(&cfg.at_rest);
+        locked_runtime.declare_seal_path(at_rest::SealPath::Blocks);
+        locked_runtime.declare_seal_path(at_rest::SealPath::SqlArtifacts);
+        at_rest::setup(
+            &locked_runtime,
+            &cfg.at_rest,
+            &cfg.storage,
+            &[0x22u8; 32],
+            &root_env,
+            seed_conn,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(validate_read_audit_archive_boot(&cfg, &locked_runtime).is_err());
+    }
+
+    #[tokio::test]
+    async fn sweeper_emits_bounded_retention_archive_failed_event_and_skips_expired_lookback_partitions(
+    ) {
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Clone, Default)]
+        struct JsonCapture(Arc<Mutex<Vec<u8>>>);
+
+        impl std::io::Write for JsonCapture {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for JsonCapture {
+            type Writer = JsonCapture;
+            fn make_writer(&'a self) -> Self::Writer {
+                self.clone()
+            }
+        }
+
+        let mut opts = tinycloud_core::sea_orm::ConnectOptions::new("sqlite::memory:".to_string());
+        opts.max_connections(1).sqlx_logging(false);
+        let conn = Database::connect(opts).await.unwrap();
+        Migrator::up(&conn, None).await.unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = FsReadAuditArchiveStore::new(dir.path().to_path_buf()).unwrap();
+        let mut cfg = config::RetentionConfig {
+            enabled: true,
+            ..Default::default()
+        };
+        cfg.read_audit_archive.enabled = true;
+        cfg.read_audit_archive.retention_days = Some(7);
+
+        let captured = JsonCapture::default();
+        let subscriber = tracing_subscriber::fmt()
+            .json()
+            .with_writer(captured.clone())
+            .with_max_level(::tracing::Level::WARN)
+            .finish();
+        let _second = ::tracing::Dispatch::new(::tracing::subscriber::NoSubscriber::default());
+        let _guard = ::tracing::subscriber::set_default(subscriber);
+        ::tracing::callsite::rebuild_interest_cache();
+
+        // Missing provider triggers archive_config event.
+        assert!(!run_retention_sweep_with_archive(&conn, &cfg, Some(&store), None, None).await);
+        // Locked provider triggers archive_crypto event.
+        let locked = tinycloud_core::at_rest::FixedKeyProvider::new([1u8; 32]).locked();
+        assert!(
+            !run_retention_sweep_with_archive(&conn, &cfg, Some(&store), Some(&locked), None).await
+        );
+        drop(_guard);
+
+        let raw = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+        let events: Vec<serde_json::Value> = raw
+            .lines()
+            .filter_map(|line| serde_json::from_str(line).ok())
+            .filter(|ev: &serde_json::Value| ev["target"] == RETENTION_ARCHIVE_LOG_TARGET)
+            .collect();
+        assert!(
+            events.iter().any(|ev| {
+                ev["level"] == "WARN"
+                    && ev["fields"]["event"] == RETENTION_ARCHIVE_FAILED_EVENT
+                    && ev["fields"]["error_class"] == "archive_config"
+            }),
+            "expected archive_config event in {raw}"
+        );
+        assert!(
+            events.iter().any(|ev| {
+                ev["level"] == "WARN"
+                    && ev["fields"]["event"] == RETENTION_ARCHIVE_FAILED_EVENT
+                    && ev["fields"]["error_class"] == "archive_crypto"
+            }),
+            "expected archive_crypto event in {raw}"
+        );
+    }
+
+    #[test]
+    fn archive_cutoff_snaps_utc_midnight_and_identifies_expired_past_week_partition() {
+        let now = time::OffsetDateTime::parse(
+            "2026-12-16T15:23:45Z",
+            &time::format_description::well_known::Rfc3339,
+        )
+        .unwrap();
+        let cutoff = archive_cutoff_utc(now, 7);
+        assert_eq!(
+            cutoff,
+            time::OffsetDateTime::parse(
+                "2026-12-09T00:00:00Z",
+                &time::format_description::well_known::Rfc3339,
+            )
+            .unwrap()
+        );
+        // Same UTC day later tick yields the exact same cutoff.
+        assert_eq!(
+            archive_cutoff_utc(now + time::Duration::hours(5), 7),
+            cutoff
+        );
+
+        let windows = tinycloud_core::read_audit_partition::iso_week_windows_around(now, 2, 2);
+        // Past week 2 back (w2026w49) ends 2026-12-07T00:00:00Z <= 2026-12-09T00:00:00Z and must be skipped,
+        // while w2026w50 ends 2026-12-14T00:00:00Z > cutoff and stays active.
+        assert_eq!(windows[0].name, "read_audit_event_w2026w49");
+        assert!(windows[0].end <= cutoff);
+        assert_eq!(windows[1].name, "read_audit_event_w2026w50");
+        assert!(windows[1].end > cutoff);
     }
 }
 

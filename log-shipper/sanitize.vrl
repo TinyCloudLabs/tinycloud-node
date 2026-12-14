@@ -214,6 +214,16 @@ if label == "tinycloud-node" {
       }
     }
   }
+  # Option B read-audit archival failure event (target `tinycloud::retention_archive`).
+  # Ships as warn with fixed low-cardinality `error_class` only; any deviation falls through to node_warning counts.
+  retention_archive = null
+  if target == __RETENTION_ARCHIVE_LOG_TARGET__ && level == "warn" {
+    ra_event = string(f.event) ?? ""
+    ra_class = string(f.error_class) ?? ""
+    if ra_event == __RETENTION_ARCHIVE_FAILED_EVENT__ && msg == __RETENTION_ARCHIVE_FAILED_MESSAGE__ && length(f) == 3 && includes(__RETENTION_ARCHIVE_ERROR_CLASSES__, ra_class) {
+      retention_archive = {"event": __RETENTION_ARCHIVE_FAILED_EVENT__, "svc": "api", "level": "warn", "error_class": ra_class}
+    }
+  }
   if target == "tinycloud::request" && level == "info" && msg == "request" {
     method = string!(f.method)
     if includes(["TRACE", "CONNECT"], method) { method = "<other>" }
@@ -307,6 +317,8 @@ if label == "tinycloud-node" {
     out = ledger
   } else if is_object(ledger_backup) {
     out = ledger_backup
+  } else if is_object(retention_archive) {
+    out = retention_archive
   } else {
     if !includes(["warn", "error"], level) { abort }
     code = "unclassified"

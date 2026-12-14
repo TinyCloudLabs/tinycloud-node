@@ -75,6 +75,7 @@ ml-kem = { version = "=0.3.4", features = ["zeroize"] }
 hex.workspace = true
 base64.workspace = true
 sha2 = "0.10"
+flate2 = "1"
 sqlx-core = "=0.8.6"
 uuid = "1"
 sha3 = "0.10"

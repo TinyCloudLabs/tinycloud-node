@@ -42,6 +42,8 @@ pub mod policy_v3_challenge;
 pub mod policy_v3_registration;
 pub mod policy_v3_root;
 pub mod policy_v3_session;
+pub mod read_audit_archive_manifest;
+pub mod read_audit_event;
 pub mod revocation;
 pub mod revocation_tombstone;
 pub mod session_retire;

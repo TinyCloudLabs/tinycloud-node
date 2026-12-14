@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import { CAPPED_CLASSES } from './budget.mjs';
 import { LEDGER_EVENTS, LEDGER_ERROR_KINDS, LEDGER_TARGETS, LEDGER_START_EVENT, LEDGER_START_TARGET, LEDGER_START_MESSAGE, LEDGER_START_FAILED_MESSAGE, LEDGER_START_FILES, LEDGER_BACKUP_TARGET, LEDGER_BACKUP_SUCCEEDED_EVENT, LEDGER_BACKUP_FAILED_EVENT, LEDGER_BACKUP_SUCCEEDED_MESSAGE, LEDGER_BACKUP_FAILED_MESSAGE, LEDGER_BACKUP_REASONS, LEDGER_BACKUP_ERROR_KINDS, LEDGER_BACKUP_COUNTERS } from './ledger.mjs';
 import { NODE_HEALTH_TARGET, NODE_HEALTH_EVENT, NODE_HEALTH_MESSAGE, NODE_HEALTH_COUNTERS, NODE_JOB_EVENT, NODE_JOB_MESSAGE, NODE_JOB_COUNTERS, NODE_HOST_EVENT, NODE_HOST_MESSAGE, NODE_HOST_COUNTERS } from './health.mjs';
+import { RETENTION_ARCHIVE_LOG_TARGET, RETENTION_ARCHIVE_FAILED_EVENT, RETENTION_ARCHIVE_FAILED_MESSAGE, RETENTION_ARCHIVE_ERROR_CLASSES } from './retention-archive.mjs';
 export const canary = 'TC959_SYNTHETIC_Bearer_eyJhbGciOiJub25lIn0.email@example.test.did:pkh:0xdeadbeef';
 export const timestamp = '2026-10-16T12:00:00.000Z';
 export const nodeRequest = (fields = {}) => ({ timestamp, level: 'INFO', target: 'tinycloud::request', fields: { message: 'request', method: 'POST', route: '/invoke', status: 200, latency_us: 1234, ...fields } });
@@ -85,6 +86,9 @@ export const ledgerBackupSucceeded = (fields = {}, extra = {}) => ({ timestamp, 
 export const ledgerBackupFailed = (fields = {}, extra = {}) => ({ timestamp, level: 'ERROR', target: LEDGER_BACKUP_TARGET, ...extra, fields: { message: LEDGER_BACKUP_FAILED_MESSAGE, event: LEDGER_BACKUP_FAILED_EVENT, backup_reason: 'startup', backup_error_kind: 'io', ...fields } });
 const ledgerBackupSucceededShipped = ['aborted', 'backup_reason', 'bytes', 'committed', 'deduplicated', 'event', 'key_entries', 'level', 'lines', 'operations', 'sha256', 'svc', 'ts'];
 const ledgerBackupFailedShipped = ['backup_error_kind', 'backup_reason', 'event', 'level', 'svc', 'ts'];
+export const retentionArchiveFailed = (fields = {}, extra = {}) => ({ timestamp, level: 'WARN', target: RETENTION_ARCHIVE_LOG_TARGET, ...extra, fields: { message: RETENTION_ARCHIVE_FAILED_MESSAGE, event: RETENTION_ARCHIVE_FAILED_EVENT, error_class: 'archive_store', ...fields } });
+const retentionArchiveFailedShipped = ['error_class', 'event', 'level', 'svc', 'ts'];
+const retentionArchiveFallback = `.event == "node_warning" && .event_code == "retention_archive_failed" && .event_count == 1 && !exists(.error_class) && ${keysAre(['event', 'event_code', 'event_count', 'level', 'svc', 'ts'])}`;
 // TC-4464: the node's health lines as `Sampler::report` emits them (tinycloud-node-server/src/node_health.rs): integer
 // counters only, and a job name from the schema's closed `job` set.
 const NODE_JOBS = JSON.parse(readFileSync(new URL('./fields.json', import.meta.url), 'utf8')).services['tinycloud-node'].fields.job.values;
@@ -550,6 +554,19 @@ export function requestProfileTests(profile) {
       no_outputs_from: ['event_route.diagnostic', 'event_route.request', 'event_route.deletion_ledger', 'event_route.deletion_ledger_start', ...capNames.map(name => `event_route.${name}`)],
       outputs: [{ extract_from: 'event_route.deletion_ledger_backup', expected_event_count: 1, conditions: [{ type: 'vrl', source: `assert!(.event == "${LEDGER_BACKUP_FAILED_EVENT}" && .level == "error" && .backup_reason == "prune" && .backup_error_kind == "integrity")\nassert!(${keysAre(ledgerBackupFailedShipped)})\nassert!(${safe})` }] }],
     },
+    // Option B retention_archive_failed positive and negative sanitization tests.
+    ...RETENTION_ARCHIVE_ERROR_CLASSES.map(error_class => ({
+      name: `${profile}: ${RETENTION_ARCHIVE_FAILED_EVENT} ships allowlisted error_class ${error_class}`,
+      inputs: [{ insert_at: 'logship_gate', type: 'log', log_fields: logFields(envelope(retentionArchiveFailed({ error_class }))) }],
+      no_outputs_from: ['event_route.diagnostic', 'event_route.request', ...capNames.map(name => `event_route.${name}`)],
+      outputs: [{ extract_from: 'event_route.retention_archive', expected_event_count: 1, conditions: [{ type: 'vrl', source: `assert!(.event == "${RETENTION_ARCHIVE_FAILED_EVENT}" && .level == "warn" && .svc == "api" && .error_class == "${error_class}")\nassert!(${keysAre(retentionArchiveFailedShipped)})\nassert!(${safe})` }] }],
+    })),
+    ...[
+      ['unlisted error_class', retentionArchiveFailed({ error_class: canary })],
+      ['missing error_class', retentionArchiveFailed({ error_class: undefined })],
+      ['extra leaked field', retentionArchiveFailed({ extra: canary })],
+      ['wrong target', retentionArchiveFailed({}, { target: 'tinycloud' })],
+    ].map(([label, entry]) => check(`${profile}: ${RETENTION_ARCHIVE_FAILED_EVENT} with ${label} falls back without error_class`, envelope(entry), retentionArchiveFallback)),
     // TC-4464: both health lines reach the sink through their own route, never the reducer or a cap, under either profile.
     {
       name: `${profile}: ${NODE_HEALTH_EVENT} reaches the sink with every counter`,

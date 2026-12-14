@@ -58,4 +58,7 @@ pub enum DataKeyError {
     /// no key-store write may happen: the space was not prepared first.
     #[error("the space's data key was not prepared before the write lock")]
     NotPrepared,
+    /// The space was purged and its data keys were shredded.
+    #[error("space has been purged and its data keys shredded")]
+    SpacePurged,
 }

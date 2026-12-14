@@ -26,20 +26,22 @@ use crate::{
     encryption::{maybe_encrypt, ColumnEncryption, RowBinding},
     events::Invocation,
     hash::Hash,
-    models::{actor, invocation, invocation_replay},
+    models::{actor, invocation, invocation_replay, read_audit_event},
+    read_audit_partition::{ensure_partition, iso_week_partition_for, ReadAuditStorageMode},
     relationships::invoked_abilities,
     request_telemetry::{self, Metrics, RequestContext, Snapshot},
     types::{Ability, Resource},
 };
 use sea_orm::{
+    error::{RuntimeErr, SqlxError},
     sea_query::{Alias, CommonTableExpression, OnConflict, WithClause},
     ActiveValue::Set,
     ConnectionTrait, DbBackend, DbErr, EntityTrait, Insert, QueryTrait, Statement,
     TransactionTrait,
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{
-    atomic::{AtomicU64, Ordering},
+    atomic::{AtomicU64, AtomicU8, Ordering},
     Arc,
 };
 use std::time::{Duration, Instant};
@@ -77,10 +79,25 @@ fn normalize_invoked_resource(resource: &Resource) -> Resource {
 }
 
 impl ReadAuditRecord {
+    #[cfg(test)]
     fn from_invocation(
         invocation: &Invocation,
         encryption: Option<&ColumnEncryption>,
         replay: Option<invocation_replay::Model>,
+    ) -> Self {
+        Self::from_invocation_for_mode(
+            invocation,
+            encryption,
+            replay,
+            ReadAuditStorageMode::LegacyInvocation,
+        )
+    }
+
+    fn from_invocation_for_mode(
+        invocation: &Invocation,
+        encryption: Option<&ColumnEncryption>,
+        replay: Option<invocation_replay::Model>,
+        mode: ReadAuditStorageMode,
     ) -> Self {
         let id = invocation.content_hash();
         let mut seen_abilities = HashSet::new();
@@ -96,6 +113,10 @@ impl ReadAuditRecord {
                 seen_abilities.insert(entry.clone()).then_some(entry)
             })
             .collect();
+        let binding_table = match mode {
+            ReadAuditStorageMode::LegacyInvocation => "invocation",
+            ReadAuditStorageMode::Partitioned => "read_audit_event",
+        };
         Self {
             id,
             invoker: invocation.0.invoker.clone(),
@@ -103,7 +124,7 @@ impl ReadAuditRecord {
             serialization: maybe_encrypt(
                 encryption,
                 invocation.serialized_bytes(),
-                RowBinding::new("invocation", "serialization", &[&Vec::<u8>::from(id)]),
+                RowBinding::new(binding_table, "serialization", &[&Vec::<u8>::from(id)]),
             ),
             serialization_format: if encryption.is_some() { 2 } else { 0 },
             abilities,
@@ -167,6 +188,7 @@ struct PipelineStats {
     timed_out_batches: AtomicU64,
     /// The bound on one batch's commit, in ms.
     batch_timeout_ms: AtomicU64,
+    storage_mode: AtomicU8,
     epoch: Instant,
     /// Test-only fault: this pipeline's next batch commit panics.
     #[cfg(test)]
@@ -196,6 +218,7 @@ impl Default for PipelineStats {
             stopped: AtomicU64::new(0),
             timed_out_batches: AtomicU64::new(0),
             batch_timeout_ms: AtomicU64::new(BATCH_COMMIT_TIMEOUT.as_millis() as u64),
+            storage_mode: AtomicU8::new(0),
             epoch: Instant::now(),
             #[cfg(test)]
             panic_next_batch: std::sync::atomic::AtomicBool::new(false),
@@ -208,12 +231,28 @@ impl Default for PipelineStats {
 }
 
 impl PipelineStats {
-    fn with_workers(workers: usize) -> Self {
+    fn with_workers_and_mode(workers: usize, mode: ReadAuditStorageMode) -> Self {
         let mut stats = Self::default();
+        stats.set_storage_mode(mode);
         stats
             .in_flight_since
             .resize_with(workers, || AtomicU64::new(0));
         stats
+    }
+
+    fn storage_mode(&self) -> ReadAuditStorageMode {
+        match self.storage_mode.load(Ordering::Acquire) {
+            1 => ReadAuditStorageMode::Partitioned,
+            _ => ReadAuditStorageMode::LegacyInvocation,
+        }
+    }
+
+    fn set_storage_mode(&self, mode: ReadAuditStorageMode) {
+        let raw = match mode {
+            ReadAuditStorageMode::LegacyInvocation => 0,
+            ReadAuditStorageMode::Partitioned => 1,
+        };
+        self.storage_mode.store(raw, Ordering::Release);
     }
 
     fn in_flight_age(&self) -> Duration {
@@ -303,10 +342,25 @@ pub(crate) struct ReadAuditPipeline {
 }
 
 impl ReadAuditPipeline {
+    #[cfg(test)]
     pub(crate) fn start(
         conn: impl Into<RecoveringConnection>,
         writer_lock: Option<Arc<Mutex<()>>>,
         worker_count: usize,
+    ) -> Self {
+        Self::start_with_mode(
+            conn,
+            writer_lock,
+            worker_count,
+            ReadAuditStorageMode::LegacyInvocation,
+        )
+    }
+
+    pub(crate) fn start_with_mode(
+        conn: impl Into<RecoveringConnection>,
+        writer_lock: Option<Arc<Mutex<()>>>,
+        worker_count: usize,
+        mode: ReadAuditStorageMode,
     ) -> Self {
         let conn = conn.into();
         // The shared pool and SQLite's serialized writer must retain one drain.
@@ -317,7 +371,7 @@ impl ReadAuditPipeline {
         };
         let (sender, receiver) = mpsc::channel(CHANNEL_CAPACITY);
         let receiver = Arc::new(Mutex::new(receiver));
-        let stats = Arc::new(PipelineStats::with_workers(workers));
+        let stats = Arc::new(PipelineStats::with_workers_and_mode(workers, mode));
         #[cfg(test)]
         let gate = Arc::new(Mutex::new(()));
         for worker in 0..workers {
@@ -347,6 +401,10 @@ impl ReadAuditPipeline {
             .store(wait.as_millis() as u64, Ordering::Relaxed);
     }
 
+    pub(crate) fn set_storage_mode(&self, mode: ReadAuditStorageMode) {
+        self.stats.set_storage_mode(mode);
+    }
+
     /// Bound one batch's commit. Tests only: they cannot wait ten seconds.
     #[cfg(test)]
     pub(crate) fn set_batch_timeout(&self, timeout: Duration) {
@@ -367,8 +425,11 @@ impl ReadAuditPipeline {
         invocation: &Invocation,
         encryption: Option<&ColumnEncryption>,
     ) -> Result<(), ReadAuditError> {
-        self.enqueue(ReadAuditRecord::from_invocation(
-            invocation, encryption, None,
+        self.enqueue(ReadAuditRecord::from_invocation_for_mode(
+            invocation,
+            encryption,
+            None,
+            self.stats.storage_mode(),
         ))
         .await
     }
@@ -382,8 +443,11 @@ impl ReadAuditPipeline {
         encryption: Option<&ColumnEncryption>,
         replay: Option<invocation_replay::Model>,
     ) -> Result<bool, ReadAuditError> {
-        self.submit(ReadAuditRecord::from_invocation(
-            invocation, encryption, replay,
+        self.submit(ReadAuditRecord::from_invocation_for_mode(
+            invocation,
+            encryption,
+            replay,
+            self.stats.storage_mode(),
         ))
         .await
     }
@@ -653,7 +717,7 @@ async fn commit_batch(
             if stats.hang_next_batch.swap(false, Ordering::SeqCst) {
                 std::future::pending::<()>().await;
             }
-            let persisted = persist_batch(conn, &batch).await;
+            let persisted = persist_batch_with_mode(conn, &batch, stats.storage_mode()).await;
             #[cfg(test)]
             if stats.hang_after_persist.swap(false, Ordering::SeqCst) {
                 std::future::pending::<()>().await;
@@ -740,6 +804,211 @@ async fn commit_batch(
         }
     }
     snapshot
+}
+
+/// Dispatch batch persistence by configured [`ReadAuditStorageMode`].
+async fn persist_batch_with_mode(
+    conn: &RecoveringConnection,
+    batch: &[Command],
+    mode: ReadAuditStorageMode,
+) -> Result<Vec<bool>, DbErr> {
+    match mode {
+        ReadAuditStorageMode::LegacyInvocation => persist_batch(conn, batch).await,
+        ReadAuditStorageMode::Partitioned => persist_partitioned_batch(conn, batch).await,
+    }
+}
+
+fn is_missing_partition_error(error: &DbErr) -> bool {
+    let (DbErr::Conn(RuntimeErr::SqlxError(SqlxError::Database(db_err)))
+    | DbErr::Exec(RuntimeErr::SqlxError(SqlxError::Database(db_err)))
+    | DbErr::Query(RuntimeErr::SqlxError(SqlxError::Database(db_err)))) = error
+    else {
+        return false;
+    };
+    db_err.code().as_deref() == Some("23514")
+        && db_err.message().contains("no partition of relation")
+}
+
+async fn persist_partitioned_batch(
+    conn: &RecoveringConnection,
+    batch: &[Command],
+) -> Result<Vec<bool>, DbErr> {
+    match persist_partitioned_once(conn, batch).await {
+        Ok(recorded) => Ok(recorded),
+        Err(error)
+            if conn.get_database_backend() == DbBackend::Postgres
+                && is_missing_partition_error(&error) =>
+        {
+            let mut weeks = BTreeMap::new();
+            for command in batch {
+                let window = iso_week_partition_for(command.record.issued_at);
+                weeks.entry(window.name.clone()).or_insert(window);
+            }
+            for window in weeks.into_values() {
+                ensure_partition(conn, &window).await?;
+            }
+            persist_partitioned_once(conn, batch).await
+        }
+        Err(error) => Err(error),
+    }
+}
+
+async fn persist_partitioned_once(
+    conn: &RecoveringConnection,
+    batch: &[Command],
+) -> Result<Vec<bool>, DbErr> {
+    if batch.iter().any(|command| command.record.replay.is_some()) {
+        let tx = conn.begin().await?;
+        let recorded = spend_replays(&tx, batch).await?;
+        let kept = batch
+            .iter()
+            .zip(&recorded)
+            .filter(|(_, recorded)| **recorded)
+            .map(|(command, _)| &command.record);
+        if let Some(inserts) = partitioned_inserts_for(kept) {
+            persist_partitioned_inserts(&tx, inserts).await?;
+        }
+        conn.commit_transaction(tx).await?;
+        return Ok(recorded);
+    }
+    let recorded = vec![true; batch.len()];
+    let Some(inserts) = partitioned_inserts_for(batch.iter().map(|command| &command.record)) else {
+        return Ok(recorded);
+    };
+    if conn.get_database_backend() == DbBackend::Postgres {
+        if let Some(statement) = postgres_partitioned_single_statement(&inserts) {
+            let (result, _) = crate::db_retry::retry_owner(
+                "read_audit_batch",
+                conn.retry_policy(),
+                crate::db_retry::Replay::IdempotentStatement,
+                || conn.execute(statement.clone()),
+                |error: &DbErr| Some(error),
+            )
+            .await;
+            return result.map(|_| recorded);
+        }
+    }
+    let tx = conn.begin().await?;
+    persist_partitioned_inserts(&tx, inserts).await?;
+    conn.commit_transaction(tx).await?;
+    Ok(recorded)
+}
+
+struct PartitionedInserts {
+    actors: Insert<actor::ActiveModel>,
+    events: Insert<read_audit_event::ActiveModel>,
+}
+
+fn single_space_for_abilities(abilities: &[(&Resource, &Ability)]) -> Option<String> {
+    let mut only_space: Option<&tinycloud_auth::resource::SpaceId> = None;
+    for (resource, _) in abilities {
+        let space = resource.space()?;
+        match only_space {
+            None => only_space = Some(space),
+            Some(existing) if existing == space => {}
+            Some(_) => return None,
+        }
+    }
+    only_space.map(ToString::to_string)
+}
+
+fn partitioned_inserts_for<'a>(
+    records: impl IntoIterator<Item = &'a ReadAuditRecord>,
+) -> Option<PartitionedInserts> {
+    let mut seen_keys = HashSet::new();
+    let mut records: Vec<&ReadAuditRecord> = records
+        .into_iter()
+        .filter(|record| seen_keys.insert((record.issued_at, record.id)))
+        .collect();
+    records.sort_unstable_by_key(|record| (record.issued_at, record.id));
+
+    if records.is_empty() {
+        return None;
+    }
+
+    let mut seen_actors = HashSet::new();
+    let mut actor_ids: Vec<&str> = records
+        .iter()
+        .filter(|record| seen_actors.insert(record.invoker.as_str()))
+        .map(|record| record.invoker.as_str())
+        .collect();
+    actor_ids.sort_unstable();
+    let actors: Vec<actor::ActiveModel> = actor_ids
+        .into_iter()
+        .map(|id| actor::ActiveModel {
+            id: Set(id.to_owned()),
+        })
+        .collect();
+    let actors = actor::Entity::insert_many(actors).on_conflict(
+        OnConflict::column(actor::Column::Id)
+            .do_nothing()
+            .to_owned(),
+    );
+
+    let events: Vec<read_audit_event::ActiveModel> = records
+        .iter()
+        .map(|record| {
+            let mut abilities: Vec<(&Resource, &Ability)> =
+                record.abilities.iter().map(|(r, a)| (r, a)).collect();
+            abilities.sort_unstable();
+            let space = single_space_for_abilities(&abilities);
+            let abilities_json = serde_json::Value::Array(
+                abilities
+                    .into_iter()
+                    .map(|(resource, ability)| {
+                        serde_json::json!({
+                            "resource": resource.to_string(),
+                            "ability": ability.to_string(),
+                        })
+                    })
+                    .collect(),
+            );
+            read_audit_event::ActiveModel {
+                issued_at: Set(record.issued_at),
+                id: Set(record.id),
+                invoker: Set(record.invoker.clone()),
+                space: Set(space),
+                abilities: Set(abilities_json),
+                serialization: Set(record.serialization.clone()),
+                serialization_format: Set(record.serialization_format),
+            }
+        })
+        .collect();
+    let events = read_audit_event::Entity::insert_many(events).on_conflict(
+        OnConflict::columns([
+            read_audit_event::Column::IssuedAt,
+            read_audit_event::Column::Id,
+        ])
+        .do_nothing()
+        .to_owned(),
+    );
+
+    Some(PartitionedInserts { actors, events })
+}
+
+fn postgres_partitioned_single_statement(inserts: &PartitionedInserts) -> Option<Statement> {
+    let mut ctes = WithClause::new();
+    ctes.cte(
+        CommonTableExpression::new()
+            .table_name(Alias::new("read_audit_actor"))
+            .query(inserts.actors.as_query().clone())
+            .to_owned(),
+    );
+    let mut statement = inserts.events.as_query().clone();
+    statement.with_cte(ctes);
+    let statement = DbBackend::Postgres.build(&statement);
+    let parameters = statement.values.as_ref().map_or(0, |values| values.0.len());
+    (parameters <= usize::from(u16::MAX)).then_some(statement)
+}
+
+async fn persist_partitioned_inserts<C: ConnectionTrait>(
+    db: &C,
+    inserts: PartitionedInserts,
+) -> Result<(), DbErr> {
+    let PartitionedInserts { actors, events } = inserts;
+    ignore_record_not_inserted(actors.exec(db).await)?;
+    ignore_record_not_inserted(events.exec(db).await)?;
+    Ok(())
 }
 
 /// Which of `batch`'s commands were recorded, in order: `false` for one whose

@@ -199,7 +199,7 @@ fn read_key_error(part: ArtifactPart, error: DataKeyError) -> DatabaseArtifactEr
 /// [`read_key_error`] for a sealed item named `role`.
 fn key_error_at(role: &'static str, error: DataKeyError) -> DatabaseArtifactError {
     match error {
-        DataKeyError::UnknownKey { .. } => {
+        DataKeyError::UnknownKey { .. } | DataKeyError::SpacePurged => {
             tracing::info!(
                 role,
                 "Sealed database artifact names a data key its space does not have"

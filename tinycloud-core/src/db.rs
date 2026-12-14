@@ -10,11 +10,26 @@ mod purge_readmission_tests;
 #[cfg(test)]
 #[path = "db/purge_tombstone_tests.rs"]
 mod purge_tombstone_tests;
+#[path = "db/retention_archive.rs"]
+mod retention_archive;
+#[cfg(test)]
+#[path = "db/retention_archive_tests.rs"]
+mod retention_archive_tests;
 #[path = "db/retention_prune.rs"]
 mod retention_prune;
 #[cfg(test)]
 #[path = "db/retention_prune_tests.rs"]
 mod retention_prune_tests;
+pub use retention_archive::{
+    archive_and_drop_expired_pg_partitions, archive_and_prune_legacy_read_invocations,
+    archive_and_prune_read_audit_event_batches, archive_manifest_status_counts,
+    open_and_verify_part_bundle, validate_archive_key, validate_archive_prefix, ArchiveKeyScope,
+    ArchiveKeySlot, ArchiveStoreError, ArchivedAbility, ArchivedReadAuditRow, BatchArchiveOptions,
+    BatchArchiveReport, PartitionArchiveOptions, PartitionArchiveReport, PartitionIndexPart,
+    ReadAuditArchiveManifest, ReadAuditArchiveStore, ReadAuditPartitionIndex,
+    RetentionArchiveError, VerifiedObject, DEFAULT_MAX_PART_ROWS,
+    DEFAULT_MAX_PART_UNCOMPRESSED_BYTES,
+};
 pub use retention_prune::{prune_expired_delegations, prune_expired_read_invocations};
 #[cfg(test)]
 #[path = "db/session_retire_tests.rs"]
@@ -451,6 +466,7 @@ pub struct SpaceDatabase<C, B, S> {
     // writer mutex and takes its sequence guard after uploading.
     writer_lock: Option<Arc<tokio::sync::Mutex<()>>>,
     read_audit: ReadAuditPipeline,
+    read_audit_storage_mode: crate::read_audit_partition::ReadAuditStorageMode,
     database_fence_cache: Arc<crate::database_migration::EffectiveFenceCache>,
     space_purge_fence: Option<Arc<crate::space_purge_fence::SpacePurgeFence>>,
     hlc: Arc<crate::hlc::HlcClock>,
@@ -1116,7 +1132,14 @@ where
         };
         let writer_lock = (pool.get_database_backend() == sea_orm::DatabaseBackend::Sqlite)
             .then(|| Arc::new(tokio::sync::Mutex::new(())));
-        let read_audit = ReadAuditPipeline::start(pool.clone(), writer_lock.clone(), 1);
+        let read_audit_storage_mode =
+            crate::read_audit_partition::ReadAuditStorageMode::LegacyInvocation;
+        let read_audit = ReadAuditPipeline::start_with_mode(
+            pool.clone(),
+            writer_lock.clone(),
+            1,
+            read_audit_storage_mode,
+        );
         let host_signer = Arc::new(
             secrets
                 .host_signing_seed()
@@ -1153,6 +1176,7 @@ where
             delegatee_locks: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             writer_lock,
             read_audit,
+            read_audit_storage_mode,
             database_fence_cache: Arc::new(
                 crate::database_migration::EffectiveFenceCache::default(),
             ),
@@ -1462,8 +1486,28 @@ impl<C, B, K> SpaceDatabase<C, B, K> {
     /// dropped here; call this before the first request. SQLite always uses
     /// one worker and shares the writer lock with mutations.
     pub fn with_read_audit_pool(mut self, pool: RecoveringConnection, worker_count: usize) -> Self {
-        self.read_audit = ReadAuditPipeline::start(pool, self.writer_lock.clone(), worker_count);
+        self.read_audit = ReadAuditPipeline::start_with_mode(
+            pool,
+            self.writer_lock.clone(),
+            worker_count,
+            self.read_audit_storage_mode,
+        );
         self
+    }
+
+    /// Select whether authenticated read-audit records write to the legacy
+    /// `invocation` tables or the weekly partitioned `read_audit_event` table.
+    pub fn with_read_audit_storage_mode(
+        mut self,
+        mode: crate::read_audit_partition::ReadAuditStorageMode,
+    ) -> Self {
+        self.read_audit_storage_mode = mode;
+        self.read_audit.set_storage_mode(mode);
+        self
+    }
+
+    pub fn read_audit_storage_mode(&self) -> crate::read_audit_partition::ReadAuditStorageMode {
+        self.read_audit_storage_mode
     }
 
     pub fn space_purge_fence(&self) -> Option<&Arc<crate::space_purge_fence::SpacePurgeFence>> {
