@@ -25,6 +25,7 @@ use std::{
 };
 
 pub mod allow_list;
+pub mod at_rest;
 pub mod auth_guards;
 pub mod authorization;
 pub mod cli;
@@ -270,6 +271,10 @@ use routes::{
         delete_quota, get_quota, get_renewals, get_usage, list_quotas, set_quota, set_renewals,
     },
     admin_stats::get_stats,
+    at_rest::{
+        at_rest_escrow, at_rest_escrow_record, at_rest_recovery, at_rest_recovery_share,
+        at_rest_status,
+    },
     attestation::attestation,
     create_signed_kv_url, delegate, delegation_query, delegation_status,
     encryption::{
@@ -686,9 +691,16 @@ fn node_replay_cache(tinycloud: &TinyCloud) -> InvocationReplayCache {
         .with_sqlite_writer_lock(tinycloud.sqlite_writer_lock())
 }
 
-fn node_artifact_repository(tinycloud: &TinyCloud) -> SeaOrmDatabaseArtifactRepository {
+/// The node's artifact repository. It seals SQL and DuckDB artifacts by the
+/// node's at-rest state, so building it declares that seal path (TC-887).
+fn node_artifact_repository(
+    tinycloud: &TinyCloud,
+    at_rest: &Arc<at_rest::AtRestRuntime>,
+) -> SeaOrmDatabaseArtifactRepository {
+    at_rest.declare_seal_path(at_rest::SealPath::SqlArtifacts);
     SeaOrmDatabaseArtifactRepository::new(tinycloud.connection().clone())
         .with_sqlite_writer_lock(tinycloud.sqlite_writer_lock())
+        .with_at_rest(at_rest.clone())
         .with_space_purge_fence(tinycloud.space_purge_fence().cloned())
 }
 
@@ -758,13 +770,13 @@ async fn reconcile_purge_ledger_inner(
 ) -> Result<space_lifecycle::reconcile::ReconcileReport> {
     let conn = connect_database(config).await?;
     Box::pin(tinycloud_core::db::migrate(&conn)).await?;
-    let (runtime, ledger) = space_lifecycle_runtime(config, &conn)
+    let (runtime, ledger) = Box::pin(space_lifecycle_runtime(config, &conn))
         .await?
         .context("space lifecycle is off: set TINYCLOUD_HOST_ID and TINYCLOUD_PURGE_LEDGER_KEYS")?;
     let deleting_fences = tinycloud_core::kv_orphans::deleting_fences(&conn).await?;
     let blocks: BlockStores = match &config.storage.blocks {
-        Either::A(s3) => Either::A(s3.open_with_deleting(&deleting_fences).await?),
-        Either::B(local) => Either::B(local.open().await?),
+        Either::A(s3) => Either::A(Box::pin(s3.open_with_deleting(&deleting_fences)).await?),
+        Either::B(local) => Either::B(Box::pin(local.open()).await?),
     };
     let repository: Arc<dyn DatabaseArtifactRepository> = Arc::new(
         SeaOrmDatabaseArtifactRepository::new(conn.clone())
@@ -797,6 +809,7 @@ async fn reconcile_purge_ledger_inner(
         }),
         sql_objects: space_purge_executor::PurgeSqlObjects::open(&config.storage).await?,
         encryption: None,
+        at_rest_keyring: None,
         // The node holds the ledger's lock while it runs; this command is
         // run with the node stopped.
         deletions: match config.encryption_network.deletion_ledger_path.clone() {
@@ -942,6 +955,27 @@ pub fn resolve_runtime_config(tinycloud_config: &Config) -> Result<Config> {
     Ok(resolved)
 }
 
+/// The at-rest part of `--validate-config`: the same [`at_rest::check_config`]
+/// the node runs at startup, with the root variables `main` took
+/// ([`at_rest::RootEnv::take`]). It opens no key, database or socket, so the
+/// guest agent counts as absent: with a TEE indicated, at-rest is refused
+/// here, because its TEE checks run only at boot inside the TEE.
+pub fn validate_at_rest(tinycloud_config: &Config, root_env: &at_rest::RootEnv) -> Result<()> {
+    // No key is opened: a `provider` root is read from the key provider
+    // only at boot.
+    let roots = at_rest::EnvRoots::read(&tinycloud_config.at_rest, root_env)?;
+    at_rest::check_config(
+        &tinycloud_config.at_rest,
+        roots.previous.as_ref(),
+        at_rest::STORAGE_SEALS_EVERY_WRITE,
+        tinycloud_config.storage.sql.chunked_artifacts,
+        at_rest::TeeState {
+            indicated: dstack_indication(&tinycloud_config.tee),
+            present: false,
+        },
+    )
+}
+
 /// The named-key routes. Mounted only while `named_keys_v1` is on, so with it
 /// off these paths answer as any unmounted path does.
 fn named_key_routes() -> Vec<Route> {
@@ -985,6 +1019,11 @@ fn production_routes(named_keys_v1: bool) -> Vec<Route> {
         public_kv_list,
         public_kv_options,
         attestation,
+        at_rest_status,
+        at_rest_escrow,
+        at_rest_escrow_record,
+        at_rest_recovery,
+        at_rest_recovery_share,
         set_quota,
         delete_quota,
         get_quota,
@@ -1111,6 +1150,9 @@ async fn app_with_control_inner(
     tinycloud_config: &Config,
     control: Option<ControlPlaneHandle>,
 ) -> Result<Rocket<Build>> {
+    // TC-887: the at-rest root variables, out of the environment before
+    // anything else reads it (`main` already took them; tests haven't).
+    let root_env = at_rest::RootEnv::for_boot()?;
     let tinycloud_config = resolve_runtime_config(tinycloud_config)?;
     // TC-2224: a configured threshold share dir means this node is a member.
     // The member is made non-dumpable as early as the config is known -
@@ -1247,6 +1289,9 @@ async fn app_with_control_inner(
                         })
                     }
                     Err(e) => {
+                        // TC-887: at-rest must not boot as non-TEE when it
+                        // can't tell; that would skip its TEE checks.
+                        at_rest::refuse_unknown_tee(&tinycloud_config.at_rest, &e)?;
                         ::tracing::warn!("dstack socket available but get_info failed: {}", e);
                         None
                     }
@@ -1318,6 +1363,10 @@ async fn app_with_control_inner(
             .unwrap_or(tinycloud_core::encryption_network::keys::DEFAULT_KEY_CAP_SECRETS),
     );
 
+    // TC-887: at-rest state, before block storage opens so storage can hold
+    // it; the keyring is installed after migrations (`at_rest::setup`).
+    let at_rest_runtime = at_rest::AtRestRuntime::new(&tinycloud_config.at_rest);
+
     // Migrate before opening S3: its one bucket listing both reconstructs
     // SpaceSizes and records which in-flight DELETE fences were counted.
     // Object sizes come from that listing; a separate HEAD afterwards could
@@ -1326,12 +1375,14 @@ async fn app_with_control_inner(
     // history current, then runs the CID-alias backfill with the column key
     // before any request is served.
     Box::pin(tinycloud_core::db::migrate(&database_connection)).await?;
-    let lifecycle = space_lifecycle_runtime(&tinycloud_config, &seed_conn).await?;
+    let lifecycle = Box::pin(space_lifecycle_runtime(&tinycloud_config, &seed_conn)).await?;
     let deleting_fences = tinycloud_core::kv_orphans::deleting_fences(&database_connection).await?;
-    let block_store: BlockStores = match &tinycloud_config.storage.blocks {
-        Either::A(s3) => Either::A(s3.open_with_deleting(&deleting_fences).await?),
-        Either::B(local) => Either::B(local.open().await?),
+    let mut block_store: BlockStores = match &tinycloud_config.storage.blocks {
+        Either::A(s3) => Either::A(Box::pin(s3.open_with_deleting(&deleting_fences)).await?),
+        Either::B(local) => Either::B(Box::pin(local.open()).await?),
     };
+    // TC-887: before the orphan collector's clone, so it names sealed copies.
+    storage::attach_at_rest(&mut block_store, &at_rest_runtime);
     let orphan_store = block_store.clone();
     let tinycloud = Box::pin(TinyCloud::new_with_encryption(
         database_connection,
@@ -1505,7 +1556,7 @@ async fn app_with_control_inner(
         tc_bench_block_get,
         tc_bench_health,
     ]);
-    let raw_artifact_repository = node_artifact_repository(&tinycloud)
+    let raw_artifact_repository = node_artifact_repository(&tinycloud, &at_rest_runtime)
         .with_max_write_bytes(
             tinycloud_config
                 .storage
@@ -1562,6 +1613,22 @@ async fn app_with_control_inner(
     // space in the table one (existing byte counts are kept).
     let seeded_spaces = tinycloud.seed_store_sizes().await?;
     ::tracing::info!(spaces = seeded_spaces, "seeded block-store space sizes");
+    // TC-887: at-rest keys (after migrations). Off unless configured; an
+    // `encrypt`/`strict` mode whose escrow gate fails stops the boot here.
+    Box::pin(at_rest::setup(
+        &at_rest_runtime,
+        &tinycloud_config.at_rest,
+        &tinycloud_config.storage,
+        key_setup.as_bytes(),
+        &root_env,
+        seed_conn.clone(),
+        tinycloud.sqlite_writer_lock(),
+        tinycloud.space_purge_fence().cloned(),
+        tee_context.as_ref(),
+        dstack_indication(&tinycloud_config.tee),
+    ))
+    .await?;
+    at_rest_runtime.spawn_gate_retry(std::time::Duration::from_secs(30));
     #[cfg(feature = "tc-bench-v1")]
     let bench_state = BenchState::new(
         &tinycloud_config.tc_bench,
@@ -1673,6 +1740,7 @@ async fn app_with_control_inner(
                     .await?,
                 encryption: Some(column_encryption),
                 deletions: deletion_ledger.clone(),
+                at_rest_keyring: at_rest_runtime.keyring().cloned(),
             });
             let runtime = runtime.with_storage_layout(stores.layout().map_err(anyhow::Error::msg)?);
             let report = Box::pin(runtime.reconcile(&stores))
@@ -1738,6 +1806,7 @@ async fn app_with_control_inner(
         rate_limiter,
         session_retire_runtime,
         tee_context,
+        at_rest_runtime,
         encryption_service,
         policy_v3_runtime,
         staging_store,
@@ -1777,6 +1846,7 @@ struct RocketBuildInputs<'a> {
     rate_limiter: RateLimiter,
     session_retire_runtime: SessionRetireRuntime,
     tee_context: Option<TeeContext>,
+    at_rest_runtime: Arc<at_rest::AtRestRuntime>,
     encryption_service: EncryptionService,
     policy_v3_runtime: PolicyV3Runtime,
     staging_store: BlockStage,
@@ -1819,6 +1889,7 @@ fn build_rocket(inputs: RocketBuildInputs<'_>) -> Rocket<Build> {
         rate_limiter,
         session_retire_runtime,
         tee_context,
+        at_rest_runtime,
         encryption_service,
         policy_v3_runtime,
         staging_store,
@@ -2102,6 +2173,7 @@ fn build_rocket(inputs: RocketBuildInputs<'_>) -> Rocket<Build> {
         .manage(rate_limiter)
         .manage(session_retire_runtime)
         .manage(tee_context)
+        .manage(at_rest_runtime)
         .manage(encryption_service)
         .manage(policy_v3_runtime)
         .manage(seed_conn.clone())
@@ -3117,7 +3189,10 @@ mod sqlite_tuning_tests {
         .await
         .unwrap();
         // Exercise the production repository wiring as well as its write path.
-        let repository = node_artifact_repository(&node);
+        let repository = node_artifact_repository(
+            &node,
+            &at_rest::AtRestRuntime::new(&config::AtRestConfig::default()),
+        );
         let actor_id = "did:key:artifact-snapshot-fixture";
         actor::ActiveModel {
             id: Set(actor_id.to_owned()),

@@ -335,6 +335,9 @@ mod tests {
             delta_content_hash: Set(None),
             delta_size_bytes: Set(0),
             frozen: Set(true),
+            payload_encoding: Set(None),
+            delta_encoding: Set(None),
+            manifest: Set(None),
         }
         .insert(&db)
         .await
@@ -387,6 +390,9 @@ mod tests {
             delta_content_hash: Set(None),
             delta_size_bytes: Set(0),
             frozen: Set(false),
+            payload_encoding: Set(None),
+            delta_encoding: Set(None),
+            manifest: Set(None),
         }
         .insert(db)
         .await
@@ -541,6 +547,9 @@ mod tests {
             delta_content_hash: Set(None),
             delta_size_bytes: Set(0),
             frozen: Set(true),
+            payload_encoding: Set(None),
+            delta_encoding: Set(None),
+            manifest: Set(None),
         }
         .insert(db)
         .await

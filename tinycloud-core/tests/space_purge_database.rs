@@ -12,8 +12,8 @@ use tinycloud_core::{
     },
     sea_orm_migration::MigratorTrait,
     space_purge_database::{
-        delete_sql_and_hook_rows, encryption_owners, erase_owner_encryption_rows,
-        owner_erasure_retirement, owner_key_rows, reap_artifact_parts,
+        delete_space_data_keys, delete_sql_and_hook_rows, encryption_owners,
+        erase_owner_encryption_rows, owner_erasure_retirement, owner_key_rows, reap_artifact_parts,
     },
     space_purge_ledger::LedgerKeys,
     space_purge_worker::{advance, claim, claim_specific, complete},
@@ -947,6 +947,82 @@ async fn postgres_space_purge_removes_accepted_delete_rows() {
         .await,
         1
     );
+    db.close().await.unwrap();
+    admin
+        .execute_unprepared(&format!("DROP SCHEMA {schema} CASCADE"))
+        .await
+        .unwrap();
+}
+
+/// The object phase deletes the space's data key rows in their own committed
+/// step: exact space, object phase only, idempotent, and nothing without the
+/// lease.
+#[tokio::test]
+async fn postgres_data_key_rows_are_deleted_in_a_committed_object_phase_step() {
+    let Ok(url) = std::env::var("TINYCLOUD_TEST_POSTGRES_URL") else {
+        return;
+    };
+    let admin = Database::connect(&url).await.unwrap();
+    let schema = format!(
+        "purge_data_keys_{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    admin
+        .execute_unprepared(&format!("CREATE SCHEMA {schema}"))
+        .await
+        .unwrap();
+    let mut options = ConnectOptions::new(url);
+    options.set_schema_search_path(schema.clone());
+    let db = Database::connect(options).await.unwrap();
+    Migrator::up(&db, None).await.unwrap();
+    for (space, dek_id) in [(TARGET, 1), (TARGET, 2), (KEPT, 1)] {
+        exec(
+            &db,
+            "INSERT INTO space_data_key(space,dek_id,generation,wrapped,created_at)
+             VALUES($1,$2,1,$3,'2026-12-12T00:00:00Z')",
+            vec![space.into(), dek_id.into(), vec![0u8; 44].into()],
+        )
+        .await;
+    }
+    let rows = |space: &'static str| {
+        let db = db.clone();
+        async move {
+            int(
+                &db,
+                "SELECT count(*) AS n FROM space_data_key WHERE space=$1",
+                vec![space.into()],
+            )
+            .await
+        }
+    };
+    exec(&db,
+        "INSERT INTO space_purge_job(purge_id,space,tombstone_hmac,hmac_key_id,owner_hmac,accepted_at,phase,fence_generation,updated_at,next_attempt_at,attempt_count)
+         VALUES('purge',$1,$2,'test',$2,now(),'objects',1,now(),now(),0)",
+        vec![TARGET.into(), vec![1u8; 32].into()]).await;
+    let job = claim(&db, "00000000-0000-4000-8000-000000000002")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(job.phase, "objects");
+
+    let mut database_phase = job.clone();
+    database_phase.phase = "database".into();
+    assert!(delete_space_data_keys(&db, &database_phase).await.is_err());
+    let mut stale = job.clone();
+    stale.lease_token = "00000000-0000-4000-8000-0000000000ff".into();
+    assert!(!delete_space_data_keys(&db, &stale).await.unwrap());
+    assert_eq!(rows(TARGET).await, 2);
+
+    assert!(delete_space_data_keys(&db, &job).await.unwrap());
+    assert_eq!(rows(TARGET).await, 0);
+    assert_eq!(rows(KEPT).await, 1);
+    assert!(delete_space_data_keys(&db, &job).await.unwrap());
+    assert_eq!(rows(TARGET).await, 0);
+    assert_eq!(rows(KEPT).await, 1);
+
     db.close().await.unwrap();
     admin
         .execute_unprepared(&format!("DROP SCHEMA {schema} CASCADE"))
