@@ -9,8 +9,11 @@ use std::{
 };
 
 use crate::{
-    link::commands::{
-        AuthArgs, EnableArgs, LinkStatusReport, RevokeArgs, StartUrlArgs, WaitAuthArgs,
+    link::{
+        auth::{MAX_DELEGATION_DAYS, MIN_DELEGATION_DAYS},
+        commands::{
+            AuthArgs, EnableArgs, LinkStatusReport, RevokeArgs, StartUrlArgs, WaitAuthArgs,
+        },
     },
     node_control::{paths::Profile, service},
     runtime,
@@ -234,12 +237,14 @@ enum LinkCommand {
 }
 
 fn parse_delegation_days(raw: &str) -> Result<u16, String> {
-    let value: u16 = raw
-        .parse()
-        .map_err(|_| format!("invalid delegation days `{raw}`: expected integer 1..=365"))?;
-    if !(1..=365).contains(&value) {
+    let value: u16 = raw.parse().map_err(|_| {
+        format!(
+            "invalid delegation days `{raw}`: expected integer {MIN_DELEGATION_DAYS}..={MAX_DELEGATION_DAYS}"
+        )
+    })?;
+    if !(MIN_DELEGATION_DAYS..=MAX_DELEGATION_DAYS).contains(&value) {
         return Err(format!(
-            "delegation days `{value}` must be between 1 and 365"
+            "delegation days `{value}` must be between {MIN_DELEGATION_DAYS} and {MAX_DELEGATION_DAYS}"
         ));
     }
     Ok(value)
@@ -258,7 +263,7 @@ struct LinkEnableArgs {
     #[arg(long)]
     bind: Option<String>,
 
-    /// Requested OpenKey delegation lifetime in days (1-365).
+    /// Requested OpenKey delegation lifetime in days (1-3650, default: 365).
     #[arg(long, value_parser = parse_delegation_days)]
     days: Option<u16>,
 
@@ -280,7 +285,7 @@ struct LinkStartUrlArgs {
     #[arg(long)]
     name: Option<String>,
 
-    /// Requested OpenKey delegation lifetime in days (1-365).
+    /// Requested OpenKey delegation lifetime in days (1-3650, default: 365).
     #[arg(long, value_parser = parse_delegation_days)]
     days: Option<u16>,
 
@@ -328,7 +333,7 @@ struct LinkAuthArgs {
     #[arg(long)]
     name: Option<String>,
 
-    /// Requested OpenKey delegation lifetime in days (1-365).
+    /// Requested OpenKey delegation lifetime in days (1-3650, default: 365).
     #[arg(long, value_parser = parse_delegation_days)]
     days: Option<u16>,
 
@@ -394,7 +399,7 @@ struct TunnelEnableCliArgs {
     #[arg(long = "service-url")]
     service_url: Option<String>,
 
-    /// Requested OpenKey delegation lifetime in days (1-365).
+    /// Requested OpenKey delegation lifetime in days (1-3650, default: 365).
     #[arg(long, value_parser = parse_delegation_days)]
     days: Option<u16>,
 

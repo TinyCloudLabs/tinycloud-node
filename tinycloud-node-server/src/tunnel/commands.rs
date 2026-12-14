@@ -46,8 +46,8 @@ pub struct TunnelEnableArgs {
     /// Override for the tunnel relay base URL (defaults to the link
     /// service's own `serviceUrl`).
     pub service_url: Option<String>,
-    /// Optional requested delegation lifetime in days (1-365) when browser
-    /// authorization is needed.
+    /// Optional requested delegation lifetime in days (1-3650, default: 365)
+    /// when browser authorization is needed.
     pub days: Option<u16>,
     /// Do not block polling if authorization is required; return
     /// `DelegationRequired` with the start URL instead.

@@ -300,7 +300,14 @@ fn link_and_tunnel_help_expose_openkey_subcommands_and_flags() {
     let link_help = run_tinycloud(&["node", "link", "enable", "--help"], &[]);
     assert_cli_handled(&["node", "link", "enable", "--help"], &link_help);
     assert_eq!(link_help.code, Some(0), "stderr: {}", link_help.stderr);
-    for expected in ["--config", "[NAME]", "--days", "--no-wait"] {
+    for expected in [
+        "--config",
+        "[NAME]",
+        "--days",
+        "1-3650",
+        "default: 365",
+        "--no-wait",
+    ] {
         assert!(
             link_help.stdout.contains(expected),
             "{expected} missing:\n{}",
@@ -313,6 +320,8 @@ fn link_and_tunnel_help_expose_openkey_subcommands_and_flags() {
     for expected in [
         "--name",
         "--days",
+        "1-3650",
+        "default: 365",
         "--renew",
         "--service-url",
         "--config",
@@ -346,6 +355,8 @@ fn link_and_tunnel_help_expose_openkey_subcommands_and_flags() {
     for expected in [
         "--name",
         "--days",
+        "1-3650",
+        "default: 365",
         "--renew",
         "--no-wait",
         "--timeout",
@@ -372,7 +383,15 @@ fn link_and_tunnel_help_expose_openkey_subcommands_and_flags() {
 
     let tunnel_enable_help = run_tinycloud(&["node", "tunnel", "enable", "--help"], &[]);
     assert_eq!(tunnel_enable_help.code, Some(0));
-    for expected in ["--service-url", "--days", "--no-wait", "--config", "--json"] {
+    for expected in [
+        "--service-url",
+        "--days",
+        "1-3650",
+        "default: 365",
+        "--no-wait",
+        "--config",
+        "--json",
+    ] {
         assert!(
             tunnel_enable_help.stdout.contains(expected),
             "{expected} missing:\n{}",
@@ -389,10 +408,15 @@ fn link_and_tunnel_help_expose_openkey_subcommands_and_flags() {
         tunnel_help.stdout
     );
 
-    for bad_days in ["0", "366"] {
+    for bad_days in ["0", "3651"] {
         let bad = run_tinycloud(&["node", "link", "enable", "--days", bad_days], &[]);
         assert_cli_handled(&["node", "link", "enable", "--days", bad_days], &bad);
         assert_eq!(bad.code, Some(2), "stderr: {}", bad.stderr);
+        assert!(
+            bad.stderr.contains("3650"),
+            "expected max 3650 in stderr: {}",
+            bad.stderr
+        );
     }
 }
 
@@ -450,4 +474,37 @@ fn link_start_url_json_emits_the_canonical_report_offline() {
     let start_url = report["startUrl"].as_str().unwrap();
     assert!(start_url.starts_with("http://127.0.0.1:9/start?node=did%3Akey%3A"));
     assert!(start_url.contains("&req="));
+
+    for days_str in ["365", "3650"] {
+        let days_args = [
+            "node",
+            "link",
+            "start-url",
+            "--json",
+            "--name",
+            "office",
+            "--days",
+            days_str,
+            "--service-url",
+            "http://127.0.0.1:9",
+        ];
+        let days_run = run_tinycloud(
+            &days_args,
+            &[
+                ("TINYCLOUD_KEYS__TYPE", "static"),
+                ("TINYCLOUD_KEYS__SECRET", TEST_SECRET),
+                ("TINYCLOUD_STORAGE__DATADIR", datadir),
+            ],
+        );
+        assert_cli_handled(&days_args, &days_run);
+        assert_eq!(days_run.code, Some(0), "stderr: {}", days_run.stderr);
+        let days_report: serde_json::Value = serde_json::from_str(days_run.stdout.trim()).unwrap();
+        let expected_days: u64 = days_str.parse().unwrap();
+        assert_eq!(days_report["days"], serde_json::json!(expected_days));
+        let days_url = days_report["startUrl"].as_str().unwrap();
+        assert!(
+            days_url.contains(&format!("&days={days_str}")),
+            "url: {days_url}"
+        );
+    }
 }

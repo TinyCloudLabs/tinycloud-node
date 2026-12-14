@@ -644,7 +644,7 @@ async fn enable_happy_path_polls_pending_delegation_claims_and_issues_cert() {
         name: Some("mynode".to_string()),
         service_url: Some(base_url),
         bind: Some("127.0.0.1:0".to_string()),
-        days: Some(90),
+        days: Some(365),
         no_wait: false,
     };
 
@@ -782,6 +782,28 @@ async fn start_url_wait_auth_disable_keeps_auth_and_revoke_deletes_it() {
             "delegationStatus",
         ])
     );
+
+    let start_report_max = tokio::task::spawn_blocking({
+        let dr = data_root_path.clone();
+        let url = base_url.clone();
+        move || {
+            start_url(
+                &dr,
+                Some(&Keys::Auto.into()),
+                StartUrlArgs {
+                    name: Some("authflow".to_string()),
+                    days: Some(3650),
+                    renew: false,
+                    service_url: Some(url),
+                },
+            )
+        }
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(start_report_max.days, Some(3650));
+    assert!(start_report_max.start_url.contains("days=3650"));
 
     // Approve on the mock after 1 pending poll.
     {
@@ -948,7 +970,7 @@ async fn start_url_wait_auth_disable_keeps_auth_and_revoke_deletes_it() {
                 Some(&Keys::Auto.into()),
                 AuthArgs {
                     name: None,
-                    days: Some(90),
+                    days: Some(365),
                     renew: true,
                     no_wait: false,
                     timeout_secs: Some(10),

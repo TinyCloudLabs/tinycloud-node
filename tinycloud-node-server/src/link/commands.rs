@@ -283,6 +283,7 @@ pub(crate) fn ensure_valid_auth(
             });
     }
 
+    let days = days.map(auth::clamp_delegation_days);
     let start_req = auth::sign_node_proof(
         keypair,
         node_did,
@@ -415,7 +416,7 @@ pub fn start_url(
         .map(|raw| crate::link::normalize_name_label(&raw))
         .transpose()
         .map_err(anyhow::Error::from)?;
-    let days = args.days.map(|d| d.clamp(1, auth::MAX_DELEGATION_DAYS));
+    let days = args.days.map(auth::clamp_delegation_days);
     let service_url = resolve_effective_service_url(
         args.service_url,
         existing_state.as_ref(),

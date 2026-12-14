@@ -27,9 +27,15 @@ pub const NONCE_REQUEST_LIFETIME_SECS: u64 = 60;
 pub const INVOCATION_AUDIENCE: &str = "did:web:tinycloud.link";
 pub const INVOCATION_FACT_TYPE: &str = "tinycloud.link.invocation/v1";
 pub const INVOCATION_LIFETIME_SECS: u64 = 60;
-pub const DEFAULT_DELEGATION_DAYS: u16 = 90;
-pub const MAX_DELEGATION_DAYS: u16 = 365;
+pub const MIN_DELEGATION_DAYS: u16 = 1;
+pub const DEFAULT_DELEGATION_DAYS: u16 = 365;
+pub const MAX_DELEGATION_DAYS: u16 = 3650;
 pub const EXPIRING_SOON_WINDOW_DAYS: i64 = 14;
+
+/// Clamp a requested delegation lifetime cleanly into `MIN_DELEGATION_DAYS..=MAX_DELEGATION_DAYS`.
+pub fn clamp_delegation_days(days: u16) -> u16 {
+    days.clamp(MIN_DELEGATION_DAYS, MAX_DELEGATION_DAYS)
+}
 
 const EMPTY_BODY_SHA256: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 
@@ -163,7 +169,7 @@ pub fn build_start_url(
             pairs.append_pair("name", name);
         }
         if let Some(days) = days {
-            let clamped = days.clamp(1, MAX_DELEGATION_DAYS);
+            let clamped = clamp_delegation_days(days);
             pairs.append_pair("days", &clamped.to_string());
         }
         if renew {
@@ -363,19 +369,32 @@ mod tests {
     }
 
     #[::core::prelude::v1::test]
+    fn delegation_lifetime_constants_and_clamping() {
+        assert_eq!(MIN_DELEGATION_DAYS, 1);
+        assert_eq!(DEFAULT_DELEGATION_DAYS, 365);
+        assert_eq!(MAX_DELEGATION_DAYS, 3650);
+        assert_eq!(clamp_delegation_days(0), 1);
+        assert_eq!(clamp_delegation_days(1), 1);
+        assert_eq!(clamp_delegation_days(365), 365);
+        assert_eq!(clamp_delegation_days(3650), 3650);
+        assert_eq!(clamp_delegation_days(3651), 3650);
+        assert_eq!(clamp_delegation_days(u16::MAX), 3650);
+    }
+
+    #[::core::prelude::v1::test]
     fn build_start_url_maps_api_host_and_encodes_query() {
         let url = build_start_url(
             "https://api.tinycloud.link/",
             "did:key:z6MkTest",
             "hdr.sig",
             Some("my-node"),
-            Some(90),
+            Some(DEFAULT_DELEGATION_DAYS),
             true,
         )
         .unwrap();
         assert_eq!(
             url,
-            "https://tinycloud.link/start?node=did%3Akey%3Az6MkTest&req=hdr.sig&name=my-node&days=90&renew=1"
+            "https://tinycloud.link/start?node=did%3Akey%3Az6MkTest&req=hdr.sig&name=my-node&days=365&renew=1"
         );
     }
 
@@ -395,7 +414,7 @@ mod tests {
             "http://127.0.0.1:4000/start?node=did%3Akey%3Az6MkTest&req=payload.sig&days=1"
         );
 
-        let url_high = build_start_url(
+        let url_multi_year = build_start_url(
             "https://staging.tinycloud.link",
             "did:key:z6MkTest",
             "payload.sig",
@@ -405,8 +424,22 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
+            url_multi_year,
+            "https://staging.tinycloud.link/start?node=did%3Akey%3Az6MkTest&req=payload.sig&days=999"
+        );
+
+        let url_high = build_start_url(
+            "https://staging.tinycloud.link",
+            "did:key:z6MkTest",
+            "payload.sig",
+            None,
+            Some(5000),
+            false,
+        )
+        .unwrap();
+        assert_eq!(
             url_high,
-            "https://staging.tinycloud.link/start?node=did%3Akey%3Az6MkTest&req=payload.sig&days=365"
+            "https://staging.tinycloud.link/start?node=did%3Akey%3Az6MkTest&req=payload.sig&days=3650"
         );
 
         let url_minimal = build_start_url(
@@ -764,11 +797,12 @@ mod tests {
             &node_did,
             &start_req,
             Some("mynode"),
-            Some(90),
+            Some(DEFAULT_DELEGATION_DAYS),
             false,
         )
         .unwrap();
         assert!(start_url.starts_with("https://tinycloud.link/start?node=did%3Akey%3Az6MktULudTtAsAhRegYPiZ6631RV3viv12qd4GQF8z1xB22S&req="));
+        assert!(start_url.ends_with("&name=mynode&days=365"));
     }
 
     #[::core::prelude::v1::test]
