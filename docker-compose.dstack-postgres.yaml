@@ -159,6 +159,9 @@ services:
       # Append-only record of deleted keys, on the deletion-ledger volume so it
       # survives container replacement. Required by the node while the gate is on.
       TINYCLOUD_ENCRYPTION_NETWORK__DELETION_LEDGER_PATH: /var/lib/tinycloud/ledger/deletions.jsonl
+      # TC-2518: give existing networks their ML-KEM-768 half after start-up
+      # (batched, resumable, never replaces a half).
+      TINYCLOUD_ENCRYPTION_NETWORK__NETWORK_KEM_BACKFILL: "true"
       ROCKET_ADDRESS: "0.0.0.0"
       # TC-4546: each resident SQL database actor pins one blocking-pool thread
       # until it has been idle for storage.sql.actor_idle_timeout_secs, so this
