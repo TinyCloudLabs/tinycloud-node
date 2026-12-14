@@ -465,6 +465,8 @@ jobs:
       run: node scripts/check-deployment-policy-probes.mjs
     - name: Verify the main-only production deploy guard (TC-940)
       run: bash scripts/ci/test-check-deploy-ref.sh
+    - name: Verify the macOS release signing setup
+      run: bash scripts/ci/test-macos-signing.sh
 
   # test/m1-realdata-e2e, test/load/signer and test/w5-policy-runtime-node-e2e
   # are `exclude`d from the workspace in Cargo.toml, so the workspace-wide jobs
