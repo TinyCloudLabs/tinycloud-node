@@ -66,6 +66,7 @@ pub mod m20261125_000000_revocation_tombstone;
 pub mod m20261125_000000_sql_store_mode;
 pub mod m20261125_010000_delegation_cid_alias_rule;
 pub mod m20261204_000000_encryption_network_kem;
+pub mod m20261205_000000_replay_vacuum_truncate;
 pub mod m20261206_000000_kv_erasure_counts;
 pub mod m20261210_000000_sql_store_freeze;
 
@@ -136,6 +137,7 @@ impl MigratorTrait for Migrator {
             // Reversible, so it is listed ahead of the two migrations that are
             // forward-only on PostgreSQL, which stay last.
             Box::new(m20261204_000000_encryption_network_kem::Migration),
+            Box::new(m20261205_000000_replay_vacuum_truncate::Migration),
             Box::new(m20261206_000000_kv_erasure_counts::Migration),
             // Reversible: listed ahead of the forward-only migrations below.
             Box::new(m20261118_000000_at_rest_keys::Migration),
