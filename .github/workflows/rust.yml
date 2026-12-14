@@ -173,6 +173,15 @@ jobs:
           /var/cache/apt
         df -h /
 
+    # With full debug info the DuckDB test targets take 70 GB. When Cargo.lock
+    # changes a widely shared crate, the restored cache is kept beside the rebuilt
+    # copy and the runner has about 5 GB left. Line tables keep file and line in
+    # backtraces and take about 50 GB. This is set before the cache step because
+    # rust-cache puts CARGO_* variables in its key, so no older copy is restored.
+    - name: Use line-table debug info for the DuckDB leg
+      if: matrix.group == 'duckdb'
+      run: echo "CARGO_PROFILE_DEV_DEBUG=line-tables-only" >> "${GITHUB_ENV}"
+
     # TC-381: this job used to run `cargo test -p tinycloud-core postgres_`.
     # libtest exits 0 when a name filter matches zero tests, and all four
     # targets returned early when TINYCLOUD_TEST_POSTGRES_URL was unset — so
@@ -309,9 +318,10 @@ jobs:
     # falls back only within one environment hash, and main's DuckDB cache was saved on a
     # runner image with a different one. The compile then took 15m09s-15m20s and the 20m cap
     # stopped the tests after about 5m.
+    # A Cargo.lock change rebuilds most of it: 19m to compile and 10m to test.
     - name: Run DuckDB-enabled core tests
       if: matrix.group == 'duckdb'
-      timeout-minutes: 30
+      timeout-minutes: 40
       run: cargo test -p tinycloud-core --features duckdb
 
     # The node feature graph rebuilds bundled DuckDB from cold: in PR #582 that
