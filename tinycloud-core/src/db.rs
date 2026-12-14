@@ -6732,6 +6732,99 @@ async fn list_bounded_after<C: ConnectionTrait>(
     Ok((list, truncated))
 }
 
+/// Walk one representative per file and one per subtree in byte order. A file
+/// can also be a folder, so allow two hits per child including the lookahead.
+/// A folder whose name is a prefix of the cursor can still sort after it
+/// ("b/x" > "b-"). Allow one extra hit per possible cursor prefix too.
+///
+/// The reverse can happen at the far end of the walk: "a-" sorts before
+/// "a/x", but the child "a" must come first. The only names we can have
+/// missed are proper prefixes of the last name, followed there by a byte
+/// below '/'. Check those folder ranges in the same statement/snapshot.
+fn child_seeks(
+    backend: DbBackend,
+    space: &SpaceId,
+    base: &str,
+    limit: usize,
+    after: Option<&Path>,
+) -> Statement {
+    let start = after.map_or(base, Path::as_str).max(base);
+    let budget = limit
+        .saturating_add(1)
+        .saturating_mul(2)
+        .saturating_add(start.len().saturating_sub(base.len()))
+        .saturating_add(1);
+    // Compare and seek in the existing (space, deleted, key) byte-order index.
+    // Append the smallest storable character for a strict file successor.
+    // SQLite string functions stop at NUL, so use byte offsets on blobs there.
+    let (param, key, width, slash, successor, text, before_slash) = match backend {
+        DbBackend::Postgres => (
+            "$",
+            r#"key COLLATE "C""#,
+            base.chars().count(),
+            "strpos(substr(k, $3 + 1), '/')",
+            "k || chr(1)",
+            "k",
+            r#"substr(k, pos + 1, 1) COLLATE "C" < '/'"#,
+        ),
+        DbBackend::Sqlite => (
+            "?",
+            "key COLLATE BINARY",
+            base.len(),
+            "instr(substr(CAST(k AS BLOB), ?3 + 1), x'2f')",
+            "k || char(0)",
+            "CAST(k AS BLOB)",
+            "substr(CAST(k AS BLOB), pos + 1, 1) < x'2f'",
+        ),
+        DbBackend::MySql => unreachable!(),
+    };
+    let mut args = vec![
+        SpaceIdWrap(space.clone()).into(),
+        start.into(),
+        (width as i32).into(),
+        (budget.min(i64::MAX as usize) as i64).into(),
+    ];
+    let mut scope = format!("space = {param}1 AND deleted = FALSE");
+    if let Some(parent) = base.strip_suffix('/') {
+        scope.push_str(&format!(" AND {key} < {param}5"));
+        args.push(format!("{parent}0").into());
+    }
+    // A folder's descendants occupy [name + '/', name + '0'). Jump over
+    // them only after seeing the slash, so punctuation siblings survive.
+    // Limit prefix probes on unusually long boundary keys. In that case
+    // finish the remaining range linearly in the same snapshot. A NULL
+    // lower bound makes that last arm empty on the normal seek path.
+    const MAX_BOUNDARY: usize = 512;
+    let sql = format!(
+        "WITH RECURSIVE walk(k, n) AS (
+           SELECT (SELECT {key} FROM current_kv WHERE {scope} AND {key} > {param}2
+                   ORDER BY {key} LIMIT 1), 1
+           UNION ALL
+           SELECT (SELECT {key} FROM current_kv WHERE {scope} AND {key} >=
+                     CASE WHEN {slash} = 0 THEN {successor}
+                          ELSE CAST(substr({text}, 1, {param}3 + {slash} - 1) AS TEXT) || '0' END
+                   ORDER BY {key} LIMIT 1), n + 1
+           FROM walk WHERE k IS NOT NULL AND n < {param}4
+         ), boundary(k, pos) AS (
+           SELECT k, {param}3 FROM walk WHERE n = {param}4 AND length({text}) <= {MAX_BOUNDARY}
+           UNION ALL
+           SELECT k, pos + 1 FROM boundary
+           WHERE pos < length({text}) AND pos + 1 - {param}3 <> {slash}
+         )
+         SELECT k AS key FROM walk WHERE k IS NOT NULL
+         UNION ALL
+         SELECT CAST(substr({text}, 1, pos) AS TEXT) || '/' FROM boundary
+         WHERE pos < length({text}) AND {before_slash}
+           AND EXISTS (SELECT 1 FROM current_kv WHERE {scope}
+             AND {key} >= CAST(substr({text}, 1, pos) AS TEXT) || '/'
+             AND {key} < CAST(substr({text}, 1, pos) AS TEXT) || '0')
+         UNION ALL
+         SELECT {key} FROM current_kv WHERE {scope} AND {key} >
+           (SELECT k FROM walk WHERE n = {param}4 AND length({text}) > {MAX_BOUNDARY})"
+    );
+    Statement::from_sql_and_values(backend, sql, args)
+}
+
 /// Return stable direct children of a KV folder. Unlike list_bounded, this
 /// never exposes descendants as if they were children and de-duplicates keys
 /// that share the same folder prefix. after is an exclusive lexical keyset
@@ -6747,11 +6840,28 @@ pub async fn list_direct_children_bounded<C: ConnectionTrait>(
     if limit == 0 {
         return Ok((Vec::new(), false, None));
     }
-    let (descendants, _) = list_bounded(db, space_id, prefix, None).await?;
     let base = if prefix.as_str().is_empty() {
         String::new()
     } else {
         format!("{}/", prefix.as_str())
+    };
+    let backend = db.get_database_backend();
+    let seek = match backend {
+        DbBackend::Sqlite => true,
+        DbBackend::Postgres => {
+            crate::migrations::m20261020_000000_current_kv_key_c_index::supports_child_seeks(db)
+                .await?
+        }
+        DbBackend::MySql => false,
+    };
+    let descendants = if !seek {
+        list_bounded(db, space_id, prefix, None).await?.0
+    } else {
+        db.query_all(child_seeks(backend, space_id, &base, limit, after))
+            .await?
+            .into_iter()
+            .map(|row| row.try_get::<crate::types::Path>("", "key").map(|p| p.0))
+            .collect::<Result<Vec<_>, _>>()?
     };
     let mut children = std::collections::BTreeSet::new();
     for path in descendants {
@@ -11611,6 +11721,103 @@ mod test {
             assert!(pages.len() <= 16, "paging did not terminate: {pages:?}");
             after = paths.last().cloned();
         }
+    }
+
+    async fn assert_child_seeks<C: ConnectionTrait>(conn: &C) {
+        // More punctuation siblings than fit in the walk, before the first
+        // physical row for "a". "a!" is both a file and a folder.
+        let mut keys = vec![
+            "a/x", "a!", "a!/x", "a!0", "a!1", "a!2", "a!3", "a!4", "a-", "a.", "a0", "b", "b/z",
+            "é/y", "日本", "z/y/z", "/nested", "gone",
+        ];
+        if conn.get_database_backend() == DbBackend::Sqlite {
+            keys.extend(["a\0", "a\0x/y"]);
+        }
+        let mut all = keys
+            .iter()
+            .map(|key| format!("é_%/{key}"))
+            .collect::<Vec<_>>();
+        all.extend([
+            "é_%".into(),
+            "é_%/".into(),
+            "é_%0".into(),
+            "É_%/other".into(),
+            "long/a!".into(),
+            "long/a!!".into(),
+            "long/a!!!".into(),
+            "long/a!!!!".into(),
+            format!("long/a-{}", "x".repeat(600)),
+            "long/a/x".into(),
+            "z".into(),
+        ]);
+        let space = seed_kv_keys(
+            conn,
+            "child-seeks",
+            &all.iter().map(String::as_str).collect::<Vec<_>>(),
+        )
+        .await;
+        conn.execute_unprepared("UPDATE current_kv SET deleted = TRUE WHERE key = 'é_%/gone'")
+            .await
+            .unwrap();
+        for folder in ["", "é_%", "é_%/", "é_%/a", "long", "empty"] {
+            let prefix: Path = folder.parse().unwrap();
+            let base = if folder.is_empty() {
+                String::new()
+            } else {
+                format!("{folder}/")
+            };
+            let expected = all
+                .iter()
+                .filter(|key| *key != "é_%/gone")
+                .filter_map(|key| key.strip_prefix(&base))
+                .filter(|tail| !tail.is_empty())
+                .map(|tail| format!("{base}{}", tail.split('/').next().unwrap()))
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
+                .collect::<Vec<_>>();
+            for size in [1, 2, 4, 100] {
+                let mut after = None;
+                let mut got = Vec::new();
+                loop {
+                    let (page, more, next) =
+                        list_direct_children_bounded(conn, &space, &prefix, size, after.as_ref())
+                            .await
+                            .unwrap();
+                    assert!(page.len() <= size);
+                    got.extend(page.iter().map(ToString::to_string));
+                    assert_eq!(more, got.len() < expected.len(), "{got:?}");
+                    assert_eq!(next, if more { page.last().cloned() } else { None });
+                    if !more {
+                        break;
+                    }
+                    assert!(next.is_some() && next > after);
+                    after = next;
+                }
+                assert_eq!(got, expected);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn sqlite_child_seeks() {
+        assert_child_seeks(&get_db().await.unwrap().conn).await;
+    }
+
+    #[tokio::test]
+    async fn postgres_child_seeks() {
+        let Some(fixture) =
+            crate::test_support::PostgresTestSchema::new("postgres_child_seeks").await
+        else {
+            return;
+        };
+        assert!(
+            crate::migrations::m20261020_000000_current_kv_key_c_index::supports_child_seeks(
+                &fixture.conn
+            )
+            .await
+            .unwrap()
+        );
+        assert_child_seeks(&fixture.conn).await;
     }
 
     #[tokio::test]
