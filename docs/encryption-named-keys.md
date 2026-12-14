@@ -108,13 +108,16 @@ scoped one (the names are lowercase, as every segment is). It has no extra
 depth rule. The exact key `secrets/scoped` and the prefix `secrets/scoped/`
 never cover each other. `secretsx/...` is an ordinary path.
 
+The first segment `biometrics` is reserved for per-account biometric keys, such
+as `biometrics/voiceprint/v1`. `biometricsx/...` is an ordinary path.
+
 ## Key kinds
 
 The kind follows from the path.
 
 | Path | Kind | Secret |
 | --- | --- | --- |
-| first segment `apps` or `secrets` | `deletable` | HKDF-SHA256(ikm = HKDF-Extract(salt = seed, ikm = network secret), salt = `tinycloud.encryption.named-key/v1`, info = `seeded\n` + key URN) |
+| first segment `apps`, `secrets` or `biometrics` | `deletable` | HKDF-SHA256(ikm = HKDF-Extract(salt = seed, ikm = network secret), salt = `tinycloud.encryption.named-key/v1`, info = `seeded\n` + key URN) |
 | any other | `deterministic` | HKDF-SHA256(ikm = network secret, salt = `tinycloud.encryption.named-key/v1`, info = `deterministic\n` + key URN) |
 
 The seed of a deletable key is 32 bytes from the operating system's random
@@ -126,7 +129,7 @@ seed, and a row whose kind the path does not imply, is a corrupt row (500).
 ## Create
 
 `POST /encryption/networks/<network>/keys` with `{ "keyPath": "...", "deletable": bool }`.
-`deletable` must equal the kind the path implies (`true` under `apps/` and `secrets/`, `false`
+`deletable` must equal the kind the path implies (`true` under `apps/`, `secrets/`, and `biometrics/`, `false`
 elsewhere), otherwise 400 `key_path_invalid`. Unknown fields are refused with
 400. Live keys (every state but `deleted`) are capped per network, each over
 the limit answering 403 `key_limit_exceeded`:
@@ -179,7 +182,7 @@ they answer 403 `key_deleted` and change nothing.
 
 `GET /encryption/networks/<network>/keys/<path>` without `Authorization`:
 
-- Under `apps/` and `secrets/` (deletable keys) every path answers 404
+- Under `apps/`, `secrets/`, and `biometrics/` (deletable keys) every path answers 404
   `key_not_found`, with the same body and
   headers whether the key exists, is blocked or deleted, is missing, or
   belongs to another owner or network.
@@ -205,6 +208,18 @@ it, so no grant shape is special to `secrets/`:
   grant is a UCAN with the `delegationMode` fact `terminal`. A re-delegation to
   a sibling key, the prefix, the network or another ability is refused.
 
+## Grants on biometric keys
+
+Grants under `biometrics/` are restricted to the exact per-account voiceprint
+key on the owner's `default` network (`default/biometrics/voiceprint/v1`):
+
+- Prefixes under `biometrics/`, other paths under `biometrics/`, and any
+  non-`default` network are refused in delegations and when evaluating existing
+  proof chains.
+- An owner grant may carry only `decrypt` or `key.create`.
+- A child delegation may carry only `decrypt` (`key.create` is not
+  re-delegated).
+
 ## Decrypt
 
 `POST /invoke` with `decrypt` on the exact key. For a deletable key the
@@ -229,7 +244,7 @@ not checked. A refusal answers `app_id_not_bound`.
 delegation and `key.delete` is refused in every delegation.
 
 - `keyPath` without a trailing `/` deletes one key. A deterministic key (a path
-  outside `apps/` and `secrets/`) answers 409 `key_not_deletable`; a missing key answers 404
+  outside `apps/`, `secrets/`, and `biometrics/`) answers 409 `key_not_deletable`; a missing key answers 404
   `key_not_found`.
 - `keyPath` `apps/<app id>/` (exactly two segments and one trailing `/`) deletes
   every key under it. Any other path ending in `/` answers 400
