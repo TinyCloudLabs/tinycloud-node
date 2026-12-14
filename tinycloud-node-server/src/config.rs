@@ -76,6 +76,9 @@ pub struct Config {
     pub sql: SqlConfig,
     #[serde(default)]
     pub at_rest: AtRestConfig,
+    /// `[compute]`: compute bindings. Off unless `enabled = true`.
+    #[serde(default)]
+    pub compute: tinycloud_compute::ComputeConfig,
     /// `TINYCLOUD_HOST_ID` (e.g. `node-prod-1`): the stable, non-secret host
     /// identifier signed into space lifecycle requests, `[a-z0-9-]{1,63}`.
     /// Set together with `purge_ledger_keys`; both absent keeps space
