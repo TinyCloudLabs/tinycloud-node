@@ -104,8 +104,16 @@ enum IndexState {
 /// expression, with a predicate, or with extra columns is not this index, and
 /// the planner cannot use it for the byte-order bounds.
 async fn postgres_index_state(manager: &SchemaManager<'_>) -> Result<IndexState, DbErr> {
-    let row = manager
-        .get_connection()
+    postgres_index_state_on(manager.get_connection()).await
+}
+
+/// A repeated seek is worthwhile only when the matching index is usable.
+pub(crate) async fn supports_child_seeks<C: ConnectionTrait>(db: &C) -> Result<bool, DbErr> {
+    Ok(postgres_index_state_on(db).await? == IndexState::Valid)
+}
+
+async fn postgres_index_state_on<C: ConnectionTrait>(db: &C) -> Result<IndexState, DbErr> {
+    let row = db
         .query_one(Statement::from_sql_and_values(
             DbBackend::Postgres,
             "SELECT c.relkind::text AS kind,
