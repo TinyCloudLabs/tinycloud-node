@@ -8,6 +8,7 @@ members = [
     "tinycloud-verifier-wasm",
     "tinycloud-sdk-rs",
     "tinycloud-core",
+    "tinycloud-at-rest-escrow",
     "tinycloud-threshold",
     "dependencies/siwe",
     "dependencies/siwe-recap",
@@ -26,6 +27,7 @@ exclude = [
     "test/w5-policy-runtime-node-e2e",
     "test/caveat-probe",
     "test/named-key-probe",
+    "tinycloud-threshold/fuzz",
 ]
 
 [workspace.dependencies]

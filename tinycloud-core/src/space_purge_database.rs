@@ -5,7 +5,7 @@ use crate::{
     encryption_network::NetworkId,
     models::space_retirement,
     space_purge_ledger::LedgerKeys,
-    space_purge_worker::{renew, ClaimedPurge},
+    space_purge_worker::{postgres, renew, ClaimedPurge},
 };
 use sea_orm::{
     ConnectionTrait, DatabaseBackend, DatabaseTransaction, DbErr, Statement, TransactionTrait,
@@ -55,6 +55,7 @@ pub const PURGED_BY_SPACE: &[(&str, PurgePhase)] = &[
     ("artifact_chunk", PurgePhase::Objects),
     ("artifact_part", PurgePhase::Objects),
     ("artifact_space_owner", PurgePhase::Objects),
+    ("space_data_key", PurgePhase::Objects),
     ("current_kv", PurgePhase::Completion),
     ("kv_delete", PurgePhase::Completion),
     ("kv_erasure", PurgePhase::Completion),
@@ -479,6 +480,35 @@ pub async fn reap_artifact_parts(
         .is_none())
 }
 
+/// Delete the space's `space_data_key` rows in their own committed step of
+/// the object phase, before its DEK mirror objects are deleted and before the
+/// terminal transaction. Returns `false` if the lease was lost. The terminal
+/// transaction deletes the same rows again, so a retry is harmless.
+pub async fn delete_space_data_keys(
+    db: &sea_orm::DatabaseConnection,
+    job: &ClaimedPurge,
+) -> Result<bool, DbErr> {
+    postgres(db)?;
+    if job.phase != "objects" {
+        return Err(DbErr::Custom(
+            "purge data keys outside the object phase".into(),
+        ));
+    }
+    let tx = db.begin().await?;
+    if !renew(&tx, job).await? {
+        tx.rollback().await?;
+        return Ok(false);
+    }
+    tx.execute(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        "DELETE FROM space_data_key WHERE space=$1",
+        [job.space.clone().into()],
+    ))
+    .await?;
+    tx.commit().await?;
+    Ok(true)
+}
+
 /// Remove physical-object inventory only after the object phase has verified
 /// empty stores. Keeping it until terminal commit preserves restore candidates
 /// and orphan-upload claims across crashes and provider retries.
@@ -516,6 +546,7 @@ pub(crate) async fn delete_verified_empty_inventory(
         "DELETE FROM sql_store_manifest WHERE space=$1",
         "DELETE FROM sql_store_mode WHERE space=$1",
         "DELETE FROM artifact_space_owner WHERE space=$1",
+        "DELETE FROM space_data_key WHERE space=$1",
         // artifact_owner() is the owner key artifact_reserve enforces. The
         // foreign keys from artifact_space_owner and artifact_part make a
         // concurrently added reference fail this delete, never dangle.

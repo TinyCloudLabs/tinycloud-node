@@ -7,11 +7,12 @@
 //! Paths are `/`-separated segments of `[a-z0-9][a-z0-9._-]*`.
 //! Key and prefix networks are `[A-Za-z0-9][A-Za-z0-9._-]{0,63}`; bare networks follow [`NetworkId`].
 //!
-//! The first path segments `apps` and `secrets` are reserved for deletable
-//! keys. A key under `apps` is `apps/<app id>/<name>[/<more>]` (at least three
-//! segments) and a prefix is `apps/<app id>/[<more>/]` (at least two segments
-//! before the trailing `/`). A key under `secrets` is `secrets/<name>[/<more>]`.
-//! Every other path is a deterministic key.
+//! The first path segments `apps`, `secrets`, and `biometrics` are reserved for
+//! deletable keys. A key under `apps` is `apps/<app id>/<name>[/<more>]` (at
+//! least three segments) and a prefix is `apps/<app id>/[<more>/]` (at least
+//! two segments before the trailing `/`). A key under `secrets` is
+//! `secrets/<name>[/<more>]`. A key under `biometrics` is
+//! `biometrics/<name>[/<more>]`. Every other path is a deterministic key.
 
 use super::network_id::{NetworkId, NetworkIdError};
 use std::fmt;
@@ -27,9 +28,15 @@ const MAX_SEGMENT_BYTES: usize = 64;
 const APPS_SEGMENT: &str = "apps";
 /// First path segment reserved for secret keys, which are deletable.
 const SECRETS_SEGMENT: &str = "secrets";
+/// First path segment reserved for biometric keys, which are deletable.
+const BIOMETRICS_SEGMENT: &str = "biometrics";
+/// Canonical named key path reserved for per-account voiceprint biometrics.
+pub const BIOMETRICS_VOICEPRINT_KEY_PATH: &str = "biometrics/voiceprint/v1";
+/// Default encryption network name required for biometrics key grants.
+const DEFAULT_NETWORK_NAME: &str = "default";
 /// First path segments whose keys are deletable. Every other key is
 /// deterministic.
-const DELETABLE_SEGMENTS: [&str; 2] = [APPS_SEGMENT, SECRETS_SEGMENT];
+const DELETABLE_SEGMENTS: [&str; 3] = [APPS_SEGMENT, SECRETS_SEGMENT, BIOMETRICS_SEGMENT];
 const MIN_APPS_KEY_SEGMENTS: usize = 3;
 const MIN_APPS_PREFIX_SEGMENTS: usize = 2;
 
@@ -80,8 +87,8 @@ impl KeyLocation {
         &self.path
     }
 
-    /// The kind a key at this path has: a path under `apps/` or `secrets/` is
-    /// deletable, every other path is deterministic.
+    /// The kind a key at this path has: a path under `apps/`, `secrets/`, or
+    /// `biometrics/` is deletable, every other path is deterministic.
     pub fn kind(&self) -> KeyKind {
         KeyKind::for_path(&self.path)
     }
@@ -211,6 +218,32 @@ pub fn is_secrets_path(path: &str) -> bool {
     path.split('/').next() == Some(SECRETS_SEGMENT)
 }
 
+/// Whether `path` is under the reserved `biometrics` segment (first segment
+/// exactly `biometrics`). `apps/<id>/biometrics/...` is not.
+pub fn is_biometrics_path(path: &str) -> bool {
+    path.split('/').next() == Some(BIOMETRICS_SEGMENT)
+}
+
+/// Whether `uri` names a key or key prefix under the reserved `biometrics`
+/// segment. A bare network or malformed identifier is not one.
+pub fn is_biometrics_resource(uri: &str) -> bool {
+    matches!(
+        parse(uri),
+        Ok(EncryptionResource::Key(loc) | EncryptionResource::KeyPrefix(loc))
+            if is_biometrics_path(loc.path())
+    )
+}
+
+/// Whether `uri` is the canonical voiceprint key on `default`
+/// (`urn:tinycloud:encryption:<owner>:default/biometrics/voiceprint/v1`).
+pub fn is_default_voiceprint_key(uri: &str) -> bool {
+    matches!(
+        parse(uri),
+        Ok(EncryptionResource::Key(loc))
+            if loc.network() == DEFAULT_NETWORK_NAME && loc.path() == BIOMETRICS_VOICEPRINT_KEY_PATH
+    )
+}
+
 /// The app id of a path under `apps/`: its second segment.
 pub fn app_id_of(path: &str) -> Option<&str> {
     if !is_apps_path(path) {
@@ -231,7 +264,7 @@ pub enum KeyKind {
 
 impl KeyKind {
     /// Deletable when the first path segment is one of
-    /// [`DELETABLE_SEGMENTS`] (`apps`, `secrets`), deterministic otherwise.
+    /// [`DELETABLE_SEGMENTS`] (`apps`, `secrets`, `biometrics`), deterministic otherwise.
     pub fn for_path(path: &str) -> Self {
         let first = path.split('/').next().unwrap_or_default();
         if DELETABLE_SEGMENTS.contains(&first) {
@@ -695,8 +728,31 @@ mod tests {
         let loc = |path: &str| KeyLocation::new(&network(), path).unwrap();
         assert_eq!(loc("apps/foo/x").kind(), KeyKind::Deletable);
         assert_eq!(loc("apps/foo/x/y").kind(), KeyKind::Deletable);
+        assert_eq!(loc("biometrics/voiceprint/v1").kind(), KeyKind::Deletable);
         assert_eq!(loc("docs/a").kind(), KeyKind::Deterministic);
         assert_eq!(loc("appsx/y").kind(), KeyKind::Deterministic);
+        assert_eq!(loc("biometricsx/y").kind(), KeyKind::Deterministic);
+        assert!(is_biometrics_path("biometrics/voiceprint/v1"));
+        assert!(is_biometrics_path("biometrics"));
+        assert!(!is_biometrics_path("apps/foo/biometrics/v1"));
+        assert!(!is_biometrics_path("biometricsx/y"));
+        assert!(is_biometrics_resource(&uri(
+            "default/biometrics/voiceprint/v1"
+        )));
+        assert!(is_biometrics_resource(&uri(
+            "work/biometrics/voiceprint/v1"
+        )));
+        assert!(is_biometrics_resource(&uri("default/biometrics/")));
+        assert!(!is_biometrics_resource(&uri("default/biometricsx/v1")));
+        assert!(!is_biometrics_resource(&uri("default")));
+        assert!(is_default_voiceprint_key(&uri(
+            "default/biometrics/voiceprint/v1"
+        )));
+        assert!(!is_default_voiceprint_key(&uri(
+            "work/biometrics/voiceprint/v1"
+        )));
+        assert!(!is_default_voiceprint_key(&uri("default/biometrics/")));
+        assert!(!is_default_voiceprint_key(&uri("default/biometrics/other")));
         assert_eq!(app_id_of("apps/foo/x"), Some("foo"));
         assert_eq!(app_id_of("apps"), None);
         assert_eq!(app_id_of("appsx/y"), None);

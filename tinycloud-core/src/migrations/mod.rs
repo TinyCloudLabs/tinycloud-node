@@ -55,6 +55,8 @@ pub mod m20261117_000000_hook_subscription_headers;
 
 pub mod m20261109_000000_hook_delivery_lease;
 pub mod m20261117_000000_renewal_switch;
+pub mod m20261118_000000_at_rest_keys;
+pub mod m20261118_010000_artifact_payload_encoding;
 pub mod m20261120_000000_root_wrap;
 pub mod m20261121_000000_session_retire;
 pub mod m20261122_000000_sql_store_owner;
@@ -64,7 +66,9 @@ pub mod m20261125_000000_revocation_tombstone;
 pub mod m20261125_000000_sql_store_mode;
 pub mod m20261125_010000_delegation_cid_alias_rule;
 pub mod m20261204_000000_encryption_network_kem;
+pub mod m20261205_000000_replay_vacuum_truncate;
 pub mod m20261206_000000_kv_erasure_counts;
+pub mod m20261210_000000_sql_store_freeze;
 pub mod m20261210_010000_host_log_and_hlc;
 
 pub struct Migrator;
@@ -134,8 +138,17 @@ impl MigratorTrait for Migrator {
             // Reversible, so it is listed ahead of the two migrations that are
             // forward-only on PostgreSQL, which stay last.
             Box::new(m20261204_000000_encryption_network_kem::Migration),
+            Box::new(m20261205_000000_replay_vacuum_truncate::Migration),
             Box::new(m20261206_000000_kv_erasure_counts::Migration),
+            // Reversible: listed ahead of the forward-only migrations below.
+            Box::new(m20261118_000000_at_rest_keys::Migration),
+            Box::new(m20261118_010000_artifact_payload_encoding::Migration),
+            // Reversible. Listed ahead of `m20261210_000000_sql_store_freeze`
+            // so the freeze migration and the two forward-only migrations stay
+            // the last three entries, which the release-line upgrade tests
+            // rely on.
             Box::new(m20261210_010000_host_log_and_hlc::Migration),
+            Box::new(m20261210_000000_sql_store_freeze::Migration),
             Box::new(m20261113_020000_artifact_chunk_wal::Migration),
             Box::new(m20261113_030000_artifact_part_lifecycle::Migration),
         ]

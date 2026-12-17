@@ -169,6 +169,7 @@ async fn reconcile_stores(
             FsSqlObjectStore::open(root.join("sql-objects"), &blocks_root).unwrap(),
         ),
         encryption: None,
+        at_rest_keyring: None,
         deletions: Some(deletions.clone()),
     }
 }
@@ -355,6 +356,7 @@ async fn postgres_owner_http_retirement_and_purge_physically_remove_only_the_tar
         sql_objects: Some(SqlPurgeStore::FileSystem(&sql_store)),
         keys: &keys,
         encryption: None,
+        at_rest_keyring: None,
     };
     let mut complete = false;
     for _ in 0..12 {
@@ -650,6 +652,7 @@ async fn postgres_retired_owner_purge_of_lowercase_address_space_deletes_owner_n
         sql_objects: Some(SqlPurgeStore::FileSystem(&sql_store)),
         keys: &keys,
         encryption: None,
+        at_rest_keyring: None,
     };
     let mut complete = false;
     for _ in 0..12 {

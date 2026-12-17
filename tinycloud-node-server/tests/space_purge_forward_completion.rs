@@ -188,6 +188,7 @@ impl Fixture {
             sql_objects: Some(SqlPurgeStore::FileSystem(&self.sql_store)),
             keys: &self.keys,
             encryption: None,
+            at_rest_keyring: None,
         }
     }
     fn completed(&self, timestamp: i64) -> LedgerRecord {

@@ -9,7 +9,12 @@ use std::{
 };
 
 use crate::{
-    link::commands::{EnableArgs, LinkStatusReport},
+    link::{
+        auth::{MAX_DELEGATION_DAYS, MIN_DELEGATION_DAYS},
+        commands::{
+            AuthArgs, EnableArgs, LinkStatusReport, RevokeArgs, StartUrlArgs, WaitAuthArgs,
+        },
+    },
     node_control::{paths::Profile, service},
     runtime,
     tunnel::commands::{TunnelEnableArgs, TunnelStatusReport},
@@ -170,12 +175,22 @@ struct ServiceArgs {
 
 #[derive(Debug, Subcommand)]
 enum ServiceCommand {
-    Install,
+    Install(InstallArgs),
     Uninstall,
     Start,
     Stop,
     Restart,
     Status(JsonArgs),
+}
+
+#[derive(Debug, Args, Default)]
+struct InstallArgs {
+    /// Write a configuration with encryption at rest off. Personal profiles
+    /// (macOS user, Linux user) otherwise turn it on, with the at-rest root
+    /// kept by the node's key provider. Applies to the configuration this
+    /// install writes; an existing configuration is left as it is.
+    #[arg(long = "no-encryption-at-rest")]
+    no_encryption_at_rest: bool,
 }
 
 #[derive(Debug, Args)]
@@ -186,8 +201,13 @@ struct KeyArgs {
 
 #[derive(Debug, Subcommand)]
 enum KeyCommand {
+    /// Write a passphrase-sealed bundle of the node identity and, when kept
+    /// by the key provider, the at-rest root.
     Backup(BackupArgs),
     Export(JsonArgs),
+    /// Restore a `node key backup` bundle into the key provider: the node
+    /// identity and the at-rest root it carries. Run with the node stopped.
+    Restore(RestoreArgs),
 }
 
 #[derive(Debug, Args)]
@@ -201,17 +221,39 @@ enum LinkCommand {
     /// Claim `<name>.local.tinycloud.link` and provision a real TLS cert.
     Enable(LinkEnableArgs),
     /// Delete the claim and remove local link state.
-    Disable(JsonArgs),
+    Disable(ConfigJsonArgs),
     /// Show the current link state.
-    Status(JsonArgs),
+    Status(ConfigJsonArgs),
     /// Renew the cert (and re-claim on IP change).
-    Renew(JsonArgs),
+    Renew(ConfigJsonArgs),
+    /// Print an OpenKey authorization URL and verification code.
+    StartUrl(LinkStartUrlArgs),
+    /// Wait for OpenKey authorization approval and persist auth.json.
+    WaitAuth(LinkWaitAuthArgs),
+    /// Authorize this node with tinycloud.link via OpenKey.
+    Auth(LinkAuthArgs),
+    /// Revoke this node's OpenKey delegation and remove local auth.json.
+    Revoke(LinkRevokeArgs),
+}
+
+fn parse_delegation_days(raw: &str) -> Result<u16, String> {
+    let value: u16 = raw.parse().map_err(|_| {
+        format!(
+            "invalid delegation days `{raw}`: expected integer {MIN_DELEGATION_DAYS}..={MAX_DELEGATION_DAYS}"
+        )
+    })?;
+    if !(MIN_DELEGATION_DAYS..=MAX_DELEGATION_DAYS).contains(&value) {
+        return Err(format!(
+            "delegation days `{value}` must be between {MIN_DELEGATION_DAYS} and {MAX_DELEGATION_DAYS}"
+        ));
+    }
+    Ok(value)
 }
 
 #[derive(Debug, Args, Default)]
 struct LinkEnableArgs {
-    /// The name label to claim under `local.tinycloud.link`.
-    name: String,
+    /// Name label to claim under `local.tinycloud.link` (defaults to a generated `tc-<12 base32>` label).
+    name: Option<String>,
 
     /// Override the link service base URL (default: https://api.tinycloud.link).
     #[arg(long = "service-url")]
@@ -220,6 +262,114 @@ struct LinkEnableArgs {
     /// Bind address for the LAN TLS listener (default: 0.0.0.0:8443).
     #[arg(long)]
     bind: Option<String>,
+
+    /// Requested OpenKey delegation lifetime in days (1-3650, default: 365).
+    #[arg(long, value_parser = parse_delegation_days)]
+    days: Option<u16>,
+
+    /// Do not block waiting for browser approval if authorization is needed.
+    #[arg(long = "no-wait")]
+    no_wait: bool,
+
+    /// Base config file to load (defaults to the installed node service config).
+    #[arg(long)]
+    config: Option<PathBuf>,
+
+    #[command(flatten)]
+    json: JsonArgs,
+}
+
+#[derive(Debug, Args, Default)]
+struct LinkStartUrlArgs {
+    /// Optional name label to pre-fill in the authorization prompt.
+    #[arg(long)]
+    name: Option<String>,
+
+    /// Requested OpenKey delegation lifetime in days (1-3650, default: 365).
+    #[arg(long, value_parser = parse_delegation_days)]
+    days: Option<u16>,
+
+    /// Request renewal of an existing OpenKey delegation.
+    #[arg(long)]
+    renew: bool,
+
+    /// Override the link service base URL (default: https://api.tinycloud.link).
+    #[arg(long = "service-url")]
+    service_url: Option<String>,
+
+    /// Base config file to load (defaults to the installed node service config).
+    #[arg(long)]
+    config: Option<PathBuf>,
+
+    #[command(flatten)]
+    json: JsonArgs,
+}
+
+#[derive(Debug, Args, Default)]
+struct LinkWaitAuthArgs {
+    /// Override the link service base URL (default: https://api.tinycloud.link).
+    #[arg(long = "service-url")]
+    service_url: Option<String>,
+
+    /// Previous delegation CID to wait past during renewal.
+    #[arg(long = "previous-cid")]
+    previous_cid: Option<String>,
+
+    /// Maximum seconds to wait for approval (default: 900).
+    #[arg(long)]
+    timeout: Option<u64>,
+
+    /// Base config file to load (defaults to the installed node service config).
+    #[arg(long)]
+    config: Option<PathBuf>,
+
+    #[command(flatten)]
+    json: JsonArgs,
+}
+
+#[derive(Debug, Args, Default)]
+struct LinkAuthArgs {
+    /// Optional name label to pre-fill in the authorization prompt.
+    #[arg(long)]
+    name: Option<String>,
+
+    /// Requested OpenKey delegation lifetime in days (1-3650, default: 365).
+    #[arg(long, value_parser = parse_delegation_days)]
+    days: Option<u16>,
+
+    /// Force renewal even if an active delegation already exists.
+    #[arg(long)]
+    renew: bool,
+
+    /// Do not block waiting for browser approval if authorization is needed.
+    #[arg(long = "no-wait")]
+    no_wait: bool,
+
+    /// Maximum seconds to wait for approval (default: 900).
+    #[arg(long)]
+    timeout: Option<u64>,
+
+    /// Override the link service base URL (default: https://api.tinycloud.link).
+    #[arg(long = "service-url")]
+    service_url: Option<String>,
+
+    /// Base config file to load (defaults to the installed node service config).
+    #[arg(long)]
+    config: Option<PathBuf>,
+
+    #[command(flatten)]
+    json: JsonArgs,
+}
+
+#[derive(Debug, Args, Default)]
+struct LinkRevokeArgs {
+    /// Override the link service base URL (default: https://api.tinycloud.link).
+    #[arg(long = "service-url")]
+    service_url: Option<String>,
+
+    /// Base config file to load (defaults to the installed node service config).
+    #[arg(long)]
+    config: Option<PathBuf>,
 
     #[command(flatten)]
     json: JsonArgs,
@@ -237,9 +387,9 @@ enum TunnelCommand {
     /// enable`.
     Enable(TunnelEnableCliArgs),
     /// Disable the tunnel (the `link` name claim itself is untouched).
-    Disable(JsonArgs),
+    Disable(ConfigJsonArgs),
     /// Show the current tunnel state.
-    Status(JsonArgs),
+    Status(ConfigJsonArgs),
 }
 
 #[derive(Debug, Args, Default)]
@@ -248,6 +398,28 @@ struct TunnelEnableCliArgs {
     /// `--service-url`, usually https://api.tinycloud.link).
     #[arg(long = "service-url")]
     service_url: Option<String>,
+
+    /// Requested OpenKey delegation lifetime in days (1-3650, default: 365).
+    #[arg(long, value_parser = parse_delegation_days)]
+    days: Option<u16>,
+
+    /// Do not block waiting for browser approval if authorization is needed.
+    #[arg(long = "no-wait")]
+    no_wait: bool,
+
+    /// Base config file to load (defaults to the installed node service config).
+    #[arg(long)]
+    config: Option<PathBuf>,
+
+    #[command(flatten)]
+    json: JsonArgs,
+}
+
+#[derive(Debug, Args, Default)]
+struct ConfigJsonArgs {
+    /// Base config file to load (defaults to the installed node service config).
+    #[arg(long)]
+    config: Option<PathBuf>,
 
     #[command(flatten)]
     json: JsonArgs,
@@ -280,6 +452,24 @@ struct BackupArgs {
     /// Read the passphrase from a file instead of prompting.
     #[arg(long = "passphrase-file")]
     passphrase_file: Option<PathBuf>,
+
+    #[command(flatten)]
+    json: JsonArgs,
+}
+
+#[derive(Debug, Args, Default)]
+struct RestoreArgs {
+    /// The bundle written by `node key backup`.
+    bundle: PathBuf,
+
+    /// Read the passphrase from a file instead of prompting.
+    #[arg(long = "passphrase-file")]
+    passphrase_file: Option<PathBuf>,
+
+    /// Replace a different identity or at-rest root already in the key
+    /// provider.
+    #[arg(long)]
+    force: bool,
 
     #[command(flatten)]
     json: JsonArgs,
@@ -334,29 +524,80 @@ fn run_node(args: NodeArgs) -> Result<()> {
 }
 
 /// Route link subcommands. All actions link the KeyProvider library in-process
-/// (the same documented trust boundary as `node key backup`) so canonical
-/// service payloads can be signed with the node's Ed25519 identity.
+/// (the same model as `node key backup`) so OpenKey node
+/// proofs and compact UCANs can be signed with the node's Ed25519 identity.
 fn run_link(command: LinkCommand) -> Result<()> {
     match command {
         LinkCommand::Enable(args) => {
-            let report = service::node_link_enable(EnableArgs {
-                name: args.name,
-                service_url: args.service_url,
-                bind: args.bind,
-            })?;
+            let report = service::node_link_enable(
+                EnableArgs {
+                    name: args.name,
+                    service_url: args.service_url,
+                    bind: args.bind,
+                    days: args.days,
+                    no_wait: args.no_wait,
+                },
+                args.config.as_deref(),
+            )?;
             emit_link_status(&report, args.json.json)
         }
         LinkCommand::Disable(args) => {
-            let report = service::node_link_disable()?;
-            emit_link_status(&report, args.json)
+            let report = service::node_link_disable(args.config.as_deref())?;
+            emit_link_status(&report, args.json.json)
         }
         LinkCommand::Status(args) => {
-            let report = service::node_link_status()?;
-            emit_link_status(&report, args.json)
+            let report = service::node_link_status(args.config.as_deref())?;
+            emit_link_status(&report, args.json.json)
         }
         LinkCommand::Renew(args) => {
-            let report = service::node_link_renew()?;
-            emit_link_status(&report, args.json)
+            let report = service::node_link_renew(args.config.as_deref())?;
+            emit_link_status(&report, args.json.json)
+        }
+        LinkCommand::StartUrl(args) => {
+            let report = service::node_link_start_url(
+                StartUrlArgs {
+                    name: args.name,
+                    days: args.days,
+                    renew: args.renew,
+                    service_url: args.service_url,
+                },
+                args.config.as_deref(),
+            )?;
+            emit_json(&report, args.json.json)
+        }
+        LinkCommand::WaitAuth(args) => {
+            let report = service::node_link_wait_auth(
+                WaitAuthArgs {
+                    service_url: args.service_url,
+                    previous_cid: args.previous_cid,
+                    timeout_secs: args.timeout,
+                },
+                args.config.as_deref(),
+            )?;
+            emit_json(&report, args.json.json)
+        }
+        LinkCommand::Auth(args) => {
+            let report = service::node_link_auth(
+                AuthArgs {
+                    name: args.name,
+                    days: args.days,
+                    renew: args.renew,
+                    no_wait: args.no_wait,
+                    timeout_secs: args.timeout,
+                    service_url: args.service_url,
+                },
+                args.config.as_deref(),
+            )?;
+            emit_json(&report, args.json.json)
+        }
+        LinkCommand::Revoke(args) => {
+            let report = service::node_link_revoke(
+                RevokeArgs {
+                    service_url: args.service_url,
+                },
+                args.config.as_deref(),
+            )?;
+            emit_json(&report, args.json.json)
         }
     }
 }
@@ -366,24 +607,29 @@ fn emit_link_status(report: &LinkStatusReport, json: bool) -> Result<()> {
 }
 
 /// Route tunnel subcommands. Unlike `link`, these don't dial the relay
-/// themselves — they persist config on the same `link/state.json` (under
-/// its existing lock) that `serve`'s tunnel task reads on (re)start. See
-/// `tunnel::commands`.
+/// themselves — `enable` verifies an active OpenKey delegation and persists
+/// `tunnelEnabled` on `link/state.json` (under its existing lock) for
+/// `serve`'s tunnel task to read on (re)start. See `tunnel::commands`.
 fn run_tunnel(command: TunnelCommand) -> Result<()> {
     match command {
         TunnelCommand::Enable(args) => {
-            let report = service::node_tunnel_enable(TunnelEnableArgs {
-                service_url: args.service_url,
-            })?;
+            let report = service::node_tunnel_enable(
+                TunnelEnableArgs {
+                    service_url: args.service_url,
+                    days: args.days,
+                    no_wait: args.no_wait,
+                },
+                args.config.as_deref(),
+            )?;
             emit_tunnel_status(&report, args.json.json)
         }
         TunnelCommand::Disable(args) => {
-            let report = service::node_tunnel_disable()?;
-            emit_tunnel_status(&report, args.json)
+            let report = service::node_tunnel_disable(args.config.as_deref())?;
+            emit_tunnel_status(&report, args.json.json)
         }
         TunnelCommand::Status(args) => {
-            let report = service::node_tunnel_status()?;
-            emit_tunnel_status(&report, args.json)
+            let report = service::node_tunnel_status(args.config.as_deref())?;
+            emit_tunnel_status(&report, args.json.json)
         }
     }
 }
@@ -400,12 +646,21 @@ fn run_key(command: KeyCommand) -> Result<()> {
             emit_json(&result, args.json.json)
         }
         KeyCommand::Export(args) => emit_control_json(service::node_key_export_body()?, args.json),
+        KeyCommand::Restore(args) => {
+            let passphrase = load_passphrase(args.passphrase_file)?;
+            let result = service::node_key_restore(&args.bundle, &passphrase, args.force)?;
+            emit_json(&result, args.json.json)
+        }
     }
 }
 
 fn run_service(command: ServiceCommand) -> Result<()> {
     match command {
-        ServiceCommand::Install => service::install(),
+        ServiceCommand::Install(args) => service::install(if args.no_encryption_at_rest {
+            service::EncryptionAtRest::Off
+        } else {
+            service::EncryptionAtRest::ProfileDefault
+        }),
         ServiceCommand::Uninstall => service::uninstall(),
         ServiceCommand::Start => service::start(),
         ServiceCommand::Stop => service::stop(),

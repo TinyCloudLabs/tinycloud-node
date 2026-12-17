@@ -7,6 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.26.43](https://github.com/TinyCloudLabs/tinycloud-node/compare/v1.26.42...v1.26.43) - 2026-12-17
+
+### Added
+
+- *(sharing)* Team Spaces admit organization-membership credential holders (`tinycloud-node` server side for org shared spaces) ([#843](https://github.com/TinyCloudLabs/tinycloud-node/pull/843))
+- *(encryption)* Turn on the production network ML-KEM-768 key backfill (`network_kem_backfill`) in compose ([#877](https://github.com/TinyCloudLabs/tinycloud-node/pull/877))
+- *(encryption)* Add TC-887 disk encryption sealing, slot-isolated KeyProvider, and personal-node default encryption (TC-1445) ([#863](https://github.com/TinyCloudLabs/tinycloud-node/pull/863)), make biometrics named keys deletable ([#864](https://github.com/TinyCloudLabs/tinycloud-node/pull/864)), and register at-rest artifact write log-shipper event codes ([#873](https://github.com/TinyCloudLabs/tinycloud-node/pull/873))
+- *(auth)* Implement `tinycloud.link` OpenKey approval, email-credential verification, and compact UCAN authentication ([#867](https://github.com/TinyCloudLabs/tinycloud-node/pull/867))
+- *(threshold)* Add threshold ML-DSA-65 quorum signatures and RSS key escrow with X-Wing HPKE library ([#872](https://github.com/TinyCloudLabs/tinycloud-node/pull/872))
+- *(sql-store)* Add TC-1491 P4.2c/P4.3 artifact freeze, lease fencing, backlog bounds, store hydration, and recovery ([#861](https://github.com/TinyCloudLabs/tinycloud-node/pull/861), [#875](https://github.com/TinyCloudLabs/tinycloud-node/pull/875))
+- *(quota)* Optional node-wide limit on new space creation (default off) ([#806](https://github.com/TinyCloudLabs/tinycloud-node/pull/806))
+
+### Fixed & Performance
+
+- *(quota)* Verify billing account pool and per-space headroom in quota reconciliation ([#874](https://github.com/TinyCloudLabs/tinycloud-node/pull/874))
+- *(share)* Batch shared-folder child classification ([#876](https://github.com/TinyCloudLabs/tinycloud-node/pull/876)), seek past subtrees when paging large shared folders ([#884](https://github.com/TinyCloudLabs/tinycloud-node/pull/884)), and preserve tombstone coverage for descendants after purge ([#814](https://github.com/TinyCloudLabs/tinycloud-node/pull/814))
+- *(db)* Disable `vacuum_truncate` on `invocation_replay` ([#809](https://github.com/TinyCloudLabs/tinycloud-node/pull/809))
+
+### Other
+
+- *(ci,docs)* Resolve rewritten running revisions (`#866`), point key-wrap v3 fixture fingerprints at rewritten commit (`#870`), allowlist `Cargo.lock` dependency names (`#871`), reclaim DuckDB runner disk (`#880`), Developer ID macOS signing & notarization (`#878`), and note curl 128 KiB header limit (`#754`)
+
 ## [1.26.42](https://github.com/TinyCloudLabs/tinycloud-node/compare/v1.26.41...v1.26.42) - 2026-12-11
 
 ### Added

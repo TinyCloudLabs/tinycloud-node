@@ -23,6 +23,14 @@ impl SqlService {
                 .await
                 .map_err(|_| SqlError::Internal("restore hydration did not finish".into()))?;
         }
+        // Store-master recoveries may still be writing a working copy; the
+        // inventory starts only after every one of them has finished.
+        let store_flights = self.store_hydrations_matching(|_| true);
+        targets.extend(store_flights.iter().map(|(key, _)| key.0.clone()));
+        super::store_master::wait_for_store_hydrations(
+            store_flights.into_iter().map(|(_, done)| done).collect(),
+        )
+        .await;
         targets.extend(self.databases.iter().map(|entry| entry.key().0.clone()));
         targets.extend(self.lineage.iter().map(|entry| entry.key().0.clone()));
         crate::space_purge_cache::inventory(&self.base_path, targets)
@@ -52,6 +60,14 @@ impl SqlService {
                 .await
                 .map_err(|_| SqlError::Internal("purge hydration did not finish".into()))?;
         }
+        // A store-master recovery of this space that passed its fence check
+        // before the fence landed finishes first, so its files and registry
+        // entries are among what is removed below.
+        let store_flights = self.store_hydrations_matching(|key| key.0 == target);
+        super::store_master::wait_for_store_hydrations(
+            store_flights.into_iter().map(|(_, done)| done).collect(),
+        )
+        .await;
         // Never hold a DashMap reference while waiting on an actor: it deregisters
         // itself after connection close and before its shutdown acknowledgement.
         let actors: Vec<_> = self
@@ -79,6 +95,12 @@ impl SqlService {
             .await
             .map_err(|_| SqlError::Internal("space cache removal failed".into()));
         self.local.forget_space(&target);
+        if let Some(gate) = &self.store_gate {
+            gate.invalidate_space(&target);
+        }
+        if let Some(sizes) = &self.sql_sizes {
+            sizes.remove_space(&target).await;
+        }
         removed
     }
 }

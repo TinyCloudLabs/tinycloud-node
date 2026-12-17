@@ -36,21 +36,19 @@ pub const DEFAULT_MAX_BODY_BYTES: usize = tinycloud_core::share_email::MAX_NATIV
 // and `registry.ts`.
 /// Malformed auth frame, or the frame's `name` doesn't match the connection URL.
 pub const CLOSE_BAD_FRAME: u16 = 4400;
-/// The auth record's signature does not verify.
+/// The auth token's signature or nonce does not verify.
 pub const CLOSE_INVALID_SIGNATURE: u16 = 4401;
-/// The signing subject does not own the claimed name.
+/// The delegation does not authorize this node/name or is expired/revoked.
 pub const CLOSE_NOT_OWNER: u16 = 4403;
 /// The name is not claimed at all (no `PUT /v1/names/:name` on record).
 pub const CLOSE_NAME_NOT_CLAIMED: u16 = 4404;
 /// No auth frame arrived within the relay's auth window (5s).
 pub const CLOSE_AUTH_TIMEOUT: u16 = 4408;
-/// The auth record's `sequence` was not strictly greater than the name's
-/// stored sequence. Recovery: resync the local sequence forward and retry
-/// with a fresh auth frame — see `tunnel::reconnect`.
-pub const CLOSE_STALE_SEQUENCE: u16 = 4409;
 /// A newer connection for the same name has taken over ("newest wins").
 /// A node must NOT reconnect-fight after this — see `tunnel::reconnect`.
 pub const CLOSE_SUPERSEDED: u16 = 4410;
+/// The relay rate-limited tunnel auth/connection attempts.
+pub const CLOSE_RATE_LIMITED: u16 = 4429;
 
 /// One frame of the post-auth tunnel protocol. Serializes/deserializes as
 /// `{"type": "...", ...}` to match `tinycloud-link/src/tunnel/protocol.ts`

@@ -365,6 +365,41 @@ pub fn is_pragma_sql(sql: &str) -> bool {
     first_sql_token(sql).as_deref() == Some("pragma")
 }
 
+/// Whether `sql` is a PRAGMA that sets a value (`PRAGMA user_version = 7`,
+/// `PRAGMA application_id(5)`), as opposed to its reporting form
+/// (`PRAGMA user_version`, `PRAGMA table_info(t)`). Input that does not
+/// tokenize counts as setting a value; execution surfaces the real error.
+pub fn is_mutating_pragma_sql(sql: &str) -> bool {
+    if !is_pragma_sql(sql) {
+        return false;
+    }
+    let Ok(tokens) = Tokenizer::new(&SQLiteDialect {}, sql).tokenize() else {
+        return true;
+    };
+    let tokens: Vec<Token> = tokens
+        .into_iter()
+        .filter(|token| !matches!(token, Token::Whitespace(_) | Token::EOF))
+        .collect();
+    if tokens.iter().any(|token| matches!(token, Token::Eq)) {
+        return true;
+    }
+    // `PRAGMA [schema.]name(arg)`: the argument form sets the settable ones.
+    let mut index = 1;
+    let mut name = match tokens.get(index) {
+        Some(Token::Word(word)) => word.value.clone(),
+        _ => return false,
+    };
+    if matches!(tokens.get(index + 1), Some(Token::Period)) {
+        index += 2;
+        name = match tokens.get(index) {
+            Some(Token::Word(word)) => word.value.clone(),
+            _ => return false,
+        };
+    }
+    matches!(tokens.get(index + 1), Some(Token::LParen))
+        && super::authorizer::pragma_in(&super::authorizer::ADMIN_SETTABLE_PRAGMAS, &name)
+}
+
 fn first_sql_token(sql: &str) -> Option<String> {
     let mut index = 0;
 

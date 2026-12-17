@@ -209,7 +209,7 @@ const READ_ONLY_PRAGMAS: [&str; 7] = [
 
 /// PRAGMAs an admin may also set. They live in the database header, not in
 /// connection state.
-const ADMIN_SETTABLE_PRAGMAS: [&str; 2] = ["user_version", "application_id"];
+pub(crate) const ADMIN_SETTABLE_PRAGMAS: [&str; 2] = ["user_version", "application_id"];
 
 /// PRAGMAs an admin may run in their reporting form (no value).
 const ADMIN_REPORT_PRAGMAS: [&str; 15] = [
@@ -233,7 +233,7 @@ const ADMIN_REPORT_PRAGMAS: [&str; 15] = [
 /// PRAGMAs that check the database; they take an argument and change nothing.
 const ADMIN_CHECK_PRAGMAS: [&str; 3] = ["integrity_check", "quick_check", "foreign_key_check"];
 
-fn pragma_in(list: &[&str], name: &str) -> bool {
+pub(crate) fn pragma_in(list: &[&str], name: &str) -> bool {
     list.iter().any(|known| known.eq_ignore_ascii_case(name))
 }
 

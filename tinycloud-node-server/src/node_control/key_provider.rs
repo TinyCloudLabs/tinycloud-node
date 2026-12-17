@@ -1,4 +1,5 @@
-//! Node identity storage and backup helpers.
+//! Node key storage and backup helpers: the node identity and the at-rest
+//! root ([`KeySlot`]), kept by one key provider per data root.
 //!
 //! The encrypted-file backend protects against casual copying and backup
 //! leakage. It does not defend against a root attacker or a fully compromised
@@ -23,6 +24,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 use tinycloud_core::keys::StaticSecret;
+use zeroize::{Zeroize, Zeroizing};
 
 #[cfg(target_os = "macos")]
 use core_foundation::{
@@ -66,21 +68,98 @@ use super::paths::SERVICE_LABEL;
 
 const STATIC_ENV_KEY: &str = "TINYCLOUD_KEYS_SECRET";
 #[cfg(target_os = "macos")]
-const KEYCHAIN_SERVICE: &str = "xyz.tinycloud.node.identity";
-#[cfg(target_os = "macos")]
 const ERR_SEC_MISSING_ENTITLEMENT: i32 = -34018;
 #[cfg(target_os = "macos")]
 const ERR_SEC_NOT_AVAILABLE: i32 = -25291;
 #[cfg(target_os = "macos")]
 const ERR_SEC_NO_DEFAULT_KEYCHAIN: i32 = -25307;
-const ENCRYPTED_FILE_AAD: &[u8] = b"tinycloud-node/encrypted-file/v1";
-const ENCRYPTED_FILE_KEY_WRAP_AAD: &[u8] = b"tinycloud-node/encrypted-file/key-wrap/v1";
-const BACKUP_AAD: &[u8] = b"tinycloud-node/key-backup/v1";
+/// The bundle `node key backup` writes and `node key restore` reads: the
+/// identity and, when the provider holds one, the at-rest root, sealed
+/// together under one passphrase. The AAD also binds the bundle's node DID.
+const BACKUP_AAD: &[u8] = b"tinycloud-node/key-backup/v2";
 const FILE_KEY_LEN: usize = 32;
+/// The at-rest root is exactly this long.
+pub const AT_REST_ROOT_LEN: usize = 32;
 const NONCE_LEN: usize = 24;
 const KEK_SALT_LEN: usize = 16;
 const FILE_VERSION: u8 = 1;
-const BACKUP_VERSION: u8 = 1;
+const BACKUP_VERSION: u8 = 2;
+
+/// Which secret a [`KeyProvider`] holds. Both slots share one custody domain
+/// per data root (one keychain account, or one `<data_root>/keys/`
+/// directory); each slot has its own keychain item, or its own sealed file
+/// and KEK file, so removing one never touches the other.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeySlot {
+    /// The node identity: keychain service `xyz.tinycloud.node.identity`,
+    /// files `identity.key.enc` and `kek.secret`.
+    Identity,
+    /// The at-rest root (`at_rest.root_source = "provider"`): keychain
+    /// service `xyz.tinycloud.node.at-rest`, files `at-rest.key.enc` and
+    /// `at-rest.kek.secret`.
+    AtRestRoot,
+}
+
+impl KeySlot {
+    pub fn keychain_service(self) -> &'static str {
+        match self {
+            Self::Identity => "xyz.tinycloud.node.identity",
+            Self::AtRestRoot => "xyz.tinycloud.node.at-rest",
+        }
+    }
+
+    fn sealed_file_name(self) -> &'static str {
+        match self {
+            Self::Identity => "identity.key.enc",
+            Self::AtRestRoot => "at-rest.key.enc",
+        }
+    }
+
+    fn kek_file_name(self) -> &'static str {
+        match self {
+            Self::Identity => "kek.secret",
+            Self::AtRestRoot => "at-rest.kek.secret",
+        }
+    }
+
+    /// AAD of the sealed payload and of the wrapped file key: a file moved
+    /// to the other slot does not open.
+    fn file_aads(self) -> (&'static [u8], &'static [u8]) {
+        match self {
+            Self::Identity => (
+                b"tinycloud-node/encrypted-file/v1",
+                b"tinycloud-node/encrypted-file/key-wrap/v1",
+            ),
+            Self::AtRestRoot => (
+                b"tinycloud-node/encrypted-file/at-rest/v1",
+                b"tinycloud-node/encrypted-file/at-rest/key-wrap/v1",
+            ),
+        }
+    }
+
+    fn noun(self) -> &'static str {
+        match self {
+            Self::Identity => "identity secret",
+            Self::AtRestRoot => "at-rest root",
+        }
+    }
+
+    /// Identity secrets are at least 32 bytes; the at-rest root is exactly
+    /// [`AT_REST_ROOT_LEN`].
+    fn check_len(self, secret: &[u8]) -> Result<()> {
+        match self {
+            Self::Identity if secret.len() < 32 => bail!(
+                "stored identity secret must be at least 32 bytes, got {}",
+                secret.len()
+            ),
+            Self::AtRestRoot if secret.len() != AT_REST_ROOT_LEN => bail!(
+                "stored at-rest root must be {AT_REST_ROOT_LEN} bytes, got {}",
+                secret.len()
+            ),
+            _ => Ok(()),
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IdentityPurpose {
@@ -140,6 +219,43 @@ pub struct BackupResult {
     pub backup_path: String,
     pub key_backend: KeyBackend,
     pub node_did: String,
+    /// Whether the bundle carries the at-rest root.
+    pub at_rest_root: bool,
+}
+
+/// What `node key restore` wrote into the key provider.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RestoreResult {
+    pub contract_version: String,
+    pub key_backend: KeyBackend,
+    pub node_did: String,
+    /// Whether the bundle's at-rest root was restored.
+    pub at_rest_root: bool,
+    /// The command to run next.
+    pub next_step: String,
+}
+
+/// The at-rest root held by the key provider ([`KeySlot::AtRestRoot`]).
+/// Debug shows no key material.
+pub struct AtRestRootState {
+    pub backend: KeyBackend,
+    /// Where the root is kept, for operators.
+    pub location: String,
+    pub root: Option<Zeroizing<[u8; AT_REST_ROOT_LEN]>>,
+    /// The root was generated by this call.
+    pub created: bool,
+}
+
+impl std::fmt::Debug for AtRestRootState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AtRestRootState")
+            .field("backend", &self.backend)
+            .field("location", &self.location)
+            .field("root", &self.root.is_some())
+            .field("created", &self.created)
+            .finish()
+    }
 }
 
 pub trait KeyProvider: Send + Sync {
@@ -151,23 +267,40 @@ pub trait KeyProvider: Send + Sync {
     fn delete_secret(&self) -> Result<()>;
 }
 
-pub fn default_provider_backend() -> KeyBackend {
+/// The backend that keeps `data_root`'s keys. Both slots always use the
+/// same one.
+///
+/// macOS: the data-protection keychain, whose items are synchronizable
+/// (iCloud Keychain), as the signed binaries carry the keychain-access-group
+/// entitlement. A binary without that entitlement, and a data root whose
+/// identity is already in `<data_root>/keys/`, use the encrypted files
+/// there instead; the node never uses the classic login keychain.
+/// Elsewhere: the encrypted files.
+pub fn provider_backend(data_root: &Path) -> Result<KeyBackend> {
     #[cfg(target_os = "macos")]
     {
-        KeyBackend::MacosKeychain
+        if EncryptedFileProvider::new(data_root, KeySlot::Identity).has_secret() {
+            return Ok(KeyBackend::EncryptedFile);
+        }
+        match MacosKeychainProvider::new(data_root, KeySlot::Identity).lookup()? {
+            MacosLookupOutcome::Found(_) | MacosLookupOutcome::Missing => {
+                Ok(KeyBackend::MacosKeychain)
+            }
+            MacosLookupOutcome::EntitlementMissing => {
+                tracing::info!(
+                    keys_dir = %data_root.join("keys").display(),
+                    "this binary has no keychain-access-group entitlement; node keys are kept in encrypted files"
+                );
+                Ok(KeyBackend::EncryptedFile)
+            }
+        }
     }
 
     #[cfg(not(target_os = "macos"))]
     {
-        KeyBackend::EncryptedFile
+        let _ = data_root;
+        Ok(KeyBackend::EncryptedFile)
     }
-}
-
-#[cfg(target_os = "macos")]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum MacosKeychainTier {
-    DataProtection,
-    Classic,
 }
 
 #[cfg(target_os = "macos")]
@@ -183,30 +316,6 @@ enum MacosLookupOutcome {
     Found(Vec<u8>),
     Missing,
     EntitlementMissing,
-}
-
-#[cfg(target_os = "macos")]
-impl MacosKeychainTier {
-    fn synchronizable(self) -> Option<CFType> {
-        match self {
-            MacosKeychainTier::DataProtection => Some(CFBoolean::true_value().into_CFType()),
-            MacosKeychainTier::Classic => None,
-        }
-    }
-
-    fn accessible(self) -> Option<CFType> {
-        match self {
-            MacosKeychainTier::DataProtection => Some(
-                unsafe { CFString::wrap_under_get_rule(kSecAttrAccessibleAfterFirstUnlock) }
-                    .into_CFType(),
-            ),
-            MacosKeychainTier::Classic => None,
-        }
-    }
-
-    fn uses_data_protection_keychain(self) -> bool {
-        matches!(self, MacosKeychainTier::DataProtection)
-    }
 }
 
 pub fn default_backup_path(data_root: &Path) -> PathBuf {
@@ -284,6 +393,8 @@ fn resolve_kms_epoch_state(
     ))
 }
 
+/// Writes the passphrase-sealed backup bundle: the node identity and, when
+/// the key provider holds one, the at-rest root.
 pub fn backup_identity(
     keys: Option<&KeysConfig>,
     data_root: &Path,
@@ -311,8 +422,17 @@ pub fn backup_identity(
     let backend = state
         .backend
         .ok_or_else(|| anyhow!("node identity backend unavailable"))?;
+    let at_rest = resolve_at_rest_root_state(data_root, IdentityPurpose::Backup)?;
     let output_path = output.unwrap_or_else(|| default_backup_path(data_root));
-    let bundle = build_backup_bundle(&secret, backend, &node_did, passphrase)?;
+    let bundle = build_backup_bundle(
+        &BackupPayload {
+            identity_secret: secret.as_bytes().to_vec(),
+            at_rest_root: at_rest.root.as_ref().map(|root| root.to_vec()),
+        },
+        backend,
+        &node_did,
+        passphrase,
+    )?;
 
     ensure_parent_dir(&output_path)?;
     write_private_json_file(&output_path, &bundle)?;
@@ -322,6 +442,142 @@ pub fn backup_identity(
         backup_path: output_path.display().to_string(),
         key_backend: backend,
         node_did,
+        at_rest_root: at_rest.root.is_some(),
+    })
+}
+
+/// The at-rest root the key provider keeps for `data_root`. With
+/// [`IdentityPurpose::Serve`] a missing root is generated (32 bytes from the
+/// OS RNG) and stored; [`IdentityPurpose::Probe`] and
+/// [`IdentityPurpose::Backup`] only load it. Nothing here uses the network.
+pub fn resolve_at_rest_root_state(
+    data_root: &Path,
+    purpose: IdentityPurpose,
+) -> Result<AtRestRootState> {
+    let backend = provider_backend(data_root)?;
+    let provider = provider_for(data_root, backend, KeySlot::AtRestRoot)?;
+    let location = provider.location();
+    if let Some(stored) = provider.load_secret()? {
+        let stored = Zeroizing::new(stored);
+        let mut root = Zeroizing::new([0u8; AT_REST_ROOT_LEN]);
+        root.copy_from_slice(&stored);
+        return Ok(AtRestRootState {
+            backend,
+            location,
+            root: Some(root),
+            created: false,
+        });
+    }
+    if purpose != IdentityPurpose::Serve {
+        return Ok(AtRestRootState {
+            backend,
+            location,
+            root: None,
+            created: false,
+        });
+    }
+    let mut root = Zeroizing::new([0u8; AT_REST_ROOT_LEN]);
+    OsRng.fill_bytes(root.as_mut_slice());
+    provider
+        .store_secret(root.as_slice())
+        .context("failed to store the at-rest root")?;
+    tracing::info!("created the at-rest root at {location}");
+    Ok(AtRestRootState {
+        backend,
+        location,
+        root: Some(root),
+        created: true,
+    })
+}
+
+/// Restores a backup bundle into this data root's key provider: the node
+/// identity and, when the bundle carries one, the at-rest root.
+///
+/// Nothing is written while any slot holds a different secret, unless
+/// `force` is set; a slot that already holds the bundle's secret is left
+/// as it is. The node must not be running; restart it afterwards.
+pub fn restore_keys(
+    keys: Option<&KeysConfig>,
+    data_root: &Path,
+    bundle_path: &Path,
+    passphrase: &[u8],
+    force: bool,
+) -> Result<RestoreResult> {
+    if env::var_os(STATIC_ENV_KEY).is_some() {
+        bail!("{STATIC_ENV_KEY} is set, so the node identity comes from the environment; unset it to restore into the key provider")
+    }
+    match keys.map(|keys| &keys.source) {
+        None | Some(Keys::Auto) | Some(Keys::Provider) => {}
+        Some(_) => bail!(
+            "keys.type is not \"provider\" or \"auto\", so the node identity is not kept by the key provider; restore needs keys.type = \"provider\""
+        ),
+    }
+    let restored = read_backup_bundle(bundle_path, passphrase)?;
+    let identity = StaticSecret::new(restored.payload.identity_secret.clone())
+        .map_err(|_| anyhow!("the backup bundle's identity secret is shorter than 32 bytes"))?;
+    let node_did = identity.node_did();
+    if node_did != restored.node_did {
+        bail!("the backup bundle's identity does not match its node DID");
+    }
+    if let Some(keys) = keys {
+        keys.check_node_did(&node_did)?;
+    }
+
+    let backend = provider_backend(data_root)?;
+    let identity_provider = provider_for(data_root, backend, KeySlot::Identity)?;
+    let root_provider = provider_for(data_root, backend, KeySlot::AtRestRoot)?;
+    let wanted: Vec<(&dyn KeyProvider, KeySlot, &[u8])> = std::iter::once((
+        identity_provider.as_ref(),
+        KeySlot::Identity,
+        restored.payload.identity_secret.as_slice(),
+    ))
+    .chain(
+        restored
+            .payload
+            .at_rest_root
+            .as_deref()
+            .map(|root| (root_provider.as_ref(), KeySlot::AtRestRoot, root)),
+    )
+    .collect();
+
+    // Check every slot before writing any.
+    let mut writes = Vec::new();
+    for (provider, slot, secret) in wanted {
+        match provider.load_secret()?.map(Zeroizing::new) {
+            Some(existing) if existing.as_slice() == secret => {}
+            Some(_) if !force => {
+                let held = match slot {
+                    KeySlot::Identity => format!(
+                        "a different node identity ({})",
+                        identity_provider
+                            .load_secret()?
+                            .map(Zeroizing::new)
+                            .and_then(|existing| StaticSecret::new(existing.to_vec()).ok())
+                            .map(|existing| existing.node_did())
+                            .unwrap_or_default()
+                    ),
+                    KeySlot::AtRestRoot => "a different at-rest root".to_owned(),
+                };
+                bail!(
+                    "{} holds {held}; nothing was restored. Pass --force to replace it",
+                    provider.location()
+                )
+            }
+            _ => writes.push((provider, slot, secret)),
+        }
+    }
+    for (provider, slot, secret) in writes {
+        provider
+            .store_secret(secret)
+            .with_context(|| format!("failed to restore the {}", slot.noun()))?;
+    }
+
+    Ok(RestoreResult {
+        contract_version: crate::node_control::paths::CONTROL_CONTRACT_VERSION.to_string(),
+        key_backend: backend,
+        node_did,
+        at_rest_root: restored.payload.at_rest_root.is_some(),
+        next_step: "tinycloud-node node service restart".to_owned(),
     })
 }
 
@@ -338,12 +594,16 @@ pub fn identity_did(secret: &StaticSecret) -> String {
     secret.node_did()
 }
 
-pub fn provider_for(data_root: &Path, backend: KeyBackend) -> Result<Box<dyn KeyProvider>> {
+pub fn provider_for(
+    data_root: &Path,
+    backend: KeyBackend,
+    slot: KeySlot,
+) -> Result<Box<dyn KeyProvider>> {
     match backend {
         KeyBackend::MacosKeychain => {
             #[cfg(target_os = "macos")]
             {
-                Ok(Box::new(MacosKeychainProvider::new(data_root)))
+                Ok(Box::new(MacosKeychainProvider::new(data_root, slot)))
             }
 
             #[cfg(not(target_os = "macos"))]
@@ -351,7 +611,7 @@ pub fn provider_for(data_root: &Path, backend: KeyBackend) -> Result<Box<dyn Key
                 bail!("macOS keychain backend is unavailable on this platform")
             }
         }
-        KeyBackend::EncryptedFile => Ok(Box::new(EncryptedFileProvider::new(data_root))),
+        KeyBackend::EncryptedFile => Ok(Box::new(EncryptedFileProvider::new(data_root, slot))),
         KeyBackend::Static => bail!("static secrets are not a provider backend"),
         KeyBackend::Dstack => bail!("dstack is not a provider backend"),
     }
@@ -447,8 +707,8 @@ fn resolve_dstack_state(purpose: IdentityPurpose) -> Result<IdentityState> {
 }
 
 fn resolve_provider_state(data_root: &Path, purpose: IdentityPurpose) -> Result<IdentityState> {
-    let backend = default_provider_backend();
-    let provider = provider_for(data_root, backend)?;
+    let backend = provider_backend(data_root)?;
+    let provider = provider_for(data_root, backend, KeySlot::Identity)?;
     match provider.load_secret()? {
         Some(secret_bytes) => {
             let secret = StaticSecret::new(secret_bytes).map_err(|bytes| {
@@ -458,8 +718,8 @@ fn resolve_provider_state(data_root: &Path, purpose: IdentityPurpose) -> Result<
                 )
             })?;
             let node_did = secret.node_did();
-            Ok(identity_state(
-                IdentitySourceKind::Provider,
+            Ok(provider_identity_state(
+                backend,
                 Some(secret),
                 Some(node_did),
                 true,
@@ -480,21 +740,17 @@ fn resolve_provider_state(data_root: &Path, purpose: IdentityPurpose) -> Result<
                     "created a new node identity at {} ({node_did})",
                     provider.location()
                 );
-                Ok(identity_state(
-                    IdentitySourceKind::Provider,
+                Ok(provider_identity_state(
+                    backend,
                     Some(secret),
                     Some(node_did),
                     true,
                     true,
                 ))
             }
-            IdentityPurpose::Probe => Ok(identity_state(
-                IdentitySourceKind::Provider,
-                None,
-                None,
-                false,
-                false,
-            )),
+            IdentityPurpose::Probe => {
+                Ok(provider_identity_state(backend, None, None, false, false))
+            }
             IdentityPurpose::Backup => bail!("node identity is not ready"),
         },
     }
@@ -516,6 +772,25 @@ where
     }
 }
 
+/// An identity kept by the key provider, on `backend`.
+fn provider_identity_state(
+    backend: KeyBackend,
+    secret: Option<StaticSecret>,
+    node_did: Option<String>,
+    identity_ready: bool,
+    created: bool,
+) -> IdentityState {
+    IdentityState {
+        source: IdentitySourceKind::Provider,
+        backend: Some(backend),
+        secret,
+        node_did,
+        identity_ready,
+        created,
+    }
+}
+
+/// An identity from any source but the key provider.
 fn identity_state(
     source: IdentitySourceKind,
     secret: Option<StaticSecret>,
@@ -530,8 +805,7 @@ fn identity_state(
                 Some(KeyBackend::Static)
             }
             IdentitySourceKind::Dstack => Some(KeyBackend::Dstack),
-            IdentitySourceKind::Provider => Some(default_provider_backend()),
-            IdentitySourceKind::Missing => None,
+            IdentitySourceKind::Provider | IdentitySourceKind::Missing => None,
         },
         secret,
         node_did,
@@ -623,10 +897,12 @@ fn decrypt_xchacha(
         .context("xchacha20poly1305 decryption failed")
 }
 
+/// The backup file: public metadata, and the [`BackupPayload`] sealed under
+/// a key derived from the passphrase (scrypt, XChaCha20-Poly1305).
 #[serde_as]
 #[derive(Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct BackupBundleV1 {
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct BackupBundle {
     version: u8,
     backend: KeyBackend,
     node_did: String,
@@ -638,21 +914,69 @@ struct BackupBundleV1 {
     ciphertext: Vec<u8>,
 }
 
+/// The sealed part of a [`BackupBundle`]. Zeroed on drop.
+#[serde_as]
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct BackupPayload {
+    #[serde_as(as = "Base64<UrlSafe, Unpadded>")]
+    identity_secret: Vec<u8>,
+    #[serde_as(as = "Option<Base64<UrlSafe, Unpadded>>")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    at_rest_root: Option<Vec<u8>>,
+}
+
+impl std::fmt::Debug for RestoredBundle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RestoredBundle")
+            .field("node_did", &self.node_did)
+            .field("at_rest_root", &self.payload.at_rest_root.is_some())
+            .finish()
+    }
+}
+
+impl Drop for BackupPayload {
+    fn drop(&mut self) {
+        self.identity_secret.zeroize();
+        if let Some(root) = self.at_rest_root.as_mut() {
+            root.zeroize();
+        }
+    }
+}
+
+/// A backup bundle opened with its passphrase. Debug shows no key material.
+struct RestoredBundle {
+    node_did: String,
+    payload: BackupPayload,
+}
+
+fn backup_aad(node_did: &str) -> Vec<u8> {
+    let mut aad = BACKUP_AAD.to_vec();
+    aad.push(0);
+    aad.extend_from_slice(node_did.as_bytes());
+    aad
+}
+
 fn build_backup_bundle(
-    secret: &StaticSecret,
+    payload: &BackupPayload,
     backend: KeyBackend,
     node_did: &str,
     passphrase: &[u8],
-) -> Result<BackupBundleV1> {
+) -> Result<BackupBundle> {
     if passphrase.is_empty() {
         bail!("passphrase is required")
     }
+    KeySlot::Identity.check_len(&payload.identity_secret)?;
+    if let Some(root) = &payload.at_rest_root {
+        KeySlot::AtRestRoot.check_len(root)?;
+    }
     let kdf_salt = salt_bytes();
-    let outer_key = derive_scrypt_key(passphrase, &kdf_salt)?;
+    let outer_key = Zeroizing::new(derive_scrypt_key(passphrase, &kdf_salt)?);
     let nonce = nonce_bytes();
-    let ciphertext = encrypt_xchacha(&outer_key, &nonce, BACKUP_AAD, secret.as_bytes())?;
+    let plaintext = Zeroizing::new(json::to_vec(payload)?);
+    let ciphertext = encrypt_xchacha(&outer_key, &nonce, &backup_aad(node_did), &plaintext)?;
 
-    Ok(BackupBundleV1 {
+    Ok(BackupBundle {
         version: BACKUP_VERSION,
         backend,
         node_did: node_did.to_string(),
@@ -662,17 +986,35 @@ fn build_backup_bundle(
     })
 }
 
-fn decode_backup_bundle(bundle: &BackupBundleV1, passphrase: &[u8]) -> Result<Vec<u8>> {
+fn decode_backup_bundle(bundle: &BackupBundle, passphrase: &[u8]) -> Result<RestoredBundle> {
     if bundle.version != BACKUP_VERSION {
         bail!("unsupported backup bundle version {}", bundle.version)
     }
-    let outer_key = derive_scrypt_key(passphrase, &bundle.kdf_salt)?;
+    let outer_key = Zeroizing::new(derive_scrypt_key(passphrase, &bundle.kdf_salt)?);
     let nonce: [u8; NONCE_LEN] = bundle
         .nonce
         .as_slice()
         .try_into()
         .context("invalid backup nonce length")?;
-    decrypt_xchacha(&outer_key, &nonce, BACKUP_AAD, &bundle.ciphertext)
+    let plaintext = Zeroizing::new(
+        decrypt_xchacha(
+            &outer_key,
+            &nonce,
+            &backup_aad(&bundle.node_did),
+            &bundle.ciphertext,
+        )
+        .context("the passphrase does not open this backup bundle")?,
+    );
+    let payload: BackupPayload =
+        json::from_slice(&plaintext).context("the backup bundle's sealed keys do not parse")?;
+    KeySlot::Identity.check_len(&payload.identity_secret)?;
+    if let Some(root) = &payload.at_rest_root {
+        KeySlot::AtRestRoot.check_len(root)?;
+    }
+    Ok(RestoredBundle {
+        node_did: bundle.node_did.clone(),
+        payload,
+    })
 }
 
 #[serde_as]
@@ -692,20 +1034,30 @@ struct EncryptedIdentityFileV1 {
     payload_ciphertext: Vec<u8>,
 }
 
+/// One [`KeySlot`] in `<data_root>/keys/`: the secret sealed under a random
+/// file key, which is wrapped under a key derived from the slot's own KEK
+/// file. Each slot has its own sealed file and KEK file.
 pub struct EncryptedFileProvider {
+    slot: KeySlot,
     keys_dir: PathBuf,
-    identity_path: PathBuf,
+    secret_path: PathBuf,
     kek_secret_path: PathBuf,
 }
 
 impl EncryptedFileProvider {
-    pub fn new(data_root: &Path) -> Self {
+    pub fn new(data_root: &Path, slot: KeySlot) -> Self {
         let keys_dir = data_root.join("keys");
         Self {
-            identity_path: keys_dir.join("identity.key.enc"),
-            kek_secret_path: keys_dir.join("kek.secret"),
+            slot,
+            secret_path: keys_dir.join(slot.sealed_file_name()),
+            kek_secret_path: keys_dir.join(slot.kek_file_name()),
             keys_dir,
         }
+    }
+
+    /// Whether this slot's sealed file exists.
+    pub fn has_secret(&self) -> bool {
+        self.secret_path.exists()
     }
 
     fn ensure_kek_secret(&self) -> Result<Vec<u8>> {
@@ -740,20 +1092,22 @@ impl KeyProvider for EncryptedFileProvider {
     }
 
     fn location(&self) -> String {
-        self.identity_path.display().to_string()
+        self.secret_path.display().to_string()
     }
 
     fn load_secret(&self) -> Result<Option<Vec<u8>>> {
-        if !self.identity_path.exists() {
+        if !self.secret_path.exists() {
             return Ok(None);
         }
-        let rendered = fs::read(&self.identity_path)
-            .with_context(|| format!("failed to read {}", self.identity_path.display()))?;
+        let (payload_aad, wrap_aad) = self.slot.file_aads();
+        let rendered = fs::read(&self.secret_path)
+            .with_context(|| format!("failed to read {}", self.secret_path.display()))?;
         let blob: EncryptedIdentityFileV1 = json::from_slice(&rendered)
-            .with_context(|| format!("failed to parse {}", self.identity_path.display()))?;
+            .with_context(|| format!("failed to parse {}", self.secret_path.display()))?;
         if blob.version != FILE_VERSION {
             bail!(
-                "unsupported encrypted identity file version {}",
+                "unsupported encrypted {} file version {}",
+                self.slot.noun(),
                 blob.version
             );
         }
@@ -766,12 +1120,12 @@ impl KeyProvider for EncryptedFileProvider {
             .as_slice()
             .try_into()
             .context("invalid wrapped file key nonce length")?;
-        let wrapped_file_key = decrypt_xchacha(
+        let wrapped_file_key = Zeroizing::new(decrypt_xchacha(
             &kek,
             &wrapped_nonce,
-            ENCRYPTED_FILE_KEY_WRAP_AAD,
+            wrap_aad,
             &blob.wrapped_file_key_ciphertext,
-        )?;
+        )?);
         if wrapped_file_key.len() != FILE_KEY_LEN {
             bail!(
                 "wrapped file key must be 32 bytes, got {}",
@@ -790,26 +1144,17 @@ impl KeyProvider for EncryptedFileProvider {
         let secret = decrypt_xchacha(
             &file_key,
             &payload_nonce,
-            ENCRYPTED_FILE_AAD,
+            payload_aad,
             &blob.payload_ciphertext,
         )?;
-        if secret.len() < 32 {
-            bail!(
-                "stored identity secret must be at least 32 bytes, got {}",
-                secret.len()
-            );
-        }
+        self.slot.check_len(&secret)?;
         Ok(Some(secret))
     }
 
     fn store_secret(&self, secret: &[u8]) -> Result<()> {
-        if secret.len() < 32 {
-            bail!(
-                "stored identity secret must be at least 32 bytes, got {}",
-                secret.len()
-            );
-        }
-        ensure_parent_dir(&self.identity_path)?;
+        self.slot.check_len(secret)?;
+        let (payload_aad, wrap_aad) = self.slot.file_aads();
+        ensure_parent_dir(&self.secret_path)?;
         fs::create_dir_all(&self.keys_dir)
             .with_context(|| format!("failed to create {}", self.keys_dir.display()))?;
         let kek_secret = self.ensure_kek_secret()?;
@@ -818,14 +1163,9 @@ impl KeyProvider for EncryptedFileProvider {
         let file_key = generate_identity_secret();
         let wrapped_file_key_nonce = nonce_bytes();
         let payload_nonce = nonce_bytes();
-        let wrapped_file_key_ciphertext = encrypt_xchacha(
-            &kek,
-            &wrapped_file_key_nonce,
-            ENCRYPTED_FILE_KEY_WRAP_AAD,
-            &file_key,
-        )?;
-        let payload_ciphertext =
-            encrypt_xchacha(&file_key, &payload_nonce, ENCRYPTED_FILE_AAD, secret)?;
+        let wrapped_file_key_ciphertext =
+            encrypt_xchacha(&kek, &wrapped_file_key_nonce, wrap_aad, &file_key)?;
+        let payload_ciphertext = encrypt_xchacha(&file_key, &payload_nonce, payload_aad, secret)?;
         let blob = EncryptedIdentityFileV1 {
             version: FILE_VERSION,
             kek_salt: kek_salt.to_vec(),
@@ -834,16 +1174,17 @@ impl KeyProvider for EncryptedFileProvider {
             payload_nonce: payload_nonce.to_vec(),
             payload_ciphertext,
         };
-        write_private_json_file(&self.identity_path, &blob)
+        write_private_json_file(&self.secret_path, &blob)
     }
 
+    /// Removes this slot's sealed file and KEK file only.
     fn delete_secret(&self) -> Result<()> {
-        match fs::remove_file(&self.identity_path) {
+        match fs::remove_file(&self.secret_path) {
             Ok(()) => (),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => (),
             Err(err) => {
                 return Err(err)
-                    .with_context(|| format!("failed to remove {}", self.identity_path.display()))
+                    .with_context(|| format!("failed to remove {}", self.secret_path.display()))
             }
         }
         match fs::remove_file(&self.kek_secret_path) {
@@ -859,17 +1200,23 @@ impl KeyProvider for EncryptedFileProvider {
     }
 }
 
+/// One [`KeySlot`] as an item of the data-protection keychain: service
+/// [`KeySlot::keychain_service`], account [`keychain_account`] (shared by
+/// both slots of a data root), synchronizable through iCloud Keychain,
+/// accessible after first unlock.
 #[cfg(target_os = "macos")]
 pub struct MacosKeychainProvider {
+    slot: KeySlot,
     service: String,
     account: String,
 }
 
 #[cfg(target_os = "macos")]
 impl MacosKeychainProvider {
-    pub fn new(data_root: &Path) -> Self {
+    pub fn new(data_root: &Path, slot: KeySlot) -> Self {
         Self {
-            service: KEYCHAIN_SERVICE.to_string(),
+            slot,
+            service: slot.keychain_service().to_string(),
             account: keychain_account(data_root),
         }
     }
@@ -886,13 +1233,11 @@ impl KeyProvider for MacosKeychainProvider {
     }
 
     fn load_secret(&self) -> Result<Option<Vec<u8>>> {
-        match self.load_secret_in_tier(MacosKeychainTier::DataProtection)? {
-            MacosLookupOutcome::Found(secret) => return validate_loaded_secret(secret),
-            MacosLookupOutcome::Missing | MacosLookupOutcome::EntitlementMissing => {}
-        }
-
-        match self.load_secret_in_tier(MacosKeychainTier::Classic)? {
-            MacosLookupOutcome::Found(secret) => validate_loaded_secret(secret),
+        match self.lookup()? {
+            MacosLookupOutcome::Found(secret) => {
+                self.slot.check_len(&secret)?;
+                Ok(Some(secret))
+            }
             MacosLookupOutcome::Missing => Ok(None),
             MacosLookupOutcome::EntitlementMissing => Err(anyhow!(
                 "keychain lookup failed with status {}",
@@ -902,26 +1247,17 @@ impl KeyProvider for MacosKeychainProvider {
     }
 
     fn store_secret(&self, secret: &[u8]) -> Result<()> {
-        if secret.len() < 32 {
-            bail!(
-                "stored identity secret must be at least 32 bytes, got {}",
-                secret.len()
-            );
-        }
-
-        match self.try_store_secret_in_tier(secret, MacosKeychainTier::DataProtection) {
+        self.slot.check_len(secret)?;
+        match self.try_store(secret) {
             Ok(MacosStoreOutcome::Stored) => Ok(()),
             Ok(MacosStoreOutcome::Duplicate) => {
-                self.replace_secret_in_tier(secret, MacosKeychainTier::DataProtection)
-            }
-            Err(status) if status == ERR_SEC_MISSING_ENTITLEMENT => {
-                let warning = "macOS data-protection keychain insert lacks entitlement; falling back to the classic login keychain for this unentitled binary. iCloud Keychain sync will apply automatically in the signed desktop app.";
-                eprintln!("warning: {warning}");
-                match self.try_store_secret_in_tier(secret, MacosKeychainTier::Classic) {
+                self.delete_secret()?;
+                match self.try_store(secret) {
                     Ok(MacosStoreOutcome::Stored) => Ok(()),
-                    Ok(MacosStoreOutcome::Duplicate) => {
-                        self.replace_secret_in_tier(secret, MacosKeychainTier::Classic)
-                    }
+                    Ok(MacosStoreOutcome::Duplicate) => Err(anyhow!(
+                        "keychain update failed with status {}",
+                        errSecDuplicateItem
+                    )),
                     Err(status) => Err(anyhow!("keychain insert failed with status {}", status)),
                 }
             }
@@ -930,54 +1266,7 @@ impl KeyProvider for MacosKeychainProvider {
     }
 
     fn delete_secret(&self) -> Result<()> {
-        self.delete_secret_in_tier(MacosKeychainTier::DataProtection)?;
-        self.delete_secret_in_tier(MacosKeychainTier::Classic)?;
-        Ok(())
-    }
-}
-
-#[cfg(target_os = "macos")]
-impl MacosKeychainProvider {
-    fn load_secret_in_tier(&self, tier: MacosKeychainTier) -> Result<MacosLookupOutcome> {
-        let query = macos_lookup_query(&self.service, &self.account, tier);
-        let mut result: CFTypeRef = std::ptr::null_mut();
-        let status = unsafe { SecItemCopyMatching(query.as_concrete_TypeRef(), &mut result) };
-        match status {
-            0 => Ok(MacosLookupOutcome::Found(macos_copy_result_bytes(result)?)),
-            s if s == errSecItemNotFound => Ok(MacosLookupOutcome::Missing),
-            s if s == ERR_SEC_MISSING_ENTITLEMENT => Ok(MacosLookupOutcome::EntitlementMissing),
-            s => Err(anyhow!("keychain lookup failed with status {}", s)),
-        }
-    }
-
-    fn try_store_secret_in_tier(
-        &self,
-        secret: &[u8],
-        tier: MacosKeychainTier,
-    ) -> Result<MacosStoreOutcome, i32> {
-        let add_query = macos_add_query(&self.service, &self.account, secret, tier);
-        let status = unsafe { SecItemAdd(add_query.as_concrete_TypeRef(), std::ptr::null_mut()) };
-        match status {
-            0 => Ok(MacosStoreOutcome::Stored),
-            s if s == errSecDuplicateItem => Ok(MacosStoreOutcome::Duplicate),
-            s => Err(s),
-        }
-    }
-
-    fn replace_secret_in_tier(&self, secret: &[u8], tier: MacosKeychainTier) -> Result<()> {
-        self.delete_secret_in_tier(tier)?;
-        match self.try_store_secret_in_tier(secret, tier) {
-            Ok(MacosStoreOutcome::Stored) => Ok(()),
-            Ok(MacosStoreOutcome::Duplicate) => Err(anyhow!(
-                "keychain update failed with status {}",
-                errSecDuplicateItem
-            )),
-            Err(status) => Err(anyhow!("keychain insert failed with status {}", status)),
-        }
-    }
-
-    fn delete_secret_in_tier(&self, tier: MacosKeychainTier) -> Result<()> {
-        let query = macos_delete_query(&self.service, &self.account, tier);
+        let query = macos_delete_query(&self.service, &self.account);
         let status = unsafe { SecItemDelete(query.as_concrete_TypeRef()) };
         match status {
             0 => Ok(()),
@@ -989,6 +1278,33 @@ impl MacosKeychainProvider {
     }
 }
 
+#[cfg(target_os = "macos")]
+impl MacosKeychainProvider {
+    fn lookup(&self) -> Result<MacosLookupOutcome> {
+        let query = macos_lookup_query(&self.service, &self.account);
+        let mut result: CFTypeRef = std::ptr::null_mut();
+        let status = unsafe { SecItemCopyMatching(query.as_concrete_TypeRef(), &mut result) };
+        match status {
+            0 => Ok(MacosLookupOutcome::Found(macos_copy_result_bytes(result)?)),
+            s if s == errSecItemNotFound => Ok(MacosLookupOutcome::Missing),
+            s if s == ERR_SEC_MISSING_ENTITLEMENT => Ok(MacosLookupOutcome::EntitlementMissing),
+            s => Err(anyhow!("keychain lookup failed with status {}", s)),
+        }
+    }
+
+    fn try_store(&self, secret: &[u8]) -> Result<MacosStoreOutcome, i32> {
+        let add_query = macos_add_query(&self.service, &self.account, secret);
+        let status = unsafe { SecItemAdd(add_query.as_concrete_TypeRef(), std::ptr::null_mut()) };
+        match status {
+            0 => Ok(MacosStoreOutcome::Stored),
+            s if s == errSecDuplicateItem => Ok(MacosStoreOutcome::Duplicate),
+            s => Err(s),
+        }
+    }
+}
+
+/// The class, service and account of an item, in the data-protection
+/// keychain.
 #[cfg(target_os = "macos")]
 fn macos_common_pairs(service: &str, account: &str) -> Vec<(CFString, CFType)> {
     vec![
@@ -1004,15 +1320,15 @@ fn macos_common_pairs(service: &str, account: &str) -> Vec<(CFString, CFType)> {
             unsafe { CFString::wrap_under_get_rule(kSecAttrAccount) },
             CFString::from(account).into_CFType(),
         ),
+        (
+            unsafe { CFString::wrap_under_get_rule(kSecUseDataProtectionKeychain) },
+            CFBoolean::true_value().into_CFType(),
+        ),
     ]
 }
 
 #[cfg(target_os = "macos")]
-fn macos_lookup_query(
-    service: &str,
-    account: &str,
-    tier: MacosKeychainTier,
-) -> CFDictionary<CFString, CFType> {
+fn macos_lookup_query(service: &str, account: &str) -> CFDictionary<CFString, CFType> {
     let mut pairs = macos_common_pairs(service, account);
     pairs.push((
         unsafe { CFString::wrap_under_get_rule(kSecUseAuthenticationUI) },
@@ -1026,68 +1342,34 @@ fn macos_lookup_query(
         unsafe { CFString::wrap_under_get_rule(kSecReturnData) },
         CFBoolean::true_value().into_CFType(),
     ));
-    if tier.uses_data_protection_keychain() {
-        pairs.push((
-            unsafe { CFString::wrap_under_get_rule(kSecUseDataProtectionKeychain) },
-            CFBoolean::true_value().into_CFType(),
-        ));
-    }
     CFDictionary::from_CFType_pairs(&pairs)
 }
 
 #[cfg(target_os = "macos")]
-fn macos_delete_query(
-    service: &str,
-    account: &str,
-    tier: MacosKeychainTier,
-) -> CFDictionary<CFString, CFType> {
+fn macos_delete_query(service: &str, account: &str) -> CFDictionary<CFString, CFType> {
     let mut pairs = macos_common_pairs(service, account);
-    if let Some(synchronizable) = tier.synchronizable() {
-        pairs.push((
-            unsafe { CFString::wrap_under_get_rule(kSecAttrSynchronizable) },
-            synchronizable,
-        ));
-    }
-    if tier.uses_data_protection_keychain() {
-        pairs.push((
-            unsafe { CFString::wrap_under_get_rule(kSecUseDataProtectionKeychain) },
-            CFBoolean::true_value().into_CFType(),
-        ));
-    }
+    pairs.push((
+        unsafe { CFString::wrap_under_get_rule(kSecAttrSynchronizable) },
+        unsafe { CFString::wrap_under_get_rule(kSecAttrSynchronizableAny).into_CFType() },
+    ));
     CFDictionary::from_CFType_pairs(&pairs)
 }
 
 #[cfg(target_os = "macos")]
-fn macos_add_query(
-    service: &str,
-    account: &str,
-    secret: &[u8],
-    tier: MacosKeychainTier,
-) -> CFDictionary<CFString, CFType> {
+fn macos_add_query(service: &str, account: &str, secret: &[u8]) -> CFDictionary<CFString, CFType> {
     let mut pairs = macos_common_pairs(service, account);
-    if let Some(synchronizable) = tier.synchronizable() {
-        pairs.push((
-            unsafe { CFString::wrap_under_get_rule(kSecAttrSynchronizable) },
-            synchronizable,
-        ));
-    }
-    if let Some(accessible) = tier.accessible() {
-        pairs.push((
-            unsafe { CFString::wrap_under_get_rule(kSecAttrAccessible) },
-            accessible,
-        ));
-    }
-    if tier.uses_data_protection_keychain() {
-        pairs.push((
-            unsafe { CFString::wrap_under_get_rule(kSecUseDataProtectionKeychain) },
-            CFBoolean::true_value().into_CFType(),
-        ));
-    }
+    pairs.push((
+        unsafe { CFString::wrap_under_get_rule(kSecAttrSynchronizable) },
+        CFBoolean::true_value().into_CFType(),
+    ));
+    pairs.push((
+        unsafe { CFString::wrap_under_get_rule(kSecAttrAccessible) },
+        unsafe { CFString::wrap_under_get_rule(kSecAttrAccessibleAfterFirstUnlock) }.into_CFType(),
+    ));
     pairs.push((
         unsafe { CFString::wrap_under_get_rule(kSecValueData) },
         CFData::from_buffer(secret).into_CFType(),
     ));
-
     CFDictionary::from_CFType_pairs(&pairs)
 }
 
@@ -1109,30 +1391,18 @@ fn macos_copy_result_bytes(result: CFTypeRef) -> Result<Vec<u8>> {
     Ok(data.bytes().to_vec())
 }
 
-#[cfg(target_os = "macos")]
-fn validate_loaded_secret(secret: Vec<u8>) -> Result<Option<Vec<u8>>> {
-    if secret.len() < 32 {
-        bail!(
-            "stored identity secret must be at least 32 bytes, got {}",
-            secret.len()
-        );
-    }
-
-    Ok(Some(secret))
-}
-
+/// The keychain account of `data_root`'s items, shared by both slots.
 #[cfg(target_os = "macos")]
 fn keychain_account(data_root: &Path) -> String {
     let digest = Sha256::digest(data_root.display().to_string().as_bytes());
     format!("{SERVICE_LABEL}.identity.{}", hex::encode(digest))
 }
 
-pub fn read_backup_bundle(path: &Path, passphrase: &[u8]) -> Result<Vec<u8>> {
+fn read_backup_bundle(path: &Path, passphrase: &[u8]) -> Result<RestoredBundle> {
     let rendered = fs::read(path).with_context(|| format!("failed to read {}", path.display()))?;
-    let bundle: BackupBundleV1 = json::from_slice(&rendered)
-        .with_context(|| format!("failed to parse {}", path.display()))?;
-    let secret = decode_backup_bundle(&bundle, passphrase)?;
-    Ok(secret)
+    let bundle: BackupBundle = json::from_slice(&rendered)
+        .with_context(|| format!("{} is not a node key backup bundle", path.display()))?;
+    decode_backup_bundle(&bundle, passphrase)
 }
 
 #[cfg(test)]
@@ -1187,7 +1457,7 @@ mod tests {
     #[::core::prelude::v1::test]
     fn encrypted_file_roundtrip_and_wrong_kek_fails() {
         let temp = tempdir().unwrap();
-        let provider = EncryptedFileProvider::new(temp.path());
+        let provider = EncryptedFileProvider::new(temp.path(), KeySlot::Identity);
         let secret = [7u8; FILE_KEY_LEN];
 
         provider.store_secret(&secret).unwrap();
@@ -1325,7 +1595,7 @@ mod tests {
         };
 
         assert_eq!(state.source, IdentitySourceKind::Provider);
-        assert_eq!(state.backend, Some(default_provider_backend()));
+        assert_eq!(state.backend, Some(provider_backend(temp.path()).unwrap()));
         assert!(state.identity_ready);
         assert!(state.secret.is_some());
         assert!(state.node_did.is_some());
@@ -1334,20 +1604,233 @@ mod tests {
     #[::core::prelude::v1::test]
     fn backup_bundle_seals_and_verifies() {
         let secret = StaticSecret::new(vec![3u8; FILE_KEY_LEN]).unwrap();
+        let root = [5u8; AT_REST_ROOT_LEN];
         let bundle = build_backup_bundle(
-            &secret,
+            &BackupPayload {
+                identity_secret: secret.as_bytes().to_vec(),
+                at_rest_root: Some(root.to_vec()),
+            },
             KeyBackend::EncryptedFile,
             &secret.node_did(),
             b"correct horse battery staple",
         )
         .unwrap();
+        assert_eq!(bundle.version, 2);
 
         let recovered = decode_backup_bundle(&bundle, b"correct horse battery staple").unwrap();
-        assert_eq!(recovered, secret.as_bytes().to_vec());
+        assert_eq!(recovered.payload.identity_secret, secret.as_bytes());
+        assert_eq!(recovered.payload.at_rest_root.as_deref(), Some(&root[..]));
+        assert_eq!(recovered.node_did, secret.node_did());
 
         let err = decode_backup_bundle(&bundle, b"wrong passphrase").unwrap_err();
-        let rendered = format!("{err:#}");
-        assert!(rendered.contains("failed") || rendered.contains("decrypt"));
+        assert!(format!("{err:#}").contains("does not open"), "{err:#}");
+
+        // The node DID is bound to the sealed keys.
+        let mut relabelled = bundle;
+        relabelled.node_did = StaticSecret::new(vec![4u8; 32]).unwrap().node_did();
+        assert!(decode_backup_bundle(&relabelled, b"correct horse battery staple").is_err());
+    }
+
+    /// Brief 3A (1): each slot has its own sealed file and KEK file, so
+    /// removing one slot leaves the other loadable.
+    #[::core::prelude::v1::test]
+    fn encrypted_file_slots_are_isolated() {
+        let temp = tempdir().unwrap();
+        let identity = EncryptedFileProvider::new(temp.path(), KeySlot::Identity);
+        let root = EncryptedFileProvider::new(temp.path(), KeySlot::AtRestRoot);
+        identity.store_secret(&[1u8; 32]).unwrap();
+        root.store_secret(&[2u8; AT_REST_ROOT_LEN]).unwrap();
+        let keys = temp.path().join("keys");
+        for name in [
+            "identity.key.enc",
+            "kek.secret",
+            "at-rest.key.enc",
+            "at-rest.kek.secret",
+        ] {
+            assert!(keys.join(name).exists(), "{name}");
+        }
+
+        identity.delete_secret().unwrap();
+        assert!(!keys.join("identity.key.enc").exists());
+        assert!(!keys.join("kek.secret").exists());
+        assert_eq!(
+            root.load_secret().unwrap().unwrap(),
+            [2u8; AT_REST_ROOT_LEN]
+        );
+        assert!(identity.load_secret().unwrap().is_none());
+
+        identity.store_secret(&[3u8; 32]).unwrap();
+        root.delete_secret().unwrap();
+        assert!(!keys.join("at-rest.key.enc").exists());
+        assert!(!keys.join("at-rest.kek.secret").exists());
+        assert_eq!(identity.load_secret().unwrap().unwrap(), [3u8; 32]);
+        assert!(root.load_secret().unwrap().is_none());
+    }
+
+    /// A sealed file moved into the other slot does not open there.
+    #[::core::prelude::v1::test]
+    fn encrypted_file_slots_do_not_open_each_other() {
+        let temp = tempdir().unwrap();
+        let identity = EncryptedFileProvider::new(temp.path(), KeySlot::Identity);
+        let root = EncryptedFileProvider::new(temp.path(), KeySlot::AtRestRoot);
+        identity.store_secret(&[1u8; 32]).unwrap();
+        let keys = temp.path().join("keys");
+        fs::copy(keys.join("identity.key.enc"), keys.join("at-rest.key.enc")).unwrap();
+        fs::copy(keys.join("kek.secret"), keys.join("at-rest.kek.secret")).unwrap();
+        assert!(root.load_secret().is_err());
+    }
+
+    #[::core::prelude::v1::test]
+    fn at_rest_root_is_exactly_32_bytes() {
+        let temp = tempdir().unwrap();
+        let root = EncryptedFileProvider::new(temp.path(), KeySlot::AtRestRoot);
+        assert!(root.store_secret(&[1u8; 31]).is_err());
+        assert!(root.store_secret(&[1u8; 33]).is_err());
+        assert!(!root.has_secret());
+    }
+
+    #[::core::prelude::v1::test]
+    fn at_rest_root_is_created_once_for_serve_only() {
+        let temp = tempdir().unwrap();
+        if cfg!(target_os = "macos") {
+            return;
+        }
+        let probe = resolve_at_rest_root_state(temp.path(), IdentityPurpose::Probe).unwrap();
+        assert!(probe.root.is_none() && !probe.created);
+        let backup = resolve_at_rest_root_state(temp.path(), IdentityPurpose::Backup).unwrap();
+        assert!(backup.root.is_none());
+
+        let first = resolve_at_rest_root_state(temp.path(), IdentityPurpose::Serve).unwrap();
+        assert!(first.created);
+        assert_eq!(first.backend, KeyBackend::EncryptedFile);
+        let again = resolve_at_rest_root_state(temp.path(), IdentityPurpose::Serve).unwrap();
+        assert!(!again.created);
+        assert!(!format!("{again:?}").contains('[')); // no key bytes in Debug
+        assert_eq!(*again.root.unwrap(), *first.root.unwrap());
+    }
+
+    fn provider_keys() -> crate::config::KeysConfig {
+        Keys::Provider.into()
+    }
+
+    /// Brief 3A (2): the unified bundle carries the identity and the at-rest
+    /// root; restore puts both back into an empty data root.
+    #[::core::prelude::v1::test]
+    fn backup_and_restore_carry_identity_and_at_rest_root() {
+        if cfg!(target_os = "macos") {
+            return;
+        }
+        let _lock = env_lock();
+        let _env = EnvGuard::unset(STATIC_ENV_KEY);
+        let source = tempdir().unwrap();
+        let keys = provider_keys();
+        let identity =
+            resolve_identity_state(Some(&keys), source.path(), IdentityPurpose::Serve).unwrap();
+        let root = resolve_at_rest_root_state(source.path(), IdentityPurpose::Serve)
+            .unwrap()
+            .root
+            .unwrap();
+        let bundle = source.path().join("backup.bundle");
+        let passphrase = b"correct horse battery staple";
+        let backup =
+            backup_identity(Some(&keys), source.path(), passphrase, Some(bundle.clone())).unwrap();
+        assert!(backup.at_rest_root);
+        assert_eq!(Some(backup.node_did.clone()), identity.node_did);
+        let rendered = fs::read_to_string(&bundle).unwrap();
+        assert!(!rendered.contains(&encode_env_secret(root.as_slice())));
+
+        let target = tempdir().unwrap();
+        let err = restore_keys(Some(&keys), target.path(), &bundle, b"wrong", false).unwrap_err();
+        assert!(format!("{err:#}").contains("does not open"), "{err:#}");
+        assert!(!target.path().join("keys").exists());
+
+        let restored =
+            restore_keys(Some(&keys), target.path(), &bundle, passphrase, false).unwrap();
+        assert!(restored.at_rest_root);
+        assert_eq!(restored.node_did, backup.node_did);
+        let reloaded =
+            resolve_identity_state(Some(&keys), target.path(), IdentityPurpose::Probe).unwrap();
+        assert_eq!(reloaded.node_did, identity.node_did);
+        let reloaded_root = resolve_at_rest_root_state(target.path(), IdentityPurpose::Probe)
+            .unwrap()
+            .root
+            .unwrap();
+        assert_eq!(*reloaded_root, *root);
+
+        // Restoring the same bundle again changes nothing and succeeds.
+        restore_keys(Some(&keys), target.path(), &bundle, passphrase, false).unwrap();
+    }
+
+    /// A data root that holds different keys is not overwritten without
+    /// `--force`, and nothing is written when any slot differs.
+    #[::core::prelude::v1::test]
+    fn restore_refuses_to_replace_different_keys_without_force() {
+        if cfg!(target_os = "macos") {
+            return;
+        }
+        let _lock = env_lock();
+        let _env = EnvGuard::unset(STATIC_ENV_KEY);
+        let keys = provider_keys();
+        let source = tempdir().unwrap();
+        resolve_identity_state(Some(&keys), source.path(), IdentityPurpose::Serve).unwrap();
+        resolve_at_rest_root_state(source.path(), IdentityPurpose::Serve).unwrap();
+        let bundle = source.path().join("backup.bundle");
+        backup_identity(Some(&keys), source.path(), b"pass", Some(bundle.clone())).unwrap();
+
+        // Same identity, different at-rest root: refused, identity untouched.
+        let target = tempdir().unwrap();
+        restore_keys(Some(&keys), target.path(), &bundle, b"pass", false).unwrap();
+        let root_provider = EncryptedFileProvider::new(target.path(), KeySlot::AtRestRoot);
+        root_provider
+            .store_secret(&[9u8; AT_REST_ROOT_LEN])
+            .unwrap();
+        let err = restore_keys(Some(&keys), target.path(), &bundle, b"pass", false).unwrap_err();
+        assert!(format!("{err:#}").contains("--force"), "{err:#}");
+        assert_eq!(
+            root_provider.load_secret().unwrap().unwrap(),
+            [9u8; AT_REST_ROOT_LEN]
+        );
+
+        // A different identity: refused, with its DID named.
+        let other = tempdir().unwrap();
+        let other_identity =
+            resolve_identity_state(Some(&keys), other.path(), IdentityPurpose::Serve).unwrap();
+        let err = restore_keys(Some(&keys), other.path(), &bundle, b"pass", false).unwrap_err();
+        assert!(
+            format!("{err:#}").contains(other_identity.node_did.as_deref().unwrap()),
+            "{err:#}"
+        );
+        assert!(!EncryptedFileProvider::new(other.path(), KeySlot::AtRestRoot).has_secret());
+
+        // --force replaces both.
+        let restored = restore_keys(Some(&keys), other.path(), &bundle, b"pass", true).unwrap();
+        let reloaded =
+            resolve_identity_state(Some(&keys), other.path(), IdentityPurpose::Probe).unwrap();
+        assert_eq!(
+            reloaded.node_did.as_deref(),
+            Some(restored.node_did.as_str())
+        );
+    }
+
+    #[::core::prelude::v1::test]
+    fn restore_refuses_identities_the_provider_does_not_keep() {
+        let _lock = env_lock();
+        let temp = tempdir().unwrap();
+        let bundle = temp.path().join("missing.bundle");
+        {
+            let _env = EnvGuard::set(STATIC_ENV_KEY, &encode_env_secret(&[1u8; 32]));
+            let err = restore_keys(None, temp.path(), &bundle, b"pass", false).unwrap_err();
+            assert!(err.to_string().contains(STATIC_ENV_KEY), "{err:#}");
+        }
+        let _env = EnvGuard::unset(STATIC_ENV_KEY);
+        let static_keys: crate::config::KeysConfig = json::from_value(serde_json::json!({
+            "type": "static",
+            "secret": encode_env_secret(&[2u8; 32]),
+        }))
+        .unwrap();
+        let err =
+            restore_keys(Some(&static_keys), temp.path(), &bundle, b"pass", false).unwrap_err();
+        assert!(err.to_string().contains("keys.type"), "{err:#}");
     }
 
     #[::core::prelude::v1::test]
@@ -1371,7 +1854,7 @@ mod tests {
         };
 
         assert_eq!(state.source, IdentitySourceKind::Provider);
-        assert_eq!(state.backend, Some(default_provider_backend()));
+        assert_eq!(state.backend, Some(provider_backend(temp.path()).unwrap()));
         assert!(state.identity_ready);
         assert!(state.secret.is_some());
         assert!(state.node_did.is_some());
@@ -1385,7 +1868,9 @@ mod tests {
 
         #[cfg(target_os = "macos")]
         {
-            if let Ok(provider) = provider_for(temp.path(), default_provider_backend()) {
+            if let Ok(provider) =
+                provider_for(temp.path(), KeyBackend::MacosKeychain, KeySlot::Identity)
+            {
                 let _ = provider.delete_secret();
             }
         }
@@ -1407,6 +1892,7 @@ mod tests {
         let temp = tempdir().unwrap();
         let random = rand::random::<u64>();
         let provider = MacosKeychainProvider {
+            slot: KeySlot::Identity,
             service: format!("xyz.tinycloud.node.test-{random}"),
             account: keychain_account(temp.path()),
         };

@@ -134,6 +134,20 @@ impl PartialEq for DeniedArm {
 
 impl Eq for DeniedArm {}
 
+/// Whether a request may commit a local write, as decided by the database's
+/// mode and store-master lease (`design §7`). Checked by the SQLite actor
+/// before the store-master counter moves and before COMMIT.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum StoreMasterWriteLease {
+    /// No lease applies (Postgres master, or a gate that does not lease).
+    #[default]
+    Unconstrained,
+    /// Writes are refused: cutover, copy-back, or no valid lease.
+    Denied,
+    /// Writes may commit before this monotonic deadline.
+    ValidUntil(std::time::Instant),
+}
+
 /// Every `tinycloud.sql/*` ability the invocation holds, plus the node's DDL
 /// policy and, when the delegated-caveat rules apply to the request, the cell
 /// that records which caveat arm refused a statement.
@@ -144,6 +158,7 @@ pub struct SqlAuthority {
     delegated_caveats: bool,
     denied: DeniedArm,
     store_master: bool,
+    store_master_write_lease: StoreMasterWriteLease,
 }
 
 impl SqlAuthority {
@@ -158,6 +173,7 @@ impl SqlAuthority {
             delegated_caveats: false,
             denied: DeniedArm::default(),
             store_master: false,
+            store_master_write_lease: StoreMasterWriteLease::Unconstrained,
         }
     }
 
@@ -193,6 +209,26 @@ impl SqlAuthority {
 
     pub fn store_master(&self) -> bool {
         self.store_master
+    }
+
+    /// The write lease a local COMMIT is checked against (`design §7`). Set
+    /// by the service from the database's mode, never by a caller.
+    pub fn with_store_master_write_lease(mut self, lease: StoreMasterWriteLease) -> Self {
+        self.store_master_write_lease = lease;
+        self
+    }
+
+    pub fn store_master_lease_valid(&self, now: std::time::Instant) -> bool {
+        match self.store_master_write_lease {
+            StoreMasterWriteLease::Unconstrained => true,
+            StoreMasterWriteLease::Denied => false,
+            StoreMasterWriteLease::ValidUntil(deadline) => now < deadline,
+        }
+    }
+
+    /// Whether every local write is refused for this request.
+    pub fn writes_fenced(&self) -> bool {
+        matches!(self.store_master_write_lease, StoreMasterWriteLease::Denied)
     }
 
     /// The cell the authorizer records a refusing arm in.

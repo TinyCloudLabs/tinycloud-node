@@ -685,6 +685,7 @@ it MUST NOT reshape the JSON contract.
 | `tinycloud-node node logs` | `service.json` + `control.json` + `control.token` + `GET /v1/logs/tail` |
 | `tinycloud-node node doctor` | `service.json` + `control.json` + `control.token` + `GET /v1/status` + `GET /v1/identity` + `GET /v1/config` + local filesystem checks |
 | `tinycloud-node node key backup` | KeyProvider store + local backup bundle path |
+| `tinycloud-node node key restore` | Local backup bundle + KeyProvider store |
 | `tinycloud-node node key export` | `service.json` + `control.json` + `control.token` + `GET /v1/identity` |
 
 ### Control discovery
@@ -917,7 +918,9 @@ Each check status is `pass`, `warn`, or `fail`.
 
 ### 3.7 `tinycloud node key backup`
 
-Creates a recoverable backup bundle of the node key material.
+Creates a recoverable backup bundle of the node key material: the node
+identity and, when the KeyProvider keeps one, the at-rest root
+(`at_rest.root_source = "provider"`), sealed together under one passphrase.
 
 Contract:
 
@@ -940,7 +943,34 @@ Suggested success JSON:
   "contractVersion": "1.0.0",
   "backupPath": "/Users/me/Library/Application Support/TinyCloud Node/backups/node-key-2026-07-02.bundle",
   "keyBackend": "macos-keychain",
-  "nodeDid": "did:key:z6Mk..."
+  "nodeDid": "did:key:z6Mk...",
+  "atRestRoot": true
+}
+```
+
+### 3.7.1 `tinycloud node key restore <bundle>`
+
+Restores a `node key backup` bundle into the local KeyProvider store: the node
+identity and, when the bundle carries one, the at-rest root. Run it with the
+node stopped, then restart the service.
+
+- The passphrase comes from `--passphrase-file <path>` or a prompt.
+- It reads and writes the KeyProvider store in-process, like `backup`.
+- A store that already holds a different identity or at-rest root is left
+  unchanged, and the command fails naming it, unless `--force` is given. A
+  slot that already holds the bundle's secret is left as it is.
+- It requires `keys.type = "provider"` (or `"auto"`) and no
+  `TINYCLOUD_KEYS_SECRET`.
+
+Suggested success JSON:
+
+```json
+{
+  "contractVersion": "1.0.0",
+  "keyBackend": "macos-keychain",
+  "nodeDid": "did:key:z6Mk...",
+  "atRestRoot": true,
+  "nextStep": "tinycloud-node node service restart"
 }
 ```
 
@@ -1363,7 +1393,8 @@ The node DID is stable for a given KeyProvider-backed identity.
 - `node key backup` produces a versioned, passphrase-wrapped sealed bundle. It
   is the in-process trust boundary and the recovery artifact, not the public
   export.
-- `node key restore` is deferred until post-v0.
+- `node key restore` puts a backup bundle's identity and at-rest root back
+  into the KeyProvider store (§3.7.1).
 
 ## 7. Non-goals
 

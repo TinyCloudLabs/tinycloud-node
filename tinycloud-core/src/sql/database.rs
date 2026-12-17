@@ -108,6 +108,10 @@ pub struct DatabaseHandle {
     /// The actor serves a store-master working copy (TC-1491 P4.2a).
     store_master: bool,
     tx: mpsc::Sender<(Option<Arc<RequestContext>>, DbMessage)>,
+    /// Committed WAL bytes the actor folded into the main file after
+    /// refusing a write for the WAL bound ([`rotate_after_refusal`]), not yet
+    /// taken by the service.
+    refusal_rotated_bytes: Arc<AtomicU64>,
 }
 
 impl DatabaseHandle {
@@ -293,6 +297,13 @@ impl DatabaseHandle {
         self.store_master
     }
 
+    /// Store-master only: the committed WAL bytes the actor folded into the
+    /// main file after refusing writes for the WAL bound, since the last
+    /// call. `None` when no such rotation happened.
+    pub(crate) fn take_refusal_rotation(&self) -> Option<u64> {
+        Some(self.refusal_rotated_bytes.swap(0, Ordering::AcqRel)).filter(|bytes| *bytes > 0)
+    }
+
     /// Store-master only: the in-file counter and the working copy's sizes,
     /// read by the actor itself so they are one consistent view.
     pub(crate) async fn local_state(&self) -> Result<LocalState, SqlError> {
@@ -389,6 +400,8 @@ fn spawn_actor_inner(
     let (tx, mut rx) = mpsc::channel::<(Option<Arc<RequestContext>>, DbMessage)>(32);
     let id = NEXT_ACTOR_ID.fetch_add(1, Ordering::Relaxed);
     let initial_context = request_telemetry::current();
+    let refusal_rotated_bytes = Arc::new(AtomicU64::new(0));
+    let actor_refusal_rotated_bytes = refusal_rotated_bytes.clone();
 
     tokio::task::spawn_blocking(move || {
         let rt = tokio::runtime::Handle::current();
@@ -505,9 +518,11 @@ fn spawn_actor_inner(
                     if store_master
                         && matches!(result, Err(SqlError::DiskHeadroom))
                         && conn.is_autocommit()
-                        && rotate_after_refusal(&conn, &file_path)
                     {
-                        policy.budget.forget(&key);
+                        if let Some(folded) = rotate_after_refusal(&conn, &file_path) {
+                            actor_refusal_rotated_bytes.fetch_add(folded, Ordering::AcqRel);
+                            policy.budget.forget(&key);
+                        }
                     }
                     inject_open_transaction(&conn, &space_id, &db_name);
 
@@ -668,6 +683,7 @@ fn spawn_actor_inner(
         id,
         store_master,
         tx,
+        refusal_rotated_bytes,
     }
 }
 
@@ -739,10 +755,14 @@ fn count_store_master_write(file: &Path) -> Result<(), SqlError> {
 /// over-budget database has none to run it) and is never refused. If a
 /// reader holds the checkpoint the rotation reports busy; the counter has
 /// moved ahead (a gap, allowed) and the next refused write tries again.
-fn rotate_after_refusal(conn: &rusqlite::Connection, file: &Path) -> bool {
-    local_copy::committed_wal_bytes(file)
-        .is_ok_and(|committed| committed >= local_copy::WAL_REFUSE_BYTES)
-        && handle_rotate(conn, file).is_ok()
+///
+/// Returns the committed WAL bytes folded into the main file, `None` when
+/// no rotation happened.
+fn rotate_after_refusal(conn: &rusqlite::Connection, file: &Path) -> Option<u64> {
+    let committed = local_copy::committed_wal_bytes(file)
+        .ok()
+        .filter(|committed| *committed >= local_copy::WAL_REFUSE_BYTES)?;
+    handle_rotate(conn, file).ok().map(|_| committed)
 }
 
 /// The nearest existing ancestor of `path`: where `statvfs` can be asked how
@@ -940,9 +960,14 @@ fn handle_message_without_growth_ctx(
     if result.is_err() && conn.is_autocommit() {
         return result;
     }
-    // Store-master: count the write before it commits (TC-1491 P4.2a).
+    // Check the write lease (a cutover or copy-back fences every write) and,
+    // on store-master, count the write before it commits (TC-1491 P4.2a/c).
+    let writing = WriteProbe::of(conn).writing();
     let result = match result {
-        Ok(ok) if authority.store_master() && WriteProbe::of(conn).writing() => {
+        Ok(_) if writing && !authority.store_master_lease_valid(std::time::Instant::now()) => {
+            Err(SqlError::Unavailable)
+        }
+        Ok(ok) if writing && authority.store_master() => {
             count_store_master_write(ctx.file).map(|()| ok)
         }
         other => other,
@@ -1006,6 +1031,13 @@ fn handle_message_without_growth_ctx(
     match grew? {
         false => {
             seam(&ctx.policy.seams.after_commit);
+            if writing
+                && authority.store_master()
+                && !authority.store_master_lease_valid(std::time::Instant::now())
+            {
+                ctx.policy.budget.release(ctx.key);
+                return Err(SqlError::OutcomeUnknown);
+            }
             // The WAL bytes are on disk; the checkpoint growth is what stays.
             if let Some(pending) = held {
                 ctx.policy.budget.hold(ctx.key, pending);
@@ -1446,8 +1478,14 @@ fn run_transaction(
     // the uncommitted page count to tell a size limit from a full disk.
     // A request that took no write transaction (reads only, in a batch or an
     // `execute`) wrote nothing: there is nothing to check, reserve or hold.
+    let writing = WriteProbe::of(conn).writing();
     let result = result.and_then(|ok| {
-        if WriteProbe::of(conn).writing() {
+        if writing {
+            // The write lease first: a cutover or copy-back fences every
+            // write, and an expired store-master lease refuses it.
+            if !authority.store_master_lease_valid(std::time::Instant::now()) {
+                return Err(SqlError::Unavailable);
+            }
             // Store-master: bump and fsync the counter before the commit
             // (bump-before-write), so a crash leaves a gap, never a reused
             // revision (TC-1491 P4.2a).
@@ -1497,6 +1535,12 @@ fn run_transaction(
         return Err(commit_error(&error));
     }
     seam(&ctx.policy.seams.after_commit);
+    if writing
+        && authority.store_master()
+        && !authority.store_master_lease_valid(std::time::Instant::now())
+    {
+        return Err(SqlError::OutcomeUnknown);
+    }
     Ok((result, held))
 }
 

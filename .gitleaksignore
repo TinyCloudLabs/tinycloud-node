@@ -415,15 +415,15 @@ a4d828babce8cf84c427f5e6ab97929ad6528963:vendor/libsqlite3-sys/sqlite3/sqlite3ex
 b4b29cb129e8428bda87f6896eb90d7242c46f0f:vendor/sqlx-postgres/src/options/mod.rs:private-key:299
 
 # tinycloud-core/tests/fixtures/key-wrap-v3.json: public hybrid key-wrap (v3) test vectors; every value derives from fixed test seeds, not a credential
-79c1e2209ee6c2d4f1ad864cd607914c615b3257:tinycloud-core/tests/fixtures/key-wrap-v3.json:generic-api-key:23
-79c1e2209ee6c2d4f1ad864cd607914c615b3257:tinycloud-core/tests/fixtures/key-wrap-v3.json:generic-api-key:24
-79c1e2209ee6c2d4f1ad864cd607914c615b3257:tinycloud-core/tests/fixtures/key-wrap-v3.json:generic-api-key:26
-79c1e2209ee6c2d4f1ad864cd607914c615b3257:tinycloud-core/tests/fixtures/key-wrap-v3.json:generic-api-key:54
-79c1e2209ee6c2d4f1ad864cd607914c615b3257:tinycloud-core/tests/fixtures/key-wrap-v3.json:generic-api-key:55
-79c1e2209ee6c2d4f1ad864cd607914c615b3257:tinycloud-core/tests/fixtures/key-wrap-v3.json:generic-api-key:57
-79c1e2209ee6c2d4f1ad864cd607914c615b3257:tinycloud-core/tests/fixtures/key-wrap-v3.json:generic-api-key:61
-79c1e2209ee6c2d4f1ad864cd607914c615b3257:tinycloud-core/tests/fixtures/key-wrap-v3.json:generic-api-key:87
-79c1e2209ee6c2d4f1ad864cd607914c615b3257:tinycloud-core/tests/fixtures/key-wrap-v3.json:generic-api-key:88
-79c1e2209ee6c2d4f1ad864cd607914c615b3257:tinycloud-core/tests/fixtures/key-wrap-v3.json:generic-api-key:90
-79c1e2209ee6c2d4f1ad864cd607914c615b3257:tinycloud-core/tests/fixtures/key-wrap-v3.json:generic-api-key:94
-79c1e2209ee6c2d4f1ad864cd607914c615b3257:tinycloud-core/tests/fixtures/key-wrap-v3.json:generic-api-key:98
+2a8f67afe88c952a367600ce8aed032badf5dcd0:tinycloud-core/tests/fixtures/key-wrap-v3.json:generic-api-key:23
+2a8f67afe88c952a367600ce8aed032badf5dcd0:tinycloud-core/tests/fixtures/key-wrap-v3.json:generic-api-key:24
+2a8f67afe88c952a367600ce8aed032badf5dcd0:tinycloud-core/tests/fixtures/key-wrap-v3.json:generic-api-key:26
+2a8f67afe88c952a367600ce8aed032badf5dcd0:tinycloud-core/tests/fixtures/key-wrap-v3.json:generic-api-key:54
+2a8f67afe88c952a367600ce8aed032badf5dcd0:tinycloud-core/tests/fixtures/key-wrap-v3.json:generic-api-key:55
+2a8f67afe88c952a367600ce8aed032badf5dcd0:tinycloud-core/tests/fixtures/key-wrap-v3.json:generic-api-key:57
+2a8f67afe88c952a367600ce8aed032badf5dcd0:tinycloud-core/tests/fixtures/key-wrap-v3.json:generic-api-key:61
+2a8f67afe88c952a367600ce8aed032badf5dcd0:tinycloud-core/tests/fixtures/key-wrap-v3.json:generic-api-key:87
+2a8f67afe88c952a367600ce8aed032badf5dcd0:tinycloud-core/tests/fixtures/key-wrap-v3.json:generic-api-key:88
+2a8f67afe88c952a367600ce8aed032badf5dcd0:tinycloud-core/tests/fixtures/key-wrap-v3.json:generic-api-key:90
+2a8f67afe88c952a367600ce8aed032badf5dcd0:tinycloud-core/tests/fixtures/key-wrap-v3.json:generic-api-key:94
+2a8f67afe88c952a367600ce8aed032badf5dcd0:tinycloud-core/tests/fixtures/key-wrap-v3.json:generic-api-key:98

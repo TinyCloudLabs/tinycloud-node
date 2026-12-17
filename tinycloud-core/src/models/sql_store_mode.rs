@@ -30,6 +30,8 @@ pub struct Model {
     pub mode_changed_at: String,
     /// The `database_artifact.revision` a cutover froze (P4.4; audit).
     pub cutover_revision: Option<i64>,
+    /// Audit evidence recorded when marking the owner lost without waiting out the lease (P4.2c).
+    pub owner_lost_evidence: Option<String>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

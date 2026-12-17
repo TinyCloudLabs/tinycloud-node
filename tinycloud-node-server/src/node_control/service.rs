@@ -12,7 +12,7 @@ use std::{
 
 use crate::{
     config::Config,
-    node_control::key_provider::{self, BackupResult},
+    node_control::key_provider::{self, BackupResult, RestoreResult},
 };
 
 use super::paths::{
@@ -99,6 +99,17 @@ pub struct ServiceStatus {
     /// process state.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tunnel_last_error: Option<String>,
+    // OpenKey delegation state for `link` and `tunnel`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub link_delegation_cid: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub link_owner_did: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub link_delegation_expires_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub link_delegation_status: Option<crate::link::auth::DelegationStatus>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub link_node_code: Option<String>,
 }
 
 /// v1-link — the observed state of the LAN TLS terminator surfaced through
@@ -177,11 +188,67 @@ fn installed_or_current_paths() -> Result<ProfilePaths> {
         .unwrap_or_else(current_profile_paths))
 }
 
-fn effective_config(paths: &ProfilePaths) -> Result<Config> {
-    let figment = runtime::serve_config_figment(&paths.config_path)?;
+fn effective_config(config_path: &Path) -> Result<Config> {
+    let figment = runtime::serve_config_figment(config_path)?;
     let mut config = figment.extract::<Config>()?;
     config.storage.resolve();
     Ok(config)
+}
+
+fn resolve_explicit_config_path(config_override: Option<&Path>) -> Option<PathBuf> {
+    if let Some(path) = config_override {
+        return Some(path.to_path_buf());
+    }
+    std::env::var_os("TINYCLOUD_CONFIG_FILE")
+        .filter(|val| !val.is_empty())
+        .map(PathBuf::from)
+}
+
+fn resolve_config_for_cli(config_override: Option<&Path>) -> Result<(Config, bool)> {
+    if let Some(path) = resolve_explicit_config_path(config_override) {
+        if !path.exists() {
+            bail!("config file does not exist at {}", path.display());
+        }
+        return Ok((effective_config(&path)?, true));
+    }
+    let paths = installed_or_current_paths()?;
+    Ok((effective_config(&paths.config_path)?, false))
+}
+
+fn pid_is_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) {
+            if let Some(rparen) = stat.rfind(')') {
+                if let Some(state) = stat[rparen + 1..].trim_start().chars().next() {
+                    if state == 'Z' || state == 'X' {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+    #[cfg(unix)]
+    {
+        let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
+        rc == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+        true
+    }
+}
+
+fn runtime_control_process_is_alive(data_root: &Path) -> bool {
+    let control_path = data_root.join("runtime").join("control.json");
+    let Ok(control) = read_control_manifest(&control_path) else {
+        return false;
+    };
+    control.pid.is_some_and(pid_is_alive)
 }
 
 fn identity_source_warnings(paths: &ProfilePaths, control_config: Option<&Value>) -> Vec<String> {
@@ -196,7 +263,7 @@ fn identity_source_warnings(paths: &ProfilePaths, control_config: Option<&Value>
             Some("static")
         ),
         None => {
-            let file_static = effective_config(paths)
+            let file_static = effective_config(&paths.config_path)
                 .ok()
                 .map(|config| matches!(config.keys.source, crate::config::Keys::Static(_)))
                 .unwrap_or(false);
@@ -239,12 +306,28 @@ pub fn default_service_status() -> ServiceStatus {
         tunnel_connected: None,
         tunnel_remote_url: None,
         tunnel_last_error: None,
+        link_delegation_cid: None,
+        link_owner_did: None,
+        link_delegation_expires_at: None,
+        link_delegation_status: None,
+        link_node_code: None,
     }
 }
 
-pub fn install() -> Result<()> {
+/// Encryption at rest in the configuration `service install` writes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum EncryptionAtRest {
+    /// On for personal profiles (macOS user, Linux user), with the at-rest
+    /// root in the key provider; off for the Linux system profile.
+    #[default]
+    ProfileDefault,
+    /// `--no-encryption-at-rest`: off.
+    Off,
+}
+
+pub fn install(encryption_at_rest: EncryptionAtRest) -> Result<()> {
     let paths = current_profile_paths();
-    install_for_paths(&paths)
+    install_for_paths(&paths, encryption_at_rest)
 }
 
 pub fn uninstall() -> Result<()> {
@@ -302,9 +385,23 @@ pub fn node_logs_body(lines: Option<u32>) -> Result<String> {
     session.get_text(&url)
 }
 
+/// `node key restore`: the bundle's identity and at-rest root into this
+/// node's key provider.
+pub fn node_key_restore(bundle: &Path, passphrase: &[u8], force: bool) -> Result<RestoreResult> {
+    let paths = installed_or_current_paths()?;
+    let config = effective_config(&paths.config_path)?;
+    key_provider::restore_keys(
+        Some(&config.keys),
+        &config.storage.datadir,
+        bundle,
+        passphrase,
+        force,
+    )
+}
+
 pub fn node_key_backup(passphrase: &[u8], output: Option<PathBuf>) -> Result<BackupResult> {
     let paths = installed_or_current_paths()?;
-    let config = effective_config(&paths)?;
+    let config = effective_config(&paths.config_path)?;
     key_provider::backup_identity(
         Some(&config.keys),
         &config.storage.datadir,
@@ -313,61 +410,120 @@ pub fn node_key_backup(passphrase: &[u8], output: Option<PathBuf>) -> Result<Bac
     )
 }
 
-/// Enable link for this installed node — claim the name, request a cert, and
-/// persist state. Signs canonical service payloads with the node's Ed25519
-/// identity (same trust boundary as `node_key_backup`).
+/// Enable link for this installed or `--config`-targeted node — claim the
+/// name, request a cert, and persist state. Signs canonical service payloads
+/// with the node's Ed25519 identity (in-process, as in `node_key_backup`).
 pub fn node_link_enable(
     args: crate::link::commands::EnableArgs,
+    config_path: Option<&Path>,
 ) -> Result<crate::link::commands::LinkStatusReport> {
-    let paths = installed_or_current_paths()?;
-    let config = effective_config(&paths)?;
+    let (config, _) = resolve_config_for_cli(config_path)?;
     crate::link::commands::enable(&config.storage.datadir, Some(&config.keys), args)
 }
 
-pub fn node_link_disable() -> Result<crate::link::commands::LinkStatusReport> {
-    let paths = installed_or_current_paths()?;
-    let config = effective_config(&paths)?;
+pub fn node_link_disable(
+    config_path: Option<&Path>,
+) -> Result<crate::link::commands::LinkStatusReport> {
+    let (config, _) = resolve_config_for_cli(config_path)?;
     crate::link::commands::disable(&config.storage.datadir, Some(&config.keys))
 }
 
-pub fn node_link_status() -> Result<crate::link::commands::LinkStatusReport> {
-    let paths = installed_or_current_paths()?;
-    let config = effective_config(&paths)?;
-    crate::link::commands::status(&config.storage.datadir)
+pub fn node_link_status(
+    config_path: Option<&Path>,
+) -> Result<crate::link::commands::LinkStatusReport> {
+    let (config, is_explicit) = resolve_config_for_cli(config_path)?;
+    let mut report =
+        crate::link::commands::status_with_keys(&config.storage.datadir, Some(&config.keys))?;
+    if report.enabled {
+        let alive = if is_explicit {
+            runtime_control_process_is_alive(&config.storage.datadir)
+        } else {
+            installed_service_process_is_alive()?
+        };
+        if alive {
+            let link_paths = crate::link::state::LinkPaths::from_data_root(&config.storage.datadir);
+            if let Ok(Some(listener_state)) = crate::link::state::read_listener_state(&link_paths) {
+                if listener_state.bound {
+                    report.link_listener = crate::link::commands::LinkListenerState::Running;
+                }
+            }
+        }
+    }
+    Ok(report)
 }
 
-pub fn node_link_renew() -> Result<crate::link::commands::LinkStatusReport> {
-    let paths = installed_or_current_paths()?;
-    let config = effective_config(&paths)?;
+pub fn node_link_renew(
+    config_path: Option<&Path>,
+) -> Result<crate::link::commands::LinkStatusReport> {
+    let (config, _) = resolve_config_for_cli(config_path)?;
     crate::link::commands::renew(&config.storage.datadir, Some(&config.keys))
 }
 
-/// Enable the tunnel for this installed node. Requires an existing `link
-/// enable`d name claim — see `tunnel::commands::enable`.
-pub fn node_tunnel_enable(
-    args: crate::tunnel::commands::TunnelEnableArgs,
-) -> Result<crate::tunnel::commands::TunnelStatusReport> {
-    let paths = installed_or_current_paths()?;
-    let config = effective_config(&paths)?;
-    crate::tunnel::commands::enable(&config.storage.datadir, args)
+pub fn node_link_start_url(
+    args: crate::link::commands::StartUrlArgs,
+    config_path: Option<&Path>,
+) -> Result<crate::link::commands::StartUrlReport> {
+    let (config, _) = resolve_config_for_cli(config_path)?;
+    crate::link::commands::start_url(&config.storage.datadir, Some(&config.keys), args)
 }
 
-pub fn node_tunnel_disable() -> Result<crate::tunnel::commands::TunnelStatusReport> {
-    let paths = installed_or_current_paths()?;
-    let config = effective_config(&paths)?;
+pub fn node_link_wait_auth(
+    args: crate::link::commands::WaitAuthArgs,
+    config_path: Option<&Path>,
+) -> Result<crate::link::commands::LinkAuthReport> {
+    let (config, _) = resolve_config_for_cli(config_path)?;
+    crate::link::commands::wait_auth(&config.storage.datadir, Some(&config.keys), args)
+}
+
+pub fn node_link_auth(
+    args: crate::link::commands::AuthArgs,
+    config_path: Option<&Path>,
+) -> Result<crate::link::commands::LinkAuthReport> {
+    let (config, _) = resolve_config_for_cli(config_path)?;
+    crate::link::commands::auth(&config.storage.datadir, Some(&config.keys), args)
+}
+
+pub fn node_link_revoke(
+    args: crate::link::commands::RevokeArgs,
+    config_path: Option<&Path>,
+) -> Result<crate::link::commands::RevokeReport> {
+    let (config, _) = resolve_config_for_cli(config_path)?;
+    crate::link::commands::revoke(&config.storage.datadir, Some(&config.keys), args)
+}
+
+/// Enable the tunnel for this installed or `--config`-targeted node. Requires
+/// an existing `link enable`d name claim — see `tunnel::commands::enable`.
+pub fn node_tunnel_enable(
+    args: crate::tunnel::commands::TunnelEnableArgs,
+    config_path: Option<&Path>,
+) -> Result<crate::tunnel::commands::TunnelStatusReport> {
+    let (config, _) = resolve_config_for_cli(config_path)?;
+    crate::tunnel::commands::enable(&config.storage.datadir, Some(&config.keys), args)
+}
+
+pub fn node_tunnel_disable(
+    config_path: Option<&Path>,
+) -> Result<crate::tunnel::commands::TunnelStatusReport> {
+    let (config, _) = resolve_config_for_cli(config_path)?;
     crate::tunnel::commands::disable(&config.storage.datadir)
 }
 
-pub fn node_tunnel_status() -> Result<crate::tunnel::commands::TunnelStatusReport> {
-    let paths = installed_or_current_paths()?;
-    let config = effective_config(&paths)?;
+pub fn node_tunnel_status(
+    config_path: Option<&Path>,
+) -> Result<crate::tunnel::commands::TunnelStatusReport> {
+    let (config, is_explicit) = resolve_config_for_cli(config_path)?;
     let mut report = crate::tunnel::commands::status(&config.storage.datadir)?;
     // Mirror the `tunnelConnected` pid-gate in `service_status_for_installed`
     // (see docs/specs/node-control-plane-v1.md §3.10): this standalone
     // invocation reads the same on-disk marker a possibly-dead `serve`
     // process last wrote, so an unclean exit must not be reported as
     // connected just because the marker predates the crash.
-    if report.connected && !installed_service_process_is_alive()? {
+    let alive = if is_explicit {
+        runtime_control_process_is_alive(&config.storage.datadir)
+    } else {
+        installed_service_process_is_alive()?
+    };
+    if report.connected && !alive {
         report.connected = false;
     }
     Ok(report)
@@ -517,11 +673,11 @@ pub fn node_doctor() -> Result<DoctorReport> {
     })
 }
 
-pub fn install_for_paths(paths: &ProfilePaths) -> Result<()> {
+pub fn install_for_paths(paths: &ProfilePaths, encryption_at_rest: EncryptionAtRest) -> Result<()> {
     ensure_systemd_system_group(paths.profile)?;
     ensure_parent_dir(&paths.service_manifest_path)?;
     ensure_parent_dir(&paths.service_unit_path)?;
-    write_bootstrap_config_if_absent(paths)?;
+    write_bootstrap_config_if_absent(paths, encryption_at_rest)?;
     if !matches!(paths.profile.log_mode(), LogMode::Journald) {
         ensure_dir(&paths.logs_root)?;
     }
@@ -717,6 +873,18 @@ pub fn service_status_for_installed(installed: DiscoveredService) -> ServiceStat
         (None, Some(_)) => Some(false),
     };
 
+    let link_paths = crate::link::state::LinkPaths::from_data_root(&paths.data_root);
+    let auth_from_disk = crate::link::state::read_auth_state(&link_paths)
+        .ok()
+        .flatten();
+    let link_delegation_status = Some(crate::link::auth::delegation_status(
+        auth_from_disk.as_ref(),
+    ));
+    let link_node_code = auth_from_disk
+        .as_ref()
+        .map(|a| crate::link::auth::node_code(&a.node_did))
+        .or_else(|| node_did.as_deref().map(crate::link::auth::node_code));
+
     ServiceStatus {
         contract_version,
         profile: manifest.profile,
@@ -751,6 +919,11 @@ pub fn service_status_for_installed(installed: DiscoveredService) -> ServiceStat
         tunnel_last_error: link_from_disk
             .as_ref()
             .and_then(|s| s.tunnel_last_error.clone()),
+        link_delegation_cid: auth_from_disk.as_ref().map(|a| a.delegation_cid.clone()),
+        link_owner_did: auth_from_disk.as_ref().map(|a| a.root_did.clone()),
+        link_delegation_expires_at: auth_from_disk.as_ref().map(|a| a.expires_at.clone()),
+        link_delegation_status,
+        link_node_code,
     }
 }
 
@@ -1327,7 +1500,23 @@ fn read_control_manifest(path: &Path) -> Result<ControlManifest> {
     serde_json::from_str(&rendered).with_context(|| format!("failed to parse {}", path.display()))
 }
 
-fn write_bootstrap_config_if_absent(paths: &ProfilePaths) -> Result<()> {
+/// The `[global.at_rest]` table of a new configuration: personal profiles
+/// encrypt at rest with the root in the key provider unless turned off.
+fn bootstrap_at_rest(profile: Profile, encryption_at_rest: EncryptionAtRest) -> &'static str {
+    match (profile, encryption_at_rest) {
+        (Profile::MacosUser | Profile::LinuxUser, EncryptionAtRest::ProfileDefault) => {
+            "\n[global.at_rest]\nmode = \"encrypt\"\nroot_source = \"provider\"\n"
+        }
+        (_, EncryptionAtRest::Off) | (Profile::LinuxSystem, _) => {
+            "\n[global.at_rest]\nmode = \"off\"\n"
+        }
+    }
+}
+
+fn write_bootstrap_config_if_absent(
+    paths: &ProfilePaths,
+    encryption_at_rest: EncryptionAtRest,
+) -> Result<()> {
     if paths.config_path.exists() {
         return Ok(());
     }
@@ -1337,8 +1526,9 @@ fn write_bootstrap_config_if_absent(paths: &ProfilePaths) -> Result<()> {
     let address = serde_json::to_string(&public_api.address)?;
     let datadir = serde_json::to_string(&paths.data_root.display().to_string())?;
     let rendered = format!(
-        "# Generated by `tinycloud-node node service install`.\n[global]\naddress = {address}\nport = {port}\nlog_level = \"normal\"\n\n[global.storage]\ndatadir = {datadir}\n\n[global.keys]\ntype = \"provider\"\n",
+        "# Generated by `tinycloud-node node service install`.\n[global]\naddress = {address}\nport = {port}\nlog_level = \"normal\"\n\n[global.storage]\ndatadir = {datadir}\n\n[global.keys]\ntype = \"provider\"\n{at_rest}",
         port = public_api.port,
+        at_rest = bootstrap_at_rest(paths.profile, encryption_at_rest),
     );
 
     fs::write(&paths.config_path, rendered)
@@ -1794,7 +1984,10 @@ mod tests {
     #[cfg(target_os = "macos")]
     impl KeychainCleanup {
         fn for_paths(paths: &ProfilePaths) -> Self {
-            Self(key_provider::MacosKeychainProvider::new(&paths.data_root))
+            Self(key_provider::MacosKeychainProvider::new(
+                &paths.data_root,
+                key_provider::KeySlot::Identity,
+            ))
         }
     }
 
@@ -1978,7 +2171,7 @@ esac
         let _path = prepend_path(&bin);
 
         let paths = ProfilePaths::resolve(Profile::MacosUser);
-        install_for_paths(&paths).unwrap();
+        install_for_paths(&paths, EncryptionAtRest::ProfileDefault).unwrap();
 
         assert!(paths.config_path.exists());
         let rendered = fs::read_to_string(&paths.config_path).unwrap();
@@ -2121,7 +2314,7 @@ esac
         let profile = Profile::LinuxUser;
         let paths = profile.paths();
 
-        write_bootstrap_config_if_absent(&paths).unwrap();
+        write_bootstrap_config_if_absent(&paths, EncryptionAtRest::ProfileDefault).unwrap();
         #[cfg(target_os = "macos")]
         let _keychain_cleanup = KeychainCleanup::for_paths(&paths);
         if !create_provider_identity(&paths) {
@@ -2165,7 +2358,7 @@ esac
         let profile = Profile::LinuxUser;
         let paths = profile.paths();
 
-        write_bootstrap_config_if_absent(&paths).unwrap();
+        write_bootstrap_config_if_absent(&paths, EncryptionAtRest::ProfileDefault).unwrap();
         #[cfg(target_os = "macos")]
         let _keychain_cleanup = KeychainCleanup::for_paths(&paths);
         if !create_provider_identity(&paths) {
@@ -2326,7 +2519,7 @@ esac
         let _rocket_profile = EnvGuard::unset("ROCKET_PROFILE");
 
         let paths = ProfilePaths::resolve(Profile::MacosUser);
-        write_bootstrap_config_if_absent(&paths).unwrap();
+        write_bootstrap_config_if_absent(&paths, EncryptionAtRest::ProfileDefault).unwrap();
 
         // The bootstrap config must be bootable from Rocket's perspective: it has to
         // survive the same figment + rocket::Config::try_from path used by
@@ -2339,6 +2532,81 @@ esac
             .extract::<crate::config::Config>()
             .unwrap();
         assert_eq!(config.keys.source, crate::config::Keys::Provider);
+    }
+
+    /// Brief 3A (3): personal profiles bootstrap with encryption at rest on
+    /// and the root in the key provider; `--no-encryption-at-rest` and the
+    /// Linux system profile bootstrap with it off.
+    #[::core::prelude::v1::test]
+    fn bootstrap_config_sets_encryption_at_rest_by_profile() {
+        use crate::config::{AtRestMode, AtRestRootSource};
+        let _lock = env_lock();
+        let temp = tempdir().unwrap();
+        let _config_root = EnvGuard::set("TINYCLOUD_NODE_CONFIG_ROOT", temp.path());
+        let _keys_env = clear_keys_env();
+        let _mode = EnvGuard::unset("TINYCLOUD_AT_REST__MODE");
+        let _source = EnvGuard::unset("TINYCLOUD_AT_REST__ROOT_SOURCE");
+        let _rocket_config = EnvGuard::unset("ROCKET_CONFIG");
+        let _rocket_profile = EnvGuard::unset("ROCKET_PROFILE");
+
+        let cases = [
+            (
+                Profile::MacosUser,
+                EncryptionAtRest::ProfileDefault,
+                AtRestMode::Encrypt,
+                AtRestRootSource::Provider,
+            ),
+            (
+                Profile::LinuxUser,
+                EncryptionAtRest::ProfileDefault,
+                AtRestMode::Encrypt,
+                AtRestRootSource::Provider,
+            ),
+            (
+                Profile::MacosUser,
+                EncryptionAtRest::Off,
+                AtRestMode::Off,
+                AtRestRootSource::Escrow,
+            ),
+            (
+                Profile::LinuxUser,
+                EncryptionAtRest::Off,
+                AtRestMode::Off,
+                AtRestRootSource::Escrow,
+            ),
+            (
+                Profile::LinuxSystem,
+                EncryptionAtRest::ProfileDefault,
+                AtRestMode::Off,
+                AtRestRootSource::Escrow,
+            ),
+            (
+                Profile::LinuxSystem,
+                EncryptionAtRest::Off,
+                AtRestMode::Off,
+                AtRestRootSource::Escrow,
+            ),
+        ];
+        for (i, (profile, choice, mode, source)) in cases.into_iter().enumerate() {
+            let mut paths = ProfilePaths::resolve(profile);
+            paths.config_path = temp.path().join(format!("case-{i}.toml"));
+            paths.data_root = temp.path().join(format!("data-{i}"));
+            write_bootstrap_config_if_absent(&paths, choice).unwrap();
+            let config = runtime::serve_config_figment(&paths.config_path)
+                .unwrap()
+                .extract::<crate::config::Config>()
+                .unwrap();
+            assert_eq!(config.at_rest.mode, mode, "{profile:?} {choice:?}");
+            assert_eq!(config.at_rest.root_source, source, "{profile:?} {choice:?}");
+            assert!(crate::at_rest::enabled(&config.at_rest) == (mode != AtRestMode::Off));
+        }
+
+        // An existing configuration is never rewritten.
+        let mut paths = ProfilePaths::resolve(Profile::LinuxUser);
+        paths.config_path = temp.path().join("case-3.toml");
+        write_bootstrap_config_if_absent(&paths, EncryptionAtRest::ProfileDefault).unwrap();
+        let rendered = fs::read_to_string(&paths.config_path).unwrap();
+        assert!(rendered.contains("mode = \"off\""), "{rendered}");
     }
 
     #[::core::prelude::v1::test]
@@ -2623,6 +2891,20 @@ printf '%s\n' "31536000"
             },
         )
         .unwrap();
+        crate::link::state::write_auth_state(
+            &link_paths,
+            &crate::link::state::LinkAuthState {
+                version: crate::link::state::AUTH_STATE_VERSION,
+                service_url: "https://api.tinycloud.link".to_string(),
+                delegation_cid: "bagaaieratestcidservice".to_string(),
+                root_did: "did:pkh:eip155:1:0x1111111111111111111111111111111111111111".to_string(),
+                node_did: "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK".to_string(),
+                issued_at: "2026-12-01T00:00:00Z".to_string(),
+                expires_at: "2099-01-01T00:00:00Z".to_string(),
+                tos_version: "2026-12-01".to_string(),
+            },
+        )
+        .unwrap();
 
         let manifest = ServiceManifest {
             contract_version: CONTROL_CONTRACT_VERSION.into(),
@@ -2649,6 +2931,23 @@ printf '%s\n' "31536000"
         // ...but the LAN listener really is up, so `linkListener` must say so.
         assert_eq!(status.link_listener, Some(LinkListenerState::Running));
         assert_eq!(status.link_listener_error, None);
+        assert_eq!(
+            status.link_delegation_cid.as_deref(),
+            Some("bagaaieratestcidservice")
+        );
+        assert_eq!(
+            status.link_owner_did.as_deref(),
+            Some("did:pkh:eip155:1:0x1111111111111111111111111111111111111111")
+        );
+        assert_eq!(
+            status.link_delegation_expires_at.as_deref(),
+            Some("2099-01-01T00:00:00Z")
+        );
+        assert_eq!(
+            status.link_delegation_status,
+            Some(crate::link::auth::DelegationStatus::Active)
+        );
+        assert_eq!(status.link_node_code.as_deref(), Some("pbnn-EGta-2doK"));
     }
 
     #[::core::prelude::v1::test]
@@ -2763,6 +3062,11 @@ printf '%s\n' "31536000"
             tunnel_connected: Some(true),
             tunnel_remote_url: Some("https://mynode.tinycloud.link".into()),
             tunnel_last_error: None,
+            link_delegation_cid: Some("bagaaiera_cid".into()),
+            link_owner_did: Some("did:pkh:eip155:1:0x1111".into()),
+            link_delegation_expires_at: Some("2027-03-01T00:00:00Z".into()),
+            link_delegation_status: Some(crate::link::auth::DelegationStatus::Active),
+            link_node_code: Some("1234-5678-90ab".into()),
         };
 
         let value = serde_json::to_value(status).unwrap();
@@ -2788,6 +3092,11 @@ printf '%s\n' "31536000"
         assert_eq!(value["tunnelEnabled"], true);
         assert_eq!(value["tunnelConnected"], true);
         assert_eq!(value["tunnelRemoteUrl"], "https://mynode.tinycloud.link");
+        assert_eq!(value["linkDelegationCid"], "bagaaiera_cid");
+        assert_eq!(value["linkOwnerDid"], "did:pkh:eip155:1:0x1111");
+        assert_eq!(value["linkDelegationExpiresAt"], "2027-03-01T00:00:00Z");
+        assert_eq!(value["linkDelegationStatus"], "active");
+        assert_eq!(value["linkNodeCode"], "1234-5678-90ab");
     }
 
     #[::core::prelude::v1::test]
@@ -2816,5 +3125,123 @@ disabled services = {
     fn systemd_enabled_at_login_parser_accepts_enabled_states() {
         assert!(systemd_enabled_at_login_from_stdout("enabled\n"));
         assert!(!systemd_enabled_at_login_from_stdout("disabled\n"));
+    }
+
+    #[::core::prelude::v1::test]
+    fn node_link_and_tunnel_status_support_explicit_config_and_runtime_pid() {
+        let _lock = env_lock();
+        let temp = tempdir().unwrap();
+        let config_path = temp.path().join("tinycloud.toml");
+        let data_dir = temp.path().join("data");
+        fs::create_dir_all(data_dir.join("runtime")).unwrap();
+        let _storage_legacy = EnvGuard::unset("TINYCLOUD_STORAGE_DATADIR");
+        let _storage_canonical = EnvGuard::unset("TINYCLOUD_STORAGE__DATADIR");
+        let _keys_env = clear_keys_env();
+        let _cfg_env = EnvGuard::unset("TINYCLOUD_CONFIG_FILE");
+
+        fs::write(
+            &config_path,
+            format!(
+                "[global]\nport = 18099\n\n[global.storage]\ndatadir = \"{}\"\n",
+                data_dir.display()
+            ),
+        )
+        .unwrap();
+
+        let link_paths = crate::link::state::LinkPaths::from_data_root(&data_dir);
+        let mut link_state = crate::link::state::LinkState::new(
+            "tc-abcd23456789".to_string(),
+            "https://api.tinycloud.link".to_string(),
+            Some("127.0.0.1:8443".to_string()),
+        );
+        link_state.tunnel_enabled = true;
+        crate::link::state::write_state(&link_paths, &link_state).unwrap();
+        crate::link::state::write_listener_state(
+            &link_paths,
+            &crate::link::state::ListenerState {
+                bound: true,
+                bind_addr: Some("127.0.0.1:8443".to_string()),
+                error: None,
+            },
+        )
+        .unwrap();
+        crate::link::state::write_tunnel_runtime_state(
+            &link_paths,
+            &crate::link::state::TunnelRuntimeState {
+                connected: true,
+                last_error: None,
+            },
+        )
+        .unwrap();
+        crate::link::state::write_auth_state(
+            &link_paths,
+            &crate::link::state::LinkAuthState {
+                version: crate::link::state::AUTH_STATE_VERSION,
+                service_url: "https://api.tinycloud.link".to_string(),
+                delegation_cid: "bagaaieratestcidlink".to_string(),
+                root_did: "did:pkh:eip155:1:0x2222222222222222222222222222222222222222".to_string(),
+                node_did: "did:key:z6MkvDqGT54cXesYGvABpF1UapVNwjCqRcafi4Px6Thv5T3Z".to_string(),
+                issued_at: "2026-12-01T00:00:00Z".to_string(),
+                expires_at: "2099-01-01T00:00:00Z".to_string(),
+                tos_version: "2026-12-01".to_string(),
+            },
+        )
+        .unwrap();
+
+        // Without runtime/control.json, connected must report false and listener Stopped.
+        let link_stopped = node_link_status(Some(&config_path)).unwrap();
+        assert_eq!(
+            link_stopped.link_listener,
+            crate::link::commands::LinkListenerState::Stopped
+        );
+        let tunnel_stopped = node_tunnel_status(Some(&config_path)).unwrap();
+        assert!(!tunnel_stopped.connected);
+
+        // With runtime/control.json pointing at a live PID (our own test process), both report active.
+        let control = ControlManifest {
+            contract_version: CONTROL_CONTRACT_VERSION.to_string(),
+            host: "127.0.0.1".to_string(),
+            port: 19999,
+            pid: Some(std::process::id()),
+            token_path: data_dir
+                .join("runtime")
+                .join("control.token")
+                .display()
+                .to_string(),
+        };
+        fs::write(
+            data_dir.join("runtime").join("control.json"),
+            serde_json::to_string(&control).unwrap(),
+        )
+        .unwrap();
+
+        let link_running = node_link_status(Some(&config_path)).unwrap();
+        assert_eq!(
+            link_running.link_listener,
+            crate::link::commands::LinkListenerState::Running
+        );
+        assert_eq!(
+            link_running.delegation_cid.as_deref(),
+            Some("bagaaieratestcidlink")
+        );
+        assert_eq!(
+            link_running.owner_did.as_deref(),
+            Some("did:pkh:eip155:1:0x2222222222222222222222222222222222222222")
+        );
+        assert_eq!(
+            link_running.delegation_expires_at.as_deref(),
+            Some("2099-01-01T00:00:00Z")
+        );
+        assert_eq!(
+            link_running.delegation_status,
+            crate::link::auth::DelegationStatus::Active
+        );
+        assert_eq!(link_running.node_code.as_deref(), Some("i4Px-6Thv-5T3Z"));
+        let tunnel_running = node_tunnel_status(Some(&config_path)).unwrap();
+        assert!(tunnel_running.connected);
+        assert_eq!(
+            tunnel_running.remote_url.as_deref(),
+            Some("https://tc-abcd23456789.tinycloud.link")
+        );
     }
 }

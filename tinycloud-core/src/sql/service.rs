@@ -25,7 +25,7 @@ use crate::failure_diagnostic::{
 use crate::{request_cancel, request_telemetry};
 
 use super::{
-    authority::{DdlPolicy, SqlAuthority},
+    authority::{DdlPolicy, SqlAuthority, StoreMasterWriteLease},
     caveats::SqlCaveats,
     database::{spawn_actor_with_policy, DatabaseHandle, GrowthPolicy},
     durability::{DurabilityPolicy, ReservationGuard, ReservationRefused},
@@ -291,6 +291,16 @@ struct HydrationFlight {
 
 type HydrationRegistry = Arc<std::sync::Mutex<HashMap<(String, String), HydrationFlight>>>;
 
+/// In-flight store-master hydrations, each with a receiver that turns `true`
+/// once it has finished (see `store_master::StoreHydrationGuard`).
+type StoreHydrationRegistry =
+    Arc<std::sync::Mutex<HashMap<(String, String), tokio::sync::watch::Receiver<bool>>>>;
+
+/// Test-only pause point: `(reached, resume)`.
+#[cfg(test)]
+type RecoveryPause =
+    Arc<std::sync::Mutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>>;
+
 /// Hydrations one [`SqlService::handle`] call may run before it gives up.
 const MAX_HYDRATIONS: usize = 2;
 
@@ -433,6 +443,14 @@ pub struct SqlService {
     /// default) means none is: every database is served exactly as before.
     /// Not wired into the node runtime in P4.2a.
     store_gate: Option<Arc<dyn crate::sql::store::local::StoreMasterGate>>,
+    /// Active store-master frontier hydrations (`TC-1491 P4.3`), enforcing
+    /// single-flight coordination per `(space, db)` and returning
+    /// `SqlError::Busy(SqlBusyStage::Hydration)` to concurrent requests.
+    /// Each entry's receiver turns `true` when that hydration has finished,
+    /// so a space purge or a restore inventory can wait for it.
+    store_hydrations: StoreHydrationRegistry,
+    store_hydration_config: crate::sql::store::hydrate::HydrationConfig,
+    store_hydration_metrics: Arc<dyn crate::sql::store::shadow::metrics::StoreHydrationMetrics>,
     /// What the local working copies of store-master databases are known to
     /// be: checkpoint hash by file identity, WAL marks, last publish.
     local: Arc<crate::sql::store::local::LocalFiles>,
@@ -441,6 +459,16 @@ pub struct SqlService {
     /// keyed by `(space, db_name)`. Refused until an explicit integrity check
     /// (`verify_suspect_working_copy`) closes, reopens, and verifies them.
     suspect_working_copies: Arc<DashMap<(String, String), String>>,
+    /// Test-only pause point in store recovery, just before it takes the
+    /// lease: `(reached, resume)`.
+    #[cfg(test)]
+    recovery_before_lease: RecoveryPause,
+    sql_sizes: Option<crate::sql_sizes::SqlSizes>,
+    purge_fence: Option<(
+        Arc<crate::space_purge_fence::SpacePurgeFence>,
+        crate::db_pool::RecoveringConnection,
+    )>,
+    store_backlog_bounds: Option<(Duration, u64)>,
 }
 
 impl SqlService {
@@ -467,8 +495,16 @@ impl SqlService {
             checkpoint_backoff_bounds: (CHECKPOINT_BACKOFF, CHECKPOINT_BACKOFF_MAX),
             shadow: Arc::new(crate::sql::store::NoopSink),
             store_gate: None,
+            store_hydrations: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            store_hydration_config: crate::sql::store::hydrate::HydrationConfig::default(),
+            store_hydration_metrics: Arc::new(crate::sql::store::shadow::metrics::NoopMetrics),
             local: Arc::new(crate::sql::store::local::LocalFiles::default()),
             suspect_working_copies: Arc::new(DashMap::new()),
+            #[cfg(test)]
+            recovery_before_lease: Arc::new(std::sync::Mutex::new(None)),
+            sql_sizes: None,
+            purge_fence: None,
+            store_backlog_bounds: None,
         }
     }
 
@@ -532,6 +568,37 @@ impl SqlService {
 
     pub fn with_wait_bounds(mut self, bounds: SqlWaitBounds) -> Self {
         self.bounds = bounds;
+        self
+    }
+
+    /// Record committed store-master sizes into `SqlSizes` (`design §8b`).
+    pub fn with_sql_sizes(mut self, sizes: crate::sql_sizes::SqlSizes) -> Self {
+        self.sql_sizes = Some(sizes);
+        self
+    }
+
+    /// Enforce `SpacePurgeFence` on store-master reads and writes (`design §8b`).
+    pub fn with_space_purge_fence(
+        mut self,
+        fence: Arc<crate::space_purge_fence::SpacePurgeFence>,
+        control: crate::db_pool::RecoveringConnection,
+    ) -> Self {
+        self.purge_fence = Some((fence, control));
+        self
+    }
+
+    /// Configure the per-database un-uploaded backlog bounds (`design §5.4`).
+    pub fn with_store_backlog_bounds(mut self, max_age: Duration, max_bytes: u64) -> Self {
+        self.store_backlog_bounds = Some((max_age, max_bytes));
+        self
+    }
+
+    /// Enable the default per-database backlog bounds (120 s / 16 MiB).
+    pub fn with_default_store_backlog_bounds(mut self) -> Self {
+        self.store_backlog_bounds = Some((
+            crate::sql::store::local::DEFAULT_MAX_BACKLOG_AGE,
+            crate::sql::store::local::DEFAULT_MAX_BACKLOG_BYTES,
+        ));
         self
     }
     /// Wire the shadow uploader's save hook (TC-1491). The default is
@@ -705,6 +772,7 @@ impl SqlService {
         growth: GrowthPolicy,
     ) -> Result<SqlExecutionResult, SqlError> {
         crate::request_telemetry::observe_space(space);
+        self.ensure_not_store_hydrating(space, db_name)?;
         let guard = self.acquire_operation(space, db_name).await?;
         let (space, db_name) = (space.clone(), db_name.to_string());
         self.run_locked(guard, move |service| async move {
@@ -716,6 +784,8 @@ impl SqlService {
     }
 
     /// The body of an execute, run on the operation task under the lock.
+    /// Boxed so callers such as `run_locked` and `tokio::spawn` do not inline
+    /// the full SQL execution state machine onto worker stacks in debug builds.
     async fn execute_locked(
         &self,
         space: &SpaceId,
@@ -725,11 +795,69 @@ impl SqlService {
         authority: SqlAuthority,
         growth: GrowthPolicy,
     ) -> Result<SqlExecutionResult, SqlError> {
+        Box::pin(self.execute_locked_inner(space, db_name, request, caveats, authority, growth))
+            .await
+    }
+
+    /// Whether the configured store-master gate enforces write leases; a
+    /// lease-enforcing gate never grants a write without a deadline.
+    fn store_gate_enforces_leases(&self) -> bool {
+        self.store_gate
+            .as_ref()
+            .is_some_and(|gate| gate.enforces_leases())
+    }
+
+    async fn execute_locked_inner(
+        &self,
+        space: &SpaceId,
+        db_name: &str,
+        request: SqlRequest,
+        caveats: Option<SqlCaveats>,
+        authority: SqlAuthority,
+        growth: GrowthPolicy,
+    ) -> Result<SqlExecutionResult, SqlError> {
+        self.ensure_not_store_hydrating(space, db_name)?;
         let key = (space.to_string(), db_name.to_string());
-        if self.is_store_master(space, db_name).await? {
-            return self
-                .execute_store_master(space, db_name, request, caveats, authority, growth)
-                .await;
+        let mut authority = authority;
+        let store_master_lease = match self.mode_access(space, db_name).await? {
+            crate::sql::store::local::ModeAccess::PgMaster => None,
+            crate::sql::store::local::ModeAccess::CuttingOver => {
+                if request.may_mutate(caveats.as_ref()) {
+                    return Err(SqlError::Unavailable);
+                }
+                authority = authority.with_store_master_write_lease(StoreMasterWriteLease::Denied);
+                None
+            }
+            crate::sql::store::local::ModeAccess::CopyingBack => {
+                if request.may_mutate(caveats.as_ref()) {
+                    return Err(SqlError::Unavailable);
+                }
+                Some(StoreMasterWriteLease::Denied)
+            }
+            crate::sql::store::local::ModeAccess::Fenced => return Err(SqlError::Unavailable),
+            crate::sql::store::local::ModeAccess::StoreMaster {
+                lease_valid_for_write,
+                lease_deadline,
+                ..
+            } => Some(match (lease_valid_for_write, lease_deadline) {
+                (true, Some(deadline)) => StoreMasterWriteLease::ValidUntil(deadline),
+                (true, None) if !self.store_gate_enforces_leases() => {
+                    StoreMasterWriteLease::Unconstrained
+                }
+                _ => StoreMasterWriteLease::Denied,
+            }),
+        };
+        if let Some(write_lease) = store_master_lease {
+            return Box::pin(self.execute_store_master(
+                space,
+                db_name,
+                request,
+                caveats,
+                authority,
+                growth,
+                write_lease,
+            ))
+            .await;
         }
         // TC-2961: before hydration, so a backed-off database is not reloaded.
         if request.is_write(caveats.as_ref()) {
@@ -820,7 +948,11 @@ impl SqlService {
     }
 
     async fn operation_lock(&self, space: &SpaceId, db_name: &str) -> Arc<OperationLock> {
-        let key = (space.to_string(), db_name.to_string());
+        self.operation_lock_by_key((space.to_string(), db_name.to_string()))
+            .await
+    }
+
+    pub(super) async fn operation_lock_by_key(&self, key: (String, String)) -> Arc<OperationLock> {
         let mut registry = self.operation_locks.lock().await;
         registry.retain(|_, lock| lock.strong_count() > 0);
         if let Some(lock) = registry.get(&key).and_then(Weak::upgrade) {
@@ -946,6 +1078,7 @@ impl SqlService {
         command: serde_json::Value,
     ) -> Result<SqlExecutionResult, SqlError> {
         crate::request_telemetry::observe_space(space);
+        self.ensure_not_store_hydrating(space, super::publication::DATABASE)?;
         let guard = self
             .acquire_operation(space, super::publication::DATABASE)
             .await?;
@@ -962,14 +1095,25 @@ impl SqlService {
         command: serde_json::Value,
     ) -> Result<SqlExecutionResult, SqlError> {
         let db_name = super::publication::DATABASE;
+        self.ensure_not_store_hydrating(space, db_name)?;
         let key = (space.to_string(), db_name.to_string());
         // A publication write is saved to the Postgres artifact below, which a
         // store-master database never touches (its working copy is the only
         // copy): refuse it there rather than write a second, divergent one.
-        if command["operation"] != "capabilities" && self.is_store_master(space, db_name).await? {
-            return Err(SqlError::InvalidStatement(
-                "publication commands are not available on a store-master database".into(),
-            ));
+        if command["operation"] != "capabilities" {
+            match self.mode_access(space, db_name).await? {
+                crate::sql::store::local::ModeAccess::PgMaster => {}
+                crate::sql::store::local::ModeAccess::Fenced => {
+                    return Err(SqlError::Unavailable);
+                }
+                crate::sql::store::local::ModeAccess::CuttingOver
+                | crate::sql::store::local::ModeAccess::CopyingBack
+                | crate::sql::store::local::ModeAccess::StoreMaster { .. } => {
+                    return Err(SqlError::InvalidStatement(
+                        "publication commands are not available on a store-master database".into(),
+                    ));
+                }
+            }
         }
         let handle = self.handle(space, db_name).await?;
         if command["operation"] != "capabilities" && self.checkpoint_over_save_limit(&key) {
@@ -1000,12 +1144,22 @@ impl SqlService {
         db_name: &str,
     ) -> Result<SqlExportFile, SqlError> {
         crate::request_telemetry::observe_space(space);
+        self.ensure_not_store_hydrating(space, db_name)?;
         let export_slot = self.acquire_export_slot(space)?;
         let _operation_guard = self.acquire_operation(space, db_name).await?;
+        self.ensure_not_store_hydrating(space, db_name)?;
         let key = (space.to_string(), db_name.to_string());
         let max_read = self.artifact_repository.max_read_bytes();
 
-        if self.is_store_master(space, db_name).await? {
+        let export_local = match self.mode_access(space, db_name).await? {
+            crate::sql::store::local::ModeAccess::Fenced => return Err(SqlError::Unavailable),
+            crate::sql::store::local::ModeAccess::StoreMaster { .. }
+            | crate::sql::store::local::ModeAccess::CopyingBack => true,
+            crate::sql::store::local::ModeAccess::PgMaster
+            | crate::sql::store::local::ModeAccess::CuttingOver => false,
+        };
+        if export_local {
+            self.check_store_master_purge_fence(space).await?;
             let handle = self.local_handle(space, db_name).await?;
             let estimated = self.estimate_snapshot_bytes(space, db_name, &key);
             if max_read != 0 && estimated > max_read {
@@ -1154,8 +1308,14 @@ impl SqlService {
     /// database warm.
     async fn handle(&self, space: &SpaceId, db_name: &str) -> Result<DatabaseHandle, SqlError> {
         let key = (space.to_string(), db_name.to_string());
-        if self.is_store_master(space, db_name).await? {
-            return self.local_handle(space, db_name).await;
+        match self.mode_access(space, db_name).await? {
+            crate::sql::store::local::ModeAccess::Fenced => return Err(SqlError::Unavailable),
+            crate::sql::store::local::ModeAccess::StoreMaster { .. }
+            | crate::sql::store::local::ModeAccess::CopyingBack => {
+                return self.local_handle(space, db_name).await;
+            }
+            crate::sql::store::local::ModeAccess::PgMaster
+            | crate::sql::store::local::ModeAccess::CuttingOver => {}
         }
         let started = Instant::now();
         // A hydration that ends `Ready` has published its actor, but an actor
@@ -1360,7 +1520,12 @@ impl SqlService {
             .databases
             .get(&key)
             .is_some_and(|h| h.is_store_master())
-            || self.is_store_master(space, db_name).await?
+            || matches!(
+                self.mode_access(space, db_name).await?,
+                crate::sql::store::local::ModeAccess::StoreMaster { .. }
+                    | crate::sql::store::local::ModeAccess::CopyingBack
+                    | crate::sql::store::local::ModeAccess::Fenced
+            )
         {
             return Err(SqlError::Unavailable);
         }
@@ -1429,7 +1594,10 @@ impl SqlService {
                 space: &key.0,
                 db_id: &key.1,
             };
-            if gate.is_store_master(&db_ref).await.unwrap_or(true) {
+            if !matches!(
+                gate.mode_access(&db_ref).await,
+                Ok(crate::sql::store::local::ModeAccess::PgMaster)
+            ) {
                 return Err(SqlError::Unavailable);
             }
         }
@@ -1700,6 +1868,7 @@ impl SqlService {
                         error,
                         DatabaseArtifactError::StaleLineage
                             | DatabaseArtifactError::ReplacementBusy
+                            | DatabaseArtifactError::Frozen
                     );
                     let error = request_artifact_error(space, db_name)(error);
                     if !lineage_conflict {
@@ -1835,7 +2004,10 @@ impl SqlService {
             Ok(Err(error)) => {
                 // A stale actor's lineage conflict is recovered by the
                 // re-hydration the caller forces; it is not a save that failed.
-                let lineage_conflict = matches!(error, DatabaseArtifactError::StaleLineage);
+                let lineage_conflict = matches!(
+                    error,
+                    DatabaseArtifactError::StaleLineage | DatabaseArtifactError::Frozen
+                );
                 let error = request_artifact_error(space, db_name)(error);
                 if !lineage_conflict {
                     self.back_off_checkpoint(&key, &error);
@@ -1918,6 +2090,8 @@ fn unavailable_kind(err: &DatabaseArtifactError) -> Option<&'static str> {
     match err {
         DatabaseArtifactError::Db(error) if is_transient_error(error) => Some(failure_kind(error)),
         DatabaseArtifactError::ArtifactChanged => Some("artifact_changed"),
+        // No class of its own: the diagnostic classes are a fixed set.
+        DatabaseArtifactError::AtRestUnavailable => Some("other"),
         _ => None,
     }
 }
@@ -1965,7 +2139,9 @@ fn artifact_error_to_sql(err: DatabaseArtifactError) -> SqlError {
         DatabaseArtifactError::StorageLimit => SqlError::DatabaseSizeLimit,
         DatabaseArtifactError::ReplacementBusy => SqlError::ReplacementBusy,
         DatabaseArtifactError::SpaceDeleted => SqlError::SpaceDeleted,
-        DatabaseArtifactError::LifecycleUnavailable => SqlError::Unavailable,
+        DatabaseArtifactError::LifecycleUnavailable | DatabaseArtifactError::Frozen => {
+            SqlError::Unavailable
+        }
         DatabaseArtifactError::Db(ref error) if is_transient_error(error) => {
             tracing::warn!(
                 service = "sql",
@@ -2002,6 +2178,10 @@ fn artifact_error_to_sql(err: DatabaseArtifactError) -> SqlError {
             );
             SqlError::DatabaseTooLargeToLoad
         }
+        // At-rest keys locked or the encrypt gate closed (TC-887): nothing
+        // was written, so a later request may succeed. Integrity, unsupported
+        // format and strict-mode refusals stay `Internal` below.
+        DatabaseArtifactError::AtRestUnavailable => SqlError::Unavailable,
         err => SqlError::Internal(err.to_string()),
     }
 }
@@ -2043,6 +2223,7 @@ impl From<SqlBusyStage> for request_cancel::Stage {
             SqlBusyStage::LockWait => request_cancel::Stage::LockWait,
             SqlBusyStage::Hydration => request_cancel::Stage::Hydration,
             SqlBusyStage::ArtifactTransfer => request_cancel::Stage::ArtifactTransfer,
+            SqlBusyStage::StoreBacklog => request_cancel::Stage::StoreBacklog,
         }
     }
 }
@@ -2161,6 +2342,14 @@ fn log_busy(stage: SqlBusyStage, bound: Duration, waited: Duration) {
             "SQL busy: hydration"
         ),
         SqlBusyStage::ArtifactTransfer => tracing::warn!(
+            service = "sql",
+            error_class = "sql_busy",
+            stage = stage_name,
+            bound_ms,
+            waited_ms,
+            "SQL busy: artifact transfer"
+        ),
+        SqlBusyStage::StoreBacklog => tracing::warn!(
             service = "sql",
             error_class = "sql_busy",
             stage = stage_name,
@@ -4612,6 +4801,154 @@ mod tests {
             }
             other => panic!("expected query response, got {other:?}"),
         }
+    }
+
+    /// TC-887: in `encrypt` mode the durable copy of a SQL database (its
+    /// checkpoint and its WAL delta) holds no SQLite bytes and no row data,
+    /// and a cold cache hydrates the same rows from it. Without usable keys
+    /// a read or a write answers `Unavailable` (503) and stores nothing.
+    #[tokio::test]
+    async fn sealed_sql_database_hydrates_a_cold_cache() {
+        use crate::at_rest::{AtRestMode, DataKeyProvider, FixedKeyProvider, TestAtRestSource};
+        use crate::models::database_artifact;
+        use sea_orm::EntityTrait;
+
+        let db = Database::connect(ConnectOptions::new("sqlite::memory:".to_string()))
+            .await
+            .unwrap();
+        Migrator::up(&db, None).await.unwrap();
+        let keys: Arc<dyn DataKeyProvider> = Arc::new(FixedKeyProvider::new([9; 32]));
+        let source = TestAtRestSource::new(AtRestMode::Encrypt, true, Some(keys));
+        let repo = Arc::new(
+            SeaOrmDatabaseArtifactRepository::new(db.clone()).with_at_rest(source.clone()),
+        );
+        let space = test_space_id("sql-sealed");
+        let marker = "tc887-sealed-row-marker";
+        let query = || SqlRequest::Query {
+            sql: "SELECT name FROM items ORDER BY id".to_string(),
+            params: Vec::new(),
+            max_rows: None,
+            max_bytes: None,
+        };
+
+        let cache_one = TempDir::new().unwrap();
+        let service = SqlService::new(
+            cache_one.path().to_string_lossy().to_string(),
+            0,
+            repo.clone(),
+        );
+        for (sql, ability) in [
+            (
+                "CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT NOT NULL)".to_string(),
+                "tinycloud.sql/schema",
+            ),
+            (
+                format!("INSERT INTO items (name) VALUES ('{marker}')"),
+                "tinycloud.sql/admin",
+            ),
+        ] {
+            service
+                .execute(
+                    &space,
+                    "main",
+                    SqlRequest::Execute {
+                        schema: None,
+                        sql,
+                        params: Vec::new(),
+                    },
+                    None,
+                    ability.to_string(),
+                )
+                .await
+                .unwrap();
+        }
+        drop(service);
+
+        let row = database_artifact::Entity::find()
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.storage_mode, "checkpoint+wal");
+        assert_eq!(
+            (row.payload_encoding, row.delta_encoding),
+            (Some(1), Some(1))
+        );
+        for stored in [&row.payload, row.delta_payload.as_ref().unwrap()] {
+            assert!(!stored.starts_with(SQLITE_MAGIC));
+            assert!(!stored
+                .windows(marker.len())
+                .any(|window| window == marker.as_bytes()));
+        }
+
+        let cache_two = TempDir::new().unwrap();
+        let recreated = SqlService::new(
+            cache_two.path().to_string_lossy().to_string(),
+            0,
+            repo.clone(),
+        );
+        let result = recreated
+            .execute(
+                &space,
+                "main",
+                query(),
+                None,
+                "tinycloud.sql/read".to_string(),
+            )
+            .await
+            .unwrap();
+        match result.response {
+            SqlResponse::Query(rows) => {
+                assert_eq!(rows.rows, vec![vec![SqlValue::Text(marker.to_string())]]);
+            }
+            other => panic!("expected query response, got {other:?}"),
+        }
+        drop(recreated);
+
+        // Locked keys: the sealed database is not served.
+        source.set_provider(Some(Arc::new(FixedKeyProvider::new([9; 32]).locked())));
+        let cache_three = TempDir::new().unwrap();
+        let locked = SqlService::new(
+            cache_three.path().to_string_lossy().to_string(),
+            0,
+            repo.clone(),
+        );
+        let read = locked
+            .execute(
+                &space,
+                "main",
+                query(),
+                None,
+                "tinycloud.sql/read".to_string(),
+            )
+            .await;
+        assert!(matches!(read, Err(SqlError::Unavailable)), "{read:?}");
+        // The gate closed: a new database's first write is refused, not
+        // stored as plaintext.
+        source.set(AtRestMode::Encrypt, false);
+        let write = locked
+            .execute(
+                &space,
+                "fresh",
+                SqlRequest::Execute {
+                    schema: None,
+                    sql: "CREATE TABLE t (id INTEGER)".to_string(),
+                    params: Vec::new(),
+                },
+                None,
+                "tinycloud.sql/schema".to_string(),
+            )
+            .await;
+        assert!(matches!(write, Err(SqlError::Unavailable)), "{write:?}");
+        assert_eq!(
+            database_artifact::Entity::find()
+                .all(&db)
+                .await
+                .unwrap()
+                .len(),
+            1,
+            "nothing stored for the refused write"
+        );
     }
 
     #[test]
@@ -8372,6 +8709,9 @@ mod tests {
                 updated_at: String::new(),
                 storage_mode: storage_mode.into(),
                 backend: "test".into(),
+                payload_encoding: None,
+                delta_encoding: None,
+                manifest: None,
             }
         }
     }
@@ -8988,6 +9328,7 @@ mod tests {
 
 mod space_purge;
 mod store_master;
+pub use store_master::{RecoveryReport, StoreRecoveryContext};
 
 #[cfg(test)]
 mod rolled_back_wal_tail;

@@ -562,27 +562,33 @@ authorization or missing/unknown authority fails before any compose,
 CVM or whitelist mutation.
 
 `authority=billing` is current (TC-1162/TC-1164): billing is the quota
-authority for both of Sam's spaces, and the reviewed limits are floors,
-applications `5368709120` and secrets `1073741824` (internal D1
-`quota_overrides`). Billing mode is read-only after the last restart and
+authority for both of Sam's spaces, verifying the reviewed account-wide
+budget floor (`account_floor_bytes=5368709120`, 5 GiB) and minimum
+per-space write headroom (`headroom_bytes=268435456`, 256 MiB) in
+`ops/quota-overrides.json` (`overrides` keeps `applications=5368709120`
+and `secrets=1073741824` as the canonical targets and `node-override`
+fallback limits). Billing mode is read-only after the last restart and
 required health: both exact spaces must exist once with positive usage in
 authenticated `/admin/usage`, which lists every space on the node
 unpaginated (~107 bytes a space); the script reads up to 16 MiB of it and
 fails closed above that, while other quota bodies stay capped at 64 KiB.
-It never PUTs/DELETEs a node override. Each
-active absolute per-space `storage_limit_bytes` must cover its floor, and
-node GET must show `override_bytes=null`. Missing, inactive or insufficient
-comps fail `billing authority does not cover both reviewed quota floors`; a
-non-null override fails `stale legacy override`. A cold node cache is not a
-failure: billing is authoritative and the node fetches on the next write
+It never PUTs/DELETEs a node override. Billing grants one shared
+account-wide budget and computes each space's `storage_limit_bytes` as
+`account_limit_bytes - other_spaces_usage`; for each target space, the
+script requires `active=true`, `account_limit_bytes >= account_floor_bytes`,
+`storage_limit_bytes >= usage_bytes + headroom_bytes`, and node GET
+`override_bytes=null`. Missing, inactive or insufficient comps fail
+`billing authority does not cover reviewed account pool and space headroom (failed: …)`;
+a non-null override fails `stale legacy override`. A cold node cache is not
+a failure: billing is authoritative and the node fetches on the next write
 (≤60 s TTL). Do not compare incremental account `comp_bytes` with absolute
-space limits.
+account or space limits.
 
 Ordering rule: the flip to `billing` is merged only after both spaces are
 billing comps with their node overrides cleared, and before any further
 `deploy_phala` dispatch. Merged before that migration, the next dispatch
 restarts the node (wiping its in-memory overrides) and billing-mode
-reconcile then fails without restoring them (no comp covers the floors).
+reconcile then fails without restoring them (no comp covers the reviewed account pool and space headroom).
 Left unmerged after the migration, the next dispatch refuses in
 node-override mode with `authority mismatch: flip to billing`.
 Reverting to `authority=node-override` requires a
@@ -652,6 +658,14 @@ its branch policy before any workflow that names it runs.
      must be an ancestor of the dispatched commit. Every production revision is
      on `main`, so a normal release passes it. Do not set
      `allow_non_descendant` for a release.
+   - After a history rewrite of `main`, the running image's OCI revision label
+     names a commit id that is no longer on `main`. Record that id and its
+     `main` twin as one `<old> <new>` line in `ops/rewritten-revisions.txt`
+     in a reviewed PR. The guard (`scripts/ci/resolve-running-revision.sh`,
+     tested by `scripts/ci/test-resolve-running-revision.sh`) then compares
+     against the twin, and only when it is on `main` with the identical tree.
+     Find the twin with
+     `git log main --format='%H %T' | grep "$(git rev-parse <old>^{tree})"`.
 
 3. **Verify.** The workflow itself polls `node.tinycloud.xyz/version` and the
    Policy/v3 routes. Then check by hand:
@@ -688,9 +702,11 @@ its branch policy before any workflow that names it runs.
      buffers to `4 32k`, TC-4249 to `4 256k`). A ~93 KB and a ~200 KB
      `Authorization` header must get the node's own `401 Unauthorized` page,
      not an nginx `400 Request Header Or Cookie Too Large` or a reset
-     connection. curl 7.81 stalled sending a 200 KB header line over TLS, and
-     one `-H` argument is capped at 128 KiB (HTTP/2: 64 KiB), so write the
-     request raw over HTTP/1.1:
+     connection. curl 7.81 over TLS stops sending after 128 KiB (131,072 B) of
+     one request header, so a header line of 131,000 B or more hangs (exit 28)
+     against any server, nginx or not (TC-4263; plain HTTP is fine). One `-H`
+     argument is also capped at 128 KiB (HTTP/2: 64 KiB). Use Node `fetch`
+     or write the request raw over HTTP/1.1:
 
      ```sh
      for n in 93000 200000; do
@@ -1145,6 +1161,67 @@ for these digest commands. `allow_non_descendant` is not normally needed;
 all recorded revisions must remain in main history. Binary rollback across
 a database schema migration still needs a separate DB-safety decision.
 
+
+## macOS signing and notarization
+
+On a `vX.Y.Z` tag, `release.yml` signs the `aarch64-apple-darwin` and
+`x86_64-apple-darwin` binaries with Developer ID, the hardened runtime and a
+secure timestamp, and notarizes them, before the GitHub Release and the
+Homebrew formula are written. Pull request runs build no release artifacts and
+never see these secrets.
+
+`build-local-artifacts` builds every target, including macOS, with no
+`environment:`; `dist build` itself does not sign. For each macOS artifact the
+`sign-macos-artifacts` job, on `macos-15` in the `macos-release` environment,
+then replaces it with a signed one before `build-global-artifacts` runs.
+`macos-release` holds the same secret names as tinychat's `desktop-release`
+environment:
+
+| Secret | Used for |
+| --- | --- |
+| `APPLE_CERTIFICATE` | base64 of the Developer ID Application certificate and key (`.p12`) |
+| `APPLE_CERTIFICATE_PASSWORD` | the `.p12` export password |
+| `APPLE_SIGNING_IDENTITY` | `Developer ID Application: <name> (<APPLE_TEAM_ID>)` |
+| `APPLE_TEAM_ID` | the 10-character Team ID the signature must carry |
+| `APPLE_API_KEY` | App Store Connect API key ID, for `notarytool` |
+| `APPLE_API_ISSUER` | App Store Connect issuer ID (UUID), for `notarytool` |
+| `APPLE_API_PRIVATE_KEY` | contents of the App Store Connect `AuthKey_<id>.p8` (`-----BEGIN PRIVATE KEY-----`) |
+
+`scripts/ci/macos-signing.sh` does the work and never prints a secret value.
+Each step gets only the secrets it uses, and none is written to `$GITHUB_ENV`.
+
+1. `check`: with all seven secrets set it checks their shapes and the job goes
+   on to sign. With none set, the release keeps the binaries as `dist build`
+   wrote them. A partial or malformed set fails the job with the names
+   involved.
+2. `sign`: imports the certificate into a temporary keychain, signs every
+   Mach-O binary in each `*-apple-darwin.tar.xz` with
+   `codesign --force --options runtime --timestamp`, verifies it, re-packs the
+   archive, and rewrites the archive's `.sha256` file and its `sha256` in the
+   artifact's `dist-manifest.json`. `build-global-artifacts` reads those
+   checksums for `sha256.sum`, the installers and the Homebrew formula, so
+   they match the signed archives. The keychain is deleted when the step ends.
+3. `notarize`: checks each binary in the signed archives with
+   `codesign --verify --strict` and `codesign -dvvv` (Developer ID authority,
+   `TeamIdentifier`, hardened runtime, `Timestamp=`), submits them with
+   `xcrun notarytool submit --wait`, and requires the status `Accepted` and no
+   issues in `xcrun notarytool log`. Notarization does not change the binaries.
+   Gatekeeper reads the ticket of a standalone binary online; `stapler` applies
+   to app bundles, disk images and installer packages.
+4. The job uploads the signed artifact under the same name, and
+   `build-global-artifacts` and `host` run only after every macOS artifact has
+   been signed.
+
+`scripts/ci/test-macos-signing.sh` (run by `rust.yml`) covers all three
+subcommands, with stand-ins for `codesign`, `security`, `xcrun` and `ditto`.
+
+The data-protection keychain items described in `docs/at-rest-escrow.md` need
+the `keychain-access-groups` entitlement, which macOS accepts only when a
+Developer ID provisioning profile for the node's App ID authorizes it, and
+macOS reads that profile from an app bundle
+(`Contents/embedded.provisionprofile`). The binaries in the release archives
+are standalone, so they are signed without that entitlement and keep node keys
+in `<datadir>/keys/`.
 
 ## Why the version bump is manual
 

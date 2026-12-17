@@ -30,6 +30,12 @@ impl DiskBudget {
         self.capacity
     }
 
+    /// Ensure the scratch budget directory exists (`0700` on unix where newly
+    /// created) before opening a tempdir under a reservation.
+    pub fn ensure_dir(&self) -> std::io::Result<()> {
+        crate::sql::durability::create_dir_all_durable(&self.dir)
+    }
+
     /// Bytes currently held by live reservations.
     pub fn reserved(&self) -> u64 {
         *self.reserved.lock().unwrap_or_else(PoisonError::into_inner)

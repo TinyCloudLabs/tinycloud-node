@@ -243,11 +243,8 @@ mod tests {
         let erasure_pos = migrations
             .iter()
             .position(|m| m.name() == "m20261206_000000_kv_erasure_counts")
-            .expect("kv_erasure_counts registered");
-        assert!(
-            erasure_pos < migrations.len() - 2,
-            "erasure migration must precede the two forward-only tail migrations"
-        );
+            .expect("m20261206 registered");
+        assert!(erasure_pos < migrations.len() - 2);
         assert_eq!(
             migrations[migrations.len() - 2].name(),
             "m20261113_020000_artifact_chunk_wal"

@@ -10,14 +10,16 @@ use async_trait::async_trait;
 use sea_orm::{
     sea_query::{Expr, OnConflict},
     ActiveValue::Set,
-    ColumnTrait, ConnectionTrait, DatabaseConnection, DatabaseTransaction, EntityTrait,
-    QueryFilter, QueryOrder, TransactionTrait,
+    ColumnTrait, ConnectionTrait, DatabaseConnection, DatabaseTransaction, DbBackend, EntityTrait,
+    QueryFilter, QueryOrder, QuerySelect, TransactionTrait,
 };
 use time::{format_description::well_known::Rfc3339, OffsetDateTime, UtcOffset};
 
 use super::key::{DbRef, Lineage, ObjectKey, ObjectKind, PublishId};
 use super::object::SqlStoreError;
-use crate::models::{sql_store_manifest as manifest, sql_store_object as object};
+use crate::models::{
+    sql_store_manifest as manifest, sql_store_mode as mode, sql_store_object as object,
+};
 
 /// The only epoch in the shadow phase (contract 4.4).
 pub const SHADOW_EPOCH: i64 = 0;
@@ -57,6 +59,11 @@ pub(crate) fn segment_format(base_seq: u64, from_seq: u64) -> &'static str {
 /// Current time in the canonical `created_at` form.
 pub fn now_timestamp() -> String {
     canonical_format(OffsetDateTime::now_utc())
+}
+
+/// Formats `at` in canonical fixed-width UTC RFC 3339 form.
+pub(crate) fn canonical_timestamp_from(at: OffsetDateTime) -> String {
+    canonical_format(at.to_offset(UtcOffset::UTC))
 }
 
 /// Fixed-width UTC form `YYYY-MM-DDTHH:MM:SS.ffffffZ`, so text comparison
@@ -280,17 +287,145 @@ pub trait SqlManifest: Send + Sync {
         expected: Option<&Frontier>,
         chain: PublishChain,
     ) -> Result<PublishOutcome, SqlStoreError>;
+
+    /// Compare-and-set publish a chain under an explicit store-mode `epoch`
+    /// and `owner_node` (`design §7`), checking `sql_store_mode` inside the
+    /// manifest transaction so a stale node is fenced before committing even
+    /// when a new owner has not published yet.
+    async fn publish_chain_at_epoch(
+        &self,
+        db: &DbRef<'_>,
+        expected: Option<&Frontier>,
+        chain: PublishChain,
+        epoch: i64,
+        owner_node: &str,
+    ) -> Result<PublishOutcome, SqlStoreError>;
 }
 
 /// [`SqlManifest`] on the control database (Postgres, MySQL or SQLite).
 #[derive(Clone)]
 pub struct DbSqlManifest {
     db: DatabaseConnection,
+    purge_fence: Option<std::sync::Arc<crate::space_purge_fence::SpacePurgeFence>>,
 }
 
 impl DbSqlManifest {
     pub fn new(db: DatabaseConnection) -> Self {
-        Self { db }
+        Self {
+            db,
+            purge_fence: None,
+        }
+    }
+
+    /// Enforce `SpacePurgeFence` inside publish transactions and object
+    /// registration (`design §8b`), preventing manifest resurrection on purge.
+    pub fn with_space_purge_fence(
+        mut self,
+        fence: std::sync::Arc<crate::space_purge_fence::SpacePurgeFence>,
+    ) -> Self {
+        self.purge_fence = Some(fence);
+        self
+    }
+
+    async fn check_purge_fence_txn(
+        &self,
+        txn: &DatabaseTransaction,
+        db: &DbRef<'_>,
+    ) -> Result<(), SqlStoreError> {
+        let Some(fence) = &self.purge_fence else {
+            return Ok(());
+        };
+        let space_id: tinycloud_auth::resource::SpaceId = db
+            .space
+            .parse()
+            .map_err(|_| SqlStoreError::Invalid("invalid space id"))?;
+        Self::map_fence_result(fence.lock_live(txn, &space_id).await)
+    }
+
+    async fn check_purge_fence_conn(&self, db: &DbRef<'_>) -> Result<(), SqlStoreError> {
+        let Some(fence) = &self.purge_fence else {
+            return Ok(());
+        };
+        let space_id: tinycloud_auth::resource::SpaceId = db
+            .space
+            .parse()
+            .map_err(|_| SqlStoreError::Invalid("invalid space id"))?;
+        Self::map_fence_result(fence.check(&self.db, &space_id).await)
+    }
+
+    fn map_fence_result(
+        result: Result<(), crate::space_purge_fence::FenceError>,
+    ) -> Result<(), SqlStoreError> {
+        match result {
+            Ok(()) => Ok(()),
+            Err(crate::space_purge_fence::FenceError::Deleted) => {
+                Err(SqlStoreError::Invalid("space purged"))
+            }
+            Err(crate::space_purge_fence::FenceError::Unavailable) => {
+                Err(SqlStoreError::Backend("space lifecycle unavailable".into()))
+            }
+            Err(crate::space_purge_fence::FenceError::Database(error)) => {
+                Err(SqlStoreError::Manifest(error))
+            }
+        }
+    }
+
+    async fn verify_store_master_mode_txn(
+        txn: &DatabaseTransaction,
+        db: &DbRef<'_>,
+        epoch: i64,
+        owner_node: &str,
+    ) -> Result<bool, SqlStoreError> {
+        let mut query = mode::Entity::find_by_id((db.space.to_owned(), db.db_id.to_owned()));
+        if matches!(
+            txn.get_database_backend(),
+            DbBackend::Postgres | DbBackend::MySql
+        ) {
+            query = query.lock_shared();
+        }
+        let Some(row) = query.one(txn).await? else {
+            return Ok(false);
+        };
+        Ok(row.mode == "store_master"
+            && row.owner_node.as_deref() == Some(owner_node)
+            && row.epoch == epoch)
+    }
+
+    async fn publish_chain_with_epoch(
+        &self,
+        db: &DbRef<'_>,
+        expected: Option<&Frontier>,
+        chain: PublishChain,
+        target_epoch: i64,
+        store_master_owner: Option<&str>,
+    ) -> Result<PublishOutcome, SqlStoreError> {
+        check_db(db)?;
+        let Some(last) = chain.objects.last() else {
+            return Err(SqlStoreError::Invalid("empty publish chain"));
+        };
+        if expected.is_some_and(|f| last.key.to_seq() < f.last_seq) {
+            return Err(SqlStoreError::Invalid(
+                "publish chain would regress last_seq",
+            ));
+        }
+        let txn = self.db.begin().await?;
+        match self
+            .chain_in(&txn, db, expected, &chain, target_epoch, store_master_owner)
+            .await
+        {
+            Ok(ChainStep::Won(frontier)) => {
+                txn.commit().await?;
+                Ok(PublishOutcome::Published(frontier))
+            }
+            Ok(ChainStep::Lost) => {
+                txn.commit().await?;
+                Ok(PublishOutcome::Lost(Self::read(&self.db, db).await?))
+            }
+            Err(err) => {
+                let _ = txn.rollback().await;
+                Err(err)
+            }
+        }
     }
 }
 
@@ -371,10 +506,12 @@ impl DbSqlManifest {
         db: &DbRef<'_>,
         token: &CasToken,
         p: &Publish,
+        target_epoch: i64,
     ) -> Result<u64, SqlStoreError> {
         use manifest::Column as C_;
         let at = to_i64(p.object.to_seq())?;
         let mut update = manifest::Entity::update_many()
+            .col_expr(C_::Epoch, Expr::value(target_epoch))
             .col_expr(C_::Revision, Expr::col(C_::Revision).add(1))
             .col_expr(C_::PublishId, Expr::value(p.publish_id.to_string()))
             .col_expr(C_::PublishedAt, Expr::value(p.now.clone()))
@@ -383,6 +520,7 @@ impl DbSqlManifest {
             .filter(C_::Space.eq(db.space))
             .filter(C_::DbId.eq(db.db_id))
             .filter(C_::Epoch.eq(token.epoch))
+            .filter(C_::Epoch.lte(target_epoch))
             .filter(C_::Revision.eq(token.revision));
         match &p.kind {
             PublishKind::Snapshot => {
@@ -446,6 +584,7 @@ impl DbSqlManifest {
         db: &DbRef<'_>,
         expected: Option<&CasToken>,
         publish: &Publish,
+        target_epoch: i64,
     ) -> Result<PublishStep, SqlStoreError> {
         let obj = &publish.object;
         let won = match expected {
@@ -453,7 +592,7 @@ impl DbSqlManifest {
             // would abort the whole Postgres transaction.
             None => {
                 let inserted =
-                    manifest::Entity::insert(manifest_row(db, publish, SHADOW_EPOCH, 0)?)
+                    manifest::Entity::insert(manifest_row(db, publish, target_epoch, 0)?)
                         .on_conflict(
                             OnConflict::columns([manifest::Column::Space, manifest::Column::DbId])
                                 .do_nothing()
@@ -463,7 +602,7 @@ impl DbSqlManifest {
                         .await?;
                 inserted == 1
             }
-            Some(token) => Self::cas(txn, db, token, publish).await? == 1,
+            Some(token) => Self::cas(txn, db, token, publish, target_epoch).await? == 1,
         };
         if !won {
             return Ok(PublishStep::Lost);
@@ -565,11 +704,20 @@ impl DbSqlManifest {
     /// `txn` open; the caller commits after `Won` or `Lost` and rolls back on
     /// an error.
     async fn chain_in(
+        &self,
         txn: &DatabaseTransaction,
         db: &DbRef<'_>,
         expected: Option<&Frontier>,
         chain: &PublishChain,
+        target_epoch: i64,
+        store_master_owner: Option<&str>,
     ) -> Result<ChainStep, SqlStoreError> {
+        self.check_purge_fence_txn(txn, db).await?;
+        if let Some(owner_node) = store_master_owner {
+            if !Self::verify_store_master_mode_txn(txn, db, target_epoch, owner_node).await? {
+                return Ok(ChainStep::Lost);
+            }
+        }
         for record in &chain.objects {
             Self::record_in(txn, db, record).await?;
         }
@@ -625,7 +773,7 @@ impl DbSqlManifest {
                 now: chain.now.clone(),
             };
             check_publish(&publish, token.as_ref())?;
-            match Self::publish_in(txn, db, token.as_ref(), &publish).await? {
+            match Self::publish_in(txn, db, token.as_ref(), &publish, target_epoch).await? {
                 PublishStep::Lost if i == 0 => return Ok(ChainStep::Lost),
                 PublishStep::Lost => {
                     return Err(SqlStoreError::Invalid(
@@ -700,7 +848,12 @@ impl SqlManifest for DbSqlManifest {
         check_db(db)?;
         check_publish(&publish, expected)?;
         let txn = self.db.begin().await?;
-        let step = match Self::publish_in(&txn, db, expected, &publish).await {
+        let step = match async {
+            self.check_purge_fence_txn(&txn, db).await?;
+            Self::publish_in(&txn, db, expected, &publish, SHADOW_EPOCH).await
+        }
+        .await
+        {
             Ok(step) => step,
             Err(err) => {
                 let _ = txn.rollback().await;
@@ -730,6 +883,7 @@ impl SqlManifest for DbSqlManifest {
         record: &ObjectRecord,
     ) -> Result<ObjectState, SqlStoreError> {
         check_db(db)?;
+        self.check_purge_fence_conn(db).await?;
         Self::record_in(&self.db, db, record).await
     }
 
@@ -739,30 +893,30 @@ impl SqlManifest for DbSqlManifest {
         expected: Option<&Frontier>,
         chain: PublishChain,
     ) -> Result<PublishOutcome, SqlStoreError> {
-        check_db(db)?;
-        let Some(last) = chain.objects.last() else {
-            return Err(SqlStoreError::Invalid("empty publish chain"));
-        };
-        if expected.is_some_and(|f| last.key.to_seq() < f.last_seq) {
+        self.publish_chain_with_epoch(db, expected, chain, SHADOW_EPOCH, None)
+            .await
+    }
+
+    async fn publish_chain_at_epoch(
+        &self,
+        db: &DbRef<'_>,
+        expected: Option<&Frontier>,
+        chain: PublishChain,
+        epoch: i64,
+        owner_node: &str,
+    ) -> Result<PublishOutcome, SqlStoreError> {
+        if owner_node.trim().is_empty() {
             return Err(SqlStoreError::Invalid(
-                "publish chain would regress last_seq",
+                "store-master owner_node is required",
             ));
         }
-        let txn = self.db.begin().await?;
-        match Self::chain_in(&txn, db, expected, &chain).await {
-            Ok(ChainStep::Won(frontier)) => {
-                txn.commit().await?;
-                Ok(PublishOutcome::Published(frontier))
-            }
-            Ok(ChainStep::Lost) => {
-                txn.commit().await?;
-                Ok(PublishOutcome::Lost(Self::read(&self.db, db).await?))
-            }
-            Err(err) => {
-                let _ = txn.rollback().await;
-                Err(err)
-            }
+        if expected.is_some_and(|f| f.epoch > epoch) {
+            return Err(SqlStoreError::Invalid(
+                "manifest epoch does not match store mode epoch",
+            ));
         }
+        self.publish_chain_with_epoch(db, expected, chain, epoch, Some(owner_node))
+            .await
     }
 
     async fn list_objects(
@@ -1938,6 +2092,172 @@ CREATE TRIGGER tc1836_fail_manifest_readback BEFORE UPDATE ON sql_store_manifest
         assert_eq!(f3.last_seq, 12);
     }
 
+    async fn publish_chain_at_epoch_checks_mode_bumps_epoch_and_rejects_stale_owner_even_before_winner_publishes(
+        m: DbSqlManifest,
+    ) {
+        use crate::sql::store::mode::{
+            mark_owner_lost, reclaim_owner_lost, transition_row, Expected, ReclaimSource, StoreMode,
+        };
+        use std::time::Duration;
+
+        // Establish shadow frontier at epoch 0.
+        let l0 = Lineage::random();
+        let s0 = snap(&l0, 5, "s0");
+        let PublishOutcome::Published(f0) =
+            m.publish_chain(&DB, None, chain(&[&s0])).await.unwrap()
+        else {
+            panic!("shadow publish lost");
+        };
+        assert_eq!(f0.epoch, 0);
+
+        // Cut over mode to store_master at epoch 1 owned by node-a.
+        let e = transition_row(&m.db, &DB, None, StoreMode::Shadow, None)
+            .await
+            .unwrap();
+        let e = transition_row(
+            &m.db,
+            &DB,
+            Some(Expected {
+                mode: StoreMode::Shadow,
+                epoch: e,
+            }),
+            StoreMode::CuttingOver,
+            None,
+        )
+        .await
+        .unwrap();
+        let epoch1 = transition_row(
+            &m.db,
+            &DB,
+            Some(Expected {
+                mode: StoreMode::CuttingOver,
+                epoch: e,
+            }),
+            StoreMode::StoreMaster,
+            Some("node-a"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(epoch1, 1);
+
+        // Wrong owner cannot publish even at epoch 1.
+        let g1_bad = seg(&l0, 5, 6, 7, "bad-owner");
+        let lost_owner = m
+            .publish_chain_at_epoch(&DB, Some(&f0), chain(&[&g1_bad]), epoch1, "node-b")
+            .await
+            .unwrap();
+        assert!(matches!(lost_owner, PublishOutcome::Lost(_)));
+
+        // Right owner publishes at epoch 1 on top of epoch 0 frontier; manifest.epoch bumps 0 -> 1.
+        let g1 = seg(&l0, 5, 6, 7, "ok-1");
+        let PublishOutcome::Published(f1) = m
+            .publish_chain_at_epoch(&DB, Some(&f0), chain(&[&g1]), epoch1, "node-a")
+            .await
+            .unwrap()
+        else {
+            panic!("cutover publish lost");
+        };
+        assert_eq!((f1.epoch, f1.last_seq), (1, 7));
+
+        // Move mode to owner_lost (epoch 2) and node-b reclaim (epoch 3), BEFORE node-b publishes!
+        let ep_lost = mark_owner_lost(&m.db, &DB, epoch1, Duration::ZERO, Some("stopped"))
+            .await
+            .unwrap();
+        let grant_b = reclaim_owner_lost(
+            &m.db,
+            &DB,
+            ep_lost,
+            "node-b",
+            ReclaimSource::StoreFrontier,
+            Duration::from_secs(30),
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+        assert_eq!(grant_b.epoch, 3);
+
+        // Manifest STILL has epoch = 1 because node-b hasn't published yet.
+        assert_eq!(m.current(&DB).await.unwrap().unwrap().epoch, 1);
+
+        // Stale node-a at epoch 1 MUST lose immediately via sql_store_mode check!
+        let stale_seg = seg(&l0, 5, 6, 9, "stale-a");
+        let stale_outcome = m
+            .publish_chain_at_epoch(&DB, Some(&f1), chain(&[&stale_seg]), epoch1, "node-a")
+            .await
+            .unwrap();
+        assert!(matches!(stale_outcome, PublishOutcome::Lost(_)));
+
+        // Also test expected == None first publish sets epoch = epoch3 (NOT 0).
+        let db2 = DbRef {
+            space: "tinycloud:pkh:eip155:1:0xabc:fresh-ep",
+            db_id: "main",
+        };
+        let e = transition_row(&m.db, &db2, None, StoreMode::Shadow, None)
+            .await
+            .unwrap();
+        let e = transition_row(
+            &m.db,
+            &db2,
+            Some(Expected {
+                mode: StoreMode::Shadow,
+                epoch: e,
+            }),
+            StoreMode::CuttingOver,
+            None,
+        )
+        .await
+        .unwrap();
+        let ep_fresh = transition_row(
+            &m.db,
+            &db2,
+            Some(Expected {
+                mode: StoreMode::CuttingOver,
+                epoch: e,
+            }),
+            StoreMode::StoreMaster,
+            Some("node-a"),
+        )
+        .await
+        .unwrap();
+        let s_fresh = ObjectKey::snapshot(&db2, &l0, 1, &[0x11; 32]).unwrap();
+        let rec_fresh = ObjectRecord {
+            key: s_fresh,
+            format: SNAPSHOT_FORMAT.into(),
+            bytes: 16,
+            created_at: "2026-10-21T00:00:00Z".into(),
+        };
+        let PublishOutcome::Published(f_fresh) = m
+            .publish_chain_at_epoch(
+                &db2,
+                None,
+                PublishChain {
+                    objects: vec![rec_fresh],
+                    base_checkpoint_cid: "cid-fresh".into(),
+                    publish_id: PublishId::random(),
+                    now: "2026-10-21T00:01:00Z".into(),
+                },
+                ep_fresh,
+                "node-a",
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("fresh store-master publish lost");
+        };
+        assert_eq!(f_fresh.epoch, ep_fresh);
+
+        // Node-b publishes on top of f1 (manifest.epoch 1 -> 3).
+        let g3 = seg(&l0, 5, 6, 10, "ok-b");
+        let PublishOutcome::Published(f3) = m
+            .publish_chain_at_epoch(&DB, Some(&f1), chain(&[&g3]), grant_b.epoch, "node-b")
+            .await
+            .unwrap()
+        else {
+            panic!("reclaimed owner publish lost");
+        };
+        assert_eq!((f3.epoch, f3.last_seq), (3, 10));
+    }
+
     on_both!(
         a_delta_after_a_cumulative_segment_passes_and_a_cumulative_one_heals,
         a_delta_must_start_exactly_after_the_frontier,
@@ -1945,5 +2265,6 @@ CREATE TRIGGER tc1836_fail_manifest_readback BEFORE UPDATE ON sql_store_manifest
         the_recorded_format_must_match_the_publish_kind,
         delta_chains_add_their_bytes_and_a_cumulative_segment_replaces_them,
         a_delta_for_a_superseded_checkpoint_is_never_published,
+        publish_chain_at_epoch_checks_mode_bumps_epoch_and_rejects_stale_owner_even_before_winner_publishes,
     );
 }

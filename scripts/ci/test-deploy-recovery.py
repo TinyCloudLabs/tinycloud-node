@@ -218,8 +218,8 @@ class Connection:
         status=200
         if self.host=='billing.example.invalid':
             if rows.get('authority')=='billing':
-                floor=targets[unquote(self.path.rsplit('/',1)[1])]['limit_bytes']
-                payload={'active':True,'comp_bytes':1,'account_limit_bytes':floor+100,'storage_limit_bytes':floor+100}
+                account_floor=rows['billing']['account_floor_bytes']; headroom=rows['billing']['headroom_bytes']
+                payload={'active':True,'comp_bytes':1,'account_limit_bytes':account_floor+100,'storage_limit_bytes':headroom+100}
             else: status,payload=404,os.environ['QUOTA_BILLING_ADMIN_SECRET']
         elif os.environ['FAIL_AT']=='quota': status,payload=503,os.environ['QUOTA_ADMIN_SECRET']
         elif self.path=='/admin/usage':

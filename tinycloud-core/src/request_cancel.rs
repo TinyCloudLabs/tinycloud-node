@@ -48,6 +48,8 @@ pub enum Stage {
     IdentityResolution = 4,
     /// Waiting for a read's audit record to commit (TC-1317).
     ReadAudit = 5,
+    /// Waiting for store-master backlog bounds to drain (TC-1491).
+    StoreBacklog = 6,
 }
 
 impl Stage {
@@ -59,6 +61,7 @@ impl Stage {
             Stage::ArtifactTransfer => "artifact_transfer",
             Stage::IdentityResolution => "identity_resolution",
             Stage::ReadAudit => "read_audit",
+            Stage::StoreBacklog => "store_backlog",
         }
     }
 
@@ -69,6 +72,7 @@ impl Stage {
             3 => Stage::ArtifactTransfer,
             4 => Stage::IdentityResolution,
             5 => Stage::ReadAudit,
+            6 => Stage::StoreBacklog,
             _ => Stage::Other,
         }
     }

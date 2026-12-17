@@ -185,9 +185,24 @@ impl LocalFileSource {
         // How much WAL a rotation waits for grows with the main file, so the
         // snapshot it publishes stays a bounded multiple of the bytes written.
         if mode == Mode::Publish && state.wal_bytes >= rotation_threshold(state.main_bytes) {
+            let pre_rotation_cid = {
+                let (files, key, main) = (self.files.clone(), key.clone(), main.clone());
+                tokio::task::spawn_blocking(move || files.checkpoint_cid(&key, &main))
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+            };
+            let pre_rotation_wal_bytes = state.wal_bytes;
             handle.rotate().await.map_err(sql_error)?;
             self.files.invalidate(&key);
             state = handle.local_state().await.map_err(sql_error)?;
+            self.files.record_local_rotation(
+                &key,
+                pre_rotation_cid.as_deref(),
+                pre_rotation_wal_bytes,
+                state.seq,
+                std::time::Instant::now(),
+            );
         }
         // The actor's figure is the committed length (the WAL file can be
         // longer: frames of a write that spilled and rolled back), taken from
@@ -374,7 +389,7 @@ impl ShadowSource for LocalFileSource {
     async fn scan_applies(&self, db: &DbRef<'_>) -> bool {
         // An unreadable mode skips the scan: a store-master database read as
         // a Postgres one would be blocked as `regressed` for nothing.
-        matches!(self.is_local(db).await, Ok(false))
+        matches!(self.gate.is_pg_master_source(db).await, Ok(true))
     }
 
     async fn local_heads(&self) -> Vec<(DbKey, Head)> {

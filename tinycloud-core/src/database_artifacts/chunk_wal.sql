@@ -11,11 +11,33 @@ END $$;
 CREATE OR REPLACE FUNCTION artifact_layout_guard() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
  IF TG_OP='UPDATE' AND OLD.checkpoint_part_id IS NOT NULL THEN
-   IF NEW.checkpoint_part_id IS NULL OR NEW.storage_mode<>'checkpoint-parts-v1'
-      OR NEW.layout_generation<>OLD.layout_generation+1
-      OR NEW.revision<>OLD.revision+1
-      OR (NEW.checkpoint_part_id,NEW.delta_part_id) IS NOT DISTINCT FROM (OLD.checkpoint_part_id,OLD.delta_part_id) THEN
-     RAISE EXCEPTION 'TC2917_LAYOUT: legacy writes cannot replace checkpoint parts';
+   IF NOT (
+     NEW.frozen IS DISTINCT FROM OLD.frozen
+     AND (
+       NEW.service, NEW.space, NEW.name, NEW.revision, NEW.content_hash,
+       NEW.payload, NEW.size_bytes, NEW.backend, NEW.storage_mode,
+       NEW.created_at, NEW.updated_at, NEW.checkpoint_size_bytes,
+       NEW.checkpoint_content_hash, NEW.delta_payload, NEW.delta_content_hash,
+       NEW.delta_size_bytes, NEW.checkpoint_part_id, NEW.delta_part_id,
+       NEW.layout_generation
+     ) IS NOT DISTINCT FROM (
+       OLD.service, OLD.space, OLD.name, OLD.revision, OLD.content_hash,
+       OLD.payload, OLD.size_bytes, OLD.backend, OLD.storage_mode,
+       OLD.created_at, OLD.updated_at, OLD.checkpoint_size_bytes,
+       OLD.checkpoint_content_hash, OLD.delta_payload, OLD.delta_content_hash,
+       OLD.delta_size_bytes, OLD.checkpoint_part_id, OLD.delta_part_id,
+       OLD.layout_generation
+     )
+   ) THEN
+     IF OLD.frozen THEN
+       RAISE EXCEPTION USING ERRCODE = 'TC002', MESSAGE = 'TC1491_FROZEN: database artifact is frozen';
+     END IF;
+     IF NEW.checkpoint_part_id IS NULL OR NEW.storage_mode<>'checkpoint-parts-v1'
+        OR NEW.layout_generation<>OLD.layout_generation+1
+        OR NEW.revision<>OLD.revision+1
+        OR (NEW.checkpoint_part_id,NEW.delta_part_id) IS NOT DISTINCT FROM (OLD.checkpoint_part_id,OLD.delta_part_id) THEN
+       RAISE EXCEPTION 'TC2917_LAYOUT: legacy writes cannot replace checkpoint parts';
+     END IF;
    END IF;
  END IF;
  IF TG_OP<>'DELETE' AND NEW.checkpoint_part_id IS NOT NULL THEN

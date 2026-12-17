@@ -57,6 +57,8 @@ pub struct Config {
     #[serde(default)]
     pub session_retire: SessionRetireConfig,
     #[serde(default)]
+    pub space_create_limit: SpaceCreateLimitConfig,
+    #[serde(default)]
     pub share_email: ShareEmailConfig,
     #[serde(default)]
     pub retention: RetentionConfig,
@@ -74,6 +76,8 @@ pub struct Config {
     pub sql: SqlConfig,
     #[serde(default)]
     pub replication: ReplicationConfig,
+    #[serde(default)]
+    pub at_rest: AtRestConfig,
     /// `TINYCLOUD_HOST_ID` (e.g. `node-prod-1`): the stable, non-secret host
     /// identifier signed into space lifecycle requests, `[a-z0-9-]{1,63}`.
     /// Set together with `purge_ledger_keys`; both absent keeps space
@@ -297,6 +301,71 @@ impl EncryptionNetworkConfig {
 pub struct SqlConfig {
     #[serde(default)]
     pub delegated_caveats_enforced: bool,
+}
+
+/// Encryption at rest (TC-887). Off by default; see `docs/at-rest-escrow.md`.
+#[derive(Serialize, Deserialize, Debug, Default, Clone, Hash, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct AtRestConfig {
+    /// `off` writes plaintext; `encrypt` and `strict` are refused at boot
+    /// unless the at-rest gate passes.
+    #[serde(default)]
+    pub mode: AtRestMode,
+    /// Where the root that seals the at-rest root key comes from.
+    #[serde(default)]
+    pub root_source: AtRestRootSource,
+    #[serde(default)]
+    pub escrow: AtRestEscrowConfig,
+    /// Self-hosted Static-root nodes only: acknowledge that no escrow exists,
+    /// so losing the root loses encrypted data. Refused inside a TEE.
+    #[serde(default)]
+    pub escrow_none: bool,
+    /// `root_source = "provider"` on a dstack TEE node. Refused otherwise.
+    #[serde(default)]
+    pub provider_root_in_tee: bool,
+}
+
+pub use tinycloud_core::at_rest::AtRestMode;
+
+/// The root under which the node seals its at-rest root key (ARK).
+#[derive(Serialize, Deserialize, Debug, Default, Clone, Copy, Hash, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum AtRestRootSource {
+    /// The node's own root key, with the escrow gate: `encrypt` and `strict`
+    /// need a verified escrow (or `escrow_none` on a self-hosted node).
+    #[default]
+    Escrow,
+    /// A 32-byte key from the environment (`TINYCLOUD_AT_REST_ROOT_KEY`,
+    /// standard base64). No escrow: whoever holds the key and the stored
+    /// key rows can open the ARK. See `docs/at-rest-escrow.md`.
+    Env,
+    /// A 32-byte key kept by the node's key provider next to its identity
+    /// (macOS: the data-protection keychain, synchronized through iCloud
+    /// Keychain; elsewhere `<datadir>/keys/at-rest.key.enc`). Generated on
+    /// the node at its first start and loaded thereafter; `node key backup`
+    /// and `node key restore` carry it with the identity. No escrow.
+    Provider,
+}
+
+#[derive(Serialize, Deserialize, Debug, Default, Clone, Hash, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct AtRestEscrowConfig {
+    /// Exactly three holders. Setting them provisions the at-rest root key
+    /// and its escrow bundle at boot, even with `mode = "off"`.
+    #[serde(default)]
+    pub recipients: Vec<tinycloud_at_rest_escrow::HolderRecipient>,
+    /// The escrow fingerprint a ceremony verified (`tinycloud-at-rest record-efp`).
+    #[serde(default)]
+    pub verified_fp: Option<String>,
+    /// Accept X25519 software-key holders (tests and self-host only).
+    #[serde(default)]
+    pub allow_software: bool,
+    /// Before the escrow ceremony only: let a corrected holder list re-split
+    /// the escrow at boot. The node allows it only while no fingerprint is
+    /// pinned, the escrow was never verified, and no data key was ever made;
+    /// otherwise a holder change still refuses the boot.
+    #[serde(default)]
+    pub allow_resplit_before_verify: bool,
 }
 
 /// Production exact-email composition.  The capability remains unavailable
@@ -1260,6 +1329,50 @@ impl Default for PublicSpacesConfig {
             rate_limit_per_minute: default_rate_limit_per_minute(),
             rate_limit_burst: default_rate_limit_burst(),
             storage_limit: default_public_storage_limit(),
+        }
+    }
+}
+
+/// TC-4519: an optional node-wide limit on NEW space creation through
+/// `/delegate` (see `space_create_limit`). Off by default. Environment form:
+/// `TINYCLOUD_SPACE_CREATE_LIMIT__ENABLED`, `__PER_MINUTE`, `__BURST`.
+#[derive(Serialize, Deserialize, Debug, Clone, Hash, PartialEq, Eq)]
+pub struct SpaceCreateLimitConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    /// Sustained new spaces a minute across the whole node.
+    #[serde(default = "default_space_create_per_minute")]
+    pub per_minute: u32,
+    /// New spaces that may be created at once from a full bucket.
+    #[serde(default = "default_space_create_burst")]
+    pub burst: u32,
+}
+
+fn default_space_create_per_minute() -> u32 {
+    crate::space_create_limit::DEFAULT_PER_MINUTE
+}
+
+fn default_space_create_burst() -> u32 {
+    crate::space_create_limit::DEFAULT_BURST
+}
+
+impl SpaceCreateLimitConfig {
+    /// A zero rate or burst would refuse every new space, so an enabled limit
+    /// with either refuses to start.
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if self.enabled && (self.per_minute == 0 || self.burst == 0) {
+            return Err("space_create_limit.per_minute and burst must be at least 1");
+        }
+        Ok(())
+    }
+}
+
+impl Default for SpaceCreateLimitConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            per_minute: default_space_create_per_minute(),
+            burst: default_space_create_burst(),
         }
     }
 }

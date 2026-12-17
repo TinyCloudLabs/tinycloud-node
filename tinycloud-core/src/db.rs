@@ -396,10 +396,38 @@ mod meeting_snapshot_fence_tests {
     }
 }
 
+/// Shared by clones of one store. Cache only the query plan choice, never
+/// keys or page results. Refresh both answers to notice online index changes.
+#[derive(Debug, Default)]
+struct ChildSeekCache {
+    entry: tokio::sync::Mutex<Option<(Instant, bool)>>,
+}
+
+impl ChildSeekCache {
+    async fn supported<C: ConnectionTrait>(&self, db: &C) -> Result<bool, DbErr> {
+        // Serialize the infrequent refresh so concurrent listings share one probe.
+        let mut entry = self.entry.lock().await;
+        if let Some((expires, supported)) = *entry {
+            if Instant::now() < expires {
+                return Ok(supported);
+            }
+        }
+        let supported =
+            crate::migrations::m20261020_000000_current_kv_key_c_index::supports_child_seeks(db)
+                .await?;
+        *entry = Some((
+            Instant::now() + std::time::Duration::from_secs(60),
+            supported,
+        ));
+        Ok(supported)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct SpaceDatabase<C, B, S> {
     conn: C,
     candidate_conn: RecoveringConnection,
+    child_seeks: Arc<ChildSeekCache>,
     storage: B,
     secrets: S,
     renewal_identity: Option<crate::renewal::RenewalNodeIdentity>,
@@ -1028,6 +1056,7 @@ where
         }
         Ok(Self {
             candidate_conn: pool,
+            child_seeks: Arc::default(),
             conn,
             storage,
             secrets,
@@ -2641,7 +2670,30 @@ where
         self.check_registry_space(space_id, false)
             .await
             .map_err(|e| DbErr::Custom(e.to_string()))?;
-        list_direct_children_bounded(&self.conn, space_id, prefix, limit, after).await
+        let seek = match self.conn.get_database_backend() {
+            DbBackend::Postgres if limit != 0 => self.child_seeks.supported(&self.conn).await?,
+            DbBackend::Sqlite => true,
+            _ => false,
+        };
+        list_children_with_plan(&self.conn, space_id, prefix, limit, after, seek).await
+    }
+
+    /// For each of `keys`, in order, whether [`Self::kv_get`] would return a
+    /// value: a live row whose stored block the store can open. Shared-folder
+    /// listings call this to tell files from folders. The live rows come from
+    /// one batched lookup ([`get_kv_entities`]) instead of one per key; every
+    /// row found is still opened in the block store, so a row whose block is
+    /// missing reports `false` and a store error is returned, as with
+    /// `kv_get`.
+    pub async fn kv_readable_keys(
+        &self,
+        space_id: &SpaceId,
+        keys: &[Path],
+    ) -> Result<Vec<bool>, EitherError<DbErr, B::Error>> {
+        self.check_registry_space(space_id, false)
+            .await
+            .map_err(|e| EitherError::A(DbErr::Custom(e.to_string())))?;
+        readable_kv_keys(&self.conn, &self.storage, space_id, keys).await
     }
 }
 
@@ -3874,6 +3926,13 @@ where
             .create(space)
             .await
             .map_err(|e| TxStoreError::Tx(TxError::StoreSetup(e)))?;
+        // Same ordering as `invoke`: a store that seals blocks at rest sets up
+        // the space's data key before the upload.
+        if self.storage.prepares() {
+            ImmutableWriteStore::<S>::prepare_write(&self.storage, space)
+                .await
+                .map_err(TxStoreError::StoreWrite)?;
+        }
         let mut stage = staging
             .stage(space)
             .await
@@ -4893,6 +4952,15 @@ where
                     }
                 }
             };
+            // TC-887: a block store with per-space state (at-rest data keys)
+            // prepares the spaces this invocation writes here: after the
+            // preupload transaction authorized it and checked its spaces are
+            // hosted, so a refused request prepares (creates) nothing, and
+            // before any upload, write lock or transaction. Under those the
+            // store only looks keys up (`write_locked`).
+            if self.storage.prepares() {
+                self.prepare_storage::<S>(&blobs).await?;
+            }
             // TC-1260: protected legacy paths hold their `lock_writer`
             // transaction across upload. Freeze ACK must wait
             // until such an in-flight write commits or aborts. Ordinary paths
@@ -4924,13 +4992,19 @@ where
                 None
             };
             if !blobs.is_empty() {
-                self.persist_registered_blobs::<S>(
+                let persisted = self.persist_registered_blobs::<S>(
                     std::mem::take(&mut stages),
                     &write_hashes,
                     &blobs,
                     upload_deadline,
-                )
-                .await?;
+                );
+                // A protected upload runs under the writer lock and its
+                // transaction: the store makes no key-store writes there.
+                if protected {
+                    crate::at_rest::write_locked(persisted).await?;
+                } else {
+                    persisted.await?;
+                }
             }
             // Ordinary writes take the sequence guards only now, after upload
             // (SQLite: before its writer mutex and BEGIN). A protected writer
@@ -5186,6 +5260,33 @@ where
         };
         tx.commit().await?;
         Ok(generations)
+    }
+
+    /// TC-887: let the block store prepare every space a writing invocation
+    /// writes, before the upload, write lock and transaction (see
+    /// [`ImmutableReadStore::prepares`]). Called only after the preupload
+    /// transaction authorized the invocation and found its spaces hosted.
+    ///
+    /// A separate function, not inline in the commit future: see
+    /// [`Self::persist_registered_blobs`].
+    async fn prepare_storage<S>(
+        &self,
+        blobs: &[(SpaceId, Hash, i64)],
+    ) -> Result<(), TxStoreError<B, S, K>>
+    where
+        B: ImmutableWriteStore<S> + ImmutableReadStore + ImmutableDeleteStore,
+        S: ImmutableStaging,
+        S::Writable: 'static + Unpin,
+    {
+        // `blobs` is sorted by space.
+        let mut written = blobs.iter().map(|(space, _, _)| space).collect::<Vec<_>>();
+        written.dedup();
+        for space in written {
+            ImmutableWriteStore::<S>::prepare_write(&self.storage, space)
+                .await
+                .map_err(TxStoreError::StoreWrite)?;
+        }
+        Ok(())
     }
 
     /// Upload staged KV blobs under their registered generations before any
@@ -7613,11 +7714,135 @@ async fn list_bounded_after<C: ConnectionTrait>(
     Ok((list, truncated))
 }
 
+/// Walk one representative per file and one per subtree in byte order. A file
+/// can also be a folder, so allow two hits per child including the lookahead.
+/// A folder whose name is a prefix of the cursor can still sort after it
+/// ("b/x" > "b-"). Allow one extra hit per possible cursor prefix too.
+///
+/// The reverse can happen at the far end of the walk: "a-" sorts before
+/// "a/x", but the child "a" must come first. The only names we can have
+/// missed are proper prefixes of the last name, followed there by a byte
+/// below '/'. Check those folder ranges in the same statement/snapshot.
+fn child_seeks(
+    backend: DbBackend,
+    space: &SpaceId,
+    base: &str,
+    limit: usize,
+    after: Option<&Path>,
+) -> Result<Statement, DbErr> {
+    let start = after.map_or(base, Path::as_str).max(base);
+    let budget = limit
+        .saturating_add(1)
+        .saturating_mul(2)
+        .saturating_add(start.len().saturating_sub(base.len()))
+        .saturating_add(1);
+    // Compare and seek in the existing (space, deleted, key) byte-order index.
+    // Append the smallest storable character for a strict file successor.
+    // SQLite string functions stop at NUL, so use byte offsets on blobs there.
+    let (param, key, width, slash, successor, text, before_slash) = match backend {
+        DbBackend::Postgres => (
+            "$",
+            r#"key COLLATE "C""#,
+            base.chars().count(),
+            "strpos(substr(k, $3 + 1), '/')",
+            "k || chr(1)",
+            "k",
+            r#"substr(k, pos + 1, 1) COLLATE "C" < '/'"#,
+        ),
+        DbBackend::Sqlite => (
+            "?",
+            "key COLLATE BINARY",
+            base.len(),
+            "instr(substr(CAST(k AS BLOB), ?3 + 1), x'2f')",
+            "k || char(0)",
+            "CAST(k AS BLOB)",
+            "substr(CAST(k AS BLOB), pos + 1, 1) < x'2f'",
+        ),
+        DbBackend::MySql => unreachable!(),
+    };
+    let mut args = vec![
+        SpaceIdWrap(space.clone()).into(),
+        start.into(),
+        i32::try_from(width)
+            .map_err(|_| DbErr::Custom("KV prefix exceeds SQL substring range".into()))?
+            .into(),
+        (budget.min(i64::MAX as usize) as i64).into(),
+    ];
+    let mut scope = format!("space = {param}1 AND deleted = FALSE");
+    if let Some(parent) = base.strip_suffix('/') {
+        scope.push_str(&format!(" AND {key} < {param}5"));
+        args.push(format!("{parent}0").into());
+    }
+    // On wide PostgreSQL pages a single bounded range read is cheaper than
+    // seeking for every sibling. Send one representative per child (the
+    // last key, so we can resume from the maximum). Only resume if the
+    // raw range filled, counting distinct children toward the budget.
+    let (head, seed, rows) = if backend == DbBackend::Postgres {
+        (
+            format!("head(k, hits) AS (
+                SELECT max(k), count(*) FROM (
+                    SELECT {key} AS k FROM current_kv WHERE {scope} AND {key} > $2
+                    ORDER BY {key} LIMIT $4
+                ) first_keys
+                GROUP BY split_part(substr(k, $3 + 1), '/', 1)
+            ),"),
+            "SELECT max(k), count(*) FROM head HAVING sum(hits) = $4".to_owned(),
+            "SELECT k AS key FROM head UNION ALL SELECT k FROM walk WHERE k > (SELECT max(k) FROM head)",
+        )
+    } else {
+        (
+            String::new(),
+            format!(
+                "SELECT (SELECT {key} FROM current_kv WHERE {scope} AND {key} > ?2
+                     ORDER BY {key} LIMIT 1), 1"
+            ),
+            "SELECT k AS key FROM walk WHERE k IS NOT NULL",
+        )
+    };
+    // A folder's descendants occupy [name + '/', name + '0'). Jump over
+    // them only after seeing the slash, so punctuation siblings survive.
+    // Bound probes by the immediate child alone, excluding the parent
+    // and any nested suffix. For an unusually long child name,
+    // finish the remaining range linearly in the same snapshot. A NULL
+    // lower bound makes that last arm empty on the normal seek path.
+    const MAX_BOUNDARY: usize = 512;
+    let sql = format!(
+        "WITH RECURSIVE {head} walk(k, n) AS (
+           {seed}
+           UNION ALL
+           SELECT (SELECT {key} FROM current_kv WHERE {scope} AND {key} >=
+                     CASE WHEN {slash} = 0 THEN {successor}
+                          ELSE CAST(substr({text}, 1, {param}3 + {slash} - 1) AS TEXT) || '0' END
+                   ORDER BY {key} LIMIT 1), n + 1
+           FROM walk WHERE k IS NOT NULL AND n < {param}4
+         ), cutoff(k, size) AS (
+           SELECT k, CASE WHEN {slash} = 0 THEN length({text}) - {param}3 ELSE {slash} - 1 END
+           FROM walk WHERE n = {param}4
+         ), boundary(k, pos, last_pos) AS (
+           SELECT k, {param}3, {param}3 + size FROM cutoff WHERE size <= {MAX_BOUNDARY}
+           UNION ALL
+           SELECT k, pos + 1, last_pos FROM boundary WHERE pos + 1 < last_pos
+         )
+         {rows}
+         UNION ALL
+         SELECT CAST(substr({text}, 1, pos) AS TEXT) || '/' FROM boundary
+         WHERE pos < last_pos AND {before_slash}
+           AND EXISTS (SELECT 1 FROM current_kv WHERE {scope}
+             AND {key} >= CAST(substr({text}, 1, pos) AS TEXT) || '/'
+             AND {key} < CAST(substr({text}, 1, pos) AS TEXT) || '0')
+         UNION ALL
+         SELECT {key} FROM current_kv WHERE {scope} AND {key} >
+           (SELECT k FROM cutoff WHERE size > {MAX_BOUNDARY})"
+    );
+    Ok(Statement::from_sql_and_values(backend, sql, args))
+}
+
 /// Return stable direct children of a KV folder. Unlike list_bounded, this
 /// never exposes descendants as if they were children and de-duplicates keys
 /// that share the same folder prefix. after is an exclusive lexical keyset
 /// cursor, so immutable fixtures cannot produce duplicates or skips between
-/// pages.
+/// pages. A bare connection has no store-scoped index state, so PostgreSQL
+/// uses the original scan here. Share routes call the cached store method.
 pub async fn list_direct_children_bounded<C: ConnectionTrait>(
     db: &C,
     space_id: &SpaceId,
@@ -7625,14 +7850,42 @@ pub async fn list_direct_children_bounded<C: ConnectionTrait>(
     limit: usize,
     after: Option<&Path>,
 ) -> Result<(Vec<Path>, bool, Option<Path>), DbErr> {
+    list_children_with_plan(
+        db,
+        space_id,
+        prefix,
+        limit,
+        after,
+        db.get_database_backend() == DbBackend::Sqlite,
+    )
+    .await
+}
+
+async fn list_children_with_plan<C: ConnectionTrait>(
+    db: &C,
+    space_id: &SpaceId,
+    prefix: &Path,
+    limit: usize,
+    after: Option<&Path>,
+    seek: bool,
+) -> Result<(Vec<Path>, bool, Option<Path>), DbErr> {
     if limit == 0 {
         return Ok((Vec::new(), false, None));
     }
-    let (descendants, _) = list_bounded(db, space_id, prefix, None).await?;
     let base = if prefix.as_str().is_empty() {
         String::new()
     } else {
         format!("{}/", prefix.as_str())
+    };
+    let backend = db.get_database_backend();
+    let descendants = if !seek {
+        list_bounded(db, space_id, prefix, None).await?.0
+    } else {
+        db.query_all(child_seeks(backend, space_id, &base, limit, after)?)
+            .await?
+            .into_iter()
+            .map(|row| row.try_get::<crate::types::Path>("", "key").map(|p| p.0))
+            .collect::<Result<Vec<_>, _>>()?
     };
     let mut children = std::collections::BTreeSet::new();
     for path in descendants {
@@ -7705,6 +7958,57 @@ async fn get_kv<C: ConnectionTrait, B: ImmutableReadStore>(
     read_kv_entity(store, space_id, e)
         .await
         .map_err(EitherError::B)
+}
+
+/// [`SpaceDatabase::kv_readable_keys`]: one batched row lookup for all of
+/// `keys`, then one block-store open per live row, in key order. MySQL keeps
+/// the per-key point lookup for the reason given on [`KvReadLookup`].
+async fn readable_kv_keys<C: ConnectionTrait, B: ImmutableReadStore>(
+    db: &C,
+    store: &B,
+    space_id: &SpaceId,
+    keys: &[Path],
+) -> Result<Vec<bool>, EitherError<DbErr, B::Error>> {
+    if keys.is_empty() {
+        return Ok(Vec::new());
+    }
+    let rows = if db.get_database_backend() == DbBackend::MySql {
+        None
+    } else {
+        let start = Instant::now();
+        let refs = keys.iter().collect::<Vec<_>>();
+        let found = get_kv_entities(db, space_id, &refs).await;
+        crate::telemetry::observe_stage(
+            crate::telemetry::InvocationStage::KvIndexLookup,
+            crate::telemetry::StageOutcome::from(found.is_ok()),
+            start.elapsed(),
+        );
+        Some(found.map_err(EitherError::A)?)
+    };
+    let mut readable = Vec::with_capacity(keys.len());
+    for key in keys {
+        let row = match &rows {
+            Some(rows) => rows
+                .get(key.as_str())
+                .map(|row| (row.value, row.generation)),
+            None => get_kv_entity(db, space_id, key)
+                .await
+                .map_err(EitherError::A)?
+                .map(|row| (row.value, row.generation)),
+        };
+        let Some((hash, generation)) = row else {
+            readable.push(false);
+            continue;
+        };
+        readable.push(
+            store
+                .read(space_id, &hash, generation)
+                .await
+                .map_err(EitherError::B)?
+                .is_some(),
+        );
+    }
+    Ok(readable)
 }
 
 /// The stored content of a live `current_kv` row; `None` when the block is
@@ -10565,6 +10869,282 @@ mod test {
             self.inner.cleanup_stages(space, hash, generation).await
         }
     }
+    /// Records, for each storage hook, whether the SQLite writer lock was free
+    /// and whether it ran inside `at_rest::write_locked`:
+    /// (hook, writer lock free, inside `write_locked`).
+    type HookLog = Arc<parking_lot::Mutex<Vec<(&'static str, bool, bool)>>>;
+    #[derive(Clone, Default)]
+    struct LockProbeStore {
+        inner: MemoryStore,
+        lock: Arc<std::sync::OnceLock<Arc<tokio::sync::Mutex<()>>>>,
+        log: HookLog,
+    }
+    impl LockProbeStore {
+        fn record(&self, hook: &'static str) {
+            let free = self.lock.get().expect("lock installed").try_lock().is_ok();
+            let scoped = crate::at_rest::in_write_lock();
+            self.log.lock().push((hook, free, scoped));
+        }
+        fn take(&self) -> Vec<(&'static str, bool, bool)> {
+            std::mem::take(&mut *self.log.lock())
+        }
+    }
+    #[async_trait::async_trait]
+    impl StorageSetup for LockProbeStore {
+        type Error = std::io::Error;
+        async fn create(&self, space: &SpaceId) -> Result<(), Self::Error> {
+            self.inner.create(space).await
+        }
+    }
+    #[async_trait::async_trait]
+    impl ImmutableReadStore for LockProbeStore {
+        type Error = std::io::Error;
+        type Readable = futures::io::Cursor<Vec<u8>>;
+        async fn contains(
+            &self,
+            space: &SpaceId,
+            hash: &Hash,
+            generation: i64,
+        ) -> Result<bool, Self::Error> {
+            self.inner.contains(space, hash, generation).await
+        }
+        fn prepares(&self) -> bool {
+            true
+        }
+        async fn read(
+            &self,
+            space: &SpaceId,
+            hash: &Hash,
+            generation: i64,
+        ) -> Result<Option<Content<Self::Readable>>, Self::Error> {
+            self.record("read");
+            self.inner.read(space, hash, generation).await
+        }
+        async fn read_range(
+            &self,
+            space: &SpaceId,
+            hash: &Hash,
+            generation: i64,
+            range: crate::storage::ByteRangeSpec,
+        ) -> Result<Option<crate::storage::RangeRead<Self::Readable>>, Self::Error> {
+            self.inner.read_range(space, hash, generation, range).await
+        }
+    }
+    #[async_trait::async_trait]
+    impl ImmutableWriteStore<crate::storage::memory::MemoryStaging> for LockProbeStore {
+        type Error = std::io::Error;
+        async fn prepare_write(&self, _space: &SpaceId) -> Result<(), Self::Error> {
+            self.record("prepare_write");
+            Ok(())
+        }
+        async fn persist(
+            &self,
+            space: &SpaceId,
+            stage: HashBuffer<Vec<u8>>,
+            generation: i64,
+        ) -> Result<Hash, Self::Error> {
+            self.record("persist");
+            self.inner.persist(space, stage, generation).await
+        }
+    }
+    #[async_trait::async_trait]
+    impl ImmutableDeleteStore for LockProbeStore {
+        type Error = std::io::Error;
+        async fn remove(
+            &self,
+            space: &SpaceId,
+            hash: &Hash,
+            generation: i64,
+        ) -> Result<Option<()>, Self::Error> {
+            self.inner.remove(space, hash, generation).await
+        }
+        async fn cleanup_stages(
+            &self,
+            space: &SpaceId,
+            hash: &Hash,
+            generation: i64,
+        ) -> Result<(), Self::Error> {
+            self.inner.cleanup_stages(space, hash, generation).await
+        }
+    }
+
+    /// A node-made invocation of `caps` (`(space, path, ability)`), as
+    /// [`SpaceDatabase::invoke_internal_kv_put`] builds one.
+    fn internal_test_invocation(caps: &[(&SpaceId, &Path, &str)]) -> Invocation {
+        let jwk = JWK::generate_ed25519().unwrap();
+        let did = DID_METHODS.generate(&jwk, "key").unwrap().to_string();
+        let verification_method = format!("{did}#{}", did.rsplit(':').next().unwrap());
+        let delegation = tinycloud_auth::ipld_core::cid::Cid::new_v1(
+            0x55,
+            tinycloud_auth::multihash_codetable::Code::Blake3_256.digest(b"prepare-probe"),
+        );
+        let signed = make_invocation(
+            caps.iter()
+                .map(|(space, path, ability)| {
+                    (
+                        (*space).clone().to_resource(
+                            "kv".parse().unwrap(),
+                            Some((*path).clone()),
+                            None,
+                            None,
+                        ),
+                        vec![ability.parse().unwrap()],
+                    )
+                })
+                .collect::<Vec<_>>(),
+            &delegation,
+            &jwk,
+            &verification_method,
+            (OffsetDateTime::now_utc() + time::Duration::minutes(5)).unix_timestamp() as f64,
+            InvocationOptions {
+                proof: Some(vec![]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let encoded = signed.encode().unwrap().into_bytes();
+        crate::events::SerializedEvent(
+            crate::util::InvocationInfo::try_from(signed).unwrap(),
+            encoded,
+        )
+    }
+
+    /// TC-887 invariant: a block store's own database writes (creating or
+    /// restoring a space's at-rest data key) happen only in `prepare_write`,
+    /// which runs after the preupload transaction authorized the invocation
+    /// and found its spaces hosted, with the SQLite writer lock free and
+    /// outside `at_rest::write_locked`. Work under the writer lock (a
+    /// protected legacy upload) runs inside `write_locked`, where key
+    /// providers only look keys up. A key-store write under the lock would
+    /// deadlock a SQLite node. A refused invocation prepares nothing.
+    #[tokio::test]
+    async fn storage_prepares_spaces_after_authorization_and_before_the_writer_lock() {
+        use crate::storage::memory::MemoryStaging;
+        use futures::io::AsyncWriteExt;
+        let directory = tempfile::tempdir().unwrap();
+        let url = format!(
+            "sqlite://{}?mode=rwc",
+            directory.path().join("probe.sqlite").display()
+        );
+        let storage = LockProbeStore::default();
+        let db = SpaceDatabase::new(
+            Database::connect(url).await.unwrap(),
+            storage.clone(),
+            StaticSecret::new(vec![0; 32]).unwrap(),
+        )
+        .await
+        .unwrap();
+        let lock = db
+            .sqlite_writer_lock()
+            .expect("a SQLite file node has a writer lock");
+        assert!(storage.lock.set(lock).is_ok());
+        let stage = |bytes: &'static [u8]| async move {
+            let mut stage = HashBuffer::new(Vec::new());
+            stage.write_all(bytes).await.unwrap();
+            stage
+        };
+
+        let unhosted = test_space_id("prepare-probe-unhosted");
+        let refused = db
+            .invoke_internal_kv_put::<MemoryStaging>(
+                unhosted,
+                "probe/value".parse().unwrap(),
+                Metadata(Default::default()),
+                stage(b"refused").await,
+                None,
+            )
+            .await;
+        assert!(
+            matches!(refused, Err(TxStoreError::Tx(TxError::SpaceNotFound))),
+            "an unhosted space is refused"
+        );
+        assert!(
+            storage.take().is_empty(),
+            "a refused invocation prepares nothing"
+        );
+
+        let space = test_space_id("prepare-probe");
+        space::ActiveModel {
+            id: Set(SpaceIdWrap(space.clone())),
+        }
+        .insert(&db.conn)
+        .await
+        .unwrap();
+
+        // An ordinary put uploads lock-free, outside `write_locked`.
+        let a: Path = "probe/a".parse().unwrap();
+        let put = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            db.invoke_internal_kv_put::<MemoryStaging>(
+                space.clone(),
+                a.clone(),
+                Metadata(Default::default()),
+                stage(b"a").await,
+                None,
+            ),
+        )
+        .await
+        .expect("kv put must not hang");
+        assert!(put.is_ok());
+        assert_eq!(
+            storage.take(),
+            vec![("prepare_write", true, false), ("persist", true, false)]
+        );
+
+        // A protected legacy put uploads under the writer lock, write-locked.
+        let legacy: Path = "xyz.tinycloud.tinychat/connectors/fireflies/transcript/probe"
+            .parse()
+            .unwrap();
+        db.invoke_internal_kv_put::<MemoryStaging>(
+            space.clone(),
+            legacy,
+            Metadata(Default::default()),
+            stage(b"legacy").await,
+            None,
+        )
+        .await
+        .map_err(|e| e.to_string())
+        .unwrap();
+        assert_eq!(
+            storage.take(),
+            vec![("prepare_write", true, false), ("persist", false, true)]
+        );
+
+        // A get beside a put reads after COMMIT (TC-2986): lock-free and
+        // outside `write_locked`, so the store may restore a lost key there.
+        let b: Path = "probe/b".parse().unwrap();
+        let invocation = internal_test_invocation(&[
+            (&space, &a, "tinycloud.kv/get"),
+            (&space, &b, "tinycloud.kv/put"),
+        ]);
+        let mut inputs = HashMap::new();
+        inputs.insert(
+            (space.clone(), b.clone()),
+            (Metadata(Default::default()), stage(b"b").await),
+        );
+        let (_, outcomes) = db
+            .invoke_with_options_mode::<MemoryStaging>(
+                invocation,
+                inputs,
+                KvInvokeOptions::default(),
+                InvokeMode::Internal,
+            )
+            .await
+            .map_err(|e| e.to_string())
+            .unwrap();
+        assert!(outcomes
+            .iter()
+            .any(|o| matches!(o, InvocationOutcome::KvRead(Some(_)))));
+        assert_eq!(
+            storage.take(),
+            vec![
+                ("prepare_write", true, false),
+                ("persist", true, false),
+                ("read", true, false),
+            ]
+        );
+    }
+
     #[tokio::test]
     async fn legacy_freeze_ack_waits_for_actual_in_flight_kv_storage_and_commit() {
         use crate::storage::memory::MemoryStaging;
@@ -12175,6 +12755,233 @@ mod test {
         }
     }
 
+    async fn assert_child_seeks<C: ConnectionTrait>(conn: &C) {
+        // More punctuation siblings than fit in the walk, before the first
+        // physical row for "a". "a!" is both a file and a folder.
+        let mut keys = vec![
+            "a/x", "a!", "a!/x", "a!0", "a!1", "a!2", "a!3", "a!4", "a-", "a.", "a0", "b", "b/z",
+            "é/y", "日本", "z/y/z", "/nested", "gone",
+        ];
+        if conn.get_database_backend() == DbBackend::Sqlite {
+            keys.extend(["a\0", "a\0x/y"]);
+        }
+        let mut all = keys
+            .iter()
+            .map(|key| format!("é_%/{key}"))
+            .collect::<Vec<_>>();
+        all.extend([
+            "é_%".into(),
+            "é_%/".into(),
+            "é_%0".into(),
+            "É_%/other".into(),
+            "long/a!".into(),
+            "long/a!!".into(),
+            "long/a!!!".into(),
+            "long/a!!!!".into(),
+            format!("long/a-{}", "x".repeat(600)),
+            "long/a/x".into(),
+            "z".into(),
+        ]);
+        // A whole initial range can belong to one subtree. We must
+        // continue past it for lookahead, including after a cursor.
+        all.extend((0..20).map(|i| format!("dense/b/{i}")));
+        all.extend([
+            "dense/a".into(),
+            "dense/b".into(),
+            "dense/c".into(),
+            "dense/d".into(),
+        ]);
+        let space = seed_kv_keys(
+            conn,
+            "child-seeks",
+            &all.iter().map(String::as_str).collect::<Vec<_>>(),
+        )
+        .await;
+        conn.execute_unprepared("UPDATE current_kv SET deleted = TRUE WHERE key = 'é_%/gone'")
+            .await
+            .unwrap();
+        for folder in ["", "é_%", "é_%/", "é_%/a", "long", "dense", "empty"] {
+            let prefix: Path = folder.parse().unwrap();
+            let base = if folder.is_empty() {
+                String::new()
+            } else {
+                format!("{folder}/")
+            };
+            let expected = all
+                .iter()
+                .filter(|key| *key != "é_%/gone")
+                .filter_map(|key| key.strip_prefix(&base))
+                .filter(|tail| !tail.is_empty())
+                .map(|tail| format!("{base}{}", tail.split('/').next().unwrap()))
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
+                .collect::<Vec<_>>();
+            for size in [1, 2, 4, 100] {
+                let mut after = None;
+                let mut got = Vec::new();
+                loop {
+                    let (page, more, next) =
+                        list_children_with_plan(conn, &space, &prefix, size, after.as_ref(), true)
+                            .await
+                            .unwrap();
+                    assert!(page.len() <= size);
+                    got.extend(page.iter().map(ToString::to_string));
+                    assert_eq!(more, got.len() < expected.len(), "{got:?}");
+                    assert_eq!(next, if more { page.last().cloned() } else { None });
+                    if !more {
+                        break;
+                    }
+                    assert!(next.is_some() && next > after);
+                    after = next;
+                }
+                assert_eq!(got, expected);
+            }
+        }
+    }
+
+    async fn assert_child_seeks_long_paths<C: ConnectionTrait>(conn: &C) {
+        let long = "x".repeat(600);
+        let mut keys = Vec::new();
+        for folder in [&long[..], "short"] {
+            // With a one-child page, the fifth key is the cutoff. The later
+            // "a/x" sorts before every "a!" child after grouping.
+            keys.extend((0..4).map(|i| format!("{folder}/a!{i}")));
+            if folder == "short" {
+                keys.push(format!("{folder}/a-/{long}"));
+            } else {
+                keys.push(format!("{folder}/a-"));
+            }
+            keys.push(format!("{folder}/a/x"));
+            keys.extend((0..16).map(|i| format!("{folder}/tail{i:02}")));
+        }
+        let space = seed_kv_keys(
+            conn,
+            "long-paths",
+            &keys.iter().map(String::as_str).collect::<Vec<_>>(),
+        )
+        .await;
+        for folder in [&long[..], "short"] {
+            let prefix: Path = folder.parse().unwrap();
+            let sql = child_seeks(
+                conn.get_database_backend(),
+                &space,
+                &format!("{folder}/"),
+                1,
+                None,
+            )
+            .unwrap();
+            // Five representatives and one recovered prefix. No linear tail.
+            assert_eq!(conn.query_all(sql).await.unwrap().len(), 6);
+            let page = list_children_with_plan(conn, &space, &prefix, 1, None, true)
+                .await
+                .unwrap();
+            let expected = list_children_with_plan(conn, &space, &prefix, 1, None, false)
+                .await
+                .unwrap();
+            assert_eq!(page, expected);
+            assert_eq!(page.0[0].as_str(), format!("{folder}/a"));
+        }
+    }
+
+    #[tokio::test]
+    async fn sqlite_child_seeks_long_paths() {
+        assert_child_seeks_long_paths(&get_db().await.unwrap().conn).await;
+    }
+
+    #[tokio::test]
+    async fn postgres_child_seeks_long_paths() {
+        let Some(fixture) =
+            crate::test_support::PostgresTestSchema::new("postgres_child_seeks_long_paths").await
+        else {
+            return;
+        };
+        assert_child_seeks_long_paths(&fixture.conn).await;
+    }
+
+    #[tokio::test]
+    async fn postgres_child_seeks_cache_tracks_index_changes() {
+        let Some(fixture) =
+            crate::test_support::PostgresTestSchema::new("postgres_child_seeks_cache").await
+        else {
+            return;
+        };
+        let mut db = SpaceDatabase::new(
+            fixture.conn.clone(),
+            MemoryStore::default(),
+            StaticSecret::new(vec![0; 32]).unwrap(),
+        )
+        .await
+        .unwrap();
+        let space = seed_kv_keys(&db.conn, "cache", &["a/1", "a/2", "b", "c"]).await;
+        let root: Path = "".parse().unwrap();
+        let expected = list_children_with_plan(&db.conn, &space, &root, 2, None, false)
+            .await
+            .unwrap();
+        let probes = Arc::new(AtomicU64::new(0));
+        let seeks = Arc::new(AtomicU64::new(0));
+        let (p, s) = (probes.clone(), seeks.clone());
+        db.conn.set_metric_callback(move |info| {
+            if info.statement.sql.contains("FROM pg_class c") {
+                p.fetch_add(1, Ordering::SeqCst);
+            }
+            if info.statement.sql.contains("WITH RECURSIVE") {
+                s.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        let clone = db.clone();
+        let list = || db.list_direct_children_bounded(&space, &root, 2, None);
+        let (a, b) = tokio::join!(
+            list(),
+            clone.list_direct_children_bounded(&space, &root, 2, None)
+        );
+        assert_eq!(a.unwrap(), expected);
+        assert_eq!(b.unwrap(), expected);
+        assert_eq!(probes.load(Ordering::SeqCst), 1);
+        assert_eq!(seeks.load(Ordering::SeqCst), 2);
+
+        // Expire the deadline directly instead of sleeping during the test.
+        db.conn
+            .execute_unprepared("DROP INDEX idx_current_kv_space_deleted_key_c")
+            .await
+            .unwrap();
+        db.child_seeks.entry.lock().await.as_mut().unwrap().0 = Instant::now();
+        assert_eq!(list().await.unwrap(), expected);
+        assert_eq!(list().await.unwrap(), expected);
+        assert_eq!(probes.load(Ordering::SeqCst), 2);
+        assert_eq!(seeks.load(Ordering::SeqCst), 2);
+
+        db.conn.execute_unprepared(r#"CREATE INDEX CONCURRENTLY idx_current_kv_space_deleted_key_c ON current_kv (space, deleted, (key COLLATE "C"))"#).await.unwrap();
+        assert_eq!(list().await.unwrap(), expected);
+        assert_eq!(probes.load(Ordering::SeqCst), 2);
+        assert_eq!(seeks.load(Ordering::SeqCst), 2);
+        db.child_seeks.entry.lock().await.as_mut().unwrap().0 = Instant::now();
+        assert_eq!(list().await.unwrap(), expected);
+        assert_eq!(probes.load(Ordering::SeqCst), 3);
+        assert_eq!(seeks.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn sqlite_child_seeks() {
+        assert_child_seeks(&get_db().await.unwrap().conn).await;
+    }
+
+    #[tokio::test]
+    async fn postgres_child_seeks() {
+        let Some(fixture) =
+            crate::test_support::PostgresTestSchema::new("postgres_child_seeks").await
+        else {
+            return;
+        };
+        assert!(
+            crate::migrations::m20261020_000000_current_kv_key_c_index::supports_child_seeks(
+                &fixture.conn
+            )
+            .await
+            .unwrap()
+        );
+        assert_child_seeks(&fixture.conn).await;
+    }
+
     #[tokio::test]
     async fn bounded_kv_list_counts_distinct_keys_in_order() {
         use sea_orm::ActiveValue::Set;
@@ -12621,6 +13428,179 @@ mod test {
         };
         // `unnest($3)` takes any number of keys in one statement.
         assert_kv_lookup_statement_counts(&mut fixture.conn.clone(), 1).await;
+    }
+
+    /// A block store holding only `present`; reading `broken` fails. Counts
+    /// the reads it serves.
+    struct ScriptedStore {
+        present: HashSet<Hash>,
+        broken: Option<Hash>,
+        reads: AtomicU64,
+    }
+
+    #[async_trait::async_trait]
+    impl ImmutableReadStore for ScriptedStore {
+        type Error = std::io::Error;
+        type Readable = futures::io::Cursor<Vec<u8>>;
+        async fn contains(
+            &self,
+            _space: &SpaceId,
+            hash: &Hash,
+            _generation: i64,
+        ) -> Result<bool, Self::Error> {
+            Ok(self.present.contains(hash))
+        }
+        async fn read(
+            &self,
+            _space: &SpaceId,
+            hash: &Hash,
+            _generation: i64,
+        ) -> Result<Option<Content<Self::Readable>>, Self::Error> {
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            if self.broken == Some(*hash) {
+                return Err(std::io::Error::other("store unavailable"));
+            }
+            Ok(self
+                .present
+                .contains(hash)
+                .then(|| Content::new(0, futures::io::Cursor::new(Vec::new()))))
+        }
+        async fn read_range(
+            &self,
+            _space: &SpaceId,
+            _hash: &Hash,
+            _generation: i64,
+            _range: crate::storage::ByteRangeSpec,
+        ) -> Result<Option<crate::storage::RangeRead<Self::Readable>>, Self::Error> {
+            unreachable!("folder classification never reads a range")
+        }
+    }
+
+    /// `readable_kv_keys` answers, key for key and in order, what `get_kv`
+    /// answers one key at a time: a live row with its block is readable; a
+    /// live row whose block is missing, a deleted row, and a name with no row
+    /// (a folder) are not; a store error is an error. It sends one row
+    /// statement where the point lookups send one per key, and opens the
+    /// block of every live row and of nothing else.
+    async fn assert_readable_kv_keys_match_kv_get(conn: &mut sea_orm::DatabaseConnection) {
+        let keys = [
+            "docs/a.md",
+            "docs/both",
+            "docs/both/inner.md",
+            "docs/gone.md",
+            "docs/dead.md",
+            "docs/z.md",
+        ];
+        let space = seed_kv_keys_with_ids(&*conn, "readable-keys", &keys, "readable-").await;
+        let value = |key: &str| crate::hash::hash(format!("block:{key}").as_bytes());
+        for key in keys {
+            current_kv::Entity::update_many()
+                .col_expr(current_kv::Column::Value, Expr::value(value(key)))
+                .filter(current_kv::Column::Space.eq(SpaceIdWrap(space.clone())))
+                .filter(current_kv::Column::Key.eq(crate::types::Path(key.parse().unwrap())))
+                .exec(&*conn)
+                .await
+                .unwrap();
+        }
+        current_kv::Entity::update_many()
+            .col_expr(current_kv::Column::Deleted, Expr::value(true))
+            .filter(current_kv::Column::Space.eq(SpaceIdWrap(space.clone())))
+            .filter(current_kv::Column::Key.eq(crate::types::Path("docs/dead.md".parse().unwrap())))
+            .exec(&*conn)
+            .await
+            .unwrap();
+        let store = |broken: Option<&str>| ScriptedStore {
+            present: ["docs/a.md", "docs/both", "docs/dead.md", "docs/z.md"]
+                .into_iter()
+                .map(value)
+                .collect(),
+            broken: broken.map(value),
+            reads: AtomicU64::new(0),
+        };
+        let children = [
+            "docs/a.md",
+            "docs/both",
+            "docs/folder",
+            "docs/gone.md",
+            "docs/dead.md",
+            "docs/z.md",
+        ]
+        .into_iter()
+        .map(|key| key.parse::<Path>().unwrap())
+        .collect::<Vec<_>>();
+
+        let counter = Arc::new(AtomicU64::new(0));
+        let counted = Arc::clone(&counter);
+        conn.set_metric_callback(move |_| {
+            counted.fetch_add(1, Ordering::SeqCst);
+        });
+        let conn = &*conn;
+
+        let point = store(None);
+        let before = counter.load(Ordering::SeqCst);
+        let mut expected = Vec::new();
+        for key in &children {
+            expected.push(get_kv(conn, &point, &space, key).await.unwrap().is_some());
+        }
+        let point_statements = counter.load(Ordering::SeqCst) - before;
+        assert_eq!(expected, [true, true, false, false, false, true]);
+
+        let batched = store(None);
+        let before = counter.load(Ordering::SeqCst);
+        let readable = readable_kv_keys(conn, &batched, &space, &children)
+            .await
+            .unwrap();
+        let batch_statements = counter.load(Ordering::SeqCst) - before;
+        assert_eq!(readable, expected);
+        assert_eq!(point_statements, children.len() as u64);
+        assert_eq!(batch_statements, 1);
+        assert_eq!(
+            batched.reads.load(Ordering::SeqCst),
+            point.reads.load(Ordering::SeqCst),
+            "the same blocks are opened"
+        );
+        assert_eq!(batched.reads.load(Ordering::SeqCst), 4);
+
+        assert!(readable_kv_keys(conn, &store(None), &space, &[])
+            .await
+            .unwrap()
+            .is_empty());
+        let broken = store(Some("docs/z.md"));
+        assert!(get_kv(conn, &broken, &space, &children[5]).await.is_err());
+        assert!(matches!(
+            readable_kv_keys(conn, &broken, &space, &children).await,
+            Err(EitherError::B(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn sqlite_readable_kv_keys_match_kv_get() {
+        let mut conn = get_db().await.unwrap().conn;
+        assert_readable_kv_keys_match_kv_get(&mut conn).await;
+    }
+
+    #[tokio::test]
+    async fn postgres_readable_kv_keys_match_kv_get() {
+        let Some(fixture) =
+            crate::test_support::PostgresTestSchema::new("postgres_readable_kv_keys_match_kv_get")
+                .await
+        else {
+            return;
+        };
+        assert_readable_kv_keys_match_kv_get(&mut fixture.conn.clone()).await;
+    }
+
+    /// A row lookup that fails is the listing's error, as a point lookup's is.
+    #[tokio::test]
+    async fn failed_readable_kv_keys_lookup_is_an_error() {
+        let db = get_db().await.unwrap();
+        let fixture = seed_kv_lookup_fixture(&db.conn).await;
+        let (space, keys) = &fixture[0];
+        db.conn.clone().close().await.unwrap();
+        assert!(matches!(
+            db.kv_readable_keys(space, &keys[..2]).await,
+            Err(EitherError::A(_))
+        ));
     }
 
     /// A lookup that fails is not a panic or a hang: the first capability of

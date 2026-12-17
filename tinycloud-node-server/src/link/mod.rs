@@ -11,12 +11,13 @@
 //!
 //! Trust boundary
 //!
-//! `link enable`/`link renew`/`link disable` link the KeyProvider library
-//! in-process the same way `node key backup` does (see
+//! `link enable`/`link renew`/`link disable`/`link auth`/`link revoke` link the
+//! KeyProvider library in-process the same way `node key backup` does (see
 //! `docs/specs/node-control-plane-v1.md` §3.7). Secret key material stays in
 //! memory only long enough to derive the node's `did:key` and Ed25519 signing
-//! keypair to sign the canonical service payloads; it is never sent over the
-//! control API and never written unencrypted.
+//! keypair to sign OpenKey node proofs and compact UCAN invocations; it is
+//! never sent over the control API and never written unencrypted.
+pub mod auth;
 pub mod client;
 pub mod csr;
 pub mod ip;
@@ -25,6 +26,22 @@ pub mod state;
 
 pub mod commands;
 pub mod proxy;
+
+use rand::{rngs::OsRng, RngCore};
+
+const GENERATED_NAME_ALPHABET: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";
+
+/// Generate a random DNS-safe node label (`tc-<12 lowercase base32 chars>`).
+pub fn generate_name_label() -> String {
+    let mut bytes = [0u8; 12];
+    OsRng.fill_bytes(&mut bytes);
+    let mut out = String::with_capacity(15);
+    out.push_str("tc-");
+    for byte in bytes {
+        out.push(GENERATED_NAME_ALPHABET[(byte & 31) as usize] as char);
+    }
+    out
+}
 
 /// Domain the link service issues certs under.
 pub const DOMAIN_SUFFIX: &str = "local.tinycloud.link";
@@ -58,13 +75,34 @@ pub enum LinkError {
     #[error("link service HTTP call failed: {0}")]
     Http(String),
 
-    #[error("name `{name}` is already claimed by a different subject at the link service")]
+    #[error("name `{name}` is already claimed by a different owner at the link service")]
     NameConflict { name: String, body: String },
 
+    #[error("node authorization required: {message}")]
+    DelegationRequired {
+        start_url: Option<String>,
+        message: String,
+    },
+
     #[error(
-        "link service rejected `{name}` for a stale sequence — local state has fallen behind the service's record: {body}"
+        "node delegation has expired — re-authorize with `tinycloud-node node link auth --renew`"
     )]
-    StaleSequence { name: String, body: String },
+    DelegationExpired,
+
+    #[error("node delegation was revoked — re-authorize with `tinycloud-node node link auth`")]
+    DelegationRevoked,
+
+    #[error("terms of service update required — re-authorize with `tinycloud-node node link auth --renew`")]
+    TosUpdateRequired,
+
+    #[error("node delegation does not permit this operation — re-authorize with `tinycloud-node node link auth --renew`")]
+    NotPermitted,
+
+    #[error("account name limit reached at the link service")]
+    NameLimitReached,
+
+    #[error("timed out waiting for OpenKey authorization approval")]
+    ApprovalTimeout,
 
     #[error(
         "link service rate-limited the request{}",
@@ -179,5 +217,21 @@ mod tests {
     #[::core::prelude::v1::test]
     fn normalize_name_label_rejects_punycode_prefix() {
         assert!(normalize_name_label("xn--abc").is_err());
+    }
+
+    #[::core::prelude::v1::test]
+    fn generate_name_label_produces_valid_base32_labels() {
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..16 {
+            let label = generate_name_label();
+            assert_eq!(label.len(), 15);
+            assert!(label.starts_with("tc-"));
+            assert!(label[3..]
+                .bytes()
+                .all(|b| matches!(b, b'a'..=b'z' | b'2'..=b'7')));
+            assert_eq!(normalize_name_label(&label).unwrap(), label);
+            seen.insert(label);
+        }
+        assert_eq!(seen.len(), 16);
     }
 }

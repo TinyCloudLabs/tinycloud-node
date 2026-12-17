@@ -4,6 +4,7 @@
 //! master; everything here is the shadow copy's vocabulary. Nothing in this
 //! module is reached unless `[sql_store] enabled = true`.
 
+pub mod hydrate;
 pub mod key;
 pub mod local;
 pub mod manifest;

@@ -27,18 +27,38 @@
 //! arrive with P4.2-P4.4; this module enforces the pairs, the epoch and the
 //! compare-and-set.
 
+use std::time::{Duration, Instant};
+
 use sea_orm::{
     sea_query::{Expr, OnConflict},
     ActiveValue::Set,
     ColumnTrait, ConnectionTrait, DbBackend, EntityTrait, QueryFilter, SqlErr,
 };
+use time::{format_description::well_known::Rfc3339, Duration as TimeDuration, OffsetDateTime};
 
 use super::key::DbRef;
-use super::manifest::{check_db, now_timestamp};
-use crate::models::sql_store_mode as row;
+use super::manifest::{canonical_timestamp_from, check_db, now_timestamp};
+use crate::models::{
+    sql_store_manifest as manifest, sql_store_mode as row, sql_store_node_version as node_version,
+};
 
 /// Longest `owner_node` the `varchar(255)` column holds.
 const MAX_OWNER_CHARS: usize = 255;
+
+/// Longest `version` the `varchar(64)` column in `sql_store_node_version` holds.
+const MAX_VERSION_CHARS: usize = 64;
+
+/// Default lease TTL held by a store-master owner (`design §7`).
+pub const DEFAULT_LEASE_TTL: Duration = Duration::from_secs(30);
+
+/// Default background heartbeat renewal interval for a store-master lease (`design §7`).
+pub const DEFAULT_LEASE_RENEW_INTERVAL: Duration = Duration::from_secs(10);
+
+/// Default monotonic safety margin subtracted from lease TTL before stopping acks (`design §7`).
+pub const DEFAULT_LEASE_SAFETY_MARGIN: Duration = Duration::from_secs(5);
+
+/// Default clock-skew safety margin waited past `lease_expires_at` before marking `owner_lost` (`design §7`).
+pub const DEFAULT_CLAIM_CLOCK_SKEW_MARGIN: Duration = Duration::from_secs(5);
 
 /// Where one SQL database is mastered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -163,7 +183,28 @@ pub struct ModeRow {
     pub mode: StoreMode,
     pub epoch: i64,
     pub owner_node: Option<String>,
+    pub lease_holder: Option<String>,
+    pub lease_expires_at: Option<String>,
     pub mode_changed_at: String,
+    pub cutover_revision: Option<i64>,
+    pub owner_lost_evidence: Option<String>,
+}
+
+/// A granted or renewed store-master lease along with its local monotonic
+/// safety deadline (`safe_until`, `design §7`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LeaseGrant {
+    pub epoch: i64,
+    pub holder: String,
+    pub expires_at: String,
+    pub safe_until: Instant,
+}
+
+impl LeaseGrant {
+    /// Whether the monotonic deadline `safe_until` is still strictly in the future.
+    pub fn is_valid_at(&self, now: Instant) -> bool {
+        now < self.safe_until
+    }
 }
 
 impl ModeRow {
@@ -196,8 +237,301 @@ pub async fn read_mode<C: ConnectionTrait>(
         mode: StoreMode::parse(&model.mode).ok_or(ModeError::Unknown)?,
         epoch: model.epoch,
         owner_node: model.owner_node,
+        lease_holder: model.lease_holder,
+        lease_expires_at: model.lease_expires_at,
         mode_changed_at: model.mode_changed_at,
+        cutover_revision: model.cutover_revision,
+        owner_lost_evidence: model.owner_lost_evidence,
     }))
+}
+
+fn duration_to_time(duration: Duration) -> Result<TimeDuration, ModeError> {
+    TimeDuration::try_from(duration).map_err(|_| ModeError::Invalid("duration out of range"))
+}
+
+fn validate_holder(holder: &str) -> Result<(), ModeError> {
+    if holder.is_empty() {
+        return Err(ModeError::Invalid("owner node id is empty"));
+    }
+    if holder.chars().count() > MAX_OWNER_CHARS {
+        return Err(ModeError::Invalid("owner node id too long"));
+    }
+    Ok(())
+}
+
+/// Record or heartbeat a node's software version and artifact-freeze capability
+/// in `sql_store_node_version` (`design §6.1`).
+pub async fn record_node_version<C: ConnectionTrait>(
+    conn: &C,
+    node_id: &str,
+    version: &str,
+    supports_artifact_freeze: bool,
+) -> Result<(), ModeError> {
+    validate_holder(node_id)?;
+    if version.is_empty() {
+        return Err(ModeError::Invalid("node version is empty"));
+    }
+    if version.chars().count() > MAX_VERSION_CHARS {
+        return Err(ModeError::Invalid("node version too long"));
+    }
+    let model = node_version::ActiveModel {
+        node_id: Set(node_id.to_owned()),
+        version: Set(version.to_owned()),
+        supports_artifact_freeze: Set(supports_artifact_freeze),
+        last_seen_at: Set(now_timestamp()),
+    };
+    node_version::Entity::insert(model)
+        .on_conflict(
+            OnConflict::column(node_version::Column::NodeId)
+                .update_columns([
+                    node_version::Column::Version,
+                    node_version::Column::SupportsArtifactFreeze,
+                    node_version::Column::LastSeenAt,
+                ])
+                .to_owned(),
+        )
+        .exec(conn)
+        .await?;
+    Ok(())
+}
+
+/// Returns `true` only when at least one active node was seen within
+/// `active_window` AND every active node reports `supports_artifact_freeze`
+/// (`design §6.1`).
+pub async fn all_active_nodes_support_freeze<C: ConnectionTrait>(
+    conn: &C,
+    active_window: Duration,
+) -> Result<bool, ModeError> {
+    let window = duration_to_time(active_window)?;
+    let cutoff = OffsetDateTime::now_utc() - window;
+    let rows = node_version::Entity::find().all(conn).await?;
+    let mut active_count = 0usize;
+    for entry in rows {
+        let Ok(seen) = OffsetDateTime::parse(&entry.last_seen_at, &Rfc3339) else {
+            return Ok(false);
+        };
+        if seen >= cutoff {
+            if !entry.supports_artifact_freeze {
+                return Ok(false);
+            }
+            active_count += 1;
+        }
+    }
+    Ok(active_count > 0)
+}
+
+/// Acquire or renew a store-master lease for `holder` at `expected_epoch`
+/// (`design §7`). Captures the monotonic `Instant` before the database round
+/// trip so `safe_until` never overstates remaining lease lifetime.
+pub async fn acquire_or_renew_lease<C: ConnectionTrait>(
+    conn: &C,
+    db: &DbRef<'_>,
+    holder: &str,
+    expected_epoch: i64,
+    ttl: Duration,
+    safety_margin: Duration,
+) -> Result<LeaseGrant, ModeError> {
+    check(db)?;
+    validate_holder(holder)?;
+    let ttl_time = duration_to_time(ttl)?;
+    let started = Instant::now();
+    let expires_at = canonical_timestamp_from(OffsetDateTime::now_utc() + ttl_time);
+    let safe_until = started + ttl.saturating_sub(safety_margin);
+
+    let updated = row::Entity::update_many()
+        .col_expr(row::Column::LeaseHolder, Expr::value(holder.to_owned()))
+        .col_expr(row::Column::LeaseExpiresAt, Expr::value(expires_at.clone()))
+        .filter(row::Column::Space.eq(db.space))
+        .filter(row::Column::DbId.eq(db.db_id))
+        .filter(row::Column::Mode.eq(StoreMode::StoreMaster.as_str()))
+        .filter(row::Column::Epoch.eq(expected_epoch))
+        .filter(row::Column::OwnerNode.eq(holder))
+        .exec(conn)
+        .await?;
+
+    if updated.rows_affected == 1 {
+        Ok(LeaseGrant {
+            epoch: expected_epoch,
+            holder: holder.to_owned(),
+            expires_at,
+            safe_until,
+        })
+    } else {
+        Err(ModeError::Stale)
+    }
+}
+
+/// Mark a `store_master` database `owner_lost` (bumping `epoch` by 1 and
+/// clearing its lease, `design §7`). Refused until `lease_expires_at +
+/// clock_skew_margin` has elapsed unless non-empty `provably_stopped_evidence`
+/// is supplied.
+pub async fn mark_owner_lost<C: ConnectionTrait>(
+    conn: &C,
+    db: &DbRef<'_>,
+    expected_epoch: i64,
+    clock_skew_margin: Duration,
+    provably_stopped_evidence: Option<&str>,
+) -> Result<i64, ModeError> {
+    check(db)?;
+    let current = read_mode(conn, db).await?.ok_or(ModeError::Stale)?;
+    if current.mode != StoreMode::StoreMaster || current.epoch != expected_epoch {
+        return Err(ModeError::Stale);
+    }
+    let trimmed_evidence = provably_stopped_evidence
+        .map(str::trim)
+        .filter(|e| !e.is_empty());
+    let expected_expires = if trimmed_evidence.is_none() {
+        let Some(raw_expires) = current.lease_expires_at.clone() else {
+            return Err(ModeError::Invalid(
+                "lease has not expired past clock skew margin",
+            ));
+        };
+        let expires = OffsetDateTime::parse(&raw_expires, &Rfc3339)
+            .map_err(|_| ModeError::Invalid("lease has not expired past clock skew margin"))?;
+        let skew = duration_to_time(clock_skew_margin)?;
+        if OffsetDateTime::now_utc() < expires + skew {
+            return Err(ModeError::Invalid(
+                "lease has not expired past clock skew margin",
+            ));
+        }
+        Some(raw_expires)
+    } else {
+        None
+    };
+
+    let mut update = row::Entity::update_many()
+        .col_expr(
+            row::Column::Mode,
+            Expr::value(StoreMode::OwnerLost.as_str()),
+        )
+        .col_expr(row::Column::Epoch, Expr::col(row::Column::Epoch).add(1))
+        .col_expr(
+            row::Column::LeaseHolder,
+            Expr::value(Option::<String>::None),
+        )
+        .col_expr(
+            row::Column::LeaseExpiresAt,
+            Expr::value(Option::<String>::None),
+        )
+        .col_expr(
+            row::Column::OwnerLostEvidence,
+            Expr::value(trimmed_evidence.map(str::to_owned)),
+        )
+        .col_expr(row::Column::ModeChangedAt, Expr::value(now_timestamp()))
+        .filter(row::Column::Space.eq(db.space))
+        .filter(row::Column::DbId.eq(db.db_id))
+        .filter(row::Column::Mode.eq(StoreMode::StoreMaster.as_str()))
+        .filter(row::Column::Epoch.eq(expected_epoch));
+    if let Some(raw_expires) = expected_expires {
+        update = update.filter(row::Column::LeaseExpiresAt.eq(raw_expires));
+    }
+    let updated = update.exec(conn).await?;
+
+    if updated.rows_affected == 1 {
+        Ok(expected_epoch + 1)
+    } else {
+        Err(ModeError::Stale)
+    }
+}
+
+/// Recovery source chosen when reclaiming an `owner_lost` database (`design §7`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReclaimSource {
+    /// Same owner still holds an intact local working copy at `local_seq`.
+    /// Permitted only when `claimant == owner_node` and
+    /// `local_seq >= frontier.last_seq`.
+    IntactDisk { local_seq: u64 },
+    /// Claim cleanly from the latest published store frontier.
+    StoreFrontier,
+}
+
+/// Claim or reclaim an `owner_lost` database into `store_master` (`owner_lost
+/// -> store_master`, `epoch + 1`, sets `owner_node`, clears `owner_lost_evidence`,
+/// and grants a fresh lease).
+pub async fn reclaim_owner_lost<C: ConnectionTrait>(
+    conn: &C,
+    db: &DbRef<'_>,
+    expected_epoch: i64,
+    claimant: &str,
+    source: ReclaimSource,
+    ttl: Duration,
+    safety_margin: Duration,
+) -> Result<LeaseGrant, ModeError> {
+    check(db)?;
+    validate_holder(claimant)?;
+    let ttl_time = duration_to_time(ttl)?;
+    if let ReclaimSource::IntactDisk { local_seq } = source {
+        let current = read_mode(conn, db).await?.ok_or(ModeError::Stale)?;
+        if current.mode != StoreMode::OwnerLost || current.epoch != expected_epoch {
+            return Err(ModeError::Stale);
+        }
+        if current.owner_node.as_deref() != Some(claimant) {
+            return Err(ModeError::Invalid(
+                "intact-disk reclaim requires the same owner_node",
+            ));
+        }
+        if let Some(frontier) =
+            manifest::Entity::find_by_id((db.space.to_owned(), db.db_id.to_owned()))
+                .one(conn)
+                .await?
+        {
+            let frontier_last_seq = u64::try_from(frontier.last_seq)
+                .map_err(|_| ModeError::Invalid("manifest last_seq is negative"))?;
+            if local_seq < frontier_last_seq {
+                return Err(ModeError::Invalid(
+                    "local working copy seq is behind published manifest frontier",
+                ));
+            }
+        }
+    }
+    let started = Instant::now();
+    let now_utc = OffsetDateTime::now_utc();
+    let now_str = canonical_timestamp_from(now_utc);
+    let expires_at = canonical_timestamp_from(now_utc + ttl_time);
+    let safe_until = started + ttl.saturating_sub(safety_margin);
+
+    let mut update = row::Entity::update_many()
+        .col_expr(
+            row::Column::Mode,
+            Expr::value(StoreMode::StoreMaster.as_str()),
+        )
+        .col_expr(row::Column::Epoch, Expr::col(row::Column::Epoch).add(1))
+        .col_expr(
+            row::Column::OwnerNode,
+            Expr::value(Some(claimant.to_owned())),
+        )
+        .col_expr(
+            row::Column::LeaseHolder,
+            Expr::value(Some(claimant.to_owned())),
+        )
+        .col_expr(
+            row::Column::LeaseExpiresAt,
+            Expr::value(Some(expires_at.clone())),
+        )
+        .col_expr(
+            row::Column::OwnerLostEvidence,
+            Expr::value(Option::<String>::None),
+        )
+        .col_expr(row::Column::ModeChangedAt, Expr::value(now_str))
+        .filter(row::Column::Space.eq(db.space))
+        .filter(row::Column::DbId.eq(db.db_id))
+        .filter(row::Column::Mode.eq(StoreMode::OwnerLost.as_str()))
+        .filter(row::Column::Epoch.eq(expected_epoch));
+    if matches!(source, ReclaimSource::IntactDisk { .. }) {
+        update = update.filter(row::Column::OwnerNode.eq(claimant));
+    }
+    let updated = update.exec(conn).await?;
+
+    if updated.rows_affected == 1 {
+        Ok(LeaseGrant {
+            epoch: expected_epoch + 1,
+            holder: claimant.to_owned(),
+            expires_at,
+            safe_until,
+        })
+    } else {
+        Err(ModeError::Stale)
+    }
 }
 
 /// Moves `db` from `expected` to `to` and returns the row's new epoch.
@@ -246,6 +580,7 @@ pub async fn transition_row<C: ConnectionTrait>(
             lease_expires_at: Set(None),
             mode_changed_at: Set(now),
             cutover_revision: Set(None),
+            owner_lost_evidence: Set(None),
         };
         let plain = conn.get_database_backend() == DbBackend::MySql;
         return if insert_absent(conn, first, plain).await? {
@@ -269,7 +604,9 @@ pub async fn transition_row<C: ConnectionTrait>(
         .col_expr(C::ModeChangedAt, Expr::value(now));
     update = match effect.owner {
         OwnerChange::Keep => update,
-        OwnerChange::Set => update.col_expr(C::OwnerNode, Expr::value(owner.map(str::to_owned))),
+        OwnerChange::Set => update
+            .col_expr(C::OwnerNode, Expr::value(owner.map(str::to_owned)))
+            .col_expr(C::OwnerLostEvidence, Expr::value(Option::<String>::None)),
         OwnerChange::Clear => update.col_expr(C::OwnerNode, Expr::value(Option::<String>::None)),
     };
     let changed = update
@@ -515,6 +852,7 @@ mod tests {
             lease_expires_at: Set(None),
             mode_changed_at: Set(now_timestamp()),
             cutover_revision: Set(None),
+            owner_lost_evidence: Set(None),
         }
     }
 
@@ -606,7 +944,11 @@ mod tests {
                                 mode: to,
                                 epoch,
                                 owner_node,
+                                lease_holder: None,
+                                lease_expires_at: None,
                                 mode_changed_at: String::new(),
+                                cutover_revision: None,
+                                owner_lost_evidence: None,
                             });
                         }
                     }
@@ -619,5 +961,277 @@ mod tests {
                 Ok(())
             })?;
         }
+    }
+
+    #[tokio::test]
+    async fn record_node_version_upserts_and_gate_checks_active_window() {
+        let conn = sqlite().await;
+        assert!(
+            !all_active_nodes_support_freeze(&conn, Duration::from_secs(60))
+                .await
+                .unwrap()
+        );
+
+        record_node_version(&conn, "node-a", "1.3.0", true)
+            .await
+            .unwrap();
+        assert!(
+            all_active_nodes_support_freeze(&conn, Duration::from_secs(60))
+                .await
+                .unwrap()
+        );
+
+        // An active old node blocking freeze fails the gate.
+        record_node_version(&conn, "node-b", "1.2.9", false)
+            .await
+            .unwrap();
+        assert!(
+            !all_active_nodes_support_freeze(&conn, Duration::from_secs(60))
+                .await
+                .unwrap()
+        );
+
+        // Upgrade node-b in place (upsert).
+        record_node_version(&conn, "node-b", "1.3.0", true)
+            .await
+            .unwrap();
+        assert!(
+            all_active_nodes_support_freeze(&conn, Duration::from_secs(60))
+                .await
+                .unwrap()
+        );
+
+        // Stale inactive node reporting false is outside the active window.
+        let stale_ts = canonical_timestamp_from(OffsetDateTime::now_utc() - TimeDuration::hours(2));
+        node_version::Entity::insert(node_version::ActiveModel {
+            node_id: Set("node-old".to_owned()),
+            version: Set("1.0.0".to_owned()),
+            supports_artifact_freeze: Set(false),
+            last_seen_at: Set(stale_ts),
+        })
+        .exec(&conn)
+        .await
+        .unwrap();
+        assert!(
+            all_active_nodes_support_freeze(&conn, Duration::from_secs(60))
+                .await
+                .unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn lease_acquire_renew_and_mark_owner_lost_skew_guard_and_evidence() {
+        let conn = sqlite().await;
+        let row = to_store_master(&conn).await;
+        let epoch = row.epoch;
+
+        let grant = acquire_or_renew_lease(
+            &conn,
+            &DB,
+            NODE,
+            epoch,
+            Duration::from_secs(30),
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+        assert_eq!((grant.epoch, grant.holder.as_str()), (epoch, NODE));
+        assert!(grant.is_valid_at(Instant::now()));
+
+        // Wrong owner or stale epoch cannot acquire/renew.
+        assert_eq!(
+            acquire_or_renew_lease(
+                &conn,
+                &DB,
+                "node-b",
+                epoch,
+                Duration::from_secs(30),
+                Duration::from_secs(5),
+            )
+            .await,
+            Err(ModeError::Stale)
+        );
+        assert_eq!(
+            acquire_or_renew_lease(
+                &conn,
+                &DB,
+                NODE,
+                epoch + 1,
+                Duration::from_secs(30),
+                Duration::from_secs(5),
+            )
+            .await,
+            Err(ModeError::Stale)
+        );
+
+        // Active lease cannot be marked owner_lost without evidence before skew margin.
+        assert!(matches!(
+            mark_owner_lost(&conn, &DB, epoch, DEFAULT_CLAIM_CLOCK_SKEW_MARGIN, None).await,
+            Err(ModeError::Invalid(_))
+        ));
+
+        // With explicit provably-stopped evidence, mark_owner_lost succeeds early and persists evidence.
+        let lost_epoch = mark_owner_lost(
+            &conn,
+            &DB,
+            epoch,
+            DEFAULT_CLAIM_CLOCK_SKEW_MARGIN,
+            Some("cvm-terminated:uid-99"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(lost_epoch, epoch + 1);
+        let stored = read_mode(&conn, &DB).await.unwrap().unwrap();
+        assert_eq!(stored.mode, OwnerLost);
+        assert_eq!(stored.lease_holder, None);
+        assert_eq!(stored.lease_expires_at, None);
+        assert_eq!(
+            stored.owner_lost_evidence.as_deref(),
+            Some("cvm-terminated:uid-99")
+        );
+
+        // Reclaim clears evidence, then test expiry + skew margin without evidence.
+        let reclaimed = reclaim_owner_lost(
+            &conn,
+            &DB,
+            lost_epoch,
+            NODE,
+            ReclaimSource::StoreFrontier,
+            Duration::from_secs(30),
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+        assert_eq!(reclaimed.epoch, lost_epoch + 1);
+
+        // Backdate lease_expires_at within skew margin -> still refused.
+        let near_expired =
+            canonical_timestamp_from(OffsetDateTime::now_utc() - TimeDuration::seconds(2));
+        row::Entity::update_many()
+            .col_expr(row::Column::LeaseExpiresAt, Expr::value(near_expired))
+            .filter(row::Column::Space.eq(DB.space))
+            .filter(row::Column::DbId.eq(DB.db_id))
+            .exec(&conn)
+            .await
+            .unwrap();
+        assert!(matches!(
+            mark_owner_lost(&conn, &DB, reclaimed.epoch, Duration::from_secs(10), None).await,
+            Err(ModeError::Invalid(_))
+        ));
+
+        // Past lease_expires_at + clock_skew_margin -> allowed without evidence.
+        let expired =
+            canonical_timestamp_from(OffsetDateTime::now_utc() - TimeDuration::seconds(20));
+        row::Entity::update_many()
+            .col_expr(row::Column::LeaseExpiresAt, Expr::value(expired))
+            .filter(row::Column::Space.eq(DB.space))
+            .filter(row::Column::DbId.eq(DB.db_id))
+            .exec(&conn)
+            .await
+            .unwrap();
+        let next_lost = mark_owner_lost(&conn, &DB, reclaimed.epoch, Duration::from_secs(5), None)
+            .await
+            .unwrap();
+        let stored2 = read_mode(&conn, &DB).await.unwrap().unwrap();
+        assert_eq!((stored2.mode, stored2.epoch), (OwnerLost, next_lost));
+        assert_eq!(stored2.owner_lost_evidence, None);
+    }
+
+    #[tokio::test]
+    async fn reclaim_owner_lost_enforces_same_owner_intact_disk_seq_and_clears_evidence() {
+        let conn = sqlite().await;
+        let row = to_store_master(&conn).await;
+        let lost_epoch =
+            mark_owner_lost(&conn, &DB, row.epoch, Duration::ZERO, Some("node-halted"))
+                .await
+                .unwrap();
+
+        manifest::Entity::insert(manifest::ActiveModel {
+            space: Set(DB.space.to_owned()),
+            db_id: Set(DB.db_id.to_owned()),
+            lineage: Set("00000000-0000-0000-0000-000000000001".into()),
+            epoch: Set(row.epoch),
+            revision: Set(0),
+            base_snapshot_key: Set("sql/s/main/00000000-0000-0000-0000-000000000001/s1".into()),
+            base_seq: Set(10),
+            base_checkpoint_cid: Set("cid-10".into()),
+            last_seq: Set(15),
+            publish_id: Set("pub-1".into()),
+            published_at: Set(now_timestamp()),
+            frontier_bytes: Set(128),
+        })
+        .exec(&conn)
+        .await
+        .unwrap();
+
+        // Foreign claimant cannot intact-disk reclaim.
+        assert!(matches!(
+            reclaim_owner_lost(
+                &conn,
+                &DB,
+                lost_epoch,
+                "node-b",
+                ReclaimSource::IntactDisk { local_seq: 20 },
+                Duration::from_secs(30),
+                Duration::from_secs(5),
+            )
+            .await,
+            Err(ModeError::Invalid(_))
+        ));
+
+        // Same owner with stale disk (`local_seq < frontier.last_seq`) is refused.
+        assert!(matches!(
+            reclaim_owner_lost(
+                &conn,
+                &DB,
+                lost_epoch,
+                NODE,
+                ReclaimSource::IntactDisk { local_seq: 14 },
+                Duration::from_secs(30),
+                Duration::from_secs(5),
+            )
+            .await,
+            Err(ModeError::Invalid(_))
+        ));
+
+        // Same owner with `local_seq >= frontier.last_seq` succeeds and clears evidence.
+        let grant = reclaim_owner_lost(
+            &conn,
+            &DB,
+            lost_epoch,
+            NODE,
+            ReclaimSource::IntactDisk { local_seq: 15 },
+            Duration::from_secs(30),
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+        assert_eq!((grant.epoch, grant.holder.as_str()), (lost_epoch + 1, NODE));
+        let stored = read_mode(&conn, &DB).await.unwrap().unwrap();
+        assert_eq!(stored.mode, StoreMaster);
+        assert_eq!(stored.owner_lost_evidence, None);
+
+        // Foreign claim via StoreFrontier moves owner cleanly.
+        let lost2 = mark_owner_lost(&conn, &DB, grant.epoch, Duration::ZERO, Some("reaped"))
+            .await
+            .unwrap();
+        let grant2 = reclaim_owner_lost(
+            &conn,
+            &DB,
+            lost2,
+            "node-b",
+            ReclaimSource::StoreFrontier,
+            Duration::from_secs(30),
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            (grant2.epoch, grant2.holder.as_str()),
+            (lost2 + 1, "node-b")
+        );
+        let stored2 = read_mode(&conn, &DB).await.unwrap().unwrap();
+        assert_eq!(stored2.owner_node.as_deref(), Some("node-b"));
+        assert_eq!(stored2.owner_lost_evidence, None);
     }
 }
