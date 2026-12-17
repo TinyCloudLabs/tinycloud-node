@@ -118,22 +118,30 @@ async fn postgres_alter_with_retry(manager: &SchemaManager<'_>, sql: &str) -> Re
 impl MigrationTrait for Migration {
     async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
         if manager.get_database_backend() == DbBackend::Postgres {
-            // One ALTER per table: each takes its ACCESS EXCLUSIVE lock once,
-            // under a short lock timeout, and adding nullable columns is a
-            // catalog-only change.
+            // One ALTER per table, and only when a column is missing: each
+            // takes its ACCESS EXCLUSIVE lock once, under a short lock
+            // timeout, and adding nullable columns is a catalog-only change.
+            // A table that already has every column (a fresh install builds
+            // it from the current entity) is not locked at all.
             for table in STAMP_TABLES {
-                let adds = StampCol::ALL
-                    .iter()
-                    .map(|col| {
-                        format!(
+                let mut adds = Vec::new();
+                for col in StampCol::ALL {
+                    if !manager.has_column(table, col.name()).await? {
+                        adds.push(format!(
                             "ADD COLUMN IF NOT EXISTS {} {} NULL",
                             col.name(),
                             col.postgres_type()
-                        )
-                    })
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                postgres_alter_with_retry(manager, &format!("ALTER TABLE {table} {adds}")).await?;
+                        ));
+                    }
+                }
+                if adds.is_empty() {
+                    continue;
+                }
+                postgres_alter_with_retry(
+                    manager,
+                    &format!("ALTER TABLE {table} {}", adds.join(", ")),
+                )
+                .await?;
             }
         } else {
             // Fresh installs construct `current_kv` and `kv_write` from the
@@ -298,6 +306,22 @@ mod tests {
             .unwrap());
     }
 
+    /// A schema from before this migration: the init migration builds
+    /// `current_kv` / `kv_write` from today's entities, so the stamp columns
+    /// are dropped to stand in for an upgraded install.
+    async fn drop_stamp_columns(db: &DbConn) {
+        for table in STAMP_TABLES {
+            let drops = StampCol::ALL
+                .iter()
+                .map(|col| format!("DROP COLUMN IF EXISTS {}", col.name()))
+                .collect::<Vec<_>>()
+                .join(", ");
+            db.execute_unprepared(&format!("ALTER TABLE {table} {drops}"))
+                .await
+                .unwrap();
+        }
+    }
+
     #[tokio::test]
     async fn postgres_host_log_migration_adds_columns_and_restores_lock_timeout() {
         let Some(fixture) = PostgresTestDatabase::migrated_through(
@@ -308,6 +332,7 @@ mod tests {
         else {
             return;
         };
+        drop_stamp_columns(&fixture.conn).await;
         assert_eq!(run_up(&fixture.conn).await, "30s");
         assert_all_columns(&fixture.conn).await;
         // Idempotent: a second run finds every column present.
@@ -329,6 +354,7 @@ mod tests {
         else {
             return;
         };
+        drop_stamp_columns(&fixture.conn).await;
         let holder = fixture.conn.begin().await.unwrap();
         holder
             .execute_unprepared("LOCK TABLE kv_write IN ACCESS SHARE MODE")
@@ -342,6 +368,34 @@ mod tests {
         assert_eq!(run_up(&fixture.conn).await, "30s");
         assert!(started.elapsed() >= std::time::Duration::from_millis(2_000));
         release.await.unwrap();
+        assert_all_columns(&fixture.conn).await;
+    }
+
+    /// When the stamp columns already exist the migration takes no lock on
+    /// `current_kv` / `kv_write`: an open write on both does not hold it up.
+    #[tokio::test]
+    async fn postgres_host_log_migration_skips_tables_that_have_the_columns() {
+        let Some(fixture) = PostgresTestDatabase::migrated_through(
+            "postgres_host_log_migration_skips_tables_that_have_the_columns",
+            Some(steps_before_this()),
+        )
+        .await
+        else {
+            return;
+        };
+        let holder = fixture.conn.begin().await.unwrap();
+        holder
+            .execute_unprepared("LOCK TABLE kv_write, current_kv IN ROW EXCLUSIVE MODE")
+            .await
+            .unwrap();
+        let started = std::time::Instant::now();
+        assert_eq!(run_up(&fixture.conn).await, "30s");
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(1_500),
+            "{:?}",
+            started.elapsed()
+        );
+        holder.rollback().await.unwrap();
         assert_all_columns(&fixture.conn).await;
     }
 

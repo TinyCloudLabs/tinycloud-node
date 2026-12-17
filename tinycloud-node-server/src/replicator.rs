@@ -171,7 +171,7 @@ impl Replicator {
         };
         if config.enabled {
             for peer in config.peers.iter().filter(|peer| peer.spaces.is_empty()) {
-                tracing::warn!(
+                tracing::info!(
                     peer_did = %peer.did,
                     "replication peer has no spaces; list space IDs or \"*\" to replicate with it"
                 );
@@ -429,7 +429,7 @@ impl Replicator {
                     match self.prune_once().await {
                         Ok(0) => {}
                         Ok(removed) => tracing::info!(removed, "host log entries pruned"),
-                        Err(err) => tracing::warn!(%err, "host log pruning failed"),
+                        Err(err) => tracing::info!(%err, "host log pruning failed"),
                     }
                 }
                 _ = &mut shutdown => break,
@@ -487,7 +487,7 @@ impl Replicator {
                 .await
                 .with_context(|| format!("GET {url} failed"))?;
             if resp.status() == reqwest::StatusCode::GONE {
-                tracing::warn!(
+                tracing::info!(
                     peer_did,
                     after_seq = cursor,
                     "peer pruned the host log entries this node still needs; \
@@ -551,7 +551,9 @@ impl Replicator {
                             };
                         match outcome {
                             Ok(ApplyOutcome::DeferredClockAhead) => {
-                                tracing::warn!(
+                                // Info level until the log schema registers a
+                                // replication event_code for warn lines.
+                                tracing::info!(
                                     peer_did,
                                     host_seq = entry.host_seq,
                                     entry_stamp_ms = entry.stamp.l,
@@ -858,5 +860,5 @@ fn auth_object_bytes(
 }
 
 fn skip_auth_entry(peer_did: &str, host_seq: i64, reason: &str) {
-    tracing::warn!(peer_did, host_seq, reason, "skipping replicated auth entry");
+    tracing::info!(peer_did, host_seq, reason, "skipping replicated auth entry");
 }
