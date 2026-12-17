@@ -62,9 +62,17 @@ fn starts_server(args: &[std::ffi::OsString]) -> bool {
 }
 
 fn main() {
+    // A compute worker enters a new user namespace, which needs this to be
+    // the only thread, so dispatch it before anything else runs.
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if let Some(worker_args) = tinycloud::compute::worker_args(&args) {
+        // SAFETY: `compute-worker` is the command a `WorkerSupervisor` starts;
+        // the supervisor writes the request on stdin.
+        let code = unsafe { tinycloud_compute::worker::worker_main(worker_args.iter().cloned()) };
+        std::process::exit(code);
+    }
     install_panic_hook();
     tinycloud::tls_provider::install_process_default();
-    let args: Vec<_> = std::env::args_os().skip(1).collect();
     if !starts_server(&args) {
         if let Err(e) = tinycloud::cli::run() {
             eprintln!("\n✗ tinycloud-node failed:\n");

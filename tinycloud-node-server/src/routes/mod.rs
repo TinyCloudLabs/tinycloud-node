@@ -486,6 +486,9 @@ pub struct NodeInfo {
     /// for it. Details at `/at-rest/status`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub at_rest: Option<AtRestInfo>,
+    /// Compute bindings: omitted unless `[compute] enabled = true`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub compute: Option<crate::compute::ComputeInfo>,
 }
 
 #[derive(Serialize)]
@@ -536,6 +539,10 @@ fn build_info(
     if config.sql.delegated_caveats_enforced {
         features.push("sql-delegated-caveats-v1");
     }
+    let compute = crate::compute::info(&config.compute);
+    if compute.is_some() {
+        features.push(crate::compute::FEATURE);
+    }
     NodeInfo {
         protocol: tinycloud_auth::protocol::PROTOCOL_VERSION,
         version: env!("CARGO_PKG_VERSION").to_string(),
@@ -565,6 +572,7 @@ fn build_info(
                 state: r.state_name(),
                 encrypting: r.encrypting(),
             }),
+        compute,
     }
 }
 
