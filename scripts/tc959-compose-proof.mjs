@@ -185,11 +185,37 @@ export function diagnosticCounts(events) {
 }
 
 /**
+ * Production compose (TC-3838 / TC-962): zero host-SSH gateway service, zero
+ * published port 10022, and zero socat/sshd relay container.
+ */
+export function assertProductionComposeNoSsh(production) {
+  const productionServices = production.services ?? {};
+  assert.equal(productionServices['ssh-gateway'], undefined, 'production_ssh_gateway_forbidden');
+  for (const [name, service] of Object.entries(productionServices)) {
+    for (const port of service?.ports ?? []) {
+      if (typeof port === 'string') {
+        assert.equal(/(?:^|:)10022(?:\/|$|:)/.test(port), false, `production_ssh_port_forbidden_in_${name}`);
+      } else {
+        const target = Number(port?.target);
+        const published = Number(port?.published);
+        assert.ok(target !== 10022 && published !== 10022, `production_ssh_port_forbidden_in_${name}`);
+      }
+    }
+    const image = String(service?.image ?? '');
+    const command = Array.isArray(service?.command) ? service.command.join(' ') : String(service?.command ?? '');
+    const isRelay = /(?:^|\/)socat(?::|@|$)/.test(image) || /host\.docker\.internal:22\b/.test(command) || /\bsshd\b/.test(`${image} ${command}`);
+    assert.equal(isRelay, false, `production_ssh_relay_forbidden_in_${name}`);
+  }
+}
+
+/**
  * The threshold member compose (TC-2224): `threshold-shares` mounts only in
  * `tinycloud` at the `threshold_share_dir` path, no ssh-gateway service
- * exists, and production declares and mounts no `threshold-shares` volume.
+ * exists, and production declares and mounts no `threshold-shares` volume
+ * (and carries no SSH gateway, port 10022, or relay service).
  */
 export function assertThresholdMemberCompose(member, production, profilesOutput) {
+  assertProductionComposeNoSsh(production);
   const share = 'threshold-shares';
   const target = '/var/lib/tinycloud/threshold';
   const memberServices = member.services ?? {};

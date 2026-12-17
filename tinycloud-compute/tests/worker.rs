@@ -1,0 +1,292 @@
+//! End-to-end calls through the `tinycloud-compute-worker` subprocess.
+
+use std::time::{Duration, Instant, SystemTime};
+
+use serde_json::json;
+use tinycloud_compute::binding::{AdmissionContext, CustomCodeConfirmation, NoTemplates};
+use tinycloud_compute::credential::NoCredentialBinding;
+use tinycloud_compute::limits::{ComputeLimits, DailyCallLimit, FuelLimit, ResourceRequest};
+use tinycloud_compute::quota::SqliteQuotaLedger;
+use tinycloud_compute::routing::{GateDecision, InvocationGate};
+use tinycloud_compute::runtime::{
+    ComputeRuntime, ExecutionError, ExecutionTier, PrecompiledArtifact,
+};
+use tinycloud_compute::worker::{
+    NetworkIsolation, WorkerError, WorkerOutcome, WorkerRequest, WorkerSupervisor,
+};
+use tinycloud_compute::{
+    BindingSpec, ComputeRouting, FunctionCid, NodeDid, OutputSchema, Provenance,
+};
+
+const WORKER: &str = env!("CARGO_BIN_EXE_tinycloud-compute-worker");
+
+/// Reads its input and answers a fixed, loosely formatted
+/// `{ "present" : true }`, which the host re-serializes canonically.
+const GEOFENCE_STUB: &str = r#"
+(module
+  (import "wasi_snapshot_preview1" "fd_read" (func $read (param i32 i32 i32 i32) (result i32)))
+  (import "wasi_snapshot_preview1" "fd_write" (func $write (param i32 i32 i32 i32) (result i32)))
+  (memory (export "memory") 1)
+  (data (i32.const 256) "{ \"present\" : true }")
+  (func (export "_start")
+    (i32.store (i32.const 0) (i32.const 512))
+    (i32.store (i32.const 4) (i32.const 1024))
+    (drop (call $read (i32.const 0) (i32.const 0) (i32.const 1) (i32.const 16)))
+    (i32.store (i32.const 0) (i32.const 256))
+    (i32.store (i32.const 4) (i32.const 20))
+    (drop (call $write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 16)))))
+"#;
+
+const SPIN: &str =
+    r#"(module (memory (export "memory") 1) (func (export "_start") (loop (br 0))))"#;
+
+fn supervisor(policy: NetworkIsolation) -> WorkerSupervisor {
+    let policy = match policy {
+        NetworkIsolation::Required => "required",
+        NetworkIsolation::BestEffort => "best-effort",
+    };
+    WorkerSupervisor::new(WORKER, ["--network-isolation", policy])
+}
+
+fn request(artifact: &PrecompiledArtifact, limits: ComputeLimits) -> WorkerRequest {
+    WorkerRequest::new(artifact, limits, 1_765_000_000)
+}
+
+#[test]
+fn admitted_binding_runs_in_a_worker_and_the_answer_is_clamped() {
+    let wasm = wat::parse_str(GEOFENCE_STUB).unwrap();
+    let node: NodeDid = "did:web:node-a.example".parse().unwrap();
+    let schema: OutputSchema = serde_json::from_value(json!({
+        "type":"object","required":["present"],
+        "properties":{"present":{"type":"boolean"}},
+        "additionalProperties":false
+    }))
+    .unwrap();
+    let spec = BindingSpec {
+        space: "space-1".into(),
+        binding_id: "geofence.sf-bay".into(),
+        function_cid: FunctionCid::of(&wasm),
+        output_schema: schema.clone(),
+        input_schema: None,
+        provenance: Provenance::Custom,
+        routing: ComputeRouting::PinnedPrimary {
+            primary: node.clone(),
+        },
+        resource_limits: ResourceRequest {
+            max_daily_calls: Some(2),
+            ..ResourceRequest::default()
+        },
+        reads_presentation: false,
+    };
+    let confirmation = CustomCodeConfirmation {
+        function_cid: spec.function_cid,
+        output_schema_hash_hex: schema.hash_hex(),
+        confirmed_by: "did:key:z6MkOwner".into(),
+    };
+    let binding = spec
+        .admit(
+            &wasm,
+            &AdmissionContext {
+                owner_did: "did:key:z6MkOwner",
+                limits: &ComputeLimits::FREE,
+                templates: &NoTemplates,
+                credentials: &NoCredentialBinding,
+                confirmation: Some(&confirmation),
+            },
+        )
+        .unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    let gate = InvocationGate::new(
+        node,
+        SqliteQuotaLedger::open(dir.path().join("q.db")).unwrap(),
+    );
+    let runtime = ComputeRuntime::new().unwrap();
+    let tier = runtime.default_tier();
+    let artifact = runtime.precompile(tier, &wasm).unwrap();
+    let sup = supervisor(NetworkIsolation::BestEffort);
+
+    for call in 0..3 {
+        let decision = gate
+            .admit_call(
+                &binding,
+                "did:key:z6MkCaller",
+                DailyCallLimit::Limited(1_000),
+                DailyCallLimit::Unlimited,
+                SystemTime::now(),
+            )
+            .unwrap();
+        if call == 2 {
+            assert!(matches!(
+                decision,
+                GateDecision::QuotaExhausted { limit: 2, .. }
+            ));
+            break;
+        }
+        assert!(matches!(decision, GateDecision::Execute { .. }));
+        let input = binding
+            .prepare_input(br#"{ "lat": 37.78, "lon": -122.41 }"#)
+            .unwrap();
+        let result = sup
+            .run(&request(&artifact, *binding.limits()), &artifact, &input)
+            .unwrap();
+        assert!(matches!(
+            result.response.outcome,
+            WorkerOutcome::Completed { .. }
+        ));
+        assert_eq!(result.output, b"{ \"present\" : true }");
+        assert_eq!(
+            binding.clamp_output(&result.output).unwrap(),
+            br#"{"present":true}"#
+        );
+    }
+}
+
+#[test]
+fn required_network_isolation_is_entered_or_refused() {
+    let runtime = ComputeRuntime::new().unwrap();
+    let wasm = wat::parse_str(GEOFENCE_STUB).unwrap();
+    let artifact = runtime.precompile(ExecutionTier::Cranelift, &wasm).unwrap();
+    let req = request(&artifact, ComputeLimits::FREE);
+    let call = supervisor(NetworkIsolation::Required)
+        .run(&req, &artifact, b"{}")
+        .unwrap();
+    match call.response.outcome {
+        WorkerOutcome::Completed { .. } => {
+            assert!(call.response.isolation.network_namespace);
+            assert!(call.response.isolation.rlimits);
+        }
+        WorkerOutcome::Setup { message } => assert!(message.contains("isolation"), "{message}"),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn worker_reports_ceilings_and_digest_mismatch() {
+    let runtime = ComputeRuntime::new().unwrap();
+    let sup = supervisor(NetworkIsolation::BestEffort);
+    let spin = runtime
+        .precompile(ExecutionTier::Pulley, &wat::parse_str(SPIN).unwrap())
+        .unwrap();
+    // Cranelift burns the Free fuel ceiling in a few milliseconds, so fuel,
+    // not the 100 ms clock, ends the call.
+    let native_spin = runtime
+        .precompile(ExecutionTier::Cranelift, &wat::parse_str(SPIN).unwrap())
+        .unwrap();
+    let call = sup
+        .run(
+            &request(&native_spin, ComputeLimits::FREE),
+            &native_spin,
+            b"",
+        )
+        .unwrap();
+    assert_eq!(
+        call.response.outcome,
+        WorkerOutcome::Failed {
+            error: ExecutionError::FuelExhausted { fuel: 25_000_000 }
+        }
+    );
+
+    let mut unmetered = ComputeLimits::LOCAL_SOVEREIGN_DEFAULT;
+    unmetered.max_fuel = FuelLimit::Unmetered;
+    unmetered.max_duration_ms = 100;
+    let call = sup.run(&request(&spin, unmetered), &spin, b"").unwrap();
+    assert_eq!(
+        call.response.outcome,
+        WorkerOutcome::Failed {
+            error: ExecutionError::DeadlineExceeded {
+                max_duration_ms: 100
+            }
+        }
+    );
+
+    let mut req = request(&spin, ComputeLimits::FREE);
+    req.artifact_blake3_hex = "00".repeat(32);
+    let call = sup.run(&req, &spin, b"").unwrap();
+    assert_eq!(
+        call.response.outcome,
+        WorkerOutcome::Failed {
+            error: ExecutionError::ArtifactDigestMismatch
+        }
+    );
+}
+
+fn spin_artifact() -> PrecompiledArtifact {
+    ComputeRuntime::new()
+        .unwrap()
+        .precompile(ExecutionTier::Pulley, &wat::parse_str(SPIN).unwrap())
+        .unwrap()
+}
+
+#[test]
+fn supervisor_refuses_a_worker_that_writes_past_the_cap() {
+    let artifact = spin_artifact();
+    let limits = ComputeLimits::FREE;
+    let run = |program: &str, args: &[&str]| {
+        WorkerSupervisor::new(program, args)
+            .with_grace(Duration::from_secs(20))
+            .run(&request(&artifact, limits), &artifact, b"")
+    };
+    let expect_over_cap = |result| match result {
+        Err(WorkerError::Protocol(message)) => {
+            assert!(message.starts_with("worker wrote more than"), "{message}")
+        }
+        other => panic!("{other:?}"),
+    };
+
+    // Endless output: the supervisor stops the worker itself.
+    let t = Instant::now();
+    expect_over_cap(run("cat", &["/dev/zero"]));
+    assert!(t.elapsed() < Duration::from_secs(10));
+
+    // A complete response is accepted on its own, and refused once the same
+    // worker keeps writing past the cap.
+    let header = serde_json::to_vec(&json!({
+        "isolation": {"networkNamespace": false, "noNewPrivs": false, "rlimits": false},
+        "outcome": {"status": "completed", "fuelConsumed": 1, "loadMicros": 1,
+                    "instantiateMicros": 1, "runMicros": 1},
+    }))
+    .unwrap();
+    let mut response = (header.len() as u32).to_le_bytes().to_vec();
+    response.extend_from_slice(&header);
+    response.extend_from_slice(&0u32.to_le_bytes());
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("response");
+    std::fs::write(&file, &response).unwrap();
+    let file = file.to_str().unwrap();
+    let call = run("cat", &[file]).unwrap();
+    assert!(matches!(
+        call.response.outcome,
+        WorkerOutcome::Completed { .. }
+    ));
+    expect_over_cap(run("cat", &[file, "/dev/zero"]));
+}
+
+#[test]
+fn worker_refuses_limits_a_call_cannot_run_under() {
+    let artifact = spin_artifact();
+    let mut limits = ComputeLimits::FREE;
+    limits.max_memory_bytes = 65_535;
+    let call = supervisor(NetworkIsolation::BestEffort)
+        .run(&request(&artifact, limits), &artifact, b"")
+        .unwrap();
+    match call.response.outcome {
+        WorkerOutcome::Setup { message } => {
+            assert!(message.contains("limits: "), "{message}")
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn supervisor_stops_a_worker_that_overruns() {
+    let sleeper = WorkerSupervisor::new("sleep", ["30"]).with_grace(Duration::from_millis(200));
+    let artifact = spin_artifact();
+    let req = request(&artifact, ComputeLimits::FREE);
+    let t = Instant::now();
+    match sleeper.run(&req, &artifact, b"{}") {
+        Err(WorkerError::Timeout(limit)) => assert_eq!(limit, Duration::from_millis(300)),
+        other => panic!("{other:?}"),
+    }
+    assert!(t.elapsed() < Duration::from_secs(5));
+}

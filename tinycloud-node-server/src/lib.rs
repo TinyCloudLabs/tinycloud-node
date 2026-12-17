@@ -29,6 +29,7 @@ pub mod at_rest;
 pub mod auth_guards;
 pub mod authorization;
 pub mod cli;
+pub mod compute;
 pub mod config;
 pub mod delivery_limiter;
 pub mod delivery_link;
@@ -860,6 +861,10 @@ pub fn resolve_runtime_config(tinycloud_config: &Config) -> Result<Config> {
         };
     }
     resolved.database.validate().map_err(anyhow::Error::msg)?;
+    resolved
+        .compute
+        .validate()
+        .map_err(|e| anyhow::anyhow!("compute: {e}"))?;
     if resolved.invocation.deadline_ms != 0 && resolved.database.client_statement_timeout_ms != 0 {
         anyhow::ensure!(
             resolved.database.client_statement_timeout_ms < resolved.invocation.deadline_ms,

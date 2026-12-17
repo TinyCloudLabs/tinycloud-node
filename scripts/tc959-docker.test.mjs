@@ -4,7 +4,7 @@ import { spawnSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { parseArgs, assertCapture, resourceNames } from './tc959-docker.mjs';
-import { assertHostedRunner, cleanupOwnedResources, burstEvidence, assertHealthyBurst, progressEvidence, assertServiceParity, assertLogshipNetwork, composeRuntimeValues, socketEvidence, hostUdpEvidence, numericMetrics, diagnosticCounts, assertThresholdMemberCompose } from './tc959-compose-proof.mjs';
+import { assertHostedRunner, cleanupOwnedResources, burstEvidence, assertHealthyBurst, progressEvidence, assertServiceParity, assertLogshipNetwork, composeRuntimeValues, socketEvidence, hostUdpEvidence, numericMetrics, diagnosticCounts, assertProductionComposeNoSsh, assertThresholdMemberCompose } from './tc959-compose-proof.mjs';
 
 const request = { ts: '2026-10-16T12:00:00.000Z', level: 'info', event: 'node_request', svc: 'api', method: 'GET', route: '/healthz', status: 200, latency_us: 12 };
 const ingress = { ...request, event: 'ingress_request', svc: 'ingress', request_time_seconds: 0.001 };
@@ -282,7 +282,6 @@ function productionComposeFixture() {
         environment: {},
       },
       'dstack-ingress': { volumes: [], environment: {} },
-      'ssh-gateway': { volumes: [], environment: {} },
       vector: { environment: {} },
     },
     volumes: { 'cert-data': {}, 'deletion-ledger': {} },
@@ -345,8 +344,27 @@ test('a production compose with a threshold-shares volume is refused (TC-2224)',
   assert.throws(() => assertThresholdMemberCompose(memberComposeFixture(), declared, ''), /production_share_volume_forbidden/);
 
   const mounted = productionComposeFixture();
-  mounted.services['ssh-gateway'].volumes.push({ type: 'volume', source: 'threshold-shares', target: '/var/lib/tinycloud/threshold' });
-  assert.throws(() => assertThresholdMemberCompose(memberComposeFixture(), mounted, ''), /production_share_volume_mounted_in_ssh-gateway/);
+  mounted.services['dstack-ingress'].volumes.push({ type: 'volume', source: 'threshold-shares', target: '/var/lib/tinycloud/threshold' });
+  assert.throws(() => assertThresholdMemberCompose(memberComposeFixture(), mounted, ''), /production_share_volume_mounted_in_dstack-ingress/);
+});
+
+test('a production compose with ssh-gateway, port 10022, or an ssh relay is refused (TC-3838 / TC-962)', () => {
+  const withService = productionComposeFixture();
+  withService.services['ssh-gateway'] = { image: 'alpine/socat:1.8.1.3' };
+  assert.throws(() => assertProductionComposeNoSsh(withService), /production_ssh_gateway_forbidden/);
+  assert.throws(() => assertThresholdMemberCompose(memberComposeFixture(), withService, ''), /production_ssh_gateway_forbidden/);
+
+  const withStringPort = productionComposeFixture();
+  withStringPort.services['dstack-ingress'].ports = ['10022:10022'];
+  assert.throws(() => assertProductionComposeNoSsh(withStringPort), /production_ssh_port_forbidden_in_dstack-ingress/);
+
+  const withObjectPort = productionComposeFixture();
+  withObjectPort.services['dstack-ingress'].ports = [{ published: '10022', target: 10022, protocol: 'tcp' }];
+  assert.throws(() => assertProductionComposeNoSsh(withObjectPort), /production_ssh_port_forbidden_in_dstack-ingress/);
+
+  const withRelay = productionComposeFixture();
+  withRelay.services.helper = { image: 'alpine/socat:1.8.1.3@sha256:188fe0a2', command: 'TCP-LISTEN:9022,fork TCP:host.docker.internal:22' };
+  assert.throws(() => assertProductionComposeNoSsh(withRelay), /production_ssh_relay_forbidden_in_helper/);
 });
 
 test('a member compose with any service outside {tinycloud, postgres} is refused (TC-2224)', () => {

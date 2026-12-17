@@ -123,6 +123,10 @@ path = "../tinycloud-auth/"
 [dependencies.tinycloud-at-rest-escrow]
 path = "../tinycloud-at-rest-escrow/"
 
+# Compute bindings: tier ceilings, daily quotas, and the isolated worker.
+[dependencies.tinycloud-compute]
+path = "../tinycloud-compute/"
+
 # TC-409: only for test builds, enable tinycloud-core's opt-in
 # verification-count test hook so node route tests can assert exactly-once
 # signature verification. Cargo only activates dev-dependency features when

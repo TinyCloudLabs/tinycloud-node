@@ -4,11 +4,13 @@
 # integrity check in this job.
 #
 # Usage:  phala-os-guard.sh < "$(phala cvms get <cvm> --json)"   (the CVM JSON on stdin)
-# Env:    PHALA_OS_IMAGE, PHALA_OS_IMAGE_HASH   the production image name and hash (required)
-#         DEV_OS_ALLOWLIST                      allowlist file (default: next to this script)
+# Env:    PHALA_OS_IMAGE, PHALA_OS_IMAGE_HASH              the production image name and hash (required)
+#         PHALA_OS_SWITCH_FROM, PHALA_OS_SWITCH_FROM_HASH  optional pre-switch production image pair
+#         DEV_OS_ALLOWLIST                                 allowlist file (default: next to this script)
 #
-# Fails closed (exit 1) on an unknown dev hash, a missing or malformed field, a failed
-# fetch, a hash mismatch, or any curl, tar or network error. It never changes the OS.
+# Fails closed (exit 1) on an unknown dev hash, a partial switch-from config, a missing or
+# malformed field, a failed fetch, a hash mismatch, or any curl, tar or network error.
+# It never changes the OS.
 set -euo pipefail
 
 fail() {
@@ -18,6 +20,10 @@ fail() {
 
 : "${PHALA_OS_IMAGE:?PHALA_OS_IMAGE is not set}"
 : "${PHALA_OS_IMAGE_HASH:?PHALA_OS_IMAGE_HASH is not set}"
+if [ -n "${PHALA_OS_SWITCH_FROM:-}" ] || [ -n "${PHALA_OS_SWITCH_FROM_HASH:-}" ]; then
+  : "${PHALA_OS_SWITCH_FROM:?PHALA_OS_SWITCH_FROM must be set when PHALA_OS_SWITCH_FROM_HASH is set}"
+  : "${PHALA_OS_SWITCH_FROM_HASH:?PHALA_OS_SWITCH_FROM_HASH must be set when PHALA_OS_SWITCH_FROM is set}"
+fi
 allowlist="${DEV_OS_ALLOWLIST:-$(dirname "${BASH_SOURCE[0]}")/phala-dev-os-allowlist.txt}"
 hash_re='^[0-9a-f]{64}$'
 
@@ -35,11 +41,21 @@ if [ -z "${is_dev}" ] || [ -z "${name}" ] || [ -z "${hash}" ]; then
 fi
 
 if [ "${is_dev}" = "false" ]; then
-  if [ "${name}" != "${PHALA_OS_IMAGE}" ] || [ "${hash}" != "${PHALA_OS_IMAGE_HASH}" ]; then
-    fail "The CVM is not on the production OS image ${PHALA_OS_IMAGE} (${PHALA_OS_IMAGE_HASH}). Found: ${os}"
+  if [ "${name}" = "${PHALA_OS_IMAGE}" ] && [ "${hash}" = "${PHALA_OS_IMAGE_HASH}" ]; then
+    echo "The CVM runs the production OS image ${name}"
+    exit 0
   fi
-  echo "The CVM runs the production OS image ${name}"
-  exit 0
+  if [ -n "${PHALA_OS_SWITCH_FROM:-}" ] \
+    && [ "${name}" = "${PHALA_OS_SWITCH_FROM}" ] \
+    && [ "${hash}" = "${PHALA_OS_SWITCH_FROM_HASH}" ]; then
+    echo "The CVM runs the pre-switch production OS image ${name}"
+    exit 0
+  fi
+  expected="${PHALA_OS_IMAGE} (${PHALA_OS_IMAGE_HASH})"
+  if [ -n "${PHALA_OS_SWITCH_FROM:-}" ]; then
+    expected="${expected} or ${PHALA_OS_SWITCH_FROM} (${PHALA_OS_SWITCH_FROM_HASH})"
+  fi
+  fail "The CVM is not on the production OS image ${expected}. Found: ${os}"
 fi
 
 # A dev image: pinned hash, then a fresh integrity check.
