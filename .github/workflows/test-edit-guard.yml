@@ -5,13 +5,14 @@ name: Test edit guard
 on:
   pull_request:
     types: [opened, synchronize, reopened, edited]
+  merge_group:
 
 permissions:
   contents: read
 
 concurrency:
-  group: test-edit-guard-${{ github.event.pull_request.number }}
-  cancel-in-progress: true
+  group: test-edit-guard-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   self-test:
@@ -34,10 +35,10 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
-          ref: ${{ github.event.pull_request.head.sha }}
+          ref: ${{ github.event.pull_request.head.sha || github.event.merge_group.head_sha || github.sha }}
           persist-credentials: false
       - name: Summarize test changes for review
-        run: timeout 180 node .github/scripts/test-edit-guard.mjs
+        run: BASE_REF="${BASE_REF#refs/heads/}" timeout 180 node .github/scripts/test-edit-guard.mjs
         env:
-          BASE_REF: ${{ github.event.pull_request.base.ref }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          BASE_REF: ${{ github.event.pull_request.base.ref || github.event.merge_group.base_ref }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.event.merge_group.head_sha || github.sha }}
