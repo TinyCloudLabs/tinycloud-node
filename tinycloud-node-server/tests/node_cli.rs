@@ -508,3 +508,110 @@ fn link_start_url_json_emits_the_canonical_report_offline() {
         );
     }
 }
+
+#[test]
+fn deletion_ledger_backup_verify_and_restore_cli_roundtrip() {
+    let dir = tempfile::tempdir().unwrap();
+    let ledger_path = dir.path().join("ledger/deletions.jsonl");
+    std::fs::create_dir_all(ledger_path.parent().unwrap()).unwrap();
+    std::fs::write(
+        &ledger_path,
+        concat!(
+            r#"{"op":"op1","networkId":"did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK:default","keys":[{"keyPath":"apps/a/k","keyVersion":1}],"deletedAt":"2026-12-14T18:00:00Z"}"#,
+            "\n",
+            r#"{"committed":"op1"}"#,
+            "\n"
+        ),
+    )
+    .unwrap();
+    let backup_dir = dir.path().join("backup-store");
+    let config_path = dir.path().join("tinycloud.toml");
+    std::fs::write(
+        &config_path,
+        format!(
+            r#"[global.keys]
+type = "Static"
+secret = "{TEST_SECRET}"
+
+[global.storage]
+datadir = "{datadir}"
+
+[global.encryption_network]
+named_keys_v1 = true
+deletion_ledger_path = "{ledger}"
+
+[global.encryption_network.deletion_ledger_backup]
+type = "Local"
+path = "{backup}"
+encryption_key = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
+"#,
+            datadir = dir.path().join("data").display(),
+            ledger = ledger_path.display(),
+            backup = backup_dir.display(),
+        ),
+    )
+    .unwrap();
+
+    let cfg_arg = config_path.to_str().unwrap();
+    let backup_run = run_tinycloud(
+        &[
+            "node",
+            "deletion-ledger",
+            "backup",
+            "--config",
+            cfg_arg,
+            "--json",
+        ],
+        &[],
+    );
+    assert_cli_handled(&["node", "deletion-ledger", "backup"], &backup_run);
+    assert_eq!(backup_run.code, Some(0), "stderr: {}", backup_run.stderr);
+    let receipt: serde_json::Value = serde_json::from_str(&backup_run.stdout).unwrap();
+    assert_eq!(receipt["lines"], 2);
+    assert_eq!(receipt["operations"], 1);
+    assert_eq!(receipt["committed"], 1);
+    let snapshot_key = receipt["snapshotKey"].as_str().unwrap();
+    let manifest_key = receipt["manifestKey"].as_str().unwrap();
+    let sealed = std::fs::read(backup_dir.join(snapshot_key)).unwrap();
+    assert!(sealed.starts_with(b"TDLB"));
+    assert!(!sealed.windows(4).any(|w| w == b"did:"));
+    let manifest_json: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(backup_dir.join(manifest_key)).unwrap()).unwrap();
+    assert!(manifest_json["hmacSha256"].as_str().unwrap().len() == 64);
+
+    let verify_run = run_tinycloud(
+        &[
+            "node",
+            "deletion-ledger",
+            "verify-backup",
+            "--config",
+            cfg_arg,
+            "--json",
+        ],
+        &[],
+    );
+    assert_eq!(verify_run.code, Some(0), "stderr: {}", verify_run.stderr);
+    let verified: serde_json::Value = serde_json::from_str(&verify_run.stdout).unwrap();
+    assert_eq!(verified["verified"], true);
+    assert_eq!(verified["sha256"], receipt["sha256"]);
+
+    let restored_path = dir.path().join("restored/deletions.jsonl");
+    let restore_run = run_tinycloud(
+        &[
+            "node",
+            "deletion-ledger",
+            "restore-backup",
+            "--config",
+            cfg_arg,
+            "--output",
+            restored_path.to_str().unwrap(),
+            "--json",
+        ],
+        &[],
+    );
+    assert_eq!(restore_run.code, Some(0), "stderr: {}", restore_run.stderr);
+    assert_eq!(
+        std::fs::read(&restored_path).unwrap(),
+        std::fs::read(&ledger_path).unwrap()
+    );
+}

@@ -4,6 +4,7 @@
 use crate::{
     space_lifecycle::{LifecycleRuntime, PurgeStorageLayout},
     storage::{
+        deletion_ledger_backup::{BackupReason, DeletionLedgerBackupCoordinator},
         purge_completion::{complete_purge_with_encryption, verified_acceptance},
         purge_ledger::PurgeLedger,
         purge_reconcile::{PrefixStoreKind, VerifiedPurgePrefix},
@@ -110,6 +111,8 @@ pub struct PurgeStores {
     /// `deletions.jsonl`, the handle the encryption service appends to. The
     /// owner-erasure step prunes erased owners from it (TC-2871 S5).
     pub deletions: Option<Arc<DeletionLedger>>,
+    /// Optional off-CVM durable backup coordinator for `deletions.jsonl`.
+    pub deletion_ledger_backup: Option<Arc<DeletionLedgerBackupCoordinator>>,
     /// The at-rest keyring, when configured: the object phase deletes the
     /// space's DEK mirror objects and every phase evicts its cached DEKs.
     pub at_rest_keyring: Option<Arc<tinycloud_core::at_rest::AtRestKeyring>>,
@@ -292,6 +295,11 @@ async fn purge_step(
         {
             Ok(report) => {
                 *erase_owners = false;
+                if report.owners_pruned > 0 {
+                    if let Some(backup) = &stores.deletion_ledger_backup {
+                        backup.trigger_async(BackupReason::Prune);
+                    }
+                }
                 if report != Default::default() {
                     ::tracing::info!(
                         event = "space_purge_owner_erasure",

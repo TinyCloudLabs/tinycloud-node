@@ -17,6 +17,8 @@ const NOT_AGGREGATED = new Map([
   ['deletion ledger could not be opened: {}', 'individual'],
   ['deletion ledger replay failed: {}', 'individual'],
   ['a failed ledger append left bytes that could not be removed: later appends fail', 'individual'],
+  // Durable deletion-ledger backup failure ships individually with backup_reason and backup_error_kind (ledger.mjs).
+  ['deletion ledger backup failed', 'individual'],
 ]);
 // Messages built at run time from error text; they cannot be named without copying it, and stay unclassified.
 const DYNAMIC = new Set(['tinycloud-core/src/sql/database.rs', 'tinycloud-node-server/src/tunnel/connection.rs']);

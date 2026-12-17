@@ -40,6 +40,7 @@ use std::{
 
 use sea_orm::{ActiveModelTrait, ActiveValue::Set, ConnectionTrait, EntityTrait, TransactionTrait};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::{db::begin_write_transaction, models::encryption_network_key};
 
@@ -575,6 +576,34 @@ impl DeletionLedger {
         }
         Ok(report)
     }
+
+    /// Reads an atomic point-in-time snapshot of the ledger bytes and their
+    /// summary counts under the append mutex.
+    pub fn snapshot_bytes(
+        &self,
+    ) -> Result<(Vec<u8>, DeletionLedgerSnapshotStats), DeletionLedgerError> {
+        let mut file = self
+            .file
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        self.check_not_moved(&file)?;
+        self.refuse_if_unrepaired()?;
+        file.seek(SeekFrom::Start(0))?;
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+        let stats = summarize_bytes(&bytes)?;
+        Ok((bytes, stats))
+    }
+
+    /// [`DeletionLedger::snapshot_bytes`] on the blocking pool.
+    pub async fn snapshot_bytes_async(
+        self: &Arc<Self>,
+    ) -> Result<(Vec<u8>, DeletionLedgerSnapshotStats), DeletionLedgerError> {
+        let ledger = Arc::clone(self);
+        tokio::task::spawn_blocking(move || ledger.snapshot_bytes())
+            .await
+            .map_err(|err| std::io::Error::other(err.to_string()))?
+    }
 }
 
 /// Whether the delete named by `intent` committed: every key is `deleted` at
@@ -760,10 +789,9 @@ impl LedgerContents {
     }
 }
 
-/// Reads every line of a ledger file. An unfinished final line is reported as
-/// `torn_tail`; a malformed line anywhere else is an error.
-pub fn read(path: &Path) -> Result<LedgerContents, DeletionLedgerError> {
-    let bytes = std::fs::read(path)?;
+/// Parses every line of an in-memory ledger snapshot. An unfinished final line
+/// is reported as `torn_tail`; a malformed line anywhere else is an error.
+pub fn parse_bytes(bytes: &[u8]) -> Result<LedgerContents, DeletionLedgerError> {
     let lines: Vec<(usize, &[u8])> = bytes
         .split(|byte| *byte == b'\n')
         .enumerate()
@@ -778,6 +806,13 @@ pub fn read(path: &Path) -> Result<LedgerContents, DeletionLedgerError> {
         }
     }
     Ok(contents)
+}
+
+/// Reads every line of a ledger file. An unfinished final line is reported as
+/// `torn_tail`; a malformed line anywhere else is an error.
+pub fn read(path: &Path) -> Result<LedgerContents, DeletionLedgerError> {
+    let bytes = std::fs::read(path)?;
+    parse_bytes(&bytes)
 }
 
 /// Result of [`replay`].
@@ -944,6 +979,29 @@ pub struct LedgerStartSummary {
     pub torn_tail: bool,
 }
 
+/// Digest and counts for a serialized deletion-ledger snapshot. Counts and
+/// timestamps only: no DID, key path, or operation id.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeletionLedgerSnapshotStats {
+    pub sha256: String,
+    pub bytes: u64,
+    /// Non-empty JSONL lines (`operations + committed + aborted + torn_tail`).
+    pub lines: usize,
+    /// Intent lines: delete operations.
+    pub operations: usize,
+    /// Keys named by all intents.
+    pub key_entries: usize,
+    /// `committed` lines.
+    pub committed: usize,
+    /// `aborted` lines.
+    pub aborted: usize,
+    /// The latest `deletedAt` of any intent, as written.
+    pub newest_deleted_at: Option<String>,
+    /// The final line was not a whole record.
+    pub torn_tail: bool,
+}
+
 impl DeletionLedger {
     /// Summarizes the ledger file as it stands now, for the line a node logs
     /// once at start, after [`DeletionLedger::replay_at_start`]. Replay appends
@@ -956,32 +1014,32 @@ impl DeletionLedger {
     }
 }
 
-fn summarize_file(path: &Path, created: bool) -> Result<LedgerStartSummary, DeletionLedgerError> {
-    let bytes = std::fs::metadata(path)?.len();
-    let contents = read(path)?;
-    let file = if created {
-        LedgerFileState::Missing
-    } else if bytes == 0 {
-        LedgerFileState::Empty
-    } else {
-        LedgerFileState::Present
-    };
-    let mut summary = LedgerStartSummary {
-        file,
-        bytes,
+struct ParsedLedgerCounts {
+    operations: usize,
+    key_entries: usize,
+    committed: usize,
+    aborted: usize,
+    newest_deleted_at: Option<String>,
+    torn_tail: bool,
+    lines: usize,
+}
+
+fn summarize_contents(contents: &LedgerContents) -> ParsedLedgerCounts {
+    let mut counts = ParsedLedgerCounts {
         operations: 0,
         key_entries: 0,
         committed: 0,
         aborted: 0,
         newest_deleted_at: None,
         torn_tail: contents.torn_tail,
+        lines: contents.records.len() + usize::from(contents.torn_tail),
     };
     let mut newest: Option<(time::OffsetDateTime, &str)> = None;
     for record in &contents.records {
         match record {
             Record::Intent(intent) => {
-                summary.operations += 1;
-                summary.key_entries += intent.keys.len();
+                counts.operations += 1;
+                counts.key_entries += intent.keys.len();
                 let parsed = time::OffsetDateTime::parse(
                     &intent.deleted_at,
                     &time::format_description::well_known::Rfc3339,
@@ -992,10 +1050,50 @@ fn summarize_file(path: &Path, created: bool) -> Result<LedgerStartSummary, Dele
                     }
                 }
             }
-            Record::Committed(_) => summary.committed += 1,
-            Record::Aborted(_) => summary.aborted += 1,
+            Record::Committed(_) => counts.committed += 1,
+            Record::Aborted(_) => counts.aborted += 1,
         }
     }
-    summary.newest_deleted_at = newest.map(|(_, written)| written.to_string());
-    Ok(summary)
+    counts.newest_deleted_at = newest.map(|(_, written)| written.to_string());
+    counts
+}
+
+/// Computes the SHA-256 digest and record counts of serialized ledger bytes.
+pub fn summarize_bytes(bytes: &[u8]) -> Result<DeletionLedgerSnapshotStats, DeletionLedgerError> {
+    let contents = parse_bytes(bytes)?;
+    let counts = summarize_contents(&contents);
+    Ok(DeletionLedgerSnapshotStats {
+        sha256: hex::encode(Sha256::digest(bytes)),
+        bytes: bytes.len() as u64,
+        lines: counts.lines,
+        operations: counts.operations,
+        key_entries: counts.key_entries,
+        committed: counts.committed,
+        aborted: counts.aborted,
+        newest_deleted_at: counts.newest_deleted_at,
+        torn_tail: counts.torn_tail,
+    })
+}
+
+fn summarize_file(path: &Path, created: bool) -> Result<LedgerStartSummary, DeletionLedgerError> {
+    let bytes = std::fs::metadata(path)?.len();
+    let contents = read(path)?;
+    let file = if created {
+        LedgerFileState::Missing
+    } else if bytes == 0 {
+        LedgerFileState::Empty
+    } else {
+        LedgerFileState::Present
+    };
+    let counts = summarize_contents(&contents);
+    Ok(LedgerStartSummary {
+        file,
+        bytes,
+        operations: counts.operations,
+        key_entries: counts.key_entries,
+        committed: counts.committed,
+        aborted: counts.aborted,
+        newest_deleted_at: counts.newest_deleted_at,
+        torn_tail: counts.torn_tail,
+    })
 }
