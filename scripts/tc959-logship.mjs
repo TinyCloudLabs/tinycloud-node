@@ -3,7 +3,7 @@ import { fileURLToPath } from 'node:url';
 import { resolve } from 'node:path';
 import { vectorTests, requestProfileTests } from '../log-shipper/cases.mjs';
 import { CAPPED_CLASSES, CAP_WINDOW_SECONDS } from '../log-shipper/budget.mjs';
-import { LEDGER_EVENTS, LEDGER_ERROR_KINDS, LEDGER_TARGETS, LEDGER_START_EVENT, LEDGER_START_TARGET, LEDGER_START_MESSAGE, LEDGER_START_FAILED_MESSAGE, LEDGER_START_FILES, LEDGER_START_COUNTERS } from '../log-shipper/ledger.mjs';
+import { LEDGER_EVENTS, LEDGER_ERROR_KINDS, LEDGER_TARGETS, LEDGER_START_EVENT, LEDGER_START_TARGET, LEDGER_START_MESSAGE, LEDGER_START_FAILED_MESSAGE, LEDGER_START_FILES, LEDGER_START_COUNTERS, LEDGER_BACKUP_TARGET, LEDGER_BACKUP_SUCCEEDED_EVENT, LEDGER_BACKUP_FAILED_EVENT, LEDGER_BACKUP_EVENTS, LEDGER_BACKUP_SUCCEEDED_MESSAGE, LEDGER_BACKUP_FAILED_MESSAGE, LEDGER_BACKUP_REASONS, LEDGER_BACKUP_ERROR_KINDS, LEDGER_BACKUP_COUNTERS } from '../log-shipper/ledger.mjs';
 import { NODE_HEALTH_TARGET, NODE_HEALTH_EVENT, NODE_HEALTH_MESSAGE, NODE_HEALTH_COUNTERS, NODE_JOB_EVENT, NODE_JOB_MESSAGE, NODE_JOB_COUNTERS, NODE_HOST_EVENT, NODE_HOST_MESSAGE, NODE_HOST_COUNTERS } from '../log-shipper/health.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
@@ -86,6 +86,14 @@ export function buildConfig({ sinkUri = 'https://s2795437.us-west-2a.betterstack
     .replaceAll('__LEDGER_START_FAILED_MESSAGE__', JSON.stringify(LEDGER_START_FAILED_MESSAGE))
     .replaceAll('__LEDGER_START_FILES__', JSON.stringify(LEDGER_START_FILES))
     .replaceAll('__LEDGER_START_COUNTERS__', JSON.stringify(LEDGER_START_COUNTERS))
+    .replaceAll('__LEDGER_BACKUP_TARGET__', JSON.stringify(LEDGER_BACKUP_TARGET))
+    .replaceAll('__LEDGER_BACKUP_SUCCEEDED_EVENT__', JSON.stringify(LEDGER_BACKUP_SUCCEEDED_EVENT))
+    .replaceAll('__LEDGER_BACKUP_FAILED_EVENT__', JSON.stringify(LEDGER_BACKUP_FAILED_EVENT))
+    .replaceAll('__LEDGER_BACKUP_SUCCEEDED_MESSAGE__', JSON.stringify(LEDGER_BACKUP_SUCCEEDED_MESSAGE))
+    .replaceAll('__LEDGER_BACKUP_FAILED_MESSAGE__', JSON.stringify(LEDGER_BACKUP_FAILED_MESSAGE))
+    .replaceAll('__LEDGER_BACKUP_REASONS__', JSON.stringify(LEDGER_BACKUP_REASONS))
+    .replaceAll('__LEDGER_BACKUP_ERROR_KINDS__', JSON.stringify(LEDGER_BACKUP_ERROR_KINDS))
+    .replaceAll('__LEDGER_BACKUP_COUNTERS__', JSON.stringify(LEDGER_BACKUP_COUNTERS))
     .replaceAll('__NODE_HEALTH_TARGET__', JSON.stringify(NODE_HEALTH_TARGET))
     .replaceAll('__NODE_HEALTH_EVENT__', JSON.stringify(NODE_HEALTH_EVENT))
     .replaceAll('__NODE_HEALTH_MESSAGE__', JSON.stringify(NODE_HEALTH_MESSAGE))
@@ -152,7 +160,7 @@ if reason != "" {
     gate_event = string(gate_fields.event) ?? ""
     if label == "tinycloud-node" && !includes(["warn", "error"], level) && target != "tinycloud" && !starts_with(target, "tinycloud::") && target != "tinycloud_core" && !starts_with(target, "tinycloud_core::") {
       . = {"reason": "unknown_target"}
-    } else if label == "tinycloud-node" && !includes(["warn", "error"], level) && !((target == "tinycloud::request" || target == "tinycloud::disk_headroom" || target == ${JSON.stringify(NODE_HEALTH_TARGET)} || target == "tinycloud_core::models::delegation_mode" || (target == ${JSON.stringify(LEDGER_START_TARGET)} && gate_event == ${JSON.stringify(LEDGER_START_EVENT)})) && level == "info") {
+    } else if label == "tinycloud-node" && !includes(["warn", "error"], level) && !((target == "tinycloud::request" || target == "tinycloud::disk_headroom" || target == ${JSON.stringify(NODE_HEALTH_TARGET)} || target == "tinycloud_core::models::delegation_mode" || (target == ${JSON.stringify(LEDGER_START_TARGET)} && gate_event == ${JSON.stringify(LEDGER_START_EVENT)}) || (target == ${JSON.stringify(LEDGER_BACKUP_TARGET)} && gate_event == ${JSON.stringify(LEDGER_BACKUP_SUCCEEDED_EVENT)})) && level == "info") {
       . = {"reason": "filtered_level"}
     } else { . = {"label": label, "parsed": parsed} }
   }
@@ -165,7 +173,7 @@ if !includes(${JSON.stringify(schema.fields.reason.values)}, reason) { reason = 
 . = {"reason": reason, "count": 1}`),
       gate_reduce: { type: 'reduce', inputs: ['gate_counts'], group_by: ['reason'], end_every_period_ms: 60000, expire_after_ms: 75000, flush_period_ms: 1000, merge_strategies: { count: 'sum' } },
       gate_output: remap(['gate_reduce'], `. = {"ts": format_timestamp!(now(), format: "%Y-%m-%dT%H:%M:%S%.3fZ"), "level": "warn", "event": "logship_gate_summary_total", "svc": "logship", "reason": .reason, "count": .count}`),
-      request_profile: { type: 'filter', inputs: ['allowlist'], condition: `${profileExpression} == "all_requests" || includes(${JSON.stringify(['node_warning', 'node_error', 'node_storage_headroom', 'delegation_mode_boot_reindex', ...LEDGER_EVENTS, LEDGER_START_EVENT, NODE_HEALTH_EVENT, NODE_JOB_EVENT, NODE_HOST_EVENT])}, .event) || (int(.status) ?? 0) >= 400 || (.event == "node_request" && (int(.latency_us) ?? 0) > ${slowThresholdUs}) || (.event == "ingress_request" && (to_float(.request_time_seconds) ?? 0.0) > ${(slowThresholdUs / 1000000).toFixed(6)})` },
+      request_profile: { type: 'filter', inputs: ['allowlist'], condition: `${profileExpression} == "all_requests" || includes(${JSON.stringify(['node_warning', 'node_error', 'node_storage_headroom', 'delegation_mode_boot_reindex', ...LEDGER_EVENTS, LEDGER_START_EVENT, ...LEDGER_BACKUP_EVENTS, NODE_HEALTH_EVENT, NODE_JOB_EVENT, NODE_HOST_EVENT])}, .event) || (int(.status) ?? 0) >= 400 || (.event == "node_request" && (int(.latency_us) ?? 0) > ${slowThresholdUs}) || (.event == "ingress_request" && (to_float(.request_time_seconds) ?? 0.0) > ${(slowThresholdUs / 1000000).toFixed(6)})` },
       // The 5xx diagnostic (TC-1840) is an individual event: it bypasses the count reducer, which would drop its fields.
       // The five capped classes (TC-1843) each have their own route; request events below status 400 (slow 1xx-3xx
       // requests, and every request under all_requests) stay on `request`, unsampled.
@@ -183,6 +191,8 @@ if !includes(${JSON.stringify(schema.fields.reason.values)}, reason) { reason = 
         deletion_ledger: `includes(${JSON.stringify(LEDGER_EVENTS)}, .event)`,
         // TC-4177: the deletion ledger's one start line ships as is: once per process, no cap or reducer.
         deletion_ledger_start: `.event == ${JSON.stringify(LEDGER_START_EVENT)}`,
+        // Durable deletion-ledger backup events ship as individual events without caps or reducers.
+        deletion_ledger_backup: `includes(${JSON.stringify(LEDGER_BACKUP_EVENTS)}, .event)`,
         // TC-4464: the node's health lines ship as is: one plus one per started job (six at most) a minute, no cap or reducer.
         node_health: `includes(${JSON.stringify([NODE_HEALTH_EVENT, NODE_JOB_EVENT, NODE_HOST_EVENT])}, .event)`,
         diagnostic: '(.event == "node_warning" && .event_code != "db_failure_5xx") || .event == "node_error"',
@@ -192,7 +202,7 @@ if !includes(${JSON.stringify(schema.fields.reason.values)}, reason) { reason = 
       diagnostic_output: remap(['diagnostic_reduce'], `. = {"ts": format_timestamp!(now(), format: "%Y-%m-%dT%H:%M:%S%.3fZ"), "level": .level, "event": .event, "svc": "api", "event_code": .event_code, "event_count": .event_count}`),
     },
     sinks: { betterstack: {
-      type: 'http', inputs: ['event_route.request', 'event_route.storage_headroom', 'event_route.delegation_mode_boot_reindex', 'event_route.deletion_ledger', 'event_route.deletion_ledger_start', 'event_route.node_health', ...Object.keys(CAPPED_CLASSES).map(capName), 'diagnostic_output', 'gate_output'], method: 'post', uri: sinkUri,
+      type: 'http', inputs: ['event_route.request', 'event_route.storage_headroom', 'event_route.delegation_mode_boot_reindex', 'event_route.deletion_ledger', 'event_route.deletion_ledger_start', 'event_route.deletion_ledger_backup', 'event_route.node_health', ...Object.keys(CAPPED_CLASSES).map(capName), 'diagnostic_output', 'gate_output'], method: 'post', uri: sinkUri,
       encoding: { codec: 'json' }, framing: { method: 'newline_delimited' }, compression: 'gzip',
       auth: { strategy: 'bearer', token: token ?? 'SECRET[bs.bs_token]' },
       batch: { max_bytes: 262144, timeout_secs: 1 },

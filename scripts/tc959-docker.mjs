@@ -11,7 +11,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
 import { buildConfig, nodeImage, ingressImage, vectorImage, cloudflaredImage } from './tc959-logship.mjs';
 import { canary, nodeRequest } from '../log-shipper/cases.mjs';
-import { LEDGER_EVENTS, LEDGER_ERROR_KINDS } from '../log-shipper/ledger.mjs';
+import { LEDGER_EVENTS, LEDGER_ERROR_KINDS, LEDGER_BACKUP_SUCCEEDED_EVENT, LEDGER_BACKUP_FAILED_EVENT, LEDGER_BACKUP_REASONS, LEDGER_BACKUP_ERROR_KINDS, LEDGER_BACKUP_COUNTERS } from '../log-shipper/ledger.mjs';
 import { awaitReadiness, classifyProbeError, classifyStartupOutput, hasUdpListener, componentCounters } from './tc959-readiness.mjs';
 import { owner, assertHostedRunner, cleanupOwnedResources, burstEvidence, assertHealthyBurst, progressEvidence, assertServiceParity, assertLogshipNetwork, composeRuntimeValues, socketEvidence, hostUdpEvidence, numericMetrics, diagnosticCounts, assertThresholdMemberCompose } from './tc959-compose-proof.mjs';
 
@@ -108,6 +108,23 @@ export function assertCapture(events, fields) {
       assert.equal(event.level, 'error');
       assert.ok(LEDGER_ERROR_KINDS.includes(event.error_kind));
       allowed = [...base, 'error_kind'];
+    } else if (event.event === LEDGER_BACKUP_SUCCEEDED_EVENT) {
+      assert.equal(event.svc, 'api');
+      assert.equal(event.level, 'info');
+      assert.ok(LEDGER_BACKUP_REASONS.includes(event.backup_reason));
+      assert.equal(typeof event.deduplicated, 'boolean');
+      assert.equal(typeof event.sha256, 'string');
+      assert.match(event.sha256, /^[0-9a-f]{64}$/);
+      for (const counter of LEDGER_BACKUP_COUNTERS) {
+        assert.ok(Number.isSafeInteger(event[counter]) && event[counter] >= 0);
+      }
+      allowed = [...base, 'backup_reason', 'deduplicated', 'sha256', ...LEDGER_BACKUP_COUNTERS];
+    } else if (event.event === LEDGER_BACKUP_FAILED_EVENT) {
+      assert.equal(event.svc, 'api');
+      assert.equal(event.level, 'error');
+      assert.ok(LEDGER_BACKUP_REASONS.includes(event.backup_reason));
+      assert.ok(LEDGER_BACKUP_ERROR_KINDS.includes(event.backup_error_kind));
+      allowed = [...base, 'backup_reason', 'backup_error_kind'];
     } else {
       assert.equal(event.event, 'logship_gate_summary_total');
       assert.equal(event.svc, 'logship');
