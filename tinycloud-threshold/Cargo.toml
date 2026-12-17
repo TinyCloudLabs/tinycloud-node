@@ -22,7 +22,7 @@ libc = "0.2"
 
 [dev-dependencies]
 libcrux-ml-dsa = { version = "=0.0.13", default-features = false, features = ["std", "mldsa65"] }
-fips204 = { version = "=0.5.0", default-features = false, features = ["ml-dsa-65"] }
+fips204 = { version = "=0.5.1", default-features = false, features = ["ml-dsa-65"] }
 proptest = "1.6"
 rand_chacha = "0.10"
 serde = { version = "1", features = ["derive"] }
