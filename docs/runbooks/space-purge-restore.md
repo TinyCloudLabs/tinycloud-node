@@ -15,7 +15,7 @@ Storage rules it relies on: `docs/runbooks/space-purge-storage.md`.
 | Node Postgres (backup or point-in-time) | Restored. Holds deleted spaces and keys again. |
 | Data bucket (`tinycloud-production-blocks`, us-west-1; KV blocks and SQL objects) | Not restored. Purged prefixes stay purged. Whether old versions of purged objects remain depends on the bucket's versioning and lifecycle state. Step 2 reads that state at every restore; the rule is in `space-purge-storage.md` §2. |
 | Purge ledger (`[storage.purge_ledger]`: `tinycloud-node-purge-ledger`, us-west-1; Object Lock COMPLIANCE, 365 days) | Not restored. It is read live and is the record of every accepted and completed purge. |
-| Encryption-network key-deletion log (`encryption_network.deletion_ledger_path`, `deletions.jsonl`) | Not restored. It lives on the node's volume and has no backup (Sam, 10-25). If the volume is lost, so is the log. |
+| Encryption-network key-deletion log (`encryption_network.deletion_ledger_path`, `deletions.jsonl`) | Lives on the node's volume. When `[encryption_network.deletion_ledger_backup]` is configured, AEAD-encrypted snapshots + HMAC-SHA256 authenticated manifests (counts, digests, and timestamps only) are written off-CVM at startup, after key deletes, after owner-erasure prunes, and on a 24-hour periodic refresh (`periodic`) so quiet nodes stay fresh within S3's 14-day lifecycle window and `deletions.jsonl` never depends on host SSH. |
 
 The database is the only store that goes back in time. Every step below re-applies the two logs to it.
 
@@ -57,7 +57,19 @@ The database is the only store that goes back in time. Every step below re-appli
      - With it, write in the restore record that old versions of purged objects last up to 7 days plus the provider's lifecycle lag.
    - `aws s3api get-object-lock-configuration --bucket tinycloud-production-blocks` returns `ObjectLockConfigurationNotFoundError` (storage doc §3).
 3. Check that every integrity key named by a ledger record's `keyId` is available. Never regenerate or guess a missing key. A missing key stops step 7 and every node start (`space-purge-storage.md` section 6).
-4. Check that `deletions.jsonl` is present and its lock file is not held by another process.
+4. Check that `deletions.jsonl` is present and its lock file is not held by another process. If the local volume was replaced or you are verifying off-CVM durability before an OS move, verify or restore the durable backup without SSH:
+
+   ```sh
+   tinycloud-node node deletion-ledger verify-backup --config <config> --json
+   # Only if the local ledger volume was lost and must be repopulated while stopped:
+   tinycloud-node node deletion-ledger restore-backup --config <config> --json
+   ```
+
+   Backup configuration (`[encryption_network.deletion_ledger_backup]` / `TINYCLOUD_ENCRYPTION_NETWORK__DELETION_LEDGER_BACKUP__*`):
+   - Supports `type = "S3"` (dedicated bucket, separate from both the block bucket and `storage.purge_ledger`) or `type = "Local"`.
+   - Requires a 32-byte `encryption_key` (`TINYCLOUD_ENCRYPTION_NETWORK__DELETION_LEDGER_BACKUP__ENCRYPTION_KEY`: 64-char hex, standard base64, or base64url). Each snapshot is sealed with `XChaCha20Poly1305` (random 24-byte nonce, AAD binding snapshot key, version, and digest) under a timestamped object key (`snapshots/<ts>-<short>-<nonce>.enc`), and each manifest carries counts/digests/timestamps only (no DIDs, key paths, or operation IDs) authenticated with a domain-separated `HMAC-SHA256` subkey verified before trusting any manifest field.
+   - **Anti-rollback & credential separation (S3):** Enable S3 Object Lock (`COMPLIANCE` mode, 14-day default retention) and a **14-day lifecycle expiration rule** on the dedicated backup bucket (matching the 14-day database backup cap so pre-prune snapshots expire on the same schedule as Postgres backups once owner erasure prunes them from live `deletions.jsonl`). Use split credentials: the node's runtime key is scoped to `s3:PutObject`, `s3:GetObject`, and `s3:ListBucket` on the backup bucket with all delete and retention/policy modifications denied, and off-CVM `verify-backup` / `restore-backup` runs with read-only (`s3:GetObject`, `s3:ListBucket`) credentials plus the `encryption_key`.
+   - **Observability & CLI usage:** Confirm `deletion_ledger_backup_succeeded` and alert on `deletion_ledger_backup_failed` in BetterStack (`tinycloud::deletion_ledger_backup`). `verify-backup` loads the standard node config schema (`keys`, `storage`, and `encryption_network.deletion_ledger_path` alongside `deletion_ledger_backup`; supply a minimal read-only config off-CVM). `tinycloud-node node deletion-ledger backup` acquires the exclusive `deletions.jsonl.lock`, so run manual backups only while the node is stopped.
 
 If any check in steps 2-4 fails, stop. Keep the node fenced and alert with counts and opaque hashes only.
 

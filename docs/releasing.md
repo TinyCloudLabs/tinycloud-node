@@ -60,16 +60,18 @@ built from a `1.9.0` tree); the `version-guard` job now blocks the second one.
 ## The CVM must run a permitted OS image
 
 The `deploy-phala` job in `docker.yml` refuses to deploy, and fails after a
-deploy, unless the `tinycloud-node` CVM reports one of:
+deploy, unless the `tinycloud-node` CVM reports a permitted production image:
+`.os.is_dev == false` with the name and hash pinned in `PHALA_OS_IMAGE` /
+`PHALA_OS_IMAGE_HASH` (`dstack-0.6.6`), or (while `PHALA_OS_SWITCH_FROM` /
+`PHALA_OS_SWITCH_FROM_HASH` remain configured ahead of the one-way OS move)
+exact `dstack-0.5.15`. Once the move completes, removing `PHALA_OS_SWITCH_FROM`
+and `PHALA_OS_SWITCH_FROM_HASH` locks deployments to `dstack-0.6.6` exclusively.
 
-- the production image: `.os.is_dev == false` with the name and hash pinned in
-  `PHALA_OS_IMAGE` / `PHALA_OS_IMAGE_HASH` (`dstack-0.5.15`); or
-- a dev image whose `.os.os_image_hash` is listed in
-  `scripts/ci/phala-dev-os-allowlist.txt` (`dstack-dev-0.5.12`, and
-  `dstack-dev-0.5.15`, which the node CVM runs since the TC-3554 KMS move), and
-  that passes a fresh check in the same job: `download.dstack.org` serves
-  `mr_<hash>.tar.gz`, and `sha256sum sha256sum.txt` of the extracted archive
-  equals `<hash>`, and every file it lists matches (`sha256sum -c`).
+`scripts/ci/phala-dev-os-allowlist.txt` is empty (TC-3838 / TC-962):
+production runs only the permitted production image without host SSH. The guard
+still validates any explicitly listed dev hash against `download.dstack.org`
+(`mr_<hash>.tar.gz`, `sha256sum sha256sum.txt`, and `sha256sum -c`) if added
+by a reviewed PR.
 
 Anything else fails closed: an unknown dev hash, a missing field, a failed fetch
 or a hash mismatch. The allowlist is changed only by a reviewed PR. The logic is
@@ -78,15 +80,78 @@ The CVM is read through `scripts/ci/phala-cvm-json.sh` (tested by
 `scripts/ci/test-phala-cvm-json.sh`), which retries an empty or non-JSON Phala
 read up to 4 times. The check after the deploy runs last, after the quota
 restore, so a failed read there fails the run without skipping the restore.
-CI never changes the OS. If the check fails, set it by hand, then re-run:
+A normal deploy never changes the OS. If the check fails, set it by hand, then
+re-run:
 
 ```sh
 phala cvms get tinycloud-node --json | jq .os
-phala api -X PATCH /cvms/<id>/os-image -F os_image_name=dstack-0.5.15
+phala api -X PATCH /cvms/tinycloud-node/os-image -F os_image_name=dstack-0.6.6
 ```
 
 The deploy does not pass `--image`/`--no-dev-os` (they are ignored for an
-existing CVM anyway); the PATCH is what changes the OS.
+existing CVM anyway); the PATCH is what changes the OS. Phala moves an OS
+forward only: a CVM on dstack 0.6 cannot go back to 0.5.
+
+### Pre-launch script
+
+Every deploy passes `--pre-launch-script scripts/ci/phala-prelaunch.sh`. The
+file is Phala's official pre-launch script, byte for byte, from
+`Dstack-TEE/dstack-examples` (`phala-cloud-prelaunch-script/prelaunch.sh`). It
+works on dstack 0.5 and 0.6 (0.6 runs it in strict mode on a read-only root
+filesystem). `DSTACK_AUTHORIZED_KEYS` is retired (`RETIRED` in `sync.mjs`,
+removed from the sealed env, and `dstack-authorized-keys` deleted from the
+repository). The `version-guard` job fails unless its sha256 equals
+`PHALA_PRELAUNCH_SHA256`
+(`c452d7122315255914858880fa3d7931f965f57d04631ead4b7164736bcd0765`). To update
+it, copy the new official file unchanged and update the hash in the same PR.
+A new script changes the app's compose hash; the deploy records the new hash.
+
+### Moving the node to dstack 0.6.6 (TC-962)
+
+The node already runs production `dstack-0.5.15` (`is_dev: false`, so host SSH is
+already off) until this one-time move onto `dstack-0.6.6`. It runs through
+the normal deploy, dispatched with `deploy_phala` and `switch_os_image` on:
+
+1. The check before the deploy also requires the CVM to be on exactly
+   `PHALA_OS_SWITCH_FROM` / `PHALA_OS_SWITCH_FROM_HASH` (then it moves) or on
+   `PHALA_OS_IMAGE` already (nothing to move). Anything else fails before any
+   change. A rollback dispatch cannot move the OS.
+2. The deploy runs as usual and installs the pre-launch script while the CVM
+   is still on 0.5, dropping `ssh-gateway` and retiring `DSTACK_AUTHORIZED_KEYS`.
+3. "Move the CVM to the pinned OS image" sends the PATCH above and waits up to
+   about 20 minutes until Phala reports `dstack-0.6.6`, its pinned hash and a
+   running CVM. It fails on timeout.
+4. The usual version, ingress, identity and OS checks then run on the new OS.
+
+Order and backups:
+
+- Run it last in the TC-962 order, after every other server is on 0.6.6 and
+  after TC-963 and the durable `deletions.jsonl` backup change have landed and
+  deployed on `dstack-0.5.15`.
+- Back up first, the same day (14-day maximum retention):
+  - Postgres: take a named full database backup (a PlanetScale backup or
+    branch), as in `docs/kv-sync.md`.
+  - `deletions.jsonl`: because production runs `is_dev: false` with no host SSH,
+    deploy the in-node durable backup (`[encryption_network.deletion_ledger_backup]`)
+    on `0.5.15` first, confirm `deletion_ledger_backup_succeeded`, and verify
+    the backup manifest matches `deletion_ledger_start` (`bytes`, `operations`,
+    `key_entries`, `committed`, `aborted`) before dispatching the move:
+
+    ```sh
+    tinycloud-node node deletion-ledger verify-backup --config <config> --json
+    ```
+
+  - The blocks bucket and the purge ledger bucket are not touched by the move.
+    The CVM's data disk carries over; the backups cover the case where it
+    does not.
+
+After the node runs `dstack-0.6.6`:
+
+- Confirm read-only (without printing env values) that port `10022` refuses
+  connections on the app and instance gateway URLs, and that
+  `DSTACK_AUTHORIZED_KEYS` is absent from the CVM's `allowed_envs`
+  (`phala cvms get tinycloud-node --json`, names only).
+- Remove `PHALA_OS_SWITCH_FROM` and `PHALA_OS_SWITCH_FROM_HASH` in a follow-up PR.
 
 Other post-deploy reads (the `/info` identity-root check and the compose-file GET)
 go through `scripts/ci/retry-read.sh`, which reruns a read that exits non-zero once
@@ -781,7 +846,17 @@ Before any CVM mutation the workflow requires:
   is refused by the version guard);
 - the main compose, with its one node digest replaced by 64 zeros, to hash
   to the reviewed N0 template
-  **`30faebbe4721704fd09f0d18aa2bcf84af66680bd757362c2ad457554db8316f`**
+  **`33d35533ee257808480aee832b27feec9178b874a9ad8298628711d54987b288`**
+  (raw `edf609a5a7a7fb02bfa129171f13976c7c5c238d9659d2f8a3a007dbf3bc37bd` normalized). Before the durable deletion-ledger backup events (`deletion_ledger_backup_succeeded`, `deletion_ledger_backup_failed`) in the Vector config, the template was
+  `86e0b4acca08d1f553e629f0c984d0da665635c8742bf3bcb691f546b40105d6`
+  (raw `5728321888023ae43b5ba35f80ac4da21770cfb7ddf3856e80d521bc4db02ed5` normalized). Before the TC-3838 removal of `ssh-gateway`, the template was
+  `a97b1d7dfa6a61f3af35dc2d7c9bb90f03ee8b4847ff27181c5225466165fa3b`
+  (raw `3b26934058122f785f487706360122925d2b82eae53062b61bf9d0099de5f0ec` normalized); before the TC-887 `at_rest_artifact_write_refused_*` Vector diagnostics, the template was
+  `ddead320e75c78b626b8de293ca0537bd120e1c30006e470c357ae67f4890248`
+  (raw `e9d1dab7eeac848841ede629b20c35c8d0260e9b9394d670c7edc5db2a32200e` normalized); before the TC-2518 `network_kem_backfill` turn-on, the template was
+  `a0f66216713e5adf8ac6470d8a47ef27d23be12429ddc4236d46fb2ea0e1a75b`
+  (raw `76450951…` normalized); before the TC-2518 `network_kem_key_mismatch` / `network_kem_backfill_failed` Vector diagnostics, the template was
+  `30faebbe4721704fd09f0d18aa2bcf84af66680bd757362c2ad457554db8316f`
   (raw `f227da869f29b325d0509233b9994fc8229ee45e82b69ae5467e950b6571a969` normalized). Before the TC-1491 P4.2b persistent `sql-data` named volume (`/data/sql`), the template was
   `31c14583d1d2e46cfc0506accdace710c2a59003f0f4ce8d0b33584d75f5e8dc`
   (raw `1fdba2807461b0479186be25237696aba81a260c1b015635e4dae787df8e532e` normalized). Before the TC-2917 / TC-2930 chunked SQL artifacts env lines (`TINYCLOUD_STORAGE__SQL__CHUNKED_ARTIFACTS=true`, `CHUNKED_ARTIFACT_MAX_BYTES=320 MiB`, `CHUNKED_ACCOUNT_MAX_BYTES=4 GiB`), the template was
@@ -1075,8 +1150,8 @@ gh workflow run docker.yml -R TinyCloudLabs/tinycloud-node --ref main \
 
 The served/OCI identity remains **1.20.6-dstack / e18578ff9162986ddd813259c60f73866e3e60d1**.
 With the template lock on main this redeploys exactly main's raw compose
-`ef81b59ff3034ff17c049ac281173c4ac69ee8036f4d6333b19ed260c60e71b9`
-(the 1.21.0 compose `d95bfb70…` with the TC-1274, TC-1317, TC-1482, `current_kv_c_index_*`, `db_failure_5xx`, the 4xx and 5xx caps, `errors_dropped`, TC-2346 `db_operation_retried` / `db_operation_retry_skipped_slow`, TC-2917 `node_storage_headroom`, TC-3739 `node_request` DB timing, TC-3834 `node_request` `error_code`, TC-3284 deletion ledger error event and TC-3284 named node diagnostics and TC-3973 startup events and TC-4177 `deletion_ledger_start` and TC-4190 `duckdb_cache_cleanup_failed` in the Vector config, the optional TC-1482 `NODE_STATS_READ_TOKEN` env line, the TC-950 pool of 10, the TC-1777 `NAMED_KEYS_V1` gate env lines with the `deletion-ledger` volume, the TC-1491 artifact read limit env line, the TC-3554 `TINYCLOUD_KEYS__TYPE: DstackKmsEpoch` pins with no key-recovery sidecar, the TC-287 `TINYCLOUD_RETENTION__ENABLED: "true"` env line, the TC-1791 `TINYCLOUD_SQL__DELEGATED_CAVEATS_ENFORCED: "true"` env line and the TC-1491 `TINYCLOUD_STORAGE__SQL__MAX_DATABASE_BYTES: "320 MiB"` / `MIN_FREE_BYTES: "1 GiB"` env lines), whatever digest
+`edf609a5a7a7fb02bfa129171f13976c7c5c238d9659d2f8a3a007dbf3bc37bd`
+(main's reviewed N0 compose without the TC-3838 `ssh-gateway` service and with the durable deletion-ledger backup Vector config), whatever digest
 main's template currently pins. **Since TC-3554 only 1.26.15 or later boots
 on this compose, and only once the database holds the `root_wrap` blob:**
 1.26.14 needs the sidecar this compose lacks,
@@ -1107,6 +1182,10 @@ Its provenance was reconstructed from the frozen public template with only
 the immutable node pin; the private saved file's contents were not read.
 The node/ingress images, app env, storage and ingress topology stay fixed.
 Other paths, symlinks, source drift and edited variants fail before mutation.
+
+**The pre-N0 composes still retain `ssh-gateway` on port 10022.** Both files predate the
+TC-3838 removal and are hash-pinned, so their bytes stay unchanged. Rolling back to either
+requires explicit operator sign-off and an immediate roll-forward once resolved.
 
 **Privacy choice remains pending Sam's explicit card answer.** The default
 is `unselected`, which refuses rollback. Amos records the approved choice in

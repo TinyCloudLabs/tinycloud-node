@@ -78,6 +78,9 @@ pub struct Config {
     pub replication: ReplicationConfig,
     #[serde(default)]
     pub at_rest: AtRestConfig,
+    /// `[compute]`: compute bindings. Off unless `enabled = true`.
+    #[serde(default)]
+    pub compute: tinycloud_compute::ComputeConfig,
     /// `TINYCLOUD_HOST_ID` (e.g. `node-prod-1`): the stable, non-secret host
     /// identifier signed into space lifecycle requests, `[a-z0-9-]{1,63}`.
     /// Set together with `purge_ledger_keys`; both absent keeps space
@@ -212,6 +215,40 @@ impl Config {
         }
         Ok(())
     }
+
+    /// Refuses a deletion-ledger backup target that shares the block store,
+    /// the purge ledger store, or the live `deletion_ledger_path`. Call after
+    /// `storage.resolve()`.
+    pub fn validate_deletion_ledger_backup(&self) -> Result<(), String> {
+        let Some(backup) = &self.encryption_network.deletion_ledger_backup else {
+            return Ok(());
+        };
+        if self.encryption_network.deletion_ledger_path.is_none() {
+            return Err(
+                "encryption_network.deletion_ledger_backup requires encryption_network.deletion_ledger_path"
+                    .into(),
+            );
+        }
+        let data = match &self.storage.blocks {
+            BlockConfig::A(s3) => DataStoreLocation::S3 {
+                bucket: &s3.bucket,
+                endpoint: s3.endpoint.as_ref(),
+            },
+            BlockConfig::B(fs) => DataStoreLocation::Local(fs.path()),
+        };
+        let purge_ledger = self.storage.purge_ledger.as_ref().map(|cfg| match cfg {
+            PurgeLedgerConfig::S3(s3) => DataStoreLocation::S3 {
+                bucket: &s3.bucket,
+                endpoint: s3.endpoint.as_ref(),
+            },
+            PurgeLedgerConfig::Local { path } => DataStoreLocation::Local(path.as_path()),
+        });
+        backup.validate_separate_from(
+            &data,
+            self.encryption_network.deletion_ledger_path.as_deref(),
+            purge_ledger.as_ref(),
+        )
+    }
 }
 
 /// Recorded column reads may require encrypted storage when explicitly enabled.
@@ -261,6 +298,10 @@ pub struct EncryptionNetworkConfig {
     pub network_kem_backfill: bool,
     #[serde(default)]
     pub deletion_ledger_path: Option<std::path::PathBuf>,
+    /// Optional off-CVM durable backup target for `deletions.jsonl`.
+    #[serde(default)]
+    pub deletion_ledger_backup:
+        Option<crate::storage::deletion_ledger_backup::DeletionLedgerBackupConfig>,
     /// A threshold member's share directory: an absolute path on a private
     /// volume that only this node's container mounts. When set, the node is
     /// made non-dumpable and the directory must exist with mode 0700, be
@@ -286,6 +327,7 @@ impl Default for EncryptionNetworkConfig {
             network_kem_v3: true,
             network_kem_backfill: false,
             deletion_ledger_path: None,
+            deletion_ledger_backup: None,
             threshold_share_dir: None,
             key_cap_per_network: None,
             key_cap_per_app_prefix: None,
@@ -308,16 +350,29 @@ impl EncryptionNetworkConfig {
             }
         }
         match (&self.deletion_ledger_path, self.named_keys_v1) {
-            (None, true) => Err(
-                "encryption_network.deletion_ledger_path is required when named_keys_v1 is on"
-                    .to_string(),
-            ),
-            (None, false) => Ok(()),
+            (None, true) => {
+                return Err(
+                    "encryption_network.deletion_ledger_path is required when named_keys_v1 is on"
+                        .to_string(),
+                )
+            }
+            (None, false) => {}
             (Some(path), _) => {
-                tinycloud_core::encryption_network::deletion_ledger::validate_path(path)
-                    .map_err(|reason| format!("encryption_network.deletion_ledger_path {reason}"))
+                tinycloud_core::encryption_network::deletion_ledger::validate_path(path).map_err(
+                    |reason| format!("encryption_network.deletion_ledger_path {reason}"),
+                )?;
             }
         }
+        if let Some(backup) = &self.deletion_ledger_backup {
+            backup.validate_syntax()?;
+            if self.deletion_ledger_path.is_none() {
+                return Err(
+                    "encryption_network.deletion_ledger_backup requires encryption_network.deletion_ledger_path"
+                        .to_string(),
+                );
+            }
+        }
+        Ok(())
     }
 }
 
@@ -3528,6 +3583,102 @@ mod tests {
             set.threshold_share_dir,
             Some("/var/lib/tinycloud/threshold".into())
         );
+    }
+
+    #[test]
+    fn deletion_ledger_backup_config_requires_ledger_path_and_parses_s3() {
+        let key = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20";
+        let missing_ledger: EncryptionNetworkConfig = toml::from_str(&format!(
+            r#"
+[deletion_ledger_backup]
+type = "Local"
+path = "/tmp/ledger-backup"
+encryption_key = "{key}"
+"#,
+        ))
+        .unwrap();
+        assert!(missing_ledger.validate().is_err());
+
+        let missing_key: EncryptionNetworkConfig = toml::from_str(
+            r#"
+named_keys_v1 = true
+deletion_ledger_path = "/var/lib/tinycloud/ledger/deletions.jsonl"
+[deletion_ledger_backup]
+type = "S3"
+bucket = "tinycloud-node-deletion-ledger-backup"
+region = "us-west-1"
+prefix = "prod/deletions/"
+"#,
+        )
+        .unwrap();
+        assert!(missing_key.validate().is_err());
+
+        let valid: EncryptionNetworkConfig = toml::from_str(&format!(
+            r#"
+named_keys_v1 = true
+deletion_ledger_path = "/var/lib/tinycloud/ledger/deletions.jsonl"
+[deletion_ledger_backup]
+type = "S3"
+bucket = "tinycloud-node-deletion-ledger-backup"
+region = "us-west-1"
+prefix = "prod/deletions/"
+encryption_key = "{key}"
+"#,
+        ))
+        .unwrap();
+        assert!(valid.validate().is_ok());
+    }
+
+    #[test]
+    fn deletion_ledger_backup_rejects_overlap_with_purge_ledger() {
+        use crate::storage::deletion_ledger_backup::{
+            BackupEncryptionKey, DeletionLedgerBackupConfig, S3DeletionLedgerBackupConfig,
+        };
+        use crate::storage::purge_ledger::S3PurgeLedgerConfig;
+
+        let key = BackupEncryptionKey::new(
+            "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20",
+        );
+
+        let mut s3_cfg = Config::default();
+        s3_cfg.storage.blocks = BlockConfig::A(S3BlockConfig {
+            bucket: "tinycloud-production-blocks".into(),
+            endpoint: None,
+        });
+        s3_cfg.storage.purge_ledger = Some(PurgeLedgerConfig::S3(S3PurgeLedgerConfig {
+            bucket: "tinycloud-node-purge-ledger".into(),
+            endpoint: None,
+            region: Some("us-west-1".into()),
+            access_key_id: None,
+            secret_access_key: None,
+        }));
+        s3_cfg.encryption_network.deletion_ledger_path =
+            Some(PathBuf::from("/var/lib/tinycloud/ledger/deletions.jsonl"));
+        s3_cfg.encryption_network.deletion_ledger_backup = Some(DeletionLedgerBackupConfig::S3(
+            S3DeletionLedgerBackupConfig {
+                bucket: "tinycloud-node-purge-ledger".into(),
+                endpoint: None,
+                region: Some("us-west-1".into()),
+                access_key_id: None,
+                secret_access_key: None,
+                prefix: Some("backup/".into()),
+                encryption_key: Some(key.clone()),
+            },
+        ));
+        assert!(s3_cfg.validate_deletion_ledger_backup().is_err());
+
+        let mut local_cfg = Config::default();
+        local_cfg.storage.datadir = PathBuf::from("/tmp/node-data");
+        local_cfg.storage.resolve();
+        local_cfg.encryption_network.deletion_ledger_path =
+            Some(PathBuf::from("/tmp/node-ledger/deletions.jsonl"));
+        local_cfg.encryption_network.deletion_ledger_backup =
+            Some(DeletionLedgerBackupConfig::Local {
+                path: PathBuf::from("/tmp/node-data/purge-ledger/nested"),
+                prefix: None,
+                encryption_key: Some(key),
+            });
+        assert!(local_cfg.validate_deletion_ledger_backup().is_err());
     }
 
     #[test]

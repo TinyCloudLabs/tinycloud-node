@@ -1,7 +1,7 @@
 // Synthetic inputs only. Native Vector evaluates every assertion after the full boundary.
 import { readFileSync } from 'node:fs';
 import { CAPPED_CLASSES } from './budget.mjs';
-import { LEDGER_EVENTS, LEDGER_ERROR_KINDS, LEDGER_TARGETS, LEDGER_START_EVENT, LEDGER_START_TARGET, LEDGER_START_MESSAGE, LEDGER_START_FAILED_MESSAGE, LEDGER_START_FILES } from './ledger.mjs';
+import { LEDGER_EVENTS, LEDGER_ERROR_KINDS, LEDGER_TARGETS, LEDGER_START_EVENT, LEDGER_START_TARGET, LEDGER_START_MESSAGE, LEDGER_START_FAILED_MESSAGE, LEDGER_START_FILES, LEDGER_BACKUP_TARGET, LEDGER_BACKUP_SUCCEEDED_EVENT, LEDGER_BACKUP_FAILED_EVENT, LEDGER_BACKUP_SUCCEEDED_MESSAGE, LEDGER_BACKUP_FAILED_MESSAGE, LEDGER_BACKUP_REASONS, LEDGER_BACKUP_ERROR_KINDS, LEDGER_BACKUP_COUNTERS } from './ledger.mjs';
 import { NODE_HEALTH_TARGET, NODE_HEALTH_EVENT, NODE_HEALTH_MESSAGE, NODE_HEALTH_COUNTERS, NODE_JOB_EVENT, NODE_JOB_MESSAGE, NODE_JOB_COUNTERS, NODE_HOST_EVENT, NODE_HOST_MESSAGE, NODE_HOST_COUNTERS } from './health.mjs';
 export const canary = 'TC959_SYNTHETIC_Bearer_eyJhbGciOiJub25lIn0.email@example.test.did:pkh:0xdeadbeef';
 export const timestamp = '2026-10-16T12:00:00.000Z';
@@ -79,6 +79,12 @@ export const ledgerStart = (fields = {}, extra = {}) => ({ timestamp, level: 'IN
 export const ledgerStartFailed = (fields = {}, extra = {}) => ({ timestamp, level: 'INFO', target: LEDGER_START_TARGET, ...extra, fields: { message: LEDGER_START_FAILED_MESSAGE, event: LEDGER_START_EVENT, ledger_file: 'missing', error_kind: 'io', ...fields } });
 const ledgerStartShipped = ['aborted', 'bytes', 'committed', 'event', 'key_entries', 'ledger_file', 'level', 'newest_deleted_at', 'operations', 'svc', 'ts'];
 const ledgerStartFailedShipped = ['error_kind', 'event', 'level', 'svc', 'ts'];
+const ledgerBackupCounts = { bytes: 4096, lines: 12, operations: 6, key_entries: 18, committed: 5, aborted: 1 };
+const ledgerBackupSha = 'b'.repeat(64);
+export const ledgerBackupSucceeded = (fields = {}, extra = {}) => ({ timestamp, level: 'INFO', target: LEDGER_BACKUP_TARGET, ...extra, fields: { message: LEDGER_BACKUP_SUCCEEDED_MESSAGE, event: LEDGER_BACKUP_SUCCEEDED_EVENT, backup_reason: 'startup', deduplicated: false, sha256: ledgerBackupSha, ...ledgerBackupCounts, ...fields } });
+export const ledgerBackupFailed = (fields = {}, extra = {}) => ({ timestamp, level: 'ERROR', target: LEDGER_BACKUP_TARGET, ...extra, fields: { message: LEDGER_BACKUP_FAILED_MESSAGE, event: LEDGER_BACKUP_FAILED_EVENT, backup_reason: 'startup', backup_error_kind: 'io', ...fields } });
+const ledgerBackupSucceededShipped = ['aborted', 'backup_reason', 'bytes', 'committed', 'deduplicated', 'event', 'key_entries', 'level', 'lines', 'operations', 'sha256', 'svc', 'ts'];
+const ledgerBackupFailedShipped = ['backup_error_kind', 'backup_reason', 'event', 'level', 'svc', 'ts'];
 // TC-4464: the node's health lines as `Sampler::report` emits them (tinycloud-node-server/src/node_health.rs): integer
 // counters only, and a job name from the schema's closed `job` set.
 const NODE_JOBS = JSON.parse(readFileSync(new URL('./fields.json', import.meta.url), 'utf8')).services['tinycloud-node'].fields.job.values;
@@ -339,6 +345,28 @@ export const vectorTests = [
   check(`${LEDGER_START_EVENT} at warn level is a plain unclassified warning`, envelope(ledgerStart({}, { level: 'WARN' })), `.event == "node_warning" && .event_code == "unclassified" && .event_count == 1 && !exists(.bytes) && !exists(.ledger_file) && ${keysAre(unclassifiedKeys)}`),
   check(`${LEDGER_START_EVENT} at error level is a plain unclassified error`, envelope(ledgerStart({}, { level: 'ERROR' })), `.event == "node_error" && .event_code == "unclassified" && .event_count == 1 && !exists(.bytes) && ${keysAre(unclassifiedKeys)}`),
   check(`a dependency cannot borrow the ${LEDGER_START_EVENT} event`, envelope(ledgerStart({}, { target: 'dependency', level: 'WARN' })), `.event == "node_warning" && .event_code == "unclassified" && .event_count == 1 && ${keysAre(unclassifiedKeys)}`),
+  // Durable deletion-ledger backup events.
+  ...LEDGER_BACKUP_REASONS.map(backup_reason => check(`${LEDGER_BACKUP_SUCCEEDED_EVENT} ships reason ${backup_reason} with counts and sha256`, envelope(ledgerBackupSucceeded({ backup_reason })), `.event == "${LEDGER_BACKUP_SUCCEEDED_EVENT}" && .svc == "api" && .level == "info" && .backup_reason == "${backup_reason}" && .deduplicated == false && .sha256 == "${ledgerBackupSha}" && ${Object.entries(ledgerBackupCounts).map(([key, value]) => `.${key} == ${value}`).join(' && ')} && ${keysAre(ledgerBackupSucceededShipped)}`)),
+  check(`${LEDGER_BACKUP_SUCCEEDED_EVENT} ships deduplicated true and zero counts`, envelope(ledgerBackupSucceeded({ deduplicated: true, bytes: 0, lines: 0, operations: 0, key_entries: 0, committed: 0, aborted: 0 })), `.event == "${LEDGER_BACKUP_SUCCEEDED_EVENT}" && .deduplicated == true && .bytes == 0 && .lines == 0 && ${keysAre(ledgerBackupSucceededShipped)}`),
+  check(`${LEDGER_BACKUP_SUCCEEDED_EVENT} discards span, spans and envelope extras`, envelope({ ...ledgerBackupSucceeded(), span: { path: canary }, spans: [{ key: canary }], filename: canary, thread_id: canary }), `.event == "${LEDGER_BACKUP_SUCCEEDED_EVENT}" && ${keysAre(ledgerBackupSucceededShipped)}`),
+  ...[
+    ['an unlisted backup_reason', { backup_reason: 'cron' }], ['a missing backup_reason', { backup_reason: undefined }],
+    ['a non-boolean deduplicated', { deduplicated: 'false' }], ['an uppercase sha256', { sha256: 'A'.repeat(64) }],
+    ['a short sha256', { sha256: 'a'.repeat(63) }], ['a missing sha256', { sha256: undefined }],
+    ['a negative count', { lines: -1 }], ['an oversized count', { bytes: 9007199254740992 }], ['a missing count', { aborted: undefined }],
+    ['an extra DID field', { did: canary }], ['an extra path field', { path: '/var/lib/tinycloud/ledger/deletions.jsonl' }],
+    ['an unlisted message', { message: canary }], ['a different event name', { event: 'deletion_ledger_backup_other' }],
+  ].map(([label, fields]) => rejectFor(`${LEDGER_BACKUP_SUCCEEDED_EVENT} with ${label} is dropped`, envelope(ledgerBackupSucceeded(fields)), 'event' in fields ? 'filtered_level' : 'invalid_fields')),
+  ...[['tinycloud', 'filtered_level'], ['tinycloud::request', 'invalid_fields'], ['dependency', 'unknown_target']].map(([target, reason]) => rejectFor(`${LEDGER_BACKUP_SUCCEEDED_EVENT} from target ${target} is dropped`, envelope(ledgerBackupSucceeded({}, { target })), reason)),
+  ...LEDGER_BACKUP_ERROR_KINDS.map(backup_error_kind => check(`${LEDGER_BACKUP_FAILED_EVENT} ships backup_error_kind ${backup_error_kind}`, envelope(ledgerBackupFailed({ backup_error_kind })), `.event == "${LEDGER_BACKUP_FAILED_EVENT}" && .svc == "api" && .level == "error" && .backup_reason == "startup" && .backup_error_kind == "${backup_error_kind}" && ${keysAre(ledgerBackupFailedShipped)}`)),
+  ...LEDGER_BACKUP_REASONS.map(backup_reason => check(`${LEDGER_BACKUP_FAILED_EVENT} ships backup_reason ${backup_reason}`, envelope(ledgerBackupFailed({ backup_reason })), `.event == "${LEDGER_BACKUP_FAILED_EVENT}" && .backup_reason == "${backup_reason}" && ${keysAre(ledgerBackupFailedShipped)}`)),
+  ...[
+    ['an unlisted backup_error_kind', { backup_error_kind: 'xyz' }], ['an unlisted backup_reason', { backup_reason: 'cron' }],
+    ['an extra path field', { path: '/var/lib/tinycloud/ledger/deletions.jsonl' }], ['a missing backup_error_kind', { backup_error_kind: undefined }],
+    ['an unlisted message', { message: canary }],
+  ].map(([label, fields]) => check(`${LEDGER_BACKUP_FAILED_EVENT} with ${label} falls back to unclassified error`, envelope(ledgerBackupFailed(fields)), ledgerUnclassified)),
+  check(`${LEDGER_BACKUP_FAILED_EVENT} from another target stays unclassified`, envelope(ledgerBackupFailed({}, { target: 'tinycloud' })), ledgerUnclassified),
+  check(`${LEDGER_BACKUP_FAILED_EVENT} at warn level stays unclassified`, envelope(ledgerBackupFailed({}, { level: 'WARN' })), `.event == "node_warning" && .event_code == "unclassified" && .event_count == 1 && !exists(.backup_error_kind) && ${keysAre(unclassifiedKeys)}`),
   // TC-4464: the node health lines.
   check(`${NODE_HEALTH_EVENT} ships exactly its integer counters as an individual info event`, envelope(nodeHealth()), `.event == "${NODE_HEALTH_EVENT}" && .svc == "api" && .level == "info" && ${healthValues(healthCounts)} && ${keysAre(healthShipped)}`),
   check(`${NODE_HEALTH_EVENT} ships zero and the largest count the schema allows`, envelope(nodeHealth({ in_flight: 0, rss_bytes: 9007199254740991 })), `.event == "${NODE_HEALTH_EVENT}" && .in_flight == 0 && .rss_bytes == 9007199254740991 && ${keysAre(healthShipped)}`),
@@ -508,6 +536,19 @@ export function requestProfileTests(profile) {
       name: `${profile}: ${LEDGER_START_EVENT} with a free-text file state never reaches the sink route`,
       inputs: [{ insert_at: 'logship_gate', type: 'log', log_fields: logFields(envelope(ledgerStart({ ledger_file: canary }))) }],
       no_outputs_from: ['event_route.deletion_ledger_start', 'event_route.deletion_ledger', 'event_route.diagnostic', 'event_route.request'],
+    },
+    // Durable deletion-ledger backup events reach the sink through their own route, never the reducer or a cap.
+    {
+      name: `${profile}: ${LEDGER_BACKUP_SUCCEEDED_EVENT} reaches the sink with its counts and sha256`,
+      inputs: [{ insert_at: 'logship_gate', type: 'log', log_fields: logFields(envelope(ledgerBackupSucceeded({ backup_reason: 'delete', deduplicated: true }))) }],
+      no_outputs_from: ['event_route.diagnostic', 'event_route.request', 'event_route.deletion_ledger', 'event_route.deletion_ledger_start', ...capNames.map(name => `event_route.${name}`)],
+      outputs: [{ extract_from: 'event_route.deletion_ledger_backup', expected_event_count: 1, conditions: [{ type: 'vrl', source: `assert!(.event == "${LEDGER_BACKUP_SUCCEEDED_EVENT}" && .level == "info" && .backup_reason == "delete" && .deduplicated == true && .sha256 == "${ledgerBackupSha}")\nassert!(${keysAre(ledgerBackupSucceededShipped)})\nassert!(${safe})` }] }],
+    },
+    {
+      name: `${profile}: ${LEDGER_BACKUP_FAILED_EVENT} reaches the sink with its backup_reason and backup_error_kind`,
+      inputs: [{ insert_at: 'logship_gate', type: 'log', log_fields: logFields(envelope(ledgerBackupFailed({ backup_reason: 'prune', backup_error_kind: 'integrity' }))) }],
+      no_outputs_from: ['event_route.diagnostic', 'event_route.request', 'event_route.deletion_ledger', 'event_route.deletion_ledger_start', ...capNames.map(name => `event_route.${name}`)],
+      outputs: [{ extract_from: 'event_route.deletion_ledger_backup', expected_event_count: 1, conditions: [{ type: 'vrl', source: `assert!(.event == "${LEDGER_BACKUP_FAILED_EVENT}" && .level == "error" && .backup_reason == "prune" && .backup_error_kind == "integrity")\nassert!(${keysAre(ledgerBackupFailedShipped)})\nassert!(${safe})` }] }],
     },
     // TC-4464: both health lines reach the sink through their own route, never the reducer or a cap, under either profile.
     {

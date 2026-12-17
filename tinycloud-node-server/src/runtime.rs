@@ -881,4 +881,67 @@ mod tests {
 
         assert_eq!(cfg.keys.source, config::Keys::Dstack);
     }
+
+    #[::core::prelude::v1::test]
+    fn serve_config_figment_reads_deletion_ledger_backup_from_double_underscore_env() {
+        let _lock = env_lock();
+        let temp = tempdir().unwrap();
+        let base = temp.path().join("base.toml");
+        let base_data = temp.path().join("base-data");
+        fs::create_dir_all(&base_data).unwrap();
+        fs::write(
+            &base,
+            format!(
+                "[global]\n\n[global.storage]\ndatadir = \"{}\"\n",
+                base_data.display()
+            ),
+        )
+        .unwrap();
+        let _storage_datadir = EnvGuard::unset("TINYCLOUD_STORAGE_DATADIR");
+        let _storage_datadir_canonical = EnvGuard::unset("TINYCLOUD_STORAGE__DATADIR");
+        let _keys_env = clear_keys_env();
+        let _rocket_address = EnvGuard::unset("ROCKET_ADDRESS");
+        let _rocket_port = EnvGuard::unset("ROCKET_PORT");
+        let _rocket_config = EnvGuard::unset("ROCKET_CONFIG");
+        let _rocket_profile = EnvGuard::unset("ROCKET_PROFILE");
+
+        let ledger_path = temp.path().join("ledger/deletions.jsonl");
+        let _ledger = EnvGuard::set(
+            "TINYCLOUD_ENCRYPTION_NETWORK__DELETION_LEDGER_PATH",
+            &ledger_path,
+        );
+        let _type = EnvGuard::set(
+            "TINYCLOUD_ENCRYPTION_NETWORK__DELETION_LEDGER_BACKUP__TYPE",
+            "S3",
+        );
+        let _bucket = EnvGuard::set(
+            "TINYCLOUD_ENCRYPTION_NETWORK__DELETION_LEDGER_BACKUP__BUCKET",
+            "tinycloud-node-deletion-ledger-backup",
+        );
+        let _region = EnvGuard::set(
+            "TINYCLOUD_ENCRYPTION_NETWORK__DELETION_LEDGER_BACKUP__REGION",
+            "us-west-1",
+        );
+        let _prefix = EnvGuard::set(
+            "TINYCLOUD_ENCRYPTION_NETWORK__DELETION_LEDGER_BACKUP__PREFIX",
+            "prod/deletions/",
+        );
+        let _key = EnvGuard::set(
+            "TINYCLOUD_ENCRYPTION_NETWORK__DELETION_LEDGER_BACKUP__ENCRYPTION_KEY",
+            "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20",
+        );
+
+        let figment = serve_config_figment(&base).unwrap();
+        let cfg = figment.extract::<config::Config>().unwrap();
+        let resolved = crate::resolve_runtime_config(&cfg).unwrap();
+        match resolved.encryption_network.deletion_ledger_backup.unwrap() {
+            crate::storage::deletion_ledger_backup::DeletionLedgerBackupConfig::S3(s3) => {
+                assert_eq!(s3.bucket, "tinycloud-node-deletion-ledger-backup");
+                assert_eq!(s3.region.as_deref(), Some("us-west-1"));
+                assert_eq!(s3.prefix.as_deref(), Some("prod/deletions/"));
+                assert!(s3.encryption_key.is_some());
+            }
+            other => panic!("expected S3 config, got {other:?}"),
+        }
+    }
 }

@@ -9,8 +9,10 @@ root="$(mktemp -d -p "${TMPDIR:-/var/tmp}")"
 trap 'rm -rf "${root}"' EXIT
 mkdir "${root}/bin" "${root}/tmp" "${root}/fixtures"
 
-PROD_NAME=dstack-0.5.12
-PROD_HASH=8db40cb23008d6213668b5816702d100b37b859a8a5bfd18d938ae3a1b3715bd
+PROD_NAME=dstack-0.6.6
+PROD_HASH=5aa762ee7cddc62174c13e1081d56f7ab2a9aebc513973a1d63b3775fda250ec
+SWITCH_FROM_NAME=dstack-0.5.15
+SWITCH_FROM_HASH=4597735f1a38ad8ec9f781356b88737fc052062deb7c9aaa4be89bf1b35643ca
 REAL_DEV_HASH=e866e987221db357129ebc3f066b6706ef955889ea95e5510acbdf3d3055186b
 
 # The stubs print what the real tools would, driven by STUB_* variables.
@@ -100,6 +102,29 @@ expect "production image passes" 0 "runs the production OS image"; no_curl "prod
 run "$(os_json false "${PROD_NAME}" "$(printf 'a%.0s' {1..64})")"
 expect "a non-pinned production image is refused" 1 "not on the production OS image"
 
+run "$(os_json false "${SWITCH_FROM_NAME}" "${SWITCH_FROM_HASH}")"
+expect "pre-switch production image is refused when PHALA_OS_SWITCH_FROM is unset" 1 "not on the production OS image"; no_curl "unset switch-from"
+
+run "$(os_json false "${SWITCH_FROM_NAME}" "${SWITCH_FROM_HASH}")" \
+  PHALA_OS_SWITCH_FROM="${SWITCH_FROM_NAME}" PHALA_OS_SWITCH_FROM_HASH="${SWITCH_FROM_HASH}"
+expect "pre-switch production image passes when PHALA_OS_SWITCH_FROM is set" 0 "runs the pre-switch production OS image"; no_curl "set switch-from"
+
+run "$(os_json false "${PROD_NAME}" "${PROD_HASH}")" \
+  PHALA_OS_SWITCH_FROM="${SWITCH_FROM_NAME}" PHALA_OS_SWITCH_FROM_HASH="${SWITCH_FROM_HASH}"
+expect "target production image still passes when PHALA_OS_SWITCH_FROM is set" 0 "runs the production OS image"; no_curl "target with switch-from"
+
+run "$(os_json false "${SWITCH_FROM_NAME}" "$(printf 'c%.0s' {1..64})")" \
+  PHALA_OS_SWITCH_FROM="${SWITCH_FROM_NAME}" PHALA_OS_SWITCH_FROM_HASH="${SWITCH_FROM_HASH}"
+expect "wrong pre-switch production hash is refused even when PHALA_OS_SWITCH_FROM is set" 1 "not on the production OS image"; no_curl "wrong switch-from hash"
+
+run "$(os_json true "${SWITCH_FROM_NAME}" "${SWITCH_FROM_HASH}")" \
+  PHALA_OS_SWITCH_FROM="${SWITCH_FROM_NAME}" PHALA_OS_SWITCH_FROM_HASH="${SWITCH_FROM_HASH}" DEV_OS_ALLOWLIST="${here}/phala-dev-os-allowlist.txt"
+expect "is_dev true on pre-switch name/hash is still refused by empty allowlist" 1 "not in the pinned allowlist"; no_curl "dev switch-from"
+
+run "$(os_json false "${SWITCH_FROM_NAME}" "${SWITCH_FROM_HASH}")" \
+  PHALA_OS_SWITCH_FROM="${SWITCH_FROM_NAME}"
+expect "partial PHALA_OS_SWITCH_FROM without hash fails closed" 1 "PHALA_OS_SWITCH_FROM_HASH must be set"; no_curl "partial switch-from"
+
 run "$(os_json true "dstack-dev-0.5.12" "${GOOD_HASH}")"
 expect "pinned dev image with a good pre-check passes" 0 "integrity check passed"
 grep -q "mr_${GOOD_HASH}.tar.gz" "${root}/curl.log" || { echo "FAIL: pre-check URL"; failures=$((failures + 1)); }
@@ -138,8 +163,11 @@ expect "a failed download is refused" 1 "Cannot download"; no_leftovers "failed 
 run "$(os_json true "dstack-dev-0.5.12" "${GOOD_HASH}")" STUB_TARBALL="${root}/fixtures/garbage.tar.gz"
 expect "an archive that does not extract is refused" 1 "Cannot extract"; no_leftovers "bad archive"
 
-run "$(os_json true "dstack-dev-0.5.12" "${REAL_DEV_HASH}")" DEV_OS_ALLOWLIST="${here}/phala-dev-os-allowlist.txt"
-expect "the repo allowlist pins the dev image, then the pre-check refuses a mismatch" 1 "hashes to [0-9a-f]{64}, not ${REAL_DEV_HASH}"
+# TC-3838 / TC-962: the repo allowlist is empty, so both dev images are refused before any fetch.
+for dev in "dstack-dev-0.5.12 ${REAL_DEV_HASH}" "dstack-dev-0.5.15 432b8a1e82ec8a90b3d30bb201e5d20a8bc5c05b69f1d8ba13687232dda5aebd"; do
+  run "$(os_json true "${dev% *}" "${dev#* }")" DEV_OS_ALLOWLIST="${here}/phala-dev-os-allowlist.txt"
+  expect "the repo allowlist refuses ${dev% *}" 1 "not in the pinned allowlist"; no_curl "repo allowlist ${dev% *}"
+done
 
 run "$(os_json true "dstack-dev-0.5.12" "${GOOD_HASH}")" DEV_OS_ALLOWLIST="${root}/missing.txt"
 expect "a missing allowlist is refused" 1 "allowlist .* is missing"; no_curl "missing allowlist"

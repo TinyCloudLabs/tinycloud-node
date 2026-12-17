@@ -133,3 +133,58 @@ fn an_aborted_intent_is_the_newest_deletion_when_it_is_the_latest() {
     );
     assert_eq!((summary.committed, summary.aborted), (1, 1));
 }
+
+#[test]
+fn snapshot_bytes_and_summarize_bytes_match_empty_populated_and_torn_tail() {
+    use super::deletion_ledger::summarize_bytes;
+    use sha2::{Digest, Sha256};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("deletions.jsonl");
+    let ledger = DeletionLedger::open(&path).unwrap();
+
+    let (empty_bytes, empty_stats) = ledger.snapshot_bytes().unwrap();
+    assert!(empty_bytes.is_empty());
+    assert_eq!(empty_stats.bytes, 0);
+    assert_eq!(empty_stats.lines, 0);
+    assert_eq!(empty_stats.operations, 0);
+    assert_eq!(empty_stats.sha256, hex::encode(Sha256::digest([])));
+    assert!(!empty_stats.torn_tail);
+
+    for record in [
+        intent("op1", 2, "2026-11-23T23:30:00-05:00"),
+        Record::committed("op1"),
+        intent("op2", 1, "2026-11-24T00:30:00+02:00"),
+        Record::aborted("op2"),
+    ] {
+        ledger.append(&record).unwrap();
+    }
+
+    let (bytes, stats) = ledger.snapshot_bytes().unwrap();
+    assert_eq!(bytes, std::fs::read(&path).unwrap());
+    assert_eq!(stats.bytes, bytes.len() as u64);
+    assert_eq!(stats.lines, 4);
+    assert_eq!(stats.operations, 2);
+    assert_eq!(stats.key_entries, 3);
+    assert_eq!(stats.committed, 1);
+    assert_eq!(stats.aborted, 1);
+    assert_eq!(
+        stats.newest_deleted_at.as_deref(),
+        Some("2026-11-23T23:30:00-05:00")
+    );
+    assert!(!stats.torn_tail);
+    assert_eq!(stats.sha256, hex::encode(Sha256::digest(&bytes)));
+
+    let mut torn = bytes.clone();
+    torn.extend_from_slice(br#"{"partial":"#);
+    let torn_stats = summarize_bytes(&torn).unwrap();
+    assert!(torn_stats.torn_tail);
+    assert_eq!(torn_stats.lines, 5);
+    assert_eq!(torn_stats.operations, 2);
+
+    let mut middle_bad = br#"{"bad":1}
+"#
+    .to_vec();
+    middle_bad.extend_from_slice(&bytes);
+    assert!(summarize_bytes(&middle_bad).is_err());
+}

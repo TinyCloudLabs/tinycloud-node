@@ -6,6 +6,7 @@ import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
 import { buildConfig, nodeImage, ingressImage, vectorImage, cloudflaredImage } from './tc959-logship.mjs';
+import { assertProductionComposeNoSsh } from './tc959-compose-proof.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const args = process.argv.slice(2);
@@ -18,6 +19,7 @@ if (args[1]) assert.deepEqual(bytes, readFileSync(args[1]), 'canonical/vendor sc
 const result = spawnSync('docker', ['compose', '--env-file', '/dev/null', '-f', resolve(root, 'docker-compose.dstack-postgres.yaml'), 'config', '--no-interpolate', '--no-env-resolution', '--format', 'json'], { encoding: 'utf8', maxBuffer: 4 * 1024 * 1024 });
 assert.equal(result.status, 0, 'compose structure cannot be parsed without env interpolation');
 const compose = JSON.parse(result.stdout);
+assertProductionComposeNoSsh(compose);
 const services = compose.services;
 assert.equal(services.tinycloud.image, nodeImage, 'N0 must use unchanged production node digest');
 assert.equal(services['dstack-ingress'].image, ingressImage, 'N0 must use unchanged ingress digest');

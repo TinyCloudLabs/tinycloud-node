@@ -17,6 +17,10 @@ ROOT = Path(__file__).resolve().parents[2]
 SOURCE = (ROOT / ".github/workflows/docker.yml").read_text()
 # The deploy step reads the workflow-level pin, which the step-only harness must supply itself.
 PHALA_OS_IMAGE = re.search(r"^  PHALA_OS_IMAGE: (\S+)$", SOURCE, re.MULTILINE)[1]
+PHALA_OS_IMAGE_HASH = re.search(r"^  PHALA_OS_IMAGE_HASH: (\S+)$", SOURCE, re.MULTILINE)[1]
+PHALA_OS_SWITCH_FROM = re.search(r"^  PHALA_OS_SWITCH_FROM: (\S+)$", SOURCE, re.MULTILINE)[1]
+PHALA_OS_SWITCH_FROM_HASH = re.search(r"^  PHALA_OS_SWITCH_FROM_HASH: (\S+)$", SOURCE, re.MULTILINE)[1]
+PHALA_PRELAUNCH_SHA256 = re.search(r"^  PHALA_PRELAUNCH_SHA256: (\S+)$", SOURCE, re.MULTILINE)[1]
 DIGEST = "sha256:4bdae4fc232d886bb56bfbce4ec62ed4b8fb4e1369a01f6afb73d06dd68c188f"
 REVISION = "e18578ff9162986ddd813259c60f73866e3e60d1"
 # The real PROD_TINYCLOUD_QUOTA_URL shape: billing's bare HTTPS origin, not a /api/quota path.
@@ -175,6 +179,7 @@ elif name=='node':
         event('final-restart')
 elif name=='phala':
     assert args[:3]==['deploy','--cvm-id','tinycloud-node']
+    assert '--pre-launch-script' in args and args[args.index('--pre-launch-script')+1]=='scripts/ci/phala-prelaunch.sh'
     assert '--no-public-logs' in args and '--no-public-sysinfo' in args
     event('cvm-deploy')
     if os.environ['FAIL_AT']=='deploy':
@@ -326,7 +331,6 @@ class RecoveryTests(unittest.TestCase):
             (root / "sitecustomize.py").write_text(HTTP)
             (root / "tinycloud-node-server").mkdir()
             (root / "tinycloud-node-server/Cargo.toml").write_text('version = "1.20.7"\n')
-            (root / "dstack-authorized-keys").write_text("synthetic-public-key\n")
             (root / "phala-env-sync").mkdir()
             (root / "scripts/ci").mkdir(parents=True)
             (root / "scripts/ci/reconcile-quota.py").write_bytes((ROOT / "scripts/ci/reconcile-quota.py").read_bytes())
@@ -863,15 +867,15 @@ class RecoveryTests(unittest.TestCase):
         self.assertNotIn("cvm-deploy", result["events"])
         self.assertEqual(result["compose"], N0)
 
-    def test_named_keys_gate_is_sealed_as_a_literal_flag_beside_the_ssh_keys(self):
+    def test_named_keys_gate_is_sealed_as_a_literal_flag_without_ssh_keys(self):
         # TC-1777: the flip is a workflow input, so the sealed file (the only CVM env source)
-        # carries the flag and keeps DSTACK_AUTHORIZED_KEYS on every dispatch.
+        # carries the flag on every dispatch. TC-3838: it never carries DSTACK_AUTHORIZED_KEYS.
         for value in ("false", "true"):
             with self.subTest(value=value):
                 result = self.run_deploy(changes={"named_keys_v1": value})
                 self.assertTrue(result["success"])
                 self.assertEqual(result["env_names"].count("NAMED_KEYS_V1"), 1)
-                self.assertEqual(result["env_names"].count("DSTACK_AUTHORIZED_KEYS"), 1)
+                self.assertNotIn("DSTACK_AUTHORIZED_KEYS", result["env_names"])
                 sealed = {event for event in result["events"] if event.startswith("sealed-named-keys-v1=")}
                 self.assertEqual(sealed, {"sealed-named-keys-v1=" + value})
 
@@ -1268,6 +1272,230 @@ class RollbackMigrationGuardTests(unittest.TestCase):
                              f"{name} changed: re-review it and update ops/rollback/additive-migrations.json")
             self.assertIn(f"fn {entry['proof_test']}(", source.decode(), f"{name}: proof test is missing")
             self.assertIn(f"Box::new({name}::Migration),", registry)
+
+
+# The real sync.mjs from the workflow, run by node against a fake @phala/cloud whose CVM state is a JSON file.
+SYNC_JS = textwrap.dedent(SOURCE.split("cat > \"$RUNNER_TEMP/phala-env-sync/sync.mjs\" <<'JS'\n", 1)[1]
+                          .split("\n          JS\n", 1)[0])
+FAKE_PHALA = r'''
+import { readFileSync, writeFileSync } from "node:fs";
+const load = () => JSON.parse(readFileSync(process.env.FAKE_STATE, "utf8"));
+const save = (state) => writeFileSync(process.env.FAKE_STATE, JSON.stringify(state));
+export const createClient = () => ({});
+export const parseEnvVars = (source) => source.split("\n").filter(Boolean)
+  .map((line) => ({ key: line.slice(0, line.indexOf("=")), value: line.slice(line.indexOf("=") + 1) }));
+export const encryptEnvVars = async () => "ciphertext";
+export const getCvmComposeFile = async () => ({ allowed_envs: load().allowed });
+export const getCvmInfo = async () => {
+  const state = load(); const status = state.cycle.shift() ?? "running"; save(state);
+  return { status, progress: null, encrypted_env_pubkey: "ab".repeat(32) };
+};
+export const updateCvmEnvs = async (_client, body) => {
+  const state = load(); state.patches.push(body.env_keys); state.allowed = body.env_keys; state.cycle = ["restarting"];
+  save(state); return { status: "in_progress", correlation_id: "synthetic" };
+};
+'''
+
+
+class EnvSyncTests(unittest.TestCase):
+    SEALED = ["DATABASE_URL", "BETTERSTACK_SOURCE_TOKEN", "NAMED_KEYS_V1"]
+
+    def sync(self, allowed, sealed=SEALED, check=False):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            module = root / "node_modules/@phala/cloud"; module.mkdir(parents=True)
+            (module / "package.json").write_text('{"name": "@phala/cloud", "type": "module", "main": "index.js"}')
+            (module / "index.js").write_text(FAKE_PHALA)
+            (root / "sync.mjs").write_text(SYNC_JS)
+            (root / ".phala-prod.env").write_text("".join(f"{name}=value-{name}\n" for name in sealed))
+            state = root / "state.json"; state.write_text(json.dumps({"allowed": allowed, "patches": [], "cycle": []}))
+            result = subprocess.run(["node", "sync.mjs"] + (["--check"] if check else []), cwd=root, capture_output=True, text=True,
+                                    env={"PATH": "/usr/bin:/bin:" + str(Path(shutil.which("node")).parent),
+                                         "PHALA_CLOUD_API_KEY": "synthetic", "FAKE_STATE": str(state)})
+            return result.returncode, result.stdout + result.stderr, json.loads(state.read_text())
+
+    def test_retired_ssh_keys_name_may_be_absent_before_deploy_but_is_never_patched_away(self):
+        # TC-3838: the live CVM still allows DSTACK_AUTHORIZED_KEYS, which the sealed file no longer has.
+        live = self.SEALED + ["DSTACK_AUTHORIZED_KEYS"]
+        code, logs, state = self.sync(live, check=True)
+        self.assertEqual(code, 0, logs)
+        self.assertEqual(state["patches"], [])
+        # After deploy, `phala deploy -e` should have dropped it under the compose-hash and KMS
+        # checks. If it is still allowed, sync stops for a human; it never PATCHes it away.
+        code, logs, state = self.sync(live)
+        self.assertEqual(code, 1, logs)
+        self.assertIn("::error::allowed_envs synchronization failed during post-deploy check: a retired name is still allowed;", logs)
+        self.assertEqual(state["patches"], [])
+        self.assertIn("DSTACK_AUTHORIZED_KEYS", state["allowed"])
+        # Once the deploy dropped it, sync needs no PATCH.
+        code, logs, state = self.sync(self.SEALED)
+        self.assertEqual((code, state["patches"]), (0, []), logs)
+
+    def test_a_missing_non_retired_name_is_still_patched_in(self):
+        # TC-959 behaviour unchanged: a sealed name the deploy did not register is added by PATCH.
+        code, logs, state = self.sync(self.SEALED[:-1])
+        self.assertEqual(code, 0, logs)
+        self.assertEqual(state["patches"], [self.SEALED])
+        self.assertEqual(sorted(state["allowed"]), sorted(self.SEALED))
+
+    def test_any_other_missing_name_or_a_retired_name_in_the_file_fails_closed(self):
+        for allowed, sealed in ((self.SEALED + ["NODE_STATS_READ_TOKEN"], self.SEALED),
+                                (self.SEALED + ["DSTACK_AUTHORIZED_KEYS"], self.SEALED + ["DSTACK_AUTHORIZED_KEYS"])):
+            for check in (True, False):
+                with self.subTest(allowed=allowed, sealed=sealed, check=check):
+                    code, logs, state = self.sync(allowed, sealed, check)
+                    self.assertEqual(code, 1)
+                    self.assertIn(GUARD_MESSAGE, logs)
+                    self.assertEqual(state["patches"], [])
+
+
+OS_FAKE_PHALA = r'''#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+args = sys.argv[1:]
+state_path = Path(os.environ["OS_STATE"])
+state = json.loads(state_path.read_text())
+if args[:3] == ["cvms", "get", "tinycloud-node"]:
+    resp = state["gets"].pop(0) if len(state["gets"]) > 1 else state["gets"][0]
+    state_path.write_text(json.dumps(state))
+    print(json.dumps(resp))
+elif args[:2] == ["api", "-X"] and args[2] == "PATCH" and args[3] == "/cvms/tinycloud-node/os-image":
+    state["patches"].append(args)
+    state_path.write_text(json.dumps(state))
+    if os.environ.get("PATCH_FAIL") == "true":
+        print("provider error", file=sys.stderr)
+        sys.exit(1)
+else:
+    raise SystemExit(f"Unexpected phala args: {args}")
+'''
+
+
+class SwitchOsTests(unittest.TestCase):
+    OS_BEFORE_STEP = "Require a permitted OS image on the CVM"
+    MOVE_STEP = "Move the CVM to the pinned OS image"
+    OS_AFTER_STEP = "Verify the OS image after deploy"
+
+    def run_os_step(self, step_name, gets, inputs=None, patch_fail=False, switch_from=True):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory); binaries = root / "bin"; binaries.mkdir()
+            phala = binaries / "phala"; phala.write_text(OS_FAKE_PHALA); phala.chmod(0o700)
+            sleep = binaries / "sleep"; sleep.write_text("#!/bin/sh\nexit 0\n"); sleep.chmod(0o700)
+            (root / "scripts/ci").mkdir(parents=True)
+            for script in ("phala-cvm-json.sh", "phala-os-guard.sh", "phala-dev-os-allowlist.txt"):
+                (root / "scripts/ci" / script).write_bytes((ROOT / "scripts/ci" / script).read_bytes())
+            state = root / "os_state.json"
+            state.write_text(json.dumps({"gets": gets, "patches": []}))
+            output = root / "output"
+            env = {
+                "PATH": str(binaries) + ":/usr/bin:/bin",
+                "TMPDIR": directory,
+                "GITHUB_OUTPUT": str(output),
+                "PHALA_CLOUD_API_KEY": "synthetic",
+                "PHALA_READ_PAUSE": "0",
+                "PHALA_OS_IMAGE": PHALA_OS_IMAGE,
+                "PHALA_OS_IMAGE_HASH": PHALA_OS_IMAGE_HASH,
+                "OS_STATE": str(state),
+                "PATCH_FAIL": "true" if patch_fail else "false",
+                **input_env_for_step(step_name, inputs or {}),
+            }
+            if switch_from:
+                env["PHALA_OS_SWITCH_FROM"] = PHALA_OS_SWITCH_FROM
+                env["PHALA_OS_SWITCH_FROM_HASH"] = PHALA_OS_SWITCH_FROM_HASH
+            result = subprocess.run(["bash", "--noprofile", "--norc", "-e", "-c", shell_for_step(step_name)],
+                                    cwd=root, env=env, capture_output=True, text=True)
+            outputs = dict(line.split("=", 1) for line in output.read_text().splitlines()) if output.exists() else {}
+            return result.returncode, result.stdout + result.stderr, outputs, json.loads(state.read_text())
+
+    def cvm(self, is_dev, name, image_hash, status="running", in_progress=None):
+        payload = {"name": "tinycloud-node", "status": status, "os": {"is_dev": is_dev, "name": name, "os_image_hash": image_hash}}
+        if in_progress is not None:
+            payload["in_progress"] = in_progress
+        return payload
+
+    def test_switch_os_image_from_0515_moves_to_066_and_skips_when_already_on_066(self):
+        cvm_0515 = self.cvm(False, PHALA_OS_SWITCH_FROM, PHALA_OS_SWITCH_FROM_HASH)
+        cvm_066 = self.cvm(False, PHALA_OS_IMAGE, PHALA_OS_IMAGE_HASH, in_progress=False)
+        code, logs, outputs, _ = self.run_os_step(self.OS_BEFORE_STEP, [cvm_0515], {"switch_os_image": "true"})
+        self.assertEqual((code, outputs.get("switch")), (0, "true"), logs)
+        self.assertTrue(step_enabled(self.MOVE_STEP, {"job.success": True, "steps.deploy.outcome": "success", "steps.os_before.outputs.switch": "true"}))
+        self.assertFalse(step_enabled(self.MOVE_STEP, {"job.success": True, "steps.deploy.outcome": "failure", "steps.os_before.outputs.switch": "true"}))
+        code, logs, _, state = self.run_os_step(self.MOVE_STEP, [cvm_0515, cvm_066])
+        self.assertEqual(code, 0, logs)
+        self.assertEqual(len(state["patches"]), 1)
+        self.assertIn(f"os_image_name={PHALA_OS_IMAGE}", state["patches"][0])
+        code, logs, _, _ = self.run_os_step(self.OS_AFTER_STEP, [cvm_066], switch_from=False)
+        self.assertEqual(code, 0, logs)
+
+        code, logs, outputs, _ = self.run_os_step(self.OS_BEFORE_STEP, [cvm_066], {"switch_os_image": "true"})
+        self.assertEqual((code, outputs.get("switch", "")), (0, ""), logs)
+        self.assertFalse(step_enabled(self.MOVE_STEP, {"job.success": True, "steps.deploy.outcome": "success", "steps.os_before.outputs.switch": ""}))
+
+    def test_normal_deploy_and_rollback_accept_0515_with_switch_from_and_require_066_without_it(self):
+        cvm_0515 = self.cvm(False, PHALA_OS_SWITCH_FROM, PHALA_OS_SWITCH_FROM_HASH)
+        cvm_066 = self.cvm(False, PHALA_OS_IMAGE, PHALA_OS_IMAGE_HASH)
+        self.assertTrue(step_enabled(self.OS_AFTER_STEP, {"job.success": True, "steps.deploy.outputs.cvm_mutation_attempted": "true"}))
+        self.assertFalse(step_enabled(self.OS_AFTER_STEP, {"job.success": True, "steps.deploy.outputs.cvm_mutation_attempted": ""}))
+
+        # While PHALA_OS_SWITCH_FROM is configured, normal deploys and rollbacks accept both 0.5.15 and 0.6.6.
+        for label, inputs in (
+            ("normal deploy", {"switch_os_image": "false"}),
+            ("rollback release", {"switch_os_image": "false", "rollback_release": "true"}),
+            ("rollback pre-N0", {"switch_os_image": "false", "rollback_pre_n0": "true"}),
+        ):
+            for cvm_label, cvm in (("0.5.15", cvm_0515), ("0.6.6", cvm_066)):
+                with self.subTest(f"{label} on {cvm_label}"):
+                    code, logs, outputs, _ = self.run_os_step(self.OS_BEFORE_STEP, [cvm], inputs, switch_from=True)
+                    self.assertEqual((code, outputs.get("switch", "")), (0, ""), logs)
+                    code, logs, _, _ = self.run_os_step(self.OS_AFTER_STEP, [cvm], switch_from=True)
+                    self.assertEqual(code, 0, logs)
+
+        # Wrong hash, wrong OS name, or is_dev == true still fail closed even when SWITCH_FROM is set.
+        for label, bad_cvm in (
+            ("wrong 0.5.15 hash", self.cvm(False, PHALA_OS_SWITCH_FROM, "d" * 64)),
+            ("wrong OS name", self.cvm(False, "dstack-0.5.14", PHALA_OS_SWITCH_FROM_HASH)),
+            ("is_dev true on 0.5.15", self.cvm(True, PHALA_OS_SWITCH_FROM, PHALA_OS_SWITCH_FROM_HASH)),
+        ):
+            with self.subTest(label):
+                code, logs, outputs, _ = self.run_os_step(self.OS_BEFORE_STEP, [bad_cvm], {"switch_os_image": "false"}, switch_from=True)
+                self.assertEqual((code, outputs), (1, {}), logs)
+                code, logs, _, _ = self.run_os_step(self.OS_AFTER_STEP, [bad_cvm], switch_from=True)
+                self.assertEqual(code, 1, logs)
+
+        # Once PHALA_OS_SWITCH_FROM is removed after cutover, 0.5.15 fails closed and 0.6.6 is strictly required.
+        for step_name, inputs in (
+            (self.OS_BEFORE_STEP, {"switch_os_image": "false"}),
+            (self.OS_BEFORE_STEP, {"switch_os_image": "true"}),
+            (self.OS_AFTER_STEP, {}),
+        ):
+            with self.subTest(f"unset switch_from refuses 0.5.15 in {step_name} {inputs}"):
+                code, logs, outputs, _ = self.run_os_step(step_name, [cvm_0515], inputs, switch_from=False)
+                self.assertEqual((code, outputs), (1, {}), logs)
+        code, logs, outputs, _ = self.run_os_step(self.OS_BEFORE_STEP, [cvm_066], {"switch_os_image": "false"}, switch_from=False)
+        self.assertEqual((code, outputs.get("switch", "")), (0, ""), logs)
+        code, logs, _, _ = self.run_os_step(self.OS_AFTER_STEP, [cvm_066], switch_from=False)
+        self.assertEqual(code, 0, logs)
+
+    def test_switch_os_image_refuses_wrong_os_dev_os_or_rollback_and_move_fails_closed(self):
+        cvm_0515 = self.cvm(False, PHALA_OS_SWITCH_FROM, PHALA_OS_SWITCH_FROM_HASH)
+        for label, gets, inputs in (
+            ("dev 0.5.15 refused by empty allowlist", [self.cvm(True, "dstack-dev-0.5.15", "432b8a1e82ec8a90b3d30bb201e5d20a8bc5c05b69f1d8ba13687232dda5aebd")], {"switch_os_image": "true"}),
+            ("switch with rollback_pre_n0 refused", [cvm_0515], {"switch_os_image": "true", "rollback_pre_n0": "true"}),
+            ("switch with rollback_release refused", [cvm_0515], {"switch_os_image": "true", "rollback_release": "true"}),
+        ):
+            with self.subTest(label):
+                code, logs, outputs, _ = self.run_os_step(self.OS_BEFORE_STEP, gets, inputs)
+                self.assertEqual((code, outputs), (1, {}), logs)
+
+        code, logs, _, _ = self.run_os_step(self.MOVE_STEP, [cvm_0515], patch_fail=True)
+        self.assertEqual(code, 1, logs)
+        for bad_poll in (
+            self.cvm(False, PHALA_OS_IMAGE, PHALA_OS_IMAGE_HASH, status="updating"),
+            self.cvm(True, PHALA_OS_IMAGE, PHALA_OS_IMAGE_HASH, status="running", in_progress=False),
+            self.cvm(False, PHALA_OS_IMAGE, PHALA_OS_IMAGE_HASH, status="running", in_progress=True),
+        ):
+            with self.subTest(f"poll refuses {bad_poll}"):
+                code, logs, _, _ = self.run_os_step(self.MOVE_STEP, [bad_poll])
+                self.assertEqual(code, 1, logs)
 
 
 if __name__ == "__main__":
