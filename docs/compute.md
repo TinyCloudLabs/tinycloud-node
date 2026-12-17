@@ -51,10 +51,13 @@ tier's output ceiling.
   invocation time, and there are no files, sockets or environment variables.
 - **Worker process**: each call runs in `tinycloud-node compute-worker`, a
   fresh child process with an empty environment. On Linux it enters empty
-  user and network namespaces, sets `no_new_privs`, and lowers its core and
-  file-descriptor rlimits. The parent kills it when the call's wall clock plus
+  user and network namespaces, sets `no_new_privs`, lowers its core and
+  file-descriptor rlimits, and applies both a deny-all Landlock filesystem
+  ruleset and a thread-synchronized seccomp-bpf syscall filter before spawning
+  runtime threads. The parent kills it when the call's wall clock plus
   500 ms passes. `network_isolation = "required"` refuses to run a call when
-  the namespace cannot be entered.
+  the network namespace cannot be entered, while `"best-effort"` falls back
+  only on network namespacing while retaining filesystem and syscall lockdown.
 - **Output clamping**: the output must parse as JSON and match the bound
   schema. The node returns canonical JSON (sorted keys, no whitespace).
   Anything else is refused. Schemas are a closed subset: every string needs
@@ -68,9 +71,10 @@ registry pins, with its schema) or `custom`. Admission of custom code, an
 unknown template, or a template whose function or schema differs from the pin
 returns `CustomCodeNeedsConfirmation` with the function CID and the output
 schema hash. The binding is admitted only with a `CustomCodeConfirmation`
-from the space owner for exactly that CID and schema hash. The route that
-calls admission authenticates the owner; admission checks that the
-confirmation names the owner, the CID and the schema hash. A confirmation for
+from the space owner for exactly that CID and schema hash. The route requires
+direct space-owner invocation and an owner-signed binding root for custom code
+confirmations, checks that delegated `tinycloud.compute/bind` caveats are
+satisfied, and refuses restricted spaces (`secrets`, `biometrics`). A confirmation for
 any other function or schema is refused.
 
 ## Routing and quotas
@@ -78,20 +82,60 @@ any other function or schema is refused.
 - `routing.mode = "pinned-primary"` is the only mode: the binding names one
   primary node; other nodes forward the call there.
 - The primary counts calls per space, per binding and per caller (DID hashed)
-  for each UTC day. All three counters advance together in one SQLite
-  `BEGIN IMMEDIATE` transaction, or none does, so the daily limit is exact
-  across concurrent connections. Counters reset at 00:00 UTC.
+  for each UTC day. All three counters advance atomically in one transaction
+  against the configured database (`compute_quota_daily`), or none does, so the
+  daily limit is exact across concurrent connections. Counters reset at 00:00 UTC.
 
 ## Host requirements
 
 On Linux the worker creates one user namespace and one network namespace per
-call. With `network_isolation = "required"` the host and its container runtime
-must allow this; otherwise each call returns a setup error that names the
-isolation step. The worker's `IsolationReport` (`networkNamespace`,
-`noNewPrivs`, `rlimits`) shows what each call applied.
+call and stacks a deny-all Landlock filesystem ruleset with a seccomp-bpf
+syscall filter before launching worker threads. With
+`network_isolation = "required"` the host and its container runtime must allow
+user/network namespacing; otherwise each call returns a setup error that names the isolation step.
+The worker's `IsolationReport` (`networkNamespace`, `noNewPrivs`, `rlimits`,
+`filesystemIsolated`) shows what each call applied.
+
+## Precompilation
+
+Untrusted WebAssembly modules (up to 32 MiB) are compiled in a bounded worker
+subprocess (`compute-worker --mode compile`) with concurrency semaphores,
+memory and duration limits, and per-space artifact count and storage caps before
+any artifact is stored. Cached precompiled artifacts carry Wasmtime version,
+target triple, tier, and a node-keyed HMAC tag and are transparently recompiled
+in the compile worker if any metadata or tag does not match.
 
 ## Credential binding
 
 Bindings that read a credential presentation go through the
 `CredentialBinding` trait. The default `NoCredentialBinding` refuses every
 such binding at admission.
+
+## HTTP routes and receipts
+
+When `[compute] enabled = true`, the node mounts five endpoints gated by
+`tinycloud.compute/{deploy,bind,execute,list}`:
+
+- `PUT /<space>/compute/artifacts/<cid>` (`tinycloud.compute/deploy`): verifies
+  the Blake3-256 CIDv1 digest, compiles the WebAssembly module in a bounded
+  compile worker, and persists the artifact.
+- `PUT /<space>/compute/bindings/<binding-id>` (`tinycloud.compute/bind`):
+  admits a `BindingSpec` together with a non-transferable
+  `compute-binding-root/v1` authority root and optional
+  `CustomCodeConfirmation`, assigning an opaque `spaceAlias` (`ca_...`) and
+  `invokePath`.
+- `GET /<space>/compute/bindings` and
+  `GET /<space>/compute/bindings/<binding-id>` (`tinycloud.compute/list`):
+  return registered binding metadata for the space.
+- `POST /<space_or_alias>/compute/bindings/<binding-id>/invoke`
+  (`tinycloud.compute/execute`): validates caller authority and the stored
+  root, enforces daily quotas under `pinned-primary` routing, runs the module
+  with read-only KV and SQL host calls (`tinycloud_compute_v1::host_call` and
+  `tinycloud_compute_v1::host_read_response`), clamps output to the binding's
+  output schema, and returns a node-signed `ComputeReceipt/v1` carrying the
+  opaque `spaceAlias`.
+
+Read-only host calls accept JSON requests on `tinycloud_compute_v1::host_call`:
+`{"op":"kv-get","key":"..."}` (returns `{"valueBase64":"...","sizeBytes":N}`)
+and `{"op":"sql-query","database":"...","sql":"...","params":[...]}` (returns
+`{"columns":[...],"rows":[...],"rowCount":N}`).

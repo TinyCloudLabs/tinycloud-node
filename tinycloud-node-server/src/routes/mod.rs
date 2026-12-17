@@ -78,6 +78,7 @@ pub mod admin;
 pub mod admin_stats;
 pub mod at_rest;
 pub mod attestation;
+pub mod compute;
 #[cfg(all(test, feature = "duckdb"))]
 mod duckdb_replacement_busy_tests;
 pub mod encryption;
@@ -692,6 +693,8 @@ pub async fn create_signed_kv_url(
     policy_v3: &State<crate::policy_v3::PolicyV3Runtime>,
 ) -> Result<Json<SignedKvUrlResponse>, InvokeError> {
     let invocation_info = invocation.0 .0.clone();
+    crate::compute::refuse_binding_root_proofs(tinycloud.connection(), &invocation_info.parents)
+        .await?;
     verify_auth("server.signed_kv.auth", invocation.0, tinycloud).await?;
     // Same policy gate as `/invoke`. A policy-session invocation lives at most
     // 60 s, and the ticket never outlives it, so a revoked policy stops new
@@ -917,6 +920,7 @@ pub async fn delegation_status(
     // ancestors must not be `terminal` or `invalid`). Proofless party access
     // (`auth.parents.is_empty()`) is unaffected.
     if !auth.parents.is_empty() {
+        crate::compute::refuse_binding_root_proofs(tinycloud.connection(), &auth.parents).await?;
         tinycloud
             .preflight_proof_modes(&auth.parents)
             .await
@@ -1015,6 +1019,7 @@ pub async fn delegation_query(
             format!("Invalid delegation query: {error}"),
         )
     })?;
+    crate::compute::refuse_binding_root_proofs(tinycloud.connection(), &auth.parents).await?;
 
     tinycloud
         .query_account_delegations(auth, &request)
@@ -1072,6 +1077,11 @@ pub async fn delegate(
             .ordinary_admission_allowed(tinycloud, &delegation)
             .await
             .map_err(crate::policy_v3::authorization_failure)?;
+        crate::compute::refuse_ordinary_compute_root_delegation(
+            tinycloud.connection(),
+            &delegation,
+        )
+        .await?;
         // TC-4519: optional node-wide limit on NEW space creation. A Rocket
         // instance that never managed the limiter has no limit.
         if let Some(limiter) = space_create_limiter.0 {
@@ -2343,6 +2353,11 @@ async fn invoke_impl(
                 };
                 (Status::Unauthorized, message)
             })?;
+        crate::compute::refuse_binding_root_proofs(
+            tinycloud.connection(),
+            &admitted.invocation().0.parents,
+        )
+        .await?;
         tinycloud.check_registry_capabilities(&admitted.invocation().0.capabilities)
             .await.map_err(registry_failure)?;
         for space in admitted.invocation().0.spaces() {

@@ -1,0 +1,2240 @@
+use std::collections::BTreeSet;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use rocket::data::{Data, ToByteUnit};
+use rocket::http::Status;
+use rocket::response::{self, Responder};
+use rocket::serde::json::Json;
+use rocket::tokio::io::AsyncReadExt as _;
+use rocket::{get, post, put, Request, Route, State};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use sha2::{Digest as _, Sha256};
+use time::format_description::well_known::Rfc3339;
+use time::OffsetDateTime;
+use tinycloud_auth::resource::{Path, ResourceId, SpaceId};
+use tinycloud_compute::binding::{AdmissionContext, BindingError, ConfirmationReason, Provenance};
+use tinycloud_compute::limits::{DailyCallLimit, FuelLimit, ResourceRequest};
+use tinycloud_compute::quota::UtcDay;
+use tinycloud_compute::routing::{GateDecision, RouteDecision};
+use tinycloud_compute::runtime::ExecutionTier;
+use tinycloud_compute::worker::{
+    CompileLimits, CompileOutcome, WorkerError, WorkerOutcome, WorkerRequest,
+};
+use tinycloud_compute::{
+    BindingSpec, ComputeLimits, CustomCodeConfirmation, FunctionCid, HostCallError,
+    HostCallHandler, PrecompiledArtifact,
+};
+use tinycloud_core::events::{Delegation, Invocation, TinyCloudDelegation};
+use tinycloud_core::failure_diagnostic::Service;
+use tinycloud_core::models::{
+    compute_artifact, compute_binding, compute_binding_root, delegation, revocation,
+};
+use tinycloud_core::sea_orm::sea_query::OnConflict;
+use tinycloud_core::sea_orm::{
+    ActiveModelTrait, ActiveValue::Set, ColumnTrait, EntityTrait, QueryFilter, QueryOrder,
+};
+use tinycloud_core::sql::delegated_caveats::{
+    classify as classify_sql_caveat, AbilityCaveats, Reading,
+};
+use tinycloud_core::sql::{
+    SqlAuthority, SqlCaveats, SqlError, SqlRequest, SqlResponse, SqlService, SqlValue,
+    MAX_BOUNDED_QUERY_BYTES, MAX_BOUNDED_QUERY_ROWS,
+};
+use tinycloud_core::types::Resource;
+use tinycloud_core::util::{Capability, InvocationInfo};
+use tinycloud_core::AdmittedInvocation;
+
+use super::{database_failure, db_internal_error, registry_failure, InvokeError};
+use crate::authorization::AuthHeaderGetter;
+use crate::compute::{
+    refuse_binding_root_proofs, stored_cid, ComputeService, COMPUTE_BINDING_ROOT_PROFILE,
+    COMPUTE_RECEIPT_SCHEMA, COMPUTE_ROOT_PROFILE_FACT_KEY,
+};
+use crate::config::Config;
+use crate::invocation_replay::{InvocationReplayCache, InvocationReplayError};
+use crate::policy_v3::{self, PolicyV3Runtime};
+use crate::quota::QuotaCache;
+use crate::TinyCloud;
+
+/// Mount all Phase 2a Compute over Data endpoints.
+pub fn compute_routes() -> Vec<Route> {
+    rocket::routes![
+        put_artifact,
+        put_binding,
+        invoke_binding,
+        list_bindings,
+        get_binding,
+    ]
+}
+
+#[derive(Debug)]
+pub enum ComputeRouteError {
+    Invoke(InvokeError),
+    Json { status: Status, body: Value },
+}
+
+impl ComputeRouteError {
+    fn json(status: Status, error: &'static str, message: impl Into<String>) -> Self {
+        Self::Json {
+            status,
+            body: json!({
+                "error": error,
+                "message": message.into(),
+            }),
+        }
+    }
+
+    fn custom_confirmation(
+        function_cid: &FunctionCid,
+        output_schema_hash_hex: &str,
+        reason: ConfirmationReason,
+    ) -> Self {
+        Self::Json {
+            status: Status::Conflict,
+            body: json!({
+                "error": "custom_code_confirmation_required",
+                "message": "custom code requires explicit owner confirmation",
+                "functionCid": function_cid.to_string(),
+                "outputSchemaHashHex": output_schema_hash_hex,
+                "reason": reason,
+            }),
+        }
+    }
+}
+
+impl From<InvokeError> for ComputeRouteError {
+    fn from(value: InvokeError) -> Self {
+        Self::Invoke(value)
+    }
+}
+
+impl From<(Status, String)> for ComputeRouteError {
+    fn from(value: (Status, String)) -> Self {
+        Self::Invoke(InvokeError::from(value))
+    }
+}
+
+impl From<InvocationReplayError> for ComputeRouteError {
+    fn from(value: InvocationReplayError) -> Self {
+        Self::Invoke(InvokeError::from(value))
+    }
+}
+
+impl<'r> Responder<'r, 'static> for ComputeRouteError {
+    fn respond_to(self, request: &'r Request<'_>) -> response::Result<'static> {
+        match self {
+            Self::Invoke(inner) => inner.respond_to(request),
+            Self::Json { status, body } => (status, Json(body)).respond_to(request),
+        }
+    }
+}
+
+struct VerifiedComputeInvocation {
+    admitted: AdmittedInvocation,
+    policy_session: bool,
+    matched_capabilities: Vec<Capability>,
+}
+
+impl VerifiedComputeInvocation {
+    fn info(&self) -> &InvocationInfo {
+        &self.admitted.invocation().0
+    }
+
+    async fn consume(
+        &self,
+        replay: &InvocationReplayCache,
+        config: &Config,
+    ) -> Result<(), ComputeRouteError> {
+        if self.policy_session {
+            replay
+                .check_and_insert_invoker_nonce(self.admitted.invocation(), 60)
+                .await?;
+        } else {
+            replay
+                .check_and_insert(&self.admitted, config.invocation.max_lifetime_secs)
+                .await?;
+        }
+        Ok(())
+    }
+}
+
+fn is_compute_capability(capability: &Capability) -> bool {
+    matches!(&capability.resource, Resource::TinyCloud(r) if r.service().as_str() == "compute")
+        && tinycloud_core::policy_capability::accepted_actions("tinycloud.compute")
+            .is_some_and(|actions| actions.contains(&capability.ability.as_ref().as_ref()))
+}
+
+fn is_restricted_compute_space(space: &SpaceId) -> bool {
+    let name = space.name().as_str();
+    name.eq_ignore_ascii_case("secrets") || name.eq_ignore_ascii_case("biometrics")
+}
+
+fn ensure_compute_space_allowed(space: &SpaceId) -> Result<(), ComputeRouteError> {
+    if is_restricted_compute_space(space) {
+        return Err(ComputeRouteError::json(
+            Status::BadRequest,
+            "compute_space_restricted",
+            "compute operations are not permitted on restricted spaces",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_binding_id_or_bad_request(binding_id: &str) -> Result<(), ComputeRouteError> {
+    if !tinycloud_compute::binding::validate_binding_id(binding_id) {
+        return Err(ComputeRouteError::json(
+            Status::BadRequest,
+            "invalid_binding_id",
+            "binding id must match ^[a-z0-9][a-z0-9._-]{0,63}$",
+        ));
+    }
+    Ok(())
+}
+
+fn alias_access_denied() -> ComputeRouteError {
+    ComputeRouteError::json(
+        Status::Forbidden,
+        "compute_access_denied",
+        "invocation is not authorized for this compute binding",
+    )
+}
+
+async fn verify_compute_invocation(
+    span: &'static str,
+    invocation: Invocation,
+    tinycloud: &TinyCloud,
+    policy_v3: &PolicyV3Runtime,
+    config: &Config,
+) -> Result<(AdmittedInvocation, bool), ComputeRouteError> {
+    refuse_binding_root_proofs(tinycloud.connection(), &invocation.0.parents).await?;
+    let capabilities = &invocation.0.capabilities;
+    if capabilities.is_empty() || !capabilities.iter().all(is_compute_capability) {
+        return Err((
+            Status::Forbidden,
+            "compute requests may only invoke tinycloud.compute capabilities".to_string(),
+        )
+            .into());
+    }
+    let now = OffsetDateTime::now_utc();
+    let admitted = AdmittedInvocation::admit(invocation, config.invocation.max_lifetime_secs)
+        .await
+        .map_err(|error| (Status::Unauthorized, error.to_string()))?;
+    for space in admitted.invocation().0.spaces() {
+        tinycloud_core::request_telemetry::observe_space(space);
+    }
+    tinycloud
+        .check_registry_capabilities(&admitted.invocation().0.capabilities)
+        .await
+        .map_err(registry_failure)?;
+    tinycloud
+        .authorize_admitted(&admitted, now)
+        .await
+        .map_err(|error| {
+            super::authorization_refusal(
+                span,
+                &tinycloud_core::db::TxStoreError::Tx(error.into()),
+                false,
+            )
+        })?;
+    let policy_session = policy_v3
+        .authorize_invocation(tinycloud, &admitted.invocation().0, None, now)
+        .await
+        .map_err(crate::policy_v3::authorization_failure)?;
+    Ok((admitted, policy_session))
+}
+
+fn match_target_capabilities(
+    admitted: AdmittedInvocation,
+    policy_session: bool,
+    target_resource: &ResourceId,
+    required_ability: &str,
+    alias_path: bool,
+) -> Result<VerifiedComputeInvocation, ComputeRouteError> {
+    let matched_capabilities = admitted
+        .invocation()
+        .0
+        .capabilities
+        .iter()
+        .filter(|cap| {
+            let Resource::TinyCloud(res) = &cap.resource else {
+                return false;
+            };
+            target_resource.extends(res).is_ok()
+                && tinycloud_core::policy_capability::ability_matches(
+                    cap.ability.as_ref().as_ref(),
+                    required_ability,
+                )
+        })
+        .cloned()
+        .collect::<Vec<_>>();
+    if matched_capabilities.is_empty() {
+        if alias_path {
+            return Err(alias_access_denied());
+        }
+        return Err((
+            Status::Forbidden,
+            format!("missing required capability {required_ability} on {target_resource}"),
+        )
+            .into());
+    }
+    Ok(VerifiedComputeInvocation {
+        admitted,
+        policy_session,
+        matched_capabilities,
+    })
+}
+
+async fn authorize_compute_request(
+    span: &'static str,
+    invocation: Invocation,
+    target_resource: &ResourceId,
+    required_ability: &str,
+    tinycloud: &TinyCloud,
+    policy_v3: &PolicyV3Runtime,
+    config: &Config,
+) -> Result<VerifiedComputeInvocation, ComputeRouteError> {
+    let (admitted, policy_session) =
+        verify_compute_invocation(span, invocation, tinycloud, policy_v3, config).await?;
+    match_target_capabilities(
+        admitted,
+        policy_session,
+        target_resource,
+        required_ability,
+        false,
+    )
+}
+
+fn parse_space_id(raw: &str) -> Result<SpaceId, ComputeRouteError> {
+    let space_id = raw
+        .parse::<SpaceId>()
+        .map_err(|e| ComputeRouteError::json(Status::BadRequest, "invalid_space", e.to_string()))?;
+    ensure_compute_space_allowed(&space_id)?;
+    Ok(space_id)
+}
+
+fn compute_resource(space: &SpaceId, path: Option<&str>) -> Result<ResourceId, ComputeRouteError> {
+    let service = "compute".parse().map_err(|_| {
+        ComputeRouteError::json(Status::BadRequest, "invalid_resource", "bad service")
+    })?;
+    let path = match path {
+        Some(p) => Some(p.parse().map_err(|_| {
+            ComputeRouteError::json(
+                Status::BadRequest,
+                "invalid_resource",
+                "invalid compute path",
+            )
+        })?),
+        None => None,
+    };
+    Ok(space.clone().to_resource(service, path, None, None))
+}
+
+fn compute_artifact_resource(
+    space: &SpaceId,
+    function_cid: &FunctionCid,
+) -> Result<ResourceId, ComputeRouteError> {
+    compute_resource(space, Some(&format!("artifacts/{function_cid}")))
+}
+
+fn compute_binding_resource(
+    space: &SpaceId,
+    binding_id: &str,
+) -> Result<ResourceId, ComputeRouteError> {
+    compute_resource(space, Some(&format!("bindings/{binding_id}")))
+}
+
+fn compute_bindings_collection_resource(space: &SpaceId) -> Result<ResourceId, ComputeRouteError> {
+    compute_resource(space, Some("bindings/"))
+}
+
+fn tier_name(tier: ExecutionTier) -> &'static str {
+    match tier {
+        ExecutionTier::Cranelift => "cranelift",
+        ExecutionTier::Pulley => "pulley",
+    }
+}
+
+fn now_rfc3339() -> Result<String, ComputeRouteError> {
+    OffsetDateTime::now_utc()
+        .replace_nanosecond(0)
+        .map_err(|e| {
+            ComputeRouteError::json(Status::InternalServerError, "clock_error", e.to_string())
+        })?
+        .format(&Rfc3339)
+        .map_err(|e| {
+            ComputeRouteError::json(Status::InternalServerError, "clock_error", e.to_string())
+        })
+}
+
+async fn read_bounded_body(data: Data<'_>, limit: u64) -> Result<Vec<u8>, ComputeRouteError> {
+    let mut reader = data.open((limit.saturating_add(1)).bytes());
+    let mut buf = Vec::new();
+    reader.read_to_end(&mut buf).await.map_err(|e| {
+        ComputeRouteError::json(Status::BadRequest, "body_read_failed", e.to_string())
+    })?;
+    if buf.len() as u64 > limit {
+        return Err(ComputeRouteError::json(
+            Status::PayloadTooLarge,
+            "payload_too_large",
+            format!("request body exceeds {limit}-byte limit"),
+        ));
+    }
+    Ok(buf)
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PutArtifactResponse {
+    cid: String,
+    size_bytes: usize,
+    tier: &'static str,
+    precompiled_blake3_hex: String,
+}
+
+async fn compile_and_mac_artifact(
+    compute: &ComputeService,
+    space_id: &str,
+    function_cid: &str,
+    tier: ExecutionTier,
+    max_wasm_bytes: u64,
+    wasm_bytes: Vec<u8>,
+) -> Result<(PrecompiledArtifact, &'static str, &'static str, Vec<u8>), ComputeRouteError> {
+    let supervisor = compute.supervisor().map_err(|e| {
+        ComputeRouteError::json(
+            Status::ServiceUnavailable,
+            "worker_unavailable",
+            e.to_string(),
+        )
+    })?;
+    let _compile_permit = compute.try_acquire_compile().ok_or_else(|| {
+        ComputeRouteError::json(
+            Status::ServiceUnavailable,
+            "compute_busy",
+            "compute compile workers are busy; retry later",
+        )
+    })?;
+    let compile_limits = CompileLimits {
+        max_wasm_bytes,
+        ..CompileLimits::default()
+    };
+    let compile_call = tokio::task::spawn_blocking(move || {
+        supervisor.precompile(tier, &wasm_bytes, compile_limits)
+    })
+    .await
+    .map_err(|e| {
+        ComputeRouteError::json(
+            Status::InternalServerError,
+            "compile_join_error",
+            e.to_string(),
+        )
+    })?
+    .map_err(|err| match err {
+        WorkerError::Timeout(_) => {
+            ComputeRouteError::json(Status::GatewayTimeout, "compile_timeout", err.to_string())
+        }
+        other => ComputeRouteError::json(
+            Status::ServiceUnavailable,
+            "compile_worker_failed",
+            other.to_string(),
+        ),
+    })?;
+
+    let precompiled = match compile_call.response.outcome {
+        CompileOutcome::Compiled { .. } => compile_call.artifact.ok_or_else(|| {
+            ComputeRouteError::json(
+                Status::InternalServerError,
+                "compile_missing_artifact",
+                "compile worker did not return an artifact",
+            )
+        })?,
+        CompileOutcome::Failed { error } => {
+            return Err(ComputeRouteError::json(
+                Status::BadRequest,
+                "module_invalid",
+                error.to_string(),
+            ));
+        }
+        CompileOutcome::Setup { message } => {
+            return Err(ComputeRouteError::json(
+                Status::ServiceUnavailable,
+                "compile_worker_setup_failed",
+                message,
+            ));
+        }
+    };
+
+    let wasmtime_version = ComputeService::precompiled_wasmtime_version();
+    let target_triple = ComputeService::precompiled_target_triple();
+    let mac = compute
+        .mac_precompiled_artifact(
+            space_id,
+            function_cid,
+            wasmtime_version,
+            target_triple,
+            tier_name(tier),
+            precompiled.as_bytes(),
+        )
+        .to_vec();
+    Ok((precompiled, wasmtime_version, target_triple, mac))
+}
+
+fn check_space_artifact_caps<'a>(
+    rows: impl IntoIterator<Item = &'a compute_artifact::Model>,
+    replacing_cid: &str,
+    new_entry_bytes: u64,
+    max_count: usize,
+    max_total_bytes: u64,
+) -> Result<(), ComputeRouteError> {
+    let mut other_count = 0usize;
+    let mut other_bytes = 0u64;
+    let mut exists = false;
+    for row in rows {
+        if row.function_cid == replacing_cid {
+            exists = true;
+            continue;
+        }
+        other_count = other_count.saturating_add(1);
+        let wasm_sz = u64::try_from(row.size_bytes).unwrap_or(0);
+        let pre_sz = u64::try_from(row.precompiled_size_bytes).unwrap_or(0);
+        other_bytes = other_bytes.saturating_add(wasm_sz.saturating_add(pre_sz));
+    }
+    if !exists && other_count >= max_count {
+        return Err(ComputeRouteError::json(
+            Status::PayloadTooLarge,
+            "artifact_count_limit_exceeded",
+            format!("space has reached the {max_count}-artifact limit"),
+        ));
+    }
+    if other_bytes.saturating_add(new_entry_bytes) > max_total_bytes {
+        return Err(ComputeRouteError::json(
+            Status::PayloadTooLarge,
+            "artifact_space_quota_exceeded",
+            format!("space artifact storage exceeds {max_total_bytes}-byte limit"),
+        ));
+    }
+    Ok(())
+}
+
+#[put("/<space>/compute/artifacts/<cid>", data = "<data>")]
+#[allow(clippy::too_many_arguments)]
+pub async fn put_artifact(
+    space: &str,
+    cid: &str,
+    invocation: AuthHeaderGetter<InvocationInfo>,
+    data: Data<'_>,
+    tinycloud: &State<TinyCloud>,
+    policy_v3: &State<PolicyV3Runtime>,
+    replay: &State<InvocationReplayCache>,
+    config: &State<Config>,
+    quota_cache: &State<QuotaCache>,
+    compute: &State<ComputeService>,
+) -> Result<Json<PutArtifactResponse>, ComputeRouteError> {
+    let space_id = parse_space_id(space)?;
+    let function_cid: FunctionCid =
+        cid.parse().map_err(|e: tinycloud_compute::cid::CidError| {
+            ComputeRouteError::json(Status::BadRequest, "invalid_cid", e.to_string())
+        })?;
+    let target_resource = compute_artifact_resource(&space_id, &function_cid)?;
+    let verified = authorize_compute_request(
+        "server.compute.deploy.auth",
+        invocation.0,
+        &target_resource,
+        "tinycloud.compute/deploy",
+        tinycloud,
+        policy_v3,
+        config,
+    )
+    .await?;
+    verified.consume(replay, config).await?;
+
+    let limits = compute
+        .limits_for_space(&space_id, quota_cache)
+        .await
+        .map_err(|e| {
+            ComputeRouteError::json(Status::BadRequest, "compute_limits_invalid", e.to_string())
+        })?;
+    let wasm_bytes = read_bounded_body(data, limits.max_artifact_bytes).await?;
+    if !function_cid.matches(&wasm_bytes) {
+        return Err(ComputeRouteError::json(
+            Status::BadRequest,
+            "artifact_cid_mismatch",
+            "artifact digest does not match CID",
+        ));
+    }
+
+    let tier = compute.config().effective_execution_tier();
+    let tier_str = tier_name(tier);
+    let space_key = space_id.to_string();
+    let cid_str = function_cid.to_string();
+    let max_count = compute.config().effective_max_artifacts_per_space();
+    let max_space_bytes = compute.config().effective_max_space_artifact_bytes();
+
+    let space_rows = compute_artifact::Entity::find()
+        .filter(compute_artifact::Column::SpaceId.eq(&space_key))
+        .all(tinycloud.connection())
+        .await
+        .map_err(db_internal_error)?;
+    if let Some(existing) = space_rows.iter().find(|row| row.function_cid == cid_str) {
+        if compute.verify_precompiled_artifact(existing, tier_str) {
+            let blake3_hex = hex::encode(tinycloud_compute::runtime::blake3_digest(
+                &existing.precompiled_bytes,
+            ));
+            return Ok(Json(PutArtifactResponse {
+                cid: cid_str,
+                size_bytes: wasm_bytes.len(),
+                tier: tier_str,
+                precompiled_blake3_hex: blake3_hex,
+            }));
+        }
+    }
+
+    check_space_artifact_caps(
+        &space_rows,
+        &cid_str,
+        wasm_bytes.len() as u64,
+        max_count,
+        max_space_bytes,
+    )?;
+
+    let (precompiled, wasmtime_version, target_triple, precompiled_mac) = compile_and_mac_artifact(
+        compute,
+        &space_key,
+        &cid_str,
+        tier,
+        limits.max_artifact_bytes,
+        wasm_bytes.clone(),
+    )
+    .await?;
+
+    let precompiled_bytes = precompiled.as_bytes().to_vec();
+    let precompiled_len = precompiled_bytes.len();
+    let blake3_hex = hex::encode(precompiled.blake3());
+    let created_at = now_rfc3339()?;
+
+    let _sequence_guards = tinycloud
+        .acquire_space_sequence_guards(std::slice::from_ref(&space_id))
+        .await;
+    let writer_lock = tinycloud.sqlite_writer_lock();
+    let _writer_guard = match writer_lock.as_ref() {
+        Some(lock) => Some(lock.lock().await),
+        None => None,
+    };
+    let tx = tinycloud
+        .begin_graph_transaction()
+        .await
+        .map_err(|e| database_failure(Service::Other, &e, false, e.to_string()))?;
+    tinycloud_core::kv_sync::lock_space_sequences(&tx, std::slice::from_ref(&space_id))
+        .await
+        .map_err(|e| database_failure(Service::Other, &e, false, e.to_string()))?;
+
+    let current_rows = compute_artifact::Entity::find()
+        .filter(compute_artifact::Column::SpaceId.eq(&space_key))
+        .all(&tx)
+        .await
+        .map_err(|e| database_failure(Service::Other, &e, false, e.to_string()))?;
+    check_space_artifact_caps(
+        &current_rows,
+        &cid_str,
+        (wasm_bytes.len() as u64).saturating_add(precompiled_len as u64),
+        max_count,
+        max_space_bytes,
+    )?;
+
+    let model = compute_artifact::ActiveModel {
+        space_id: Set(space_key),
+        function_cid: Set(cid_str.clone()),
+        wasm_bytes: Set(wasm_bytes.clone()),
+        precompiled_tier: Set(tier_str.to_string()),
+        precompiled_wasmtime_version: Set(wasmtime_version.to_string()),
+        precompiled_target_triple: Set(target_triple.to_string()),
+        precompiled_bytes: Set(precompiled_bytes),
+        precompiled_mac: Set(precompiled_mac),
+        size_bytes: Set(i64::try_from(wasm_bytes.len()).unwrap_or(i64::MAX)),
+        precompiled_size_bytes: Set(i64::try_from(precompiled_len).unwrap_or(i64::MAX)),
+        created_at: Set(created_at),
+    };
+    compute_artifact::Entity::insert(model)
+        .on_conflict(
+            OnConflict::columns([
+                compute_artifact::Column::SpaceId,
+                compute_artifact::Column::FunctionCid,
+            ])
+            .update_columns([
+                compute_artifact::Column::WasmBytes,
+                compute_artifact::Column::PrecompiledTier,
+                compute_artifact::Column::PrecompiledWasmtimeVersion,
+                compute_artifact::Column::PrecompiledTargetTriple,
+                compute_artifact::Column::PrecompiledBytes,
+                compute_artifact::Column::PrecompiledMac,
+                compute_artifact::Column::SizeBytes,
+                compute_artifact::Column::PrecompiledSizeBytes,
+                compute_artifact::Column::CreatedAt,
+            ])
+            .to_owned(),
+        )
+        .exec(&tx)
+        .await
+        .map_err(|e| database_failure(Service::Other, &e, false, e.to_string()))?;
+    tx.commit()
+        .await
+        .map_err(|e| database_failure(Service::Other, &e, false, e.to_string()))?;
+
+    Ok(Json(PutArtifactResponse {
+        cid: cid_str,
+        size_bytes: wasm_bytes.len(),
+        tier: tier_str,
+        precompiled_blake3_hex: blake3_hex,
+    }))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PutBindingRequest {
+    pub manifest: BindingSpec,
+    pub binding_root: String,
+    #[serde(default)]
+    pub confirmation: Option<CustomCodeConfirmation>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PutBindingResponse {
+    binding_id: String,
+    space_alias: String,
+    invoke_path: String,
+    function_cid: String,
+    output_schema_hash_hex: String,
+    binding_root_cid: String,
+    limits: ComputeLimits,
+}
+
+fn validate_binding_root_profile(
+    delegation: &Delegation,
+    node_did: &str,
+    space: &SpaceId,
+    binding_id: &str,
+    function_cid: &FunctionCid,
+    output_schema_hash_hex: &str,
+) -> Result<(), ComputeRouteError> {
+    let invalid =
+        |msg: &str| ComputeRouteError::json(Status::BadRequest, "invalid_binding_root", msg);
+    if is_restricted_compute_space(space) {
+        return Err(invalid(
+            "bindingRoot cannot authorize compute access to restricted spaces",
+        ));
+    }
+    let TinyCloudDelegation::Ucan(ucan) = &delegation.0.delegation else {
+        return Err(invalid("bindingRoot must be a compact UCAN delegation"));
+    };
+    if delegation.0.delegate != node_did {
+        return Err(invalid("bindingRoot delegate must equal this node DID"));
+    }
+    if delegation.0.capabilities.is_empty() {
+        return Err(invalid(
+            "bindingRoot must carry read-only data capabilities",
+        ));
+    }
+    for cap in &delegation.0.capabilities {
+        let Resource::TinyCloud(res) = &cap.resource else {
+            return Err(invalid(
+                "bindingRoot capabilities must use tinycloud resources",
+            ));
+        };
+        if is_restricted_compute_space(res.space()) {
+            return Err(invalid(
+                "bindingRoot capabilities cannot target restricted spaces",
+            ));
+        }
+        if res.space() != space {
+            return Err(invalid("bindingRoot capability targets a different space"));
+        }
+        let service = res.service().as_str();
+        let ability = cap.ability.as_ref().as_ref();
+        if service == "kv" && ability == "tinycloud.kv/get" {
+            let unrestricted = cap
+                .caveats
+                .0
+                .values()
+                .all(|raw| raw.as_object().is_some_and(|obj| obj.is_empty()));
+            if !unrestricted {
+                return Err(invalid(
+                    "tinycloud.kv/get capabilities in bindingRoot do not accept caveats",
+                ));
+            }
+        } else if service == "sql" && ability == "tinycloud.sql/read" {
+            if !matches!(
+                classify_sql_caveat(&cap.caveats, Reading::Ingress),
+                Ok(AbilityCaveats::Unrestricted | AbilityCaveats::Form(_))
+            ) {
+                return Err(invalid(
+                    "tinycloud.sql/read capability in bindingRoot carries unsupported caveats",
+                ));
+            }
+        } else {
+            return Err(invalid(
+                "bindingRoot capabilities must be tinycloud.kv/get or tinycloud.sql/read",
+            ));
+        }
+    }
+    let facts = ucan
+        .payload()
+        .facts
+        .as_ref()
+        .ok_or_else(|| invalid("bindingRoot missing profile fact"))?;
+    let profile_obj = facts
+        .iter()
+        .filter_map(|v| v.as_object())
+        .find_map(|obj| obj.get(COMPUTE_ROOT_PROFILE_FACT_KEY))
+        .and_then(Value::as_object)
+        .ok_or_else(|| invalid("bindingRoot missing xyz.tinycloud.compute/root-profile fact"))?;
+
+    let matches_str =
+        |key: &str, expected: &str| profile_obj.get(key).and_then(Value::as_str) == Some(expected);
+    if profile_obj.len() != 6
+        || !matches_str("profile", COMPUTE_BINDING_ROOT_PROFILE)
+        || !matches_str("space", &space.to_string())
+        || !matches_str("bindingId", binding_id)
+        || !matches_str("functionCid", &function_cid.to_string())
+        || !matches_str("outputSchemaHashHex", output_schema_hash_hex)
+        || profile_obj.get("nonTransferable").and_then(Value::as_bool) != Some(true)
+    {
+        return Err(invalid(
+            "bindingRoot profile fact does not match space, bindingId, functionCid, outputSchemaHashHex, or nonTransferable",
+        ));
+    }
+    Ok(())
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ComputeBindCaveats {
+    #[serde(default)]
+    binding_id: Option<String>,
+    #[serde(default, alias = "artifactCid")]
+    function_cid: Option<FunctionCid>,
+    #[serde(default)]
+    output_schema_hash_hex: Option<String>,
+    #[serde(default)]
+    provenance: Option<Provenance>,
+    #[serde(default)]
+    template_id: Option<String>,
+    #[serde(default)]
+    allow_custom_code: Option<bool>,
+    #[serde(default)]
+    reads_presentation: Option<bool>,
+    #[serde(default)]
+    max_daily_calls: Option<u64>,
+    #[serde(default)]
+    max_fuel: Option<u64>,
+    #[serde(default)]
+    max_duration_ms: Option<u64>,
+    #[serde(default)]
+    max_memory_bytes: Option<u64>,
+    #[serde(default)]
+    max_input_bytes: Option<u64>,
+    #[serde(default)]
+    max_output_bytes: Option<u64>,
+    #[serde(default)]
+    max_sql_queries: Option<u32>,
+    #[serde(default)]
+    max_kv_gets: Option<u32>,
+}
+
+fn bind_caveat_err(msg: impl Into<String>) -> ComputeRouteError {
+    ComputeRouteError::json(Status::Forbidden, "bind_caveat_violation", msg)
+}
+
+fn extract_bind_caveats(caps: &[Capability]) -> Result<Vec<ComputeBindCaveats>, ComputeRouteError> {
+    let mut parsed_list = Vec::new();
+    for cap in caps {
+        for raw in cap.caveats.0.values() {
+            if raw.as_object().is_some_and(|obj| obj.is_empty()) {
+                continue;
+            }
+            let parsed: ComputeBindCaveats =
+                serde_json::from_value(raw.clone()).map_err(|e| bind_caveat_err(e.to_string()))?;
+            parsed_list.push(parsed);
+        }
+    }
+    Ok(parsed_list)
+}
+
+fn enforce_manifest_bind_caveats(
+    caveats: &[ComputeBindCaveats],
+    manifest: &BindingSpec,
+) -> Result<(), ComputeRouteError> {
+    let schema_hash_hex = manifest.output_schema.hash_hex();
+    for cav in caveats {
+        if let Some(expected_id) = &cav.binding_id {
+            if &manifest.binding_id != expected_id {
+                return Err(bind_caveat_err(
+                    "bindingId is outside tinycloud.compute/bind caveat",
+                ));
+            }
+        }
+        if let Some(expected_cid) = cav.function_cid {
+            if manifest.function_cid != expected_cid {
+                return Err(bind_caveat_err(
+                    "functionCid is outside tinycloud.compute/bind caveat",
+                ));
+            }
+        }
+        if let Some(expected_hash) = &cav.output_schema_hash_hex {
+            if &schema_hash_hex != expected_hash {
+                return Err(bind_caveat_err(
+                    "outputSchemaHashHex is outside tinycloud.compute/bind caveat",
+                ));
+            }
+        }
+        if let Some(expected_prov) = &cav.provenance {
+            if &manifest.provenance != expected_prov {
+                return Err(bind_caveat_err(
+                    "provenance is outside tinycloud.compute/bind caveat",
+                ));
+            }
+        }
+        if let Some(expected_tpl) = &cav.template_id {
+            match &manifest.provenance {
+                Provenance::Template { template_id } if template_id == expected_tpl => {}
+                _ => {
+                    return Err(bind_caveat_err(
+                        "templateId is outside tinycloud.compute/bind caveat",
+                    ));
+                }
+            }
+        }
+        if cav.allow_custom_code == Some(false) && matches!(manifest.provenance, Provenance::Custom)
+        {
+            return Err(bind_caveat_err(
+                "custom code is disallowed by tinycloud.compute/bind caveat",
+            ));
+        }
+        if cav.reads_presentation == Some(false) && manifest.reads_presentation {
+            return Err(bind_caveat_err(
+                "readsPresentation is disallowed by tinycloud.compute/bind caveat",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn enforce_limit_bind_caveats(
+    caveats: &[ComputeBindCaveats],
+    limits: &ComputeLimits,
+) -> Result<(), ComputeRouteError> {
+    for cav in caveats {
+        if let Some(cap) = cav.max_daily_calls {
+            match limits.daily_calls {
+                DailyCallLimit::Limited(actual) if actual <= cap => {}
+                _ => {
+                    return Err(bind_caveat_err(
+                        "maxDailyCalls exceeds tinycloud.compute/bind caveat",
+                    ));
+                }
+            }
+        }
+        if let Some(cap) = cav.max_fuel {
+            match limits.max_fuel {
+                FuelLimit::Metered(actual) if actual <= cap => {}
+                _ => {
+                    return Err(bind_caveat_err(
+                        "maxFuel exceeds tinycloud.compute/bind caveat",
+                    ));
+                }
+            }
+        }
+        if let Some(cap) = cav.max_duration_ms {
+            if limits.max_duration_ms > cap {
+                return Err(bind_caveat_err(
+                    "maxDurationMs exceeds tinycloud.compute/bind caveat",
+                ));
+            }
+        }
+        if let Some(cap) = cav.max_memory_bytes {
+            if limits.max_memory_bytes > cap {
+                return Err(bind_caveat_err(
+                    "maxMemoryBytes exceeds tinycloud.compute/bind caveat",
+                ));
+            }
+        }
+        if let Some(cap) = cav.max_input_bytes {
+            if limits.max_input_bytes > cap {
+                return Err(bind_caveat_err(
+                    "maxInputBytes exceeds tinycloud.compute/bind caveat",
+                ));
+            }
+        }
+        if let Some(cap) = cav.max_output_bytes {
+            if limits.max_output_bytes > cap {
+                return Err(bind_caveat_err(
+                    "maxOutputBytes exceeds tinycloud.compute/bind caveat",
+                ));
+            }
+        }
+        if let Some(cap) = cav.max_sql_queries {
+            if limits.max_sql_queries > cap {
+                return Err(bind_caveat_err(
+                    "maxSqlQueries exceeds tinycloud.compute/bind caveat",
+                ));
+            }
+        }
+        if let Some(cap) = cav.max_kv_gets {
+            if limits.max_kv_gets > cap {
+                return Err(bind_caveat_err(
+                    "maxKvGets exceeds tinycloud.compute/bind caveat",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[put(
+    "/<space>/compute/bindings/<binding_id>",
+    format = "json",
+    data = "<request>"
+)]
+#[allow(clippy::too_many_arguments)]
+pub async fn put_binding(
+    space: &str,
+    binding_id: &str,
+    invocation: AuthHeaderGetter<InvocationInfo>,
+    request: Json<PutBindingRequest>,
+    tinycloud: &State<TinyCloud>,
+    policy_v3: &State<PolicyV3Runtime>,
+    replay: &State<InvocationReplayCache>,
+    config: &State<Config>,
+    quota_cache: &State<QuotaCache>,
+    compute: &State<ComputeService>,
+) -> Result<Json<PutBindingResponse>, ComputeRouteError> {
+    let space_id = parse_space_id(space)?;
+    validate_binding_id_or_bad_request(binding_id)?;
+    let body = request.into_inner();
+    if body.manifest.binding_id != binding_id || body.manifest.space != space_id.to_string() {
+        return Err(ComputeRouteError::json(
+            Status::BadRequest,
+            "invalid_binding_manifest",
+            "manifest space and bindingId must match the request path",
+        ));
+    }
+
+    let target_resource = compute_binding_resource(&space_id, binding_id)?;
+    let verified = authorize_compute_request(
+        "server.compute.bind.auth",
+        invocation.0,
+        &target_resource,
+        "tinycloud.compute/bind",
+        tinycloud,
+        policy_v3,
+        config,
+    )
+    .await?;
+    let bind_caveats = extract_bind_caveats(&verified.matched_capabilities)?;
+    enforce_manifest_bind_caveats(&bind_caveats, &body.manifest)?;
+
+    let space_key = space_id.to_string();
+    let artifact_row = compute_artifact::Entity::find_by_id((
+        space_key.clone(),
+        body.manifest.function_cid.to_string(),
+    ))
+    .one(tinycloud.connection())
+    .await
+    .map_err(db_internal_error)?
+    .ok_or_else(|| {
+        ComputeRouteError::json(
+            Status::NotFound,
+            "artifact_not_found",
+            "referenced function artifact has not been deployed to this space",
+        )
+    })?;
+
+    let binding_root = Delegation::from_header_ser::<TinyCloudDelegation>(&body.binding_root)
+        .map_err(|e| {
+            ComputeRouteError::json(Status::BadRequest, "invalid_binding_root", e.to_string())
+        })?;
+    let schema_hash_hex = body.manifest.output_schema.hash_hex();
+    validate_binding_root_profile(
+        &binding_root,
+        compute.node_did(),
+        &space_id,
+        binding_id,
+        &body.manifest.function_cid,
+        &schema_hash_hex,
+    )?;
+    refuse_binding_root_proofs(tinycloud.connection(), &binding_root.0.parents).await?;
+
+    let preverified = tinycloud
+        .preverify_delegation(&binding_root)
+        .await
+        .map_err(|e| {
+            ComputeRouteError::json(Status::BadRequest, "invalid_binding_root", e.to_string())
+        })?;
+    let preverified = tinycloud
+        .precheck_delegation_batch_verified(std::slice::from_ref(&binding_root), &preverified)
+        .await
+        .map_err(|e| {
+            ComputeRouteError::json(Status::BadRequest, "invalid_binding_root", e.to_string())
+        })?;
+
+    let root_issuer_did = binding_root.0.delegator.clone();
+    let now = OffsetDateTime::now_utc();
+    if binding_root.0.not_before.is_some_and(|nbf| now < nbf)
+        || binding_root.0.expiry.is_some_and(|exp| now >= exp)
+    {
+        return Err(ComputeRouteError::json(
+            Status::Unauthorized,
+            "compute_binding_root_expired",
+            "bindingRoot delegation is outside its validity window",
+        ));
+    }
+    policy_v3::owner_holds_capabilities(
+        tinycloud.connection(),
+        &root_issuer_did,
+        &binding_root.0.capabilities,
+        now,
+    )
+    .await
+    .map_err(|_| {
+        ComputeRouteError::json(
+            Status::Forbidden,
+            "binding_root_authority_denied",
+            "bindingRoot issuer does not hold the delegated read-only capabilities",
+        )
+    })?;
+
+    let root_cid = stored_cid(&binding_root);
+    let root_hash = binding_root.content_hash();
+    if revocation::is_revoked(tinycloud.connection(), &root_hash)
+        .await
+        .map_err(db_internal_error)?
+    {
+        return Err(ComputeRouteError::json(
+            Status::Unauthorized,
+            "compute_binding_root_revoked",
+            "bindingRoot delegation has been revoked",
+        ));
+    }
+
+    let limits = compute
+        .limits_for_space(&space_id, quota_cache)
+        .await
+        .map_err(|e| {
+            ComputeRouteError::json(Status::BadRequest, "compute_limits_invalid", e.to_string())
+        })?;
+    let space_owner_did = space_id.did().as_str().to_string();
+    if body.confirmation.is_some()
+        && (verified.policy_session
+            || verified.info().invoker != space_owner_did
+            || root_issuer_did != space_owner_did)
+    {
+        return Err(ComputeRouteError::json(
+            Status::Forbidden,
+            "custom_code_confirmation_unauthorized",
+            "custom code confirmation requires direct owner invocation and owner-signed bindingRoot",
+        ));
+    }
+    let manifest_json = serde_json::to_string(&body.manifest).map_err(|e| {
+        ComputeRouteError::json(
+            Status::BadRequest,
+            "invalid_binding_manifest",
+            e.to_string(),
+        )
+    })?;
+
+    let admitted = body
+        .manifest
+        .admit(
+            &artifact_row.wasm_bytes,
+            &AdmissionContext {
+                owner_did: &space_owner_did,
+                limits: &limits,
+                templates: compute.templates(),
+                credentials: compute.credentials(),
+                confirmation: body.confirmation.as_ref(),
+            },
+        )
+        .map_err(|err| match err {
+            BindingError::PresentationUnavailable => ComputeRouteError::json(
+                Status::Forbidden,
+                "presentation_unavailable",
+                err.to_string(),
+            ),
+            BindingError::CustomCodeNeedsConfirmation {
+                function_cid,
+                output_schema_hash_hex,
+                reason,
+            } => ComputeRouteError::custom_confirmation(
+                &function_cid,
+                &output_schema_hash_hex,
+                reason,
+            ),
+            other => ComputeRouteError::json(
+                Status::BadRequest,
+                "invalid_binding_manifest",
+                other.to_string(),
+            ),
+        })?;
+    enforce_limit_bind_caveats(&bind_caveats, admitted.limits())?;
+
+    let existing_binding =
+        compute_binding::Entity::find_by_id((space_key.clone(), binding_id.to_string()))
+            .one(tinycloud.connection())
+            .await
+            .map_err(db_internal_error)?;
+    let updated_at = now_rfc3339()?;
+    let space_alias = existing_binding
+        .as_ref()
+        .map(|row| row.space_alias.clone())
+        .unwrap_or_else(ComputeService::generate_space_alias);
+    let created_at = existing_binding
+        .as_ref()
+        .map(|row| row.created_at.clone())
+        .unwrap_or_else(|| updated_at.clone());
+
+    verified.consume(replay, config).await?;
+
+    let _sequence_guards = tinycloud
+        .acquire_space_sequence_guards(std::slice::from_ref(&space_id))
+        .await;
+    let writer_lock = tinycloud.sqlite_writer_lock();
+    let _writer_guard = match writer_lock.as_ref() {
+        Some(lock) => Some(lock.lock().await),
+        None => None,
+    };
+    let tx = tinycloud
+        .begin_graph_transaction()
+        .await
+        .map_err(|e| database_failure(Service::Other, &e, false, e.to_string()))?;
+    tinycloud_core::kv_sync::lock_space_sequences(&tx, std::slice::from_ref(&space_id))
+        .await
+        .map_err(|e| database_failure(Service::Other, &e, false, e.to_string()))?;
+
+    if delegation::Entity::find_by_id(root_hash)
+        .one(&tx)
+        .await
+        .map_err(|e| database_failure(Service::Other, &e, false, e.to_string()))?
+        .is_none()
+    {
+        tinycloud
+            .delegate_batch_in_transaction_verified(&tx, vec![binding_root.clone()], &preverified)
+            .await
+            .map_err(|e| {
+                ComputeRouteError::json(Status::Forbidden, "delegation_rejected", e.to_string())
+            })?;
+    }
+
+    if let Some(existing_root) = compute_binding_root::Entity::find_by_id(root_cid.clone())
+        .one(&tx)
+        .await
+        .map_err(|e| database_failure(Service::Other, &e, false, e.to_string()))?
+    {
+        if existing_root.space_id != space_key || existing_root.binding_id != binding_id {
+            return Err(ComputeRouteError::json(
+                Status::Conflict,
+                "binding_root_conflict",
+                "bindingRoot CID is already associated with another binding",
+            ));
+        }
+    } else {
+        compute_binding_root::ActiveModel {
+            root_cid: Set(root_cid.clone()),
+            space_id: Set(space_key.clone()),
+            binding_id: Set(binding_id.to_string()),
+            owner_did: Set(root_issuer_did.clone()),
+            authorization_bytes: Set(body.binding_root.into_bytes()),
+            created_at: Set(updated_at.clone()),
+        }
+        .insert(&tx)
+        .await
+        .map_err(|e| database_failure(Service::Other, &e, true, e.to_string()))?;
+    }
+
+    let binding_model = compute_binding::ActiveModel {
+        space_id: Set(space_key),
+        binding_id: Set(binding_id.to_string()),
+        space_alias: Set(space_alias.clone()),
+        function_cid: Set(admitted.function_cid().to_string()),
+        output_schema_hash_hex: Set(schema_hash_hex.clone()),
+        manifest_json: Set(manifest_json),
+        binding_root_cid: Set(root_cid.clone()),
+        owner_did: Set(root_issuer_did),
+        confirmed_by: Set(body.confirmation.map(|c| c.confirmed_by)),
+        created_at: Set(created_at),
+        updated_at: Set(updated_at),
+    };
+    compute_binding::Entity::insert(binding_model)
+        .on_conflict(
+            OnConflict::columns([
+                compute_binding::Column::SpaceId,
+                compute_binding::Column::BindingId,
+            ])
+            .update_columns([
+                compute_binding::Column::FunctionCid,
+                compute_binding::Column::OutputSchemaHashHex,
+                compute_binding::Column::ManifestJson,
+                compute_binding::Column::BindingRootCid,
+                compute_binding::Column::OwnerDid,
+                compute_binding::Column::ConfirmedBy,
+                compute_binding::Column::UpdatedAt,
+            ])
+            .to_owned(),
+        )
+        .exec(&tx)
+        .await
+        .map_err(|e| database_failure(Service::Other, &e, true, e.to_string()))?;
+
+    tx.commit()
+        .await
+        .map_err(|e| database_failure(Service::Other, &e, true, e.to_string()))?;
+
+    Ok(Json(PutBindingResponse {
+        binding_id: binding_id.to_string(),
+        space_alias: space_alias.clone(),
+        invoke_path: format!("/{space_alias}/compute/bindings/{binding_id}/invoke"),
+        function_cid: admitted.function_cid().to_string(),
+        output_schema_hash_hex: schema_hash_hex,
+        binding_root_cid: root_cid,
+        limits: *admitted.limits(),
+    }))
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ComputeExecuteCaveats {
+    #[serde(default)]
+    max_daily_calls: Option<u64>,
+    #[serde(default)]
+    max_fuel: Option<u64>,
+    #[serde(default)]
+    max_duration_ms: Option<u64>,
+    #[serde(default)]
+    max_memory_bytes: Option<u64>,
+    #[serde(default)]
+    max_output_bytes: Option<u64>,
+    #[serde(default)]
+    max_sql_queries: Option<u32>,
+    #[serde(default)]
+    max_kv_gets: Option<u32>,
+}
+
+fn narrow_opt_u64(slot: &mut Option<u64>, val: Option<u64>) {
+    if let Some(v) = val {
+        *slot = Some(slot.map_or(v, |prev| prev.min(v)));
+    }
+}
+
+fn narrow_opt_u32(slot: &mut Option<u32>, val: Option<u32>) {
+    if let Some(v) = val {
+        *slot = Some(slot.map_or(v, |prev| prev.min(v)));
+    }
+}
+
+fn extract_execute_caveats(
+    caps: &[Capability],
+) -> Result<ComputeExecuteCaveats, ComputeRouteError> {
+    let mut combined = ComputeExecuteCaveats::default();
+    for cap in caps {
+        for raw in cap.caveats.0.values() {
+            if raw.as_object().is_some_and(|obj| obj.is_empty()) {
+                continue;
+            }
+            let parsed: ComputeExecuteCaveats =
+                serde_json::from_value(raw.clone()).map_err(|e| {
+                    ComputeRouteError::json(Status::BadRequest, "invalid_caveats", e.to_string())
+                })?;
+            narrow_opt_u64(&mut combined.max_daily_calls, parsed.max_daily_calls);
+            narrow_opt_u64(&mut combined.max_fuel, parsed.max_fuel);
+            narrow_opt_u64(&mut combined.max_duration_ms, parsed.max_duration_ms);
+            narrow_opt_u64(&mut combined.max_memory_bytes, parsed.max_memory_bytes);
+            narrow_opt_u64(&mut combined.max_output_bytes, parsed.max_output_bytes);
+            narrow_opt_u32(&mut combined.max_sql_queries, parsed.max_sql_queries);
+            narrow_opt_u32(&mut combined.max_kv_gets, parsed.max_kv_gets);
+        }
+    }
+    Ok(combined)
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "op", rename_all = "kebab-case", deny_unknown_fields)]
+enum ComputeHostRequest {
+    KvGet {
+        key: String,
+    },
+    SqlQuery {
+        database: String,
+        sql: String,
+        #[serde(default)]
+        params: Vec<SqlValue>,
+        #[serde(default, rename = "maxRows")]
+        max_rows: Option<usize>,
+    },
+}
+
+struct ComputeCapabilityProxy {
+    handle: tokio::runtime::Handle,
+    tinycloud: TinyCloud,
+    sql_service: SqlService,
+    space: SpaceId,
+    root_capabilities: Vec<Capability>,
+    limits: ComputeLimits,
+    deadline: tokio::time::Instant,
+    kv_gets_used: u32,
+    sql_queries_used: u32,
+}
+
+impl ComputeCapabilityProxy {
+    fn remaining_budget(&self) -> Result<Duration, HostCallError> {
+        self.deadline
+            .checked_duration_since(tokio::time::Instant::now())
+            .filter(|d| !d.is_zero())
+            .ok_or(HostCallError::BudgetExceeded)
+    }
+
+    fn matching_kv_cap(&self, key_path: &Path) -> Result<bool, HostCallError> {
+        let requested = self.space.clone().to_resource(
+            "kv".parse().map_err(|_| HostCallError::InternalError)?,
+            Some(key_path.clone()),
+            None,
+            None,
+        );
+        let mut matched = false;
+        for cap in &self.root_capabilities {
+            let Resource::TinyCloud(res) = &cap.resource else {
+                continue;
+            };
+            if cap.ability.as_ref().as_ref() == "tinycloud.kv/get"
+                && res.service().as_str() == "kv"
+                && requested.extends(res).is_ok()
+            {
+                let unrestricted = cap
+                    .caveats
+                    .0
+                    .values()
+                    .all(|raw| raw.as_object().is_some_and(|obj| obj.is_empty()));
+                if !unrestricted {
+                    return Err(HostCallError::CaveatViolation);
+                }
+                matched = true;
+            }
+        }
+        Ok(matched)
+    }
+
+    fn matching_sql_caveats(&self, database: &str) -> Result<Option<SqlCaveats>, HostCallError> {
+        let db_path: Path = database
+            .parse()
+            .map_err(|_| HostCallError::InvalidArgument)?;
+        let requested = self.space.clone().to_resource(
+            "sql".parse().map_err(|_| HostCallError::InternalError)?,
+            Some(db_path),
+            None,
+            None,
+        );
+        let matching = self
+            .root_capabilities
+            .iter()
+            .filter(|cap| {
+                let Resource::TinyCloud(res) = &cap.resource else {
+                    return false;
+                };
+                cap.ability.as_ref().as_ref() == "tinycloud.sql/read"
+                    && res.service().as_str() == "sql"
+                    && requested.extends(res).is_ok()
+            })
+            .collect::<Vec<_>>();
+        if matching.is_empty() {
+            return Err(HostCallError::CapabilityDenied);
+        }
+
+        let mut merged_tables: Option<BTreeSet<String>> = None;
+        let mut merged_columns: Option<BTreeSet<String>> = None;
+        for cap in matching {
+            match classify_sql_caveat(&cap.caveats, Reading::Stored) {
+                Ok(AbilityCaveats::Unrestricted) => {}
+                Ok(AbilityCaveats::Form(form)) => {
+                    if let Some(caveats) = form.to_sql_caveats() {
+                        if let Some(tables) = caveats.tables {
+                            let set: BTreeSet<String> =
+                                tables.into_iter().map(|s| s.to_ascii_lowercase()).collect();
+                            merged_tables = Some(match merged_tables {
+                                None => set,
+                                Some(mut cur) => {
+                                    cur.retain(|t| set.contains(t));
+                                    cur
+                                }
+                            });
+                        }
+                        if let Some(cols) = caveats.columns {
+                            let set: BTreeSet<String> =
+                                cols.into_iter().map(|s| s.to_ascii_lowercase()).collect();
+                            merged_columns = Some(match merged_columns {
+                                None => set,
+                                Some(mut cur) => {
+                                    cur.retain(|c| set.contains(c));
+                                    cur
+                                }
+                            });
+                        }
+                    }
+                }
+                Ok(AbilityCaveats::Profile) | Err(_) => return Err(HostCallError::CaveatViolation),
+            }
+        }
+        Ok(Some(SqlCaveats {
+            tables: merged_tables.map(|s| s.into_iter().collect()),
+            columns: merged_columns.map(|s| s.into_iter().collect()),
+            statements: None,
+            read_only: Some(true),
+        }))
+    }
+}
+
+fn map_sql_error(err: SqlError) -> HostCallError {
+    match err {
+        SqlError::ReadOnlyViolation
+        | SqlError::CaveatViolation(_)
+        | SqlError::PermissionDenied(_) => HostCallError::CaveatViolation,
+        SqlError::DatabaseNotFound | SqlError::SpaceDeleted => HostCallError::ResourceNotFound,
+        SqlError::RowLimitExceeded(_) | SqlError::ResponseTooLarge(_, _) => {
+            HostCallError::BudgetExceeded
+        }
+        SqlError::ParseError(_) | SqlError::InvalidStatement(_) => HostCallError::InvalidArgument,
+        _ => HostCallError::InternalError,
+    }
+}
+
+impl HostCallHandler for ComputeCapabilityProxy {
+    fn call(&mut self, request: &[u8]) -> Result<Vec<u8>, HostCallError> {
+        let req: ComputeHostRequest =
+            serde_json::from_slice(request).map_err(|_| HostCallError::InvalidArgument)?;
+        match req {
+            ComputeHostRequest::KvGet { key } => {
+                if self.kv_gets_used >= self.limits.max_kv_gets {
+                    return Err(HostCallError::BudgetExceeded);
+                }
+                let path: Path = key.parse().map_err(|_| HostCallError::InvalidArgument)?;
+                if !self.matching_kv_cap(&path)? {
+                    return Err(HostCallError::CapabilityDenied);
+                }
+                self.kv_gets_used += 1;
+                let space = self.space.clone();
+                let tinycloud = self.tinycloud.clone();
+                let max_resp = self.limits.max_host_response_bytes;
+                let remaining = self.remaining_budget()?;
+                let bytes = self.handle.block_on(async move {
+                    tokio::time::timeout(remaining, async move {
+                        let entry = tinycloud
+                            .kv_get(&space, &path)
+                            .await
+                            .map_err(|_| HostCallError::InternalError)?;
+                        let Some((_md, _hash, mut content)) = entry else {
+                            return Err(HostCallError::ResourceNotFound);
+                        };
+                        if content.len() > max_resp {
+                            return Err(HostCallError::BudgetExceeded);
+                        }
+                        let mut buf = Vec::with_capacity(content.len() as usize);
+                        futures::io::AsyncReadExt::read_to_end(&mut content, &mut buf)
+                            .await
+                            .map_err(|_| HostCallError::InternalError)?;
+                        Ok(buf)
+                    })
+                    .await
+                    .map_err(|_| HostCallError::BudgetExceeded)?
+                })?;
+                let resp = json!({
+                    "valueBase64": base64::encode(&bytes),
+                    "sizeBytes": bytes.len(),
+                });
+                let encoded =
+                    serde_json::to_vec(&resp).map_err(|_| HostCallError::InternalError)?;
+                if encoded.len() as u64 > self.limits.max_host_response_bytes {
+                    return Err(HostCallError::BudgetExceeded);
+                }
+                Ok(encoded)
+            }
+            ComputeHostRequest::SqlQuery {
+                database,
+                sql,
+                params,
+                max_rows,
+            } => {
+                if self.sql_queries_used >= self.limits.max_sql_queries {
+                    return Err(HostCallError::BudgetExceeded);
+                }
+                if max_rows == Some(0) {
+                    return Err(HostCallError::InvalidArgument);
+                }
+                let caveats = self.matching_sql_caveats(&database)?;
+                let capped_rows = max_rows
+                    .unwrap_or(self.limits.max_sql_rows as usize)
+                    .min(self.limits.max_sql_rows as usize)
+                    .clamp(1, MAX_BOUNDED_QUERY_ROWS);
+                let capped_bytes = usize::try_from(self.limits.max_host_response_bytes)
+                    .unwrap_or(usize::MAX)
+                    .clamp(1, MAX_BOUNDED_QUERY_BYTES);
+                let sql_req = SqlRequest::Query {
+                    sql,
+                    params,
+                    max_rows: Some(capped_rows),
+                    max_bytes: Some(capped_bytes),
+                };
+                if sql_req.may_mutate(caveats.as_ref()) {
+                    return Err(HostCallError::CaveatViolation);
+                }
+                self.sql_queries_used += 1;
+                let space = self.space.clone();
+                let tinycloud = self.tinycloud.clone();
+                let sql_service = self.sql_service.clone();
+                let remaining = self.remaining_budget()?;
+                let exec = self.handle.block_on(async move {
+                    tokio::time::timeout(remaining, async move {
+                        let db_name = tinycloud_core::database_migration::resolve(
+                            tinycloud.connection(),
+                            "sql",
+                            &space.to_string(),
+                            Some(&database),
+                        )
+                        .await
+                        .map_err(|_| HostCallError::InternalError)?;
+                        sql_service
+                            .execute_authorized(
+                                &space,
+                                &db_name,
+                                sql_req,
+                                caveats,
+                                SqlAuthority::new(["tinycloud.sql/read"])
+                                    .with_delegated_caveats(true),
+                            )
+                            .await
+                            .map_err(map_sql_error)
+                    })
+                    .await
+                    .map_err(|_| HostCallError::BudgetExceeded)?
+                })?;
+                match exec.response {
+                    SqlResponse::Query(query) => {
+                        let encoded =
+                            serde_json::to_vec(&query).map_err(|_| HostCallError::InternalError)?;
+                        if encoded.len() as u64 > self.limits.max_host_response_bytes {
+                            return Err(HostCallError::BudgetExceeded);
+                        }
+                        Ok(encoded)
+                    }
+                    _ => Err(HostCallError::CaveatViolation),
+                }
+            }
+        }
+    }
+}
+
+fn quota_scope_name(key: &str) -> &'static str {
+    if key.starts_with("space:") {
+        "space"
+    } else if key.starts_with("binding:") {
+        "binding"
+    } else {
+        "principal"
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InvokeBindingResponse {
+    output: Value,
+    receipt: Value,
+}
+
+#[post(
+    "/<space_or_alias>/compute/bindings/<binding_id>/invoke",
+    data = "<data>"
+)]
+#[allow(clippy::too_many_arguments)]
+pub async fn invoke_binding(
+    space_or_alias: &str,
+    binding_id: &str,
+    invocation: AuthHeaderGetter<InvocationInfo>,
+    data: Data<'_>,
+    tinycloud: &State<TinyCloud>,
+    sql_service: &State<SqlService>,
+    policy_v3: &State<PolicyV3Runtime>,
+    replay: &State<InvocationReplayCache>,
+    config: &State<Config>,
+    quota_cache: &State<QuotaCache>,
+    compute: &State<ComputeService>,
+) -> Result<Json<InvokeBindingResponse>, ComputeRouteError> {
+    let (binding_row, space_id, verified) = if space_or_alias.starts_with("ca_") {
+        let (admitted, policy_session) = verify_compute_invocation(
+            "server.compute.invoke.auth",
+            invocation.0,
+            tinycloud,
+            policy_v3,
+            config,
+        )
+        .await?;
+        let binding_row = compute_binding::Entity::find()
+            .filter(compute_binding::Column::SpaceAlias.eq(space_or_alias))
+            .filter(compute_binding::Column::BindingId.eq(binding_id))
+            .one(tinycloud.connection())
+            .await
+            .map_err(db_internal_error)?
+            .ok_or_else(alias_access_denied)?;
+        if !tinycloud_compute::binding::validate_binding_id(binding_id) {
+            return Err(alias_access_denied());
+        }
+        let space_id = parse_space_id(&binding_row.space_id).map_err(|_| alias_access_denied())?;
+        let target_resource =
+            compute_binding_resource(&space_id, binding_id).map_err(|_| alias_access_denied())?;
+        let verified = match_target_capabilities(
+            admitted,
+            policy_session,
+            &target_resource,
+            "tinycloud.compute/execute",
+            true,
+        )?;
+        (binding_row, space_id, verified)
+    } else {
+        let space_id = parse_space_id(space_or_alias)?;
+        validate_binding_id_or_bad_request(binding_id)?;
+        let target_resource = compute_binding_resource(&space_id, binding_id)?;
+        let verified = authorize_compute_request(
+            "server.compute.invoke.auth",
+            invocation.0,
+            &target_resource,
+            "tinycloud.compute/execute",
+            tinycloud,
+            policy_v3,
+            config,
+        )
+        .await?;
+        let binding_row =
+            compute_binding::Entity::find_by_id((space_id.to_string(), binding_id.to_string()))
+                .one(tinycloud.connection())
+                .await
+                .map_err(db_internal_error)?
+                .ok_or_else(|| {
+                    ComputeRouteError::json(
+                        Status::NotFound,
+                        "binding_not_found",
+                        "compute binding not found",
+                    )
+                })?;
+        (binding_row, space_id, verified)
+    };
+
+    let execute_caveats = extract_execute_caveats(&verified.matched_capabilities)?;
+
+    let root_row = compute_binding_root::Entity::find_by_id(binding_row.binding_root_cid.clone())
+        .one(tinycloud.connection())
+        .await
+        .map_err(db_internal_error)?
+        .ok_or_else(|| {
+            ComputeRouteError::json(
+                Status::Forbidden,
+                "compute_binding_authority_missing",
+                "binding authority root is unavailable",
+            )
+        })?;
+    let root_jwt = std::str::from_utf8(&root_row.authorization_bytes).map_err(|_| {
+        ComputeRouteError::json(
+            Status::InternalServerError,
+            "binding_root_corrupt",
+            "stored bindingRoot is invalid UTF-8",
+        )
+    })?;
+    let root_delegation =
+        Delegation::from_header_ser::<TinyCloudDelegation>(root_jwt).map_err(|_| {
+            ComputeRouteError::json(
+                Status::InternalServerError,
+                "binding_root_corrupt",
+                "stored bindingRoot failed to decode",
+            )
+        })?;
+    let now = OffsetDateTime::now_utc();
+    if root_delegation.0.not_before.is_some_and(|nbf| now < nbf)
+        || root_delegation.0.expiry.is_some_and(|exp| now >= exp)
+    {
+        return Err(ComputeRouteError::json(
+            Status::Unauthorized,
+            "compute_binding_root_expired",
+            "binding authority root is outside its validity window",
+        ));
+    }
+    let root_hash = root_delegation.content_hash();
+    if revocation::is_revoked(tinycloud.connection(), &root_hash)
+        .await
+        .map_err(db_internal_error)?
+    {
+        return Err(ComputeRouteError::json(
+            Status::Unauthorized,
+            "compute_binding_root_revoked",
+            "binding authority root has been revoked",
+        ));
+    }
+    policy_v3::owner_holds_capabilities(
+        tinycloud.connection(),
+        &binding_row.owner_did,
+        &root_delegation.0.capabilities,
+        now,
+    )
+    .await
+    .map_err(|_| {
+        ComputeRouteError::json(
+            Status::Forbidden,
+            "compute_binding_authority_revoked",
+            "binding authority holder no longer holds the required capabilities",
+        )
+    })?;
+
+    let artifact_row = compute_artifact::Entity::find_by_id((
+        binding_row.space_id.clone(),
+        binding_row.function_cid.clone(),
+    ))
+    .one(tinycloud.connection())
+    .await
+    .map_err(db_internal_error)?
+    .ok_or_else(|| {
+        ComputeRouteError::json(
+            Status::NotFound,
+            "artifact_not_found",
+            "compute artifact not found",
+        )
+    })?;
+
+    let manifest: BindingSpec = serde_json::from_str(&binding_row.manifest_json).map_err(|e| {
+        ComputeRouteError::json(
+            Status::InternalServerError,
+            "binding_manifest_corrupt",
+            e.to_string(),
+        )
+    })?;
+    let confirmation = binding_row
+        .confirmed_by
+        .as_ref()
+        .map(|did| CustomCodeConfirmation {
+            function_cid: manifest.function_cid,
+            output_schema_hash_hex: binding_row.output_schema_hash_hex.clone(),
+            confirmed_by: did.clone(),
+        });
+
+    let space_owner_did = space_id.did().as_str().to_string();
+    if binding_row.confirmed_by.is_some() && root_delegation.0.delegator != space_owner_did {
+        return Err(ComputeRouteError::json(
+            Status::Forbidden,
+            "custom_code_confirmation_unauthorized",
+            "binding confirmation requires an owner-signed bindingRoot",
+        ));
+    }
+    let tier_limits = compute
+        .limits_for_space(&space_id, quota_cache)
+        .await
+        .map_err(|e| {
+            ComputeRouteError::json(Status::BadRequest, "compute_limits_invalid", e.to_string())
+        })?;
+    let admitted = manifest
+        .admit(
+            &artifact_row.wasm_bytes,
+            &AdmissionContext {
+                owner_did: &space_owner_did,
+                limits: &tier_limits,
+                templates: compute.templates(),
+                credentials: compute.credentials(),
+                confirmation: confirmation.as_ref(),
+            },
+        )
+        .map_err(|err| match err {
+            BindingError::PresentationUnavailable => ComputeRouteError::json(
+                Status::Forbidden,
+                "presentation_unavailable",
+                err.to_string(),
+            ),
+            BindingError::CustomCodeNeedsConfirmation {
+                function_cid,
+                output_schema_hash_hex,
+                reason,
+            } => ComputeRouteError::custom_confirmation(
+                &function_cid,
+                &output_schema_hash_hex,
+                reason,
+            ),
+            other => ComputeRouteError::json(
+                Status::BadRequest,
+                "binding_admission_failed",
+                other.to_string(),
+            ),
+        })?;
+
+    let caveat_req = ResourceRequest {
+        max_fuel: execute_caveats.max_fuel,
+        max_duration_ms: execute_caveats.max_duration_ms,
+        max_memory_bytes: execute_caveats.max_memory_bytes,
+        max_output_bytes: execute_caveats.max_output_bytes,
+        max_daily_calls: None,
+        max_sql_queries: execute_caveats.max_sql_queries,
+        max_kv_gets: execute_caveats.max_kv_gets,
+    };
+    let effective_limits = admitted.limits().admit(&caveat_req).map_err(|e| {
+        ComputeRouteError::json(Status::BadRequest, "invalid_caveats", e.to_string())
+    })?;
+
+    let raw_input = read_bounded_body(data, effective_limits.max_input_bytes).await?;
+    let raw_input = if raw_input.is_empty() {
+        b"{}".to_vec()
+    } else {
+        raw_input
+    };
+    let canonical_input = admitted
+        .prepare_input(&raw_input)
+        .map_err(|e| ComputeRouteError::json(Status::BadRequest, "invalid_input", e.to_string()))?;
+
+    let principal = if verified.policy_session {
+        policy_v3
+            .session_principal(tinycloud, &verified.info().parents)
+            .await
+            .map_err(crate::policy_v3::authorization_failure)?
+            .unwrap_or_else(|| verified.info().invoker.clone())
+    } else {
+        verified.info().invoker.clone()
+    };
+    let principal_daily = execute_caveats
+        .max_daily_calls
+        .map(DailyCallLimit::Limited)
+        .unwrap_or(DailyCallLimit::Unlimited);
+    if let RouteDecision::Forward { primary } = compute.route_decision(admitted.routing()) {
+        return Err(ComputeRouteError::Json {
+            status: Status::MisdirectedRequest,
+            body: json!({
+                "error": "compute_forward_required",
+                "primary": primary.as_str(),
+            }),
+        });
+    }
+    verified.consume(replay, config).await?;
+
+    let sys_now = SystemTime::now();
+    match compute
+        .admit_call(
+            tinycloud,
+            &admitted,
+            &principal,
+            tier_limits.daily_calls,
+            principal_daily,
+            sys_now,
+        )
+        .await
+        .map_err(|e| {
+            ComputeRouteError::json(Status::InternalServerError, "quota_error", e.to_string())
+        })? {
+        GateDecision::Execute { .. } => {}
+        GateDecision::Forward { primary } => {
+            return Err(ComputeRouteError::Json {
+                status: Status::MisdirectedRequest,
+                body: json!({
+                    "error": "compute_forward_required",
+                    "primary": primary.as_str(),
+                }),
+            });
+        }
+        GateDecision::QuotaExhausted { key, limit } => {
+            return Err(ComputeRouteError::Json {
+                status: Status::TooManyRequests,
+                body: json!({
+                    "error": "compute_quota_exhausted",
+                    "scope": quota_scope_name(key.as_str()),
+                    "spaceAlias": binding_row.space_alias,
+                    "bindingId": binding_row.binding_id,
+                    "limit": limit,
+                    "retryAfterSecs": UtcDay::from_system_time(sys_now).seconds_until_reset(sys_now),
+                }),
+            });
+        }
+    }
+
+    let node_tier = compute.config().effective_execution_tier();
+    let node_tier_str = tier_name(node_tier);
+    let precompiled = if compute.verify_precompiled_artifact(&artifact_row, node_tier_str) {
+        let digest = tinycloud_compute::runtime::blake3_digest(&artifact_row.precompiled_bytes);
+        // SAFETY: `precompiled_bytes` passed version, target, tier, and
+        // constant-time node-keyed HMAC verification via `verify_precompiled_artifact`.
+        #[allow(unsafe_code)]
+        unsafe {
+            PrecompiledArtifact::from_trusted_bytes(
+                node_tier,
+                artifact_row.precompiled_bytes,
+                &digest,
+            )
+        }
+        .map_err(|e| {
+            ComputeRouteError::json(
+                Status::InternalServerError,
+                "artifact_load_failed",
+                e.to_string(),
+            )
+        })?
+    } else {
+        let (fresh_precompiled, wasmtime_version, target_triple, mac) = compile_and_mac_artifact(
+            compute,
+            &binding_row.space_id,
+            &binding_row.function_cid,
+            node_tier,
+            tier_limits.max_artifact_bytes,
+            artifact_row.wasm_bytes,
+        )
+        .await?;
+        let precompiled_bytes = fresh_precompiled.as_bytes().to_vec();
+        let precompiled_len = i64::try_from(precompiled_bytes.len()).unwrap_or(i64::MAX);
+        let refreshed_at = now_rfc3339()?;
+        let model = compute_artifact::ActiveModel {
+            space_id: Set(binding_row.space_id.clone()),
+            function_cid: Set(binding_row.function_cid.clone()),
+            precompiled_tier: Set(node_tier_str.to_string()),
+            precompiled_wasmtime_version: Set(wasmtime_version.to_string()),
+            precompiled_target_triple: Set(target_triple.to_string()),
+            precompiled_bytes: Set(precompiled_bytes),
+            precompiled_mac: Set(mac),
+            precompiled_size_bytes: Set(precompiled_len),
+            created_at: Set(refreshed_at),
+            ..Default::default()
+        };
+        let writer_lock = tinycloud.sqlite_writer_lock();
+        let _writer_guard = match writer_lock.as_ref() {
+            Some(lock) => Some(lock.lock().await),
+            None => None,
+        };
+        compute_artifact::Entity::update(model)
+            .exec(tinycloud.connection())
+            .await
+            .map_err(db_internal_error)?;
+        fresh_precompiled
+    };
+
+    let invocation_time = now.replace_nanosecond(0).map_err(|e| {
+        ComputeRouteError::json(Status::InternalServerError, "clock_error", e.to_string())
+    })?;
+    let invocation_unix_secs = sys_now
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let worker_request = WorkerRequest::new(&precompiled, effective_limits, invocation_unix_secs);
+
+    let supervisor = compute.supervisor().map_err(|e| {
+        ComputeRouteError::json(
+            Status::ServiceUnavailable,
+            "worker_unavailable",
+            e.to_string(),
+        )
+    })?;
+    let _execute_permit = compute.try_acquire_execute().ok_or_else(|| {
+        ComputeRouteError::json(
+            Status::ServiceUnavailable,
+            "compute_busy",
+            "compute execution workers are busy; retry later",
+        )
+    })?;
+
+    let handle = tokio::runtime::Handle::current();
+    let deadline = tokio::time::Instant::now()
+        + Duration::from_millis(effective_limits.max_duration_ms.saturating_add(500));
+    let mut proxy = ComputeCapabilityProxy {
+        handle,
+        tinycloud: tinycloud.inner().clone(),
+        sql_service: sql_service.inner().clone(),
+        space: space_id.clone(),
+        root_capabilities: root_delegation.0.capabilities,
+        limits: effective_limits,
+        deadline,
+        kv_gets_used: 0,
+        sql_queries_used: 0,
+    };
+    let input_for_worker = canonical_input.clone();
+    let worker_call = tokio::task::spawn_blocking(move || {
+        supervisor.run_with_host(&worker_request, &precompiled, &input_for_worker, &mut proxy)
+    })
+    .await
+    .map_err(|e| {
+        ComputeRouteError::json(
+            Status::InternalServerError,
+            "worker_join_error",
+            e.to_string(),
+        )
+    })?
+    .map_err(|err| match err {
+        WorkerError::Timeout(_) => {
+            ComputeRouteError::json(Status::GatewayTimeout, "compute_timeout", err.to_string())
+        }
+        other => ComputeRouteError::json(
+            Status::ServiceUnavailable,
+            "compute_worker_failed",
+            other.to_string(),
+        ),
+    })?;
+
+    let raw_output = match worker_call.response.outcome {
+        WorkerOutcome::Completed { .. } => worker_call.output,
+        WorkerOutcome::Failed { error } => {
+            return Err(ComputeRouteError::json(
+                Status::UnprocessableEntity,
+                "compute_execution_failed",
+                error.to_string(),
+            ));
+        }
+        WorkerOutcome::Setup { message } => {
+            return Err(ComputeRouteError::json(
+                Status::ServiceUnavailable,
+                "compute_worker_setup_failed",
+                message,
+            ));
+        }
+    };
+
+    let canonical_output = admitted.clamp_output(&raw_output).map_err(|err| {
+        ComputeRouteError::json(
+            Status::BadGateway,
+            "compute_output_schema_violation",
+            err.to_string(),
+        )
+    })?;
+    let output_value: Value = serde_json::from_slice(&canonical_output).map_err(|e| {
+        ComputeRouteError::json(
+            Status::BadGateway,
+            "compute_output_schema_violation",
+            e.to_string(),
+        )
+    })?;
+
+    let invoked_at = invocation_time.format(&Rfc3339).map_err(|e| {
+        ComputeRouteError::json(Status::InternalServerError, "clock_error", e.to_string())
+    })?;
+    let unsigned_receipt = json!({
+        "schema": COMPUTE_RECEIPT_SCHEMA,
+        "space": binding_row.space_alias,
+        "bindingId": binding_row.binding_id,
+        "functionCid": binding_row.function_cid,
+        "outputSchemaHashHex": binding_row.output_schema_hash_hex,
+        "inputDigestHex": hex::encode(Sha256::digest(&canonical_input)),
+        "outputDigestHex": hex::encode(Sha256::digest(&canonical_output)),
+        "invokedAt": invoked_at,
+        "nodeDid": compute.node_did(),
+    });
+    let receipt = compute.sign_receipt(unsigned_receipt)?;
+
+    Ok(Json(InvokeBindingResponse {
+        output: output_value,
+        receipt,
+    }))
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BindingSummary {
+    binding_id: String,
+    space_alias: String,
+    invoke_path: String,
+    function_cid: String,
+    output_schema_hash_hex: String,
+    binding_root_cid: String,
+    manifest: Value,
+    created_at: String,
+    updated_at: String,
+}
+
+fn model_to_summary(row: compute_binding::Model) -> Result<BindingSummary, ComputeRouteError> {
+    let manifest: Value = serde_json::from_str(&row.manifest_json).map_err(|e| {
+        ComputeRouteError::json(
+            Status::InternalServerError,
+            "binding_manifest_corrupt",
+            e.to_string(),
+        )
+    })?;
+    let invoke_path = format!(
+        "/{}/compute/bindings/{}/invoke",
+        row.space_alias, row.binding_id
+    );
+    Ok(BindingSummary {
+        binding_id: row.binding_id,
+        space_alias: row.space_alias,
+        invoke_path,
+        function_cid: row.function_cid,
+        output_schema_hash_hex: row.output_schema_hash_hex,
+        binding_root_cid: row.binding_root_cid,
+        manifest,
+        created_at: row.created_at,
+        updated_at: row.updated_at,
+    })
+}
+
+#[get("/<space>/compute/bindings")]
+#[allow(clippy::too_many_arguments)]
+pub async fn list_bindings(
+    space: &str,
+    invocation: AuthHeaderGetter<InvocationInfo>,
+    tinycloud: &State<TinyCloud>,
+    policy_v3: &State<PolicyV3Runtime>,
+    replay: &State<InvocationReplayCache>,
+    config: &State<Config>,
+) -> Result<Json<Vec<BindingSummary>>, ComputeRouteError> {
+    let space_id = parse_space_id(space)?;
+    let target_resource = compute_bindings_collection_resource(&space_id)?;
+    let verified = authorize_compute_request(
+        "server.compute.list.auth",
+        invocation.0,
+        &target_resource,
+        "tinycloud.compute/list",
+        tinycloud,
+        policy_v3,
+        config,
+    )
+    .await?;
+
+    let rows = compute_binding::Entity::find()
+        .filter(compute_binding::Column::SpaceId.eq(space_id.to_string()))
+        .order_by_asc(compute_binding::Column::BindingId)
+        .all(tinycloud.connection())
+        .await
+        .map_err(db_internal_error)?;
+    verified.consume(replay, config).await?;
+    rows.into_iter()
+        .map(model_to_summary)
+        .collect::<Result<Vec<_>, _>>()
+        .map(Json)
+}
+
+#[get("/<space>/compute/bindings/<binding_id>")]
+#[allow(clippy::too_many_arguments)]
+pub async fn get_binding(
+    space: &str,
+    binding_id: &str,
+    invocation: AuthHeaderGetter<InvocationInfo>,
+    tinycloud: &State<TinyCloud>,
+    policy_v3: &State<PolicyV3Runtime>,
+    replay: &State<InvocationReplayCache>,
+    config: &State<Config>,
+) -> Result<Json<BindingSummary>, ComputeRouteError> {
+    let space_id = parse_space_id(space)?;
+    validate_binding_id_or_bad_request(binding_id)?;
+    let target_resource = compute_binding_resource(&space_id, binding_id)?;
+    let verified = authorize_compute_request(
+        "server.compute.get.auth",
+        invocation.0,
+        &target_resource,
+        "tinycloud.compute/list",
+        tinycloud,
+        policy_v3,
+        config,
+    )
+    .await?;
+
+    let row = compute_binding::Entity::find_by_id((space_id.to_string(), binding_id.to_string()))
+        .one(tinycloud.connection())
+        .await
+        .map_err(db_internal_error)?
+        .ok_or_else(|| {
+            ComputeRouteError::json(
+                Status::NotFound,
+                "binding_not_found",
+                "compute binding not found",
+            )
+        })?;
+    verified.consume(replay, config).await?;
+    model_to_summary(row).map(Json)
+}

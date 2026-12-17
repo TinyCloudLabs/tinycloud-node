@@ -1312,10 +1312,12 @@ async fn verify_owner_delegation(
     let delegation = TinyCloudDelegation::from_bytes(&bytes).map_err(|_| ())?;
     verify_delegation_signature(&delegation).await?;
     let info = DelegationInfo::try_from(delegation).map_err(|_| ())?;
-    if matches!(
-        info.delegation_mode,
-        DelegationMode::Terminal | DelegationMode::Invalid
-    ) || !did_principal_matches(&info.delegator, &policy.owner_did)
+    if crate::compute::is_compute_binding_root(&info)
+        || matches!(
+            info.delegation_mode,
+            DelegationMode::Terminal | DelegationMode::Invalid
+        )
+        || !did_principal_matches(&info.delegator, &policy.owner_did)
         || !did_principal_matches(&info.delegate, &policy.share_key_did)
         || row
             .expiry
@@ -3329,6 +3331,9 @@ pub async fn authorize_delivery_v2(
     if !runtime.live().await {
         return Err(error(Status::ServiceUnavailable, "capability_unavailable"));
     }
+    crate::compute::refuse_binding_root_proofs(&runtime.conn, &invocation.0 .0.parents)
+        .await
+        .map_err(|_| error(Status::Unauthorized, "delivery_authorization_invalid"))?;
     invocation_model::verify_and_authorize(
         &runtime.conn,
         &invocation.0 .0,

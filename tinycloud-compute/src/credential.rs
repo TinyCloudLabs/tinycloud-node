@@ -43,9 +43,7 @@ pub enum CredentialBindingError {
 pub trait CredentialBinding: Send + Sync {
     /// Whether this node can serve bindings that read a presentation.
     /// Binding admission refuses such bindings when this is `false`.
-    fn is_configured(&self) -> bool {
-        true
-    }
+    fn is_configured(&self) -> bool;
 
     /// Checks `request` and returns the claims the function may read.
     fn holder_binding(

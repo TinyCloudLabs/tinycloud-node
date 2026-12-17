@@ -12,10 +12,12 @@ use tinycloud_compute::runtime::{
     ComputeRuntime, ExecutionError, ExecutionTier, PrecompiledArtifact,
 };
 use tinycloud_compute::worker::{
-    NetworkIsolation, WorkerError, WorkerOutcome, WorkerRequest, WorkerSupervisor,
+    CompileLimits, CompileOutcome, NetworkIsolation, WorkerError, WorkerOutcome, WorkerRequest,
+    WorkerSupervisor,
 };
 use tinycloud_compute::{
-    BindingSpec, ComputeRouting, FunctionCid, NodeDid, OutputSchema, Provenance,
+    BindingSpec, ComputeRouting, FunctionCid, HostCallError, HostCallHandler, NodeDid,
+    OutputSchema, Provenance,
 };
 
 const WORKER: &str = env!("CARGO_BIN_EXE_tinycloud-compute-worker");
@@ -155,6 +157,8 @@ fn required_network_isolation_is_entered_or_refused() {
         WorkerOutcome::Completed { .. } => {
             assert!(call.response.isolation.network_namespace);
             assert!(call.response.isolation.rlimits);
+            #[cfg(target_os = "linux")]
+            assert!(call.response.isolation.filesystem_isolated);
         }
         WorkerOutcome::Setup { message } => assert!(message.contains("isolation"), "{message}"),
         other => panic!("{other:?}"),
@@ -289,4 +293,147 @@ fn supervisor_stops_a_worker_that_overruns() {
         other => panic!("{other:?}"),
     }
     assert!(t.elapsed() < Duration::from_secs(5));
+}
+
+#[test]
+fn compile_worker_precompiles_both_tiers_and_enforces_limits() {
+    let sup = supervisor(NetworkIsolation::BestEffort);
+    let wasm = wat::parse_str(GEOFENCE_STUB).unwrap();
+    for tier in [ExecutionTier::Pulley, ExecutionTier::Cranelift] {
+        let compiled = sup
+            .precompile(tier, &wasm, CompileLimits::default())
+            .unwrap();
+        assert!(
+            matches!(compiled.response.outcome, CompileOutcome::Compiled { .. }),
+            "{:?}",
+            compiled.response
+        );
+        assert!(compiled.response.isolation.rlimits);
+        #[cfg(target_os = "linux")]
+        assert!(compiled.response.isolation.filesystem_isolated);
+        let artifact = compiled.artifact.expect("compiled artifact");
+        let call = sup
+            .run(&request(&artifact, ComputeLimits::FREE), &artifact, b"{}")
+            .unwrap();
+        assert!(matches!(
+            call.response.outcome,
+            WorkerOutcome::Completed { .. }
+        ));
+        assert_eq!(call.output, b"{ \"present\" : true }");
+    }
+
+    // Invalid WASM fails cleanly inside the compile worker.
+    let bad = sup
+        .precompile(
+            ExecutionTier::Cranelift,
+            b"not-wasm",
+            CompileLimits::default(),
+        )
+        .unwrap();
+    assert!(matches!(
+        bad.response.outcome,
+        CompileOutcome::Failed {
+            error: ExecutionError::Compile { .. }
+        }
+    ));
+
+    // Unsupported import is rejected by the compile worker.
+    let bad_import = wat::parse_str(
+        r#"(module (import "wasi_snapshot_preview1" "path_open" (func (param i32 i32 i32 i32 i32 i64 i64 i32 i32) (result i32))) (memory (export "memory") 1) (func (export "_start")))"#,
+    )
+    .unwrap();
+    let bad_shape = sup
+        .precompile(ExecutionTier::Pulley, &bad_import, CompileLimits::default())
+        .unwrap();
+    assert!(matches!(
+        bad_shape.response.outcome,
+        CompileOutcome::Failed {
+            error: ExecutionError::ModuleShape { .. }
+        }
+    ));
+
+    // Oversized WASM is refused before spawning.
+    let small = CompileLimits {
+        max_wasm_bytes: 8,
+        ..CompileLimits::default()
+    };
+    assert!(matches!(
+        sup.precompile(ExecutionTier::Pulley, &wasm, small),
+        Err(WorkerError::Protocol(_))
+    ));
+
+    // Timeout watchdog stops an overrunning compile worker.
+    let sleeper =
+        WorkerSupervisor::new("sh", ["-c", "exec sleep 30"]).with_grace(Duration::from_millis(100));
+    let short = CompileLimits {
+        max_duration_ms: 100,
+        ..CompileLimits::default()
+    };
+    let t = Instant::now();
+    assert!(matches!(
+        sleeper.precompile(ExecutionTier::Pulley, &wasm, short),
+        Err(WorkerError::Timeout(_))
+    ));
+    assert!(t.elapsed() < Duration::from_secs(5));
+}
+
+#[test]
+fn worker_runs_host_calls_through_supervisor() {
+    struct MockProxy {
+        calls: usize,
+    }
+    impl HostCallHandler for MockProxy {
+        fn call(&mut self, request: &[u8]) -> Result<Vec<u8>, HostCallError> {
+            self.calls += 1;
+            if request == br#"{"op":"allow"}"# {
+                Ok(br#"{"present":true}"#.to_vec())
+            } else {
+                Err(HostCallError::CapabilityDenied)
+            }
+        }
+    }
+
+    let wat = r#"
+    (module
+      (import "tinycloud_compute_v1" "host_call" (func $hc (param i32 i32 i32) (result i32)))
+      (import "tinycloud_compute_v1" "host_read_response" (func $hr (param i32 i32) (result i32)))
+      (import "wasi_snapshot_preview1" "fd_write" (func $write (param i32 i32 i32 i32) (result i32)))
+      (memory (export "memory") 1)
+      (data (i32.const 64) "{\"op\":\"allow\"}")
+      (data (i32.const 96) "{\"op\":\"deny\"}")
+      (func (export "_start")
+        ;; denied call returns 3 (CapabilityDenied)
+        (if (i32.ne (call $hc (i32.const 96) (i32.const 13) (i32.const 128)) (i32.const 3))
+          (then (unreachable)))
+        ;; allowed call returns 0
+        (if (i32.ne (call $hc (i32.const 64) (i32.const 14) (i32.const 128)) (i32.const 0))
+          (then (unreachable)))
+        (if (i32.ne (call $hr (i32.const 256) (i32.load (i32.const 128))) (i32.const 0))
+          (then (unreachable)))
+        (i32.store (i32.const 0) (i32.const 256))
+        (i32.store (i32.const 4) (i32.load (i32.const 128)))
+        (drop (call $write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 16)))
+      ))
+    "#;
+    let sup = supervisor(NetworkIsolation::BestEffort);
+    let wasm = wat::parse_str(wat).unwrap();
+    let compiled = sup
+        .precompile(ExecutionTier::Cranelift, &wasm, CompileLimits::default())
+        .unwrap();
+    let artifact = compiled.artifact.unwrap();
+    let mut proxy = MockProxy { calls: 0 };
+    let call = sup
+        .run_with_host(
+            &request(&artifact, ComputeLimits::FREE),
+            &artifact,
+            b"",
+            &mut proxy,
+        )
+        .unwrap();
+    assert!(matches!(
+        call.response.outcome,
+        WorkerOutcome::Completed { .. }
+    ));
+    assert_eq!(proxy.calls, 2);
+    assert_eq!(call.output, br#"{"present":true}"#);
 }

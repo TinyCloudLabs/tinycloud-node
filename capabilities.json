@@ -249,6 +249,30 @@
       "notes": "Invoked by the SDK (SpaceService.ts getSpaceInfo; TinyCloud.ts probe-before-create). Authorized via the delegation chain; no dedicated node side-effect handler. A nonexistent space yields TxError::SpaceNotFound -> 404, which is exactly the SDK's existence probe."
     },
     {
+      "urn": "tinycloud.compute/deploy",
+      "service": "tinycloud.compute",
+      "status": "active",
+      "notes": "PUT /<space>/compute/artifacts/<cid> stores and precompiles a content-addressed WebAssembly module in routes/compute.rs. Granted explicitly."
+    },
+    {
+      "urn": "tinycloud.compute/bind",
+      "service": "tinycloud.compute",
+      "status": "active",
+      "notes": "PUT /<space>/compute/bindings/<binding-id> admits and binds a function manifest and Half A binding root in routes/compute.rs. Granted explicitly."
+    },
+    {
+      "urn": "tinycloud.compute/execute",
+      "service": "tinycloud.compute",
+      "status": "active",
+      "notes": "POST /<space>/compute/bindings/<binding-id>/invoke executes an admitted compute binding in routes/compute.rs and is admitted in policy_v3.rs capabilityCeiling. Granted explicitly."
+    },
+    {
+      "urn": "tinycloud.compute/list",
+      "service": "tinycloud.compute",
+      "status": "active",
+      "notes": "GET /<space>/compute/bindings and GET /<space>/compute/bindings/<binding-id> inspect compute bindings in routes/compute.rs. Granted explicitly."
+    },
+    {
       "urn": "tinycloud.vfs/get",
       "service": "tinycloud.vfs",
       "status": "reserved"
