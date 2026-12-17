@@ -1214,6 +1214,16 @@ async fn app_with_control_inner(
         );
     }
 
+    // Acquire the shared key-custody lock before resolving provider keys and
+    // hold it for the lifetime of Rocket so key migration never overlaps an
+    // active `serve` instance.
+    let key_custody_lock = match &tinycloud_config.keys.source {
+        Keys::Auto | Keys::Provider => Some(key_provider::acquire_key_serve_lock(
+            &tinycloud_config.storage.datadir,
+        )?),
+        _ => None,
+    };
+
     // TC-3554: a `DstackKmsEpoch` root opens from the database's `root_wrap`
     // blob, so that source connects the database itself; nothing else
     // touches it before the identity checks below pass.
@@ -1820,6 +1830,7 @@ async fn app_with_control_inner(
         staging_store,
         lifecycle,
         threshold_share_guard,
+        key_custody_lock,
     }))
 }
 
@@ -1864,6 +1875,7 @@ struct RocketBuildInputs<'a> {
         Arc<space_purge_executor::PurgeStores>,
     )>,
     threshold_share_guard: Option<threshold_share::ThresholdShareGuard>,
+    key_custody_lock: Option<key_provider::KeyCustodyLock>,
 }
 
 fn build_rocket(inputs: RocketBuildInputs<'_>) -> Rocket<Build> {
@@ -1905,6 +1917,7 @@ fn build_rocket(inputs: RocketBuildInputs<'_>) -> Rocket<Build> {
         staging_store,
         lifecycle,
         threshold_share_guard,
+        key_custody_lock,
     } = inputs;
 
     let sql_service_for_leases = sql_service.clone();
@@ -2395,6 +2408,10 @@ fn build_rocket(inputs: RocketBuildInputs<'_>) -> Rocket<Build> {
     // guard.
     let rocket = match threshold_share_guard {
         Some(guard) => rocket.manage(guard),
+        None => rocket,
+    };
+    let rocket = match key_custody_lock {
+        Some(lock) => rocket.manage(lock),
         None => rocket,
     };
 
