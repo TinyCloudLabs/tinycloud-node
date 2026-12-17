@@ -60,6 +60,9 @@ fn is_finder_launch(
     has_config_env: bool,
     is_macos: bool,
 ) -> bool {
+    if !is_macos {
+        return false;
+    }
     if let [only] = args {
         if only
             .to_str()
@@ -69,7 +72,7 @@ fn is_finder_launch(
             return true;
         }
     }
-    if is_macos && args.is_empty() && !stdin_is_terminal && ppid == 1 && !has_config_env {
+    if args.is_empty() && !stdin_is_terminal && ppid == 1 && !has_config_env {
         if let Some(exe) = exe {
             return tinycloud::node_control::service::enclosing_app_bundle(exe).is_some();
         }
@@ -484,6 +487,14 @@ mod tests {
         ));
         assert!(!is_finder_launch(
             &[],
+            Some(app_exe),
+            false,
+            1,
+            false,
+            false
+        ));
+        assert!(!is_finder_launch(
+            &[std::ffi::OsString::from("-psn_0_123456")],
             Some(app_exe),
             false,
             1,

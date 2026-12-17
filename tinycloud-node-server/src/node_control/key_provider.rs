@@ -72,8 +72,6 @@ extern "C" {
         error: *mut CFErrorRef,
     ) -> CFTypeRef;
 }
-#[cfg(target_os = "macos")]
-use sha2::{Digest, Sha256};
 #[cfg(feature = "dstack")]
 use std::future::Future;
 
@@ -83,12 +81,12 @@ use crate::{
 };
 
 const STATIC_ENV_KEY: &str = "TINYCLOUD_KEYS_SECRET";
-#[cfg(target_os = "macos")]
 const ERR_SEC_MISSING_ENTITLEMENT: i32 = -34018;
-#[cfg(target_os = "macos")]
 const ERR_SEC_NOT_AVAILABLE: i32 = -25291;
-#[cfg(target_os = "macos")]
 const ERR_SEC_NO_DEFAULT_KEYCHAIN: i32 = -25307;
+const ERR_SEC_INTERACTION_NOT_ALLOWED: i32 = -25308;
+const ERR_SEC_USER_CANCELED: i32 = -128;
+const ERR_SEC_AUTH_FAILED: i32 = -25293;
 /// The bundle `node key backup` writes and `node key restore` reads: the
 /// identity and, when the provider holds one, the at-rest root, sealed
 /// together under one passphrase. The AAD also binds the bundle's node DID.
@@ -120,9 +118,40 @@ pub const MSG_KEYCHAIN_KEY_MISSING: &str =
 pub const MSG_MIGRATION_SUCCESS: &str =
     "Moved your node keys into macOS Keychain (syncs across your Macs when iCloud Keychain is on). Your node ID didn't change.";
 
+/// Plain-English message printed when keys are already in macOS Keychain.
+pub const MSG_MIGRATION_ALREADY_MIGRATED: &str =
+    "Your node keys are already in macOS Keychain (syncs across your Macs when iCloud Keychain is on). Your node ID didn't change.";
+
 /// Calm non-blocking tip printed after Keychain migration.
 pub const MSG_MIGRATION_BACKUP_TIP: &str =
     "Your node keys are now in iCloud Keychain. To save an offline copy too, run: tinycloud node key backup";
+
+/// Plain-English message when `adopt-icloud` sees an incomplete iCloud sync.
+pub const MSG_ICLOUD_SYNCING_TRY_AGAIN: &str =
+    "Your node keys are still syncing through iCloud Keychain. Wait a minute and try again.";
+
+/// Plain-English next step printed after `adopt-icloud`.
+pub const MSG_ADOPT_NEXT_STEP: &str =
+    "Stop TinyCloud Node on your old Mac first, then run: tinycloud-node node service restart";
+
+/// Plain-English message when macOS Keychain is locked.
+pub const MSG_KEYCHAIN_LOCKED: &str =
+    "macOS Keychain is locked right now. Unlock your Mac and try again.";
+
+/// Plain-English message when macOS Keychain is unavailable in the session.
+pub const MSG_KEYCHAIN_UNAVAILABLE: &str =
+    "macOS Keychain isn't available in this session right now.";
+
+/// Plain-English message when Keychain access was canceled or denied.
+pub const MSG_KEYCHAIN_ACCESS_DENIED: &str = "macOS Keychain access was canceled or denied.";
+
+/// Plain-English message for other macOS Keychain operation errors.
+pub const MSG_KEYCHAIN_OPERATION_FAILED: &str =
+    "macOS Keychain couldn't complete the request right now. Unlock your Mac and try again.";
+
+/// Plain-English message when `custody.json` cannot be read or parsed.
+pub const MSG_CUSTODY_MARKER_UNREADABLE: &str =
+    "Your node's key custody file couldn't be read. Restore from backup with: tinycloud node key restore <backup-file>.";
 
 /// Which secret a [`KeyProvider`] holds. Both slots share one custody domain
 /// per data root (one keychain account, or one `<data_root>/keys/`
@@ -306,6 +335,82 @@ pub enum KeyCustodyStatus {
     Unentitled,
     KeyMissing,
     DidMismatch,
+    Error,
+}
+
+/// Classification of plain-English macOS Keychain errors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeychainErrorKind {
+    Locked,
+    Unavailable,
+    AccessDenied,
+    Unentitled,
+    Other,
+}
+
+/// Plain-English macOS Keychain error returned to callers (with raw OSStatus
+/// logged separately at debug level only).
+#[derive(Debug, thiserror::Error)]
+#[error("{message}")]
+pub struct PlainKeychainError {
+    pub kind: KeychainErrorKind,
+    pub message: &'static str,
+}
+
+/// Custody identity or slot conflict during Keychain migration.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub struct KeyCustodyConflictError(pub String);
+
+/// Returns true when an error came from a Keychain custody conflict rather than
+/// a transient Keychain or lock error.
+pub fn is_custody_conflict_error(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<KeyCustodyConflictError>().is_some()
+}
+
+/// Maps any custody inspection failure to a plain-English user message with no
+/// raw OSStatus codes or file paths.
+pub fn plain_custody_error_message(err: &anyhow::Error) -> String {
+    if let Some(plain) = err.downcast_ref::<PlainKeychainError>() {
+        return plain.message.to_string();
+    }
+    MSG_CUSTODY_MARKER_UNREADABLE.to_string()
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn map_macos_keychain_status(status: i32) -> PlainKeychainError {
+    match status {
+        ERR_SEC_MISSING_ENTITLEMENT => PlainKeychainError {
+            kind: KeychainErrorKind::Unentitled,
+            message: MSG_KEYCHAIN_UNENTITLED,
+        },
+        ERR_SEC_INTERACTION_NOT_ALLOWED => PlainKeychainError {
+            kind: KeychainErrorKind::Locked,
+            message: MSG_KEYCHAIN_LOCKED,
+        },
+        ERR_SEC_NOT_AVAILABLE | ERR_SEC_NO_DEFAULT_KEYCHAIN => PlainKeychainError {
+            kind: KeychainErrorKind::Unavailable,
+            message: MSG_KEYCHAIN_UNAVAILABLE,
+        },
+        ERR_SEC_USER_CANCELED | ERR_SEC_AUTH_FAILED => PlainKeychainError {
+            kind: KeychainErrorKind::AccessDenied,
+            message: MSG_KEYCHAIN_ACCESS_DENIED,
+        },
+        _ => PlainKeychainError {
+            kind: KeychainErrorKind::Other,
+            message: MSG_KEYCHAIN_OPERATION_FAILED,
+        },
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn macos_keychain_status_error(operation: &'static str, status: i32) -> anyhow::Error {
+    tracing::debug!(
+        operation,
+        os_status = status,
+        "macOS Keychain operation returned an OSStatus error"
+    );
+    anyhow::Error::new(map_macos_keychain_status(status))
 }
 
 /// Result of inspecting a data root's local custody marker against Keychain.
@@ -387,7 +492,11 @@ pub struct KeyCustodyLock;
 
 #[cfg(unix)]
 impl KeyCustodyLock {
-    fn acquire(data_root: &Path, exclusive_nonblocking: bool) -> Result<Self> {
+    fn acquire_with_wait(
+        data_root: &Path,
+        exclusive_nonblocking: bool,
+        wait: Option<(std::time::Duration, std::time::Duration)>,
+    ) -> Result<Self> {
         use std::os::unix::{fs::OpenOptionsExt, io::AsRawFd};
 
         let keys_dir = data_root.join("keys");
@@ -406,6 +515,7 @@ impl KeyCustodyLock {
         } else {
             libc::LOCK_SH
         };
+        let deadline = wait.map(|(timeout, _)| std::time::Instant::now() + timeout);
         loop {
             // SAFETY: `file` remains open for the lifetime of `KeyCustodyLock`.
             let rc = unsafe { libc::flock(file.as_raw_fd(), op) };
@@ -417,6 +527,16 @@ impl KeyCustodyLock {
                 continue;
             }
             if exclusive_nonblocking && err.kind() == std::io::ErrorKind::WouldBlock {
+                if let (Some((_, interval)), Some(deadline)) = (wait, deadline) {
+                    let now = std::time::Instant::now();
+                    if now < deadline {
+                        let step = interval.min(deadline.saturating_duration_since(now));
+                        if !step.is_zero() {
+                            std::thread::sleep(step);
+                        }
+                        continue;
+                    }
+                }
                 bail!("TinyCloud Node is currently running or migrating keys in this data directory. Stop the node first, then try again.");
             }
             return Err(err).with_context(|| format!("failed to lock {}", lock_path.display()));
@@ -426,7 +546,11 @@ impl KeyCustodyLock {
 
 #[cfg(not(unix))]
 impl KeyCustodyLock {
-    fn acquire(_data_root: &Path, _exclusive_nonblocking: bool) -> Result<Self> {
+    fn acquire_with_wait(
+        _data_root: &Path,
+        _exclusive_nonblocking: bool,
+        _wait: Option<(std::time::Duration, std::time::Duration)>,
+    ) -> Result<Self> {
         Ok(Self)
     }
 }
@@ -434,13 +558,13 @@ impl KeyCustodyLock {
 /// Acquires a shared lock held for the lifetime of `serve` so key migration
 /// never overlaps an active server process.
 pub fn acquire_key_serve_lock(data_root: &Path) -> Result<KeyCustodyLock> {
-    KeyCustodyLock::acquire(data_root, false)
+    KeyCustodyLock::acquire_with_wait(data_root, false, None)
 }
 
 /// Acquires an exclusive non-blocking lock for key migration, restore, or
 /// iCloud slot adoption.
 pub fn acquire_key_migration_lock(data_root: &Path) -> Result<KeyCustodyLock> {
-    KeyCustodyLock::acquire(data_root, true)
+    KeyCustodyLock::acquire_with_wait(data_root, true, None)
 }
 
 pub fn custody_marker_path(data_root: &Path) -> PathBuf {
@@ -473,16 +597,21 @@ pub fn parse_keychain_slot_account(account: &str) -> Option<&str> {
     }
 }
 
+/// Validates that an Apple Team ID consists of 10 ASCII uppercase alphanumeric characters.
+pub fn is_valid_apple_team_id(team_id: &str) -> bool {
+    team_id.len() == 10
+        && team_id
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+}
+
 /// Validates that a keychain access group string matches `<10-char-TeamID>.xyz.tinycloud.node`.
 pub fn is_valid_team_access_group(group: &str) -> bool {
     let suffix = format!(".{SERVICE_LABEL}");
     let Some(team_id) = group.strip_suffix(&suffix) else {
         return false;
     };
-    team_id.len() == 10
-        && team_id
-            .bytes()
-            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+    is_valid_apple_team_id(team_id)
 }
 
 pub fn read_custody_marker(data_root: &Path) -> Result<Option<KeyCustodyMarker>> {
@@ -553,11 +682,11 @@ fn store_secret_add_only_verified(
             KeychainLookup::Found(existing) => {
                 let existing = Zeroizing::new(existing);
                 if existing.as_slice().ct_eq(secret).unwrap_u8() != 1 {
-                    bail!(
+                    return Err(anyhow::Error::new(KeyCustodyConflictError(format!(
                         "macOS Keychain already holds a different {} in slot {}; refusing to overwrite an existing synced key",
                         slot.noun(),
                         account
-                    );
+                    ))));
                 }
             }
             KeychainLookup::Missing => {
@@ -607,7 +736,7 @@ impl KeychainStore for PlatformKeychainStore {
         let Some(access_group) = pinned_keychain_access_group() else {
             return Ok(KeychainLookup::EntitlementMissing);
         };
-        let query = macos_lookup_query(slot.keychain_service(), account, Some(access_group));
+        let query = macos_lookup_query(slot.keychain_service(), account, access_group);
         let mut result: CFTypeRef = std::ptr::null_mut();
         let status = unsafe { SecItemCopyMatching(query.as_concrete_TypeRef(), &mut result) };
         match status {
@@ -618,7 +747,7 @@ impl KeychainStore for PlatformKeychainStore {
             }
             s if s == errSecItemNotFound => Ok(KeychainLookup::Missing),
             s if s == ERR_SEC_MISSING_ENTITLEMENT => Ok(KeychainLookup::EntitlementMissing),
-            s => Err(anyhow!("macOS Keychain lookup failed (status {s})")),
+            s => Err(macos_keychain_status_error("lookup", s)),
         }
     }
 
@@ -631,14 +760,14 @@ impl KeychainStore for PlatformKeychainStore {
             account,
             slot.keychain_label(),
             secret,
-            Some(access_group),
+            access_group,
         );
         let status = unsafe { SecItemAdd(add_query.as_concrete_TypeRef(), std::ptr::null_mut()) };
         match status {
             0 => Ok(KeychainAddResult::Added),
             s if s == errSecDuplicateItem => Ok(KeychainAddResult::Duplicate),
             s if s == ERR_SEC_MISSING_ENTITLEMENT => Ok(KeychainAddResult::EntitlementMissing),
-            s => Err(anyhow!("macOS Keychain write failed (status {s})")),
+            s => Err(macos_keychain_status_error("write", s)),
         }
     }
 
@@ -653,7 +782,7 @@ impl KeychainStore for PlatformKeychainStore {
             0 => macos_copy_account_list(result),
             s if s == errSecItemNotFound => Ok(Vec::new()),
             s if s == ERR_SEC_MISSING_ENTITLEMENT => bail!("{MSG_KEYCHAIN_UNENTITLED}"),
-            s => Err(anyhow!("macOS Keychain list failed (status {s})")),
+            s => Err(macos_keychain_status_error("list", s)),
         }
     }
 }
@@ -690,20 +819,6 @@ impl KeychainStore for PlatformKeychainStore {
 /// group entitlement (`<TEAMID>.xyz.tinycloud.node`). Always `false` off macOS.
 pub fn is_macos_keychain_entitled() -> bool {
     PlatformKeychainStore.check_entitlement().unwrap_or(false)
-}
-
-/// Returns the running binary's Team ID from its pinned keychain access group
-/// entitlement (`<TEAMID>.xyz.tinycloud.node`), if present on macOS.
-pub fn current_binary_team_id() -> Option<&'static str> {
-    #[cfg(target_os = "macos")]
-    {
-        pinned_keychain_access_group()
-            .and_then(|group| group.strip_suffix(&format!(".{SERVICE_LABEL}")))
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        None
-    }
 }
 
 /// The at-rest root held by the key provider ([`KeySlot::AtRestRoot`]).
@@ -818,25 +933,23 @@ fn inspect_key_custody_with_store(
                     expected_node_did: Some(marker.node_did),
                 }));
             }
-            if marker.at_rest_root_stored {
-                match store.lookup(KeySlot::AtRestRoot, &account)? {
-                    KeychainLookup::Found(_) => {}
-                    KeychainLookup::Missing => {
-                        return Ok(Some(KeyCustodyCheck {
-                            status: KeyCustodyStatus::KeyMissing,
-                            message: Some(MSG_KEYCHAIN_KEY_MISSING.to_string()),
-                            node_id: Some(marker.node_id),
-                            expected_node_did: Some(marker.node_did),
-                        }));
-                    }
-                    KeychainLookup::EntitlementMissing => {
-                        return Ok(Some(KeyCustodyCheck {
-                            status: KeyCustodyStatus::Unentitled,
-                            message: Some(MSG_KEYCHAIN_UNENTITLED.to_string()),
-                            node_id: Some(marker.node_id),
-                            expected_node_did: Some(marker.node_did),
-                        }));
-                    }
+            match store.lookup(KeySlot::AtRestRoot, &account)? {
+                KeychainLookup::Found(_) => {}
+                KeychainLookup::Missing => {
+                    return Ok(Some(KeyCustodyCheck {
+                        status: KeyCustodyStatus::KeyMissing,
+                        message: Some(MSG_KEYCHAIN_KEY_MISSING.to_string()),
+                        node_id: Some(marker.node_id),
+                        expected_node_did: Some(marker.node_did),
+                    }));
+                }
+                KeychainLookup::EntitlementMissing => {
+                    return Ok(Some(KeyCustodyCheck {
+                        status: KeyCustodyStatus::Unentitled,
+                        message: Some(MSG_KEYCHAIN_UNENTITLED.to_string()),
+                        node_id: Some(marker.node_id),
+                        expected_node_did: Some(marker.node_did),
+                    }));
                 }
             }
             Ok(Some(KeyCustodyCheck {
@@ -856,13 +969,39 @@ pub fn migrate_to_macos_keychain(
     keys: Option<&KeysConfig>,
     data_root: &Path,
 ) -> Result<MigrateKeychainResult> {
-    migrate_to_macos_keychain_with_store(keys, data_root, &PlatformKeychainStore)
+    migrate_to_macos_keychain_with_store_and_wait(keys, data_root, &PlatformKeychainStore, None)
 }
 
+/// Atomically migrates local encrypted node keys (`<data_root>/keys/`) into a
+/// per-node iCloud Keychain recovery slot, waiting up to `lock_wait` for any
+/// shutting-down server process to release `.migrate.lock`.
+pub fn migrate_to_macos_keychain_with_wait(
+    keys: Option<&KeysConfig>,
+    data_root: &Path,
+    lock_wait: std::time::Duration,
+) -> Result<MigrateKeychainResult> {
+    migrate_to_macos_keychain_with_store_and_wait(
+        keys,
+        data_root,
+        &PlatformKeychainStore,
+        Some((lock_wait, std::time::Duration::from_millis(100))),
+    )
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 fn migrate_to_macos_keychain_with_store(
     keys: Option<&KeysConfig>,
     data_root: &Path,
     store: &dyn KeychainStore,
+) -> Result<MigrateKeychainResult> {
+    migrate_to_macos_keychain_with_store_and_wait(keys, data_root, store, None)
+}
+
+fn migrate_to_macos_keychain_with_store_and_wait(
+    keys: Option<&KeysConfig>,
+    data_root: &Path,
+    store: &dyn KeychainStore,
+    lock_wait: Option<(std::time::Duration, std::time::Duration)>,
 ) -> Result<MigrateKeychainResult> {
     if env::var_os(STATIC_ENV_KEY).is_some() {
         bail!("{STATIC_ENV_KEY} is set, so the node identity comes from the environment; unset it before migrating keys to macOS Keychain")
@@ -874,7 +1013,7 @@ fn migrate_to_macos_keychain_with_store(
         ),
     }
 
-    let _lock = acquire_key_migration_lock(data_root)?;
+    let _lock = KeyCustodyLock::acquire_with_wait(data_root, true, lock_wait)?;
 
     if !store.check_entitlement()? {
         bail!("{MSG_KEYCHAIN_UNENTITLED}");
@@ -885,7 +1024,7 @@ fn migrate_to_macos_keychain_with_store(
     let existing_marker = read_custody_marker(data_root)?;
 
     if !id_file.has_secret() && !at_rest_file.has_secret() {
-        if let Some(marker) = existing_marker {
+        if let Some(mut marker) = existing_marker {
             let account = keychain_slot_account(&marker.node_id);
             match store.lookup(KeySlot::Identity, &account)? {
                 KeychainLookup::Found(bytes) => {
@@ -897,20 +1036,22 @@ fn migrate_to_macos_keychain_with_store(
                     })?;
                     let actual_did = secret.node_did();
                     if actual_did != marker.node_did {
-                        bail!(
+                        return Err(anyhow::Error::new(KeyCustodyConflictError(format!(
                             "macOS Keychain holds a different node identity ({actual_did}) than expected ({})",
                             marker.node_did
-                        );
+                        ))));
                     }
                     if let Some(keys) = keys {
                         keys.check_node_did(&actual_did)?;
                     }
-                    let has_at_rest = matches!(
-                        store.lookup(KeySlot::AtRestRoot, &account)?,
-                        KeychainLookup::Found(_)
-                    );
-                    if marker.at_rest_root_stored && !has_at_rest {
-                        bail!("{MSG_KEYCHAIN_KEY_MISSING}");
+                    match store.lookup(KeySlot::AtRestRoot, &account)? {
+                        KeychainLookup::Found(_) => {}
+                        KeychainLookup::Missing => bail!("{MSG_KEYCHAIN_KEY_MISSING}"),
+                        KeychainLookup::EntitlementMissing => bail!("{MSG_KEYCHAIN_UNENTITLED}"),
+                    }
+                    if !marker.at_rest_root_stored {
+                        marker.at_rest_root_stored = true;
+                        write_custody_marker(data_root, &marker)?;
                     }
                     return Ok(MigrateKeychainResult {
                         contract_version: crate::node_control::paths::CONTROL_CONTRACT_VERSION
@@ -920,8 +1061,8 @@ fn migrate_to_macos_keychain_with_store(
                         key_backend: KeyBackend::MacosKeychain,
                         node_id: marker.node_id,
                         node_did: marker.node_did,
-                        at_rest_root: has_at_rest,
-                        message: MSG_MIGRATION_SUCCESS.to_string(),
+                        at_rest_root: true,
+                        message: MSG_MIGRATION_ALREADY_MIGRATED.to_string(),
                         backup_tip: MSG_MIGRATION_BACKUP_TIP.to_string(),
                     });
                 }
@@ -952,15 +1093,17 @@ fn migrate_to_macos_keychain_with_store(
     }
     let at_rest_bytes = at_rest_file.load_secret()?.map(Zeroizing::new);
 
-    let node_id = match existing_marker {
-        Some(marker) if marker.node_did == expected_did => marker.node_id,
+    let (node_id, marker_had_at_rest) = match existing_marker {
+        Some(marker) if marker.node_did == expected_did => {
+            (marker.node_id, marker.at_rest_root_stored)
+        }
         Some(marker) => {
-            bail!(
+            return Err(anyhow::Error::new(KeyCustodyConflictError(format!(
                 "this data directory is already pinned to a different Keychain identity ({}); refusing to replace it with local identity ({expected_did})",
                 marker.node_did
-            );
+            ))));
         }
-        None => generate_node_id(),
+        None => (generate_node_id(), false),
     };
     let account = keychain_slot_account(&node_id);
 
@@ -973,9 +1116,31 @@ fn migrate_to_macos_keychain_with_store(
     )?;
     if let Some(ref root) = at_rest_bytes {
         store_secret_add_only_verified(store, KeySlot::AtRestRoot, &account, root.as_slice())?;
+    } else {
+        // Resumed migration after partial file removal keeps the existing Keychain
+        // at-rest root; an Option A node that never had one gets a new at-rest
+        // root stored add-only so every Keychain slot holds both keys.
+        match store.lookup(KeySlot::AtRestRoot, &account)? {
+            KeychainLookup::Found(existing_root) => {
+                KeySlot::AtRestRoot.check_len(&existing_root)?;
+            }
+            KeychainLookup::Missing => {
+                if marker_had_at_rest {
+                    bail!("{MSG_KEYCHAIN_KEY_MISSING}");
+                }
+                let root = generate_at_rest_root();
+                store_secret_add_only_verified(
+                    store,
+                    KeySlot::AtRestRoot,
+                    &account,
+                    root.as_slice(),
+                )?;
+            }
+            KeychainLookup::EntitlementMissing => bail!("{MSG_KEYCHAIN_UNENTITLED}"),
+        }
     }
 
-    // Re-verify DID from Keychain read-back before writing custody marker.
+    // Re-verify DID and at-rest root presence from Keychain read-back before writing custody marker.
     match store.lookup(KeySlot::Identity, &account)? {
         KeychainLookup::Found(readback) => {
             let readback_secret = StaticSecret::new(readback).map_err(|b| {
@@ -985,12 +1150,24 @@ fn migrate_to_macos_keychain_with_store(
                 )
             })?;
             if readback_secret.node_did() != expected_did {
-                bail!("macOS Keychain read-back node DID mismatch; local key files were kept untouched");
+                return Err(anyhow::Error::new(KeyCustodyConflictError(
+                    "macOS Keychain read-back node DID mismatch; local key files were kept untouched"
+                        .to_string(),
+                )));
             }
         }
         KeychainLookup::Missing => {
             bail!(
                 "macOS Keychain read-back verification failed; local key files were kept untouched"
+            );
+        }
+        KeychainLookup::EntitlementMissing => bail!("{MSG_KEYCHAIN_UNENTITLED}"),
+    }
+    match store.lookup(KeySlot::AtRestRoot, &account)? {
+        KeychainLookup::Found(_) => {}
+        KeychainLookup::Missing => {
+            bail!(
+                "macOS Keychain read-back verification failed for at-rest root; local key files were kept untouched"
             );
         }
         KeychainLookup::EntitlementMissing => bail!("{MSG_KEYCHAIN_UNENTITLED}"),
@@ -1003,7 +1180,7 @@ fn migrate_to_macos_keychain_with_store(
         backend: KeyBackend::MacosKeychain,
         node_id: node_id.clone(),
         node_did: expected_did.clone(),
-        at_rest_root_stored: at_rest_bytes.is_some(),
+        at_rest_root_stored: true,
     };
     write_custody_marker(data_root, &marker)?;
 
@@ -1025,7 +1202,7 @@ fn migrate_to_macos_keychain_with_store(
         key_backend: KeyBackend::MacosKeychain,
         node_id,
         node_did: expected_did,
-        at_rest_root: at_rest_bytes.is_some(),
+        at_rest_root: true,
         message: MSG_MIGRATION_SUCCESS.to_string(),
         backup_tip: MSG_MIGRATION_BACKUP_TIP.to_string(),
     })
@@ -1136,8 +1313,16 @@ fn adopt_icloud_slot_with_store(
         keys.check_node_did(&chosen.node_did)?;
     }
 
-    if let Some(existing) = read_custody_marker(data_root)? {
+    if !chosen.at_rest_root {
+        bail!("{MSG_ICLOUD_SYNCING_TRY_AGAIN}");
+    }
+
+    if let Some(mut existing) = read_custody_marker(data_root)? {
         if existing.node_id == chosen.node_id && existing.node_did == chosen.node_did {
+            if !existing.at_rest_root_stored {
+                existing.at_rest_root_stored = true;
+                write_custody_marker(data_root, &existing)?;
+            }
             return Ok(AdoptIcloudResult {
                 contract_version: crate::node_control::paths::CONTROL_CONTRACT_VERSION.to_string(),
                 adopted: false,
@@ -1145,8 +1330,8 @@ fn adopt_icloud_slot_with_store(
                 key_backend: KeyBackend::MacosKeychain,
                 node_id: existing.node_id,
                 node_did: existing.node_did,
-                at_rest_root: chosen.at_rest_root,
-                next_step: "tinycloud-node node service restart".to_string(),
+                at_rest_root: true,
+                next_step: MSG_ADOPT_NEXT_STEP.to_string(),
             });
         }
         bail!(
@@ -1155,7 +1340,9 @@ fn adopt_icloud_slot_with_store(
         );
     }
 
-    if EncryptedFileProvider::new(data_root, KeySlot::Identity).has_secret() {
+    if EncryptedFileProvider::new(data_root, KeySlot::Identity).has_secret()
+        || EncryptedFileProvider::new(data_root, KeySlot::AtRestRoot).has_secret()
+    {
         bail!("this Mac already has local encrypted node keys; refusing to replace them");
     }
 
@@ -1164,7 +1351,7 @@ fn adopt_icloud_slot_with_store(
         backend: KeyBackend::MacosKeychain,
         node_id: chosen.node_id.clone(),
         node_did: chosen.node_did.clone(),
-        at_rest_root_stored: chosen.at_rest_root,
+        at_rest_root_stored: true,
     };
     write_custody_marker(data_root, &marker)?;
 
@@ -1175,8 +1362,8 @@ fn adopt_icloud_slot_with_store(
         key_backend: KeyBackend::MacosKeychain,
         node_id: chosen.node_id.clone(),
         node_did: chosen.node_did.clone(),
-        at_rest_root: chosen.at_rest_root,
-        next_step: "tinycloud-node node service restart".to_string(),
+        at_rest_root: true,
+        next_step: MSG_ADOPT_NEXT_STEP.to_string(),
     })
 }
 
@@ -1347,7 +1534,7 @@ fn resolve_at_rest_root_state_with_store(
         None
     };
 
-    if let Some(mut marker) = read_custody_marker(data_root)? {
+    if let Some(marker) = read_custody_marker(data_root)? {
         let account = keychain_slot_account(&marker.node_id);
         let location = format!(
             "macOS keychain item {} / {}",
@@ -1379,7 +1566,7 @@ fn resolve_at_rest_root_state_with_store(
                 bail!("{MSG_KEYCHAIN_UNENTITLED}");
             }
             KeychainLookup::Missing => {
-                if purpose != IdentityPurpose::Serve {
+                if purpose == IdentityPurpose::Probe {
                     return Ok(AtRestRootState {
                         backend: KeyBackend::MacosKeychain,
                         location,
@@ -1387,27 +1574,7 @@ fn resolve_at_rest_root_state_with_store(
                         created: false,
                     });
                 }
-                if marker.at_rest_root_stored {
-                    bail!("{MSG_KEYCHAIN_KEY_MISSING}");
-                }
-                let mut root = Zeroizing::new([0u8; AT_REST_ROOT_LEN]);
-                OsRng.fill_bytes(root.as_mut_slice());
-                store_secret_add_only_verified(
-                    store,
-                    KeySlot::AtRestRoot,
-                    &account,
-                    root.as_slice(),
-                )
-                .context("failed to store the at-rest root")?;
-                marker.at_rest_root_stored = true;
-                write_custody_marker(data_root, &marker)?;
-                tracing::info!("created the at-rest root at {location}");
-                return Ok(AtRestRootState {
-                    backend: KeyBackend::MacosKeychain,
-                    location,
-                    root: Some(root),
-                    created: true,
-                });
+                bail!("{MSG_KEYCHAIN_KEY_MISSING}");
             }
         }
     }
@@ -1518,18 +1685,18 @@ fn restore_keys_with_store(
         keys.check_node_did(&node_did)?;
     }
 
+    let _lock = acquire_key_migration_lock(data_root)?;
     let backend = provider_backend_with_store(data_root, store)?;
     if backend == KeyBackend::MacosKeychain {
-        let _lock = acquire_key_migration_lock(data_root)?;
         if !store.check_entitlement()? {
             bail!("{MSG_KEYCHAIN_UNENTITLED}");
         }
 
         let existing_marker = read_custody_marker(data_root)?;
         if let Some(ref marker) = existing_marker {
-            if marker.node_did != node_did && !force {
+            if marker.node_did != node_did {
                 bail!(
-                    "this data directory holds a different node identity ({}); nothing was restored. Pass --force to switch this Mac to the backup's own Keychain slot",
+                    "this Mac already holds a different TinyCloud Node identity ({}); refusing to switch it to {node_did}. To move a node onto this Mac, start from a clean data directory and run: tinycloud-node node key adopt-icloud",
                     marker.node_did
                 );
             }
@@ -1546,29 +1713,40 @@ fn restore_keys_with_store(
 
         // Pre-check every slot without deleting or overwriting any differing
         // synced item (even when --force is set).
-        if let KeychainLookup::Found(existing) = store.lookup(KeySlot::Identity, &account)? {
-            let existing = Zeroizing::new(existing);
-            if existing
-                .as_slice()
-                .ct_eq(restored.payload.identity_secret.as_slice())
-                .unwrap_u8()
-                != 1
-            {
-                bail!(
-                    "macOS Keychain already holds a different node identity in slot {account}; refusing to overwrite a synced key"
-                );
-            }
-        }
-        if let Some(ref root) = restored.payload.at_rest_root {
-            if let KeychainLookup::Found(existing) = store.lookup(KeySlot::AtRestRoot, &account)? {
+        match store.lookup(KeySlot::Identity, &account)? {
+            KeychainLookup::Found(existing) => {
                 let existing = Zeroizing::new(existing);
-                if existing.as_slice().ct_eq(root.as_slice()).unwrap_u8() != 1 {
+                if existing
+                    .as_slice()
+                    .ct_eq(restored.payload.identity_secret.as_slice())
+                    .unwrap_u8()
+                    != 1
+                {
                     bail!(
-                        "macOS Keychain already holds a different at-rest root in slot {account}; refusing to overwrite a synced key"
+                        "macOS Keychain already holds a different node identity in slot {account}; refusing to overwrite a synced key"
                     );
                 }
             }
+            KeychainLookup::Missing => {}
+            KeychainLookup::EntitlementMissing => bail!("{MSG_KEYCHAIN_UNENTITLED}"),
         }
+        let existing_at_rest = match store.lookup(KeySlot::AtRestRoot, &account)? {
+            KeychainLookup::Found(existing) => {
+                let existing = Zeroizing::new(existing);
+                if let Some(ref root) = restored.payload.at_rest_root {
+                    if existing.as_slice().ct_eq(root.as_slice()).unwrap_u8() != 1 {
+                        bail!(
+                            "macOS Keychain already holds a different at-rest root in slot {account}; refusing to overwrite a synced key"
+                        );
+                    }
+                } else {
+                    KeySlot::AtRestRoot.check_len(&existing)?;
+                }
+                true
+            }
+            KeychainLookup::Missing => false,
+            KeychainLookup::EntitlementMissing => bail!("{MSG_KEYCHAIN_UNENTITLED}"),
+        };
 
         store_secret_add_only_verified(
             store,
@@ -1577,17 +1755,36 @@ fn restore_keys_with_store(
             restored.payload.identity_secret.as_slice(),
         )
         .context("failed to restore the identity secret")?;
-        if let Some(ref root) = restored.payload.at_rest_root {
+
+        let has_at_rest = if let Some(ref root) = restored.payload.at_rest_root {
             store_secret_add_only_verified(store, KeySlot::AtRestRoot, &account, root.as_slice())
                 .context("failed to restore the at-rest root")?;
-        }
+            true
+        } else if existing_at_rest {
+            true
+        } else if existing_marker
+            .as_ref()
+            .is_some_and(|m| m.at_rest_root_stored)
+        {
+            false
+        } else {
+            let root = generate_at_rest_root();
+            store_secret_add_only_verified(store, KeySlot::AtRestRoot, &account, root.as_slice())
+                .context("failed to create the at-rest root")?;
+            true
+        };
 
+        let at_rest_root_stored = existing_marker
+            .as_ref()
+            .map(|m| m.at_rest_root_stored)
+            .unwrap_or(false)
+            || has_at_rest;
         let marker = KeyCustodyMarker {
             version: CUSTODY_MARKER_VERSION,
             backend: KeyBackend::MacosKeychain,
             node_id: target_node_id,
             node_did: node_did.clone(),
-            at_rest_root_stored: restored.payload.at_rest_root.is_some(),
+            at_rest_root_stored,
         };
         write_custody_marker(data_root, &marker)?;
 
@@ -1595,7 +1792,7 @@ fn restore_keys_with_store(
             contract_version: crate::node_control::paths::CONTROL_CONTRACT_VERSION.to_string(),
             key_backend: backend,
             node_did,
-            at_rest_root: restored.payload.at_rest_root.is_some(),
+            at_rest_root: has_at_rest,
             next_step: "tinycloud-node node service restart".to_owned(),
         });
     }
@@ -1679,7 +1876,7 @@ pub fn provider_for(
         KeyBackend::MacosKeychain => {
             #[cfg(target_os = "macos")]
             {
-                Ok(Box::new(MacosKeychainProvider::new(data_root, slot)))
+                Ok(Box::new(MacosKeychainProvider::new(data_root, slot)?))
             }
 
             #[cfg(not(target_os = "macos"))]
@@ -1859,8 +2056,16 @@ fn resolve_provider_state_with_store(
                 let node_id = generate_node_id();
                 let account = keychain_slot_account(&node_id);
                 let secret = generate_identity_secret();
+                let at_rest_root = generate_at_rest_root();
                 store_secret_add_only_verified(store, KeySlot::Identity, &account, &secret)
                     .context("failed to create first node identity secret")?;
+                store_secret_add_only_verified(
+                    store,
+                    KeySlot::AtRestRoot,
+                    &account,
+                    at_rest_root.as_slice(),
+                )
+                .context("failed to create first node at-rest root")?;
                 let secret = StaticSecret::new(secret.to_vec())
                     .expect("generated identity secret is always 32 bytes");
                 let node_did = secret.node_did();
@@ -1869,7 +2074,7 @@ fn resolve_provider_state_with_store(
                     backend: KeyBackend::MacosKeychain,
                     node_id,
                     node_did: node_did.clone(),
-                    at_rest_root_stored: false,
+                    at_rest_root_stored: true,
                 };
                 write_custody_marker(data_root, &marker)?;
                 tracing::info!("created a new node identity in macOS Keychain ({node_did})");
@@ -2002,6 +2207,12 @@ fn generate_identity_secret() -> [u8; FILE_KEY_LEN] {
     let mut secret = [0u8; FILE_KEY_LEN];
     OsRng.fill_bytes(&mut secret);
     secret
+}
+
+fn generate_at_rest_root() -> Zeroizing<[u8; AT_REST_ROOT_LEN]> {
+    let mut root = Zeroizing::new([0u8; AT_REST_ROOT_LEN]);
+    OsRng.fill_bytes(root.as_mut_slice());
+    root
 }
 
 fn ensure_parent_dir(path: &Path) -> Result<()> {
@@ -2401,9 +2612,9 @@ impl KeyProvider for EncryptedFileProvider {
 }
 
 /// One [`KeySlot`] as an item of the data-protection keychain: service
-/// [`KeySlot::keychain_service`], account [`keychain_account`] (shared by
-/// both slots of a data root), synchronizable through iCloud Keychain,
-/// accessible after first unlock.
+/// [`KeySlot::keychain_service`], per-node slot account
+/// `xyz.tinycloud.node.slot.<node_id>` (shared by both slots of a node),
+/// synchronizable through iCloud Keychain, accessible after first unlock.
 #[cfg(target_os = "macos")]
 pub struct MacosKeychainProvider {
     slot: KeySlot,
@@ -2413,17 +2624,14 @@ pub struct MacosKeychainProvider {
 
 #[cfg(target_os = "macos")]
 impl MacosKeychainProvider {
-    pub fn new(data_root: &Path, slot: KeySlot) -> Self {
-        let account = read_custody_marker(data_root)
-            .ok()
-            .flatten()
-            .map(|marker| keychain_slot_account(&marker.node_id))
-            .unwrap_or_else(|| keychain_account(data_root));
-        Self {
-            slot,
-            service: slot.keychain_service().to_string(),
-            account,
-        }
+    pub fn new(data_root: &Path, slot: KeySlot) -> Result<Self> {
+        let marker = read_custody_marker(data_root)?.ok_or_else(|| {
+            anyhow!(
+                "missing key custody marker at {}; cannot open macOS Keychain slot without a nodeId",
+                custody_marker_path(data_root).display()
+            )
+        })?;
+        Ok(Self::for_node_id(&marker.node_id, slot))
     }
 
     pub fn for_node_id(node_id: &str, slot: KeySlot) -> Self {
@@ -2483,20 +2691,21 @@ impl KeyProvider for MacosKeychainProvider {
             Err(status) if status == ERR_SEC_MISSING_ENTITLEMENT => {
                 Err(anyhow!("{MSG_KEYCHAIN_UNENTITLED}"))
             }
-            Err(status) => Err(anyhow!("keychain insert failed with status {}", status)),
+            Err(status) => Err(macos_keychain_status_error("write", status)),
         }
     }
 
     fn delete_secret(&self) -> Result<()> {
-        let query =
-            macos_delete_query(&self.service, &self.account, pinned_keychain_access_group());
+        let Some(access_group) = pinned_keychain_access_group() else {
+            bail!("{MSG_KEYCHAIN_UNENTITLED}");
+        };
+        let query = macos_delete_query(&self.service, &self.account, access_group);
         let status = unsafe { SecItemDelete(query.as_concrete_TypeRef()) };
         match status {
             0 => Ok(()),
             s if s == errSecItemNotFound => Ok(()),
-            s if s == ERR_SEC_MISSING_ENTITLEMENT => Ok(()),
-            s if s == ERR_SEC_NOT_AVAILABLE || s == ERR_SEC_NO_DEFAULT_KEYCHAIN => Ok(()),
-            _ => Err(anyhow!("keychain delete failed with status {}", status)),
+            s if s == ERR_SEC_MISSING_ENTITLEMENT => bail!("{MSG_KEYCHAIN_UNENTITLED}"),
+            s => Err(macos_keychain_status_error("delete", s)),
         }
     }
 }
@@ -2507,14 +2716,14 @@ impl MacosKeychainProvider {
         let Some(access_group) = pinned_keychain_access_group() else {
             return Ok(MacosLookupOutcome::EntitlementMissing);
         };
-        let query = macos_lookup_query(&self.service, &self.account, Some(access_group));
+        let query = macos_lookup_query(&self.service, &self.account, access_group);
         let mut result: CFTypeRef = std::ptr::null_mut();
         let status = unsafe { SecItemCopyMatching(query.as_concrete_TypeRef(), &mut result) };
         match status {
             0 => Ok(MacosLookupOutcome::Found(macos_copy_result_bytes(result)?)),
             s if s == errSecItemNotFound => Ok(MacosLookupOutcome::Missing),
             s if s == ERR_SEC_MISSING_ENTITLEMENT => Ok(MacosLookupOutcome::EntitlementMissing),
-            s => Err(anyhow!("keychain lookup failed with status {}", s)),
+            s => Err(macos_keychain_status_error("lookup", s)),
         }
     }
 
@@ -2527,7 +2736,7 @@ impl MacosKeychainProvider {
             &self.account,
             self.slot.keychain_label(),
             secret,
-            Some(access_group),
+            access_group,
         );
         let status = unsafe { SecItemAdd(add_query.as_concrete_TypeRef(), std::ptr::null_mut()) };
         match status {
@@ -2591,12 +2800,8 @@ fn pinned_keychain_access_group() -> Option<&'static str> {
 /// The class, service, account, and pinned access group of an item in the
 /// data-protection keychain.
 #[cfg(target_os = "macos")]
-fn macos_common_pairs(
-    service: &str,
-    account: &str,
-    access_group: Option<&str>,
-) -> Vec<(CFString, CFType)> {
-    let mut pairs = vec![
+fn macos_common_pairs(service: &str, account: &str, access_group: &str) -> Vec<(CFString, CFType)> {
+    vec![
         (
             unsafe { CFString::wrap_under_get_rule(kSecClass) },
             unsafe { CFString::wrap_under_get_rule(kSecClassGenericPassword).into_CFType() },
@@ -2610,24 +2815,21 @@ fn macos_common_pairs(
             CFString::from(account).into_CFType(),
         ),
         (
+            unsafe { CFString::wrap_under_get_rule(kSecAttrAccessGroup) },
+            CFString::from(access_group).into_CFType(),
+        ),
+        (
             unsafe { CFString::wrap_under_get_rule(kSecUseDataProtectionKeychain) },
             CFBoolean::true_value().into_CFType(),
         ),
-    ];
-    if let Some(group) = access_group {
-        pairs.push((
-            unsafe { CFString::wrap_under_get_rule(kSecAttrAccessGroup) },
-            CFString::from(group).into_CFType(),
-        ));
-    }
-    pairs
+    ]
 }
 
 #[cfg(target_os = "macos")]
 fn macos_lookup_query(
     service: &str,
     account: &str,
-    access_group: Option<&str>,
+    access_group: &str,
 ) -> CFDictionary<CFString, CFType> {
     let mut pairs = macos_common_pairs(service, account, access_group);
     pairs.push((
@@ -2649,7 +2851,7 @@ fn macos_lookup_query(
 fn macos_delete_query(
     service: &str,
     account: &str,
-    access_group: Option<&str>,
+    access_group: &str,
 ) -> CFDictionary<CFString, CFType> {
     let mut pairs = macos_common_pairs(service, account, access_group);
     pairs.push((
@@ -2665,7 +2867,7 @@ fn macos_add_query(
     account: &str,
     label: &str,
     secret: &[u8],
-    access_group: Option<&str>,
+    access_group: &str,
 ) -> CFDictionary<CFString, CFType> {
     let mut pairs = macos_common_pairs(service, account, access_group);
     pairs.push((
@@ -2727,6 +2929,16 @@ fn macos_list_query(service: &str, access_group: &str) -> CFDictionary<CFString,
 }
 
 #[cfg(target_os = "macos")]
+fn macos_extract_account_from_dict(dict: &CFDictionary, account_key: &CFString) -> Option<String> {
+    let raw_val = dict.find(account_key.as_CFTypeRef())?;
+    if raw_val.is_null() {
+        return None;
+    }
+    let val = unsafe { CFType::wrap_under_get_rule(*raw_val) };
+    val.downcast::<CFString>().map(|s| s.to_string())
+}
+
+#[cfg(target_os = "macos")]
 fn macos_copy_account_list(result: CFTypeRef) -> Result<Vec<String>> {
     if result.is_null() {
         return Ok(Vec::new());
@@ -2737,21 +2949,18 @@ fn macos_copy_account_list(result: CFTypeRef) -> Result<Vec<String>> {
     if type_id == CFArray::<CFType>::type_id() {
         let arr: CFArray<CFType> = unsafe { CFArray::wrap_under_create_rule(result as CFArrayRef) };
         for item in arr.iter() {
-            if let Some(dict) = item.downcast::<CFDictionary<CFString, CFType>>() {
-                if let Some(val) = dict.find(&account_key) {
-                    if let Some(s) = val.downcast::<CFString>() {
-                        accounts.push(s.to_string());
-                    }
+            if let Some(dict) = item.downcast::<CFDictionary>() {
+                if let Some(account) = macos_extract_account_from_dict(&dict, &account_key) {
+                    accounts.push(account);
                 }
             }
         }
-    } else if type_id == CFDictionary::<CFString, CFType>::type_id() {
-        let dict: CFDictionary<CFString, CFType> =
+    } else if type_id == CFDictionary::<*const std::ffi::c_void, *const std::ffi::c_void>::type_id()
+    {
+        let dict: CFDictionary =
             unsafe { CFDictionary::wrap_under_create_rule(result as CFDictionaryRef) };
-        if let Some(val) = dict.find(&account_key) {
-            if let Some(s) = val.downcast::<CFString>() {
-                accounts.push(s.to_string());
-            }
+        if let Some(account) = macos_extract_account_from_dict(&dict, &account_key) {
+            accounts.push(account);
         }
     } else {
         unsafe { CFRelease(result) };
@@ -2776,13 +2985,6 @@ fn macos_copy_result_bytes(result: CFTypeRef) -> Result<Vec<u8>> {
 
     let data = unsafe { CFData::wrap_under_create_rule(result as CFDataRef) };
     Ok(data.bytes().to_vec())
-}
-
-/// The keychain account of `data_root`'s items, shared by both slots.
-#[cfg(target_os = "macos")]
-fn keychain_account(data_root: &Path) -> String {
-    let digest = Sha256::digest(data_root.display().to_string().as_bytes());
-    format!("{SERVICE_LABEL}.identity.{}", hex::encode(digest))
 }
 
 fn read_backup_bundle(path: &Path, passphrase: &[u8]) -> Result<RestoredBundle> {
@@ -2830,11 +3032,14 @@ mod tests {
         crate::test_support::env_lock()
     }
 
-    // Matches macOS Security framework "no keychain available" status codes.
-    // Defined unconditionally so runtime `cfg!(target_os = "macos")` call sites
-    // compile on all platforms.
+    // Matches macOS Security framework plain-English messages when Keychain is
+    // unentitled, unavailable, or locked in the current session. Defined
+    // unconditionally so runtime `cfg!(target_os = "macos")` call sites compile
+    // on all platforms.
     fn is_no_keychain_error(rendered: &str) -> bool {
-        rendered.contains("-25291") || rendered.contains("-25307")
+        rendered.contains(MSG_KEYCHAIN_UNENTITLED)
+            || rendered.contains(MSG_KEYCHAIN_UNAVAILABLE)
+            || rendered.contains(MSG_KEYCHAIN_LOCKED)
     }
 
     fn encode_env_secret(secret: &[u8]) -> String {
@@ -2967,9 +3172,7 @@ mod tests {
         let _env = EnvGuard::unset(STATIC_ENV_KEY);
         let _tee_mode = EnvGuard::set("TINYCLOUD_TEE_MODE", "off");
         #[cfg(target_os = "macos")]
-        let provider = MacosKeychainProvider::new(temp.path());
-        #[cfg(target_os = "macos")]
-        let _cleanup = KeychainCleanup(&provider);
+        let _cleanup = KeychainCleanup::for_data_root(temp.path());
         let state = match resolve_identity_state(None, temp.path(), IdentityPurpose::Serve) {
             Ok(state) => state,
             Err(err) => {
@@ -3264,10 +3467,32 @@ mod tests {
     }
 
     #[cfg(target_os = "macos")]
-    struct KeychainCleanup<'a>(&'a MacosKeychainProvider);
+    struct KeychainCleanup(PathBuf);
 
     #[cfg(target_os = "macos")]
-    impl Drop for KeychainCleanup<'_> {
+    impl KeychainCleanup {
+        fn for_data_root(data_root: &Path) -> Self {
+            Self(data_root.to_path_buf())
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    impl Drop for KeychainCleanup {
+        fn drop(&mut self) {
+            if let Ok(Some(marker)) = read_custody_marker(&self.0) {
+                let _ = MacosKeychainProvider::for_node_id(&marker.node_id, KeySlot::Identity)
+                    .delete_secret();
+                let _ = MacosKeychainProvider::for_node_id(&marker.node_id, KeySlot::AtRestRoot)
+                    .delete_secret();
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    struct ProviderCleanup<'a>(&'a MacosKeychainProvider);
+
+    #[cfg(target_os = "macos")]
+    impl Drop for ProviderCleanup<'_> {
         fn drop(&mut self) {
             let _ = self.0.delete_secret();
         }
@@ -3276,21 +3501,26 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[::core::prelude::v1::test]
     fn keychain_roundtrip_uses_namespaced_item_and_deletes_it() {
-        let temp = tempdir().unwrap();
         let random = rand::random::<u64>();
         let provider = MacosKeychainProvider {
             slot: KeySlot::Identity,
             service: format!("xyz.tinycloud.node.test-{random}"),
-            account: keychain_account(temp.path()),
+            account: keychain_slot_account(&generate_node_id()),
         };
         let secret = [9u8; FILE_KEY_LEN];
-        let _cleanup = KeychainCleanup(&provider);
+        let _cleanup = ProviderCleanup(&provider);
 
         let _ = provider.delete_secret();
         match provider.store_secret(&secret) {
             Ok(()) => {}
             Err(err) => {
                 let rendered = format!("{err:#}");
+                assert!(
+                    !rendered.contains("-34018")
+                        && !rendered.contains("-25291")
+                        && !rendered.contains("-25307"),
+                    "raw OSStatus leaked into error: {rendered}"
+                );
                 if is_no_keychain_error(&rendered) {
                     return;
                 }
@@ -3511,12 +3741,13 @@ mod tests {
         let data = tempdir().unwrap();
 
         resolve_provider_state_with_store(data.path(), IdentityPurpose::Serve, &store).unwrap();
+        let marker = read_custody_marker(data.path()).unwrap().unwrap();
+        assert!(marker.at_rest_root_stored);
         let root =
             resolve_at_rest_root_state_with_store(data.path(), IdentityPurpose::Serve, &store)
                 .unwrap();
-        assert!(root.created);
-        let marker = read_custody_marker(data.path()).unwrap().unwrap();
-        assert!(marker.at_rest_root_stored);
+        assert!(!root.created);
+        assert!(root.root.is_some());
 
         // Removing the synced at-rest root must fail closed rather than creating a replacement root.
         store.remove(KeySlot::AtRestRoot, &keychain_slot_account(&marker.node_id));
@@ -3524,6 +3755,19 @@ mod tests {
             resolve_at_rest_root_state_with_store(data.path(), IdentityPurpose::Serve, &store)
                 .unwrap_err();
         assert_eq!(format!("{err:#}"), MSG_KEYCHAIN_KEY_MISSING);
+
+        // Even if an older marker says at_rest_root_stored=false, serve must never mint
+        // a new at-rest root into a Keychain slot.
+        let mut lowered = marker.clone();
+        lowered.at_rest_root_stored = false;
+        write_custody_marker(data.path(), &lowered).unwrap();
+        let err =
+            resolve_at_rest_root_state_with_store(data.path(), IdentityPurpose::Serve, &store)
+                .unwrap_err();
+        assert_eq!(format!("{err:#}"), MSG_KEYCHAIN_KEY_MISSING);
+        assert!(store
+            .get_raw(KeySlot::AtRestRoot, &keychain_slot_account(&marker.node_id))
+            .is_none());
     }
 
     #[::core::prelude::v1::test]
@@ -3609,12 +3853,14 @@ mod tests {
                 .unwrap();
         assert_eq!(reloaded_root.root.unwrap().as_slice(), &at_rest_secret);
 
-        // Re-running migration is idempotent.
+        // Re-running migration is idempotent and uses the already-migrated message.
         let rerun = migrate_to_macos_keychain_with_store(Some(&keys), data.path(), &store).unwrap();
         assert!(!rerun.migrated);
         assert!(rerun.already_migrated);
         assert_eq!(rerun.node_id, result.node_id);
         assert_eq!(rerun.node_did, expected_did);
+        assert_eq!(rerun.message, MSG_MIGRATION_ALREADY_MIGRATED);
+        assert!(!rerun.message.starts_with("Moved"));
     }
 
     #[::core::prelude::v1::test]
@@ -3867,5 +4113,426 @@ mod tests {
                 .as_deref(),
             Some(existing_other.as_slice())
         );
+    }
+
+    #[::core::prelude::v1::test]
+    fn adopt_icloud_refuses_slot_missing_at_rest_root_and_lone_stray_at_rest_file() {
+        let _lock = env_lock();
+        let _env = EnvGuard::unset(STATIC_ENV_KEY);
+        let store = MemoryKeychainStore::entitled();
+        let keys = provider_keys();
+
+        // Seed only the identity item in iCloud Keychain (at-rest root still syncing).
+        let node_id = generate_node_id();
+        let account = keychain_slot_account(&node_id);
+        let secret = StaticSecret::new(vec![71u8; 32]).unwrap();
+        store.insert_raw(KeySlot::Identity, &account, secret.as_bytes().to_vec());
+
+        let clean_dir = tempdir().unwrap();
+        let err = adopt_icloud_slot_with_store(
+            Some(&keys),
+            clean_dir.path(),
+            &AdoptSelector::default(),
+            &store,
+        )
+        .unwrap_err();
+        assert_eq!(format!("{err:#}"), MSG_ICLOUD_SYNCING_TRY_AGAIN);
+        assert!(read_custody_marker(clean_dir.path()).unwrap().is_none());
+
+        // Once the at-rest root arrives, a lone stray at-rest.key.enc on disk is still refused.
+        store.insert_raw(KeySlot::AtRestRoot, &account, vec![72u8; AT_REST_ROOT_LEN]);
+        let stray_dir = tempdir().unwrap();
+        EncryptedFileProvider::new(stray_dir.path(), KeySlot::AtRestRoot)
+            .store_secret(&[73u8; AT_REST_ROOT_LEN])
+            .unwrap();
+        let err = adopt_icloud_slot_with_store(
+            Some(&keys),
+            stray_dir.path(),
+            &AdoptSelector::default(),
+            &store,
+        )
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("local encrypted node keys"));
+        assert!(read_custody_marker(stray_dir.path()).unwrap().is_none());
+
+        // Clean directory adopts cleanly, warns to stop the old Mac first, and upgrades legacy flags.
+        let adopted = adopt_icloud_slot_with_store(
+            Some(&keys),
+            clean_dir.path(),
+            &AdoptSelector::default(),
+            &store,
+        )
+        .unwrap();
+        assert!(adopted.adopted);
+        assert!(adopted.at_rest_root);
+        assert_eq!(adopted.next_step, MSG_ADOPT_NEXT_STEP);
+        assert!(adopted.next_step.contains("old Mac"));
+        assert!(
+            read_custody_marker(clean_dir.path())
+                .unwrap()
+                .unwrap()
+                .at_rest_root_stored
+        );
+
+        // Idempotent re-adoption upgrades an older at_rest_root_stored=false marker to true.
+        write_custody_marker(
+            clean_dir.path(),
+            &KeyCustodyMarker {
+                version: CUSTODY_MARKER_VERSION,
+                backend: KeyBackend::MacosKeychain,
+                node_id: node_id.clone(),
+                node_did: secret.node_did(),
+                at_rest_root_stored: false,
+            },
+        )
+        .unwrap();
+        let readopted = adopt_icloud_slot_with_store(
+            Some(&keys),
+            clean_dir.path(),
+            &AdoptSelector::default(),
+            &store,
+        )
+        .unwrap();
+        assert!(readopted.already_adopted);
+        assert!(readopted.at_rest_root);
+        assert_eq!(readopted.next_step, MSG_ADOPT_NEXT_STEP);
+        assert!(
+            read_custody_marker(clean_dir.path())
+                .unwrap()
+                .unwrap()
+                .at_rest_root_stored
+        );
+    }
+
+    #[::core::prelude::v1::test]
+    fn migrate_to_macos_keychain_resumed_after_partial_cleanup_preserves_at_rest_root_stored() {
+        let _lock = env_lock();
+        let _env = EnvGuard::unset(STATIC_ENV_KEY);
+        let keys = provider_keys();
+
+        // Case 1: Resumed migration where at-rest.key.enc was already removed,
+        // identity.key.enc remains, and both keys + marker are in Keychain.
+        let store = MemoryKeychainStore::entitled();
+        let data = tempdir().unwrap();
+        let id_secret = [81u8; 32];
+        let existing_root = [82u8; AT_REST_ROOT_LEN];
+        let did = StaticSecret::new(id_secret.to_vec()).unwrap().node_did();
+        let node_id = generate_node_id();
+        let account = keychain_slot_account(&node_id);
+
+        EncryptedFileProvider::new(data.path(), KeySlot::Identity)
+            .store_secret(&id_secret)
+            .unwrap();
+        store.insert_raw(KeySlot::Identity, &account, id_secret.to_vec());
+        store.insert_raw(KeySlot::AtRestRoot, &account, existing_root.to_vec());
+        write_custody_marker(
+            data.path(),
+            &KeyCustodyMarker {
+                version: CUSTODY_MARKER_VERSION,
+                backend: KeyBackend::MacosKeychain,
+                node_id: node_id.clone(),
+                node_did: did,
+                at_rest_root_stored: true,
+            },
+        )
+        .unwrap();
+
+        let resumed =
+            migrate_to_macos_keychain_with_store(Some(&keys), data.path(), &store).unwrap();
+        assert!(resumed.migrated);
+        assert!(resumed.at_rest_root);
+        assert!(!EncryptedFileProvider::new(data.path(), KeySlot::Identity).has_secret());
+        assert_eq!(
+            store.get_raw(KeySlot::AtRestRoot, &account).as_deref(),
+            Some(existing_root.as_slice())
+        );
+        assert!(
+            read_custody_marker(data.path())
+                .unwrap()
+                .unwrap()
+                .at_rest_root_stored
+        );
+
+        // Removing the Keychain at-rest item afterward must fail closed.
+        store.remove(KeySlot::AtRestRoot, &account);
+        let err =
+            resolve_at_rest_root_state_with_store(data.path(), IdentityPurpose::Serve, &store)
+                .unwrap_err();
+        assert_eq!(format!("{err:#}"), MSG_KEYCHAIN_KEY_MISSING);
+
+        // Case 2: Option A node with identity.key.enc and no at-rest.key.enc gets
+        // a newly generated at-rest root stored in Keychain during migration.
+        let opt_a_store = MemoryKeychainStore::entitled();
+        let opt_a_data = tempdir().unwrap();
+        EncryptedFileProvider::new(opt_a_data.path(), KeySlot::Identity)
+            .store_secret(&[83u8; 32])
+            .unwrap();
+        let migrated_opt_a =
+            migrate_to_macos_keychain_with_store(Some(&keys), opt_a_data.path(), &opt_a_store)
+                .unwrap();
+        assert!(migrated_opt_a.migrated);
+        assert!(migrated_opt_a.at_rest_root);
+        let opt_a_marker = read_custody_marker(opt_a_data.path()).unwrap().unwrap();
+        assert!(opt_a_marker.at_rest_root_stored);
+        assert!(opt_a_store
+            .get_raw(
+                KeySlot::AtRestRoot,
+                &keychain_slot_account(&opt_a_marker.node_id)
+            )
+            .is_some());
+    }
+
+    #[::core::prelude::v1::test]
+    fn keychain_restore_without_at_rest_root_preserves_flag_and_refuses_force_did_switch() {
+        let _lock = env_lock();
+        let _env = EnvGuard::unset(STATIC_ENV_KEY);
+        let keys = provider_keys();
+        let bundle_dir = tempdir().unwrap();
+
+        // Part A: Existing Keychain slot with identity + at-rest root (at_rest_root_stored: true).
+        let store = MemoryKeychainStore::entitled();
+        let data = tempdir().unwrap();
+        let id_secret = StaticSecret::new(vec![91u8; 32]).unwrap();
+        let at_rest = [92u8; AT_REST_ROOT_LEN];
+        let node_id = generate_node_id();
+        let account = keychain_slot_account(&node_id);
+        store.insert_raw(KeySlot::Identity, &account, id_secret.as_bytes().to_vec());
+        store.insert_raw(KeySlot::AtRestRoot, &account, at_rest.to_vec());
+        write_custody_marker(
+            data.path(),
+            &KeyCustodyMarker {
+                version: CUSTODY_MARKER_VERSION,
+                backend: KeyBackend::MacosKeychain,
+                node_id: node_id.clone(),
+                node_did: id_secret.node_did(),
+                at_rest_root_stored: true,
+            },
+        )
+        .unwrap();
+
+        let id_only_bundle_path = bundle_dir.path().join("id-only.bundle");
+        let id_only_bundle = build_backup_bundle_with_node_id(
+            &BackupPayload {
+                identity_secret: id_secret.as_bytes().to_vec(),
+                at_rest_root: None,
+            },
+            KeyBackend::MacosKeychain,
+            &id_secret.node_did(),
+            Some(node_id.clone()),
+            b"passphrase",
+        )
+        .unwrap();
+        write_private_json_file(&id_only_bundle_path, &id_only_bundle).unwrap();
+
+        let restored = restore_keys_with_store(
+            Some(&keys),
+            data.path(),
+            &id_only_bundle_path,
+            b"passphrase",
+            false,
+            &store,
+        )
+        .unwrap();
+        assert!(restored.at_rest_root);
+        assert_eq!(
+            store.get_raw(KeySlot::AtRestRoot, &account).as_deref(),
+            Some(at_rest.as_slice())
+        );
+        assert!(
+            read_custody_marker(data.path())
+                .unwrap()
+                .unwrap()
+                .at_rest_root_stored
+        );
+
+        // If the Keychain at-rest item is later removed, serve still fails closed.
+        store.remove(KeySlot::AtRestRoot, &account);
+        let err =
+            resolve_at_rest_root_state_with_store(data.path(), IdentityPurpose::Serve, &store)
+                .unwrap_err();
+        assert_eq!(format!("{err:#}"), MSG_KEYCHAIN_KEY_MISSING);
+
+        // Part B: Fresh restore from an identity-only bundle ensures an at-rest root is created.
+        let fresh_store = MemoryKeychainStore::entitled();
+        let fresh_data = tempdir().unwrap();
+        let fresh_restored = restore_keys_with_store(
+            Some(&keys),
+            fresh_data.path(),
+            &id_only_bundle_path,
+            b"passphrase",
+            false,
+            &fresh_store,
+        )
+        .unwrap();
+        assert!(fresh_restored.at_rest_root);
+        assert!(
+            read_custody_marker(fresh_data.path())
+                .unwrap()
+                .unwrap()
+                .at_rest_root_stored
+        );
+        assert!(fresh_store.get_raw(KeySlot::AtRestRoot, &account).is_some());
+
+        // Part C: Restoring a different DID over an existing Keychain node refuses even with --force.
+        let other_secret = StaticSecret::new(vec![93u8; 32]).unwrap();
+        let other_bundle_path = bundle_dir.path().join("other.bundle");
+        let other_bundle = build_backup_bundle_with_node_id(
+            &BackupPayload {
+                identity_secret: other_secret.as_bytes().to_vec(),
+                at_rest_root: Some([94u8; AT_REST_ROOT_LEN].to_vec()),
+            },
+            KeyBackend::MacosKeychain,
+            &other_secret.node_did(),
+            Some(generate_node_id()),
+            b"passphrase",
+        )
+        .unwrap();
+        write_private_json_file(&other_bundle_path, &other_bundle).unwrap();
+
+        let err = restore_keys_with_store(
+            Some(&keys),
+            fresh_data.path(),
+            &other_bundle_path,
+            b"passphrase",
+            true,
+            &fresh_store,
+        )
+        .unwrap_err();
+        let rendered = format!("{err:#}");
+        assert!(rendered.contains("adopt-icloud"), "{rendered}");
+        assert_eq!(
+            read_custody_marker(fresh_data.path())
+                .unwrap()
+                .unwrap()
+                .node_did,
+            id_secret.node_did()
+        );
+    }
+
+    #[cfg(unix)]
+    #[::core::prelude::v1::test]
+    fn encrypted_file_restore_refuses_while_serve_lock_is_held() {
+        if cfg!(target_os = "macos") {
+            return;
+        }
+        let _lock = env_lock();
+        let _env = EnvGuard::unset(STATIC_ENV_KEY);
+        let keys = provider_keys();
+
+        let src = tempdir().unwrap();
+        let id_secret = StaticSecret::new(vec![95u8; 32]).unwrap();
+        let bundle_path = src.path().join("ef.bundle");
+        let bundle = build_backup_bundle(
+            &BackupPayload {
+                identity_secret: id_secret.as_bytes().to_vec(),
+                at_rest_root: Some([96u8; AT_REST_ROOT_LEN].to_vec()),
+            },
+            KeyBackend::EncryptedFile,
+            &id_secret.node_did(),
+            b"passphrase",
+        )
+        .unwrap();
+        write_private_json_file(&bundle_path, &bundle).unwrap();
+
+        let target = tempdir().unwrap();
+        let _serve_guard = acquire_key_serve_lock(target.path()).unwrap();
+        let err = restore_keys(
+            Some(&keys),
+            target.path(),
+            &bundle_path,
+            b"passphrase",
+            false,
+        )
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("currently running"));
+    }
+
+    #[cfg(unix)]
+    #[::core::prelude::v1::test]
+    fn migrate_lock_wait_retries_until_serve_lock_releases() {
+        let _lock = env_lock();
+        let _env = EnvGuard::unset(STATIC_ENV_KEY);
+        let store = MemoryKeychainStore::entitled();
+        let data = tempdir().unwrap();
+        let keys = provider_keys();
+
+        EncryptedFileProvider::new(data.path(), KeySlot::Identity)
+            .store_secret(&[97u8; 32])
+            .unwrap();
+        let serve_guard = acquire_key_serve_lock(data.path()).unwrap();
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            drop(serve_guard);
+        });
+
+        let result = migrate_to_macos_keychain_with_store_and_wait(
+            Some(&keys),
+            data.path(),
+            &store,
+            Some((
+                std::time::Duration::from_secs(2),
+                std::time::Duration::from_millis(25),
+            )),
+        )
+        .unwrap();
+        releaser.join().unwrap();
+        assert!(result.migrated);
+        assert!(result.at_rest_root);
+    }
+
+    #[::core::prelude::v1::test]
+    fn macos_osstatus_mapping_uses_plain_english_with_no_raw_codes() {
+        let cases = [
+            (
+                ERR_SEC_INTERACTION_NOT_ALLOWED,
+                KeychainErrorKind::Locked,
+                MSG_KEYCHAIN_LOCKED,
+            ),
+            (
+                ERR_SEC_MISSING_ENTITLEMENT,
+                KeychainErrorKind::Unentitled,
+                MSG_KEYCHAIN_UNENTITLED,
+            ),
+            (
+                ERR_SEC_NOT_AVAILABLE,
+                KeychainErrorKind::Unavailable,
+                MSG_KEYCHAIN_UNAVAILABLE,
+            ),
+            (
+                ERR_SEC_NO_DEFAULT_KEYCHAIN,
+                KeychainErrorKind::Unavailable,
+                MSG_KEYCHAIN_UNAVAILABLE,
+            ),
+            (
+                ERR_SEC_USER_CANCELED,
+                KeychainErrorKind::AccessDenied,
+                MSG_KEYCHAIN_ACCESS_DENIED,
+            ),
+            (
+                ERR_SEC_AUTH_FAILED,
+                KeychainErrorKind::AccessDenied,
+                MSG_KEYCHAIN_ACCESS_DENIED,
+            ),
+            (
+                -99999,
+                KeychainErrorKind::Other,
+                MSG_KEYCHAIN_OPERATION_FAILED,
+            ),
+        ];
+
+        for (code, expected_kind, expected_msg) in cases {
+            let mapped = map_macos_keychain_status(code);
+            assert_eq!(mapped.kind, expected_kind);
+            assert_eq!(mapped.message, expected_msg);
+            assert!(!mapped.message.contains(&code.to_string()), "{mapped:?}");
+            let err = anyhow::Error::new(mapped);
+            let rendered = plain_custody_error_message(&err);
+            assert_eq!(rendered, expected_msg);
+        }
+
+        let locked = map_macos_keychain_status(-25308);
+        assert!(locked
+            .message
+            .contains("macOS Keychain is locked right now"));
     }
 }
