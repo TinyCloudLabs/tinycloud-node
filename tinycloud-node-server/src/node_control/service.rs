@@ -795,7 +795,7 @@ pub fn install_for_paths(paths: &ProfilePaths, encryption_at_rest: EncryptionAtR
             }
             Ok(_) => {}
             Err(err) if key_provider::is_custody_conflict_error(&err) => {
-                tracing::warn!(
+                tracing::info!(
                     error = %err,
                     "keeping local encrypted node keys after keychain custody conflict"
                 );
