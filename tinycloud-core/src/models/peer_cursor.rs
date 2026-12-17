@@ -11,6 +11,10 @@ pub struct Model {
     pub peer_url: String,
     pub last_host_seq: i64,
     pub updated_at: OffsetDateTime,
+    /// `entry_hash` of the entry at `last_host_seq`, verified when it was
+    /// pulled; the next page must link to it.
+    #[sea_orm(nullable)]
+    pub last_entry_hash: Option<Vec<u8>>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

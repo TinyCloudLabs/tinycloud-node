@@ -1551,3 +1551,73 @@ async fn postgres_parent_edge_prune_retains_cross_space_current_kv_proof_closure
         .is_none());
     f.dispose().await;
 }
+
+/// A write pulled from a replication peer leaves an invocation row with no
+/// signed bytes; purging its space still completes and removes that row.
+#[tokio::test]
+async fn postgres_purge_completes_for_a_space_with_a_replicated_write() {
+    use tinycloud_core::{
+        db::SpaceDatabase,
+        hlc::{now_ms, HlcStamp},
+        host_log::{blake3_bytes, ApplyOutcome, ReplicatedKvEntry, ReplicatedKvOp},
+        keys::StaticSecret,
+        storage::memory::MemoryStore,
+        types::Metadata,
+    };
+
+    for encrypted in [false, true] {
+        let Some(f) = Fixture::new(encrypted).await else {
+            return;
+        };
+        let space_db = SpaceDatabase::new(
+            f.db.clone(),
+            MemoryStore::default(),
+            StaticSecret::new(vec![7; 32]).unwrap(),
+        )
+        .await
+        .unwrap();
+        let invocation_hash = hash(format!("replicated-{encrypted}").as_bytes());
+        let outcome = space_db
+            .apply_replicated_kv_entry(ReplicatedKvEntry {
+                space: A.parse().unwrap(),
+                origin_host: f.issuer.clone(),
+                origin_host_seq: 1,
+                origin_entry_hash: blake3_bytes(b"origin entry"),
+                key: "key".parse().unwrap(),
+                stamp: HlcStamp {
+                    l: now_ms(),
+                    c: 0,
+                    h: blake3_bytes(b"op"),
+                },
+                invocation_hash,
+                invoker: f.issuer.clone(),
+                issued_at: OffsetDateTime::now_utc(),
+                op: ReplicatedKvOp::Put {
+                    value: hash(b"value"),
+                    size: 5,
+                    generation: 0,
+                    metadata: Metadata(Default::default()),
+                },
+            })
+            .await;
+        assert!(
+            matches!(outcome, Ok(ApplyOutcome::Applied { .. })),
+            "replicated write applied"
+        );
+        assert!(invocation::Entity::find_by_id(invocation_hash)
+            .one(&f.db)
+            .await
+            .unwrap()
+            .is_some());
+
+        let job = f.accept(A).await;
+        assert!(f.finish(&job).await);
+        assert!(invocation::Entity::find_by_id(invocation_hash)
+            .one(&f.db)
+            .await
+            .unwrap()
+            .is_none());
+        drop(space_db);
+        f.dispose().await;
+    }
+}

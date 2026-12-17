@@ -24,6 +24,11 @@ use tinycloud_auth::{
     authorization::TinyCloudInvocation, identity::did_principal_matches, resource::Path,
 };
 
+/// `serialization_format` of an invocation row written by replication. The
+/// signed invocation stays with its origin host; the row keeps only the
+/// origin `host_log` entry hash, so it is not a decodable invocation.
+pub const SERIALIZATION_FORMAT_REPLICATED: i16 = 100;
+
 #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
 #[sea_orm(table_name = "invocation")]
 pub struct Model {

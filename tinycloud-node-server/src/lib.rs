@@ -1400,6 +1400,7 @@ async fn app_with_control_inner(
     .with_sql_sizes(sql_sizes.clone())
     .with_delegated_sql_caveats(tinycloud_config.sql.delegated_caveats_enforced)
     .with_named_keys(tinycloud_config.encryption_network.named_keys_v1)
+    .with_host_log(tinycloud_config.replication.enabled)
     .with_registry_admission(
         tinycloud_config
             .spaces
@@ -2000,10 +2001,14 @@ fn build_rocket(inputs: RocketBuildInputs<'_>) -> Rocket<Build> {
         )
         .mount(
             "/",
-            routes::replication::routes()
-                .into_iter()
-                .map(tracing::instrument_route)
-                .collect::<Vec<_>>(),
+            if tinycloud_config.replication.enabled {
+                routes::replication::routes()
+                    .into_iter()
+                    .map(tracing::instrument_route)
+                    .collect::<Vec<_>>()
+            } else {
+                Vec::new()
+            },
         )
         .attach(AdHoc::config::<Config>())
         .attach(tracing_fairing)

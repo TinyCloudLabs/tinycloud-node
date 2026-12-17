@@ -322,9 +322,11 @@ pub struct KvReceiptPayload {
 #[serde(rename_all = "camelCase")]
 pub struct AuthLogPayload {
     pub auth_kind: String,
+    /// Content hash of the signed object's exact bytes. The bytes themselves
+    /// stay in the (possibly encrypted) `delegation` / `revocation` tables and
+    /// are served next to the log page; a puller checks them against this.
     pub object_id_hex: String,
     pub cid: String,
-    pub raw_b64: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -364,6 +366,10 @@ pub enum HostLogVerifyError {
     RegressingStamp { host_seq: i64 },
     #[error("host head hash/seq does not cover pulled log entries")]
     HeadMismatch,
+    #[error("non-empty host log page has no signed head")]
+    MissingHead,
+    #[error("no verified prev_hash anchor for host_seq {after_seq}")]
+    MissingAnchor { after_seq: i64 },
 }
 
 fn push_len_str(buf: &mut Vec<u8>, s: &str) {
@@ -450,7 +456,16 @@ pub fn verify_host_head(head: &HostHead) -> Result<(), HostLogVerifyError> {
         .map_err(|_| HostLogVerifyError::InvalidSignature)
 }
 
-/// Verify hash chain contiguity, canonical `entry_hash`es, non-decreasing stamps, and covering `HostHead`.
+/// Verify a pulled page of a peer's host log before anything in it is applied.
+///
+/// Every entry must be contiguous after `after_seq`, carry its canonical
+/// `entry_hash`, link to the previous entry's hash (the first one to
+/// `expected_prev_hash`, the last hash this node verified for that peer, or
+/// the zero hash at the start of the log), and have non-decreasing stamps.
+/// A non-empty page must come with a head signed by the peer whose
+/// `host_seq`, `head_hash` and stamp are exactly those of the page's last
+/// entry: as every entry hash commits to its predecessor, that one signature
+/// covers the whole page.
 pub fn verify_log_chain(
     expected_space: &str,
     expected_host_did: &str,
@@ -460,9 +475,13 @@ pub fn verify_log_chain(
     head: Option<&HostHead>,
 ) -> Result<(), HostLogVerifyError> {
     let mut prev_hash = if after_seq == 0 {
-        Some([0u8; 32])
+        [0u8; 32]
     } else {
-        expected_prev_hash
+        match expected_prev_hash {
+            Some(hash) => hash,
+            None if entries.is_empty() => [0u8; 32],
+            None => return Err(HostLogVerifyError::MissingAnchor { after_seq }),
+        }
     };
     let mut prev_stamp: Option<(i64, u32)> = None;
 
@@ -485,12 +504,10 @@ pub fn verify_log_chain(
                 actual: entry.host_seq,
             });
         }
-        if let Some(expected_prev) = prev_hash {
-            if entry.prev_hash != expected_prev {
-                return Err(HostLogVerifyError::BrokenPrevHash {
-                    host_seq: entry.host_seq,
-                });
-            }
+        if entry.prev_hash != prev_hash {
+            return Err(HostLogVerifyError::BrokenPrevHash {
+                host_seq: entry.host_seq,
+            });
         }
         let recomputed = compute_entry_hash(
             &entry.space,
@@ -515,39 +532,48 @@ pub fn verify_log_chain(
             }
         }
         prev_stamp = Some(cur_stamp);
-        prev_hash = Some(entry.entry_hash);
+        prev_hash = entry.entry_hash;
     }
 
-    if let Some(head) = head {
-        verify_host_head(head)?;
-        if head.space != expected_space {
-            return Err(HostLogVerifyError::SpaceMismatch {
-                expected: expected_space.to_string(),
-                actual: head.space.clone(),
-            });
-        }
-        if head.host_did != expected_host_did {
-            return Err(HostLogVerifyError::HostDidMismatch {
-                expected: expected_host_did.to_string(),
-                actual: head.host_did.clone(),
-            });
-        }
-        if let Some(last) = entries.last() {
-            if head.host_seq < last.host_seq {
-                return Err(HostLogVerifyError::HeadMismatch);
-            }
-            if head.host_seq == last.host_seq
-                && (head.head_hash != last.entry_hash || head.stamp != last.stamp)
+    let Some(head) = head else {
+        return if entries.is_empty() {
+            Ok(())
+        } else {
+            Err(HostLogVerifyError::MissingHead)
+        };
+    };
+    verify_host_head(head)?;
+    if head.space != expected_space {
+        return Err(HostLogVerifyError::SpaceMismatch {
+            expected: expected_space.to_string(),
+            actual: head.space.clone(),
+        });
+    }
+    if head.host_did != expected_host_did {
+        return Err(HostLogVerifyError::HostDidMismatch {
+            expected: expected_host_did.to_string(),
+            actual: head.host_did.clone(),
+        });
+    }
+    match entries.last() {
+        Some(last) => {
+            if head.host_seq != last.host_seq
+                || head.head_hash != last.entry_hash
+                || head.stamp != last.stamp
             {
                 return Err(HostLogVerifyError::HeadMismatch);
             }
-            if (head.stamp.l, head.stamp.c) < (last.stamp.l, last.stamp.c) {
-                return Err(HostLogVerifyError::RegressingStamp {
-                    host_seq: head.host_seq,
-                });
+        }
+        None => {
+            if head.host_seq < after_seq {
+                return Err(HostLogVerifyError::HeadMismatch);
             }
-        } else if head.host_seq < after_seq {
-            return Err(HostLogVerifyError::HeadMismatch);
+            if head.host_seq == after_seq
+                && after_seq > 0
+                && expected_prev_hash.is_some_and(|anchor| anchor != head.head_hash)
+            {
+                return Err(HostLogVerifyError::HeadMismatch);
+            }
         }
     }
 
@@ -869,6 +895,7 @@ pub async fn upsert_peer_cursor<C: ConnectionTrait>(
     peer_did: &str,
     peer_url: &str,
     last_host_seq: i64,
+    last_entry_hash: Option<[u8; 32]>,
 ) -> Result<(), DbErr> {
     let model = peer_cursor::Model {
         space: space.to_string(),
@@ -876,6 +903,7 @@ pub async fn upsert_peer_cursor<C: ConnectionTrait>(
         peer_url: peer_url.to_string(),
         last_host_seq,
         updated_at: OffsetDateTime::now_utc(),
+        last_entry_hash: last_entry_hash.map(|hash| hash.to_vec()),
     };
     peer_cursor::Entity::insert(peer_cursor::ActiveModel::from(model))
         .on_conflict(
@@ -884,12 +912,56 @@ pub async fn upsert_peer_cursor<C: ConnectionTrait>(
                     peer_cursor::Column::PeerUrl,
                     peer_cursor::Column::LastHostSeq,
                     peer_cursor::Column::UpdatedAt,
+                    peer_cursor::Column::LastEntryHash,
                 ])
                 .to_owned(),
         )
         .exec(db)
         .await?;
     Ok(())
+}
+
+/// Lowest `host_seq` still stored for `(space, host_did)`, `None` for an
+/// empty log. Entries below it were pruned.
+pub async fn oldest_host_log_seq<C: ConnectionTrait>(
+    db: &C,
+    space: &str,
+    host_did: &str,
+) -> Result<Option<i64>, DbErr> {
+    host_log::Entity::find()
+        .select_only()
+        .column(host_log::Column::HostSeq)
+        .filter(host_log::Column::Space.eq(space))
+        .filter(host_log::Column::HostDid.eq(host_did))
+        .order_by_asc(host_log::Column::HostSeq)
+        .into_tuple::<i64>()
+        .one(db)
+        .await
+}
+
+/// Delete host log entries stamped before `older_than_ms`, always keeping the
+/// newest entry of each `(space, host_did)` log (the one its signed head
+/// names), so a log is never emptied and its chain can still be extended.
+/// Returns the number of entries removed.
+pub async fn prune_host_log<C: ConnectionTrait>(db: &C, older_than_ms: i64) -> Result<u64, DbErr> {
+    let backend = db.get_database_backend();
+    let placeholder = match backend {
+        DbBackend::Postgres => "$1",
+        _ => "?",
+    };
+    let sql = format!(
+        "DELETE FROM host_log WHERE stamp_l < {placeholder} AND host_seq < (\
+            SELECT h.host_seq FROM host_head h \
+            WHERE h.space = host_log.space AND h.host_did = host_log.host_did)"
+    );
+    Ok(db
+        .execute(Statement::from_sql_and_values(
+            backend,
+            sql,
+            [older_than_ms.into()],
+        ))
+        .await?
+        .rows_affected())
 }
 
 /// Convert a 32-byte blake3 digest into a canonical multihash [`Hash`].
@@ -1240,6 +1312,209 @@ mod tests {
             Some(&head_b),
         )
         .unwrap();
+    }
+
+    /// `n` chained receipt entries of `space` signed by `signer`.
+    fn chain(signer: &HostSigner, space: &str, n: i64) -> Vec<HostLogEntry> {
+        let clock = HlcClock::new();
+        let mut prev = [0u8; 32];
+        (1..=n)
+            .map(|seq| {
+                let stamp = clock.tick(10_000 + seq, [seq as u8; 32]);
+                let payload = format!("{{\"n\":{seq}}}");
+                let entry_hash = compute_entry_hash(
+                    space,
+                    signer.host_did(),
+                    seq,
+                    &prev,
+                    "receipt",
+                    &stamp,
+                    &payload,
+                );
+                let entry = HostLogEntry {
+                    space: space.to_string(),
+                    host_did: signer.host_did().to_string(),
+                    host_seq: seq,
+                    prev_hash: prev,
+                    kind: "receipt".to_string(),
+                    stamp,
+                    payload_json: payload,
+                    entry_hash,
+                };
+                prev = entry_hash;
+                entry
+            })
+            .collect()
+    }
+
+    fn page_head(signer: &HostSigner, page: &[HostLogEntry]) -> HostHead {
+        let last = page.last().unwrap();
+        signer.build_head(
+            last.space.clone(),
+            last.host_seq,
+            last.entry_hash,
+            last.stamp,
+        )
+    }
+
+    /// Catch-up pages before the log's head verify only against a head signed
+    /// for the page's own last entry; a page with no head, or with the log's
+    /// current head, is refused before anything is applied.
+    #[test]
+    fn every_page_needs_a_head_signed_for_its_last_entry() {
+        let signer = HostSigner::from_seed([0x61; 32]);
+        let entries = chain(&signer, "s", 6);
+        let did = signer.host_did();
+        let first = &entries[..3];
+        let second = &entries[3..];
+
+        assert!(matches!(
+            verify_log_chain("s", did, 0, None, first, None),
+            Err(HostLogVerifyError::MissingHead)
+        ));
+        let log_head = page_head(&signer, &entries);
+        assert!(matches!(
+            verify_log_chain("s", did, 0, None, first, Some(&log_head)),
+            Err(HostLogVerifyError::HeadMismatch)
+        ));
+        verify_log_chain("s", did, 0, None, first, Some(&page_head(&signer, first))).unwrap();
+
+        // A head signed by another host does not cover the page.
+        let other = HostSigner::from_seed([0x62; 32]);
+        let last = first.last().unwrap();
+        let foreign = other.build_head("s", last.host_seq, last.entry_hash, last.stamp);
+        assert!(verify_log_chain("s", did, 0, None, first, Some(&foreign)).is_err());
+
+        // A changed entry inside the page breaks the chain to the signed head.
+        let mut forged = first.to_vec();
+        forged[1].payload_json = "{\"n\":99}".to_string();
+        forged[1].entry_hash = compute_entry_hash(
+            "s",
+            did,
+            2,
+            &forged[1].prev_hash,
+            "receipt",
+            &forged[1].stamp,
+            &forged[1].payload_json,
+        );
+        assert!(matches!(
+            verify_log_chain("s", did, 0, None, &forged, Some(&page_head(&signer, first))),
+            Err(HostLogVerifyError::BrokenPrevHash { host_seq: 3 })
+        ));
+
+        // The next page must link to the anchor verified for the previous one.
+        let second_head = page_head(&signer, second);
+        assert!(matches!(
+            verify_log_chain("s", did, 3, None, second, Some(&second_head)),
+            Err(HostLogVerifyError::MissingAnchor { after_seq: 3 })
+        ));
+        assert!(matches!(
+            verify_log_chain("s", did, 3, Some([7u8; 32]), second, Some(&second_head)),
+            Err(HostLogVerifyError::BrokenPrevHash { host_seq: 4 })
+        ));
+        verify_log_chain(
+            "s",
+            did,
+            3,
+            Some(first.last().unwrap().entry_hash),
+            second,
+            Some(&second_head),
+        )
+        .unwrap();
+
+        // An empty page is fine with the head at the cursor, and refused with
+        // a head behind it or naming another entry at the cursor.
+        let anchor = entries.last().unwrap().entry_hash;
+        verify_log_chain("s", did, 6, Some(anchor), &[], Some(&log_head)).unwrap();
+        verify_log_chain("s", did, 6, Some(anchor), &[], None).unwrap();
+        assert!(matches!(
+            verify_log_chain("s", did, 6, Some([9u8; 32]), &[], Some(&log_head)),
+            Err(HostLogVerifyError::HeadMismatch)
+        ));
+        assert!(matches!(
+            verify_log_chain("s", did, 7, Some(anchor), &[], Some(&log_head)),
+            Err(HostLogVerifyError::HeadMismatch)
+        ));
+    }
+
+    #[tokio::test]
+    async fn peer_cursor_persists_the_verified_anchor() {
+        let db = Database::connect(ConnectOptions::new("sqlite::memory:".to_string()))
+            .await
+            .unwrap();
+        Migrator::up(&db, None).await.unwrap();
+        upsert_peer_cursor(&db, "s", "did:key:peer", "http://p", 3, Some([5u8; 32]))
+            .await
+            .unwrap();
+        let rows = list_peer_cursors(&db, Some("s")).await.unwrap();
+        assert_eq!(rows[0].last_host_seq, 3);
+        assert_eq!(rows[0].last_entry_hash.as_deref(), Some(&[5u8; 32][..]));
+        upsert_peer_cursor(&db, "s", "did:key:peer", "http://p", 4, Some([6u8; 32]))
+            .await
+            .unwrap();
+        let rows = list_peer_cursors(&db, Some("s")).await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].last_host_seq, 4);
+        assert_eq!(rows[0].last_entry_hash.as_deref(), Some(&[6u8; 32][..]));
+    }
+
+    #[tokio::test]
+    async fn prune_keeps_each_logs_newest_entry() {
+        let db = Database::connect(ConnectOptions::new("sqlite::memory:".to_string()))
+            .await
+            .unwrap();
+        Migrator::up(&db, None).await.unwrap();
+        let signer = HostSigner::from_seed([0x63; 32]);
+        let clock = HlcClock::new();
+        for i in 0..3 {
+            append_host_log_entry(
+                &db,
+                &signer,
+                "sp",
+                "receipt",
+                clock.tick(1_000 + i, [i as u8; 32]),
+                "{}".into(),
+            )
+            .await
+            .unwrap();
+        }
+        append_host_log_entry(
+            &db,
+            &signer,
+            "other",
+            "receipt",
+            clock.tick(1_000, [9; 32]),
+            "{}".into(),
+        )
+        .await
+        .unwrap();
+        // Everything is older than the cutoff; only the newest per log stays.
+        assert_eq!(prune_host_log(&db, 1_000_000).await.unwrap(), 2);
+        let left = load_host_log_since(&db, "sp", signer.host_did(), 0, 100)
+            .await
+            .unwrap();
+        assert_eq!(left.iter().map(|e| e.host_seq).collect::<Vec<_>>(), [3]);
+        assert_eq!(
+            load_host_log_since(&db, "other", signer.host_did(), 0, 100)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        // A new entry still chains onto the kept one.
+        let (e4, _) = append_host_log_entry(
+            &db,
+            &signer,
+            "sp",
+            "receipt",
+            clock.tick(2_000, [4; 32]),
+            "{}".into(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(e4.host_seq, 4);
+        assert_eq!(e4.prev_hash, left[0].entry_hash);
+        assert_eq!(prune_host_log(&db, 0).await.unwrap(), 0);
     }
 
     #[test]

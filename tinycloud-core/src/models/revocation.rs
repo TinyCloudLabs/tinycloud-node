@@ -936,6 +936,31 @@ pub(crate) async fn process_with<C: ConnectionTrait>(
     revocation: Revocation,
     signature_verified: bool,
 ) -> Result<Hash, Error> {
+    process_checked(db, revocation, signature_verified, true).await
+}
+
+/// Register a revocation pulled from a replication peer's log. The caller
+/// checked its signature with [`check_signature`]. Its target and revoker
+/// are checked as for a local write, but not its time window: it was valid
+/// when the origin host accepted it. An already stored revocation answers
+/// its hash.
+pub(crate) async fn process_replicated<C: ConnectionTrait>(
+    db: &C,
+    revocation: Revocation,
+) -> Result<Hash, Error> {
+    let id = hash(&revocation.1);
+    if Entity::find_by_id(id).one(db).await?.is_some() {
+        return Ok(id);
+    }
+    process_checked(db, revocation, true, false).await
+}
+
+async fn process_checked<C: ConnectionTrait>(
+    db: &C,
+    revocation: Revocation,
+    signature_verified: bool,
+    check_time: bool,
+) -> Result<Hash, Error> {
     let (r, serialization) = (revocation.0, revocation.1);
 
     // W1 (audit P0 finding 5): verify both CACAO and did:key/UCAN format
@@ -948,7 +973,7 @@ pub(crate) async fn process_with<C: ConnectionTrait>(
     // TC-2871: the shared purge lock comes before the standing reads, so GC
     // cannot retire the target between the check and the insert.
     crate::space_purge_records::operation(db).await?;
-    let delegation = check_standing(db, &r).await?;
+    let delegation = check_standing(db, &r, check_time).await?;
     let hash: Hash = hash(&serialization);
 
     match Entity::insert(ActiveModel::from(Model {
@@ -989,12 +1014,14 @@ pub(crate) async fn process_with<C: ConnectionTrait>(
 async fn check_standing<C: ConnectionTrait>(
     db: &C,
     r: &crate::util::RevocationInfo,
+    check_time: bool,
 ) -> Result<delegation::Model, Error> {
     let t = OffsetDateTime::now_utc();
-    let in_window = match &r.revocation {
-        TinyCloudRevocation::Cacao(c) => c.payload().valid_at(&t),
-        TinyCloudRevocation::Ucan(u) => u.payload().validate_time(None).is_ok(),
-    };
+    let in_window = !check_time
+        || match &r.revocation {
+            TinyCloudRevocation::Cacao(c) => c.payload().valid_at(&t),
+            TinyCloudRevocation::Ucan(u) => u.payload().validate_time(None).is_ok(),
+        };
     if !in_window {
         return Err(RevocationError::InvalidTime.into());
     }
@@ -1028,7 +1055,7 @@ pub(crate) async fn precheck<C: ConnectionTrait>(
     db: &C,
     revocation: &Revocation,
 ) -> Result<(), Error> {
-    check_standing(db, &revocation.0).await.map(|_| ())
+    check_standing(db, &revocation.0, true).await.map(|_| ())
 }
 
 /// Check a revocation's signature: CPU, or a DID resolution when network

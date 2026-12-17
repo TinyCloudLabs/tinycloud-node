@@ -65,6 +65,16 @@ fn sign_delegation(
     grants: &[(&str, &str)],
     parents: &[Cid],
 ) -> Result<(String, Cid)> {
+    sign_delegation_for(issuer, audience, grants, parents, 3600)
+}
+
+fn sign_delegation_for(
+    issuer: &JWK,
+    audience: &str,
+    grants: &[(&str, &str)],
+    parents: &[Cid],
+    ttl_secs: i64,
+) -> Result<(String, Cid)> {
     let mut caps = Capabilities::<Value>::new();
     for (resource, ability) in grants {
         caps.with_action(
@@ -79,7 +89,7 @@ fn sign_delegation(
         issuer: vm.parse().unwrap(),
         audience: audience.parse().unwrap(),
         not_before: Some(NumericDate::try_from_seconds((now - 15) as f64)?),
-        expiration: NumericDate::try_from_seconds((now + 3600) as f64)?,
+        expiration: NumericDate::try_from_seconds((now + ttl_secs) as f64)?,
         nonce: Some(format!("del-{}", rand::random::<u64>())),
         facts: None,
         proof: parents.to_vec(),
@@ -417,6 +427,39 @@ async fn read_peer_cursor(db_url: &str, space: &SpaceId, peer_did: &str) -> Resu
         .map_err(Into::into)
 }
 
+async fn count_delegations(db_url: &str, cid: &Cid) -> Result<i64> {
+    let conn = Database::connect(ConnectOptions::new(db_url.to_string())).await?;
+    let id: Vec<u8> = tinycloud_core::hash::Hash::from(*cid).into();
+    let row = conn
+        .query_one(Statement::from_sql_and_values(
+            DbBackend::Sqlite,
+            "SELECT COUNT(*) AS cnt FROM delegation WHERE id = ?",
+            [id.into()],
+        ))
+        .await?
+        .context("count query failed")?;
+    Ok(row.try_get("", "cnt")?)
+}
+
+async fn read_peer_anchor(
+    db_url: &str,
+    space: &SpaceId,
+    peer_did: &str,
+) -> Result<Option<Vec<u8>>> {
+    let conn = Database::connect(ConnectOptions::new(db_url.to_string())).await?;
+    let row = conn
+        .query_one(Statement::from_sql_and_values(
+            DbBackend::Sqlite,
+            "SELECT last_entry_hash FROM peer_cursor WHERE space = ? AND peer_did = ?",
+            [space.to_string().into(), peer_did.to_string().into()],
+        ))
+        .await?;
+    Ok(row
+        .map(|r| r.try_get::<Option<Vec<u8>>>("", "last_entry_hash"))
+        .transpose()?
+        .flatten())
+}
+
 async fn wait_until<F, Fut>(timeout: Duration, mut pred: F) -> Result<()>
 where
     F: FnMut() -> Fut,
@@ -453,7 +496,7 @@ async fn host_kv_replication_end_to_end() -> Result<()> {
         vec![StaticPeerConfig {
             did: node_did_b.clone(),
             url: format!("http://127.0.0.1:{proxy_b_port}"),
-            spaces: vec![],
+            spaces: vec!["*".to_string()],
         }],
     )
     .await?;
@@ -463,7 +506,7 @@ async fn host_kv_replication_end_to_end() -> Result<()> {
         vec![StaticPeerConfig {
             did: node_did_a.clone(),
             url: format!("http://127.0.0.1:{proxy_a_port}"),
-            spaces: vec![],
+            spaces: vec!["*".to_string()],
         }],
     )
     .await?;
@@ -819,6 +862,71 @@ async fn host_kv_replication_end_to_end() -> Result<()> {
     assert_eq!(deleted_entry["deleted"], true);
     assert_eq!(deleted_entry["originHost"], node_did_b);
     assert!(deleted_entry["stamp"]["l"].as_i64().is_some());
+
+    // -------------------------------------------------------------------------
+    // Scenario 4b: A delegation that expires before the peer pulls it is still
+    // stored, and the entries after it keep replicating.
+    // -------------------------------------------------------------------------
+    partitioned.store(true, Ordering::Relaxed);
+    let short_lived = JWK::generate_ed25519()?;
+    let (short_did, _) = did_and_vm(&short_lived);
+    let kv_e = format!("{space}/kv/items/e");
+    let (short_tok, short_cid) =
+        sign_delegation_for(&owner, &short_did, &[(&kv_e, "tinycloud.kv/put")], &[], 3)?;
+    let resp = client
+        .post(format!("{}/delegate", node_a.base_url))
+        .header("Authorization", &short_tok)
+        .send()
+        .await?;
+    assert!(resp.status().is_success(), "short-lived delegate failed");
+    kv_put_node(
+        &client,
+        &node_a,
+        &short_lived,
+        &space,
+        "items/e",
+        "before-expiry",
+        &[short_cid],
+    )
+    .await?;
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    kv_put_node(
+        &client,
+        &node_a,
+        &owner_session,
+        &space,
+        "items/a",
+        "after-expiry",
+        &[owner_sess_cid],
+    )
+    .await?;
+    partitioned.store(false, Ordering::Relaxed);
+
+    wait_until(Duration::from_secs(8), || async {
+        let (st, body) = kv_get_node(
+            &client,
+            &node_b,
+            &owner_session,
+            &space,
+            "items/a",
+            &[owner_sess_cid],
+        )
+        .await?;
+        Ok(st == reqwest::StatusCode::OK && body == "after-expiry")
+    })
+    .await?;
+    assert_eq!(
+        count_delegations(&node_b.db_url, &short_cid).await?,
+        1,
+        "expired delegation must be stored on the replica"
+    );
+    assert!(count_kv_writes(&node_b.db_url, &space, "items/e").await? >= 1);
+    let anchor = read_peer_anchor(&node_b.db_url, &space, &node_did_a).await?;
+    assert_eq!(
+        anchor.map(|h| h.len()),
+        Some(32),
+        "peer cursor must keep the last verified entry hash"
+    );
 
     // -------------------------------------------------------------------------
     // Scenario 5: Skewed entry (l > now + 10_000ms) is deferred without corrupting HLC or skipping

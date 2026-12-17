@@ -449,6 +449,9 @@ pub struct SpaceDatabase<C, B, S> {
     space_purge_fence: Option<Arc<crate::space_purge_fence::SpacePurgeFence>>,
     hlc: Arc<crate::hlc::HlcClock>,
     host_signer: Arc<crate::host_log::HostSigner>,
+    /// Whether local writes append to the replication `host_log`. Off unless
+    /// the node replicates ([`Self::with_host_log`]).
+    host_log_enabled: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1078,6 +1081,7 @@ where
             ),
             hlc,
             host_signer,
+            host_log_enabled: false,
         })
     }
 
@@ -1396,6 +1400,22 @@ impl<C, B, K> SpaceDatabase<C, B, K> {
 
     pub fn host_signer(&self) -> &Arc<crate::host_log::HostSigner> {
         &self.host_signer
+    }
+
+    /// Record local KV and auth writes in the per-space `host_log` that
+    /// replication peers pull. Off by default.
+    pub fn with_host_log(mut self, enabled: bool) -> Self {
+        self.host_log_enabled = enabled;
+        self
+    }
+
+    pub fn host_log_enabled(&self) -> bool {
+        self.host_log_enabled
+    }
+
+    fn host_log_ctx(&self) -> Option<(&crate::hlc::HlcClock, &crate::host_log::HostSigner)> {
+        self.host_log_enabled
+            .then_some((self.hlc.as_ref(), self.host_signer.as_ref()))
     }
 
     pub fn hlc(&self) -> &Arc<crate::hlc::HlcClock> {
@@ -2936,8 +2956,11 @@ where
         };
         let tx = self.begin_graph_transaction().await?;
         // `transact` takes the database-side sequence lock itself, first.
-        let host_log_ctx =
-            record_host_log.then_some((self.hlc.as_ref(), self.host_signer.as_ref()));
+        let host_log_ctx = if record_host_log {
+            self.host_log_ctx()
+        } else {
+            None
+        };
 
         let result = transact_verified(
             &tx,
@@ -3406,7 +3429,7 @@ where
             self.space_purge_fence.as_deref(),
             verified,
             registry_spaces.as_ref(),
-            Some((self.hlc.as_ref(), self.host_signer.as_ref())),
+            self.host_log_ctx(),
         )
         .await
     }
@@ -3624,7 +3647,7 @@ where
                 self.space_purge_fence.as_deref(),
                 &verified,
                 registry_spaces.as_ref(),
-                Some((self.hlc.as_ref(), self.host_signer.as_ref())),
+                self.host_log_ctx(),
             )
             .await
             .map_err(|error| carried_refusal(format!("delegation {index}"), error))?;
@@ -3876,6 +3899,87 @@ where
             .is_some())
     }
 
+    /// Bytes of a signed delegation or revocation for replication, read
+    /// from its table (decrypting a sealed delegation) and checked against
+    /// its content hash. `Ok(None)` when no such object is stored.
+    pub async fn load_auth_object_bytes(
+        &self,
+        auth_kind: &str,
+        id: Hash,
+    ) -> Result<Option<Vec<u8>>, DbErr> {
+        let bytes = match auth_kind {
+            "delegation" => {
+                let Some(row) = delegation::Entity::find_by_id(id).one(&self.conn).await? else {
+                    return Ok(None);
+                };
+                crate::encryption::maybe_decrypt(
+                    self.encryption.as_ref(),
+                    &row.serialization,
+                    crate::encryption::RowBinding::new(
+                        "delegation",
+                        "serialization",
+                        &[&Vec::<u8>::from(id)],
+                    ),
+                    row.serialization_format,
+                )
+                .map_err(|e| DbErr::Custom(format!("delegation decode failed: {e}")))?
+            }
+            "revocation" => {
+                let Some(row) = revocation::Entity::find_by_id(id).one(&self.conn).await? else {
+                    return Ok(None);
+                };
+                row.serialization
+            }
+            _ => return Ok(None),
+        };
+        if crate::hash::hash(&bytes) != id {
+            return Err(DbErr::Custom(format!(
+                "stored {auth_kind} does not match its content hash"
+            )));
+        }
+        Ok(Some(bytes))
+    }
+
+    async fn blob_generation(&self, space: &SpaceId, hash: &Hash) -> Result<i64, DbErr> {
+        Ok(
+            if let Some(cur) = current_kv::Entity::find()
+                .filter(current_kv::Column::Space.eq(SpaceIdWrap(space.clone())))
+                .filter(current_kv::Column::Value.eq(*hash))
+                .one(&self.conn)
+                .await?
+            {
+                cur.generation
+            } else if let Some(w) = kv_write::Entity::find()
+                .filter(kv_write::Column::Space.eq(SpaceIdWrap(space.clone())))
+                .filter(kv_write::Column::Value.eq(*hash))
+                .order_by_desc(kv_write::Column::Seq)
+                .one(&self.conn)
+                .await?
+            {
+                w.generation
+            } else {
+                0
+            },
+        )
+    }
+
+    /// Open a blob for streaming by content hash for `space`. The returned
+    /// [`Content`] carries the stored length.
+    pub async fn read_blob(
+        &self,
+        space: &SpaceId,
+        hash: &Hash,
+    ) -> Result<Option<Content<B::Readable>>, TxError<B, K>>
+    where
+        B: ImmutableReadStore,
+    {
+        let generation = self.blob_generation(space, hash).await?;
+        self.storage
+            .read(space, hash, generation)
+            .await
+            .map_err(|e| TxError::Db(DbErr::Custom(format!("blob read failed: {e}"))))
+    }
+
     /// Read raw blob bytes by content hash for `space` from the block store.
     pub async fn read_blob_vec(
         &self,
@@ -3885,24 +3989,7 @@ where
     where
         B: ImmutableReadStore,
     {
-        let generation = if let Some(cur) = current_kv::Entity::find()
-            .filter(current_kv::Column::Space.eq(SpaceIdWrap(space.clone())))
-            .filter(current_kv::Column::Value.eq(*hash))
-            .one(&self.conn)
-            .await?
-        {
-            cur.generation
-        } else if let Some(w) = kv_write::Entity::find()
-            .filter(kv_write::Column::Space.eq(SpaceIdWrap(space.clone())))
-            .filter(kv_write::Column::Value.eq(*hash))
-            .order_by_desc(kv_write::Column::Seq)
-            .one(&self.conn)
-            .await?
-        {
-            w.generation
-        } else {
-            0
-        };
+        let generation = self.blob_generation(space, hash).await?;
         self.storage
             .read_to_vec(space, hash, generation)
             .await
@@ -4007,9 +4094,10 @@ where
         let info = DelegationInfo::try_from(parsed)
             .map_err(|e| TxError::Db(DbErr::Custom(format!("invalid delegation payload: {e}"))))?;
         let delegation = Delegation::from_raw_bytes(info, raw_bytes.to_vec());
+        let verified = PreVerified::replicated_delegation(&delegation).await?;
         self.transact_verified_with_host_log(
             vec![Event::Delegation(Box::new(delegation))],
-            &PreVerified::default(),
+            &verified,
             false,
         )
         .await
@@ -4028,9 +4116,10 @@ where
         let info = crate::util::RevocationInfo::try_from(parsed)
             .map_err(|e| TxError::Db(DbErr::Custom(format!("invalid revocation payload: {e}"))))?;
         let revocation = Revocation::from_raw_bytes(info, raw_bytes.to_vec());
+        let verified = PreVerified::replicated_revocation(&revocation).await?;
         self.transact_verified_with_host_log(
             vec![Event::Revocation(Box::new(revocation))],
-            &PreVerified::default(),
+            &verified,
             false,
         )
         .await
@@ -4146,7 +4235,7 @@ where
             issued_at: entry.issued_at,
             facts: None,
             serialization: entry.origin_entry_hash.to_vec(),
-            serialization_format: 0,
+            serialization_format: invocation::SERIALIZATION_FORMAT_REPLICATED,
         }))
         .on_conflict(
             OnConflict::column(invocation::Column::Id)
@@ -5154,7 +5243,7 @@ where
                 self.named_keys,
                 self.space_purge_fence.as_deref(),
                 None,
-                Some((self.hlc.as_ref(), self.host_signer.as_ref())),
+                self.host_log_ctx(),
             )
             .await?;
 
@@ -6492,17 +6581,58 @@ async fn stored_revocation_target<C: ConnectionTrait>(db: &C, target: Hash) -> R
 /// signature never runs under a space lock. A hash names exact signed bytes,
 /// so a check cannot carry over to other bytes.
 #[derive(Default, Clone)]
-pub struct PreVerified(HashSet<Hash>);
+pub struct PreVerified {
+    checked: HashSet<Hash>,
+    /// Objects pulled from a replication peer's log (also in `checked`):
+    /// registered without the "valid now" time check.
+    replicated: HashSet<Hash>,
+}
 
 impl PreVerified {
+    fn from_checked(checked: HashSet<Hash>) -> Self {
+        Self {
+            checked,
+            replicated: HashSet::new(),
+        }
+    }
+
     pub(crate) fn contains(&self, hash: &Hash) -> bool {
-        self.0.contains(hash)
+        self.checked.contains(hash)
+    }
+
+    pub(crate) fn is_replicated(&self, hash: &Hash) -> bool {
+        self.replicated.contains(hash)
     }
 
     /// Both sets of checked signatures.
     pub fn union(mut self, other: PreVerified) -> Self {
-        self.0.extend(other.0);
+        self.checked.extend(other.checked);
+        self.replicated.extend(other.replicated);
         self
+    }
+
+    /// Check a replicated delegation's signature and mark it replicated.
+    async fn replicated_delegation<S: StorageSetup, K: Secrets>(
+        delegation: &Delegation,
+    ) -> Result<Self, TxError<S, K>> {
+        delegation::check_signature(&delegation.0.delegation).await?;
+        let id = delegation.content_hash();
+        Ok(Self {
+            checked: HashSet::from([id]),
+            replicated: HashSet::from([id]),
+        })
+    }
+
+    /// Check a replicated revocation's signature and mark it replicated.
+    async fn replicated_revocation<S: StorageSetup, K: Secrets>(
+        revocation: &Revocation,
+    ) -> Result<Self, TxError<S, K>> {
+        revocation::check_signature(&revocation.0.revocation).await?;
+        let id = crate::hash::hash(&revocation.1);
+        Ok(Self {
+            checked: HashSet::from([id]),
+            replicated: HashSet::from([id]),
+        })
     }
 
     /// Check `delegation`'s signature on `db`, outside any transaction; for a
@@ -6519,7 +6649,7 @@ impl PreVerified {
                 crate::renewal::preverify_lease_original(db, delegation, encryption).await?,
             );
         }
-        Ok(Self(checked))
+        Ok(Self::from_checked(checked))
     }
 
     /// Check `revocation`'s signature, outside any transaction.
@@ -6527,7 +6657,9 @@ impl PreVerified {
         revocation: &Revocation,
     ) -> Result<Self, TxError<S, K>> {
         revocation::check_signature(&revocation.0.revocation).await?;
-        Ok(Self(HashSet::from([crate::hash::hash(&revocation.1)])))
+        Ok(Self::from_checked(HashSet::from([crate::hash::hash(
+            &revocation.1,
+        )])))
     }
 }
 
@@ -6761,6 +6893,9 @@ pub(crate) async fn transact_verified<S: StorageSetup, K: Secrets>(
                 .any(|lease| lease.content_hash() == *hash)
             {
                 delegation::save_owner_renewal_lease(db, d, encryption, verified.contains(hash))
+                    .await?
+            } else if verified.is_replicated(hash) {
+                delegation::process_replicated(db, d, encryption, delegated_sql_caveats, named_keys)
                     .await?
             } else {
                 delegation::process_with(
@@ -7158,7 +7293,7 @@ pub(crate) async fn transact_verified<S: StorageSetup, K: Secrets>(
                 Event::Delegation(_) => None,
             };
             match event {
-                Event::Delegation(d) => {
+                Event::Delegation(_) => {
                     // Already registered atomically before epoch construction.
                     // Do not call delegation::process again.
                     if let Some(reg) = registered.get(&hash) {
@@ -7172,9 +7307,6 @@ pub(crate) async fn transact_verified<S: StorageSetup, K: Secrets>(
                             .collect();
                         affected.sort_by_key(|s| s.to_string());
                         if !affected.is_empty() {
-                            use base64::Engine as _;
-                            let raw_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD
-                                .encode(d.serialized_bytes());
                             let object_id_hex = hex::encode(Vec::<u8>::from(hash));
                             let cid = hash.to_cid(0x55).to_string();
                             for space in affected {
@@ -7189,7 +7321,6 @@ pub(crate) async fn transact_verified<S: StorageSetup, K: Secrets>(
                                     auth_kind: "delegation".to_string(),
                                     object_id_hex: object_id_hex.clone(),
                                     cid: cid.clone(),
-                                    raw_b64: raw_b64.clone(),
                                 };
                                 let payload_json = serde_json::to_string(&payload)
                                     .map_err(|e| DbErr::Custom(e.to_string()))?;
@@ -7303,8 +7434,11 @@ pub(crate) async fn transact_verified<S: StorageSetup, K: Secrets>(
                             .one(db)
                             .await?
                             .is_none();
-                    let raw_bytes = r.serialized_bytes().to_vec();
-                    revocation::process_with(db, *r, verified.contains(&hash)).await?;
+                    if verified.is_replicated(&hash) {
+                        revocation::process_replicated(db, *r).await?;
+                    } else {
+                        revocation::process_with(db, *r, verified.contains(&hash)).await?;
+                    }
                     for (space, (_, _, _, hashes)) in &space_order {
                         if hashes.contains_key(&hash) {
                             crate::request_telemetry::observe_space(space);
@@ -7319,9 +7453,6 @@ pub(crate) async fn transact_verified<S: StorageSetup, K: Secrets>(
                                 .collect();
                             affected.sort_by_key(|s| s.to_string());
                             if !affected.is_empty() {
-                                use base64::Engine as _;
-                                let raw_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD
-                                    .encode(&raw_bytes);
                                 let object_id_hex = hex::encode(Vec::<u8>::from(hash));
                                 let cid = hash.to_cid(0x55).to_string();
                                 for space in affected {
@@ -7336,7 +7467,6 @@ pub(crate) async fn transact_verified<S: StorageSetup, K: Secrets>(
                                         auth_kind: "revocation".to_string(),
                                         object_id_hex: object_id_hex.clone(),
                                         cid: cid.clone(),
-                                        raw_b64: raw_b64.clone(),
                                     };
                                     let payload_json = serde_json::to_string(&payload)
                                         .map_err(|e| DbErr::Custom(e.to_string()))?;
@@ -7430,7 +7560,11 @@ pub(crate) async fn transact_verified<S: StorageSetup, K: Secrets>(
                     .await?;
                 }
                 Event::Revocation(r) => {
-                    revocation::process_with(db, *r, verified.contains(&hash)).await?;
+                    if verified.is_replicated(&hash) {
+                        revocation::process_replicated(db, *r).await?;
+                    } else {
+                        revocation::process_with(db, *r, verified.contains(&hash)).await?;
+                    }
                 }
             };
         }
@@ -20193,5 +20327,132 @@ mod test {
         ] {
             assert_eq!(state.lifecycle(id, now).unwrap().status, expected);
         }
+    }
+}
+
+#[cfg(test)]
+mod replicated_auth_tests {
+    use super::*;
+    use crate::{keys::StaticSecret, storage::memory::MemoryStore};
+    use sea_orm::{ConnectOptions, Database};
+    use tinycloud_auth::{
+        resolver::DID_METHODS,
+        ssi::{
+            claims::jwt::NumericDate,
+            jwk::{Algorithm, JWK},
+            ucan::Payload,
+        },
+        ucan_capabilities_object::Capabilities,
+    };
+
+    fn did_and_vm(key: &JWK) -> (String, String) {
+        let did = DID_METHODS.generate(key, "key").unwrap().to_string();
+        let vm = format!("{did}#{}", did.rsplit(':').next().unwrap());
+        (did, vm)
+    }
+
+    /// A UCAN delegation from `issuer` to `audience` valid in
+    /// `[not_before, expires)` (unix seconds).
+    fn signed_delegation(
+        issuer: &JWK,
+        audience: &str,
+        resource: &str,
+        parents: &[tinycloud_auth::ipld_core::cid::Cid],
+        not_before: i64,
+        expires: i64,
+    ) -> Vec<u8> {
+        let mut caps = Capabilities::<serde_json::Value>::new();
+        caps.with_action(
+            resource.parse().unwrap(),
+            "tinycloud.kv/get".parse().unwrap(),
+            [std::collections::BTreeMap::new()],
+        );
+        let (_, vm) = did_and_vm(issuer);
+        Payload::<serde_json::Value> {
+            issuer: vm.parse().unwrap(),
+            audience: audience.parse().unwrap(),
+            not_before: Some(NumericDate::try_from_seconds(not_before as f64).unwrap()),
+            expiration: NumericDate::try_from_seconds(expires as f64).unwrap(),
+            nonce: Some(uuid::Uuid::new_v4().to_string()),
+            facts: None,
+            proof: parents.to_vec(),
+            attenuation: caps,
+        }
+        .sign(Algorithm::EdDSA, issuer)
+        .unwrap()
+        .encode()
+        .unwrap()
+        .into_bytes()
+    }
+
+    async fn stored(db: &sea_orm::DbConn, bytes: &[u8]) -> bool {
+        delegation::Entity::find_by_id(crate::hash::hash(bytes))
+            .one(db)
+            .await
+            .unwrap()
+            .is_some()
+    }
+
+    /// A delegation that expired before a peer pulled it, and a child of an
+    /// expired parent, are stored as-is; applying either again is a no-op.
+    #[tokio::test]
+    async fn replicated_delegations_are_stored_after_they_expire() {
+        let conn = Database::connect(ConnectOptions::new("sqlite::memory:".to_string()))
+            .await
+            .unwrap();
+        let db = SpaceDatabase::new(
+            conn.clone(),
+            MemoryStore::default(),
+            StaticSecret::new([0u8; 32].to_vec()).unwrap(),
+        )
+        .await
+        .unwrap();
+
+        let owner = JWK::generate_ed25519().unwrap();
+        let (owner_did, _) = did_and_vm(&owner);
+        let session = JWK::generate_ed25519().unwrap();
+        let (session_did, _) = did_and_vm(&session);
+        let (other_did, _) = did_and_vm(&JWK::generate_ed25519().unwrap());
+        let space = format!(
+            "tinycloud:{}:default",
+            owner_did.strip_prefix("did:").unwrap()
+        );
+        let resource = format!("{space}/kv/items/x");
+
+        let now = OffsetDateTime::now_utc().unix_timestamp();
+        let root = signed_delegation(&owner, &session_did, &resource, &[], now - 600, now - 300);
+        let root_cid = crate::hash::hash(&root).to_cid(0x55);
+        let child = signed_delegation(
+            &session,
+            &other_did,
+            &resource,
+            &[root_cid],
+            now - 590,
+            now - 310,
+        );
+
+        if let Err(error) = db.apply_replicated_delegation(&root).await {
+            panic!("expired replicated delegation is stored: {error}");
+        }
+        if let Err(error) = db.apply_replicated_delegation(&child).await {
+            panic!("child of an expired replicated parent is stored: {error}");
+        }
+        assert!(stored(&conn, &root).await);
+        assert!(stored(&conn, &child).await);
+
+        if let Err(error) = db.apply_replicated_delegation(&root).await {
+            panic!("an already stored replicated delegation is accepted: {error}");
+        }
+
+        // The usual path still refuses the expired delegation.
+        let fresh = signed_delegation(&owner, &session_did, &resource, &[], now - 600, now - 300);
+        let parsed =
+            tinycloud_auth::authorization::TinyCloudDelegation::from_bytes(&fresh).unwrap();
+        let info = DelegationInfo::try_from(parsed).unwrap();
+        assert!(db
+            .delegate(Delegation::from_raw_bytes(info, fresh.clone()))
+            .await
+            .is_err());
+        assert!(!stored(&conn, &fresh).await);
     }
 }

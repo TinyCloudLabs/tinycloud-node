@@ -95,8 +95,23 @@ pub struct Config {
 pub struct StaticPeerConfig {
     pub did: String,
     pub url: String,
+    /// Spaces replicated with this peer: an explicit list of space IDs, or
+    /// `["*"]` for every space. Empty means none.
     #[serde(default)]
     pub spaces: Vec<String>,
+}
+
+/// `spaces` entry that matches every space.
+pub const ALL_SPACES: &str = "*";
+
+impl StaticPeerConfig {
+    pub fn all_spaces(&self) -> bool {
+        self.spaces.iter().any(|s| s == ALL_SPACES)
+    }
+
+    pub fn covers(&self, space: &str) -> bool {
+        self.spaces.iter().any(|s| s == ALL_SPACES || s == space)
+    }
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Hash, PartialEq, Eq)]
@@ -107,6 +122,11 @@ pub struct ReplicationConfig {
     #[serde(default)]
     pub peers: Vec<StaticPeerConfig>,
     pub registry_url: Option<String>,
+    /// Days of `host_log` history kept for peers to pull; older entries are
+    /// pruned (each log's newest entry is always kept). `0` keeps everything.
+    /// A peer whose cursor falls behind the kept range can no longer catch
+    /// up from this node's log.
+    pub log_retention_days: u64,
 }
 
 impl Default for ReplicationConfig {
@@ -116,7 +136,17 @@ impl Default for ReplicationConfig {
             poll_interval_ms: 5_000,
             peers: Vec::new(),
             registry_url: None,
+            log_retention_days: 0,
         }
+    }
+}
+
+impl ReplicationConfig {
+    /// Whether this node has anyone to replicate with: static peers or a
+    /// registry. The registry admission configured for the node counts too
+    /// (`registry_admission`).
+    pub fn has_peer_source(&self, registry_admission: bool) -> bool {
+        !self.peers.is_empty() || self.registry_url.is_some() || registry_admission
     }
 }
 

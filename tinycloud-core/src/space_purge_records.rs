@@ -533,6 +533,17 @@ async fn snapshot(
             .all(tx)
             .await?
         {
+            if row.serialization_format == invocation::SERIALIZATION_FORMAT_REPLICATED {
+                // A replicated write's row records only its origin log
+                // entry; it carries no signed invocation and grants nothing.
+                graph
+                    .records
+                    .entry(row.id)
+                    .or_default()
+                    .kinds
+                    .insert("invocation");
+                continue;
+            }
             let bytes = maybe_decrypt(
                 encryption,
                 &row.serialization,

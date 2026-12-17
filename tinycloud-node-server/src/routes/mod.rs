@@ -537,7 +537,11 @@ fn build_info(
     if config.sql.delegated_caveats_enforced {
         features.push("sql-delegated-caveats-v1");
     }
-    if config.replication.enabled {
+    if config.replication.enabled
+        && config
+            .replication
+            .has_peer_source(config.spaces.registry_v2.is_some())
+    {
         features.push("kv-host-replication-v1");
     }
     NodeInfo {
