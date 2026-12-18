@@ -170,13 +170,32 @@ pub fn validate_binding_id(id: &str) -> bool {
     }
 }
 
+/// Whether two principal DIDs name the same principal (`actual`, `expected`).
+pub type PrincipalMatcher = fn(&str, &str) -> bool;
+
+fn exact_principal_match(actual: &str, expected: &str) -> bool {
+    actual == expected
+}
+
 impl BindingSpec {
     /// Admits the binding with the function `artifact` (the WebAssembly
-    /// bytes the CID names).
+    /// bytes the CID names). A confirmation's `confirmed_by` must equal the
+    /// owner DID byte for byte; see [`Self::admit_with_principal_matcher`].
     pub fn admit(
         self,
         artifact: &[u8],
         ctx: &AdmissionContext<'_>,
+    ) -> Result<AdmittedBinding, BindingError> {
+        self.admit_with_principal_matcher(artifact, ctx, exact_principal_match)
+    }
+
+    /// As [`Self::admit`], comparing a confirmation's `confirmed_by` with the
+    /// owner DID by `principal_matches(confirmed_by, owner_did)`.
+    pub fn admit_with_principal_matcher(
+        self,
+        artifact: &[u8],
+        ctx: &AdmissionContext<'_>,
+        principal_matches: PrincipalMatcher,
     ) -> Result<AdmittedBinding, BindingError> {
         if !validate_binding_id(&self.binding_id) {
             return Err(BindingError::InvalidBindingId);
@@ -206,7 +225,7 @@ impl BindingSpec {
             return Err(BindingError::PresentationUnavailable);
         }
         let schema_hash = self.output_schema.hash_hex();
-        if let Some(reason) = self.confirmation_reason(&schema_hash, ctx) {
+        if let Some(reason) = self.confirmation_reason(&schema_hash, ctx, principal_matches) {
             return Err(BindingError::CustomCodeNeedsConfirmation {
                 function_cid: self.function_cid,
                 output_schema_hash_hex: schema_hash,
@@ -226,6 +245,7 @@ impl BindingSpec {
         &self,
         schema_hash: &str,
         ctx: &AdmissionContext<'_>,
+        principal_matches: PrincipalMatcher,
     ) -> Option<ConfirmationReason> {
         let reason = match &self.provenance {
             Provenance::Custom => ConfirmationReason::CustomCode,
@@ -245,7 +265,7 @@ impl BindingSpec {
             Some(c)
                 if c.function_cid == self.function_cid
                     && c.output_schema_hash_hex == schema_hash
-                    && c.confirmed_by == ctx.owner_did =>
+                    && principal_matches(&c.confirmed_by, ctx.owner_did) =>
             {
                 None
             }
@@ -435,6 +455,50 @@ pub(crate) mod tests {
         let admitted = s.admit(&artifact(), &ctx(&NoTemplates, Some(&ok))).unwrap();
         assert_eq!(admitted.limits().daily_calls, DailyCallLimit::Limited(10));
         assert_eq!(admitted.limits().max_duration_ms, 100);
+    }
+
+    #[test]
+    fn confirmation_owner_is_compared_with_the_principal_matcher() {
+        fn ignore_ascii_case(actual: &str, expected: &str) -> bool {
+            actual.eq_ignore_ascii_case(expected)
+        }
+        let s = spec(Provenance::Custom, &primary(), 10);
+        let other_spelling = CustomCodeConfirmation {
+            function_cid: s.function_cid,
+            output_schema_hash_hex: s.output_schema.hash_hex(),
+            confirmed_by: OWNER.to_ascii_uppercase(),
+        };
+        assert!(matches!(
+            s.clone()
+                .admit(&artifact(), &ctx(&NoTemplates, Some(&other_spelling))),
+            Err(BindingError::CustomCodeNeedsConfirmation {
+                reason: ConfirmationReason::ConfirmationDoesNotMatch,
+                ..
+            })
+        ));
+        assert!(s
+            .clone()
+            .admit_with_principal_matcher(
+                &artifact(),
+                &ctx(&NoTemplates, Some(&other_spelling)),
+                ignore_ascii_case,
+            )
+            .is_ok());
+        let someone_else = CustomCodeConfirmation {
+            confirmed_by: "did:key:z6MkSomeoneElse".into(),
+            ..other_spelling
+        };
+        assert!(matches!(
+            s.admit_with_principal_matcher(
+                &artifact(),
+                &ctx(&NoTemplates, Some(&someone_else)),
+                ignore_ascii_case,
+            ),
+            Err(BindingError::CustomCodeNeedsConfirmation {
+                reason: ConfirmationReason::ConfirmationDoesNotMatch,
+                ..
+            })
+        ));
     }
 
     #[test]

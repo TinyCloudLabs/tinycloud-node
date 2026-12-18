@@ -19,7 +19,7 @@ pub fn ability_matches(held: &str, required: &str) -> bool {
 /// Path containment per service.
 pub fn path_contains(service: &str, auth: &str, req: &str) -> bool {
     match service {
-        "tinycloud.sql" => auth == req,
+        "tinycloud.sql" | "tinycloud.compute" => auth == req,
         _ => {
             if auth == req {
                 return true;

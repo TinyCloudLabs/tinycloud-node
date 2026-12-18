@@ -29,10 +29,14 @@ use wasmtime::{
 };
 
 use crate::limits::ComputeLimits;
-use crate::wasi::{self, OutputOverflow, ProcExit, WasiCtx};
+use crate::wasi::{self, NoHostCalls, OutputOverflow, ProcExit, WasiCtx};
+
+pub use crate::wasi::{HostCallError, HostCallHandler};
 
 /// The default epoch tick.
 pub const DEFAULT_EPOCH_TICK: Duration = Duration::from_millis(10);
+/// Pinned Wasmtime version recorded in precompiled artifact cache metadata.
+pub const WASMTIME_VERSION: &str = "51.0.1";
 const MAX_TABLES: usize = 4;
 
 /// The code generator a call runs on.
@@ -199,6 +203,11 @@ impl PrecompiledArtifact {
     }
 }
 
+/// Computes the Blake3-256 digest of `bytes`.
+pub fn blake3_digest(bytes: &[u8]) -> [u8; 32] {
+    *blake3::hash(bytes).as_bytes()
+}
+
 struct EpochTicker {
     stop: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
@@ -240,6 +249,9 @@ fn base_config() -> Config {
     // `Config::wasm_threads(false)`; that method exists only with Wasmtime's
     // `threads` crate feature, which this crate leaves out.
     config.wasm_features(WasmFeatures::THREADS, false);
+    config.parallel_compilation(false);
+    // Keep seccomp-bpf denying `SYS_memfd_create` while allowing module instantiation.
+    config.memory_init_cow(false);
     config.cranelift_opt_level(OptLevel::Speed);
     config
 }
@@ -359,6 +371,32 @@ impl ComputeRuntime {
         Ok(PrecompiledArtifact::new(tier, bytes))
     }
 
+    /// Compiles `wasm` for `tier` inside a single-threaded, ticker-free
+    /// engine for worker-isolated compilation.
+    pub fn precompile_isolated(
+        tier: ExecutionTier,
+        wasm: &[u8],
+    ) -> Result<PrecompiledArtifact, ExecutionError> {
+        let mut config = match tier {
+            ExecutionTier::Pulley => {
+                let mut c = base_config();
+                c.target("pulley64").map_err(engine_error)?;
+                c
+            }
+            ExecutionTier::Cranelift => native_config(),
+        };
+        config.parallel_compilation(false);
+        let engine = Engine::new(&config).map_err(engine_error)?;
+        let module = Module::new(&engine, wasm).map_err(|e| ExecutionError::Compile {
+            message: format!("{e:#}"),
+        })?;
+        check_shape(&module)?;
+        let bytes = module.serialize().map_err(|e| ExecutionError::Compile {
+            message: format!("{e:#}"),
+        })?;
+        Ok(PrecompiledArtifact::new(tier, bytes))
+    }
+
     /// Loads an artifact from [`Self::precompile`].
     pub fn load_precompiled(
         &self,
@@ -379,6 +417,25 @@ impl ComputeRuntime {
         limits: &ComputeLimits,
         invocation_unix_secs: u64,
     ) -> Result<ExecutionReport, ExecutionError> {
+        self.execute_with_host(
+            function,
+            input,
+            limits,
+            invocation_unix_secs,
+            Box::new(NoHostCalls),
+        )
+    }
+
+    /// Runs `function` once with `input` on stdin and `host` serving
+    /// `tinycloud_compute_v1` capability calls under `limits`.
+    pub fn execute_with_host(
+        &self,
+        function: &CompiledFunction,
+        input: &[u8],
+        limits: &ComputeLimits,
+        invocation_unix_secs: u64,
+        host: Box<dyn HostCallHandler>,
+    ) -> Result<ExecutionReport, ExecutionError> {
         if input.len() as u64 > limits.max_input_bytes {
             return Err(ExecutionError::InputTooLarge {
                 len: input.len() as u64,
@@ -387,12 +444,7 @@ impl ComputeRuntime {
         }
         let engine = self.engine(function.tier);
         let state = HostState {
-            wasi: WasiCtx::new(
-                input.to_vec(),
-                limits.max_output_bytes,
-                invocation_unix_secs,
-                limits.max_random_bytes,
-            ),
+            wasi: WasiCtx::new(input.to_vec(), limits, invocation_unix_secs, host),
             limiter: Limiter {
                 max_memory: usize::try_from(limits.max_memory_bytes).unwrap_or(usize::MAX),
                 max_table_elements: usize::try_from(limits.max_table_elements)
@@ -474,9 +526,11 @@ fn deserialize(engine: &Engine, artifact: &PrecompiledArtifact) -> Result<Module
 
 fn check_shape(module: &Module) -> Result<(), ExecutionError> {
     for import in module.imports() {
-        let allowed = import.module() == wasi::MODULE
-            && wasi::PROVIDED.contains(&import.name())
-            && matches!(import.ty(), ExternType::Func(_));
+        let allowed_wasi =
+            import.module() == wasi::MODULE && wasi::PROVIDED.contains(&import.name());
+        let allowed_host =
+            import.module() == wasi::HOST_MODULE && wasi::HOST_PROVIDED.contains(&import.name());
+        let allowed = (allowed_wasi || allowed_host) && matches!(import.ty(), ExternType::Func(_));
         if !allowed {
             return Err(ExecutionError::ModuleShape {
                 message: format!("unsupported import {}::{}", import.module(), import.name()),
@@ -588,6 +642,34 @@ impl ResourceLimiter for Limiter {
 mod tests {
     use super::*;
     use crate::limits::{FuelLimit, MIB};
+
+    #[test]
+    fn wasmtime_version_matches_the_pinned_dependency() {
+        let manifest = include_str!("../Cargo.toml");
+        let pin = format!("wasmtime = {{ version = \"={WASMTIME_VERSION}\"");
+        assert!(
+            manifest.lines().any(|line| line.starts_with(&pin)),
+            "tinycloud-compute/Cargo.toml must pin wasmtime to ={WASMTIME_VERSION}"
+        );
+
+        let lock_path = concat!(env!("CARGO_MANIFEST_DIR"), "/../Cargo.lock");
+        let lock = std::fs::read_to_string(lock_path).expect("read workspace Cargo.lock");
+        let locked: Vec<&str> = lock
+            .split("[[package]]")
+            .filter(|entry| entry.lines().any(|line| line == "name = \"wasmtime\""))
+            .filter_map(|entry| {
+                entry
+                    .lines()
+                    .find_map(|line| line.strip_prefix("version = \""))
+                    .and_then(|v| v.strip_suffix('"'))
+            })
+            .collect();
+        assert_eq!(
+            locked,
+            vec![WASMTIME_VERSION],
+            "Cargo.lock wasmtime version"
+        );
+    }
 
     const ECHO: &str = r#"
     (module
@@ -837,5 +919,62 @@ mod tests {
         config.signals_based_traps(false);
         let error = Engine::new(&config).err().unwrap();
         assert!(format!("{error:#}").contains("spectre"), "{error:#}");
+    }
+
+    #[test]
+    fn isolated_precompile_artifacts_load_and_run_in_runtime() {
+        let rt = ComputeRuntime::new().unwrap();
+        let wasm = wat::parse_str(ECHO).unwrap();
+        for tier in TIERS {
+            let art = ComputeRuntime::precompile_isolated(tier, &wasm).unwrap();
+            let f = rt.load_precompiled(&art).unwrap();
+            let r = rt
+                .execute(&f, br#"{"isolated":true}"#, &limits(), 0)
+                .unwrap();
+            assert_eq!(r.output, br#"{"isolated":true}"#);
+        }
+    }
+
+    #[test]
+    fn host_call_bridge_executes_and_enforces_budget() {
+        struct EchoHost;
+        impl HostCallHandler for EchoHost {
+            fn call(&mut self, request: &[u8]) -> Result<Vec<u8>, HostCallError> {
+                Ok(request.to_vec())
+            }
+        }
+        let wat = r#"
+        (module
+          (import "tinycloud_compute_v1" "host_call" (func $hc (param i32 i32 i32) (result i32)))
+          (import "tinycloud_compute_v1" "host_read_response" (func $hr (param i32 i32) (result i32)))
+          (import "wasi_snapshot_preview1" "fd_write" (func $write (param i32 i32 i32 i32) (result i32)))
+          (memory (export "memory") 1)
+          (data (i32.const 64) "{\"op\":\"ping\"}")
+          (func (export "_start")
+            ;; call host_call(64, 13, 128)
+            (if (i32.ne (call $hc (i32.const 64) (i32.const 13) (i32.const 128)) (i32.const 0))
+              (then (unreachable)))
+            ;; read response into 256
+            (if (i32.ne (call $hr (i32.const 256) (i32.load (i32.const 128))) (i32.const 0))
+              (then (unreachable)))
+            ;; write response to stdout
+            (i32.store (i32.const 0) (i32.const 256))
+            (i32.store (i32.const 4) (i32.load (i32.const 128)))
+            (drop (call $write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 16)))
+            ;; second call exceeds max_host_calls=1 when configured
+            (drop (call $hc (i32.const 64) (i32.const 13) (i32.const 128)))
+          ))
+        "#;
+        let rt = ComputeRuntime::new().unwrap();
+        let wasm = wat::parse_str(wat).unwrap();
+        for tier in TIERS {
+            let func = rt.compile(tier, &wasm).unwrap();
+            let mut l = limits();
+            l.max_host_calls = 1;
+            let r = rt
+                .execute_with_host(&func, b"", &l, 0, Box::new(EchoHost))
+                .unwrap();
+            assert_eq!(r.output, br#"{"op":"ping"}"#);
+        }
     }
 }

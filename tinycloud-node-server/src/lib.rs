@@ -937,6 +937,18 @@ pub fn resolve_runtime_config(tinycloud_config: &Config) -> Result<Config> {
             || !resolved.storage.database().starts_with("mysql"),
         "kv_erasure dry_run excludes MySQL"
     );
+    // Compute quota admission relies on PostgreSQL row locks or the SQLite
+    // writer lock to keep daily call counts exact under concurrency.
+    anyhow::ensure!(
+        !resolved.compute.enabled || !resolved.storage.database().starts_with("mysql"),
+        "compute requires PostgreSQL or SQLite"
+    );
+    // Compute bindings, their roots and daily call counts are held by the
+    // host they were bound on.
+    anyhow::ensure!(
+        !resolved.compute.enabled || !resolved.replication.enabled,
+        "compute requires single-host mode"
+    );
 
     resolved
         .storage
@@ -1168,13 +1180,34 @@ pub async fn app_with_control(
     tinycloud_config: &Config,
     control: Option<ControlPlaneHandle>,
 ) -> Result<Rocket<Build>> {
-    Box::pin(app_with_control_inner(config, tinycloud_config, control)).await
+    Box::pin(app_with_control_inner(
+        config,
+        tinycloud_config,
+        control,
+        None,
+    ))
+    .await
+}
+
+pub async fn app_with_compute_worker(
+    config: &Figment,
+    tinycloud_config: &Config,
+    worker_program: std::path::PathBuf,
+) -> Result<Rocket<Build>> {
+    Box::pin(app_with_control_inner(
+        config,
+        tinycloud_config,
+        None,
+        Some(worker_program),
+    ))
+    .await
 }
 
 async fn app_with_control_inner(
     config: &Figment,
     tinycloud_config: &Config,
     control: Option<ControlPlaneHandle>,
+    worker_program: Option<std::path::PathBuf>,
 ) -> Result<Rocket<Build>> {
     // TC-887: the at-rest root variables, out of the environment before
     // anything else reads it (`main` already took them; tests haven't).
@@ -1982,6 +2015,12 @@ async fn app_with_control_inner(
     } else {
         None
     };
+    let mut compute_service =
+        compute::ComputeService::new(tinycloud_config.compute.clone(), key_setup.clone())
+            .map_err(anyhow::Error::msg)?;
+    if let Some(program) = worker_program {
+        compute_service = compute_service.with_worker_program(program);
+    }
     Ok(build_rocket(RocketBuildInputs {
         config,
         tinycloud_config: &tinycloud_config,
@@ -2026,6 +2065,7 @@ async fn app_with_control_inner(
         deletion_ledger_backup,
         archive_store,
         archive_provider,
+        compute_service,
     }))
 }
 
@@ -2109,6 +2149,7 @@ struct RocketBuildInputs<'a> {
         Option<Arc<storage::deletion_ledger_backup::DeletionLedgerBackupCoordinator>>,
     archive_store: Option<crate::storage::read_audit_archive::ReadAuditArchiveStoreHandle>,
     archive_provider: Option<Arc<dyn tinycloud_core::at_rest::DataKeyProvider>>,
+    compute_service: compute::ComputeService,
 }
 
 fn build_rocket(inputs: RocketBuildInputs<'_>) -> Rocket<Build> {
@@ -2156,6 +2197,7 @@ fn build_rocket(inputs: RocketBuildInputs<'_>) -> Rocket<Build> {
         deletion_ledger_backup,
         archive_store,
         archive_provider,
+        compute_service,
     } = inputs;
 
     let sql_service_for_leases = sql_service.clone();
@@ -2459,7 +2501,8 @@ fn build_rocket(inputs: RocketBuildInputs<'_>) -> Rocket<Build> {
         .manage(policy_v3_runtime)
         .manage(seed_conn.clone())
         .manage(staging_store)
-        .manage(replicator);
+        .manage(replicator)
+        .manage(compute_service);
     let rocket = if replication_enabled {
         rocket.attach(AdHoc::on_liftoff("host-replicator", move |rocket| {
             let replicator = replicator_worker.clone();
@@ -2595,6 +2638,18 @@ fn build_rocket(inputs: RocketBuildInputs<'_>) -> Rocket<Build> {
                 })
             },
         ))
+    } else {
+        rocket
+    };
+
+    let rocket = if tinycloud_config.compute.enabled {
+        rocket.mount(
+            "/",
+            routes::compute::compute_routes()
+                .into_iter()
+                .map(tracing::instrument_route)
+                .collect::<Vec<_>>(),
+        )
     } else {
         rocket
     };

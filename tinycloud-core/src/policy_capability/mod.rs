@@ -1105,6 +1105,18 @@ mod tests {
     }
 
     #[test]
+    fn compute_capabilities_are_never_implied() {
+        for ability in [
+            "tinycloud.compute/deploy",
+            "tinycloud.compute/bind",
+            "tinycloud.compute/execute",
+            "tinycloud.compute/list",
+        ] {
+            assert_never_implied(ability);
+        }
+    }
+
+    #[test]
     fn resolve_alias_reexport_matches_generated() {
         assert_eq!(resolve_alias("tinycloud.kv/delete"), "tinycloud.kv/del");
         assert_eq!(resolve_alias("tinycloud.kv/del"), "tinycloud.kv/del");

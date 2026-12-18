@@ -32,8 +32,8 @@ use super::{
 };
 
 const MAX_RESPONSE_SIZE: usize = 10 * 1024 * 1024; // 10MB
-const MAX_BOUNDED_QUERY_ROWS: usize = 1_000;
-const MAX_BOUNDED_QUERY_BYTES: usize = 4 * 1024 * 1024;
+pub const MAX_BOUNDED_QUERY_ROWS: usize = 1_000;
+pub const MAX_BOUNDED_QUERY_BYTES: usize = 4 * 1024 * 1024;
 
 enum DbMessage {
     Publication {

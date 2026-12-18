@@ -189,6 +189,10 @@ pub enum DelegationError {
     PolicyRootRequiresConjunctiveSession,
     #[error("policy-descendant-fact-invalid")]
     PolicyDescendantFactInvalid,
+    /// A compute binding root is held by the node it was bound on: it is
+    /// never a parent, and a replicated copy is not registered.
+    #[error("compute-authority-root-non-transferable")]
+    ComputeRootNonTransferable,
     /// W1: child caveats are not a subset of the parent's caveats — the
     /// child dropped, widened, or replaced a constrained-statements caveat
     /// the parent carried (audit P0 finding 1). Maps to the spec rejection
@@ -656,6 +660,59 @@ async fn validate_with_encryption<C: ConnectionTrait>(
         return Err(DelegationError::UnauthorizedDelegator(delegation.delegator.clone()).into());
     }
     refuse_retired_delegator(db, delegation).await?;
+    validate_grant(
+        db,
+        delegation,
+        delegated_sql_caveats,
+        named_keys,
+        renewal_identity,
+        encryption,
+        check_time,
+    )
+    .await
+}
+
+/// Whether the issuer of `delegation`, a stored compute binding root, still
+/// holds what it grants: the delegation rules a new registration is checked
+/// against (capability rules, cited parents present, unrevoked, within their
+/// windows and containing every capability with its caveats), at the current
+/// time. A policy root or session is never a compute binding root.
+pub async fn issuer_holds_grant<C: ConnectionTrait>(
+    db: &C,
+    delegation: &util::DelegationInfo,
+    delegated_sql_caveats: bool,
+    named_keys: bool,
+    renewal_identity: Option<(&str, &str, u64)>,
+    encryption: Option<&ColumnEncryption>,
+) -> Result<(), Error> {
+    if is_policy_root(&delegation.delegation) || is_policy_session(&delegation.delegation) {
+        return Err(DelegationError::UnauthorizedDelegator(delegation.delegator.clone()).into());
+    }
+    if renewal_identity.is_some_and(|(_, renewer_did, _)| delegation.delegator == renewer_did) {
+        return Err(DelegationError::UnauthorizedDelegator(delegation.delegator.clone()).into());
+    }
+    validate_grant(
+        db,
+        delegation,
+        delegated_sql_caveats,
+        named_keys,
+        renewal_identity,
+        encryption,
+        true,
+    )
+    .await
+}
+
+/// The rules on what `delegation` grants and on the parents it cites.
+async fn validate_grant<C: ConnectionTrait>(
+    db: &C,
+    delegation: &util::DelegationInfo,
+    delegated_sql_caveats: bool,
+    named_keys: bool,
+    renewal_identity: Option<(&str, &str, u64)>,
+    encryption: Option<&ColumnEncryption>,
+    check_time: bool,
+) -> Result<(), Error> {
     refuse_renewal_lease_parents(db, delegation).await?;
     check_capability_rules(delegation, delegated_sql_caveats, named_keys)?;
 
@@ -684,11 +741,20 @@ async fn validate_with_encryption<C: ConnectionTrait>(
                 }
             })?;
             check_no_terminal_in_parent_closure(&graph, &parent_ids)?;
-            if parent_ids.iter().all(|id| graph.delegation(id).is_some()) {
-                Ok(())
-            } else {
-                Err(DelegationError::MissingParents.into())
+            let mut parents = Vec::with_capacity(parent_ids.len());
+            for id in &parent_ids {
+                let Some(parent) = graph.delegation(id) else {
+                    return Err(DelegationError::MissingParents.into());
+                };
+                parents.push(parent);
             }
+            if parents
+                .iter()
+                .any(|parent| model_is_compute_root(parent, encryption))
+            {
+                return Err(DelegationError::ComputeRootNonTransferable.into());
+            }
+            Ok(())
         }
         // Policy roots are owner-signed control-plane roots.  They are
         // admitted into the ordinary graph during policy registration, but
@@ -782,6 +848,12 @@ async fn validate_with_encryption<C: ConnectionTrait>(
             // collapsing AND into ordinary any-parent behavior.
             if all_parents.is_empty() {
                 return Err(DelegationError::MissingParents.into());
+            }
+            if all_parents
+                .iter()
+                .any(|parent| model_is_compute_root(parent, encryption))
+            {
+                return Err(DelegationError::ComputeRootNonTransferable.into());
             }
 
             // A revoked grant cannot authorize new descendants. Check both
@@ -1436,6 +1508,103 @@ fn is_policy_root(delegation: &TinyCloudDelegation) -> bool {
 const POLICY_ROOT_FACT_KEY: &str = "xyz.tinycloud.policy/root-profile";
 const POLICY_SESSION_FACT_KEY: &str = "xyz.tinycloud.policy/session-fact";
 
+/// UCAN fact key naming a compute binding root profile. A delegation carrying
+/// it authorizes one compute binding on the node it was bound on; it is never
+/// a parent of another delegation and is not replicated.
+pub const COMPUTE_ROOT_FACT_KEY: &str = "xyz.tinycloud.compute/root-profile";
+
+/// The value under [`COMPUTE_ROOT_FACT_KEY`] in the first signed fact object
+/// carrying it.
+fn signed_compute_root_fact(delegation: &TinyCloudDelegation) -> Option<serde_json::Value> {
+    let TinyCloudDelegation::Ucan(ucan) = delegation else {
+        return None;
+    };
+    ucan.payload()
+        .facts
+        .as_ref()?
+        .iter()
+        .filter_map(serde_json::Value::as_object)
+        .find_map(|object| object.get(COMPUTE_ROOT_FACT_KEY).cloned())
+}
+
+/// Whether `delegation` is a UCAN carrying a compute binding root profile fact.
+pub fn is_compute_root(delegation: &TinyCloudDelegation) -> bool {
+    signed_compute_root_fact(delegation).is_some()
+}
+
+#[derive(serde::Deserialize)]
+struct UcanFactsPeek {
+    fct: Option<Vec<UcanFactPeek>>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum UcanFactPeek {
+    Object(BTreeMap<String, serde::de::IgnoredAny>),
+    Other(serde::de::IgnoredAny),
+}
+
+/// Whether plaintext delegation bytes are a UCAN carrying the compute binding
+/// root profile fact. Reads only the JWT payload's `fct` keys.
+pub fn stored_bytes_have_compute_root_fact(bytes: &[u8]) -> bool {
+    use base64::Engine as _;
+    let Ok(token) = std::str::from_utf8(bytes) else {
+        return false;
+    };
+    let mut parts = token.trim().split('.');
+    let (Some(_header), Some(payload), Some(_signature), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    let Ok(decoded) = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(payload) else {
+        return false;
+    };
+    serde_json::from_slice::<UcanFactsPeek>(&decoded).is_ok_and(|peek| {
+        peek.fct.is_some_and(|facts| {
+            facts.iter().any(|fact| {
+                matches!(fact, UcanFactPeek::Object(object)
+                    if object.contains_key(COMPUTE_ROOT_FACT_KEY))
+            })
+        })
+    })
+}
+
+/// Whether a stored delegation row is a compute binding root: its fact index
+/// names the profile, or its signed bytes carry it. Rows stored before the
+/// fact was indexed are read from their (decrypted) serialization; a row whose
+/// serialization cannot be decrypted counts as a compute binding root.
+pub fn stored_row_is_compute_root(
+    id: &Hash,
+    facts: Option<&Facts>,
+    serialization: &[u8],
+    serialization_format: i16,
+    encryption: Option<&ColumnEncryption>,
+) -> bool {
+    if facts.is_some_and(|facts| facts.0.contains_key(COMPUTE_ROOT_FACT_KEY)) {
+        return true;
+    }
+    match crate::encryption::maybe_decrypt_cow(
+        encryption,
+        serialization,
+        crate::encryption::RowBinding::new("delegation", "serialization", &[&Vec::<u8>::from(*id)]),
+        serialization_format,
+    ) {
+        Ok(plaintext) => stored_bytes_have_compute_root_fact(&plaintext),
+        Err(_) => true,
+    }
+}
+
+fn model_is_compute_root(model: &Model, encryption: Option<&ColumnEncryption>) -> bool {
+    stored_row_is_compute_root(
+        &model.id,
+        model.facts.as_ref(),
+        &model.serialization,
+        model.serialization_format,
+        encryption,
+    )
+}
+
 fn signed_policy_fact(
     delegation: &TinyCloudDelegation,
 ) -> Option<(&'static str, serde_json::Value)> {
@@ -1753,7 +1922,8 @@ async fn save<C: ConnectionTrait>(
     );
 
     // Keep `delegation.facts` identical to pre-1.26.22 behavior (only record
-    // `"terminal"` and signed policy facts); the authoritative mode index lives
+    // `"terminal"`, signed policy facts and the compute binding root profile);
+    // the authoritative mode index lives
     // in the `delegation_mode` side table written atomically below.
     let mut fact_index = BTreeMap::new();
     if delegation.delegation_mode == DelegationMode::Terminal {
@@ -1764,6 +1934,9 @@ async fn save<C: ConnectionTrait>(
     }
     if let Some((key, value)) = signed_policy_fact(&delegation.delegation) {
         fact_index.insert(key.to_string(), value);
+    }
+    if let Some(value) = signed_compute_root_fact(&delegation.delegation) {
+        fact_index.insert(COMPUTE_ROOT_FACT_KEY.to_string(), value);
     }
     let facts = (!fact_index.is_empty()).then_some(Facts(fact_index));
     let stored_mode = delegation_mode::StoredDelegationMode::from_live(delegation.delegation_mode);

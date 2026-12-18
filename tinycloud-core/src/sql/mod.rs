@@ -12,6 +12,7 @@ pub mod types;
 
 pub use authority::{DdlPolicy, SqlAuthority, StoreMasterWriteLease};
 pub use caveats::SqlCaveats;
+pub use database::{MAX_BOUNDED_QUERY_BYTES, MAX_BOUNDED_QUERY_ROWS};
 pub use service::{
     SqlExportFile, SqlExportStream, SqlService, SqlWaitBounds,
     DEFAULT_MAX_IN_FLIGHT_EXPORTS_PER_SPACE,

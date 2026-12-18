@@ -38,10 +38,14 @@ use tinycloud_core::{
     hash::hash,
     hlc::{now_ms, HlcStamp},
     host_log::{
-        append_host_log_entry, blake3_bytes, HostSigner, KvReceiptPayload, HOST_LOG_KIND_RECEIPT,
+        append_host_log_entry, blake3_bytes, compute_auth_op_hash, AuthLogPayload, HostSigner,
+        KvReceiptPayload, HOST_LOG_KIND_AUTH, HOST_LOG_KIND_RECEIPT,
     },
     keys::StaticSecret,
-    sea_orm::{ConnectOptions, ConnectionTrait, Database, DbBackend, Statement},
+    sea_orm::{
+        ActiveModelTrait, ActiveValue::Set, ConnectOptions, ConnectionTrait, Database, DbBackend,
+        EntityTrait, Statement,
+    },
     storage::{ImmutableStaging, ImmutableWriteStore, StorageConfig},
 };
 
@@ -1764,6 +1768,167 @@ async fn restarted_peer_log_is_pulled_again_from_its_start() -> Result<()> {
             && read_peer_cursor(&node_b.db_url, &space, &node_did_a).await? == Some(1))
     })
     .await?;
+
+    stop_node(node_a).await;
+    stop_node(node_b).await;
+    Ok(())
+}
+
+/// Signs an owner delegation whose single fact object names a compute
+/// binding root profile.
+fn sign_compute_root_delegation(
+    issuer: &JWK,
+    audience: &str,
+    grants: &[(&str, &str)],
+) -> Result<(String, Cid)> {
+    let mut caps = Capabilities::<Value>::new();
+    for (resource, ability) in grants {
+        caps.with_action(
+            resource.parse().unwrap(),
+            ability.parse().unwrap(),
+            [BTreeMap::new()],
+        );
+    }
+    let now = OffsetDateTime::now_utc().unix_timestamp();
+    let (_, vm) = did_and_vm(issuer);
+    let token = UcanPayload::<Value> {
+        issuer: vm.parse().unwrap(),
+        audience: audience.parse().unwrap(),
+        not_before: Some(NumericDate::try_from_seconds((now - 15) as f64)?),
+        expiration: NumericDate::try_from_seconds((now + 3600) as f64)?,
+        nonce: Some(format!("root-{}", rand::random::<u64>())),
+        facts: Some(vec![json!({
+            tinycloud_core::models::delegation::COMPUTE_ROOT_FACT_KEY: {
+                "profile": "compute-binding-root/v1",
+                "nonTransferable": true,
+            }
+        })]),
+        proof: Vec::new(),
+        attenuation: caps,
+    }
+    .sign(Algorithm::EdDSA, issuer)?
+    .encode()?;
+    let cid = hash(token.as_bytes()).to_cid(0x55);
+    Ok((token, cid))
+}
+
+/// A delegation carrying the compute binding root fact is not applied by a
+/// peer: when a host's log names one, the puller skips it, keeps nothing
+/// pending for it, and goes on to apply the entries after it.
+#[tokio::test]
+async fn compute_binding_root_delegation_is_not_applied_by_a_peer() -> Result<()> {
+    let secret_a = [0xD1u8; 32];
+    let secret_b = [0xD2u8; 32];
+    let node_did_a = StaticSecret::new(secret_a.to_vec()).unwrap().node_did();
+    let node_did_b = StaticSecret::new(secret_b.to_vec()).unwrap().node_did();
+    let (port_a, port_b) = (reserve_port(), reserve_port());
+    let node_a = start_real_node(secret_a, port_a, vec![peer(&node_did_b, port_b)]).await?;
+    let node_b = start_real_node(secret_b, port_b, vec![peer(&node_did_a, port_a)]).await?;
+    let client = reqwest::Client::new();
+
+    let owner = JWK::generate_ed25519()?;
+    let (owner_did, _) = did_and_vm(&owner);
+    let space: SpaceId = format!(
+        "tinycloud:{}:computeroot",
+        owner_did.strip_prefix("did:").unwrap()
+    )
+    .parse()?;
+    let space_res = format!("{space}/space");
+    for node in [&node_a, &node_b] {
+        let (host_tok, _) = sign_delegation(
+            &owner,
+            &node.node_did,
+            &[(&space_res, "tinycloud.space/host")],
+            &[],
+        )?;
+        post_delegation(&client, node, &host_tok).await?;
+    }
+
+    let delegate = JWK::generate_ed25519()?;
+    let (delegate_did, _) = did_and_vm(&delegate);
+    let kv = format!("{space}/kv/items/r");
+    let (root_tok, root_cid) =
+        sign_compute_root_delegation(&owner, &delegate_did, &[(&kv, "tinycloud.kv/get")])?;
+    // `/delegate` refuses a compute binding root, so the root is stored on A
+    // directly and named in A's log the way an `auth` entry names any
+    // delegation.
+    let root_hash = tinycloud_core::hash::Hash::from(root_cid);
+    let conn_a = Database::connect(ConnectOptions::new(node_a.db_url.clone())).await?;
+    let now = OffsetDateTime::now_utc();
+    for actor in [&owner_did, &delegate_did] {
+        tinycloud_core::models::actor::Entity::insert(tinycloud_core::models::actor::ActiveModel {
+            id: Set(actor.to_string()),
+        })
+        .on_conflict(
+            tinycloud_core::sea_orm::sea_query::OnConflict::column(
+                tinycloud_core::models::actor::Column::Id,
+            )
+            .do_nothing()
+            .to_owned(),
+        )
+        .exec_without_returning(&conn_a)
+        .await?;
+    }
+    tinycloud_core::models::delegation::ActiveModel {
+        id: Set(root_hash),
+        delegator: Set(owner_did.clone()),
+        delegatee: Set(delegate_did.clone()),
+        expiry: Set(Some(now + time::Duration::hours(1))),
+        issued_at: Set(None),
+        not_before: Set(Some(now - time::Duration::seconds(15))),
+        facts: Set(None),
+        serialization: Set(root_tok.clone().into_bytes()),
+        serialization_format: Set(0),
+        first_seen_at: Set(Some(now)),
+    }
+    .insert(&conn_a)
+    .await?;
+    let signer_a = HostSigner::from_seed(
+        StaticSecret::new(secret_a.to_vec())
+            .unwrap()
+            .derive_key(b"tinycloud/node/identity"),
+    );
+    let payload = serde_json::to_string(&AuthLogPayload {
+        auth_kind: "delegation".to_string(),
+        object_id_hex: hex::encode(Vec::<u8>::from(root_hash)),
+        cid: root_cid.to_string(),
+    })?;
+    append_host_log_entry(
+        &conn_a,
+        &signer_a,
+        &space.to_string(),
+        HOST_LOG_KIND_AUTH,
+        HlcStamp {
+            l: now_ms(),
+            c: 0,
+            h: compute_auth_op_hash(&space.to_string(), "delegation", &root_hash),
+        },
+        payload,
+    )
+    .await?;
+    let (after_tok, after_cid) =
+        sign_delegation(&owner, &delegate_did, &[(&kv, "tinycloud.kv/get")], &[])?;
+    post_delegation(&client, &node_a, &after_tok).await?;
+    assert_eq!(count_delegations(&node_a.db_url, &root_cid).await?, 1);
+
+    let a_head = local_head_seq(&node_a.db_url, &space, &node_did_a)
+        .await?
+        .context("A has a head")?;
+    wait_until(Duration::from_secs(15), || async {
+        Ok(count_delegations(&node_b.db_url, &after_cid).await? == 1
+            && read_peer_cursor(&node_b.db_url, &space, &node_did_a).await? == Some(a_head))
+    })
+    .await?;
+    assert_eq!(count_delegations(&node_b.db_url, &root_cid).await?, 0);
+    assert_eq!(count_pending_auth(&node_b.db_url, &space).await?, 0);
+
+    // The root authorizes nothing on B.
+    let (status, _) =
+        kv_get_node(&client, &node_b, &delegate, &space, "items/r", &[root_cid]).await?;
+    assert!(
+        status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN,
+        "root delegation authorizes on B: {status}"
+    );
 
     stop_node(node_a).await;
     stop_node(node_b).await;

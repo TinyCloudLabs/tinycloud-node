@@ -252,7 +252,9 @@ impl ResourceId {
                 base.canonical_kv_path().map(|path| path.as_str()),
             ) {
                 (Some(s), Some(b)) => {
-                    if matches!(self.service().as_str(), "sql" | "duckdb") && !b.ends_with('/') {
+                    if matches!(self.service().as_str(), "sql" | "duckdb" | "compute")
+                        && !b.ends_with('/')
+                    {
                         s != b
                     } else {
                         !s.starts_with(b)
@@ -509,6 +511,31 @@ mod tests {
         let other_pathless: ResourceId = "tinycloud:ens:example.eth:ns0/sql".parse().unwrap();
         assert!(other_service.extends(&other_pathless).is_ok());
         assert!(other_pathless.extends(&other_service).is_err());
+
+        let compute_space: ResourceId = "tinycloud:ens:example.eth:ns0/compute".parse().unwrap();
+        let compute_bindings_prefix: ResourceId = "tinycloud:ens:example.eth:ns0/compute/bindings/"
+            .parse()
+            .unwrap();
+        let compute_geo: ResourceId = "tinycloud:ens:example.eth:ns0/compute/bindings/geo"
+            .parse()
+            .unwrap();
+        let compute_geo_two: ResourceId = "tinycloud:ens:example.eth:ns0/compute/bindings/geo2"
+            .parse()
+            .unwrap();
+        let compute_geo_sub: ResourceId = "tinycloud:ens:example.eth:ns0/compute/bindings/geo/sub"
+            .parse()
+            .unwrap();
+        let compute_artifact: ResourceId =
+            "tinycloud:ens:example.eth:ns0/compute/artifacts/bafkreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku"
+                .parse()
+                .unwrap();
+        assert!(compute_geo.extends(&compute_space).is_ok());
+        assert!(compute_geo.extends(&compute_bindings_prefix).is_ok());
+        assert!(compute_geo.extends(&compute_geo).is_ok());
+        assert!(compute_geo_two.extends(&compute_geo).is_err());
+        assert!(compute_geo_sub.extends(&compute_geo).is_err());
+        assert!(compute_artifact.extends(&compute_bindings_prefix).is_err());
+        assert!(compute_artifact.extends(&compute_space).is_ok());
     }
 
     #[test]

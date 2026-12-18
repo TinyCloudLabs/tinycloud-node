@@ -275,6 +275,12 @@ pub async fn decrypt(
     if invocation_info.invocation.payload().audience != service.node_did() {
         return Err(map_service_err(EncryptionServiceError::AudienceMismatch).into());
     }
+    crate::compute::refuse_binding_root_proofs(
+        tinycloud.connection(),
+        &invocation_info.parents,
+        tinycloud.encryption(),
+    )
+    .await?;
     // Authorization must be read-only: `verify_auth` invokes every submitted
     // capability and could commit a KV mutation before a later refusal.
     let now = time::OffsetDateTime::now_utc();
@@ -847,7 +853,7 @@ async fn verify_auth(
     // Before the invocation is recorded: a registered policy root never
     // authorizes these routes, cited alone or beside other proofs.
     policy_v3
-        .refuse_policy_root_proofs(&invocation.0.parents)
+        .refuse_policy_root_proofs(&invocation.0.parents, tinycloud.encryption())
         .await
         .map_err(crate::policy_v3::authorization_failure)?;
     let start = Instant::now();

@@ -49,6 +49,10 @@ pub const PURGED_BY_SPACE: &[(&str, PurgePhase)] = &[
     ("host_head", PurgePhase::Database),
     ("peer_cursor", PurgePhase::Database),
     ("peer_pending_auth", PurgePhase::Database),
+    ("compute_binding", PurgePhase::Database),
+    ("compute_binding_root", PurgePhase::Database),
+    ("compute_artifact", PurgePhase::Database),
+    ("compute_quota_daily", PurgePhase::Database),
     ("kv_orphan_attempt", PurgePhase::Objects),
     ("kv_orphan_candidate", PurgePhase::Objects),
     ("kv_blob_generation", PurgePhase::Objects),
@@ -149,6 +153,10 @@ pub async fn delete_sql_and_hook_rows(
         "DELETE FROM host_head WHERE space=$1",
         "DELETE FROM peer_cursor WHERE space=$1",
         "DELETE FROM peer_pending_auth WHERE space=$1",
+        "DELETE FROM compute_binding WHERE space_id=$1",
+        "DELETE FROM compute_binding_root WHERE space_id=$1",
+        "DELETE FROM compute_artifact WHERE space_id=$1",
+        "DELETE FROM compute_quota_daily WHERE space_id=$1",
     ] {
         deleted+=tx.execute(Statement::from_sql_and_values(DatabaseBackend::Postgres,sql,
             [job.space.clone().into()])).await?.rows_affected();

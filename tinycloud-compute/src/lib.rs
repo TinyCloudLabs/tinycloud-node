@@ -48,5 +48,8 @@ pub use cid::FunctionCid;
 pub use limits::{ComputeConfig, ComputeLimits, ComputeTier, NodeProfile};
 pub use quota::{QuotaDecision, QuotaKey, QuotaLedger, UtcDay};
 pub use routing::{ComputeRouting, NodeDid, RouteDecision};
-pub use runtime::{ComputeRuntime, ExecutionError, ExecutionTier, PrecompiledArtifact};
+pub use runtime::{
+    ComputeRuntime, ExecutionError, ExecutionTier, HostCallError, HostCallHandler,
+    PrecompiledArtifact,
+};
 pub use schema::OutputSchema;

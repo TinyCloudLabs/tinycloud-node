@@ -83,6 +83,30 @@ pub enum FuelLimit {
     Unmetered,
 }
 
+fn default_max_host_calls() -> u32 {
+    ComputeLimits::FREE.max_host_calls
+}
+
+fn default_max_host_request_bytes() -> u64 {
+    ComputeLimits::FREE.max_host_request_bytes
+}
+
+fn default_max_host_response_bytes() -> u64 {
+    ComputeLimits::FREE.max_host_response_bytes
+}
+
+fn default_max_sql_queries() -> u32 {
+    ComputeLimits::FREE.max_sql_queries
+}
+
+fn default_max_sql_rows() -> u32 {
+    ComputeLimits::FREE.max_sql_rows
+}
+
+fn default_max_kv_gets() -> u32 {
+    ComputeLimits::FREE.max_kv_gets
+}
+
 /// The ceilings that apply to one call.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -97,6 +121,18 @@ pub struct ComputeLimits {
     pub max_output_bytes: u64,
     pub max_artifact_bytes: u64,
     pub max_random_bytes: u64,
+    #[serde(default = "default_max_host_calls")]
+    pub max_host_calls: u32,
+    #[serde(default = "default_max_host_request_bytes")]
+    pub max_host_request_bytes: u64,
+    #[serde(default = "default_max_host_response_bytes")]
+    pub max_host_response_bytes: u64,
+    #[serde(default = "default_max_sql_queries")]
+    pub max_sql_queries: u32,
+    #[serde(default = "default_max_sql_rows")]
+    pub max_sql_rows: u32,
+    #[serde(default = "default_max_kv_gets")]
+    pub max_kv_gets: u32,
 }
 
 impl ComputeLimits {
@@ -112,6 +148,12 @@ impl ComputeLimits {
         max_output_bytes: 32 * KIB,
         max_artifact_bytes: 4 * MIB,
         max_random_bytes: 256,
+        max_host_calls: 16,
+        max_host_request_bytes: 16 * KIB,
+        max_host_response_bytes: 512 * KIB,
+        max_sql_queries: 4,
+        max_sql_rows: 1_000,
+        max_kv_gets: 8,
     };
 
     /// Hosted Paid tier.
@@ -126,6 +168,12 @@ impl ComputeLimits {
         max_output_bytes: 256 * KIB,
         max_artifact_bytes: 8 * MIB,
         max_random_bytes: 1_024,
+        max_host_calls: 64,
+        max_host_request_bytes: 64 * KIB,
+        max_host_response_bytes: 4 * MIB,
+        max_sql_queries: 16,
+        max_sql_rows: 1_000,
+        max_kv_gets: 32,
     };
 
     /// Local sovereign defaults, used for every `[compute.local]` field the
@@ -141,6 +189,12 @@ impl ComputeLimits {
         max_output_bytes: 4 * MIB,
         max_artifact_bytes: 32 * MIB,
         max_random_bytes: 64 * KIB,
+        max_host_calls: 256,
+        max_host_request_bytes: 256 * KIB,
+        max_host_response_bytes: 4 * MIB,
+        max_sql_queries: 64,
+        max_sql_rows: 1_000,
+        max_kv_gets: 128,
     };
 
     /// The ceilings for a hosted tier. `LocalSovereign` returns the local
@@ -199,6 +253,17 @@ impl ComputeLimits {
             }
             out.daily_calls = DailyCallLimit::Limited(calls);
         }
+        if let Some(queries) = request.max_sql_queries {
+            out.max_sql_queries = narrow(
+                "maxSqlQueries",
+                u64::from(queries),
+                u64::from(self.max_sql_queries),
+            )? as u32;
+        }
+        if let Some(gets) = request.max_kv_gets {
+            out.max_kv_gets =
+                narrow("maxKvGets", u64::from(gets), u64::from(self.max_kv_gets))? as u32;
+        }
         out.validate()?;
         Ok(out)
     }
@@ -222,6 +287,12 @@ impl ComputeLimits {
             ("maxInputBytes", self.max_input_bytes),
             ("maxOutputBytes", self.max_output_bytes),
             ("maxArtifactBytes", self.max_artifact_bytes),
+            ("maxHostCalls", u64::from(self.max_host_calls)),
+            ("maxHostRequestBytes", self.max_host_request_bytes),
+            ("maxHostResponseBytes", self.max_host_response_bytes),
+            ("maxSqlQueries", u64::from(self.max_sql_queries)),
+            ("maxSqlRows", u64::from(self.max_sql_rows)),
+            ("maxKvGets", u64::from(self.max_kv_gets)),
         ] {
             if value == 0 {
                 return Err(LimitsError::Zero(field));
@@ -276,6 +347,10 @@ pub struct ResourceRequest {
     pub max_output_bytes: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_daily_calls: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_sql_queries: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_kv_gets: Option<u32>,
 }
 
 /// Errors from limit validation and admission.
@@ -350,11 +425,26 @@ impl LocalSovereignConfig {
             max_output_bytes: self.max_output_bytes.unwrap_or(d.max_output_bytes),
             max_artifact_bytes: self.max_artifact_bytes.unwrap_or(d.max_artifact_bytes),
             max_random_bytes: self.max_random_bytes.unwrap_or(d.max_random_bytes),
+            max_host_calls: d.max_host_calls,
+            max_host_request_bytes: d.max_host_request_bytes,
+            max_host_response_bytes: d.max_host_response_bytes,
+            max_sql_queries: d.max_sql_queries,
+            max_sql_rows: d.max_sql_rows,
+            max_kv_gets: d.max_kv_gets,
         };
         limits.validate()?;
         Ok(limits)
     }
 }
+
+/// Default maximum concurrent compile worker processes.
+pub const DEFAULT_MAX_CONCURRENT_COMPILES: usize = 4;
+/// Default maximum concurrent execute worker processes.
+pub const DEFAULT_MAX_CONCURRENT_EXECUTIONS: usize = 16;
+/// Default maximum deployed artifacts per space.
+pub const DEFAULT_MAX_ARTIFACTS_PER_SPACE: usize = 64;
+/// Default maximum combined artifact storage bytes (WASM + precompiled) per space.
+pub const DEFAULT_MAX_SPACE_ARTIFACT_BYTES: u64 = 64 * MIB;
 
 /// The `[compute]` section of `tinycloud.toml`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -371,6 +461,14 @@ pub struct ComputeConfig {
     pub network_isolation: Option<NetworkIsolation>,
     /// `cranelift` (default) or `pulley`.
     pub execution_tier: Option<ExecutionTier>,
+    /// Maximum concurrent compile worker subprocesses (defaults to 4).
+    pub max_concurrent_compiles: Option<usize>,
+    /// Maximum concurrent execution worker subprocesses (defaults to 16).
+    pub max_concurrent_executions: Option<usize>,
+    /// Maximum deployed artifacts stored per space (defaults to 64).
+    pub max_artifacts_per_space: Option<usize>,
+    /// Maximum total artifact bytes stored per space (defaults to 64 MiB).
+    pub max_space_artifact_bytes: Option<u64>,
 }
 
 impl ComputeConfig {
@@ -379,6 +477,18 @@ impl ComputeConfig {
     pub fn validate(&self) -> Result<(), LimitsError> {
         if self.profile == NodeProfile::Local {
             self.local.limits()?;
+        }
+        if self.max_concurrent_compiles == Some(0) {
+            return Err(LimitsError::Zero("maxConcurrentCompiles"));
+        }
+        if self.max_concurrent_executions == Some(0) {
+            return Err(LimitsError::Zero("maxConcurrentExecutions"));
+        }
+        if self.max_artifacts_per_space == Some(0) {
+            return Err(LimitsError::Zero("maxArtifactsPerSpace"));
+        }
+        if self.max_space_artifact_bytes == Some(0) {
+            return Err(LimitsError::Zero("maxSpaceArtifactBytes"));
         }
         Ok(())
     }
@@ -403,6 +513,30 @@ impl ComputeConfig {
             NodeProfile::Hosted => NetworkIsolation::Required,
             NodeProfile::Local => NetworkIsolation::BestEffort,
         })
+    }
+
+    /// Effective concurrent compile worker cap.
+    pub fn effective_max_concurrent_compiles(&self) -> usize {
+        self.max_concurrent_compiles
+            .unwrap_or(DEFAULT_MAX_CONCURRENT_COMPILES)
+    }
+
+    /// Effective concurrent execution worker cap.
+    pub fn effective_max_concurrent_executions(&self) -> usize {
+        self.max_concurrent_executions
+            .unwrap_or(DEFAULT_MAX_CONCURRENT_EXECUTIONS)
+    }
+
+    /// Effective per-space artifact count cap.
+    pub fn effective_max_artifacts_per_space(&self) -> usize {
+        self.max_artifacts_per_space
+            .unwrap_or(DEFAULT_MAX_ARTIFACTS_PER_SPACE)
+    }
+
+    /// Effective per-space artifact byte cap.
+    pub fn effective_max_space_artifact_bytes(&self) -> u64 {
+        self.max_space_artifact_bytes
+            .unwrap_or(DEFAULT_MAX_SPACE_ARTIFACT_BYTES)
     }
 }
 
@@ -459,6 +593,8 @@ mod tests {
             max_memory_bytes: Some(8 * MIB),
             max_output_bytes: Some(64),
             max_daily_calls: Some(20),
+            max_sql_queries: None,
+            max_kv_gets: None,
         };
         let eff = ComputeLimits::FREE.admit(&req).unwrap();
         assert_eq!(eff.max_fuel, FuelLimit::Metered(5_000_000));

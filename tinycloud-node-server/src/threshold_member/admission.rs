@@ -53,7 +53,7 @@ impl OwnerAdmission for InvocationAdmission<'_> {
         let node_did = self.service.node_did();
         check_admission_shape(self.invocation, node_did, network, body)?;
         self.policy_v3
-            .refuse_policy_root_proofs(&self.invocation.parents)
+            .refuse_policy_root_proofs(&self.invocation.parents, self.tinycloud.encryption())
             .await
             .map_err(|error| AdmissionRefused::new(error.to_string()))?;
         let now = time::OffsetDateTime::now_utc();

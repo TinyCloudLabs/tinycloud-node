@@ -36,9 +36,9 @@ use tinycloud_core::{
     hash::{hash, Hash},
     keys::StaticSecret,
     models::{
-        abilities, delegation as delegation_model, invocation as invocation_model,
-        policy_v3_challenge, policy_v3_registration, policy_v3_root, policy_v3_session, revocation,
-        share_invitation_authorization_jti, space,
+        abilities, compute_binding_root, delegation as delegation_model,
+        invocation as invocation_model, policy_v3_challenge, policy_v3_registration,
+        policy_v3_root, policy_v3_session, revocation, share_invitation_authorization_jti, space,
     },
     relationships::parent_delegations,
     sea_orm::{
@@ -57,7 +57,7 @@ use crate::{
     delivery_link::{open_link_record, utc_millis, ShortLink},
     links_fetch::{LinkFetchError, LinkRecordFetcher},
 };
-use tinycloud_core::encryption::{maybe_decrypt_cow, RowBinding};
+use tinycloud_core::encryption::{maybe_decrypt_cow, ColumnEncryption, RowBinding};
 
 #[derive(Deserialize)]
 struct UcanFactsPeek {
@@ -138,11 +138,35 @@ struct ParentProbeRow {
     serialization_format: i16,
 }
 
+impl ParentProbeRow {
+    /// Whether the stored parent carries the compute binding root-profile
+    /// fact, read from the already-loaded row with no further statements.
+    fn has_compute_root_fact(&self, tinycloud: &crate::TinyCloud) -> bool {
+        delegation_model::stored_row_is_compute_root(
+            &self.id,
+            self.facts.as_ref(),
+            &self.serialization,
+            self.serialization_format,
+            tinycloud.encryption(),
+        )
+    }
+}
+
+struct ParentProbe {
+    is_root: bool,
+    is_session: bool,
+    /// A `compute_binding_root` row exists for the parent CID, matched on
+    /// both the canonical raw-codec form and the CID as cited.
+    is_compute_root: bool,
+    row: Option<ParentProbeRow>,
+}
+
 async fn load_single_parent_probe<C: ConnectionTrait>(
     conn: &C,
     cid: tinycloud_auth::ipld_core::cid::Cid,
-) -> Result<(bool, bool, Option<ParentProbeRow>), AuthorizationError> {
+) -> Result<ParentProbe, AuthorizationError> {
     let cid_string = stored_cid(cid);
+    let cited_cid_string = cid.to_string();
     let parent_hash = Hash::from(cid);
     let root_subquery = Query::select()
         .expr(Expr::cust("1"))
@@ -154,12 +178,25 @@ async fn load_single_parent_probe<C: ConnectionTrait>(
         .from(policy_v3_session::Entity)
         .and_where(Expr::col(policy_v3_session::Column::SessionCid).eq(cid_string.as_str()))
         .to_owned();
+    let compute_root_subquery = Query::select()
+        .expr(Expr::cust("1"))
+        .from(compute_binding_root::Entity)
+        .and_where(
+            Expr::col(compute_binding_root::Column::RootCid)
+                .eq(cid_string.as_str())
+                .or(Expr::col(compute_binding_root::Column::RootCid).eq(cited_cid_string.as_str())),
+        )
+        .to_owned();
     let probe_subquery = Query::select()
         .expr_as(Expr::cust("1"), Alias::new("_one"))
         .to_owned();
     let query = Query::select()
         .expr_as(Expr::exists(root_subquery), Alias::new("is_root"))
         .expr_as(Expr::exists(session_subquery), Alias::new("is_session"))
+        .expr_as(
+            Expr::exists(compute_root_subquery),
+            Alias::new("is_compute_root"),
+        )
         .expr_as(
             Expr::col((delegation_model::Entity, delegation_model::Column::Id)),
             Alias::new("del_id"),
@@ -195,6 +232,7 @@ async fn load_single_parent_probe<C: ConnectionTrait>(
         .ok_or("policy-parent-probe-missing")?;
     let is_root: bool = row.try_get("", "is_root")?;
     let is_session: bool = row.try_get("", "is_session")?;
+    let is_compute_root: bool = row.try_get("", "is_compute_root")?;
     let del_id: Option<Hash> = row.try_get("", "del_id")?;
     let probe = match del_id {
         Some(id) => Some(ParentProbeRow {
@@ -205,7 +243,12 @@ async fn load_single_parent_probe<C: ConnectionTrait>(
         }),
         None => None,
     };
-    Ok((is_root, is_session, probe))
+    Ok(ParentProbe {
+        is_root,
+        is_session,
+        is_compute_root,
+        row: probe,
+    })
 }
 
 type AuthorizationError = Box<dyn std::error::Error + Send + Sync>;
@@ -220,7 +263,15 @@ pub(crate) fn authorization_failure(error: AuthorizationError) -> (Status, Strin
             false,
             error.to_string(),
         ),
-        None => (Status::Forbidden, error.to_string()),
+        None => {
+            let message = error.to_string();
+            let status = if message == "compute-authority-root-non-transferable" {
+                Status::Unauthorized
+            } else {
+                Status::Forbidden
+            };
+            (status, message)
+        }
     }
 }
 
@@ -507,6 +558,17 @@ impl PolicyV3Runtime {
         tinycloud: &crate::TinyCloud,
         event: &Delegation,
     ) -> Result<(), AuthorizationError> {
+        // Compute binding roots stay out of the ordinary graph on every
+        // admission path, policy-session delegations included.
+        if crate::compute::is_compute_binding_root(&event.0) {
+            return Err("compute-authority-root-non-transferable".into());
+        }
+        crate::compute::refuse_binding_root_proofs_auth(
+            &self.conn,
+            &event.0.parents,
+            tinycloud.encryption(),
+        )
+        .await?;
         if is_policy_session(&event.0) {
             if event.0.parents.len() == 2 {
                 return self.first_admission_allowed(tinycloud, event).await;
@@ -571,10 +633,12 @@ impl PolicyV3Runtime {
     pub(crate) async fn refuse_policy_root_proofs(
         &self,
         parents: &[tinycloud_auth::ipld_core::cid::Cid],
+        encryption: Option<&ColumnEncryption>,
     ) -> Result<(), AuthorizationError> {
         if parents.is_empty() {
             return Ok(());
         }
+        crate::compute::refuse_binding_root_proofs_auth(&self.conn, parents, encryption).await?;
         let parent_cids = parents.iter().copied().map(stored_cid).collect::<Vec<_>>();
         if policy_v3_root::Entity::find()
             .filter(policy_v3_root::Column::RootCid.is_in(parent_cids))
@@ -602,7 +666,9 @@ impl PolicyV3Runtime {
         if invocation.parents.len() != 1 {
             // Reject before ordinary fallback: D_enforce's audience is the
             // enforcer, so an enforcer-signed invocation would otherwise collapse AND.
-            self.refuse_policy_root_proofs(&invocation.parents).await?;
+            // This also refuses compute binding root proofs.
+            self.refuse_policy_root_proofs(&invocation.parents, tinycloud.encryption())
+                .await?;
             let parent_cids = invocation
                 .parents
                 .iter()
@@ -684,7 +750,21 @@ impl PolicyV3Runtime {
         }
 
         let parent_cid = invocation.parents[0];
-        let (is_root, is_session, probe) = load_single_parent_probe(&self.conn, parent_cid).await?;
+        let ParentProbe {
+            is_root,
+            is_session,
+            is_compute_root,
+            row: probe,
+        } = load_single_parent_probe(&self.conn, parent_cid).await?;
+        // The single-parent probe already carries everything the compute
+        // binding root refusal needs, so it adds no statements here.
+        if is_compute_root
+            || probe
+                .as_ref()
+                .is_some_and(|row| row.has_compute_root_fact(tinycloud))
+        {
+            return Err("compute-authority-root-non-transferable".into());
+        }
         if is_root {
             return Err("policy-root-cannot-authorize-invocation".into());
         }
@@ -947,6 +1027,52 @@ impl PolicyV3Runtime {
         Err("policy-session-depth-exceeded".into())
     }
 
+    /// Resolve the anti-Sybil caller principal for an already-authorized policy
+    /// session (`policy-claim:<claimDigestHex>` when non-empty, else
+    /// `recipientDid`), or `None` when `parents` do not cite a policy session.
+    pub(crate) async fn session_principal(
+        &self,
+        tinycloud: &crate::TinyCloud,
+        parents: &[tinycloud_auth::ipld_core::cid::Cid],
+    ) -> Result<Option<String>, AuthorizationError> {
+        if parents.len() != 1 {
+            return Ok(None);
+        }
+        let parent_cid = parents[0];
+        let ParentProbe {
+            is_root,
+            is_session,
+            row: probe,
+            ..
+        } = load_single_parent_probe(&self.conn, parent_cid).await?;
+        if is_root {
+            return Ok(None);
+        }
+        let protected = is_session
+            || probe
+                .as_ref()
+                .is_some_and(|r| has_policy_facts(r.facts.as_ref()));
+        if !protected {
+            let Some(row) = probe else {
+                return Ok(None);
+            };
+            if !may_be_policy_session_delegation(
+                tinycloud,
+                row.id,
+                &row.serialization,
+                row.serialization_format,
+            ) {
+                return Ok(None);
+            }
+        }
+        let (row, _session, _policy) = self.validate_policy_chain(tinycloud, parent_cid).await?;
+        if !row.claim_digest_hex.is_empty() {
+            Ok(Some(format!("policy-claim:{}", row.claim_digest_hex)))
+        } else {
+            Ok(Some(row.recipient_did))
+        }
+    }
+
     async fn validate_graph_projection(
         &self,
         row: &delegation_model::Model,
@@ -1029,11 +1155,16 @@ impl PolicyV3Runtime {
 /// containment). A policy session or root is never owner authority: a
 /// recipient could otherwise re-publish what it was shared under a policy of
 /// its own that the original owner cannot revoke.
-async fn owner_holds_capabilities<C: ConnectionTrait>(
+///
+/// Candidate delegations are read with `encryption`; one that names or
+/// carries a compute binding root profile, or whose serialization cannot be
+/// decrypted, is not owner authority.
+pub(crate) async fn owner_holds_capabilities_with_encryption<C: ConnectionTrait>(
     conn: &C,
     owner_did: &str,
     capabilities: &[tinycloud_core::util::Capability],
     at: OffsetDateTime,
+    encryption: Option<&ColumnEncryption>,
 ) -> Result<(), AuthorizationError> {
     let rows = delegation_model::Entity::find()
         .filter(
@@ -1054,14 +1185,43 @@ async fn owner_holds_capabilities<C: ConnectionTrait>(
         .limit(MAX_OWNER_AUTHORITY_ROWS)
         .all(conn)
         .await?;
-    let candidates = rows
+    let non_policy = rows
         .into_iter()
         .filter(|row| {
             !row.facts.as_ref().is_some_and(|facts| {
                 facts.0.contains_key("xyz.tinycloud.policy/session-fact")
                     || facts.0.contains_key("xyz.tinycloud.policy/root-profile")
-            })
+            }) && !delegation_model::stored_row_is_compute_root(
+                &row.id,
+                row.facts.as_ref(),
+                &row.serialization,
+                row.serialization_format,
+                encryption,
+            )
         })
+        .collect::<Vec<_>>();
+    let candidate_cids = non_policy
+        .iter()
+        .map(|row| row.id.to_cid(0x55).to_string())
+        .collect::<Vec<_>>();
+    let compute_roots: std::collections::HashSet<String> = if candidate_cids.is_empty() {
+        std::collections::HashSet::new()
+    } else {
+        tinycloud_core::models::compute_binding_root::Entity::find()
+            .select_only()
+            .column(tinycloud_core::models::compute_binding_root::Column::RootCid)
+            .filter(
+                tinycloud_core::models::compute_binding_root::Column::RootCid.is_in(candidate_cids),
+            )
+            .into_tuple()
+            .all(conn)
+            .await?
+            .into_iter()
+            .collect()
+    };
+    let candidates = non_policy
+        .into_iter()
+        .filter(|row| !compute_roots.contains(&row.id.to_cid(0x55).to_string()))
         .take(MAX_OWNER_AUTHORITY_CANDIDATES)
         .collect::<Vec<_>>();
     'capabilities: for capability in capabilities {
@@ -1083,6 +1243,18 @@ async fn owner_holds_capabilities<C: ConnectionTrait>(
         return Err("policy-owner-not-authorized".into());
     }
     Ok(())
+}
+
+/// [`owner_holds_capabilities_with_encryption`] over a database without
+/// column encryption.
+#[cfg(test)]
+pub(crate) async fn owner_holds_capabilities<C: ConnectionTrait>(
+    conn: &C,
+    owner_did: &str,
+    capabilities: &[tinycloud_core::util::Capability],
+    at: OffsetDateTime,
+) -> Result<(), AuthorizationError> {
+    owner_holds_capabilities_with_encryption(conn, owner_did, capabilities, at, None).await
 }
 
 /// The CID a cited proof names a delegation by, in the form the graph and the
@@ -2458,11 +2630,12 @@ pub async fn register_policy(
         .and_then(Value::as_str)
         .ok_or((Status::BadRequest, "policy-owner-missing".into()))?;
     for root in [&policy_root, &enforcement_root] {
-        owner_holds_capabilities(
+        owner_holds_capabilities_with_encryption(
             &runtime.conn,
             owner_did,
             &root.0.capabilities,
             OffsetDateTime::now_utc(),
+            tinycloud.encryption(),
         )
         .await
         .map_err(authorization_failure)?;
@@ -2489,11 +2662,15 @@ pub async fn register_policy(
         }
         return Err((Status::Conflict, "policy-registration-conflict".into()));
     }
-    // A registration the node already stores answered above. A new one must
-    // bind its content source to one share key, which the node records in
-    // the registration's transaction.
-    require_bound_content_source(&request.policy)?;
-    let share_key = share_key_location(&request.policy)?;
+    // A registration the node already stores answered above. A new share
+    // registration must bind its content source to one share key, which the
+    // node records in the registration's transaction.
+    let share_key = if is_compute_binding_content_source(&request.policy) {
+        None
+    } else {
+        require_bound_content_source(&request.policy)?;
+        Some(share_key_location(&request.policy)?)
+    };
 
     let now = OffsetDateTime::now_utc();
     let policy_status = initial_status_checkpoint(
@@ -2595,14 +2772,15 @@ pub async fn register_policy(
         &verified,
     )
     .await;
-    // The owner was shown above to hold decrypt on this exact key, so the
+    // The owner was shown above to hold decrypt on this exact key, so a share
     // registration records it; a full key limit refuses the registration.
-    let written = match written {
-        Ok(()) => encryption
-            .record_deterministic_key_in(&txn, &share_key)
+    let written = match (written, share_key.as_ref()) {
+        (Ok(()), Some(share_key)) => encryption
+            .record_deterministic_key_in(&txn, share_key)
             .await
             .map_err(share_key_error),
-        Err(err) => Err(err),
+        (Ok(()), None) => Ok(()),
+        (Err(err), _) => Err(err),
     };
     match written {
         Ok(()) => txn.commit().await.map_err(db_error)?,
@@ -2843,11 +3021,12 @@ pub async fn mint(
     let registered_at = parse_time(&registration.registered_at)
         .map_err(|_| (Status::Forbidden, "policy-registration-invalid".into()))?;
     for root in [&policy_root, &enforcement_root] {
-        owner_holds_capabilities(
+        owner_holds_capabilities_with_encryption(
             &runtime.conn,
             &registration.owner_did,
             &root.0.capabilities,
             registered_at,
+            tinycloud.encryption(),
         )
         .await
         .map_err(authorization_failure)?;
@@ -5174,6 +5353,14 @@ fn share_key_error(err: EncryptionServiceError) -> (Status, String) {
     }
 }
 
+fn is_compute_binding_content_source(policy: &Value) -> bool {
+    policy
+        .get("contentSource")
+        .and_then(|source| source.get("kind"))
+        .and_then(Value::as_str)
+        == Some("compute-binding")
+}
+
 fn registration_projections(policy: &Value) -> Result<RegistrationProjections, (Status, String)> {
     let object = policy
         .as_object()
@@ -5182,6 +5369,9 @@ fn registration_projections(policy: &Value) -> Result<RegistrationProjections, (
         .get("contentSource")
         .and_then(Value::as_object)
         .ok_or((Status::BadRequest, "content-source-invalid".into()))?;
+    if source.get("kind").and_then(Value::as_str) == Some("compute-binding") {
+        return compute_registration_projections(object, source);
+    }
     const SOURCE_KEYS: &[&str] = &[
         "shareId",
         "kvResource",
@@ -5408,6 +5598,135 @@ fn registration_projections(policy: &Value) -> Result<RegistrationProjections, (
         ),
         attenuation: Value::Object(attenuation),
     })
+}
+
+fn compute_registration_projections(
+    object: &serde_json::Map<String, Value>,
+    source: &serde_json::Map<String, Value>,
+) -> Result<RegistrationProjections, (Status, String)> {
+    const COMPUTE_SOURCE_KEYS: &[&str] = &["kind", "space", "bindingId", "bindingResource"];
+    if source.len() != COMPUTE_SOURCE_KEYS.len()
+        || source
+            .keys()
+            .any(|key| !COMPUTE_SOURCE_KEYS.contains(&key.as_str()))
+    {
+        return Err((Status::BadRequest, "content-source-invalid".into()));
+    }
+    let space = source
+        .get("space")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or((Status::BadRequest, "content-source-invalid".into()))?;
+    let parsed_space = space
+        .parse::<SpaceId>()
+        .map_err(|_| (Status::BadRequest, "content-source-invalid".into()))?;
+    let binding_id = source
+        .get("bindingId")
+        .and_then(Value::as_str)
+        .filter(|id| tinycloud_compute::binding::validate_binding_id(id))
+        .ok_or((Status::BadRequest, "content-source-invalid".into()))?;
+    let binding_resource = source
+        .get("bindingResource")
+        .and_then(Value::as_str)
+        .ok_or((Status::BadRequest, "content-source-invalid".into()))?;
+    let (res_space, res_binding_id) = parse_policy_compute_resource(binding_resource)?;
+    if parsed_space.to_string() != space || res_space != space || res_binding_id != binding_id {
+        return Err((Status::BadRequest, "content-source-invalid".into()));
+    }
+
+    let capabilities = object
+        .get("capabilityCeiling")
+        .and_then(Value::as_array)
+        .filter(|values| !values.is_empty())
+        .ok_or((Status::BadRequest, "capability-ceiling-invalid".into()))?;
+    let mut canonical_capabilities = Vec::with_capacity(capabilities.len());
+    let mut native = Vec::with_capacity(capabilities.len());
+    let mut attenuation = serde_json::Map::new();
+    let mut saw_binding_compute = false;
+    for capability in capabilities {
+        let cap = capability
+            .as_object()
+            .ok_or((Status::BadRequest, "capability-invalid".into()))?;
+        if cap.get("kind").and_then(Value::as_str) != Some("compute")
+            || cap.len() != 3
+            || cap
+                .keys()
+                .any(|key| !["kind", "resource", "action"].contains(&key.as_str()))
+        {
+            return Err((Status::BadRequest, "capability-invalid".into()));
+        }
+        let resource = cap
+            .get("resource")
+            .and_then(Value::as_str)
+            .ok_or((Status::BadRequest, "capability-invalid".into()))?;
+        let (cap_space, cap_binding_id) = parse_policy_compute_resource(resource)?;
+        if cap.get("action").and_then(Value::as_str) != Some("tinycloud.compute/execute") {
+            return Err((Status::BadRequest, "capability-invalid".into()));
+        }
+        if attenuation
+            .insert(
+                resource.to_owned(),
+                serde_json::json!({"tinycloud.compute/execute": [{}]}),
+            )
+            .is_some()
+        {
+            return Err((Status::BadRequest, "capability-duplicate".into()));
+        }
+        native.push(serde_json::json!({
+            "service": "tinycloud.compute",
+            "space": cap_space,
+            "path": format!("bindings/{cap_binding_id}"),
+            "actions": ["tinycloud.compute/execute"],
+        }));
+        saw_binding_compute |= resource == binding_resource;
+        canonical_capabilities.push(capability.clone());
+    }
+    if !saw_binding_compute {
+        return Err((
+            Status::Forbidden,
+            "content-source-capability-mismatch".into(),
+        ));
+    }
+    canonical_capabilities.sort_by_key(canonical_json_value);
+    native.sort_by_key(canonical_json_value);
+    Ok(RegistrationProjections {
+        content_source_digest_hex: domain_digest_hex(
+            CONTENT_SOURCE_DOMAIN,
+            &Value::Object(source.clone()),
+        ),
+        capability_ceiling_hash_hex: domain_digest_hex(
+            CAPABILITY_CEILING_DOMAIN,
+            &Value::Array(canonical_capabilities),
+        ),
+        native_projection_hash_hex: domain_digest_hex(
+            NATIVE_PROJECTION_DOMAIN,
+            &Value::Array(native),
+        ),
+        attenuation: Value::Object(attenuation),
+    })
+}
+
+pub(crate) fn parse_policy_compute_resource(
+    value: &str,
+) -> Result<(String, String), (Status, String)> {
+    let resource = value
+        .parse::<ResourceId>()
+        .map_err(|_| (Status::BadRequest, "compute-resource-invalid".into()))?;
+    let space_name = resource.space().name().as_str();
+    if space_name.eq_ignore_ascii_case("secrets") || space_name.eq_ignore_ascii_case("biometrics") {
+        return Err((Status::BadRequest, "compute-resource-invalid".into()));
+    }
+    let binding_id = resource
+        .path()
+        .filter(|_| {
+            resource.service().as_str() == "compute"
+                && resource.query().is_none()
+                && resource.fragment().is_none()
+        })
+        .and_then(|path| path.as_str().strip_prefix("bindings/"))
+        .filter(|id| tinycloud_compute::binding::validate_binding_id(id))
+        .ok_or((Status::BadRequest, "compute-resource-invalid".into()))?;
+    Ok((resource.space().to_string(), binding_id.to_owned()))
 }
 
 /// Adds one resource's abilities to a root attenuation. Two ceiling entries
@@ -5717,6 +6036,21 @@ fn validate_requested_policy_capabilities_for(
                         .iter()
                         .any(|entry| canonical_json_value(entry) == canonical_json_value(candidate))
             }
+            Some("compute") => {
+                object.len() == 3
+                    && object
+                        .keys()
+                        .all(|key| ["kind", "resource", "action"].contains(&key.as_str()))
+                    && object.get("action").and_then(Value::as_str)
+                        == Some("tinycloud.compute/execute")
+                    && object
+                        .get("resource")
+                        .and_then(Value::as_str)
+                        .is_some_and(|value| parse_policy_compute_resource(value).is_ok())
+                    && ceiling
+                        .iter()
+                        .any(|entry| canonical_json_value(entry) == canonical_json_value(candidate))
+            }
             _ => false,
         };
         if !contained {
@@ -5764,6 +6098,7 @@ fn attenuation_for_policy_capabilities(capabilities: &[Value]) -> Result<Value, 
                 )
             }
             Some("encryption") => serde_json::json!({"tinycloud.encryption/decrypt": [{}]}),
+            Some("compute") => serde_json::json!({"tinycloud.compute/execute": [{}]}),
             _ => return Err((Status::BadRequest, "capability-invalid".into())),
         };
         let Value::Object(abilities) = abilities else {
@@ -13040,6 +13375,75 @@ mod tests {
             OffsetDateTime::now_utc(),
         )
         .is_err());
+    }
+
+    #[test]
+    fn compute_binding_policy_projections_and_capability_containment() {
+        let space = "tinycloud:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK:default";
+        let binding_id = "geofence.v1";
+        let resource = format!("{space}/compute/bindings/{binding_id}");
+        let policy = json!({
+            "contentSource": {
+                "kind": "compute-binding",
+                "space": space,
+                "bindingId": binding_id,
+                "bindingResource": resource,
+            },
+            "capabilityCeiling": [
+                {
+                    "kind": "compute",
+                    "resource": resource,
+                    "action": "tinycloud.compute/execute",
+                }
+            ]
+        });
+        let projections = registration_projections(&policy).unwrap();
+        assert_eq!(
+            projections.attenuation[&resource],
+            json!({"tinycloud.compute/execute": [{}]})
+        );
+
+        let ceiling = policy["capabilityCeiling"].as_array().unwrap();
+        let requested = vec![json!({
+            "kind": "compute",
+            "resource": resource,
+            "action": "tinycloud.compute/execute",
+        })];
+        let approved = validate_requested_policy_capabilities(&requested, ceiling).unwrap();
+        assert_eq!(
+            attenuation_for_policy_capabilities(&approved).unwrap(),
+            projections.attenuation
+        );
+
+        // Non-execute actions and mixed share capabilities are refused.
+        let bad_action = vec![json!({
+            "kind": "compute",
+            "resource": resource,
+            "action": "tinycloud.compute/bind",
+        })];
+        assert!(validate_requested_policy_capabilities(&bad_action, ceiling).is_err());
+
+        let mut mixed = policy.clone();
+        mixed["capabilityCeiling"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({
+                "kind": "kv",
+                "resource": format!("{space}/kv/data"),
+                "selector": "exact",
+                "actions": ["tinycloud.kv/get"]
+            }));
+        assert!(registration_projections(&mixed).is_err());
+
+        let mut extra_key = policy.clone();
+        extra_key["contentSource"]["extra"] = json!("nope");
+        assert!(registration_projections(&extra_key).is_err());
+
+        let mut legacy_uri = policy;
+        let legacy_resource = format!("{space}/compute/{binding_id}");
+        legacy_uri["contentSource"]["bindingResource"] = json!(legacy_resource);
+        legacy_uri["capabilityCeiling"][0]["resource"] = json!(legacy_resource);
+        assert!(registration_projections(&legacy_uri).is_err());
     }
 }
 

@@ -195,7 +195,8 @@ impl SqliteQuotaLedger {
     }
 
     fn from_connection(conn: Connection) -> Result<Self, QuotaError> {
-        conn.busy_timeout(Duration::from_secs(5))?;
+        conn.busy_timeout(Duration::from_secs(30))?;
+        conn.execute_batch("PRAGMA journal_mode = WAL;")?;
         conn.execute_batch(SCHEMA)?;
         Ok(SqliteQuotaLedger {
             conn: Mutex::new(conn),

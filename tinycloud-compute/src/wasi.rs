@@ -7,9 +7,11 @@
 //! invocation time rounded down to the second, and `random_get` draws from
 //! the OS under a per-call byte budget.
 
+use serde::{Deserialize, Serialize};
 use wasmtime::{Caller, Extern, Linker};
 
 pub(crate) const MODULE: &str = "wasi_snapshot_preview1";
+pub(crate) const HOST_MODULE: &str = "tinycloud_compute_v1";
 
 /// The functions [`add_to_linker`] defines.
 pub(crate) const PROVIDED: &[&str] = &[
@@ -31,6 +33,52 @@ pub(crate) const PROVIDED: &[&str] = &[
     "random_get",
     "sched_yield",
 ];
+
+/// The host-call functions [`add_to_linker`] defines on [`HOST_MODULE`].
+pub(crate) const HOST_PROVIDED: &[&str] = &["host_call", "host_read_response"];
+
+/// Coarse errors returned to guest code from `tinycloud_compute_v1` host calls.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum HostCallError {
+    InvalidArgument,
+    CapabilityDenied,
+    CaveatViolation,
+    ResourceNotFound,
+    BudgetExceeded,
+    InternalError,
+}
+
+impl HostCallError {
+    /// Numeric error code returned from `tinycloud_compute_v1::host_call`.
+    pub const fn code(self) -> i32 {
+        match self {
+            HostCallError::InvalidArgument => 2,
+            HostCallError::CapabilityDenied => 3,
+            HostCallError::CaveatViolation => 4,
+            HostCallError::ResourceNotFound => 5,
+            HostCallError::BudgetExceeded => 6,
+            HostCallError::InternalError => 7,
+        }
+    }
+}
+
+/// Host capability handler invoked when a guest module calls `tinycloud_compute_v1::host_call`.
+pub trait HostCallHandler: Send {
+    fn call(&mut self, request: &[u8]) -> Result<Vec<u8>, HostCallError>;
+}
+
+/// Default handler used when host capability calls are not enabled.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NoHostCalls;
+
+impl HostCallHandler for NoHostCalls {
+    fn call(&mut self, _request: &[u8]) -> Result<Vec<u8>, HostCallError> {
+        Err(HostCallError::CapabilityDenied)
+    }
+}
+
+const HOST_ERR_FAULT: i32 = 1;
 
 const ERRNO_SUCCESS: i32 = 0;
 const ERRNO_BADF: i32 = 8;
@@ -54,6 +102,12 @@ pub(crate) struct WasiCtx {
     /// Invocation time, nanoseconds since the epoch, whole seconds.
     clock_ns: u64,
     random_budget: u64,
+    host_calls_used: u32,
+    max_host_calls: u32,
+    max_host_request_bytes: usize,
+    max_host_response_bytes: usize,
+    last_host_response: Vec<u8>,
+    host_handler: Box<dyn HostCallHandler>,
 }
 
 /// The guest called `proc_exit`.
@@ -69,17 +123,25 @@ pub(crate) struct OutputOverflow(pub u64);
 impl WasiCtx {
     pub(crate) fn new(
         input: Vec<u8>,
-        max_output: u64,
+        limits: &crate::limits::ComputeLimits,
         invocation_unix_secs: u64,
-        random_budget: u64,
+        host_handler: Box<dyn HostCallHandler>,
     ) -> Self {
         WasiCtx {
             input,
             input_pos: 0,
             output: Vec::new(),
-            max_output: usize::try_from(max_output).unwrap_or(usize::MAX),
+            max_output: usize::try_from(limits.max_output_bytes).unwrap_or(usize::MAX),
             clock_ns: invocation_unix_secs.saturating_mul(NANOS_PER_SEC),
-            random_budget,
+            random_budget: limits.max_random_bytes,
+            host_calls_used: 0,
+            max_host_calls: limits.max_host_calls,
+            max_host_request_bytes: usize::try_from(limits.max_host_request_bytes)
+                .unwrap_or(usize::MAX),
+            max_host_response_bytes: usize::try_from(limits.max_host_response_bytes)
+                .unwrap_or(usize::MAX),
+            last_host_response: Vec::new(),
+            host_handler,
         }
     }
 
@@ -377,6 +439,68 @@ pub(crate) fn add_to_linker<T: 'static>(
     linker.func_wrap(MODULE, "sched_yield", |_: Caller<'_, T>| -> i32 {
         ERRNO_SUCCESS
     })?;
+    linker.func_wrap(
+        HOST_MODULE,
+        "host_call",
+        move |mut c: Caller<'_, T>, req_ptr: u32, req_len: u32, out_len_ptr: u32| -> i32 {
+            let Some(mem) = memory(&mut c) else {
+                return HOST_ERR_FAULT;
+            };
+            let (data, state) = mem.data_and_store_mut(&mut c);
+            let ctx = get(state);
+            if ctx.host_calls_used >= ctx.max_host_calls {
+                return HostCallError::BudgetExceeded.code();
+            }
+            let req_len = req_len as usize;
+            if req_len > ctx.max_host_request_bytes {
+                return HostCallError::InvalidArgument.code();
+            }
+            let Some(req_end) = (req_ptr as usize).checked_add(req_len) else {
+                return HOST_ERR_FAULT;
+            };
+            let Some(req_slice) = data.get(req_ptr as usize..req_end) else {
+                return HOST_ERR_FAULT;
+            };
+            let req_bytes = req_slice.to_vec();
+            ctx.host_calls_used += 1;
+            ctx.last_host_response.clear();
+            match ctx.host_handler.call(&req_bytes) {
+                Ok(resp) => {
+                    if resp.len() > ctx.max_host_response_bytes {
+                        return HostCallError::BudgetExceeded.code();
+                    }
+                    let Ok(resp_len) = u32::try_from(resp.len()) else {
+                        return HostCallError::BudgetExceeded.code();
+                    };
+                    if !write_u32(data, out_len_ptr, resp_len) {
+                        return HOST_ERR_FAULT;
+                    }
+                    ctx.last_host_response = resp;
+                    0
+                }
+                Err(err) => err.code(),
+            }
+        },
+    )?;
+    linker.func_wrap(
+        HOST_MODULE,
+        "host_read_response",
+        move |mut c: Caller<'_, T>, dst_ptr: u32, dst_len: u32| -> i32 {
+            let Some(mem) = memory(&mut c) else {
+                return HOST_ERR_FAULT;
+            };
+            let (data, state) = mem.data_and_store_mut(&mut c);
+            let ctx = get(state);
+            if dst_len as usize != ctx.last_host_response.len() {
+                return HostCallError::InvalidArgument.code();
+            }
+            let bytes = std::mem::take(&mut ctx.last_host_response);
+            if !write_bytes(data, dst_ptr, &bytes) {
+                return HOST_ERR_FAULT;
+            }
+            0
+        },
+    )?;
     Ok(())
 }
 
