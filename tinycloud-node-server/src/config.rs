@@ -254,6 +254,18 @@ impl Config {
             purge_ledger.as_ref(),
         )
     }
+
+    /// Validate Option B read-audit archive configuration against block storage and at-rest encryption.
+    pub fn validate_retention_read_audit_archive(&self) -> Result<(), String> {
+        if self.retention.read_audit_archive.enabled && !crate::at_rest::enabled(&self.at_rest) {
+            return Err(
+                "retention.read_audit_archive.enabled = true requires at_rest encryption to be enabled and unlocked (no plaintext archive mode)"
+                    .into(),
+            );
+        }
+        self.retention
+            .validate_read_audit_archive(&self.storage.data_store_location())
+    }
 }
 
 /// Recorded column reads may require encrypted storage when explicitly enabled.
@@ -1683,6 +1695,147 @@ pub struct RetentionConfig {
     pub read_audit_days: Option<u32>,
     #[serde(default)]
     pub delegation_expired_days: Option<u32>,
+    #[serde(default)]
+    pub read_audit_archive: ReadAuditArchiveConfig,
+}
+
+/// Option B weekly partitioned read-audit storage and verified S3 archiver.
+/// All active sweep/drop flags default to disabled so operators enable them
+/// deliberately in stages (`TINYCLOUD_RETENTION__READ_AUDIT_ARCHIVE__*`).
+#[derive(Serialize, Deserialize, Debug, Clone, Hash, PartialEq, Eq)]
+pub struct ReadAuditArchiveConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub storage_mode: tinycloud_core::ReadAuditStorageMode,
+    #[serde(default)]
+    pub retention_days: Option<u32>,
+    #[serde(default)]
+    pub archive_legacy_invocations: bool,
+    #[serde(default)]
+    pub drop_after_verify: bool,
+    #[serde(default = "default_read_audit_partition_lookahead_weeks")]
+    pub partition_lookahead_weeks: u32,
+    #[serde(default = "default_read_audit_max_partitions_per_sweep")]
+    pub max_partitions_per_sweep: u32,
+    #[serde(default = "default_read_audit_max_part_rows")]
+    pub max_part_rows: u64,
+    #[serde(default = "default_read_audit_max_part_uncompressed_bytes")]
+    pub max_part_uncompressed_bytes: u64,
+    #[serde(default = "default_read_audit_archive_prefix")]
+    pub prefix: String,
+    #[serde(default)]
+    pub store: Option<crate::storage::read_audit_archive::ReadAuditArchiveStoreConfig>,
+}
+
+fn default_read_audit_partition_lookahead_weeks() -> u32 {
+    4
+}
+
+fn default_read_audit_max_partitions_per_sweep() -> u32 {
+    2
+}
+
+fn default_read_audit_max_part_rows() -> u64 {
+    tinycloud_core::db::DEFAULT_MAX_PART_ROWS
+}
+
+fn default_read_audit_max_part_uncompressed_bytes() -> u64 {
+    tinycloud_core::db::DEFAULT_MAX_PART_UNCOMPRESSED_BYTES
+}
+
+fn default_read_audit_archive_prefix() -> String {
+    "read-audit/v1/".to_owned()
+}
+
+impl Default for ReadAuditArchiveConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            storage_mode: tinycloud_core::ReadAuditStorageMode::LegacyInvocation,
+            retention_days: None,
+            archive_legacy_invocations: false,
+            drop_after_verify: false,
+            partition_lookahead_weeks: default_read_audit_partition_lookahead_weeks(),
+            max_partitions_per_sweep: default_read_audit_max_partitions_per_sweep(),
+            max_part_rows: default_read_audit_max_part_rows(),
+            max_part_uncompressed_bytes: default_read_audit_max_part_uncompressed_bytes(),
+            prefix: default_read_audit_archive_prefix(),
+            store: None,
+        }
+    }
+}
+
+impl RetentionConfig {
+    pub fn validate_read_audit_archive(&self, data: &DataStoreLocation<'_>) -> Result<(), String> {
+        let cfg = &self.read_audit_archive;
+        tinycloud_core::db::validate_archive_prefix(&cfg.prefix)?;
+        if !(1..=52).contains(&cfg.partition_lookahead_weeks) {
+            return Err(
+                "retention.read_audit_archive.partition_lookahead_weeks must be between 1 and 52"
+                    .into(),
+            );
+        }
+        if !(1..=52).contains(&cfg.max_partitions_per_sweep) {
+            return Err(
+                "retention.read_audit_archive.max_partitions_per_sweep must be between 1 and 52"
+                    .into(),
+            );
+        }
+        if cfg.max_part_rows == 0 {
+            return Err("retention.read_audit_archive.max_part_rows must be at least 1".into());
+        }
+        if cfg.max_part_uncompressed_bytes == 0 {
+            return Err(
+                "retention.read_audit_archive.max_part_uncompressed_bytes must be at least 1"
+                    .into(),
+            );
+        }
+        if cfg.drop_after_verify && !cfg.enabled {
+            return Err(
+                "retention.read_audit_archive.drop_after_verify requires retention.read_audit_archive.enabled = true"
+                    .into(),
+            );
+        }
+        if cfg.archive_legacy_invocations && !cfg.enabled {
+            return Err(
+                "retention.read_audit_archive.archive_legacy_invocations requires retention.read_audit_archive.enabled = true"
+                    .into(),
+            );
+        }
+        if cfg.archive_legacy_invocations && self.read_audit_days.is_some() {
+            return Err(
+                "retention.read_audit_archive.archive_legacy_invocations cannot be combined with retention.read_audit_days"
+                    .into(),
+            );
+        }
+        if let Some(store) = &cfg.store {
+            store.validate_separate_from(data)?;
+        }
+        if cfg.enabled {
+            match cfg.retention_days {
+                None => {
+                    return Err(
+                        "retention.read_audit_archive.retention_days must be set when retention.read_audit_archive.enabled = true"
+                            .into(),
+                    );
+                }
+                Some(days) if days < 7 => {
+                    return Err(
+                        "retention.read_audit_archive.retention_days must be at least 7".into(),
+                    );
+                }
+                Some(_) => {}
+            }
+            if cfg.store.is_none() {
+                return Err(
+                    "retention.read_audit_archive.store must be configured when retention.read_audit_archive.enabled = true"
+                        .into(),
+                );
+            }
+        }
+        Ok(())
+    }
 }
 
 fn default_retention_hook_delivered_days() -> u32 {
@@ -1717,6 +1870,7 @@ impl Default for RetentionConfig {
             max_batches_per_sweep: default_retention_max_batches_per_sweep(),
             read_audit_days: None,
             delegation_expired_days: None,
+            read_audit_archive: ReadAuditArchiveConfig::default(),
         }
     }
 }
@@ -2613,18 +2767,23 @@ impl Storage {
             .expect("Storage::resolve() must be called before accessing database")
     }
 
-    /// Refuse a purge ledger that shares the block store. Call after resolve().
-    pub fn validate_purge_ledger(&self) -> Result<(), String> {
-        let Some(ledger) = &self.purge_ledger else {
-            return Ok(());
-        };
-        let data = match &self.blocks {
+    /// Location of the primary block store for store-separation validation.
+    pub fn data_store_location(&self) -> DataStoreLocation<'_> {
+        match &self.blocks {
             BlockConfig::A(s3) => DataStoreLocation::S3 {
                 bucket: &s3.bucket,
                 endpoint: s3.endpoint.as_ref(),
             },
             BlockConfig::B(fs) => DataStoreLocation::Local(fs.path()),
+        }
+    }
+
+    /// Refuse a purge ledger that shares the block store. Call after resolve().
+    pub fn validate_purge_ledger(&self) -> Result<(), String> {
+        let Some(ledger) = &self.purge_ledger else {
+            return Ok(());
         };
+        let data = self.data_store_location();
         ledger.validate_separate_from(&data)
     }
 }

@@ -64,6 +64,8 @@ Deploy the node image only after verification passes. Ensure no long-running tra
 
 ## 2. Retention Sweep Configuration (`TINYCLOUD_RETENTION__*`)
 
+> **Safety Gate:** All retention, partitioning, archival, and drop flags default to OFF (`false` or unset). Deploy Part 2B (`m20261211_*` + bounded pruners) first, verify cluster health, and enable Option B stages deliberately only when rollout is approved.
+
 After deploying the node image, bounded retention sweeps are controlled under `[retention]` or via environment variables (`TINYCLOUD_RETENTION__*`). All new shrink sweepers default to disabled (`false` or unset) so operators can enable them deliberately.
 
 ### Environment Variables
@@ -155,3 +157,140 @@ ORDER BY pg_total_relation_size(relid) DESC;
 
 - Retention configuration rollback: unset `TINYCLOUD_RETENTION__READ_AUDIT_DAYS`, `TINYCLOUD_RETENTION__DELEGATION_EXPIRED_DAYS`, and set `TINYCLOUD_RETENTION__PRUNE_INVOCATION_PARENT_EDGES=false` in configuration and restart/reload.
 - Schema rollbacks follow the repository's forward-compatible deployment rules: before booting a previous binary, verify index compatibility and avoid dropping indexes still used by concurrent readers (`DROP INDEX CONCURRENTLY` only when no live release depends on the index).
+
+---
+
+## 6. Option B: Weekly Read-Audit Partitions and Verified S3 Archival (`keep-all-reads-30d-s3-archive`)
+
+Option B keeps **all** read-audit logs (both owner self-reads and delegated reads) in PostgreSQL for at least 30 days, archives older records to a dedicated S3 bucket as `.jsonl.gz` + `.manifest.json` bundles with SHA-256 and `row_id_digest` verification, and drops old weekly partitions or legacy read rows only after S3 read-back verification succeeds.
+
+### Architecture Overview
+
+1. **Weekly PostgreSQL partitions (`read_audit_event`):**
+   - `m20261214_000000_read_audit_partitioned_archive` creates the range-partitioned `read_audit_event` table (`PARTITION BY RANGE (issued_at)`, including an indexed nullable `space` column plus `invoker` index for fast per-space purge deletes) and the operational `read_audit_archive_manifest` ledger table without locking existing tables (`invocation`, `invoked_abilities`, `parent_delegation`, `kv_write`, `kv_delete`).
+   - Weekly UTC Monday-to-Monday partitions (`read_audit_event_wYYYYwWW`) are pre-created ahead of traffic (`partition_lookahead_weeks = 4`) and created on demand if needed, using a 500 ms `lock_timeout` with three retries, no `DEFAULT` partition, and skipping already-expired past windows (`window.end <= cutoff`).
+2. **Client-side `TCE1` encryption, per-space crypto-shredding, and streaming S3 archival (`retention_archive`):**
+   - Closed partitions whose entire week ended before the UTC midnight cutoff (`window_end <= cutoff`) are streamed in bounded keyset pages per space into temporary files (`max_part_rows = 25000`, `max_part_uncompressed_bytes = 33554432`), gzipped, sealed client-side under `TCE1` (`BlobIdentity::ReadAuditArchive`), and uploaded via streaming `put_file` (`if_none_match("*")` + SHA-256 checksums) alongside opaque `.manifest.json` and partition `.index.json` files.
+   - Single-space bundles seal directly under that space's active `at_rest` DEK; multi-space bundles derive a per-space-set DEK via HKDF-SHA256 over every referenced live space's DEK so purging any referenced space renders the archive permanently unreadable. When `retention.read_audit_archive.enabled = true`, the node requires an unlocked `at_rest` `DataKeyProvider` and refuses to boot in plaintext or locked state.
+   - Before any partition is detached or any row is deleted, the archiver checks `HeadObject` (`ChecksumMode::Enabled`, falling back to streaming `GetObject` SHA-256 only when HEAD omits checksums) and reads back/parses the manifest and partition index, recording `'verified'` receipts in `read_audit_archive_manifest`.
+3. **Lock-safe detach, re-check, and drop:**
+   - When `drop_after_verify = true`, the partition is detached via `ALTER TABLE read_audit_event DETACH PARTITION ... CONCURRENTLY` (or `FINALIZE` if recovering an interrupted detach).
+   - After detach freezes the table against new inserts, the archiver recomputes row count and `row_id_digest` directly from the detached table. If any late-arriving row landed before detach completed, it re-archives and re-verifies the frozen table before calling `DROP TABLE` with a 500 ms `lock_timeout` and marking manifests `'dropped'`.
+4. **Alignment with `event_order` history pruning and sweep cadence:**
+   - Partitioned `read_audit_event` rows do not enter `event_order`. When archiving historical read invocations (`archive_legacy_invocations = true`), Option B preserves every `invocation` referenced by `event_order`.
+   - When `TINYCLOUD_RETENTION__ENABLED=true`, the retention sweeper runs at boot and every 5 minutes, executing Option B archival/drops before bounded delegation pruning. When `TINYCLOUD_RETENTION__ENABLED=false` with `STORAGE_MODE=partitioned`, the standalone `read-audit-partition-maintainer` runs at boot and hourly to keep weekly partitions pre-created.
+
+### S3 Bucket, IAM Setup, and 365-Day Lifecycle Expiration
+
+Create a dedicated S3 archive bucket separate from the block storage bucket (`storage.blocks`), with versioning and server-side encryption enabled. Configure an S3 lifecycle rule to expire archived objects and noncurrent versions after **365 days** (`Expiration = 365 days`, `NoncurrentVersionExpiration = 365 days`, applied across the archive bucket / prefix). Grant the node archive credential only:
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Action": ["s3:PutObject", "s3:GetObject"],
+      "Resource": "arn:aws:s3:::<read-audit-archive-bucket>/*"
+    },
+    {
+      "Effect": "Deny",
+      "Action": ["s3:DeleteObject", "s3:DeleteObjectVersion"],
+      "Resource": "arn:aws:s3:::<read-audit-archive-bucket>/*"
+    }
+  ]
+}
+```
+
+Example S3 Lifecycle Configuration (365-day expiration including noncurrent versions):
+
+```json
+{
+  "Rules": [
+    {
+      "ID": "read-audit-archive-expire-365d",
+      "Status": "Enabled",
+      "Filter": { "Prefix": "read-audit/v1/" },
+      "Expiration": { "Days": 365 },
+      "NoncurrentVersionExpiration": { "NoncurrentDays": 365 },
+      "AbortIncompleteMultipartUpload": { "DaysAfterInitiation": 7 }
+    }
+  ]
+}
+```
+
+### Environment Variables (`TINYCLOUD_RETENTION__READ_AUDIT_ARCHIVE__*`)
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `TINYCLOUD_RETENTION__READ_AUDIT_ARCHIVE__ENABLED` | `false` | Master enable switch for Option B archival and drop operations. Requires an unlocked `at_rest` configuration. |
+| `TINYCLOUD_RETENTION__READ_AUDIT_ARCHIVE__STORAGE_MODE` | `legacy_invocation` | Read-audit write target (`legacy_invocation` or `partitioned`). |
+| `TINYCLOUD_RETENTION__READ_AUDIT_ARCHIVE__RETENTION_DAYS` | unset (`None`) | Minimum hot retention age in PostgreSQL before archival (minimum `7`, for example `30`). |
+| `TINYCLOUD_RETENTION__READ_AUDIT_ARCHIVE__ARCHIVE_LEGACY_INVOCATIONS` | `false` | Archives and (when `drop_after_verify = true`) prunes unreferenced legacy read rows from `invocation` using the exact Part 2B exclusion predicates. Mutually exclusive with `TINYCLOUD_RETENTION__READ_AUDIT_DAYS`. |
+| `TINYCLOUD_RETENTION__READ_AUDIT_ARCHIVE__DROP_AFTER_VERIFY` | `false` | When `false`, uploads and verifies bundles without detaching partitions or deleting rows. When `true`, detaches/drops verified partitions and prunes verified legacy read rows. |
+| `TINYCLOUD_RETENTION__READ_AUDIT_ARCHIVE__PARTITION_LOOKAHEAD_WEEKS` | `4` | Future weekly partitions kept pre-created (`1..=52`). |
+| `TINYCLOUD_RETENTION__READ_AUDIT_ARCHIVE__MAX_PARTITIONS_PER_SWEEP` | `2` | Maximum expired weekly partitions processed per 5-minute retention sweep (`1..=52`). |
+| `TINYCLOUD_RETENTION__READ_AUDIT_ARCHIVE__MAX_PART_ROWS` | `25000` | Maximum archived rows per `.jsonl.gz.tce1` part bundle (`>= 1`). |
+| `TINYCLOUD_RETENTION__READ_AUDIT_ARCHIVE__MAX_PART_UNCOMPRESSED_BYTES` | `33554432` | Maximum uncompressed JSONL bytes (`32 MiB`) per `.jsonl.gz.tce1` part bundle (`>= 1`). |
+| `TINYCLOUD_RETENTION__READ_AUDIT_ARCHIVE__PREFIX` | `read-audit/v1/` | S3 key prefix for `.jsonl.gz.tce1` part bundles, `.manifest.json` sidecars, and `.index.json` partition indexes. |
+| `TINYCLOUD_RETENTION__READ_AUDIT_ARCHIVE__STORE__TYPE` | unset (`None`) | Archive store backend (`S3` or `Local`). |
+| `TINYCLOUD_RETENTION__READ_AUDIT_ARCHIVE__STORE__BUCKET` | unset | Dedicated S3 bucket name (must differ from `storage.blocks`). |
+| `TINYCLOUD_RETENTION__READ_AUDIT_ARCHIVE__STORE__REGION` | unset | Optional AWS/S3 region override. |
+| `TINYCLOUD_RETENTION__READ_AUDIT_ARCHIVE__STORE__ENDPOINT` | unset | Optional S3-compatible endpoint URL. |
+| `TINYCLOUD_RETENTION__READ_AUDIT_ARCHIVE__STORE__ACCESS_KEY_ID` | unset | Optional dedicated archive access key ID (must pair with secret key). |
+| `TINYCLOUD_RETENTION__READ_AUDIT_ARCHIVE__STORE__SECRET_ACCESS_KEY` | unset | Optional dedicated archive secret key (redacted in logs/Debug). |
+
+### Staged Zero-Downtime Rollout Sequence
+
+1. **Stage 0 — Deploy with all Option B switches OFF:**
+   - Ensure Part 2B pre-deploy concurrent indexes (`section 1`) are valid and deploy the node image with defaults (`STORAGE_MODE=legacy_invocation`, `ENABLED=false`). Boot runs `m20261214_000000_read_audit_partitioned_archive`, creating the empty partitioned parent `read_audit_event` and `read_audit_archive_manifest` without locking existing tables.
+2. **Stage 1 — Enable partitioned read-audit writes:**
+   - Set `TINYCLOUD_RETENTION__READ_AUDIT_ARCHIVE__STORAGE_MODE=partitioned`.
+   - At boot and hourly thereafter, the node ensures weekly partitions covering `[now - 1w, now + 4w]` exist. Both owner self-reads and delegated reads write to `read_audit_event` with zero disruption to `invocation`.
+3. **Stage 2 — Archive-only dry run (`drop_after_verify=false`):**
+   - Set `TINYCLOUD_RETENTION__ENABLED=true`, `TINYCLOUD_RETENTION__READ_AUDIT_ARCHIVE__ENABLED=true`, `TINYCLOUD_RETENTION__READ_AUDIT_ARCHIVE__RETENTION_DAYS=30`, `TINYCLOUD_RETENTION__READ_AUDIT_ARCHIVE__ARCHIVE_LEGACY_INVOCATIONS=true` (leaving `TINYCLOUD_RETENTION__READ_AUDIT_DAYS` unset), `TINYCLOUD_RETENTION__READ_AUDIT_ARCHIVE__DROP_AFTER_VERIFY=false`, and configure `TINYCLOUD_RETENTION__READ_AUDIT_ARCHIVE__STORE__*`.
+   - Inspect S3 objects and `read_audit_archive_manifest` (`status = 'verified'`) to confirm archive integrity before enabling drops.
+4. **Stage 3 — Enable verified drops and legacy backlog archival:**
+   - Set `TINYCLOUD_RETENTION__READ_AUDIT_ARCHIVE__DROP_AFTER_VERIFY=true`.
+   - The sweep drains historical unreferenced read invocations from `invocation` (archiving first, verifying checksums, then deleting) and concurrently detaches, re-verifies, and drops expired weekly `read_audit_event` partitions older than 30 days.
+5. **Stage 4 — One-time legacy table reclamation and steady state:**
+   - Once `invocation` backlog drain (and any enabled `TINYCLOUD_RETENTION__DELEGATION_EXPIRED_DAYS` delegation + matching `event_order` history cleanup) finishes, run Section 3 (`pg_repack` or managed online compaction) once on `invocation`, `invoked_abilities`, `parent_delegation`, `delegation`, `revocation`, and `event_order`.
+   - In steady state, set `TINYCLOUD_RETENTION__READ_AUDIT_ARCHIVE__ARCHIVE_LEGACY_INVOCATIONS=false`. Weekly read-audit expiration then reclaims disk immediately via `DROP TABLE` on detached partitions with zero vacuum bloat.
+
+### Option B Verification Queries
+
+Inspect attached/detached weekly partitions and archive manifest receipts:
+
+```sql
+SELECT c.relname AS partition_name,
+       i.inhdetachpending,
+       pg_size_pretty(pg_total_relation_size(c.oid)) AS total_size
+FROM pg_inherits i
+JOIN pg_class p ON p.oid = i.inhparent
+JOIN pg_class c ON c.oid = i.inhrelid
+JOIN pg_namespace n ON n.oid = p.relnamespace
+WHERE n.nspname = current_schema()
+  AND p.relname = 'read_audit_event'
+ORDER BY c.relname;
+
+SELECT status,
+       source_kind,
+       COUNT(*) AS bundles,
+       COALESCE(SUM(row_count), 0) AS total_rows,
+       COALESCE(SUM(compressed_bytes), 0) AS total_compressed_bytes
+FROM read_audit_archive_manifest
+GROUP BY status, source_kind
+ORDER BY status, source_kind;
+```
+
+Verify an uploaded `.jsonl.gz.tce1` part bundle's SHA-256 and inspect its `.manifest.json` / `.index.json` sidecars locally (decryption requires the node's unlocked `at_rest` keyring and live space DEKs):
+
+```bash
+sha256sum part-0001-*.jsonl.gz.tce1
+jq '{schema_version, scope_kind, scope_tag, row_count, compressed_bytes, encrypted_bytes}' part-0001-*.manifest.json
+```
+
+### Option B Rollback Notes
+
+- To halt all Option B archival/drops immediately without changing schema: set `TINYCLOUD_RETENTION__READ_AUDIT_ARCHIVE__ENABLED=false` and `TINYCLOUD_RETENTION__READ_AUDIT_ARCHIVE__DROP_AFTER_VERIFY=false` and reload/restart.
+- To return new read-audit writes to `invocation` while keeping `read_audit_event` intact for inspection: set `TINYCLOUD_RETENTION__READ_AUDIT_ARCHIVE__STORAGE_MODE=legacy_invocation` and reload/restart.

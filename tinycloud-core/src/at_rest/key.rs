@@ -1,5 +1,8 @@
 //! Key material handed to the at-rest envelope (TC-887).
 
+use super::envelope::push_lp;
+use hkdf::Hkdf;
+use sha2::Sha256;
 use zeroize::Zeroizing;
 
 /// Per-space data-key id, stored in the TCE1 header. Unique within a space,
@@ -79,4 +82,41 @@ impl std::fmt::Debug for ObjectNameKey {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ObjectNameKey").finish_non_exhaustive()
     }
+}
+
+/// Derive a per-space-set key for multi-space read-audit archive bundles via HKDF-SHA256
+/// over the ordered `(space_tag, dek)` entries. Purging or losing any member space's DEK
+/// renders the derived key unrecoverable.
+pub fn derive_multi_space_archive_key(slots: &[(&str, &DataKey)]) -> DataKey {
+    debug_assert!(!slots.is_empty(), "multi-space key requires >= 1 slot");
+    let mut ikm = Zeroizing::new(Vec::with_capacity(slots.len() * 64));
+    let mut info = Vec::with_capacity(32 + slots.len() * 32);
+    push_lp(&mut info, b"read-audit-archive-multi");
+    for (tag, dk) in slots {
+        push_lp(&mut ikm, tag.as_bytes());
+        push_lp(&mut ikm, &dk.id().get().to_be_bytes());
+        push_lp(&mut ikm, dk.bytes());
+        push_lp(&mut info, tag.as_bytes());
+    }
+    let hk = Hkdf::<Sha256>::new(
+        Some(b"tinycloud/at-rest/v1/read-audit-archive-multi-dek"),
+        &ikm,
+    );
+    let mut okm = Zeroizing::new([0u8; 32]);
+    hk.expand(&info, &mut *okm)
+        .expect("32-byte HKDF output always succeeds");
+    DataKey::from_zeroizing(DekId::new(1), okm)
+}
+
+/// Derive an archive key from `ObjectNameKey` for read-audit rows that reference no
+/// TinyCloud space, keeping every archive bundle TCE1-encrypted while failing closed when locked.
+pub fn derive_unscoped_archive_key(nk: &ObjectNameKey) -> DataKey {
+    let hk = Hkdf::<Sha256>::new(
+        Some(b"tinycloud/at-rest/v1/read-audit-archive-unscoped-dek"),
+        nk.bytes(),
+    );
+    let mut okm = Zeroizing::new([0u8; 32]);
+    hk.expand(b"read-audit-archive-unscoped", &mut *okm)
+        .expect("32-byte HKDF output always succeeds");
+    DataKey::from_zeroizing(DekId::new(1), okm)
 }

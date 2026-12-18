@@ -7,6 +7,7 @@ use super::provider::{DataKeyError, DataKeyProvider};
 use super::view::{AtRestMode, AtRestSource, AtRestView};
 use async_trait::async_trait;
 use sha2::{Digest, Sha256};
+use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
 /// Test-only [`AtRestSource`]: a view the test sets, and may change between
@@ -54,6 +55,7 @@ pub struct FixedKeyProvider {
     seed: [u8; 32],
     current: DekId,
     locked: bool,
+    purged_spaces: Arc<Mutex<HashSet<String>>>,
 }
 
 impl std::fmt::Debug for FixedKeyProvider {
@@ -71,6 +73,7 @@ impl FixedKeyProvider {
             seed,
             current: DekId::new(1),
             locked: false,
+            purged_spaces: Arc::new(Mutex::new(HashSet::new())),
         }
     }
 
@@ -85,6 +88,15 @@ impl FixedKeyProvider {
     pub fn locked(mut self) -> Self {
         self.locked = true;
         self
+    }
+
+    /// Simulate per-space crypto-shredding so future key lookups for `space`
+    /// fail with [`DataKeyError::SpacePurged`].
+    pub fn purge_space(&self, space: &str) {
+        self.purged_spaces
+            .lock()
+            .expect("not poisoned")
+            .insert(space.to_owned());
     }
 
     fn derive(&self, label: &[u8], space: &str, dek_id: u32) -> [u8; 32] {
@@ -107,6 +119,14 @@ impl DataKeyProvider for FixedKeyProvider {
     async fn key(&self, space: &str, dek_id: DekId) -> Result<DataKey, DataKeyError> {
         if self.locked {
             return Err(DataKeyError::Locked);
+        }
+        if self
+            .purged_spaces
+            .lock()
+            .expect("not poisoned")
+            .contains(space)
+        {
+            return Err(DataKeyError::SpacePurged);
         }
         if dek_id.get() == 0 || dek_id > self.current {
             return Err(DataKeyError::UnknownKey { dek_id });

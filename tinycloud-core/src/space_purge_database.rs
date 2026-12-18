@@ -30,7 +30,9 @@ pub enum PurgePhase {
 // below. The test fails on an unlisted table, so a new table cannot silently
 // outlive the purge of the space it names. Not listed because no column names
 // a space: hook_delivery (deleted through its subscription), the HMAC-keyed
-// lifecycle tables (space_purge_*, space_retirement, resource_*), policy and
+// lifecycle tables (space_purge_*, space_retirement, resource_*),
+// read_audit_archive_manifest (which uses opaque HMAC space_tag / partition
+// names with no space or owner columns), policy and
 // share projections without identity columns.
 
 /// Rows deleted by the exact space identifier.
@@ -88,6 +90,7 @@ pub const PURGED_BY_OWNER: &[(&str, &str)] = &[
 pub const RETAINED: &[(&str, &str)] = &[
     ("delegation", "signed-record root: records GC at completion, shared residue kept until its acknowledged cleanup"),
     ("invocation", "signed-record root: records GC at completion, shared residue kept until its acknowledged cleanup"),
+    ("read_audit_event", "partitioned read-audit signed record: records GC deletes single-space rows at completion; archived partitions past retention are dropped only after S3 checksum verification"),
     ("revocation", "signed-record root: records GC at completion, shared residue kept until its acknowledged cleanup"),
     ("actor", "signed-record principal: records GC removes it once no delegation, invocation or revocation names it"),
     ("owner_share_policy", "signed policy projection: removed with its proof closure by records GC, else shared residue"),

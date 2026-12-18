@@ -102,6 +102,13 @@ pub enum BlobIdentity<'a> {
         checkpoint: SqlManifestPart<'a>,
         delta: Option<SqlManifestPart<'a>>,
     },
+    /// One encrypted part bundle produced by the read-audit archiver.
+    ReadAuditArchive {
+        scope_tag: &'a str,
+        part_tag: &'a str,
+        part_index: u32,
+        gzip_sha256: &'a str,
+    },
 }
 
 /// One stored part of a SQL artifact as its manifest records it.
@@ -200,6 +207,18 @@ impl BlobIdentity<'_> {
                         delta.push(&mut c);
                     }
                 }
+            }
+            Self::ReadAuditArchive {
+                scope_tag,
+                part_tag,
+                part_index,
+                gzip_sha256,
+            } => {
+                push_lp(&mut c, b"read-audit-archive");
+                push_lp(&mut c, scope_tag.as_bytes());
+                push_lp(&mut c, part_tag.as_bytes());
+                push_lp(&mut c, &part_index.to_be_bytes());
+                push_lp(&mut c, gzip_sha256.as_bytes());
             }
         }
         c

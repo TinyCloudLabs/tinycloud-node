@@ -11531,6 +11531,7 @@ dependencies = [
  "dashmap",
  "duckdb",
  "ed25519-dalek",
+ "flate2",
  "futures",
  "hex",
  "hkdf 0.12.4",

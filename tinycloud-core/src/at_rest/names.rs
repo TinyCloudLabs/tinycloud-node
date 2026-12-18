@@ -66,3 +66,41 @@ pub fn sealed_object_name(nk: &ObjectNameKey, space: &str, hash: &Hash) -> Strin
         URL_SAFE_NO_PAD.encode(obj)
     )
 }
+
+/// Opaque tag for a multi-space read-audit bundle derived from sorted opaque space tags.
+pub fn archive_multi_space_tag(nk: &ObjectNameKey, sorted_space_tags: &[&str]) -> String {
+    let mut fields: Vec<&[u8]> = Vec::with_capacity(1 + sorted_space_tags.len());
+    fields.push(b"read-audit-multi-space");
+    for tag in sorted_space_tags {
+        fields.push(tag.as_bytes());
+    }
+    format!("multi-{}", URL_SAFE_NO_PAD.encode(&hmac(nk, &fields)[..16]))
+}
+
+/// Opaque tag for read-audit rows referencing no TinyCloud space.
+pub fn archive_unscoped_tag(nk: &ObjectNameKey) -> String {
+    format!(
+        "unscoped-{}",
+        URL_SAFE_NO_PAD.encode(&hmac(nk, &[b"read-audit-unscoped"])[..16])
+    )
+}
+
+/// Keyed 16-hex-character filename tag for a read-audit archive part.
+pub fn archive_part_tag(
+    nk: &ObjectNameKey,
+    scope_tag: &str,
+    part_index: u32,
+    gzip_sha256: &str,
+) -> String {
+    let idx_bytes = part_index.to_be_bytes();
+    let mac = hmac(
+        nk,
+        &[
+            b"read-audit-part",
+            scope_tag.as_bytes(),
+            &idx_bytes,
+            gzip_sha256.as_bytes(),
+        ],
+    );
+    hex::encode(&mac[..8])
+}

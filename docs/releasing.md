@@ -846,8 +846,8 @@ Before any CVM mutation the workflow requires:
   is refused by the version guard);
 - the main compose, with its one node digest replaced by 64 zeros, to hash
   to the reviewed N0 template
-  **`33d35533ee257808480aee832b27feec9178b874a9ad8298628711d54987b288`**
-  (raw `edf609a5a7a7fb02bfa129171f13976c7c5c238d9659d2f8a3a007dbf3bc37bd` normalized). Before the durable deletion-ledger backup events (`deletion_ledger_backup_succeeded`, `deletion_ledger_backup_failed`) in the Vector config, the template was
+  **`28406d30cb9e4871fc84132666d86f3719610b79d2dbaffbed4e1682b0c79829`**
+  (raw `6ae2653c206ea5fe7e50ef999d85a228277d3e0feeda2674b008654ea9132143` normalized). Before the durable deletion-ledger backup events (`deletion_ledger_backup_succeeded`, `deletion_ledger_backup_failed`) in the Vector config, the template was
   `86e0b4acca08d1f553e629f0c984d0da665635c8742bf3bcb691f546b40105d6`
   (raw `5728321888023ae43b5ba35f80ac4da21770cfb7ddf3856e80d521bc4db02ed5` normalized). Before the TC-3838 removal of `ssh-gateway`, the template was
   `a97b1d7dfa6a61f3af35dc2d7c9bb90f03ee8b4847ff27181c5225466165fa3b`
@@ -1150,7 +1150,7 @@ gh workflow run docker.yml -R TinyCloudLabs/tinycloud-node --ref main \
 
 The served/OCI identity remains **1.20.6-dstack / e18578ff9162986ddd813259c60f73866e3e60d1**.
 With the template lock on main this redeploys exactly main's raw compose
-`edf609a5a7a7fb02bfa129171f13976c7c5c238d9659d2f8a3a007dbf3bc37bd`
+`6ae2653c206ea5fe7e50ef999d85a228277d3e0feeda2674b008654ea9132143`
 (main's reviewed N0 compose without the TC-3838 `ssh-gateway` service and with the durable deletion-ledger backup Vector config), whatever digest
 main's template currently pins. **Since TC-3554 only 1.26.15 or later boots
 on this compose, and only once the database holds the `root_wrap` blob:**

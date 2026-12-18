@@ -179,6 +179,7 @@ impl From<DataKeyError> for AtRestStoreError {
             DataKeyError::Locked => Self::Unavailable("at-rest keys are locked"),
             DataKeyError::NotPrepared => Self::KeyStore("data key not prepared"),
             DataKeyError::UnknownKey { .. } => Self::Integrity("header names an unknown data key"),
+            DataKeyError::SpacePurged => Self::Integrity("space has been purged"),
             DataKeyError::Backend(source) => {
                 let mapped = if source
                     .downcast_ref::<tinycloud_core::sea_orm::DbErr>()

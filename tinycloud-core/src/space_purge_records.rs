@@ -1254,15 +1254,29 @@ async fn remove_records(
                 .await?;
         }
     }
+    cleanup_unreferenced_actors(tx, actors, lease).await?;
+    Ok(affected)
+}
+
+async fn cleanup_unreferenced_actors(
+    tx: &DatabaseTransaction,
+    actors: HashSet<String>,
+    lease: &mut Lease<'_>,
+) -> Result<(), DbErr> {
     for page in actors.into_iter().collect::<Vec<_>>().chunks(PAGE) {
         lease.keep(tx).await?;
-        models::actor::Entity::delete_many().filter(models::actor::Column::Id.is_in(page.iter().cloned()))
-            .filter(sea_orm::sea_query::Expr::cust("NOT EXISTS(SELECT 1 FROM delegation d WHERE d.delegator=actor.id OR d.delegatee=actor.id)
-                AND NOT EXISTS(SELECT 1 FROM invocation i WHERE i.invoker=actor.id)
-                AND NOT EXISTS(SELECT 1 FROM revocation r WHERE r.revoker=actor.id)"))
-            .exec(tx).await?;
+        models::actor::Entity::delete_many()
+            .filter(models::actor::Column::Id.is_in(page.iter().cloned()))
+            .filter(sea_orm::sea_query::Expr::cust(
+                "NOT EXISTS(SELECT 1 FROM delegation d WHERE d.delegator=actor.id OR d.delegatee=actor.id)
+                 AND NOT EXISTS(SELECT 1 FROM invocation i WHERE i.invoker=actor.id)
+                 AND NOT EXISTS(SELECT 1 FROM read_audit_event ra WHERE ra.invoker=actor.id)
+                 AND NOT EXISTS(SELECT 1 FROM revocation r WHERE r.revoker=actor.id)",
+            ))
+            .exec(tx)
+            .await?;
     }
-    Ok(affected)
+    Ok(())
 }
 
 /// Test seam: run the real `remove_records` on `deleted` (what `complete_space`
@@ -1377,7 +1391,39 @@ pub(crate) async fn complete_space(
         ))
         .await?;
     }
+    let mut read_audit_actors = HashSet::new();
+    for sql in [
+        "DELETE FROM read_audit_event WHERE space = $1 RETURNING invoker",
+        "DELETE FROM read_audit_event
+         WHERE space IS NULL
+           AND EXISTS (
+               SELECT 1 FROM jsonb_array_elements(abilities) AS elem
+               WHERE split_part(elem->>'resource', '/', 1) = $1
+           )
+           AND NOT EXISTS (
+               SELECT 1 FROM jsonb_array_elements(abilities) AS elem
+               WHERE EXISTS (
+                   SELECT 1 FROM space s
+                   WHERE s.id = split_part(elem->>'resource', '/', 1)
+                     AND s.id <> $1
+               )
+           )
+         RETURNING invoker",
+    ] {
+        lease.keep(tx).await?;
+        let rows = tx
+            .query_all(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                sql,
+                [space.into()],
+            ))
+            .await?;
+        for row in rows {
+            read_audit_actors.insert(row.try_get::<String>("", "invoker")?);
+        }
+    }
     let affected = remove_records(tx, &graph, &deleted, &mut lease).await?;
+    cleanup_unreferenced_actors(tx, read_audit_actors, &mut lease).await?;
     for id in linked.difference(&deleted) {
         lease.keep(tx).await?;
         if let Some(record) = graph.records.get(id) {

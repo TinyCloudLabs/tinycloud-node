@@ -12,6 +12,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { buildConfig, nodeImage, ingressImage, vectorImage, cloudflaredImage } from './tc959-logship.mjs';
 import { canary, nodeRequest } from '../log-shipper/cases.mjs';
 import { LEDGER_EVENTS, LEDGER_ERROR_KINDS, LEDGER_BACKUP_SUCCEEDED_EVENT, LEDGER_BACKUP_FAILED_EVENT, LEDGER_BACKUP_REASONS, LEDGER_BACKUP_ERROR_KINDS, LEDGER_BACKUP_COUNTERS } from '../log-shipper/ledger.mjs';
+import { RETENTION_ARCHIVE_FAILED_EVENT, RETENTION_ARCHIVE_ERROR_CLASSES } from '../log-shipper/retention-archive.mjs';
 import { awaitReadiness, classifyProbeError, classifyStartupOutput, hasUdpListener, componentCounters } from './tc959-readiness.mjs';
 import { owner, assertHostedRunner, cleanupOwnedResources, burstEvidence, assertHealthyBurst, progressEvidence, assertServiceParity, assertLogshipNetwork, composeRuntimeValues, socketEvidence, hostUdpEvidence, numericMetrics, diagnosticCounts, assertThresholdMemberCompose } from './tc959-compose-proof.mjs';
 
@@ -125,6 +126,11 @@ export function assertCapture(events, fields) {
       assert.ok(LEDGER_BACKUP_REASONS.includes(event.backup_reason));
       assert.ok(LEDGER_BACKUP_ERROR_KINDS.includes(event.backup_error_kind));
       allowed = [...base, 'backup_reason', 'backup_error_kind'];
+    } else if (event.event === RETENTION_ARCHIVE_FAILED_EVENT) {
+      assert.equal(event.svc, 'api');
+      assert.equal(event.level, 'warn');
+      assert.ok(RETENTION_ARCHIVE_ERROR_CLASSES.includes(event.error_class));
+      allowed = [...base, 'error_class'];
     } else {
       assert.equal(event.event, 'logship_gate_summary_total');
       assert.equal(event.svc, 'logship');
