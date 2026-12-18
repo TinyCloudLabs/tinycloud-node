@@ -19,7 +19,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::cid::FunctionCid;
-use crate::credential::CredentialBinding;
+use crate::credential::{CredentialBinding, CredentialBindingPolicy};
 use crate::limits::{ComputeLimits, LimitsError, ResourceRequest};
 use crate::routing::ComputeRouting;
 use crate::schema::{canonicalize, ClampError, Schema};
@@ -58,6 +58,9 @@ pub struct BindingSpec {
     /// Whether the function reads a caller's credential presentation.
     #[serde(default)]
     pub reads_presentation: bool,
+    /// Mandatory scope policy when `reads_presentation` is true.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential_policy: Option<CredentialBindingPolicy>,
 }
 
 /// A template pinned by the node operator.
@@ -141,6 +144,8 @@ pub enum BindingError {
     },
     #[error("this node does not accept bindings that read credential presentations")]
     PresentationUnavailable,
+    #[error("invalid credential binding policy: {0}")]
+    InvalidCredentialPolicy(String),
 }
 
 /// What [`BindingSpec::admit`] checks against.
@@ -151,6 +156,8 @@ pub struct AdmissionContext<'a> {
     pub limits: &'a ComputeLimits,
     pub templates: &'a dyn TemplateRegistry,
     pub credentials: &'a dyn CredentialBinding,
+    /// Extra witness origins/audiences configured on this node.
+    pub witness_audiences: &'a [String],
     /// The confirmation carried by the binding write, if any.
     pub confirmation: Option<&'a CustomCodeConfirmation>,
 }
@@ -223,6 +230,16 @@ impl BindingSpec {
         }
         if self.reads_presentation && !ctx.credentials.is_configured() {
             return Err(BindingError::PresentationUnavailable);
+        }
+        if self.reads_presentation {
+            let policy = self.credential_policy.as_ref().ok_or_else(|| {
+                BindingError::InvalidCredentialPolicy(
+                    "credentialPolicy is required when readsPresentation is true".into(),
+                )
+            })?;
+            policy
+                .validate(ctx.witness_audiences)
+                .map_err(|e| BindingError::InvalidCredentialPolicy(e.to_string()))?;
         }
         let schema_hash = self.output_schema.hash_hex();
         if let Some(reason) = self.confirmation_reason(&schema_hash, ctx, principal_matches) {
@@ -374,6 +391,7 @@ pub(crate) mod tests {
                 ..ResourceRequest::default()
             },
             reads_presentation: false,
+            credential_policy: None,
         }
     }
 
@@ -386,6 +404,7 @@ pub(crate) mod tests {
             limits: &ComputeLimits::FREE,
             templates,
             credentials: &NoCredentialBinding,
+            witness_audiences: &[],
             confirmation,
         }
     }
@@ -622,5 +641,81 @@ pub(crate) mod tests {
             br#"{"present":false}"#
         );
         assert!(b.clamp_output(br#"{"present":false,"lat":1}"#).is_err());
+    }
+
+    #[test]
+    fn presentation_binding_requires_valid_credential_policy() {
+        use crate::credential::{
+            CredentialBindingPolicy, D2CredentialBinding, InMemorySealedSigner,
+            StaticIssuerVerifier,
+        };
+        let p = primary();
+        let mut s = spec(Provenance::Custom, &p, 10);
+        s.reads_presentation = true;
+
+        let confirmation = CustomCodeConfirmation {
+            function_cid: s.function_cid,
+            output_schema_hash_hex: s.output_schema.hash_hex(),
+            confirmed_by: OWNER.into(),
+        };
+        let policy = CredentialBindingPolicy {
+            allowed_disclosures: ["/emailDomain".to_string()].into_iter().collect(),
+            allowed_audiences: ["https://app.example".to_string()].into_iter().collect(),
+            credential_profile: "tinycloud.email-key-held/v1".to_string(),
+            credential_type: "opencredentials.email/v1".to_string(),
+            max_ttl_seconds: 60,
+            max_invocations: 5,
+        };
+        let signer = InMemorySealedSigner::new([0x33; 32], vec![]).unwrap();
+        let d2 =
+            D2CredentialBinding::new(policy.clone(), StaticIssuerVerifier::new(), signer, vec![])
+                .unwrap();
+        let configured_ctx = AdmissionContext {
+            owner_did: OWNER,
+            limits: &ComputeLimits::FREE,
+            templates: &NoTemplates,
+            credentials: &d2,
+            witness_audiences: &[],
+            confirmation: Some(&confirmation),
+        };
+
+        assert!(matches!(
+            s.clone().admit(&artifact(), &configured_ctx),
+            Err(BindingError::InvalidCredentialPolicy(_))
+        ));
+
+        let mut bad_policy = policy.clone();
+        bad_policy
+            .allowed_audiences
+            .insert("https://witness.credentials.org".into());
+        let mut s_bad = s.clone();
+        s_bad.credential_policy = Some(bad_policy);
+        assert!(matches!(
+            s_bad.admit(&artifact(), &configured_ctx),
+            Err(BindingError::InvalidCredentialPolicy(_))
+        ));
+
+        let extra = vec!["https://custom-witness.example".to_string()];
+        let custom_witness_ctx = AdmissionContext {
+            owner_did: OWNER,
+            limits: &ComputeLimits::FREE,
+            templates: &NoTemplates,
+            credentials: &d2,
+            witness_audiences: &extra,
+            confirmation: Some(&confirmation),
+        };
+        let mut custom_bad_policy = policy.clone();
+        custom_bad_policy
+            .allowed_audiences
+            .insert("https://custom-witness.example".into());
+        let mut s_custom_bad = s.clone();
+        s_custom_bad.credential_policy = Some(custom_bad_policy);
+        assert!(matches!(
+            s_custom_bad.admit(&artifact(), &custom_witness_ctx),
+            Err(BindingError::InvalidCredentialPolicy(_))
+        ));
+
+        s.credential_policy = Some(policy);
+        assert!(s.admit(&artifact(), &configured_ctx).is_ok());
     }
 }

@@ -1,0 +1,14 @@
+{
+  "schemaVersion": 1,
+  "policy": "Pre-launch, ship features ON by default unless a staged rollout is strictly required. Every OFF, allow-listed, secret-managed, or retired flag must name an owner, reason, and targetFlipDate (YYYY-MM-DD).",
+  "flags": [
+    {
+      "name": "tinycloud-node-compute-enabled",
+      "surface": "[compute].enabled",
+      "prodState": "off",
+      "owner": "Amos",
+      "targetFlipDate": "2026-12-24",
+      "reason": "Asymmetric Compute worker runtime, node-managed signing keys, and credential-binding routes ship off by default behind [compute].enabled pending companion SDK and client deployment."
+    }
+  ]
+}

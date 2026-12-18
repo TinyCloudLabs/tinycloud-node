@@ -2246,7 +2246,7 @@ pub(super) async fn is_half_created<C: sea_orm::ConnectionTrait>(
     Ok(members == 0)
 }
 
-pub(super) fn is_unique_violation(err: &DbErr) -> bool {
+pub(crate) fn is_unique_violation(err: &DbErr) -> bool {
     let s = err.to_string().to_lowercase();
     s.contains("unique") || s.contains("primary") || s.contains("duplicate")
 }

@@ -113,6 +113,8 @@ pub struct PurgeStores {
     pub deletions: Option<Arc<DeletionLedger>>,
     /// Optional off-CVM durable backup coordinator for `deletions.jsonl`.
     pub deletion_ledger_backup: Option<Arc<DeletionLedgerBackupCoordinator>>,
+    /// Append-only signing deletion ledger (`signing-deletions.jsonl`), when configured.
+    pub signing_deletions: Option<Arc<tinycloud_core::signing_keys::SigningDeletionLedger>>,
     /// The at-rest keyring, when configured: the object phase deletes the
     /// space's DEK mirror objects and every phase evicts its cached DEKs.
     pub at_rest_keyring: Option<Arc<tinycloud_core::at_rest::AtRestKeyring>>,
@@ -285,11 +287,12 @@ async fn purge_step(
         }
     };
     if *erase_owners {
-        match crate::space_purge_owner_erasure::erase_retired_owners(
+        match crate::space_purge_owner_erasure::erase_retired_owners_with_signing(
             db,
             &*stores.ledger,
             keys,
             stores.deletions.as_ref(),
+            stores.signing_deletions.as_ref(),
         )
         .await
         {

@@ -19,9 +19,7 @@ use tinycloud_compute::limits::{DailyCallLimit, FuelLimit, ResourceRequest};
 use tinycloud_compute::quota::UtcDay;
 use tinycloud_compute::routing::{GateDecision, RouteDecision};
 use tinycloud_compute::runtime::ExecutionTier;
-use tinycloud_compute::worker::{
-    CompileLimits, CompileOutcome, WorkerError, WorkerOutcome, WorkerRequest, WorkerSupervisor,
-};
+use tinycloud_compute::worker::{WorkerError, WorkerOutcome, WorkerRequest, WorkerSupervisor};
 use tinycloud_compute::{
     BindingSpec, ComputeLimits, CustomCodeConfirmation, FunctionCid, HostCallError,
     HostCallHandler, PrecompiledArtifact,
@@ -485,10 +483,7 @@ fn compute_bindings_collection_resource(space: &SpaceId) -> Result<ResourceId, C
 }
 
 fn tier_name(tier: ExecutionTier) -> &'static str {
-    match tier {
-        ExecutionTier::Cranelift => "cranelift",
-        ExecutionTier::Pulley => "pulley",
-    }
+    ComputeService::execution_tier_name(tier)
 }
 
 fn now_rfc3339() -> Result<String, ComputeRouteError> {
@@ -639,81 +634,30 @@ async fn refresh_precompiled_cache(
 }
 
 /// Compiles `wasm_bytes` in an isolated compile worker. The caller holds
-/// `_compile_permit`, a compile slot taken before any work it must not waste.
+/// `compile_permit`, a compile slot taken before any work it must not waste.
 #[allow(clippy::too_many_arguments)]
 async fn compile_and_mac_artifact(
     compute: &ComputeService,
     supervisor: WorkerSupervisor,
-    _compile_permit: OwnedSemaphorePermit,
+    compile_permit: OwnedSemaphorePermit,
     space_id: &str,
     function_cid: &str,
     tier: ExecutionTier,
     max_wasm_bytes: u64,
     wasm_bytes: Vec<u8>,
 ) -> Result<(PrecompiledArtifact, &'static str, &'static str, Vec<u8>), ComputeRouteError> {
-    let compile_limits = CompileLimits {
-        max_wasm_bytes,
-        ..CompileLimits::default()
-    };
-    let compile_call = tokio::task::spawn_blocking(move || {
-        supervisor.precompile(tier, &wasm_bytes, compile_limits)
-    })
-    .await
-    .map_err(|e| {
-        ComputeRouteError::json(
-            Status::InternalServerError,
-            "compile_join_error",
-            e.to_string(),
-        )
-    })?
-    .map_err(|err| match err {
-        WorkerError::Timeout(_) => {
-            ComputeRouteError::json(Status::GatewayTimeout, "compile_timeout", err.to_string())
-        }
-        other => ComputeRouteError::json(
-            Status::ServiceUnavailable,
-            "compile_worker_failed",
-            other.to_string(),
-        ),
-    })?;
-
-    let precompiled = match compile_call.response.outcome {
-        CompileOutcome::Compiled { .. } => compile_call.artifact.ok_or_else(|| {
-            ComputeRouteError::json(
-                Status::InternalServerError,
-                "compile_missing_artifact",
-                "compile worker did not return an artifact",
-            )
-        })?,
-        CompileOutcome::Failed { error } => {
-            return Err(ComputeRouteError::json(
-                Status::BadRequest,
-                "module_invalid",
-                error.to_string(),
-            ));
-        }
-        CompileOutcome::Setup { message } => {
-            return Err(ComputeRouteError::json(
-                Status::ServiceUnavailable,
-                "compile_worker_setup_failed",
-                message,
-            ));
-        }
-    };
-
-    let wasmtime_version = ComputeService::precompiled_wasmtime_version();
-    let target_triple = ComputeService::precompiled_target_triple();
-    let mac = compute
-        .mac_precompiled_artifact(
+    compute
+        .compile_and_mac_wasm(
+            supervisor,
+            compile_permit,
             space_id,
             function_cid,
-            wasmtime_version,
-            target_triple,
-            tier_name(tier),
-            precompiled.as_bytes(),
+            tier,
+            max_wasm_bytes,
+            wasm_bytes,
         )
-        .to_vec();
-    Ok((precompiled, wasmtime_version, target_triple, mac))
+        .await
+        .map_err(|(status, code, message)| ComputeRouteError::json(status, code, message))
 }
 
 /// The size columns of one stored artifact, for per-space cap checks.
@@ -1438,6 +1382,7 @@ pub async fn put_binding(
                 limits: &limits,
                 templates: compute.templates(),
                 credentials: compute.credentials(),
+                witness_audiences: &compute.config().witness_audiences,
                 confirmation: body.confirmation.as_ref(),
             },
             did_principal_matches,
@@ -2148,6 +2093,7 @@ pub async fn invoke_binding(
                 limits: &tier_limits,
                 templates: compute.templates(),
                 credentials: compute.credentials(),
+                witness_audiences: &compute.config().witness_audiences,
                 confirmation: confirmation.as_ref(),
             },
             did_principal_matches,
@@ -2998,6 +2944,7 @@ mod tests {
             },
             resource_limits: ResourceRequest::default(),
             reads_presentation: false,
+            credential_policy: None,
         };
         let confirmation = CustomCodeConfirmation {
             function_cid: spec.function_cid,
@@ -3012,6 +2959,7 @@ mod tests {
                     limits: &limits,
                     templates: &NoTemplates,
                     credentials: &NoCredentialBinding,
+                    witness_audiences: &[],
                     confirmation: Some(&confirmation),
                 },
             )

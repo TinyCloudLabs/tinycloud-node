@@ -211,10 +211,11 @@ impl LifecycleRuntime {
         }
         self.repair_prefixes(db, stores, &drain, &records, &mut report)
             .await?;
-        let erased = crate::space_purge_owner_erasure::redelete_erased_owners(
+        let erased = crate::space_purge_owner_erasure::redelete_erased_owners_with_signing(
             db,
             &self.keys,
             stores.deletions.as_ref(),
+            stores.signing_deletions.as_ref(),
             &records,
         )
         .await?;

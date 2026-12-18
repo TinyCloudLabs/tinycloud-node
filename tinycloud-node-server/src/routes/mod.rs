@@ -79,6 +79,7 @@ pub mod admin_stats;
 pub mod at_rest;
 pub mod attestation;
 pub mod compute;
+pub mod compute_credential;
 #[cfg(all(test, feature = "duckdb"))]
 mod duckdb_replacement_busy_tests;
 pub mod encryption;
@@ -89,6 +90,7 @@ pub mod node_keys;
 pub mod public;
 pub mod replication;
 pub mod session;
+pub mod signing;
 #[cfg(feature = "tc-bench-v1")]
 pub mod tc_bench;
 pub mod util;
@@ -517,6 +519,7 @@ fn build_info(
     config: &State<crate::config::Config>,
     database: Option<&tinycloud_core::RecoveringConnection>,
     at_rest: Option<&crate::at_rest::AtRestRuntime>,
+    compute_signer: Option<&crate::compute::NodeComputeSigner>,
 ) -> NodeInfo {
     #[allow(unused_mut)]
     let mut features = vec!["kv", "delegation", "sharing", "sql"];
@@ -548,9 +551,14 @@ fn build_info(
     {
         features.push("kv-host-replication-v1");
     }
-    let compute = crate::compute::info(&config.compute);
-    if compute.is_some() {
+    let mut compute = crate::compute::info(&config.compute);
+    if let Some(ref mut c) = compute {
         features.push(crate::compute::FEATURE);
+        features.push(crate::compute::SIGNING_KEYS_FEATURE);
+        if let Some(signer) = compute_signer {
+            c.receipt_signer_did = Some(signer.receipt_signer_did());
+            c.receipt_public_key = Some(signer.receipt_public_key_b64u());
+        }
     }
     NodeInfo {
         protocol: tinycloud_auth::protocol::PROTOCOL_VERSION,
@@ -611,6 +619,23 @@ impl<'r> rocket::request::FromRequest<'r> for NodePool<'r> {
     }
 }
 
+pub struct ComputeSignerState<'r>(pub Option<&'r crate::compute::NodeComputeSigner>);
+
+#[rocket::async_trait]
+impl<'r> rocket::request::FromRequest<'r> for ComputeSignerState<'r> {
+    type Error = std::convert::Infallible;
+
+    async fn from_request(
+        request: &'r rocket::Request<'_>,
+    ) -> rocket::request::Outcome<Self, Self::Error> {
+        rocket::request::Outcome::Success(ComputeSignerState(
+            request
+                .rocket()
+                .state::<crate::compute::NodeComputeSigner>(),
+        ))
+    }
+}
+
 #[get("/info")]
 pub fn info(
     tee: &State<Option<crate::tee::TeeContext>>,
@@ -619,6 +644,7 @@ pub fn info(
     config: &State<crate::config::Config>,
     pool: NodePool<'_>,
     at_rest: crate::at_rest::AtRestState<'_>,
+    compute_signer: ComputeSignerState<'_>,
 ) -> Json<NodeInfo> {
     Json(build_info(
         tee,
@@ -627,6 +653,7 @@ pub fn info(
         config,
         pool.0,
         at_rest.0,
+        compute_signer.0,
     ))
 }
 
@@ -638,6 +665,7 @@ pub fn version(
     config: &State<crate::config::Config>,
     pool: NodePool<'_>,
     at_rest: crate::at_rest::AtRestState<'_>,
+    compute_signer: ComputeSignerState<'_>,
 ) -> Json<NodeInfo> {
     Json(build_info(
         tee,
@@ -646,6 +674,7 @@ pub fn version(
         config,
         pool.0,
         at_rest.0,
+        compute_signer.0,
     ))
 }
 

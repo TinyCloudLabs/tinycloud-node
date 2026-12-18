@@ -53,6 +53,8 @@ pub const PURGED_BY_SPACE: &[(&str, PurgePhase)] = &[
     ("compute_binding_root", PurgePhase::Database),
     ("compute_artifact", PurgePhase::Database),
     ("compute_quota_daily", PurgePhase::Database),
+    ("compute_app_alias", PurgePhase::Database),
+    ("compute_credential_binding", PurgePhase::Database),
     ("kv_orphan_attempt", PurgePhase::Objects),
     ("kv_orphan_candidate", PurgePhase::Objects),
     ("kv_blob_generation", PurgePhase::Objects),
@@ -88,6 +90,8 @@ pub const PURGED_BY_OWNER: &[(&str, &str)] = &[
     ("encryption_network_member", "owner erasure: retired owner, no live space, every purge of the owner complete; after the signed `erased` record"),
     ("encryption_ceremony", "owner erasure: retired owner, no live space, every purge of the owner complete; after the signed `erased` record"),
     ("encryption_audit", "owner erasure: the key-operation trail of an erased owner's networks; the signed `erased` record is the evidence that replaces it"),
+    ("signing_key", "owner erasure: retired owner, no live space, every purge of the owner complete; after the signed `erased` record"),
+    ("signing_quota", "owner erasure: retired owner, no live space, every purge of the owner complete; after the signed `erased` record"),
 ];
 
 /// Tables a space purge does not delete by key, and why.
@@ -102,6 +106,7 @@ pub const RETAINED: &[(&str, &str)] = &[
     ("policy_v3_session", "signed policy projection: removed with its proof closure by records GC, else shared residue"),
     ("policy_v3_challenge", "policy challenge: removed with its registration by records GC; expires_at-bounded"),
     ("encryption_nonce", "owner-delete replay nonce: expires_at-bounded, names no space"),
+    ("signing_nonce", "signing-key delete and re-bind replay nonce: expires_at-bounded, names no space"),
     ("renewal_identity", "this node's own renewer identity, not user data"),
     ("root_wrap", "this node's own sealed identity root, not user data; never purged (TC-3554)"),
     ("renewal_lease", "renewal state of a signed delegation, keyed by delegation CID, not by space; records GC deletes the row, and its stamps, when its lease or original delegation is deleted (TC-4092)"),
@@ -157,6 +162,8 @@ pub async fn delete_sql_and_hook_rows(
         "DELETE FROM compute_binding_root WHERE space_id=$1",
         "DELETE FROM compute_artifact WHERE space_id=$1",
         "DELETE FROM compute_quota_daily WHERE space_id=$1",
+        "DELETE FROM compute_app_alias WHERE space=$1",
+        "DELETE FROM compute_credential_binding WHERE space=$1",
     ] {
         deleted+=tx.execute(Statement::from_sql_and_values(DatabaseBackend::Postgres,sql,
             [job.space.clone().into()])).await?.rows_affected();
@@ -205,7 +212,9 @@ pub async fn encryption_owners<C: ConnectionTrait>(conn: &C) -> Result<BTreeSet<
              UNION SELECT network_id FROM encryption_network_key
              UNION SELECT network_id FROM encryption_network_member
              UNION SELECT network_id FROM encryption_ceremony
-             UNION SELECT network_id FROM encryption_audit",
+             UNION SELECT network_id FROM encryption_audit
+             UNION SELECT owner_did FROM signing_key
+             UNION SELECT owner_did FROM signing_quota",
         ))
         .await?;
     let mut owners = BTreeSet::new();
@@ -299,6 +308,30 @@ pub async fn owner_key_rows<C: ConnectionTrait>(conn: &C, owner: &str) -> Result
         rows += u64::try_from(row.try_get::<i64>("", "n")?).unwrap_or(0);
     }
     Ok(rows)
+}
+
+/// `signing_key` rows that remain for `owner`. The signing deletion ledger
+/// prune requires zero.
+pub async fn owner_signing_key_rows<C: ConnectionTrait>(
+    conn: &C,
+    owner: &str,
+) -> Result<u64, DbErr> {
+    let (did_pattern, _) = owner_patterns(owner);
+    let rows = conn
+        .query_all(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT owner_did FROM signing_key WHERE lower(owner_did) LIKE $1",
+            [did_pattern.into()],
+        ))
+        .await?;
+    let mut count = 0_u64;
+    for row in rows {
+        let owner_did: String = row.try_get("", "owner_did")?;
+        if canonical_owner(&owner_did).as_deref() == Some(owner) {
+            count += 1;
+        }
+    }
+    Ok(count)
 }
 
 /// The gate before the `erased` record is published: `owner` (a canonical
@@ -409,6 +442,29 @@ pub async fn erase_owner_encryption_rows<C: TransactionTrait>(
                 ))
                 .await?
                 .rows_affected();
+        }
+    }
+    let (did_pattern, _) = owner_patterns(owner);
+    for table in ["signing_key", "signing_quota"] {
+        let signing_owners = tx
+            .query_all(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                format!("SELECT DISTINCT owner_did FROM {table} WHERE lower(owner_did) LIKE $1"),
+                [did_pattern.clone().into()],
+            ))
+            .await?;
+        for row in signing_owners {
+            let owner_did: String = row.try_get("", "owner_did")?;
+            if canonical_owner(&owner_did).as_deref() == Some(owner) {
+                deleted += tx
+                    .execute(Statement::from_sql_and_values(
+                        DatabaseBackend::Postgres,
+                        format!("DELETE FROM {table} WHERE owner_did=$1"),
+                        [owner_did.into()],
+                    ))
+                    .await?
+                    .rows_affected();
+            }
         }
     }
     tx.commit().await?;

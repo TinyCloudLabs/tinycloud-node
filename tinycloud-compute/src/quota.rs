@@ -196,8 +196,25 @@ impl SqliteQuotaLedger {
 
     fn from_connection(conn: Connection) -> Result<Self, QuotaError> {
         conn.busy_timeout(Duration::from_secs(30))?;
-        conn.execute_batch("PRAGMA journal_mode = WAL;")?;
-        conn.execute_batch(SCHEMA)?;
+        let mut last_err = None;
+        for attempt in 0..20 {
+            match conn.execute_batch(&format!(
+                "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; {SCHEMA};"
+            )) {
+                Ok(()) => {
+                    last_err = None;
+                    break;
+                }
+                Err(err) if is_sqlite_busy(&err) && attempt + 1 < 20 => {
+                    last_err = Some(err);
+                    std::thread::sleep(Duration::from_millis(((attempt % 8) + 1) * 5));
+                }
+                Err(err) => return Err(err.into()),
+            }
+        }
+        if let Some(err) = last_err {
+            return Err(err.into());
+        }
         Ok(SqliteQuotaLedger {
             conn: Mutex::new(conn),
         })
@@ -211,6 +228,13 @@ impl SqliteQuotaLedger {
             params![to_sql_day(day)],
         )?)
     }
+}
+
+fn is_sqlite_busy(err: &rusqlite::Error) -> bool {
+    matches!(
+        err.sqlite_error_code(),
+        Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
+    )
 }
 
 fn to_sql_day(day: UtcDay) -> i64 {

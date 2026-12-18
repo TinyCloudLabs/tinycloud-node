@@ -838,6 +838,19 @@ async fn reconcile_purge_ledger_inner(
             None => None,
         },
         deletion_ledger_backup: None,
+        signing_deletions: match config.compute.signing_deletion_ledger_path.clone() {
+            Some(path) => {
+                let ledger = tokio::task::spawn_blocking(move || {
+                    tinycloud_core::signing_keys::SigningDeletionLedger::open(&path)
+                })
+                .await?
+                .map_err(|error| {
+                    anyhow::anyhow!("signing deletion ledger could not be opened: {error}")
+                })?;
+                Some(Arc::new(ledger))
+            }
+            None => None,
+        },
     };
     let runtime = runtime.with_storage_layout(stores.layout().map_err(anyhow::Error::msg)?);
     Box::pin(runtime.reconcile(&stores))
@@ -869,6 +882,15 @@ pub fn resolve_runtime_config(tinycloud_config: &Config) -> Result<Config> {
         .compute
         .validate()
         .map_err(|e| anyhow::anyhow!("compute: {e}"))?;
+    if resolved.compute.enabled && resolved.compute.signing_deletion_ledger_path.is_none() {
+        anyhow::bail!(
+            "compute.signing_deletion_ledger_path must be configured when [compute].enabled = true"
+        );
+    }
+    if let Some(ledger_path) = resolved.compute.signing_deletion_ledger_path.as_deref() {
+        tinycloud_core::signing_keys::deletion_ledger::validate_path(ledger_path)
+            .map_err(|e| anyhow::anyhow!("compute.signing_deletion_ledger_path: {e}"))?;
+    }
     if resolved.invocation.deadline_ms != 0 && resolved.database.client_statement_timeout_ms != 0 {
         anyhow::ensure!(
             resolved.database.client_statement_timeout_ms < resolved.invocation.deadline_ms,
@@ -1018,6 +1040,23 @@ fn named_key_routes() -> Vec<Route> {
         block_encryption_key,
         unblock_encryption_key,
         delete_encryption_key,
+    ]
+}
+
+/// Signing key lifecycle and app-facing compute routes. Mounted only while
+/// `[compute] enabled = true`.
+pub fn compute_signing_routes() -> Vec<Route> {
+    rocket::routes![
+        routes::signing::create_signing_key,
+        routes::signing::describe_signing_key,
+        routes::signing::block_signing_key,
+        routes::signing::unblock_signing_key,
+        routes::signing::sign_kb_jwt_route,
+        routes::signing::delete_signing_key,
+        routes::signing::rebind_signing_key_proof,
+        routes::compute_credential::create_compute_alias,
+        routes::compute_credential::put_compute_binding,
+        routes::compute_credential::present_compute_credential,
     ]
 }
 
@@ -1668,7 +1707,9 @@ async fn app_with_control_inner(
         },
         _ => None,
     };
-    let tinycloud = tinycloud.with_named_keys(named_keys_enabled);
+    let tinycloud = tinycloud
+        .with_named_keys(named_keys_enabled)
+        .with_witness_audiences(tinycloud_config.compute.witness_audiences.clone());
     let routes = production_routes(named_keys_enabled);
     #[cfg(feature = "tc-bench-v1")]
     let mut routes = routes;
@@ -1907,9 +1948,69 @@ async fn app_with_control_inner(
         policy_v3_runtime =
             policy_v3_runtime.with_delivery(&tinycloud_config.share_email, links)?;
     }
+    let signing_deletion_ledger = match tinycloud_config
+        .compute
+        .signing_deletion_ledger_path
+        .as_deref()
+        .map(tinycloud_core::signing_keys::SigningDeletionLedger::open)
+        .transpose()
+    {
+        Ok(ledger) => ledger.map(Arc::new),
+        Err(error) => {
+            ::tracing::error!(
+                event = "signing_deletion_ledger_open_failed",
+                error_kind = error.kind(),
+                compute_enabled = tinycloud_config.compute.enabled,
+                "signing deletion ledger could not be opened"
+            );
+            if tinycloud_config.compute.enabled {
+                anyhow::bail!("signing_deletion_ledger_open_failed: {error}");
+            }
+            None
+        }
+    };
+    if let Some(ledger) = &signing_deletion_ledger {
+        if let Err(error) = ledger.replay_at_start(&seed_conn).await {
+            ::tracing::error!(
+                event = "signing_deletion_ledger_replay_failed",
+                error_kind = error.kind(),
+                compute_enabled = tinycloud_config.compute.enabled,
+                "signing deletion ledger replay failed"
+            );
+            if tinycloud_config.compute.enabled {
+                anyhow::bail!("signing_deletion_ledger_replay_failed: {error}");
+            }
+        }
+    }
+    if tinycloud_config.compute.enabled && signing_deletion_ledger.is_none() {
+        anyhow::bail!(
+            "compute.signing_deletion_ledger_path is required when [compute].enabled = true"
+        );
+    }
+    let signing_keyring = ColumnEncryption::for_signing_keys(
+        key_setup.derive_key(b"tinycloud/column-encryption/root"),
+    );
+    let signing_service = tinycloud_core::signing_keys::SigningService::new(
+        seed_conn.clone(),
+        signing_keyring,
+        key_setup.node_did(),
+        tinycloud_config.compute.witness_audiences.clone(),
+        signing_deletion_ledger.clone(),
+    );
+    let compute_alias_store =
+        tinycloud_core::compute_aliases::ComputeAliasStore::new(seed_conn.clone());
+    let compute_binding_store =
+        tinycloud_core::compute_bindings::ComputeBindingStore::new(seed_conn.clone());
+    let node_compute_signer =
+        compute::NodeComputeSigner::derive_from_root(key_setup.as_bytes(), key_setup.node_did());
+    let signing_quota_store =
+        tinycloud_core::signing_keys::SigningQuotaStore::new(seed_conn.clone())
+            .with_sqlite_writer_lock(tinycloud.sqlite_writer_lock());
+
     // The pinned issuer set is built (and every set-load rule applied) whether
     // or not share-email is enabled; a violation stops the node from starting.
     let credential_issuers = tinycloud_config.share_email.credential_issuer_set()?;
+    let compute_issuers = Arc::new(credential_issuers.clone());
     if !credential_issuers.is_empty() {
         policy_v3_runtime = policy_v3_runtime.with_credential_issuers(credential_issuers);
     }
@@ -1958,6 +2059,7 @@ async fn app_with_control_inner(
                 deletions: deletion_ledger.clone(),
                 deletion_ledger_backup: deletion_ledger_backup.clone(),
                 at_rest_keyring: at_rest_runtime.keyring().cloned(),
+                signing_deletions: signing_deletion_ledger.clone(),
             });
             let runtime = runtime.with_storage_layout(stores.layout().map_err(anyhow::Error::msg)?);
             let report = Box::pin(runtime.reconcile(&stores))
@@ -2066,6 +2168,12 @@ async fn app_with_control_inner(
         archive_store,
         archive_provider,
         compute_service,
+        signing_service,
+        compute_alias_store,
+        compute_binding_store,
+        node_compute_signer,
+        signing_quota_store,
+        compute_issuers,
     }))
 }
 
@@ -2150,6 +2258,12 @@ struct RocketBuildInputs<'a> {
     archive_store: Option<crate::storage::read_audit_archive::ReadAuditArchiveStoreHandle>,
     archive_provider: Option<Arc<dyn tinycloud_core::at_rest::DataKeyProvider>>,
     compute_service: compute::ComputeService,
+    signing_service: tinycloud_core::signing_keys::SigningService,
+    compute_alias_store: tinycloud_core::compute_aliases::ComputeAliasStore,
+    compute_binding_store: tinycloud_core::compute_bindings::ComputeBindingStore,
+    node_compute_signer: compute::NodeComputeSigner,
+    signing_quota_store: tinycloud_core::signing_keys::SigningQuotaStore,
+    compute_issuers: Arc<crate::issuer_set::IssuerSet>,
 }
 
 fn build_rocket(inputs: RocketBuildInputs<'_>) -> Rocket<Build> {
@@ -2198,6 +2312,12 @@ fn build_rocket(inputs: RocketBuildInputs<'_>) -> Rocket<Build> {
         archive_store,
         archive_provider,
         compute_service,
+        signing_service,
+        compute_alias_store,
+        compute_binding_store,
+        node_compute_signer,
+        signing_quota_store,
+        compute_issuers,
     } = inputs;
 
     let sql_service_for_leases = sql_service.clone();
@@ -2502,7 +2622,13 @@ fn build_rocket(inputs: RocketBuildInputs<'_>) -> Rocket<Build> {
         .manage(seed_conn.clone())
         .manage(staging_store)
         .manage(replicator)
-        .manage(compute_service);
+        .manage(compute_service)
+        .manage(signing_service)
+        .manage(compute_alias_store)
+        .manage(compute_binding_store)
+        .manage(node_compute_signer)
+        .manage(signing_quota_store)
+        .manage(compute_issuers);
     let rocket = if replication_enabled {
         rocket.attach(AdHoc::on_liftoff("host-replicator", move |rocket| {
             let replicator = replicator_worker.clone();
@@ -2643,9 +2769,11 @@ fn build_rocket(inputs: RocketBuildInputs<'_>) -> Rocket<Build> {
     };
 
     let rocket = if tinycloud_config.compute.enabled {
+        let mut all_compute_routes = routes::compute::compute_routes();
+        all_compute_routes.extend(compute_signing_routes());
         rocket.mount(
             "/",
-            routes::compute::compute_routes()
+            all_compute_routes
                 .into_iter()
                 .map(tracing::instrument_route)
                 .collect::<Vec<_>>(),
@@ -3245,6 +3373,24 @@ mod production_route_tests {
             assert!(on.contains(&route), "missing while on: {route}");
         }
         assert_eq!(on.len(), off.len() + 6);
+    }
+
+    #[test]
+    fn compute_signing_routes_are_not_in_production_routes() {
+        let describe = |routes: Vec<rocket::Route>| -> Vec<String> {
+            routes
+                .into_iter()
+                .map(|route| format!("{} {}", route.method, route.uri))
+                .collect()
+        };
+        let cs_routes = describe(crate::compute_signing_routes());
+        assert_eq!(cs_routes.len(), 10, "{cs_routes:?}");
+        let off = describe(production_routes(false));
+        let on = describe(production_routes(true));
+        for route in &cs_routes {
+            assert!(!off.contains(route), "mounted while compute off: {route}");
+            assert!(!on.contains(route), "mounted while compute off: {route}");
+        }
     }
 }
 

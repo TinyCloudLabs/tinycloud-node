@@ -14,12 +14,18 @@ use tinycloud_auth::{
 };
 
 const ENCRYPTION_NETWORK_PREFIX: &str = "urn:tinycloud:encryption:";
+const SIGNING_KEY_PREFIX: &str = "urn:tinycloud:signing:";
 
 /// Case-insensitive match on the encryption namespace, so uppercase variants
 /// are routed to the strict parser and refused rather than string-compared.
 fn is_encryption_urn(uri: &str) -> bool {
     uri.get(..ENCRYPTION_NETWORK_PREFIX.len())
         .is_some_and(|head| head.eq_ignore_ascii_case(ENCRYPTION_NETWORK_PREFIX))
+}
+
+fn is_signing_urn(uri: &str) -> bool {
+    uri.get(..SIGNING_KEY_PREFIX.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(SIGNING_KEY_PREFIX))
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Hash, PartialEq, Eq, PartialOrd, Ord)]
@@ -51,8 +57,11 @@ impl Resource {
     pub fn owned_by(&self, principal: &str) -> bool {
         match self {
             Resource::TinyCloud(id) => did_principal_matches(id.space().did().as_str(), principal),
-            Resource::Other(uri) => key_id::parse(uri.as_str())
-                .is_ok_and(|resource| did_principal_matches(resource.owner_did(), principal)),
+            Resource::Other(uri) => {
+                key_id::parse(uri.as_str())
+                    .is_ok_and(|resource| did_principal_matches(resource.owner_did(), principal))
+                    || crate::signing_keys::key_id::owned_by(uri.as_str(), principal)
+            }
         }
     }
 
@@ -64,6 +73,14 @@ impl Resource {
             (Resource::Other(a), Resource::Other(b)) => {
                 if is_encryption_urn(a.as_str()) || is_encryption_urn(b.as_str()) {
                     match (key_id::parse(a.as_str()), key_id::parse(b.as_str())) {
+                        (Ok(a), Ok(b)) => b.extends(&a),
+                        _ => false,
+                    }
+                } else if is_signing_urn(a.as_str()) || is_signing_urn(b.as_str()) {
+                    match (
+                        crate::signing_keys::key_id::parse(a.as_str()),
+                        crate::signing_keys::key_id::parse(b.as_str()),
+                    ) {
                         (Ok(a), Ok(b)) => b.extends(&a),
                         _ => false,
                     }

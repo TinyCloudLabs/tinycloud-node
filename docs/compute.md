@@ -1,4 +1,4 @@
-# Compute over Data: runtime and quotas
+# TinyCloud Asymmetric Compute: runtime, credential binding, and quotas
 
 A space owner binds an immutable WebAssembly function (identified by its
 CIDv1 Blake3 hash) to a narrow output schema. A caller invokes the binding and
@@ -112,16 +112,43 @@ any artifact is stored. Cached precompiled artifacts carry Wasmtime version,
 target triple, tier, and a node-keyed HMAC tag and are transparently recompiled
 in the compile worker if any metadata or tag does not match.
 
-## Credential binding
+## Credential binding and node signing keys
 
-Bindings that read a credential presentation go through the
-`CredentialBinding` trait. The default `NoCredentialBinding` refuses every
-such binding at admission.
+Asymmetric Compute supports privacy-preserving held credential presentation using
+node-managed Ed25519 signing keys:
+
+- **Signing key custody (`tinycloud.signing/*`)**: Keys are created per owner and
+  key path under `urn:tinycloud:signing:<owner>:credentials/<path>`
+  (`purpose = "sd-jwt-kb/v1"`), protected by authenticated encryption at rest,
+  and isolated from `kv`/`vfs` raw credential reads and guest WASM. Deletion
+  (`tinycloud.signing/key.delete`) and unblocking (`tinycloud.signing/key.unblock`)
+  require direct owner-root authorization; erasure is recorded in a crash-safe
+  deletion ledger (`signing_deletion_ledger_path`).
+- **Presentation scope (`CredentialBindingPolicy` & signing caveats)**:
+  `POST /signing/sign/kb-jwt` and credential bindings require explicit non-empty
+  `allowedDisclosures`, `allowedAudiences`, `credentialProfile`,
+  `credentialType`, bounded TTL (`<= 300s`), and persistent ancestor+binding
+  invocation quotas, alongside `D2CredentialBinding` verification of issuer
+  signatures (`typ = "vc+sd-jwt"`), `holderBinding`, `cnf.jwk`, and RFC 9901
+  `kb+jwt` signing using the node clock. Witness origins are excluded from
+  `kb+jwt` signing, while owner-root re-bind proofs use domain-separated
+  Ed25519 signatures (`tinycloud.credentials/rebind-target-pop/v1` and
+  `tinycloud.credentials/rebind-source-proof/v1`) with clamped expirations.
+- **App-facing opaque spaces & credential bindings**: Bindings are registered
+  with `PUT /compute/spaces/<space>/bindings/<binding_id>` (defaulting the
+  owner credential store path to `credentials/<keyPath>`), executed in the
+  isolated `compute-worker` process on `POST /compute/spaces/<space_alias>/bindings/<binding_id>/present`,
+  clamped to the bound output schema, and attested in `ComputeReceipt/v1`
+  receipts signed with a dedicated HKDF-derived receipt key advertised on `/info`
+  using opaque per-app space aliases (`tcsa_<32 base32>`). See
+  [`docs/feature-flags.json`](./feature-flags.json) for the `[compute].enabled`
+  rollout registry entry.
 
 ## HTTP routes and receipts
 
-When `[compute] enabled = true`, the node mounts five endpoints gated by
-`tinycloud.compute/{deploy,bind,execute,list}`:
+When `[compute] enabled = true`, the node mounts both the general compute
+routes (`tinycloud.compute/{deploy,bind,execute,list}`) and the signing /
+credential-binding routes (`tinycloud.signing/*`):
 
 - `PUT /<space>/compute/artifacts/<cid>` (`tinycloud.compute/deploy`): verifies
   the Blake3-256 CIDv1 digest, compiles the WebAssembly module in a bounded
@@ -141,6 +168,14 @@ When `[compute] enabled = true`, the node mounts five endpoints gated by
   `tinycloud_compute_v1::host_read_response`), clamps output to the binding's
   output schema, and returns a node-signed `ComputeReceipt/v1` carrying the
   opaque `spaceAlias`.
+- `POST /signing/keys`, `GET /signing/keys/<owner>/credentials/<key_path>`,
+  `POST /signing/keys/<owner>/credentials/<key_path>/{block,unblock}`,
+  `DELETE /signing/keys/<owner>/credentials/<key_path>`,
+  `POST /signing/keys/<owner>/credentials/<key_path>/rebind-proof`,
+  `POST /signing/sign/kb-jwt`, `POST /compute/aliases`,
+  `PUT /compute/spaces/<space>/bindings/<binding_id>`, and
+  `POST /compute/spaces/<space_alias>/bindings/<binding_id>/present`: manage
+  node-held credential keys and execute app-scoped credential bindings.
 
 Read-only host calls accept JSON requests on `tinycloud_compute_v1::host_call`:
 `{"op":"kv-get","key":"..."}` (returns `{"valueBase64":"...","sizeBytes":N}`)

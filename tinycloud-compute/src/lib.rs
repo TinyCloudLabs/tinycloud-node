@@ -37,6 +37,7 @@ pub mod credential;
 mod isolation;
 pub mod limits;
 pub mod quota;
+pub mod receipt;
 pub mod routing;
 pub mod runtime;
 pub mod schema;
@@ -45,8 +46,21 @@ pub mod worker;
 
 pub use binding::{AdmittedBinding, BindingError, BindingSpec, CustomCodeConfirmation, Provenance};
 pub use cid::FunctionCid;
+pub use credential::{
+    compute_rebind_timestamps, compute_sd_hash, enforce_app_session_isolation, CredentialBinding,
+    CredentialBindingError, CredentialBindingPolicy, CredentialInvocationQuota,
+    D2CredentialBinding, HolderBinding, HolderBindingRequest, HostKbJwtSigner,
+    InMemoryCredentialQuota, InMemorySealedSigner, NoCredentialBinding, PinnedIssuerVerifier,
+    RebindTimestampInput, RebindTimestamps, SdJwtPresentationRequest, StaticIssuerVerifier,
+    StaticPinnedIssuer, WitnessAudiencePolicy,
+};
 pub use limits::{ComputeConfig, ComputeLimits, ComputeTier, NodeProfile};
 pub use quota::{QuotaDecision, QuotaKey, QuotaLedger, UtcDay};
+pub use receipt::{
+    compute_receipt_signing_bytes, AppInvokePath, ComputeReceipt, MemorySpaceAliasStore,
+    OpaqueSpaceAlias, ReceiptError, SignedComputeReceipt, SpaceAliasStore,
+    COMPUTE_RECEIPT_SIGNING_DOMAIN, COMPUTE_RECEIPT_TYPE,
+};
 pub use routing::{ComputeRouting, NodeDid, RouteDecision};
 pub use runtime::{
     ComputeRuntime, ExecutionError, ExecutionTier, HostCallError, HostCallHandler,

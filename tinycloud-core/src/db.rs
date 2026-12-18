@@ -456,6 +456,7 @@ pub struct SpaceDatabase<C, B, S> {
     sql_sizes: SqlSizes,
     delegated_sql_caveats: bool,
     named_keys: bool,
+    witness_audiences: Vec<String>,
     registry: Option<Arc<crate::registry_admission::RegistryAdmission>>,
     revocation_chain_locks: ChainLockRegistry,
     kv_object_locks: KvObjectLockRegistry,
@@ -857,6 +858,7 @@ async fn invocation_authorization_graph_with_spaces<C: ConnectionTrait>(
 }
 
 /// Preserve signature verification before loading a public caller's graph.
+#[allow(clippy::too_many_arguments)]
 async fn verify_invocation_authorization<C: ConnectionTrait>(
     conn: &C,
     invocation: &crate::util::InvocationInfo,
@@ -864,6 +866,7 @@ async fn verify_invocation_authorization<C: ConnectionTrait>(
     identity: Option<&crate::renewal::RenewalNodeIdentity>,
     delegated_sql_caveats: bool,
     encryption: Option<&ColumnEncryption>,
+    witness_audiences: &[String],
 ) -> Result<(), invocation::Error> {
     invocation::verify_invocation(&invocation.invocation).await?;
     let roots = invocation
@@ -873,7 +876,15 @@ async fn verify_invocation_authorization<C: ConnectionTrait>(
         .map(Hash::from)
         .collect::<Vec<_>>();
     let graph = invocation_authorization_graph(conn, &roots, identity, now, encryption).await?;
-    invocation::authorize_admitted(conn, invocation, now, Some(&graph), delegated_sql_caveats).await
+    invocation::authorize_admitted_with_witnesses(
+        conn,
+        invocation,
+        now,
+        Some(&graph),
+        delegated_sql_caveats,
+        witness_audiences,
+    )
+    .await
 }
 
 /// [`invocation_authorization_graph`] that keeps the loaded closure for reuse
@@ -923,6 +934,7 @@ async fn authorize_mutation_preupload<C: ConnectionTrait, B: StorageSetup, K: Se
     fence: Option<&crate::space_purge_fence::SpacePurgeFence>,
     encryption: Option<&ColumnEncryption>,
     preflight: &Preflight,
+    witness_audiences: &[String],
 ) -> Result<(), TxError<B, K>> {
     let (mode, lifecycle) =
         space_purge::probe::<B, K, _>(conn, fence, &invocation.0, mode, preflight.probes.as_ref())
@@ -965,12 +977,13 @@ async fn authorize_mutation_preupload<C: ConnectionTrait, B: StorageSetup, K: Se
                     &loaded
                 }
             };
-            invocation::authorize_admitted(
+            invocation::authorize_admitted_with_witnesses(
                 conn,
                 &invocation.0,
                 now,
                 Some(graph),
                 delegated_sql_caveats,
+                witness_audiences,
             )
             .await
             .map_err(TxError::<B, K>::from)?;
@@ -983,6 +996,7 @@ async fn authorize_mutation_preupload<C: ConnectionTrait, B: StorageSetup, K: Se
             renewal_identity,
             delegated_sql_caveats,
             encryption,
+            witness_audiences,
         )
         .await
         .map_err(TxError::<B, K>::from)?,
@@ -1178,6 +1192,7 @@ where
             delegated_sql_caveats: false,
             space_purge_fence: None,
             named_keys: false,
+            witness_audiences: Vec::new(),
             registry: None,
             revocation_chain_locks: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             kv_object_locks: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
@@ -1208,6 +1223,11 @@ where
     /// refused with `named_keys_unavailable`.
     pub fn with_named_keys(mut self, enabled: bool) -> Self {
         self.named_keys = enabled;
+        self
+    }
+
+    pub fn with_witness_audiences(mut self, witness_audiences: Vec<String>) -> Self {
+        self.witness_audiences = witness_audiences;
         self
     }
 
@@ -1833,6 +1853,7 @@ where
             self.renewal_identity.as_ref(),
             self.delegated_sql_caveats,
             self.encryption.as_ref(),
+            &self.witness_audiences,
         )
         .await
     }
@@ -1898,12 +1919,13 @@ where
             &spaces,
         )
         .await?;
-        invocation::authorize_admitted(
+        invocation::authorize_admitted_with_witnesses(
             &self.conn,
             invocation_info,
             now,
             Some(graph.snapshot()),
             self.delegated_sql_caveats,
+            &self.witness_audiences,
         )
         .await?;
         Ok(graph)
@@ -2030,6 +2052,7 @@ where
             self.renewal_identity.as_ref(),
             self.delegated_sql_caveats,
             self.encryption.as_ref(),
+            &self.witness_audiences,
         )
         .await
         .map_err(|error| match error {
@@ -3124,7 +3147,7 @@ where
             None
         };
 
-        let result = transact_verified(
+        let result = transact_verified_with_witnesses(
             &tx,
             &self.storage,
             &self.secrets,
@@ -3139,6 +3162,7 @@ where
             verified,
             registry_spaces.as_ref(),
             host_log_ctx,
+            &self.witness_audiences,
         )
         .await?;
 
@@ -3364,7 +3388,7 @@ where
         let precheck = if renewal_lease {
             delegation::check_owner_renewal_lease(&delegation).map_err(TxError::from)
         } else {
-            delegation::precheck(
+            delegation::precheck_with_witnesses(
                 &self.conn,
                 &delegation,
                 self.delegated_sql_caveats,
@@ -3373,6 +3397,7 @@ where
                     .as_ref()
                     .map(|identity| identity.renewer_did.as_str()),
                 self.encryption.as_ref(),
+                &self.witness_audiences,
             )
             .await
             .map_err(TxError::from)
@@ -3602,7 +3627,7 @@ where
             .map(|delegation| Event::Delegation(Box::new(delegation)))
             .collect();
         let registry_spaces = self.registry_registration_spaces(&events).await?;
-        transact_verified(
+        transact_verified_with_witnesses(
             tx,
             &self.storage,
             &self.secrets,
@@ -3617,6 +3642,7 @@ where
             verified,
             registry_spaces.as_ref(),
             host_log,
+            &self.witness_audiences,
         )
         .await
     }
@@ -3736,13 +3762,14 @@ where
             if delegation::verify_time(&delegation.0.delegation).is_err() {
                 // Not valid yet: every check but the time window, then
                 // cover it without storing it.
-                delegation::precheck_standing_with_encryption(
+                delegation::precheck_standing_with_witnesses(
                     &self.conn,
                     &delegation,
                     self.delegated_sql_caveats,
                     self.named_keys,
                     renewer_did,
                     self.encryption.as_ref(),
+                    &self.witness_audiences,
                 )
                 .await
                 .map_err(|error| refused(TxError::from(error)))?;
@@ -3753,13 +3780,14 @@ where
             // TC-1500: `check_holder` runs in `delegation::precheck` (via
             // `check_capability_rules`) and again in `process_with` below, as
             // for every other new delegation.
-            delegation::precheck(
+            delegation::precheck_with_witnesses(
                 &self.conn,
                 &delegation,
                 self.delegated_sql_caveats,
                 self.named_keys,
                 renewer_did,
                 self.encryption.as_ref(),
+                &self.witness_audiences,
             )
             .await
             .map_err(|error| refused(TxError::from(error)))?;
@@ -3820,7 +3848,7 @@ where
         crate::kv_sync::lock_space_sequences_not_held(&tx, held.iter(), &[]).await?;
         session_retire::lock_did(&tx, did).await?;
         for (index, (_, event)) in indexes.into_iter().zip(events) {
-            transact_verified(
+            transact_verified_with_witnesses(
                 &tx,
                 &self.storage,
                 &self.secrets,
@@ -3835,6 +3863,7 @@ where
                 &verified,
                 registry_spaces.as_ref(),
                 self.host_log_ctx(),
+                &self.witness_audiences,
             )
             .await
             .map_err(|error| carried_refusal(format!("delegation {index}"), error))?;
@@ -5528,6 +5557,7 @@ where
             self.space_purge_fence.as_deref(),
             self.encryption.as_ref(),
             preflight,
+            &self.witness_audiences,
         )
         .await?;
         for space in spaces {
@@ -5891,12 +5921,13 @@ where
         }
         // The admitted path keeps its single signature verification at admission;
         // public envelopes were verified above. Both re-check time and authority.
-        invocation::authorize_admitted(
+        invocation::authorize_admitted_with_witnesses(
             &self.conn,
             &invocation.0,
             now,
             Some(&auth_graph),
             self.delegated_sql_caveats,
+            &self.witness_audiences,
         )
         .await
         .map_err(TxError::<B, K>::from)?;
@@ -7032,6 +7063,44 @@ pub(crate) async fn transact_verified<S: StorageSetup, K: Secrets>(
     registry_spaces: Option<&HashSet<SpaceId>>,
     host_log_ctx: Option<(&crate::hlc::HlcClock, &crate::host_log::HostSigner)>,
 ) -> Result<TransactResult, TxError<S, K>> {
+    transact_verified_with_witnesses(
+        db,
+        store_setup,
+        secrets,
+        node_identity,
+        events,
+        encryption,
+        auth_graph,
+        sequence_locks_held,
+        delegated_sql_caveats,
+        named_keys,
+        fence,
+        verified,
+        registry_spaces,
+        host_log_ctx,
+        &[],
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn transact_verified_with_witnesses<S: StorageSetup, K: Secrets>(
+    db: &DatabaseTransaction,
+    store_setup: &S,
+    secrets: &K,
+    node_identity: Option<&crate::renewal::RenewalNodeIdentity>,
+    events: Vec<Event>,
+    encryption: Option<&ColumnEncryption>,
+    auth_graph: Option<&crate::auth_graph::AuthGraphSnapshot>,
+    sequence_locks_held: &[SpaceId],
+    delegated_sql_caveats: bool,
+    named_keys: bool,
+    fence: Option<&crate::space_purge_fence::SpacePurgeFence>,
+    verified: &PreVerified,
+    registry_spaces: Option<&HashSet<SpaceId>>,
+    host_log_ctx: Option<(&crate::hlc::HlcClock, &crate::host_log::HostSigner)>,
+    witness_audiences: &[String],
+) -> Result<TransactResult, TxError<S, K>> {
     // for each event, get the hash and the relevent space(s)
     let event_hashes = events
         .into_iter()
@@ -7095,7 +7164,7 @@ pub(crate) async fn transact_verified<S: StorageSetup, K: Secrets>(
                 delegation::process_replicated(db, d, encryption, delegated_sql_caveats, named_keys)
                     .await?
             } else {
-                delegation::process_with(
+                delegation::process_with_witnesses(
                     db,
                     d,
                     encryption,
@@ -7107,6 +7176,7 @@ pub(crate) async fn transact_verified<S: StorageSetup, K: Secrets>(
                             (stable_node_did.as_str(), renewer_did.as_str(), *epoch)
                         }),
                     verified.contains(hash),
+                    witness_audiences,
                 )
                 .await?
             };
@@ -7541,7 +7611,7 @@ pub(crate) async fn transact_verified<S: StorageSetup, K: Secrets>(
                         &ops,
                         &space_order,
                     )?;
-                    let (_, inserted) = invocation::process_stamped(
+                    let (_, inserted) = invocation::process_stamped_with_witnesses(
                         db,
                         *i,
                         ops.into_iter()
@@ -7557,6 +7627,7 @@ pub(crate) async fn transact_verified<S: StorageSetup, K: Secrets>(
                         encryption,
                         auth_graph,
                         delegated_sql_caveats,
+                        witness_audiences,
                     )
                     .await?;
                     if inserted {
@@ -7603,7 +7674,7 @@ pub(crate) async fn transact_verified<S: StorageSetup, K: Secrets>(
                         &ops,
                         &space_order,
                     )?;
-                    let (_, inserted) = invocation::process_admitted_stamped(
+                    let (_, inserted) = invocation::process_admitted_stamped_with_witnesses(
                         db,
                         *i,
                         ops.into_iter()
@@ -7619,6 +7690,7 @@ pub(crate) async fn transact_verified<S: StorageSetup, K: Secrets>(
                         encryption,
                         auth_graph,
                         delegated_sql_caveats,
+                        witness_audiences,
                     )
                     .await?;
                     if inserted {
@@ -7732,13 +7804,15 @@ pub(crate) async fn transact_verified<S: StorageSetup, K: Secrets>(
                     }
                 }
                 Event::Invocation(i, _ops) => {
-                    invocation::process(
+                    invocation::process_stamped_with_witnesses(
                         db,
                         *i,
                         Vec::new(),
+                        &[],
                         encryption,
                         auth_graph,
                         delegated_sql_caveats,
+                        witness_audiences,
                     )
                     .await?;
                 }
@@ -7746,13 +7820,15 @@ pub(crate) async fn transact_verified<S: StorageSetup, K: Secrets>(
                     invocation::process_internal(db, *i, Vec::new(), encryption).await?;
                 }
                 Event::AdmittedInvocation(i, _ops) => {
-                    invocation::process_admitted(
+                    invocation::process_admitted_stamped_with_witnesses(
                         db,
                         *i,
                         Vec::new(),
+                        &[],
                         encryption,
                         auth_graph,
                         delegated_sql_caveats,
+                        witness_audiences,
                     )
                     .await?;
                 }

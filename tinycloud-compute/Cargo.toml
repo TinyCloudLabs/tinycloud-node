@@ -17,6 +17,11 @@ blake3 = "1.8"
 sha2 = "0.10"
 hex = { workspace = true }
 getrandom = "0.3"
+ed25519-dalek = { version = "2", default-features = false, features = ["std"] }
+base64 = { workspace = true }
+zeroize = "1"
+time = { workspace = true }
+bs58 = "0.5"
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1.1", features = ["process", "thread"] }

@@ -296,6 +296,35 @@
       "urn": "tinycloud.vfs/delete",
       "service": "tinycloud.vfs",
       "status": "reserved"
+    },
+    {
+      "urn": "tinycloud.signing/key.create",
+      "service": "tinycloud.signing",
+      "status": "active",
+      "notes": "Creates a sealed, deletable, purpose-bound Ed25519 signing key at urn:tinycloud:signing:<owner>:credentials/<path>."
+    },
+    {
+      "urn": "tinycloud.signing/sign.kb-jwt",
+      "service": "tinycloud.signing",
+      "status": "active",
+      "notes": "Signs a structured RFC 9901 Key-Binding JWT (typ: kb+jwt, alg: EdDSA) subject to SigningCaveats (allowedDisclosures, allowedAudiences)."
+    },
+    {
+      "urn": "tinycloud.signing/key.block",
+      "service": "tinycloud.signing",
+      "status": "active"
+    },
+    {
+      "urn": "tinycloud.signing/key.unblock",
+      "service": "tinycloud.signing",
+      "status": "active",
+      "notes": "Direct-owner only (refused in every delegation)."
+    },
+    {
+      "urn": "tinycloud.signing/key.delete",
+      "service": "tinycloud.signing",
+      "status": "active",
+      "notes": "Direct-owner only (refused in every delegation), replay-consumed nonce, logged in append-only deletion ledger."
     }
   ]
 }

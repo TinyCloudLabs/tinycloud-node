@@ -1,6 +1,8 @@
 pub mod admission;
 pub mod at_rest;
 pub(crate) mod auth_graph;
+pub mod compute_aliases;
+pub mod compute_bindings;
 pub mod data_owners;
 pub mod database_artifacts;
 pub mod database_identity;
@@ -39,6 +41,7 @@ pub mod request_telemetry;
 pub mod resource_review;
 pub mod root_wrap;
 pub mod share_email;
+pub mod signing_keys;
 pub mod sql;
 pub mod sql_sizes;
 pub mod storage;

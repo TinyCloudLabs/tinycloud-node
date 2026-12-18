@@ -309,6 +309,9 @@ async fn boot_node_with(
     cfg.compute.enabled = compute_enabled;
     cfg.compute.profile = NodeProfile::Local;
     cfg.compute.network_isolation = Some(NetworkIsolation::BestEffort);
+    if compute_enabled {
+        cfg.compute.signing_deletion_ledger_path = Some(dir.path().join("signing-deletions.jsonl"));
+    }
     configure(&mut cfg);
 
     let figment = Figment::from(rocket::Config::default()).merge(Serialized::defaults(cfg.clone()));

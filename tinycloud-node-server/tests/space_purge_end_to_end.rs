@@ -1123,6 +1123,7 @@ async fn erase30_owner_spaces_purge_and_restore_reconcile_on_postgres_and_minio(
         at_rest_keyring: None,
         deletions: None,
         deletion_ledger_backup: None,
+        signing_deletions: None,
     });
     let held = runtime.fence.lifecycle_operation().await;
     let pass = tokio::spawn({
