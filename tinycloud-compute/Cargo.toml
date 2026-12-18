@@ -8,7 +8,7 @@ publish = false
 description = "Compute over Data runtime for TinyCloud nodes: Wasmtime execution tiers, worker isolation, output clamping, tier limits, pinned-primary routing and daily invocation quotas"
 
 [dependencies]
-wasmtime = { version = "=51.0.1", default-features = false, features = ["cranelift", "pulley", "runtime", "std", "parallel-compilation"] }
+wasmtime = { version = "=51.0.2", default-features = false, features = ["cranelift", "pulley", "runtime", "std", "parallel-compilation"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
