@@ -846,7 +846,9 @@ Before any CVM mutation the workflow requires:
   is refused by the version guard);
 - the main compose, with its one node digest replaced by 64 zeros, to hash
   to the reviewed N0 template
-  **`28406d30cb9e4871fc84132666d86f3719610b79d2dbaffbed4e1682b0c79829`**
+  **`2f9fb3b94640fe3e9c530b3894819103c3cb7a91b12ead501ee0840e44151573`**
+  (raw `86e5a50661a6e433f9e1825db908d14022d218169e649826d009f42454a20871` normalized). Before the Option B Stage 1 partitioned read-audit and Part 2B bounded retention pruner env settings, the template was
+  `28406d30cb9e4871fc84132666d86f3719610b79d2dbaffbed4e1682b0c79829`
   (raw `6ae2653c206ea5fe7e50ef999d85a228277d3e0feeda2674b008654ea9132143` normalized). Before the durable deletion-ledger backup events (`deletion_ledger_backup_succeeded`, `deletion_ledger_backup_failed`) in the Vector config, the template was
   `86e0b4acca08d1f553e629f0c984d0da665635c8742bf3bcb691f546b40105d6`
   (raw `5728321888023ae43b5ba35f80ac4da21770cfb7ddf3856e80d521bc4db02ed5` normalized). Before the TC-3838 removal of `ssh-gateway`, the template was
@@ -1150,8 +1152,8 @@ gh workflow run docker.yml -R TinyCloudLabs/tinycloud-node --ref main \
 
 The served/OCI identity remains **1.20.6-dstack / e18578ff9162986ddd813259c60f73866e3e60d1**.
 With the template lock on main this redeploys exactly main's raw compose
-`6ae2653c206ea5fe7e50ef999d85a228277d3e0feeda2674b008654ea9132143`
-(main's reviewed N0 compose without the TC-3838 `ssh-gateway` service and with the durable deletion-ledger backup Vector config), whatever digest
+`86e5a50661a6e433f9e1825db908d14022d218169e649826d009f42454a20871`
+(main's reviewed N0 compose without the TC-3838 `ssh-gateway` service, with the durable deletion-ledger backup Vector config, and with Option B Stage 1 partitioned read-audit plus Part 2B bounded retention pruner env settings), whatever digest
 main's template currently pins. **Since TC-3554 only 1.26.15 or later boots
 on this compose, and only once the database holds the `root_wrap` blob:**
 1.26.14 needs the sidecar this compose lacks,

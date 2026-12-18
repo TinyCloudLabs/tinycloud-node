@@ -57,11 +57,15 @@ pub const ROOT_SOURCE_ENV: &str = "TINYCLOUD_AT_REST__ROOT_SOURCE";
 /// The variable that gives a dstack CVM SSH authorized keys.
 const SSH_KEYS_ENV: &str = "DSTACK_AUTHORIZED_KEYS";
 /// dstack production (not dev) OS images a TEE node may use
-/// `root_source = "env"` on: `dstack-0.5.12`, as pinned by the deploy
-/// (`PHALA_OS_IMAGE_HASH` in `.github/workflows/docker.yml`). Moving to
-/// another OS image adds its hash here in a node release first.
-pub const PRODUCTION_OS_IMAGE_HASHES: &[&str] =
-    &["8db40cb23008d6213668b5816702d100b37b859a8a5bfd18d938ae3a1b3715bd"];
+/// `root_source = "env"` on: `dstack-0.5.12`, `dstack-0.5.15`
+/// (`PHALA_OS_SWITCH_FROM_HASH`), and `dstack-0.6.6` (`PHALA_OS_IMAGE_HASH`
+/// in `.github/workflows/docker.yml`). Moving to another OS image adds its
+/// hash here in a node release first.
+pub const PRODUCTION_OS_IMAGE_HASHES: &[&str] = &[
+    "8db40cb23008d6213668b5816702d100b37b859a8a5bfd18d938ae3a1b3715bd",
+    "4597735f1a38ad8ec9f781356b88737fc052062deb7c9aaa4be89bf1b35643ca",
+    "5aa762ee7cddc62174c13e1081d56f7ab2a9aebc513973a1d63b3775fda250ec",
+];
 
 /// Whether this build's storage seals every write when at-rest is set up:
 /// both KV block storage and SQL artifacts ([`SealPath`]). `--validate-config`
@@ -1478,7 +1482,13 @@ mod tests {
             app_compose: Ok(doc.clone()),
             os_image_hash: os,
         };
-        check_tee_env_root(measured(Ok(PRODUCTION_OS_IMAGE_HASHES[0].into())), &tee).unwrap();
+        assert!(PRODUCTION_OS_IMAGE_HASHES
+            .contains(&"4597735f1a38ad8ec9f781356b88737fc052062deb7c9aaa4be89bf1b35643ca"));
+        assert!(PRODUCTION_OS_IMAGE_HASHES
+            .contains(&"5aa762ee7cddc62174c13e1081d56f7ab2a9aebc513973a1d63b3775fda250ec"));
+        for os in PRODUCTION_OS_IMAGE_HASHES {
+            check_tee_env_root(measured(Ok((*os).into())), &tee).unwrap();
+        }
         // dstack-dev-0.5.12, an unknown image, and no hash at all.
         for os in [
             Ok("e866e987221db357129ebc3f066b6706ef955889ea95e5510acbdf3d3055186b".to_string()),

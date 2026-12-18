@@ -127,6 +127,14 @@ services:
       # after they expire, in batches of 5000, at boot and every 5 minutes.
       # Deleted rows do not come back; remove this line to stop it.
       TINYCLOUD_RETENTION__ENABLED: "true"
+      # Option B Stage 1 + Part 2B bounded cleanup: route new read-audit rows
+      # into weekly partitions (read_audit_event) without touching legacy
+      # invocation reads yet, prune unreferenced legacy read edges in bounded
+      # 5000-row batches, and prune expired/revoked leaf delegations after 30d.
+      # Requires Part 2B pre-deploy concurrent indexes on non-empty Postgres.
+      TINYCLOUD_RETENTION__READ_AUDIT_ARCHIVE__STORAGE_MODE: "partitioned"
+      TINYCLOUD_RETENTION__PRUNE_INVOCATION_PARENT_EDGES: "true"
+      TINYCLOUD_RETENTION__DELEGATION_EXPIRED_DAYS: "30"
       # --- addressed sharing (TC-397) ------------------------------------
       #
       # The public trust document shared with Share and OpenCredentials,
