@@ -937,6 +937,12 @@ pub fn resolve_runtime_config(tinycloud_config: &Config) -> Result<Config> {
             || !resolved.storage.database().starts_with("mysql"),
         "kv_erasure dry_run excludes MySQL"
     );
+    // Compute quota admission relies on PostgreSQL row locks or the SQLite
+    // writer lock to keep daily call counts exact under concurrency.
+    anyhow::ensure!(
+        !resolved.compute.enabled || !resolved.storage.database().starts_with("mysql"),
+        "compute requires PostgreSQL or SQLite"
+    );
 
     resolved
         .storage

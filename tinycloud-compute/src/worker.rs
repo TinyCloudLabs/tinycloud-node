@@ -127,6 +127,9 @@ pub struct IsolationReport {
     pub rlimits: bool,
     #[serde(default)]
     pub filesystem_isolated: bool,
+    /// The kernel accepted the deny-all Landlock ruleset.
+    #[serde(default)]
+    pub landlock: bool,
 }
 
 /// One call.
@@ -595,7 +598,7 @@ fn serve_compile_one(
     )?;
     #[cfg(unix)]
     {
-        report.filesystem_isolated = crate::isolation::lock_filesystem(policy, false)?;
+        crate::isolation::lock_filesystem(policy, false)?.record(report);
     }
     #[cfg(not(unix))]
     {
@@ -702,7 +705,7 @@ unsafe fn serve_one<R: Read + Send + 'static, W: Write + Send + 'static>(
     if let Some(p) = policy {
         #[cfg(unix)]
         {
-            report.filesystem_isolated = crate::isolation::lock_filesystem(p, true)?;
+            crate::isolation::lock_filesystem(p, true)?.record(report);
         }
         #[cfg(not(unix))]
         if p == NetworkIsolation::Required {

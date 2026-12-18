@@ -85,6 +85,10 @@ any other function or schema is refused.
   for each UTC day. All three counters advance atomically in one transaction
   against the configured database (`compute_quota_daily`), or none does, so the
   daily limit is exact across concurrent connections. Counters reset at 00:00 UTC.
+- A call is counted only once a worker slot is free, so a `503 compute_busy`
+  response leaves the daily counters unchanged.
+- Compute runs on PostgreSQL or SQLite. A node configured with a MySQL database
+  refuses to start with compute enabled.
 
 ## Host requirements
 

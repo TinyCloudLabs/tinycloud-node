@@ -36,9 +36,9 @@ use tinycloud_core::{
     hash::{hash, Hash},
     keys::StaticSecret,
     models::{
-        abilities, delegation as delegation_model, invocation as invocation_model,
-        policy_v3_challenge, policy_v3_registration, policy_v3_root, policy_v3_session, revocation,
-        share_invitation_authorization_jti, space,
+        abilities, compute_binding_root, delegation as delegation_model,
+        invocation as invocation_model, policy_v3_challenge, policy_v3_registration,
+        policy_v3_root, policy_v3_session, revocation, share_invitation_authorization_jti, space,
     },
     relationships::parent_delegations,
     sea_orm::{
@@ -138,11 +138,42 @@ struct ParentProbeRow {
     serialization_format: i16,
 }
 
+impl ParentProbeRow {
+    /// Whether the stored parent carries the compute binding root-profile
+    /// fact, read from the already-loaded row with no further statements.
+    fn has_compute_root_fact(&self, tinycloud: &crate::TinyCloud) -> bool {
+        if self.facts.as_ref().is_some_and(|facts| {
+            facts
+                .0
+                .contains_key(crate::compute::COMPUTE_ROOT_PROFILE_FACT_KEY)
+        }) {
+            return true;
+        }
+        maybe_decrypt_cow(
+            tinycloud.encryption(),
+            &self.serialization,
+            RowBinding::new("delegation", "serialization", &[self.id.as_ref()]),
+            self.serialization_format,
+        )
+        .is_ok_and(|plaintext| crate::compute::delegation_bytes_have_compute_root_fact(&plaintext))
+    }
+}
+
+struct ParentProbe {
+    is_root: bool,
+    is_session: bool,
+    /// A `compute_binding_root` row exists for the parent CID, matched on
+    /// both the canonical raw-codec form and the CID as cited.
+    is_compute_root: bool,
+    row: Option<ParentProbeRow>,
+}
+
 async fn load_single_parent_probe<C: ConnectionTrait>(
     conn: &C,
     cid: tinycloud_auth::ipld_core::cid::Cid,
-) -> Result<(bool, bool, Option<ParentProbeRow>), AuthorizationError> {
+) -> Result<ParentProbe, AuthorizationError> {
     let cid_string = stored_cid(cid);
+    let cited_cid_string = cid.to_string();
     let parent_hash = Hash::from(cid);
     let root_subquery = Query::select()
         .expr(Expr::cust("1"))
@@ -154,12 +185,25 @@ async fn load_single_parent_probe<C: ConnectionTrait>(
         .from(policy_v3_session::Entity)
         .and_where(Expr::col(policy_v3_session::Column::SessionCid).eq(cid_string.as_str()))
         .to_owned();
+    let compute_root_subquery = Query::select()
+        .expr(Expr::cust("1"))
+        .from(compute_binding_root::Entity)
+        .and_where(
+            Expr::col(compute_binding_root::Column::RootCid)
+                .eq(cid_string.as_str())
+                .or(Expr::col(compute_binding_root::Column::RootCid).eq(cited_cid_string.as_str())),
+        )
+        .to_owned();
     let probe_subquery = Query::select()
         .expr_as(Expr::cust("1"), Alias::new("_one"))
         .to_owned();
     let query = Query::select()
         .expr_as(Expr::exists(root_subquery), Alias::new("is_root"))
         .expr_as(Expr::exists(session_subquery), Alias::new("is_session"))
+        .expr_as(
+            Expr::exists(compute_root_subquery),
+            Alias::new("is_compute_root"),
+        )
         .expr_as(
             Expr::col((delegation_model::Entity, delegation_model::Column::Id)),
             Alias::new("del_id"),
@@ -195,6 +239,7 @@ async fn load_single_parent_probe<C: ConnectionTrait>(
         .ok_or("policy-parent-probe-missing")?;
     let is_root: bool = row.try_get("", "is_root")?;
     let is_session: bool = row.try_get("", "is_session")?;
+    let is_compute_root: bool = row.try_get("", "is_compute_root")?;
     let del_id: Option<Hash> = row.try_get("", "del_id")?;
     let probe = match del_id {
         Some(id) => Some(ParentProbeRow {
@@ -205,7 +250,12 @@ async fn load_single_parent_probe<C: ConnectionTrait>(
         }),
         None => None,
     };
-    Ok((is_root, is_session, probe))
+    Ok(ParentProbe {
+        is_root,
+        is_session,
+        is_compute_root,
+        row: probe,
+    })
 }
 
 type AuthorizationError = Box<dyn std::error::Error + Send + Sync>;
@@ -515,6 +565,12 @@ impl PolicyV3Runtime {
         tinycloud: &crate::TinyCloud,
         event: &Delegation,
     ) -> Result<(), AuthorizationError> {
+        // Compute binding roots stay out of the ordinary graph on every
+        // admission path, policy-session delegations included.
+        if crate::compute::is_compute_binding_root(&event.0) {
+            return Err("compute-authority-root-non-transferable".into());
+        }
+        crate::compute::refuse_binding_root_proofs_auth(&self.conn, &event.0.parents).await?;
         if is_policy_session(&event.0) {
             if event.0.parents.len() == 2 {
                 return self.first_admission_allowed(tinycloud, event).await;
@@ -547,10 +603,6 @@ impl PolicyV3Runtime {
             .then_some(())
             .ok_or_else(|| "policy-session-descendant-invalid".into());
         }
-        if crate::compute::is_compute_binding_root(&event.0) {
-            return Err("compute-authority-root-non-transferable".into());
-        }
-        crate::compute::refuse_binding_root_proofs_auth(&self.conn, &event.0.parents).await?;
         if event.0.parents.is_empty() && is_policy_root(&event.0.delegation) {
             return Err("policy-root-requires-registration".into());
         }
@@ -612,10 +664,10 @@ impl PolicyV3Runtime {
         if invocation.parents.is_empty() {
             return Ok(false);
         }
-        crate::compute::refuse_binding_root_proofs_auth(&self.conn, &invocation.parents).await?;
         if invocation.parents.len() != 1 {
             // Reject before ordinary fallback: D_enforce's audience is the
             // enforcer, so an enforcer-signed invocation would otherwise collapse AND.
+            // This also refuses compute binding root proofs.
             self.refuse_policy_root_proofs(&invocation.parents).await?;
             let parent_cids = invocation
                 .parents
@@ -698,7 +750,21 @@ impl PolicyV3Runtime {
         }
 
         let parent_cid = invocation.parents[0];
-        let (is_root, is_session, probe) = load_single_parent_probe(&self.conn, parent_cid).await?;
+        let ParentProbe {
+            is_root,
+            is_session,
+            is_compute_root,
+            row: probe,
+        } = load_single_parent_probe(&self.conn, parent_cid).await?;
+        // The single-parent probe already carries everything the compute
+        // binding root refusal needs, so it adds no statements here.
+        if is_compute_root
+            || probe
+                .as_ref()
+                .is_some_and(|row| row.has_compute_root_fact(tinycloud))
+        {
+            return Err("compute-authority-root-non-transferable".into());
+        }
         if is_root {
             return Err("policy-root-cannot-authorize-invocation".into());
         }
@@ -973,7 +1039,12 @@ impl PolicyV3Runtime {
             return Ok(None);
         }
         let parent_cid = parents[0];
-        let (is_root, is_session, probe) = load_single_parent_probe(&self.conn, parent_cid).await?;
+        let ParentProbe {
+            is_root,
+            is_session,
+            row: probe,
+            ..
+        } = load_single_parent_probe(&self.conn, parent_cid).await?;
         if is_root {
             return Ok(None);
         }

@@ -643,6 +643,34 @@ mod tests {
     use super::*;
     use crate::limits::{FuelLimit, MIB};
 
+    #[test]
+    fn wasmtime_version_matches_the_pinned_dependency() {
+        let manifest = include_str!("../Cargo.toml");
+        let pin = format!("wasmtime = {{ version = \"={WASMTIME_VERSION}\"");
+        assert!(
+            manifest.lines().any(|line| line.starts_with(&pin)),
+            "tinycloud-compute/Cargo.toml must pin wasmtime to ={WASMTIME_VERSION}"
+        );
+
+        let lock_path = concat!(env!("CARGO_MANIFEST_DIR"), "/../Cargo.lock");
+        let lock = std::fs::read_to_string(lock_path).expect("read workspace Cargo.lock");
+        let locked: Vec<&str> = lock
+            .split("[[package]]")
+            .filter(|entry| entry.lines().any(|line| line == "name = \"wasmtime\""))
+            .filter_map(|entry| {
+                entry
+                    .lines()
+                    .find_map(|line| line.strip_prefix("version = \""))
+                    .and_then(|v| v.strip_suffix('"'))
+            })
+            .collect();
+        assert_eq!(
+            locked,
+            vec![WASMTIME_VERSION],
+            "Cargo.lock wasmtime version"
+        );
+    }
+
     const ECHO: &str = r#"
     (module
       (import "wasi_snapshot_preview1" "fd_read" (func $read (param i32 i32 i32 i32) (result i32)))

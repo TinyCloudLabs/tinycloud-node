@@ -2239,6 +2239,234 @@ async fn concurrency_semaphores_and_per_space_artifact_caps_are_enforced() {
     assert_eq!(bb2["error"], "artifact_space_quota_exceeded");
 }
 
+async fn daily_quota_counters(tinycloud: &TinyCloud) -> Vec<i64> {
+    tinycloud_core::models::compute_quota_daily::Entity::find()
+        .all(tinycloud.connection())
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|row| row.used)
+        .collect()
+}
+
+#[tokio::test]
+async fn busy_response_leaves_the_daily_quota_unchanged() {
+    let (client, _dir, node_did) = boot_node_with(true, |cfg| {
+        cfg.compute.max_concurrent_compiles = Some(1);
+        cfg.compute.max_concurrent_executions = Some(1);
+    })
+    .await;
+    let owner = Identity::from_seed(OWNER_SEED);
+    let space = owner.space_id("default");
+    let binding_id = "busy-quota.v1";
+    let tinycloud = client.rocket().state::<TinyCloud>().unwrap();
+    let compute = client.rocket().state::<ComputeService>().unwrap();
+
+    let wasm = wat_fixed_json(r#"{"present":true}"#);
+    let (dep_status, _, cid) = deploy_artifact(&client, &owner, &node_did, &space, &wasm).await;
+    assert_eq!(dep_status, Status::Ok);
+    let schema = json!({
+        "type": "object",
+        "required": ["present"],
+        "properties": { "present": { "type": "boolean" } },
+        "additionalProperties": false
+    });
+    let root_caps = json!({ format!("{space}/kv/public"): { "tinycloud.kv/get": [{}] } });
+    let (bind_status, bind_body) = put_binding_req(
+        &client,
+        &owner,
+        &node_did,
+        &space,
+        binding_id,
+        cid,
+        &schema,
+        root_caps,
+        json!({}),
+        false,
+        true,
+    )
+    .await;
+    assert_eq!(bind_status, Status::Ok, "{bind_body}");
+    let invoke_url = bind_body["invokePath"].as_str().unwrap().to_owned();
+    let invoke = || {
+        invoke_path(
+            &client,
+            &owner,
+            &node_did,
+            &space,
+            binding_id,
+            &invoke_url,
+            vec![],
+            json!({}),
+        )
+    };
+
+    // No execution slot: the call is refused before it is counted.
+    let exec_permit = compute.try_acquire_execute().unwrap();
+    let (busy_status, busy_body) = invoke().await;
+    assert_eq!(busy_status, Status::ServiceUnavailable, "{busy_body}");
+    assert_eq!(busy_body["error"], "compute_busy");
+    assert!(daily_quota_counters(tinycloud)
+        .await
+        .iter()
+        .all(|used| *used == 0));
+    drop(exec_permit);
+
+    let (ok_status, ok_body) = invoke().await;
+    assert_eq!(ok_status, Status::Ok, "{ok_body}");
+    let counters = daily_quota_counters(tinycloud).await;
+    assert!(!counters.is_empty());
+    assert!(counters.iter().all(|used| *used == 1), "{counters:?}");
+
+    // A call that needs a recompile with no compile slot is not counted either.
+    compute_artifact::Entity::update(compute_artifact::ActiveModel {
+        space_id: Set(space.clone()),
+        function_cid: Set(cid.to_string()),
+        precompiled_bytes: Set(b"needs-recompile".to_vec()),
+        ..Default::default()
+    })
+    .exec(tinycloud.connection())
+    .await
+    .unwrap();
+    let compile_permit = compute.try_acquire_compile().unwrap();
+    let (busy_status, busy_body) = invoke().await;
+    assert_eq!(busy_status, Status::ServiceUnavailable, "{busy_body}");
+    assert_eq!(busy_body["error"], "compute_busy");
+    let counters = daily_quota_counters(tinycloud).await;
+    assert!(counters.iter().all(|used| *used == 1), "{counters:?}");
+    drop(compile_permit);
+
+    let (ok_status, ok_body) = invoke().await;
+    assert_eq!(ok_status, Status::Ok, "{ok_body}");
+    let counters = daily_quota_counters(tinycloud).await;
+    assert!(counters.iter().all(|used| *used == 2), "{counters:?}");
+}
+
+#[tokio::test]
+async fn cache_refresh_beyond_the_space_byte_cap_runs_without_storing() {
+    const CAP: u64 = 8 << 20;
+    let (client, _dir, node_did) = boot_node_with(true, |cfg| {
+        cfg.compute.max_space_artifact_bytes = Some(CAP);
+    })
+    .await;
+    let owner = Identity::from_seed(OWNER_SEED);
+    let space = owner.space_id("default");
+    let binding_id = "refresh-cap.v1";
+    let tinycloud = client.rocket().state::<TinyCloud>().unwrap();
+    let compute = client.rocket().state::<ComputeService>().unwrap();
+
+    let wasm = wat_fixed_json(r#"{"present":true}"#);
+    let (dep_status, _, cid) = deploy_artifact(&client, &owner, &node_did, &space, &wasm).await;
+    assert_eq!(dep_status, Status::Ok);
+    let schema = json!({
+        "type": "object",
+        "required": ["present"],
+        "properties": { "present": { "type": "boolean" } },
+        "additionalProperties": false
+    });
+    let root_caps = json!({ format!("{space}/kv/public"): { "tinycloud.kv/get": [{}] } });
+    let (bind_status, bind_body) = put_binding_req(
+        &client,
+        &owner,
+        &node_did,
+        &space,
+        binding_id,
+        cid,
+        &schema,
+        root_caps,
+        json!({}),
+        false,
+        true,
+    )
+    .await;
+    assert_eq!(bind_status, Status::Ok, "{bind_body}");
+    let invoke_url = bind_body["invokePath"].as_str().unwrap().to_owned();
+
+    let row = compute_artifact::Entity::find_by_id((space.clone(), cid.to_string()))
+        .one(tinycloud.connection())
+        .await
+        .unwrap()
+        .unwrap();
+    let entry_bytes = (row.size_bytes + row.precompiled_size_bytes) as u64;
+    assert!(entry_bytes < CAP / 2, "{entry_bytes}");
+
+    // Another artifact leaves room for this one's stored size, but not for a
+    // full refreshed entry.
+    let other_bytes = CAP - entry_bytes / 2;
+    compute_artifact::Entity::insert(compute_artifact::ActiveModel {
+        space_id: Set(space.clone()),
+        function_cid: Set("other-artifact".to_string()),
+        wasm_bytes: Set(Vec::new()),
+        precompiled_tier: Set(row.precompiled_tier.clone()),
+        precompiled_wasmtime_version: Set(row.precompiled_wasmtime_version.clone()),
+        precompiled_target_triple: Set(row.precompiled_target_triple.clone()),
+        precompiled_bytes: Set(Vec::new()),
+        precompiled_mac: Set(Vec::new()),
+        size_bytes: Set(other_bytes as i64),
+        precompiled_size_bytes: Set(0),
+        created_at: Set(row.created_at.clone()),
+    })
+    .exec(tinycloud.connection())
+    .await
+    .unwrap();
+    compute_artifact::Entity::update(compute_artifact::ActiveModel {
+        space_id: Set(space.clone()),
+        function_cid: Set(cid.to_string()),
+        precompiled_bytes: Set(b"needs-recompile".to_vec()),
+        precompiled_size_bytes: Set(0),
+        ..Default::default()
+    })
+    .exec(tinycloud.connection())
+    .await
+    .unwrap();
+
+    let (status, body) = invoke_path(
+        &client,
+        &owner,
+        &node_did,
+        &space,
+        binding_id,
+        &invoke_url,
+        vec![],
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+    assert_eq!(body["output"], json!({ "present": true }));
+    let stored = compute_artifact::Entity::find_by_id((space.clone(), cid.to_string()))
+        .one(tinycloud.connection())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.precompiled_bytes, b"needs-recompile".to_vec());
+    assert_eq!(stored.precompiled_size_bytes, 0);
+    assert!(!compute.verify_precompiled_artifact(&stored, "cranelift"));
+
+    // With room again, the next call stores the refreshed module.
+    compute_artifact::Entity::delete_by_id((space.clone(), "other-artifact".to_string()))
+        .exec(tinycloud.connection())
+        .await
+        .unwrap();
+    let (status, body) = invoke_path(
+        &client,
+        &owner,
+        &node_did,
+        &space,
+        binding_id,
+        &invoke_url,
+        vec![],
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+    let stored = compute_artifact::Entity::find_by_id((space, cid.to_string()))
+        .one(tinycloud.connection())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(compute.verify_precompiled_artifact(&stored, "cranelift"));
+}
+
 #[tokio::test]
 async fn restricted_spaces_kv_caveats_and_sql_probes_are_refused() {
     let (client, _dir, node_did) = boot_node(true).await;

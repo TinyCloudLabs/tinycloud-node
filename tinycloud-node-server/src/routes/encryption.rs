@@ -852,8 +852,6 @@ async fn verify_auth(
         .refuse_policy_root_proofs(&invocation.0.parents)
         .await
         .map_err(crate::policy_v3::authorization_failure)?;
-    crate::compute::refuse_binding_root_proofs(tinycloud.connection(), &invocation.0.parents)
-        .await?;
     let start = Instant::now();
     let result = tinycloud
         .invoke::<BlockStage>(invocation, HashMap::new())

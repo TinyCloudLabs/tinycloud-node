@@ -145,15 +145,39 @@ pub fn is_compute_binding_root(delegation: &DelegationInfo) -> bool {
     })
 }
 
-fn delegation_bytes_have_compute_root_fact(bytes: &[u8]) -> bool {
-    TinyCloudDelegation::from_bytes(bytes).is_ok_and(|delegation| {
-        let TinyCloudDelegation::Ucan(ucan) = delegation else {
-            return false;
-        };
-        ucan.payload().facts.as_ref().is_some_and(|facts| {
+#[derive(serde::Deserialize)]
+struct UcanFactsPeek {
+    fct: Option<Vec<UcanFactPeek>>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum UcanFactPeek {
+    Object(BTreeMap<String, serde::de::IgnoredAny>),
+    Other(serde::de::IgnoredAny),
+}
+
+/// Whether stored plaintext delegation bytes are a UCAN carrying the
+/// `xyz.tinycloud.compute/root-profile` fact. Reads only the JWT payload's
+/// `fct` keys, so ordinary requests skip a full UCAN decode.
+pub(crate) fn delegation_bytes_have_compute_root_fact(bytes: &[u8]) -> bool {
+    let Ok(token) = std::str::from_utf8(bytes) else {
+        return false;
+    };
+    let mut parts = token.trim().split('.');
+    let (Some(_header), Some(payload), Some(_signature), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    let Ok(decoded) = base64::decode_config(payload, base64::URL_SAFE_NO_PAD) else {
+        return false;
+    };
+    serde_json::from_slice::<UcanFactsPeek>(&decoded).is_ok_and(|peek| {
+        peek.fct.is_some_and(|facts| {
             facts.iter().any(|fact| {
-                fact.as_object()
-                    .is_some_and(|obj| obj.contains_key(COMPUTE_ROOT_PROFILE_FACT_KEY))
+                matches!(fact, UcanFactPeek::Object(object)
+                    if object.contains_key(COMPUTE_ROOT_PROFILE_FACT_KEY))
             })
         })
     })
@@ -168,7 +192,12 @@ pub async fn refuse_binding_root_proofs_auth<C: ConnectionTrait>(
     if parents.is_empty() {
         return Ok(());
     }
-    let parent_cids: Vec<String> = parents.iter().copied().map(canonical_stored_cid).collect();
+    // Match both the canonical raw-codec form and each CID as cited.
+    let parent_cids: Vec<String> = parents
+        .iter()
+        .copied()
+        .flat_map(|cid| [canonical_stored_cid(cid), cid.to_string()])
+        .collect();
     let hit = compute_binding_root::Entity::find()
         .filter(compute_binding_root::Column::RootCid.is_in(parent_cids))
         .one(conn)
@@ -215,21 +244,6 @@ pub async fn refuse_binding_root_proofs<C: ConnectionTrait>(
             ),
             None => (Status::Unauthorized, err.to_string()),
         })
-}
-
-/// Refuses deposition on `/delegate` for any Half A compute binding root or
-/// any delegation chained from one.
-pub async fn refuse_ordinary_compute_root_delegation<C: ConnectionTrait>(
-    conn: &C,
-    delegation: &Delegation,
-) -> Result<(), (Status, String)> {
-    if is_compute_binding_root(&delegation.0) {
-        return Err((
-            Status::Unauthorized,
-            "compute-authority-root-non-transferable".to_string(),
-        ));
-    }
-    refuse_binding_root_proofs(conn, &delegation.0.parents).await
 }
 
 fn write_canonical_json(value: &Value, out: &mut Vec<u8>) {
@@ -703,6 +717,17 @@ mod tests {
         // Hosted ceilings are fixed, so `[compute.local]` is not read there.
         config.compute.profile = NodeProfile::Hosted;
         assert!(crate::resolve_runtime_config(&config).is_ok());
+    }
+
+    #[test]
+    fn startup_refuses_compute_on_mysql() {
+        let mut config = crate::config::Config::default();
+        config.storage.database = Some("mysql://localhost/unused".into());
+        assert!(crate::resolve_runtime_config(&config).is_ok());
+        config.compute.enabled = true;
+        config.compute.profile = NodeProfile::Local;
+        let error = crate::resolve_runtime_config(&config).unwrap_err();
+        assert_eq!(error.to_string(), "compute requires PostgreSQL or SQLite");
     }
 
     #[test]

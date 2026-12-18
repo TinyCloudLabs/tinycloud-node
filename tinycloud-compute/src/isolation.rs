@@ -1,6 +1,6 @@
 //! Process isolation for `compute-worker`, applied before the worker reads
-//! its request or starts any thread, and filesystem isolation applied after
-//! loading a precompiled module (or before reading untrusted bytes when
+//! its request or starts any thread, and filesystem isolation applied before
+//! loading a precompiled module (and before reading untrusted bytes when
 //! compiling).
 
 use rustix::process::{getrlimit, setrlimit, Resource, Rlimit};
@@ -33,6 +33,7 @@ pub(crate) fn apply(policy: NetworkIsolation) -> Result<IsolationReport, WorkerE
         no_new_privs,
         rlimits: true,
         filesystem_isolated: false,
+        landlock: false,
     })
 }
 
@@ -65,16 +66,34 @@ fn set_capped_rlimit(resource: Resource, requested: u64) -> Result<(), WorkerErr
     .map_err(|e| WorkerError::Isolation(format!("setrlimit {resource:?}: {e}")))
 }
 
+/// The filesystem lockdown a worker applied.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct FilesystemLock {
+    /// The filesystem and syscall lockdown is in force.
+    pub(crate) isolated: bool,
+    /// The kernel accepted the deny-all Landlock ruleset.
+    pub(crate) landlock: bool,
+}
+
+impl FilesystemLock {
+    /// Records this lockdown in the worker's isolation report.
+    pub(crate) fn record(self, report: &mut IsolationReport) {
+        report.filesystem_isolated = self.isolated;
+        report.landlock = self.landlock;
+    }
+}
+
 /// Locks down the filesystem and syscall surface for the worker.
 ///
 /// On Linux this always fails closed regardless of `NetworkIsolation`, stacking
 /// a deny-all Landlock ruleset (when supported by the kernel, including ABI v6
 /// signal/abstract-socket scoping) with a mandatory `TSYNC` seccomp-bpf syscall
-/// allowlist.
+/// allowlist. Whether the kernel accepted the Landlock ruleset is reported in
+/// [`FilesystemLock::landlock`].
 pub(crate) fn lock_filesystem(
     policy: NetworkIsolation,
     allow_threads: bool,
-) -> Result<bool, WorkerError> {
+) -> Result<FilesystemLock, WorkerError> {
     lock_filesystem_platform(policy, allow_threads)
 }
 
@@ -82,28 +101,31 @@ pub(crate) fn lock_filesystem(
 fn lock_filesystem_platform(
     _policy: NetworkIsolation,
     allow_threads: bool,
-) -> Result<bool, WorkerError> {
+) -> Result<FilesystemLock, WorkerError> {
     if !set_no_new_privs() {
         return Err(WorkerError::Isolation(
             "failed to set PR_SET_NO_NEW_PRIVS before worker lockdown".into(),
         ));
     }
-    let _landlock_applied = apply_landlock_deny_all()?;
+    let landlock = apply_landlock_deny_all()?;
     apply_seccomp_allowlist(allow_threads)?;
-    Ok(true)
+    Ok(FilesystemLock {
+        isolated: true,
+        landlock,
+    })
 }
 
 #[cfg(not(target_os = "linux"))]
 fn lock_filesystem_platform(
     policy: NetworkIsolation,
     _allow_threads: bool,
-) -> Result<bool, WorkerError> {
+) -> Result<FilesystemLock, WorkerError> {
     if policy == NetworkIsolation::Required {
         return Err(WorkerError::Isolation(
             "filesystem isolation is required and needs Linux".into(),
         ));
     }
-    Ok(false)
+    Ok(FilesystemLock::default())
 }
 
 #[cfg(target_os = "linux")]
@@ -576,9 +598,9 @@ mod tests {
         }
         assert!(std::fs::metadata("/etc/hosts").is_ok());
         // BestEffort still enforces Linux FS and seccomp-bpf lockdown.
-        let isolated =
+        let lock =
             super::lock_filesystem(crate::worker::NetworkIsolation::BestEffort, false).unwrap();
-        assert!(isolated);
+        assert!(lock.isolated);
         let err = std::fs::File::open("/etc/hosts").unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied, "{err:?}");
 

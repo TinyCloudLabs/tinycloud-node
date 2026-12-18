@@ -380,6 +380,9 @@ impl<'ast> Visit<'ast> for Guard {
                     "tinycloud-node-server/src/node_control/paths.rs",
                     "ProfilePaths :: resolve"
                 ) | (
+                    "tinycloud-node-server/src/routes/compute.rs",
+                    "tinycloud_core :: database_migration :: resolve"
+                ) | (
                     "tinycloud-node-server/src/routes/mod.rs",
                     "database_migration :: resolve"
                 ) | (

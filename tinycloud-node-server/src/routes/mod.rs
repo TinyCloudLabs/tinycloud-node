@@ -1077,11 +1077,6 @@ pub async fn delegate(
             .ordinary_admission_allowed(tinycloud, &delegation)
             .await
             .map_err(crate::policy_v3::authorization_failure)?;
-        crate::compute::refuse_ordinary_compute_root_delegation(
-            tinycloud.connection(),
-            &delegation,
-        )
-        .await?;
         // TC-4519: optional node-wide limit on NEW space creation. A Rocket
         // instance that never managed the limiter has no limit.
         if let Some(limiter) = space_create_limiter.0 {
@@ -2353,11 +2348,6 @@ async fn invoke_impl(
                 };
                 (Status::Unauthorized, message)
             })?;
-        crate::compute::refuse_binding_root_proofs(
-            tinycloud.connection(),
-            &admitted.invocation().0.parents,
-        )
-        .await?;
         tinycloud.check_registry_capabilities(&admitted.invocation().0.capabilities)
             .await.map_err(registry_failure)?;
         for space in admitted.invocation().0.spaces() {

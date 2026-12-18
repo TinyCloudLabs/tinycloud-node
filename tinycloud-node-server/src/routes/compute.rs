@@ -19,7 +19,7 @@ use tinycloud_compute::quota::UtcDay;
 use tinycloud_compute::routing::{GateDecision, RouteDecision};
 use tinycloud_compute::runtime::ExecutionTier;
 use tinycloud_compute::worker::{
-    CompileLimits, CompileOutcome, WorkerError, WorkerOutcome, WorkerRequest,
+    CompileLimits, CompileOutcome, WorkerError, WorkerOutcome, WorkerRequest, WorkerSupervisor,
 };
 use tinycloud_compute::{
     BindingSpec, ComputeLimits, CustomCodeConfirmation, FunctionCid, HostCallError,
@@ -32,7 +32,8 @@ use tinycloud_core::models::{
 };
 use tinycloud_core::sea_orm::sea_query::OnConflict;
 use tinycloud_core::sea_orm::{
-    ActiveModelTrait, ActiveValue::Set, ColumnTrait, EntityTrait, QueryFilter, QueryOrder,
+    ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, DbErr, EntityTrait,
+    QueryFilter, QueryOrder, QuerySelect,
 };
 use tinycloud_core::sql::delegated_caveats::{
     classify as classify_sql_caveat, AbilityCaveats, Reading,
@@ -56,6 +57,7 @@ use crate::invocation_replay::{InvocationReplayCache, InvocationReplayError};
 use crate::policy_v3::{self, PolicyV3Runtime};
 use crate::quota::QuotaCache;
 use crate::TinyCloud;
+use tokio::sync::OwnedSemaphorePermit;
 
 /// Mount all Phase 2a Compute over Data endpoints.
 pub fn compute_routes() -> Vec<Route> {
@@ -207,7 +209,6 @@ async fn verify_compute_invocation(
     policy_v3: &PolicyV3Runtime,
     config: &Config,
 ) -> Result<(AdmittedInvocation, bool), ComputeRouteError> {
-    refuse_binding_root_proofs(tinycloud.connection(), &invocation.0.parents).await?;
     let capabilities = &invocation.0.capabilities;
     if capabilities.is_empty() || !capabilities.iter().all(is_compute_capability) {
         return Err((
@@ -220,6 +221,9 @@ async fn verify_compute_invocation(
     let admitted = AdmittedInvocation::admit(invocation, config.invocation.max_lifetime_secs)
         .await
         .map_err(|error| (Status::Unauthorized, error.to_string()))?;
+    // After signature admission, so the proof lookup only runs for a
+    // verified invocation.
+    refuse_binding_root_proofs(tinycloud.connection(), &admitted.invocation().0.parents).await?;
     for space in admitted.invocation().0.spaces() {
         tinycloud_core::request_telemetry::observe_space(space);
     }
@@ -392,28 +396,127 @@ pub struct PutArtifactResponse {
     precompiled_blake3_hex: String,
 }
 
+fn worker_supervisor(compute: &ComputeService) -> Result<WorkerSupervisor, ComputeRouteError> {
+    compute.supervisor().map_err(|e| {
+        ComputeRouteError::json(
+            Status::ServiceUnavailable,
+            "worker_unavailable",
+            e.to_string(),
+        )
+    })
+}
+
+fn acquire_compile_permit(
+    compute: &ComputeService,
+) -> Result<OwnedSemaphorePermit, ComputeRouteError> {
+    compute.try_acquire_compile().ok_or_else(|| {
+        ComputeRouteError::json(
+            Status::ServiceUnavailable,
+            "compute_busy",
+            "compute compile workers are busy; retry later",
+        )
+    })
+}
+
+fn acquire_execute_permit(
+    compute: &ComputeService,
+) -> Result<OwnedSemaphorePermit, ComputeRouteError> {
+    compute.try_acquire_execute().ok_or_else(|| {
+        ComputeRouteError::json(
+            Status::ServiceUnavailable,
+            "compute_busy",
+            "compute execution workers are busy; retry later",
+        )
+    })
+}
+
+/// Stores a recompiled precompiled module for an existing artifact. The
+/// per-space artifact caps are checked first, inside the same transaction as
+/// the write; when the refreshed entry would exceed them the stored row is left
+/// unchanged and the fresh module is used for this call only.
+#[allow(clippy::too_many_arguments)]
+async fn refresh_precompiled_cache(
+    tinycloud: &TinyCloud,
+    compute: &ComputeService,
+    space_id: &SpaceId,
+    space_key: &str,
+    function_cid: &str,
+    tier_str: &str,
+    wasm_len: u64,
+    fresh_precompiled: &PrecompiledArtifact,
+    wasmtime_version: &str,
+    target_triple: &str,
+    mac: Vec<u8>,
+) -> Result<(), ComputeRouteError> {
+    let precompiled_bytes = fresh_precompiled.as_bytes().to_vec();
+    let precompiled_len = precompiled_bytes.len() as u64;
+    let refreshed_at = now_rfc3339()?;
+
+    let _sequence_guards = tinycloud
+        .acquire_space_sequence_guards(std::slice::from_ref(space_id))
+        .await;
+    let writer_lock = tinycloud.sqlite_writer_lock();
+    let _writer_guard = match writer_lock.as_ref() {
+        Some(lock) => Some(lock.lock().await),
+        None => None,
+    };
+    let tx = tinycloud
+        .begin_graph_transaction()
+        .await
+        .map_err(|e| database_failure(Service::Other, &e, false, e.to_string()))?;
+    tinycloud_core::kv_sync::lock_space_sequences(&tx, std::slice::from_ref(space_id))
+        .await
+        .map_err(|e| database_failure(Service::Other, &e, false, e.to_string()))?;
+    let current_rows = load_space_artifact_usage(&tx, space_key)
+        .await
+        .map_err(|e| database_failure(Service::Other, &e, false, e.to_string()))?;
+    if check_space_artifact_caps(
+        &current_rows,
+        function_cid,
+        wasm_len.saturating_add(precompiled_len),
+        compute.config().effective_max_artifacts_per_space(),
+        compute.config().effective_max_space_artifact_bytes(),
+    )
+    .is_err()
+    {
+        return Ok(());
+    }
+
+    let model = compute_artifact::ActiveModel {
+        space_id: Set(space_key.to_string()),
+        function_cid: Set(function_cid.to_string()),
+        precompiled_tier: Set(tier_str.to_string()),
+        precompiled_wasmtime_version: Set(wasmtime_version.to_string()),
+        precompiled_target_triple: Set(target_triple.to_string()),
+        precompiled_bytes: Set(precompiled_bytes),
+        precompiled_mac: Set(mac),
+        precompiled_size_bytes: Set(i64::try_from(precompiled_len).unwrap_or(i64::MAX)),
+        created_at: Set(refreshed_at),
+        ..Default::default()
+    };
+    compute_artifact::Entity::update(model)
+        .exec(&tx)
+        .await
+        .map_err(|e| database_failure(Service::Other, &e, false, e.to_string()))?;
+    tx.commit()
+        .await
+        .map_err(|e| database_failure(Service::Other, &e, false, e.to_string()))?;
+    Ok(())
+}
+
+/// Compiles `wasm_bytes` in an isolated compile worker. The caller holds
+/// `_compile_permit`, a compile slot taken before any work it must not waste.
+#[allow(clippy::too_many_arguments)]
 async fn compile_and_mac_artifact(
     compute: &ComputeService,
+    supervisor: WorkerSupervisor,
+    _compile_permit: OwnedSemaphorePermit,
     space_id: &str,
     function_cid: &str,
     tier: ExecutionTier,
     max_wasm_bytes: u64,
     wasm_bytes: Vec<u8>,
 ) -> Result<(PrecompiledArtifact, &'static str, &'static str, Vec<u8>), ComputeRouteError> {
-    let supervisor = compute.supervisor().map_err(|e| {
-        ComputeRouteError::json(
-            Status::ServiceUnavailable,
-            "worker_unavailable",
-            e.to_string(),
-        )
-    })?;
-    let _compile_permit = compute.try_acquire_compile().ok_or_else(|| {
-        ComputeRouteError::json(
-            Status::ServiceUnavailable,
-            "compute_busy",
-            "compute compile workers are busy; retry later",
-        )
-    })?;
     let compile_limits = CompileLimits {
         max_wasm_bytes,
         ..CompileLimits::default()
@@ -479,8 +582,40 @@ async fn compile_and_mac_artifact(
     Ok((precompiled, wasmtime_version, target_triple, mac))
 }
 
-fn check_space_artifact_caps<'a>(
-    rows: impl IntoIterator<Item = &'a compute_artifact::Model>,
+/// The size columns of one stored artifact, for per-space cap checks.
+struct ArtifactUsage {
+    function_cid: String,
+    size_bytes: i64,
+    precompiled_size_bytes: i64,
+}
+
+/// Loads only the size columns of a space's artifacts, never the module bytes.
+async fn load_space_artifact_usage<C: ConnectionTrait>(
+    conn: &C,
+    space_key: &str,
+) -> Result<Vec<ArtifactUsage>, DbErr> {
+    Ok(compute_artifact::Entity::find()
+        .select_only()
+        .column(compute_artifact::Column::FunctionCid)
+        .column(compute_artifact::Column::SizeBytes)
+        .column(compute_artifact::Column::PrecompiledSizeBytes)
+        .filter(compute_artifact::Column::SpaceId.eq(space_key))
+        .into_tuple::<(String, i64, i64)>()
+        .all(conn)
+        .await?
+        .into_iter()
+        .map(
+            |(function_cid, size_bytes, precompiled_size_bytes)| ArtifactUsage {
+                function_cid,
+                size_bytes,
+                precompiled_size_bytes,
+            },
+        )
+        .collect())
+}
+
+fn check_space_artifact_caps(
+    rows: &[ArtifactUsage],
     replacing_cid: &str,
     new_entry_bytes: u64,
     max_count: usize,
@@ -570,13 +705,12 @@ pub async fn put_artifact(
     let max_count = compute.config().effective_max_artifacts_per_space();
     let max_space_bytes = compute.config().effective_max_space_artifact_bytes();
 
-    let space_rows = compute_artifact::Entity::find()
-        .filter(compute_artifact::Column::SpaceId.eq(&space_key))
-        .all(tinycloud.connection())
+    let existing = compute_artifact::Entity::find_by_id((space_key.clone(), cid_str.clone()))
+        .one(tinycloud.connection())
         .await
         .map_err(db_internal_error)?;
-    if let Some(existing) = space_rows.iter().find(|row| row.function_cid == cid_str) {
-        if compute.verify_precompiled_artifact(existing, tier_str) {
+    if let Some(existing) = existing {
+        if compute.verify_precompiled_artifact(&existing, tier_str) {
             let blake3_hex = hex::encode(tinycloud_compute::runtime::blake3_digest(
                 &existing.precompiled_bytes,
             ));
@@ -589,6 +723,9 @@ pub async fn put_artifact(
         }
     }
 
+    let space_rows = load_space_artifact_usage(tinycloud.connection(), &space_key)
+        .await
+        .map_err(db_internal_error)?;
     check_space_artifact_caps(
         &space_rows,
         &cid_str,
@@ -597,8 +734,12 @@ pub async fn put_artifact(
         max_space_bytes,
     )?;
 
+    let supervisor = worker_supervisor(compute)?;
+    let compile_permit = acquire_compile_permit(compute)?;
     let (precompiled, wasmtime_version, target_triple, precompiled_mac) = compile_and_mac_artifact(
         compute,
+        supervisor,
+        compile_permit,
         &space_key,
         &cid_str,
         tier,
@@ -628,9 +769,7 @@ pub async fn put_artifact(
         .await
         .map_err(|e| database_failure(Service::Other, &e, false, e.to_string()))?;
 
-    let current_rows = compute_artifact::Entity::find()
-        .filter(compute_artifact::Column::SpaceId.eq(&space_key))
-        .all(&tx)
+    let current_rows = load_space_artifact_usage(&tx, &space_key)
         .await
         .map_err(|e| database_failure(Service::Other, &e, false, e.to_string()))?;
     check_space_artifact_caps(
@@ -1912,6 +2051,20 @@ pub async fn invoke_binding(
     }
     verified.consume(replay, config).await?;
 
+    let node_tier = compute.config().effective_execution_tier();
+    let node_tier_str = tier_name(node_tier);
+    let cache_valid = compute.verify_precompiled_artifact(&artifact_row, node_tier_str);
+    // Worker slots are taken before the daily call is charged, so a busy
+    // response leaves the caller's quota unchanged. The execute slot is held
+    // through execution; the compile slot only through the recompile.
+    let supervisor = worker_supervisor(compute)?;
+    let _execute_permit = acquire_execute_permit(compute)?;
+    let compile_permit = if cache_valid {
+        None
+    } else {
+        Some(acquire_compile_permit(compute)?)
+    };
+
     let sys_now = SystemTime::now();
     match compute
         .admit_call(
@@ -1951,62 +2104,57 @@ pub async fn invoke_binding(
         }
     }
 
-    let node_tier = compute.config().effective_execution_tier();
-    let node_tier_str = tier_name(node_tier);
-    let precompiled = if compute.verify_precompiled_artifact(&artifact_row, node_tier_str) {
-        let digest = tinycloud_compute::runtime::blake3_digest(&artifact_row.precompiled_bytes);
-        // SAFETY: `precompiled_bytes` passed version, target, tier, and
-        // constant-time node-keyed HMAC verification via `verify_precompiled_artifact`.
-        #[allow(unsafe_code)]
-        unsafe {
-            PrecompiledArtifact::from_trusted_bytes(
-                node_tier,
-                artifact_row.precompiled_bytes,
-                &digest,
-            )
+    let precompiled = match compile_permit {
+        None => {
+            let digest = tinycloud_compute::runtime::blake3_digest(&artifact_row.precompiled_bytes);
+            // SAFETY: `precompiled_bytes` passed version, target, tier, and
+            // constant-time node-keyed HMAC verification via `verify_precompiled_artifact`.
+            #[allow(unsafe_code)]
+            unsafe {
+                PrecompiledArtifact::from_trusted_bytes(
+                    node_tier,
+                    artifact_row.precompiled_bytes,
+                    &digest,
+                )
+            }
+            .map_err(|e| {
+                ComputeRouteError::json(
+                    Status::InternalServerError,
+                    "artifact_load_failed",
+                    e.to_string(),
+                )
+            })?
         }
-        .map_err(|e| {
-            ComputeRouteError::json(
-                Status::InternalServerError,
-                "artifact_load_failed",
-                e.to_string(),
+        Some(compile_permit) => {
+            let wasm_len = artifact_row.wasm_bytes.len() as u64;
+            let (fresh_precompiled, wasmtime_version, target_triple, mac) =
+                compile_and_mac_artifact(
+                    compute,
+                    supervisor.clone(),
+                    compile_permit,
+                    &binding_row.space_id,
+                    &binding_row.function_cid,
+                    node_tier,
+                    tier_limits.max_artifact_bytes,
+                    artifact_row.wasm_bytes,
+                )
+                .await?;
+            refresh_precompiled_cache(
+                tinycloud,
+                compute,
+                &space_id,
+                &binding_row.space_id,
+                &binding_row.function_cid,
+                node_tier_str,
+                wasm_len,
+                &fresh_precompiled,
+                wasmtime_version,
+                target_triple,
+                mac,
             )
-        })?
-    } else {
-        let (fresh_precompiled, wasmtime_version, target_triple, mac) = compile_and_mac_artifact(
-            compute,
-            &binding_row.space_id,
-            &binding_row.function_cid,
-            node_tier,
-            tier_limits.max_artifact_bytes,
-            artifact_row.wasm_bytes,
-        )
-        .await?;
-        let precompiled_bytes = fresh_precompiled.as_bytes().to_vec();
-        let precompiled_len = i64::try_from(precompiled_bytes.len()).unwrap_or(i64::MAX);
-        let refreshed_at = now_rfc3339()?;
-        let model = compute_artifact::ActiveModel {
-            space_id: Set(binding_row.space_id.clone()),
-            function_cid: Set(binding_row.function_cid.clone()),
-            precompiled_tier: Set(node_tier_str.to_string()),
-            precompiled_wasmtime_version: Set(wasmtime_version.to_string()),
-            precompiled_target_triple: Set(target_triple.to_string()),
-            precompiled_bytes: Set(precompiled_bytes),
-            precompiled_mac: Set(mac),
-            precompiled_size_bytes: Set(precompiled_len),
-            created_at: Set(refreshed_at),
-            ..Default::default()
-        };
-        let writer_lock = tinycloud.sqlite_writer_lock();
-        let _writer_guard = match writer_lock.as_ref() {
-            Some(lock) => Some(lock.lock().await),
-            None => None,
-        };
-        compute_artifact::Entity::update(model)
-            .exec(tinycloud.connection())
-            .await
-            .map_err(db_internal_error)?;
-        fresh_precompiled
+            .await?;
+            fresh_precompiled
+        }
     };
 
     let invocation_time = now.replace_nanosecond(0).map_err(|e| {
@@ -2016,21 +2164,6 @@ pub async fn invoke_binding(
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
     let worker_request = WorkerRequest::new(&precompiled, effective_limits, invocation_unix_secs);
-
-    let supervisor = compute.supervisor().map_err(|e| {
-        ComputeRouteError::json(
-            Status::ServiceUnavailable,
-            "worker_unavailable",
-            e.to_string(),
-        )
-    })?;
-    let _execute_permit = compute.try_acquire_execute().ok_or_else(|| {
-        ComputeRouteError::json(
-            Status::ServiceUnavailable,
-            "compute_busy",
-            "compute execution workers are busy; retry later",
-        )
-    })?;
 
     let handle = tokio::runtime::Handle::current();
     let deadline = tokio::time::Instant::now()
