@@ -13,7 +13,7 @@ use tinycloud_auth::{
 };
 
 use super::{init_working_copy, ControlModeGate};
-use crate::database_artifacts::SeaOrmDatabaseArtifactRepository;
+use crate::database_artifacts::{chunks::ChunkLimits, SeaOrmDatabaseArtifactRepository};
 use crate::migrations::Migrator;
 use crate::sql::durability::DurabilityPolicy;
 use crate::sql::service::SqlService;
@@ -152,6 +152,28 @@ impl Rig {
             .with_shadow(sink)
             .with_store_master_gate(self.gate())
     }
+
+    /// A service configured with an explicit chunked copy-back cap above the
+    /// 64 MiB pilot limit, for tests covering post-pilot or over-pilot-cap paths.
+    pub(crate) fn service_with_copy_cap(
+        &self,
+        sink: Arc<dyn ShadowSink>,
+        policy: DurabilityPolicy,
+        copy_cap_bytes: u64,
+    ) -> SqlService {
+        let repo = Arc::new(
+            SeaOrmDatabaseArtifactRepository::new(self.control.clone()).with_chunk_limits(Some(
+                ChunkLimits {
+                    artifact_bytes: copy_cap_bytes,
+                    account_bytes: copy_cap_bytes.saturating_mul(4),
+                },
+            )),
+        );
+        SqlService::new(self.base(), 0, repo)
+            .with_durability(policy)
+            .with_shadow(sink)
+            .with_store_master_gate(self.gate())
+    }
 }
 
 pub(crate) async fn run(
@@ -219,5 +241,26 @@ pub(crate) async fn count(service: &SqlService, space: &SpaceId) -> i64 {
     {
         SqlValue::Integer(n) => *n,
         other => panic!("not an integer: {other:?}"),
+    }
+}
+
+/// Fill the WAL past `WAL_REFUSE_BYTES` (64 MiB) while keeping total DB pages
+/// well below `PILOT_CAP_BYTES` by reusing freed blob pages across commits.
+/// Leaves net +1 BLOB row in `items` and existing TEXT rows untouched.
+pub(crate) async fn fill_wal_past_refuse_bound(service: &SqlService, space: &SpaceId) {
+    let chunk = 23 * 1024 * 1024;
+    for step in 0..3 {
+        if step > 0 {
+            run(service, space, "DELETE FROM items WHERE typeof(v) = 'blob'")
+                .await
+                .unwrap();
+        }
+        run(
+            service,
+            space,
+            &format!("INSERT INTO items (v) VALUES (zeroblob({chunk}))"),
+        )
+        .await
+        .unwrap();
     }
 }

@@ -6,12 +6,12 @@
 //! at least one space is in the allowlist; otherwise it returns `None` and
 //! the node pays nothing: no owner-marker IO, no object store, no task.
 //!
-//! Ships off. Uploading databases unencrypted is not cleared yet, and the
-//! restore check (TC-1491 P2, `tinycloud node sql-store restore-check`, in
-//! `sql_restore_check`) has not passed on any space yet, so
-//! `SqlStoreConfig::validate_for_database` keeps its terminating
-//! `"sql_store is not available in this build"` refusal in this build. The
-//! acceptance tests exercise this module directly, bypassing that gate.
+//! Ships off by default (`[sql_store] enabled = false`, empty `spaces`
+//! allowlist). When enabled with at least one canonical space ID in
+//! `spaces`, this module pairs the bucket owner marker (`sql/v1/_owner/v1`),
+//! spawns the shadow/store-master scheduler over [`RoutedSource`] when local
+//! store-master routing is active, and exposes [`ShadowHandle`] for `SqlService`,
+//! `CutoverCoordinator`, and clean shutdown draining.
 //!
 //! Composition:
 //! - `SqlObjectStore` is built from `BlockStorage::{Local,S3}` the same way
@@ -34,33 +34,43 @@
 //!
 //! TC-1491.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use std::future::Future;
 use std::pin::Pin;
 
+use crate::storage::sql_object::{FsSqlObjectStore, S3SqlObjectStore};
 use tinycloud_core::database_artifacts::DatabaseArtifactRepository;
 use tinycloud_core::sql::store::{
+    local::StoreMasterGate,
     shadow::{
         budget::DiskBudget,
+        local::{LocalFileSource, RoutedSource},
         metrics::ShadowMetrics,
         owner::{self, BootOutcome, OwnerMarkerError, StoreId, OWNER_OBJECT_KEY},
-        scheduler::{self, DrainReport, SchedulerConfig, SchedulerHandle, ShadowDeps},
-        source::PgArtifactSource,
+        scheduler::{
+            self, DrainReport, SchedulerCleanProbe, SchedulerConfig, SchedulerHandle, ShadowDeps,
+        },
+        source::{PgArtifactSource, ShadowSource},
         NoticeBoard,
     },
-    DbSqlManifest, ShadowSink, SpaceAllowlist, SqlObjectStore,
+    DbSqlManifest, ShadowSink, SpaceAllowlist, SqlObjectStore, SqlStoreError,
 };
+use tinycloud_core::sql::SqlService;
+use tinycloud_core::storage::either::Either;
 
 /// Everything the runtime holds to keep the shadow uploader alive for the
 /// process's lifetime: the [`ShadowSink`] wired into `SqlService`, the
-/// resolved owner-marker identity, and the scheduler task. Dropping the
-/// handle without [`Self::drain`] aborts the task.
+/// resolved owner-marker identity, the backing [`SqlObjectStore`], and the
+/// scheduler task. Dropping the handle without [`Self::drain`] aborts the task.
 pub struct ShadowHandle {
     pub sink: Arc<dyn ShadowSink>,
     pub owner: StoreId,
+    store: Arc<dyn SqlObjectStore>,
+    scratch_dir: PathBuf,
+    scratch_bytes: u64,
     scheduler: SchedulerHandle,
 }
 
@@ -70,11 +80,90 @@ impl ShadowHandle {
         Arc::clone(&self.sink)
     }
 
+    /// Backing object store used by this node's scheduler and cutover coordinator.
+    pub fn store(&self) -> Arc<dyn SqlObjectStore> {
+        Arc::clone(&self.store)
+    }
+
+    pub fn scratch_dir(&self) -> &Path {
+        &self.scratch_dir
+    }
+
+    pub fn scratch_bytes(&self) -> u64 {
+        self.scratch_bytes
+    }
+
+    /// Cloneable clean-state probe that does not extend scheduler ownership.
+    pub fn clean_probe(&self) -> SchedulerCleanProbe {
+        self.scheduler.clean_probe()
+    }
+
     /// Stop scheduling, give in-flight uploads up to `deadline`
     /// (`[sql_store] drain_secs`), and report each database's `last_seq`
     /// against its target revision.
     pub async fn drain(self, deadline: Duration) -> DrainReport {
         self.scheduler.drain(deadline).await
+    }
+}
+
+/// Live SQL object transport backend for both [`OwnerMarkerIo`] and
+/// [`SqlObjectStore`] operations.
+#[derive(Clone)]
+pub enum SqlStoreObjectBackend {
+    S3(Arc<S3SqlObjectStore>),
+    FileSystem(Arc<FsSqlObjectStore>),
+}
+
+impl SqlStoreObjectBackend {
+    /// Open the SQL object store for the node's configured block storage,
+    /// probing S3 conditional-PUT capability on S3 backends.
+    pub async fn open(storage: &crate::config::Storage) -> Result<Self, ShadowBuildError> {
+        match &storage.blocks {
+            Either::A(s3) => Ok(Self::S3(Arc::new(
+                S3SqlObjectStore::open(s3)
+                    .await
+                    .map_err(|e| ShadowBuildError::System(e.to_string()))?,
+            ))),
+            Either::B(fs) => Ok(Self::FileSystem(Arc::new(
+                FsSqlObjectStore::open(storage.content_dir().join("sql-store"), fs.path())
+                    .map_err(|e| ShadowBuildError::System(e.to_string()))?,
+            ))),
+        }
+    }
+
+    pub fn as_object_store(&self) -> Arc<dyn SqlObjectStore> {
+        match self {
+            Self::S3(store) => Arc::clone(store) as Arc<dyn SqlObjectStore>,
+            Self::FileSystem(store) => Arc::clone(store) as Arc<dyn SqlObjectStore>,
+        }
+    }
+}
+
+impl OwnerMarkerIo for SqlStoreObjectBackend {
+    fn load_marker_body<'a>(&'a self) -> LoadMarkerFut<'a> {
+        Box::pin(async move {
+            let result = match self {
+                Self::S3(store) => store.load_raw_object(OWNER_MARKER_KEY, 256).await,
+                Self::FileSystem(store) => store.load_raw_object(OWNER_MARKER_KEY, 256).await,
+            };
+            result.map_err(|e| ShadowBuildError::System(e.to_string()))
+        })
+    }
+
+    fn write_marker<'a>(&'a self, body: Vec<u8>) -> WriteMarkerFut<'a> {
+        Box::pin(async move {
+            let result = match self {
+                Self::S3(store) => store.create_raw_object_once(OWNER_MARKER_KEY, body).await,
+                Self::FileSystem(store) => {
+                    store.create_raw_object_once(OWNER_MARKER_KEY, body).await
+                }
+            };
+            match result {
+                Ok(_) => Ok(()),
+                Err(SqlStoreError::Conflict) => Err(ShadowBuildError::OwnerMarkerMismatch),
+                Err(e) => Err(ShadowBuildError::System(e.to_string())),
+            }
+        })
     }
 }
 
@@ -253,6 +342,34 @@ where
     I: OwnerMarkerIo,
     R: Future<Output = Result<ShadowRuntime, ShadowBuildError>>,
 {
+    maybe_build_for_node(
+        enabled,
+        allowlist,
+        conn,
+        io,
+        runtime,
+        purge_fence,
+        None,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn maybe_build_for_node<I, R>(
+    enabled: bool,
+    allowlist: SpaceAllowlist,
+    conn: &tinycloud_core::sea_orm::DatabaseConnection,
+    io: &I,
+    runtime: R,
+    purge_fence: Option<Arc<tinycloud_core::space_purge_fence::SpacePurgeFence>>,
+    mode_gate: Option<Arc<dyn StoreMasterGate>>,
+    sql_service: Option<SqlService>,
+) -> Result<Option<ShadowHandle>, ShadowBuildError>
+where
+    I: OwnerMarkerIo,
+    R: Future<Output = Result<ShadowRuntime, ShadowBuildError>>,
+{
     if !enabled || allowlist.is_empty() {
         return Ok(None);
     }
@@ -261,26 +378,40 @@ where
     std::fs::create_dir_all(&runtime.scratch_dir).map_err(|e| {
         ShadowBuildError::System(format!("sql_store scratch directory: {:?}", e.kind()))
     })?;
+    let scratch_dir = runtime.scratch_dir;
+    let scratch_bytes = runtime.scratch_bytes;
+    let store = Arc::clone(&runtime.store);
     let board = Arc::new(NoticeBoard::new(allowlist, runtime.metrics.clone()));
     let mut manifest = DbSqlManifest::new(conn.clone());
     if let Some(fence) = purge_fence {
         manifest = manifest.with_space_purge_fence(fence);
     }
-    let scheduler = scheduler::spawn(
-        ShadowDeps {
-            control: conn.clone(),
-            manifest: Arc::new(manifest),
-            store: runtime.store,
-            source: Arc::new(PgArtifactSource::new(runtime.artifacts)),
-            disk: DiskBudget::new(runtime.scratch_dir, runtime.scratch_bytes),
-            board: board.clone(),
-            metrics: runtime.metrics,
-        },
-        runtime.scheduler,
-    );
+    let source: Arc<dyn ShadowSource> = match (sql_service, mode_gate.as_ref()) {
+        (Some(sql), Some(gate)) => Arc::new(RoutedSource::new(
+            PgArtifactSource::new(runtime.artifacts),
+            LocalFileSource::new(sql, Arc::clone(gate)),
+        )),
+        _ => Arc::new(PgArtifactSource::new(runtime.artifacts)),
+    };
+    let deps = ShadowDeps {
+        control: conn.clone(),
+        manifest: Arc::new(manifest),
+        store: Arc::clone(&store),
+        source,
+        disk: DiskBudget::new(scratch_dir.clone(), scratch_bytes),
+        board: board.clone(),
+        metrics: runtime.metrics,
+    };
+    let scheduler = match mode_gate {
+        Some(gate) => scheduler::spawn_with_mode_gate(deps, runtime.scheduler, gate),
+        None => scheduler::spawn(deps, runtime.scheduler),
+    };
     Ok(Some(ShadowHandle {
         sink: board,
         owner,
+        store,
+        scratch_dir,
+        scratch_bytes,
         scheduler,
     }))
 }
@@ -656,5 +787,25 @@ mod tests {
         );
         let report = handle.drain(Duration::from_secs(2)).await;
         assert_eq!(report.abandoned_jobs, 0);
+    }
+
+    #[tokio::test]
+    async fn backend_owner_marker_io_pairs_and_detects_mismatch() {
+        use crate::storage::sql_object::FsSqlObjectStore;
+        let conn = fresh_conn().await;
+        let dir = tempfile::tempdir().unwrap();
+        let blocks = dir.path().join("blocks");
+        std::fs::create_dir_all(&blocks).unwrap();
+        let fs = Arc::new(FsSqlObjectStore::open(dir.path().join("sql-store"), &blocks).unwrap());
+        let backend = SqlStoreObjectBackend::FileSystem(Arc::clone(&fs));
+        let store_id = pair_owner_marker(&conn, &backend).await.unwrap();
+        let again = pair_owner_marker(&conn, &backend).await.unwrap();
+        assert_eq!(store_id, again);
+
+        // Overwrite marker on disk cleanly to simulate mismatched bucket.
+        let marker_path = dir.path().join("sql-store").join("sql/v1/_owner/v1");
+        std::fs::write(&marker_path, b"00000000000000000000000000000099").unwrap();
+        let err = pair_owner_marker(&conn, &backend).await.unwrap_err();
+        assert!(matches!(err, ShadowBuildError::OwnerMarkerMismatch));
     }
 }

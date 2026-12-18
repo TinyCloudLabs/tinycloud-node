@@ -271,7 +271,9 @@ use routes::tc_bench::{
 };
 use routes::{
     admin::{
-        delete_quota, get_quota, get_renewals, get_usage, list_quotas, set_quota, set_renewals,
+        delete_quota, get_quota, get_renewals, get_sql_store_cutovers, get_sql_store_writes,
+        get_usage, list_quotas, set_quota, set_renewals, set_sql_store_cutovers,
+        set_sql_store_writes, trigger_sql_store_copy_back, trigger_sql_store_cutover,
     },
     admin_stats::get_stats,
     at_rest::{
@@ -1046,6 +1048,12 @@ fn production_routes(named_keys_v1: bool) -> Vec<Route> {
         get_usage,
         get_renewals,
         set_renewals,
+        get_sql_store_cutovers,
+        set_sql_store_cutovers,
+        get_sql_store_writes,
+        set_sql_store_writes,
+        trigger_sql_store_cutover,
+        trigger_sql_store_copy_back,
         get_stats,
         create_encryption_network,
         get_encryption_network,
@@ -1702,6 +1710,9 @@ async fn app_with_control_inner(
     let sql_durability = tinycloud_config.storage.sql.durability();
     #[cfg(feature = "duckdb")]
     let disk_budget = sql_durability.budget.clone();
+    let sql_store_enabled = tinycloud_config.sql_store.enabled;
+    let sql_store_allowlist =
+        tinycloud_core::sql::store::SpaceAllowlist::new(tinycloud_config.sql_store.spaces.clone());
     let mut sql_service = SqlService::new(
         tinycloud_config.storage.sql.path.clone().expect("resolved"),
         tinycloud_config.storage.sql.memory_threshold.as_u64(),
@@ -1715,7 +1726,13 @@ async fn app_with_control_inner(
     .with_ddl_policy(tinycloud_config.storage.sql.ddl_requires_schema)
     .with_retry_policy(seed_conn.retry_policy())
     .with_sql_sizes(sql_sizes.clone())
-    .with_default_store_backlog_bounds();
+    .with_store_backlog_bounds(
+        tinycloud_config.sql_store.store_backlog_bounds().0,
+        tinycloud_config.sql_store.store_backlog_bounds().1,
+    )
+    .with_store_outage_deadline(Duration::from_secs(
+        tinycloud_config.sql_store.store_outage_deadline_secs,
+    ));
     if let Some(fence) = tinycloud.space_purge_fence().cloned() {
         sql_service = sql_service.with_space_purge_fence(fence, seed_conn.clone());
     }
@@ -1723,10 +1740,91 @@ async fn app_with_control_inner(
         seed_conn.clone(),
         key_setup.node_did(),
     ));
-    let sql_store_enabled = tinycloud_config.sql_store.enabled;
     if sql_store_enabled {
         sql_service = sql_service.with_store_master_gate(sql_store_gate.clone());
     }
+    let (sql_store_shadow, cutover_coordinator) = if sql_store_enabled
+        && !sql_store_allowlist.is_empty()
+    {
+        let sql_store_cfg = tinycloud_config.sql_store.clone();
+        let storage_cfg = tinycloud_config.storage.clone();
+        let artifacts = database_artifact_repository.clone();
+        let backend = sql_store::SqlStoreObjectBackend::open(&storage_cfg)
+            .await
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        let backend_store = backend.as_object_store();
+        let cutover_allowlist = sql_store_allowlist.clone();
+        let handle = sql_store::maybe_build_for_node(
+            true,
+            sql_store_allowlist,
+            tinycloud.connection().sea_orm_connection(),
+            &backend,
+            async move {
+                Ok(sql_store::ShadowRuntime {
+                    store: backend_store,
+                    artifacts,
+                    scratch_dir: storage_cfg.content_dir().join("sql-store-scratch"),
+                    scratch_bytes: sql_store_cfg.spool_cap.as_u64(),
+                    scheduler: tinycloud_core::sql::store::shadow::scheduler::SchedulerConfig {
+                        policy: tinycloud_core::sql::store::shadow::machine::Policy {
+                            interval: Duration::from_secs(sql_store_cfg.upload_interval_secs),
+                            ..Default::default()
+                        },
+                        upload_bytes: sql_store_cfg.upload_bytes.as_u64(),
+                        pg_concurrency: usize::try_from(sql_store_cfg.pg_concurrency).unwrap_or(2),
+                        daily_upload_byte_budget: sql_store_cfg.daily_upload_byte_budget.as_u64(),
+                        ..Default::default()
+                    },
+                    metrics: Arc::new(tinycloud_core::sql::store::shadow::metrics::NoopMetrics),
+                })
+            },
+            tinycloud.space_purge_fence().cloned(),
+            Some(sql_store_gate.clone()),
+            Some(sql_service.clone()),
+        )
+        .await
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+        if let Some(handle) = handle {
+            sql_service = sql_service.with_shadow(handle.sink());
+            let coord = Arc::new(
+                tinycloud_core::sql::store::cutover::CutoverCoordinator::new(
+                    tinycloud_core::sql::store::cutover::CutoverDeps {
+                        control: tinycloud.connection().sea_orm_connection().clone(),
+                        store: handle.store(),
+                        sql_service: sql_service.clone(),
+                        disk: tinycloud_core::sql::store::shadow::budget::DiskBudget::new(
+                            handle.scratch_dir().to_path_buf(),
+                            handle.scratch_bytes(),
+                        ),
+                        node_id: key_setup.node_did(),
+                        scheduler: Some(handle.clean_probe()),
+                        allowlist: cutover_allowlist,
+                        restore_metrics: Arc::new(
+                            tinycloud_core::sql::store::shadow::metrics::NoopMetrics,
+                        ),
+                    },
+                    tinycloud_core::sql::store::cutover::CutoverConfig {
+                        initial_cutovers_paused: tinycloud_config.sql_store.cutovers_paused,
+                        ..Default::default()
+                    },
+                ),
+            );
+            let boot = coord.recover_on_boot().await?;
+            ::tracing::info!(
+                event = "sql_store_boot_recovery",
+                aborted_cutting_over = boot.aborted_cutting_over,
+                reopened_store_master = boot.reopened_store_master,
+                fenced_store_master = boot.fenced_store_master,
+                aborted_copying_back = boot.aborted_copying_back,
+                "sql_store boot recovery completed"
+            );
+            (Some(handle), Some(coord))
+        } else {
+            (None, None)
+        }
+    } else {
+        (None, None)
+    };
 
     let mut policy_v3_runtime =
         PolicyV3Runtime::new(seed_conn.clone(), key_setup.node_did(), key_setup.clone())
@@ -1855,6 +1953,8 @@ async fn app_with_control_inner(
         sql_service,
         sql_store_gate,
         sql_store_enabled,
+        sql_store_shadow,
+        cutover_coordinator,
         seed_conn,
         node_did: key_setup.node_did(),
         renewal_scheduler_secret: key_setup,
@@ -1898,6 +1998,8 @@ struct RocketBuildInputs<'a> {
     sql_service: SqlService,
     sql_store_gate: Arc<tinycloud_core::sql::store::local::LeasedModeGate>,
     sql_store_enabled: bool,
+    sql_store_shadow: Option<sql_store::ShadowHandle>,
+    cutover_coordinator: Option<Arc<tinycloud_core::sql::store::cutover::CutoverCoordinator>>,
     seed_conn: RecoveringConnection,
     node_did: String,
     renewal_scheduler_secret: StaticSecret,
@@ -1945,6 +2047,8 @@ fn build_rocket(inputs: RocketBuildInputs<'_>) -> Rocket<Build> {
         sql_service,
         sql_store_gate,
         sql_store_enabled,
+        sql_store_shadow,
+        cutover_coordinator,
         seed_conn,
         node_did,
         renewal_scheduler_secret,
@@ -2237,13 +2341,18 @@ fn build_rocket(inputs: RocketBuildInputs<'_>) -> Rocket<Build> {
         .manage(node_public_keys)
         .manage(sql_service);
 
+    let rocket = rocket.manage(cutover_coordinator);
     let rocket = attach_sql_store_lifecycle(
         rocket,
-        sql_store_gate,
-        sql_service_for_leases,
-        sql_store_enabled,
-        seed_conn.clone(),
-        node_did,
+        SqlStoreLifecycle {
+            sql_store_gate,
+            sql_service: sql_service_for_leases,
+            sql_store_enabled,
+            sql_store_shadow,
+            shadow_drain_timeout: Duration::from_secs(tinycloud_config.sql_store.drain_secs),
+            version_conn: seed_conn.clone(),
+            version_node_did: node_did,
+        },
     );
     #[cfg(feature = "tc-bench-v1")]
     let rocket = rocket.manage(bench_state);
@@ -2538,14 +2647,31 @@ fn build_rocket(inputs: RocketBuildInputs<'_>) -> Rocket<Build> {
     }
 }
 
-fn attach_sql_store_lifecycle(
-    rocket: Rocket<Build>,
+struct SqlStoreLifecycle {
     sql_store_gate: Arc<tinycloud_core::sql::store::local::LeasedModeGate>,
     sql_service: SqlService,
     sql_store_enabled: bool,
+    sql_store_shadow: Option<sql_store::ShadowHandle>,
+    shadow_drain_timeout: Duration,
     version_conn: RecoveringConnection,
     version_node_did: String,
+}
+
+fn attach_sql_store_lifecycle(
+    rocket: Rocket<Build>,
+    lifecycle: SqlStoreLifecycle,
 ) -> Rocket<Build> {
+    let SqlStoreLifecycle {
+        sql_store_gate,
+        sql_service,
+        sql_store_enabled,
+        sql_store_shadow,
+        shadow_drain_timeout,
+        version_conn,
+        version_node_did,
+    } = lifecycle;
+    let shadow_handle_slot: Arc<tokio::sync::Mutex<Option<sql_store::ShadowHandle>>> =
+        Arc::new(tokio::sync::Mutex::new(sql_store_shadow));
     let lease_heartbeat_shutdown: Arc<
         tokio::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
     > = Arc::new(tokio::sync::Mutex::new(None));
@@ -2557,6 +2683,23 @@ fn attach_sql_store_lifecycle(
     let lease_handle_stop = lease_heartbeat_handle;
 
     rocket
+        .attach(AdHoc::on_shutdown(
+            "sql-store-shadow-drain",
+            move |_| {
+                let handle_slot = Arc::clone(&shadow_handle_slot);
+                Box::pin(async move {
+                    if let Some(handle) = handle_slot.lock().await.take() {
+                        let report = handle.drain(shadow_drain_timeout).await;
+                        ::tracing::info!(
+                            event = "sql_store_shadow_drained",
+                            databases = report.databases.len(),
+                            abandoned_jobs = report.abandoned_jobs,
+                            "sql_store shadow scheduler drained"
+                        );
+                    }
+                })
+            },
+        ))
         .attach(AdHoc::on_liftoff(
             "sql-store-lease-heartbeat",
             move |_| {
@@ -2573,9 +2716,10 @@ fn attach_sql_store_lifecycle(
                         move |key| {
                             let sql = sql.clone();
                             async move {
-                                ::tracing::warn!(
+                                ::tracing::info!(
+                                    event = "sql_store_lease_lost_or_expired",
                                     reason = "lease_lost_or_expired",
-                                    "sql store mode unreadable; refusing the request"
+                                    "sql_store lease lost or expired; closing store-master actor"
                                 );
                                 sql.close_store_master_actor(&key.0, &key.1).await;
                             }
@@ -2624,10 +2768,11 @@ fn attach_sql_store_lifecycle(
                                         env!("CARGO_PKG_VERSION"),
                                         true,
                                     ).await {
-                                        ::tracing::warn!(
+                                        ::tracing::info!(
                                             %error,
+                                            event = "sql_store_node_version_heartbeat_failed",
                                             reason = "node_version_heartbeat_failed",
-                                            "sql store mode unreadable; refusing the request"
+                                            "sql_store node version heartbeat update failed"
                                         );
                                     }
                                 }

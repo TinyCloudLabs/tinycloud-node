@@ -8,7 +8,7 @@ use sea_orm::{
     sea_query::{Expr, Func, OnConflict},
     ActiveModelTrait,
     ActiveValue::Set,
-    ColumnTrait, DbErr, EntityTrait, QueryFilter, QuerySelect, SqlErr,
+    ColumnTrait, ConnectionTrait, DbBackend, DbErr, EntityTrait, QueryFilter, QuerySelect, SqlErr,
 };
 use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 
@@ -924,6 +924,32 @@ pub trait DatabaseArtifactRepository: Send + Sync {
         _name: &str,
         _snapshot: tempfile::NamedTempFile,
         _expected: ArtifactExpectation,
+    ) -> Result<ArtifactMeta, DatabaseArtifactError> {
+        Err(DatabaseArtifactError::IncrementalPersistenceUnsupported)
+    }
+
+    async fn prepare_copy_back(
+        &self,
+        _service: &str,
+        _space: &str,
+        _name: &str,
+    ) -> Result<CopyBackPrep, DatabaseArtifactError> {
+        Ok(CopyBackPrep::none())
+    }
+
+    /// Atomically unfreeze and persist a full checkpoint snapshot into Postgres
+    /// inside the caller's open transaction `txn` with `revision >= min_revision`
+    /// (`TC-1491 P4.4`, `design §8`).
+    #[allow(clippy::too_many_arguments)]
+    async fn copy_back_checkpoint_in_txn(
+        &self,
+        _txn: &sea_orm::DatabaseTransaction,
+        _service: &str,
+        _space: &str,
+        _name: &str,
+        _snapshot: tempfile::NamedTempFile,
+        _min_revision: i64,
+        _prep: &CopyBackPrep,
     ) -> Result<ArtifactMeta, DatabaseArtifactError> {
         Err(DatabaseArtifactError::IncrementalPersistenceUnsupported)
     }
@@ -2251,7 +2277,7 @@ impl SeaOrmDatabaseArtifactRepository {
         Ok(actual)
     }
 
-    pub(crate) async fn is_artifact_frozen_on<C: sea_orm::ConnectionTrait>(
+    pub async fn is_artifact_frozen_on<C: sea_orm::ConnectionTrait>(
         db: &C,
         service: &str,
         space: &str,
@@ -2328,6 +2354,42 @@ pub async fn freeze_artifact<C: sea_orm::ConnectionTrait>(
         existing,
         Some((rev, hash, true)) if rev == revision && hash == checkpoint_content_hash
     ))
+}
+
+/// Opaque preparation state fetched before opening a copy-back transaction
+/// (at-rest data key, chunked storage configuration).
+#[derive(Clone, Default)]
+pub struct CopyBackPrep {
+    data_key: Option<crate::at_rest::DataKey>,
+}
+
+impl CopyBackPrep {
+    pub fn none() -> Self {
+        Self { data_key: None }
+    }
+}
+
+/// Effective Postgres copy-back artifact size cap (`64 MiB` pilot cap unless
+/// `chunked_artifacts` is enabled with an explicit non-zero artifact cap).
+pub fn effective_copy_back_cap(
+    repo: &dyn DatabaseArtifactRepository,
+    service: &str,
+    space: &str,
+    name: &str,
+) -> u64 {
+    const PILOT_CAP: u64 = 64 * 1024 * 1024;
+    if repo.chunked_checkpoints(service, space, name) {
+        let cap = repo.effective_max_write_bytes(service, space, name);
+        if cap > 0 {
+            return cap;
+        }
+    }
+    let legacy = repo.max_write_bytes();
+    if legacy > 0 {
+        legacy.min(PILOT_CAP)
+    } else {
+        PILOT_CAP
+    }
 }
 
 /// Unfreeze a frozen Postgres `database_artifact` row (for bounded copy-back or
@@ -2578,6 +2640,249 @@ impl DatabaseArtifactRepository for SeaOrmDatabaseArtifactRepository {
     ) -> Result<ArtifactMeta, DatabaseArtifactError> {
         self.write_chunk_file(service, space, name, snapshot, expected, ArtifactPart::Wal)
             .await
+    }
+
+    async fn prepare_copy_back(
+        &self,
+        service: &str,
+        space: &str,
+        name: &str,
+    ) -> Result<CopyBackPrep, DatabaseArtifactError> {
+        if self.conn.get_database_backend() == DbBackend::Postgres
+            && self.chunked_checkpoints(service, space, name)
+        {
+            self.configure_chunked_storage().await?;
+        }
+        let data_key = if self.conn.get_database_backend() == DbBackend::Postgres
+            && self.chunked_checkpoints(service, space, name)
+        {
+            None
+        } else {
+            self.write_key(space).await?
+        };
+        Ok(CopyBackPrep { data_key })
+    }
+
+    async fn copy_back_checkpoint_in_txn(
+        &self,
+        txn: &sea_orm::DatabaseTransaction,
+        service: &str,
+        space: &str,
+        name: &str,
+        snapshot: tempfile::NamedTempFile,
+        min_revision: i64,
+        prep: &CopyBackPrep,
+    ) -> Result<ArtifactMeta, DatabaseArtifactError> {
+        use std::io::Read;
+        let size = snapshot
+            .as_file()
+            .metadata()
+            .map_err(artifact_io_error)?
+            .len();
+        let cap = effective_copy_back_cap(self, service, space, name);
+        if size > cap || size > i64::MAX as u64 {
+            return Err(DatabaseArtifactError::StorageLimit);
+        }
+        let _large = self.large_transfer_permit(size).await;
+        unfreeze_artifact(txn, service, space, name).await?;
+
+        let existing = database_artifact::Entity::find_by_id((
+            service.to_string(),
+            space.to_string(),
+            name.to_string(),
+        ))
+        .select_only()
+        .column(database_artifact::Column::Revision)
+        .column(database_artifact::Column::CheckpointContentHash)
+        .column(database_artifact::Column::StorageMode)
+        .into_tuple::<(i64, String, String)>()
+        .one(txn)
+        .await?;
+
+        let existing_is_chunked = existing
+            .as_ref()
+            .is_some_and(|(_, _, mode)| mode == "checkpoint-parts-v1");
+        if txn.get_database_backend() == DbBackend::Postgres
+            && (self.chunked_checkpoints(service, space, name) || existing_is_chunked)
+        {
+            return self
+                .write_chunk_snapshot_in_txn(txn, service, space, name, snapshot, min_revision)
+                .await;
+        }
+
+        let size_usize =
+            usize::try_from(size).map_err(|_| DatabaseArtifactError::PayloadTooLarge(size))?;
+        self.check_write(size_usize)?;
+        let mut payload = Vec::with_capacity(size_usize);
+        snapshot
+            .as_file()
+            .try_clone()
+            .map_err(artifact_io_error)?
+            .read_to_end(&mut payload)
+            .map_err(artifact_io_error)?;
+        let size_bytes = payload.len() as i64;
+        let content_hash = hash(&payload).to_cid(0x55).to_string();
+        let (stored, encoding) = match &prep.data_key {
+            None => (payload, PayloadEncoding::LegacyPlaintext),
+            Some(data_key) => {
+                let mut plaintext = Vec::with_capacity(sealed_capacity(payload.len())?);
+                plaintext.extend_from_slice(&payload);
+                let binding = PartBinding::checkpoint(
+                    &ArtifactKey {
+                        service,
+                        space,
+                        name,
+                    },
+                    &content_hash,
+                    size_bytes,
+                );
+                (
+                    seal_part(data_key.clone(), binding, plaintext).await?,
+                    PayloadEncoding::Tce1,
+                )
+            }
+        };
+
+        let revision = existing
+            .as_ref()
+            .map_or(min_revision, |(rev, _, _)| (*rev + 1).max(min_revision));
+        let now = OffsetDateTime::now_utc()
+            .format(&Rfc3339)
+            .expect("current timestamps should format as RFC3339");
+        let manifest = prep
+            .data_key
+            .as_ref()
+            .map(|data_key| {
+                RowManifest {
+                    key: ArtifactKey {
+                        service,
+                        space,
+                        name,
+                    },
+                    revision,
+                    content_hash: &content_hash,
+                    size_bytes,
+                    checkpoint: SqlManifestPart {
+                        content_hash: &content_hash,
+                        size_bytes,
+                        encoding: encoding.to_column(),
+                    },
+                    delta: None,
+                }
+                .seal(data_key)
+            })
+            .transpose()?;
+
+        match existing {
+            Some(_) => {
+                let update = database_artifact::Entity::update_many()
+                    .col_expr(database_artifact::Column::Revision, Expr::value(revision))
+                    .col_expr(
+                        database_artifact::Column::ContentHash,
+                        Expr::value(content_hash.clone()),
+                    )
+                    .col_expr(database_artifact::Column::Payload, Expr::value(stored))
+                    .col_expr(
+                        database_artifact::Column::PayloadEncoding,
+                        Expr::value(encoding.to_column()),
+                    )
+                    .col_expr(
+                        database_artifact::Column::SizeBytes,
+                        Expr::value(size_bytes),
+                    )
+                    .col_expr(
+                        database_artifact::Column::Backend,
+                        Expr::value("storage.database"),
+                    )
+                    .col_expr(
+                        database_artifact::Column::StorageMode,
+                        Expr::value("database-blob"),
+                    )
+                    .col_expr(
+                        database_artifact::Column::UpdatedAt,
+                        Expr::value(now.clone()),
+                    )
+                    .col_expr(
+                        database_artifact::Column::CheckpointSizeBytes,
+                        Expr::value(size_bytes),
+                    )
+                    .col_expr(
+                        database_artifact::Column::CheckpointContentHash,
+                        Expr::value(content_hash.clone()),
+                    )
+                    .col_expr(
+                        database_artifact::Column::DeltaPayload,
+                        Expr::value(Option::<Vec<u8>>::None),
+                    )
+                    .col_expr(
+                        database_artifact::Column::DeltaContentHash,
+                        Expr::value(Option::<String>::None),
+                    )
+                    .col_expr(
+                        database_artifact::Column::DeltaSizeBytes,
+                        Expr::value(0_i64),
+                    )
+                    .col_expr(
+                        database_artifact::Column::DeltaEncoding,
+                        Expr::value(Option::<i16>::None),
+                    )
+                    .col_expr(database_artifact::Column::Frozen, Expr::value(false))
+                    .col_expr(database_artifact::Column::Manifest, Expr::value(manifest))
+                    .filter(database_artifact::Column::Service.eq(service))
+                    .filter(database_artifact::Column::Space.eq(space))
+                    .filter(database_artifact::Column::Name.eq(name))
+                    .filter(database_artifact::Column::Frozen.eq(false))
+                    .exec(txn)
+                    .await?;
+                if update.rows_affected != 1 {
+                    return Err(DatabaseArtifactError::Backend(
+                        "concurrent database artifact update".to_string(),
+                    ));
+                }
+            }
+            None => {
+                database_artifact::ActiveModel {
+                    service: Set(service.to_string()),
+                    space: Set(space.to_string()),
+                    name: Set(name.to_string()),
+                    revision: Set(revision),
+                    content_hash: Set(content_hash.clone()),
+                    payload: Set(stored),
+                    size_bytes: Set(size_bytes),
+                    backend: Set("storage.database".to_string()),
+                    storage_mode: Set("database-blob".to_string()),
+                    created_at: Set(now.clone()),
+                    updated_at: Set(now.clone()),
+                    checkpoint_size_bytes: Set(size_bytes),
+                    checkpoint_content_hash: Set(content_hash.clone()),
+                    delta_payload: Set(None),
+                    delta_content_hash: Set(None),
+                    delta_size_bytes: Set(0),
+                    frozen: Set(false),
+                    payload_encoding: Set(encoding.to_column()),
+                    delta_encoding: Set(None),
+                    manifest: Set(manifest),
+                }
+                .insert(txn)
+                .await?;
+            }
+        }
+        drop_wal_marks_on(txn, service, space, name).await?;
+        Ok(ArtifactMeta {
+            revision,
+            size_bytes,
+            content_hash: content_hash.clone(),
+            checkpoint_content_hash: content_hash,
+            checkpoint_size_bytes: size_bytes,
+            delta_content_hash: None,
+            delta_size_bytes: 0,
+            updated_at: now,
+            storage_mode: "database-blob".into(),
+            backend: "storage.database".into(),
+            payload_encoding: encoding.to_column(),
+            delta_encoding: None,
+            manifest: None,
+        })
     }
 
     async fn save(
@@ -3194,9 +3499,13 @@ fn sha256_hex(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
 }
 
-/// Delete every WAL mark of the artifact in `scope`'s transaction.
-async fn drop_wal_marks(
-    scope: &FencedWrite,
+fn artifact_io_error(error: std::io::Error) -> DatabaseArtifactError {
+    DatabaseArtifactError::Backend(error.to_string())
+}
+
+/// Delete every WAL mark of the artifact on `conn`.
+async fn drop_wal_marks_on<C: sea_orm::ConnectionTrait>(
+    conn: &C,
     service: &str,
     space: &str,
     name: &str,
@@ -3205,9 +3514,19 @@ async fn drop_wal_marks(
         .filter(sql_wal_mark::Column::Service.eq(service))
         .filter(sql_wal_mark::Column::Space.eq(space))
         .filter(sql_wal_mark::Column::Name.eq(name))
-        .exec(scope)
+        .exec(conn)
         .await?;
     Ok(())
+}
+
+/// Delete every WAL mark of the artifact in `scope`'s transaction.
+async fn drop_wal_marks(
+    scope: &FencedWrite,
+    service: &str,
+    space: &str,
+    name: &str,
+) -> Result<(), DbErr> {
+    drop_wal_marks_on(scope, service, space, name).await
 }
 
 /// Test-only whole-artifact read built on the public streaming API, so tests

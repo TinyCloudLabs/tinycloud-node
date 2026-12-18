@@ -17,12 +17,12 @@
 //! - Drain: stop scheduling, wait for in-flight jobs up to a deadline, and
 //!   report each database's `last_seq` against its target revision.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use sea_orm::DatabaseConnection;
-use tokio::sync::{oneshot, Semaphore};
+use tokio::sync::{mpsc, oneshot, Semaphore};
 use tokio::task::{JoinHandle, JoinSet};
 
 use super::budget::{DiskBudget, Reservation};
@@ -127,13 +127,75 @@ pub struct DrainReport {
     pub abandoned_jobs: usize,
 }
 
+enum SchedulerCommand {
+    Clean(DbKey, oneshot::Sender<bool>),
+    Invalidate(DbKey, oneshot::Sender<()>),
+}
+
+/// Lightweight, cloneable handle for querying whether a database's shadow/store
+/// upload machine is currently `Clean` or invalidating its cached frontier
+/// after a mode transition, without extending `SchedulerHandle`'s shutdown
+/// lifetime.
+#[derive(Clone)]
+pub struct SchedulerCleanProbe {
+    query: mpsc::UnboundedSender<SchedulerCommand>,
+}
+
+impl SchedulerCleanProbe {
+    pub async fn is_database_clean(&self, space: &str, db_id: &str) -> Result<bool, SqlStoreError> {
+        let (tx, rx) = oneshot::channel();
+        self.query
+            .send(SchedulerCommand::Clean(
+                (space.to_owned(), db_id.to_owned()),
+                tx,
+            ))
+            .map_err(|_| SqlStoreError::Invalid("shadow scheduler is not running"))?;
+        rx.await
+            .map_err(|_| SqlStoreError::Invalid("shadow scheduler dropped clean query"))
+    }
+
+    pub async fn invalidate_database(&self, space: &str, db_id: &str) {
+        let (tx, rx) = oneshot::channel();
+        if self
+            .query
+            .send(SchedulerCommand::Invalidate(
+                (space.to_owned(), db_id.to_owned()),
+                tx,
+            ))
+            .is_ok()
+        {
+            let _ = rx.await;
+        }
+    }
+}
+
 /// The running scheduler. Dropping it without [`Self::drain`] aborts it.
 pub struct SchedulerHandle {
     stop: Option<oneshot::Sender<Duration>>,
+    query: mpsc::UnboundedSender<SchedulerCommand>,
     task: JoinHandle<DrainReport>,
 }
 
 impl SchedulerHandle {
+    /// Return a cloneable clean-status probe that does not extend scheduler ownership.
+    pub fn clean_probe(&self) -> SchedulerCleanProbe {
+        SchedulerCleanProbe {
+            query: self.query.clone(),
+        }
+    }
+
+    /// Query whether `db` is currently tracked as `Clean` (`Work::None`, not in
+    /// flight, not backing off, not blocked) with no pending notices.
+    pub async fn is_database_clean(&self, space: &str, db_id: &str) -> Result<bool, SqlStoreError> {
+        self.clean_probe().is_database_clean(space, db_id).await
+    }
+
+    /// Drop any cached upload state for `db` so the next upload or query
+    /// reloads its current frontier from `sql_store_manifest`.
+    pub async fn invalidate_database(&self, space: &str, db_id: &str) {
+        self.clean_probe().invalidate_database(space, db_id).await;
+    }
+
     /// Stop scheduling, give in-flight jobs up to `deadline`, and report.
     pub async fn drain(mut self, deadline: Duration) -> DrainReport {
         if let Some(stop) = self.stop.take() {
@@ -173,10 +235,12 @@ fn spawn_with_mode_gate_opt(
     mode_gate: Option<Arc<dyn StoreMasterGate>>,
 ) -> SchedulerHandle {
     let (stop, stopped) = oneshot::channel();
+    let (query_tx, query_rx) = mpsc::unbounded_channel();
     let scheduler = Scheduler::new_with_mode_gate(deps, config, mode_gate);
     SchedulerHandle {
         stop: Some(stop),
-        task: tokio::spawn(scheduler.run(stopped)),
+        query: query_tx,
+        task: tokio::spawn(scheduler.run(stopped, query_rx)),
     }
 }
 
@@ -266,6 +330,8 @@ struct Scheduler {
     board: Arc<NoticeBoard>,
     config: SchedulerConfig,
     machines: HashMap<DbKey, DbMachine>,
+    pending_invalidations: HashSet<DbKey>,
+    deferred_targets: HashMap<DbKey, Head>,
     jobs: JoinSet<JobDone>,
     running: HashMap<tokio::task::Id, (DbKey, Work, Option<Frontier>)>,
     breaker: Breaker,
@@ -298,6 +364,8 @@ impl Scheduler {
             control: deps.control,
             board: deps.board,
             machines: HashMap::new(),
+            pending_invalidations: HashSet::new(),
+            deferred_targets: HashMap::new(),
             jobs: JoinSet::new(),
             running: HashMap::new(),
             breaker: Breaker::default(),
@@ -310,15 +378,54 @@ impl Scheduler {
         }
     }
 
-    async fn run(mut self, mut stop: oneshot::Receiver<Duration>) -> DrainReport {
+    async fn run(
+        mut self,
+        mut stop: oneshot::Receiver<Duration>,
+        mut queries: mpsc::UnboundedReceiver<SchedulerCommand>,
+    ) -> DrainReport {
         let mut tick = tokio::time::interval(self.config.tick.max(Duration::from_millis(1)));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let deadline = loop {
             tokio::select! {
                 deadline = &mut stop => break deadline.unwrap_or_default(),
-                () = self.board.notified() => self.absorb_notices().await,
+                Some(cmd) = queries.recv() => {
+                    match cmd {
+                        SchedulerCommand::Clean(key, reply) => {
+                            self.absorb_deferred().await;
+                            self.absorb_notices().await;
+                            let in_flight = self.pending_invalidations.contains(&key);
+                            let clean = if !in_flight && self.ensure(&key).await {
+                                self.machines.get(&key).is_some_and(|machine| {
+                                    matches!(machine.phase, Phase::Clean)
+                                        && machine.work() == Work::None
+                                        && !machine.in_flight()
+                                })
+                            } else {
+                                false
+                            };
+                            let _ = reply.send(clean);
+                        }
+                        SchedulerCommand::Invalidate(key, reply) => {
+                            self.deferred_targets.remove(&key);
+                            if self.running.values().any(|(k, _, _)| k == &key) {
+                                // Keep `machine` (`Phase::InFlight`) intact until
+                                // the running job completes in `finish` so two jobs
+                                // for the same DB never run concurrently.
+                                self.pending_invalidations.insert(key);
+                            } else {
+                                self.machines.remove(&key);
+                            }
+                            let _ = reply.send(());
+                        }
+                    }
+                }
+                () = self.board.notified() => {
+                    self.absorb_deferred().await;
+                    self.absorb_notices().await;
+                }
                 Some(done) = self.jobs.join_next_with_id(), if !self.jobs.is_empty() => {
                     self.finish(done);
+                    self.absorb_deferred().await;
                 }
                 _ = tick.tick() => {
                     let now = Instant::now();
@@ -329,6 +436,7 @@ impl Scheduler {
                         self.scan().await;
                         self.last_scan = Some(Instant::now());
                     }
+                    self.absorb_deferred().await;
                     self.absorb_notices().await;
                     self.tick(Instant::now());
                 }
@@ -412,9 +520,16 @@ impl Scheduler {
         };
         let kind = done.work.label();
         let key = done.key;
+        if self.pending_invalidations.remove(&key) {
+            if let Some(target) = self.machines.remove(&key).and_then(|m| m.target) {
+                self.deferred_targets.insert(key, target);
+            }
+            return;
+        }
         match done.result {
             Ok(uploaded) => {
                 self.breaker.failures = 0;
+                self.deps.source.note_upload_recovered();
                 self.feed(&key, Event::Scanned(uploaded.observed), now);
                 match uploaded.outcome {
                     PublishOutcome::Published(frontier) => {
@@ -461,6 +576,7 @@ impl Scheduler {
                 };
                 self.deps.metrics.upload(kind, result, 0);
                 if infra {
+                    self.deps.source.note_infra_outage();
                     self.breaker.failures = self.breaker.failures.saturating_add(1);
                     if self.breaker.failures >= self.config.breaker_failures.max(1) {
                         self.breaker.open_until = Some(now + self.config.breaker_cooldown);
@@ -499,6 +615,14 @@ impl Scheduler {
             Err(error) => {
                 tracing::warn!(%error, "sql_store shadow could not read a manifest row");
                 false
+            }
+        }
+    }
+
+    async fn absorb_deferred(&mut self) {
+        for (key, head) in std::mem::take(&mut self.deferred_targets) {
+            if self.ensure(&key).await {
+                self.feed(&key, Event::Scanned(head), Instant::now());
             }
         }
     }
@@ -840,6 +964,38 @@ async fn upload(
     } else {
         None
     };
+    let refreshed_have: Option<Frontier>;
+    let have = if store_master
+        .as_ref()
+        .is_some_and(|(epoch, _)| have.is_some_and(|f| f.epoch < *epoch))
+    {
+        // This node (or a cutover) advanced the database to a newer owned
+        // store-master epoch since the scheduler cached `have`. Reload the
+        // anchored manifest frontier instead of racing CAS with a stale epoch.
+        let _pg = deps.pg.acquire().await;
+        match deps.manifest.current(&db).await {
+            Ok(current) => {
+                refreshed_have = current;
+                if let (Some((epoch, _)), Some(frontier), Some(gate)) =
+                    (&store_master, &refreshed_have, &deps.mode_gate)
+                {
+                    if frontier.epoch > *epoch {
+                        gate.fence_epoch(&db, frontier.epoch);
+                        return Err(JobError::Policy(PolicyReason::Refused));
+                    }
+                }
+                refreshed_have.as_ref()
+            }
+            Err(_) => {
+                return Err(JobError::Transient {
+                    infra: false,
+                    observed: None,
+                })
+            }
+        }
+    } else {
+        have
+    };
     let mut head = {
         let _pg = deps.pg.acquire().await;
         deps.source.head(&db).await
@@ -1016,8 +1172,27 @@ async fn upload(
     if let (Some(gate), Some((epoch, _)), PublishOutcome::Lost(ref winner)) =
         (&deps.mode_gate, &store_master, &outcome)
     {
-        let observed_epoch = winner.as_ref().map(|w| w.epoch).unwrap_or(0).max(*epoch);
-        gate.fence_epoch(&db, observed_epoch);
+        gate.invalidate(&db);
+        let access = gate.mode_access(&db).await;
+        let same_owner_same_epoch = matches!(
+            access,
+            Ok(ModeAccess::StoreMaster {
+                epoch: current_epoch,
+                ..
+            }) if current_epoch == *epoch
+        ) && winner.as_ref().is_none_or(|w| w.epoch <= *epoch);
+        if same_owner_same_epoch {
+            return Ok(Uploaded {
+                outcome: PublishOutcome::Lost(winner.clone()),
+                bytes: 0,
+                observed: head.head(),
+            });
+        }
+        let should_fence = !matches!(access, Ok(ModeAccess::PgMaster | ModeAccess::CopyingBack));
+        if should_fence {
+            let observed_epoch = winner.as_ref().map(|w| w.epoch).unwrap_or(0).max(*epoch);
+            gate.fence_epoch(&db, observed_epoch);
+        }
         return Err(JobError::Policy(PolicyReason::Refused));
     }
     Ok(Uploaded {

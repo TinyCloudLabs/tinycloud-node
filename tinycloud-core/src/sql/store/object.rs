@@ -109,6 +109,12 @@ pub trait SqlObjectStore: Send + Sync {
     ) -> Result<Option<ObjectRange>, SqlStoreError>;
 
     async fn head(&self, key: &ObjectKey) -> Result<Option<ObjectMeta>, SqlStoreError>;
+
+    /// Whether `put_file` enforces create-only object semantics (`If-None-Match: *`
+    /// or atomic exclusive file create) rather than check-then-write (`design §14`).
+    fn supports_conditional_put(&self) -> bool {
+        true
+    }
 }
 
 /// Empty the target of a failed download: truncate it, or remove it when it

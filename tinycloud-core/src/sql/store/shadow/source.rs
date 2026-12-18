@@ -117,6 +117,12 @@ pub trait ShadowSource: Send + Sync {
     async fn local_heads(&self) -> Vec<(super::DbKey, Head)> {
         Vec::new()
     }
+
+    /// Record an uninterrupted object-store infrastructure failure (`design §11`).
+    fn note_infra_outage(&self) {}
+
+    /// Clear any active object-store outage after a successful store upload (`design §11`).
+    fn note_upload_recovered(&self) {}
 }
 
 /// [`ShadowSource`] over the Postgres artifact repository, including the

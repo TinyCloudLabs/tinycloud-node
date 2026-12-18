@@ -239,6 +239,30 @@ impl DatabaseArtifactRepository for MetaRetry<'_> {
         self.inner.chunked_checkpoints(service, space, name)
     }
 
+    async fn prepare_copy_back(
+        &self,
+        service: &str,
+        space: &str,
+        name: &str,
+    ) -> Result<crate::database_artifacts::CopyBackPrep, DatabaseArtifactError> {
+        self.inner.prepare_copy_back(service, space, name).await
+    }
+
+    async fn copy_back_checkpoint_in_txn(
+        &self,
+        txn: &sea_orm::DatabaseTransaction,
+        service: &str,
+        space: &str,
+        name: &str,
+        snapshot: tempfile::NamedTempFile,
+        min_revision: i64,
+        prep: &crate::database_artifacts::CopyBackPrep,
+    ) -> Result<crate::database_artifacts::ArtifactMeta, DatabaseArtifactError> {
+        self.inner
+            .copy_back_checkpoint_in_txn(txn, service, space, name, snapshot, min_revision, prep)
+            .await
+    }
+
     async fn save_snapshot(
         &self,
         service: &str,
@@ -402,6 +426,8 @@ struct LoadedLineage {
     checkpoint_size_bytes: u64,
 }
 
+type PendingActorRotations = Arc<DashMap<(String, String), (Option<String>, u64)>>;
+
 #[derive(Clone)]
 pub struct SqlService {
     databases: Arc<DashMap<(String, String), DatabaseHandle>>,
@@ -468,7 +494,12 @@ pub struct SqlService {
         Arc<crate::space_purge_fence::SpacePurgeFence>,
         crate::db_pool::RecoveringConnection,
     )>,
+    /// Pending rotated-actor backlog accounting when a `pg-master` actor was
+    /// closed and replaced before `.seq` rotation completed.
+    pending_actor_rotations: PendingActorRotations,
     store_backlog_bounds: Option<(Duration, u64)>,
+    store_outage_deadline: Option<Duration>,
+    store_master_writes_paused: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl SqlService {
@@ -500,11 +531,14 @@ impl SqlService {
             store_hydration_metrics: Arc::new(crate::sql::store::shadow::metrics::NoopMetrics),
             local: Arc::new(crate::sql::store::local::LocalFiles::default()),
             suspect_working_copies: Arc::new(DashMap::new()),
+            pending_actor_rotations: Arc::new(DashMap::new()),
             #[cfg(test)]
             recovery_before_lease: Arc::new(std::sync::Mutex::new(None)),
             sql_sizes: None,
             purge_fence: None,
             store_backlog_bounds: None,
+            store_outage_deadline: None,
+            store_master_writes_paused: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
     }
 
@@ -593,13 +627,35 @@ impl SqlService {
         self
     }
 
-    /// Enable the default per-database backlog bounds (120 s / 16 MiB).
+    /// Refuse store-master writes once an object-store outage lasts `deadline`
+    /// (`design §11`).
+    pub fn with_store_outage_deadline(mut self, deadline: Duration) -> Self {
+        self.store_outage_deadline = Some(deadline);
+        self
+    }
+
+    /// Enable the default per-database backlog bounds (120 s / 16 MiB) and
+    /// default store outage deadline (120 s).
     pub fn with_default_store_backlog_bounds(mut self) -> Self {
         self.store_backlog_bounds = Some((
             crate::sql::store::local::DEFAULT_MAX_BACKLOG_AGE,
             crate::sql::store::local::DEFAULT_MAX_BACKLOG_BYTES,
         ));
+        self.store_outage_deadline = Some(crate::sql::store::local::DEFAULT_STORE_OUTAGE_DEADLINE);
         self
+    }
+
+    /// Kill switch (`design §11`): refuse store-master writes with 503 while
+    /// leaving reads active.
+    pub fn set_store_master_writes_paused(&self, paused: bool) {
+        self.store_master_writes_paused
+            .store(paused, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Whether store-master writes are manually paused (`design §11`).
+    pub fn store_master_writes_paused(&self) -> bool {
+        self.store_master_writes_paused
+            .load(std::sync::atomic::Ordering::Acquire)
     }
     /// Wire the shadow uploader's save hook (TC-1491). The default is
     /// [`NoopSink`](crate::sql::store::NoopSink); the node runtime calls this
@@ -2065,7 +2121,7 @@ fn is_sqlite_wal(payload: &[u8]) -> bool {
         .any(|magic| payload.starts_with(magic))
 }
 
-async fn remove_sql_cache_files(path: &Path) -> Result<(), SqlError> {
+pub(super) async fn remove_sql_cache_files(path: &Path) -> Result<(), SqlError> {
     for candidate in [
         path.to_path_buf(),
         PathBuf::from(format!("{}-wal", path.display())),
