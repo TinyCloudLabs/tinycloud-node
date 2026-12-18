@@ -19,9 +19,7 @@ use tinycloud_compute::limits::{DailyCallLimit, FuelLimit, ResourceRequest};
 use tinycloud_compute::quota::UtcDay;
 use tinycloud_compute::routing::{GateDecision, RouteDecision};
 use tinycloud_compute::runtime::ExecutionTier;
-use tinycloud_compute::worker::{
-    CompileLimits, CompileOutcome, WorkerError, WorkerOutcome, WorkerRequest, WorkerSupervisor,
-};
+use tinycloud_compute::worker::{WorkerError, WorkerOutcome, WorkerRequest, WorkerSupervisor};
 use tinycloud_compute::{
     BindingSpec, ComputeLimits, CustomCodeConfirmation, FunctionCid, HostCallError,
     HostCallHandler, PrecompiledArtifact,
@@ -135,6 +133,13 @@ impl<'r> Responder<'r, 'static> for ComputeRouteError {
     }
 }
 
+pub(crate) fn compute_route_err_to_invoke(err: ComputeRouteError) -> InvokeError {
+    match err {
+        ComputeRouteError::Invoke(inner) => inner,
+        ComputeRouteError::Json { status, body } => InvokeError::Text(status, body.to_string()),
+    }
+}
+
 struct VerifiedComputeInvocation {
     admitted: AdmittedInvocation,
     policy_session: bool,
@@ -175,7 +180,7 @@ fn is_restricted_compute_space(space: &SpaceId) -> bool {
     name.eq_ignore_ascii_case("secrets") || name.eq_ignore_ascii_case("biometrics")
 }
 
-fn ensure_compute_space_allowed(space: &SpaceId) -> Result<(), ComputeRouteError> {
+pub(crate) fn ensure_compute_space_allowed(space: &SpaceId) -> Result<(), ComputeRouteError> {
     if is_restricted_compute_space(space) {
         return Err(ComputeRouteError::json(
             Status::BadRequest,
@@ -328,7 +333,7 @@ fn lifecycle_unavailable() -> ComputeRouteError {
 
 /// The answer for a space that is being purged or was purged: `space_deleted`
 /// to its `did:pkh` owner, not found to anyone else.
-fn space_gone(space: &SpaceId, actor: &str) -> ComputeRouteError {
+pub(crate) fn space_gone(space: &SpaceId, actor: &str) -> ComputeRouteError {
     if actor.starts_with("did:pkh:") && did_principal_matches(space.did().as_str(), actor) {
         InvokeError::Deleted("space_deleted").into()
     } else {
@@ -336,10 +341,25 @@ fn space_gone(space: &SpaceId, actor: &str) -> ComputeRouteError {
     }
 }
 
+pub(crate) async fn check_compute_space_unfenced(
+    tinycloud: &TinyCloud,
+    space: &SpaceId,
+    actor: &str,
+) -> Result<(), ComputeRouteError> {
+    let Some(fence) = tinycloud.space_purge_fence() else {
+        return Ok(());
+    };
+    match fence.check(tinycloud.connection(), space).await {
+        Ok(()) => Ok(()),
+        Err(FenceError::Deleted) => Err(space_gone(space, actor)),
+        Err(_) => Err(lifecycle_unavailable()),
+    }
+}
+
 /// Admits `space` against the space purge fence and returns the operations
 /// that keep a purge from starting while the request holds them. A fenced
 /// space is refused. Without space lifecycle this holds nothing.
-async fn hold_compute_space(
+pub(crate) async fn hold_compute_space(
     tinycloud: &TinyCloud,
     space: &SpaceId,
     actor: &str,
@@ -485,10 +505,7 @@ fn compute_bindings_collection_resource(space: &SpaceId) -> Result<ResourceId, C
 }
 
 fn tier_name(tier: ExecutionTier) -> &'static str {
-    match tier {
-        ExecutionTier::Cranelift => "cranelift",
-        ExecutionTier::Pulley => "pulley",
-    }
+    ComputeService::execution_tier_name(tier)
 }
 
 fn now_rfc3339() -> Result<String, ComputeRouteError> {
@@ -639,81 +656,30 @@ async fn refresh_precompiled_cache(
 }
 
 /// Compiles `wasm_bytes` in an isolated compile worker. The caller holds
-/// `_compile_permit`, a compile slot taken before any work it must not waste.
+/// `compile_permit`, a compile slot taken before any work it must not waste.
 #[allow(clippy::too_many_arguments)]
 async fn compile_and_mac_artifact(
     compute: &ComputeService,
     supervisor: WorkerSupervisor,
-    _compile_permit: OwnedSemaphorePermit,
+    compile_permit: OwnedSemaphorePermit,
     space_id: &str,
     function_cid: &str,
     tier: ExecutionTier,
     max_wasm_bytes: u64,
     wasm_bytes: Vec<u8>,
 ) -> Result<(PrecompiledArtifact, &'static str, &'static str, Vec<u8>), ComputeRouteError> {
-    let compile_limits = CompileLimits {
-        max_wasm_bytes,
-        ..CompileLimits::default()
-    };
-    let compile_call = tokio::task::spawn_blocking(move || {
-        supervisor.precompile(tier, &wasm_bytes, compile_limits)
-    })
-    .await
-    .map_err(|e| {
-        ComputeRouteError::json(
-            Status::InternalServerError,
-            "compile_join_error",
-            e.to_string(),
-        )
-    })?
-    .map_err(|err| match err {
-        WorkerError::Timeout(_) => {
-            ComputeRouteError::json(Status::GatewayTimeout, "compile_timeout", err.to_string())
-        }
-        other => ComputeRouteError::json(
-            Status::ServiceUnavailable,
-            "compile_worker_failed",
-            other.to_string(),
-        ),
-    })?;
-
-    let precompiled = match compile_call.response.outcome {
-        CompileOutcome::Compiled { .. } => compile_call.artifact.ok_or_else(|| {
-            ComputeRouteError::json(
-                Status::InternalServerError,
-                "compile_missing_artifact",
-                "compile worker did not return an artifact",
-            )
-        })?,
-        CompileOutcome::Failed { error } => {
-            return Err(ComputeRouteError::json(
-                Status::BadRequest,
-                "module_invalid",
-                error.to_string(),
-            ));
-        }
-        CompileOutcome::Setup { message } => {
-            return Err(ComputeRouteError::json(
-                Status::ServiceUnavailable,
-                "compile_worker_setup_failed",
-                message,
-            ));
-        }
-    };
-
-    let wasmtime_version = ComputeService::precompiled_wasmtime_version();
-    let target_triple = ComputeService::precompiled_target_triple();
-    let mac = compute
-        .mac_precompiled_artifact(
+    compute
+        .compile_and_mac_wasm(
+            supervisor,
+            compile_permit,
             space_id,
             function_cid,
-            wasmtime_version,
-            target_triple,
-            tier_name(tier),
-            precompiled.as_bytes(),
+            tier,
+            max_wasm_bytes,
+            wasm_bytes,
         )
-        .to_vec();
-    Ok((precompiled, wasmtime_version, target_triple, mac))
+        .await
+        .map_err(|(status, code, message)| ComputeRouteError::json(status, code, message))
 }
 
 /// The size columns of one stored artifact, for per-space cap checks.
@@ -1438,6 +1404,7 @@ pub async fn put_binding(
                 limits: &limits,
                 templates: compute.templates(),
                 credentials: compute.credentials(),
+                witness_audiences: &compute.config().witness_audiences,
                 confirmation: body.confirmation.as_ref(),
             },
             did_principal_matches,
@@ -2148,6 +2115,7 @@ pub async fn invoke_binding(
                 limits: &tier_limits,
                 templates: compute.templates(),
                 credentials: compute.credentials(),
+                witness_audiences: &compute.config().witness_audiences,
                 confirmation: confirmation.as_ref(),
             },
             did_principal_matches,
@@ -2998,6 +2966,7 @@ mod tests {
             },
             resource_limits: ResourceRequest::default(),
             reads_presentation: false,
+            credential_policy: None,
         };
         let confirmation = CustomCodeConfirmation {
             function_cid: spec.function_cid,
@@ -3012,6 +2981,7 @@ mod tests {
                     limits: &limits,
                     templates: &NoTemplates,
                     credentials: &NoCredentialBinding,
+                    witness_audiences: &[],
                     confirmation: Some(&confirmation),
                 },
             )

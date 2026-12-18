@@ -23,6 +23,9 @@ const LEGACY_PROFILES: &[&str] = &[
     "tinycloud.email-domain-proof/v1",
 ];
 
+/// Paired node-managed `did:key` email credential profile (`sd-jwt-kb/v1`).
+pub const EMAIL_KEY_HELD_PROFILE: &str = "tinycloud.email-key-held/v1";
+
 /// The paid org-membership row (org-membership-profile spec, section 2).
 pub const ORG_MEMBERSHIP_PROFILE: &str = "tinycloud.org-membership/v1";
 /// The free org-membership row. A policy names the paid row; the free row is
@@ -982,6 +985,26 @@ mod tests {
         wrong_vct.vcts = vec!["opencredentials.email/v1".into()];
         assert_eq!(
             IssuerSet::load(&[wrong_vct]).unwrap_err(),
+            IssuerSetError::IssuerNotPermitted { index: 0 }
+        );
+    }
+
+    #[test]
+    fn email_key_held_profile_is_admitted_for_email_issuer_and_refused_for_org_issuer() {
+        let mut email_cfg = entry(DID, "k-d2", 11);
+        email_cfg.vcts = vec!["opencredentials.email/v1".into()];
+        email_cfg.profiles = vec![EMAIL_KEY_HELD_PROFILE.into()];
+
+        let set = IssuerSet::load(&[email_cfg]).unwrap();
+        assert!(set.lists_profile(DID, EMAIL_KEY_HELD_PROFILE));
+        assert!(set
+            .resolve_pinned_issuer(DID, &format!("{DID}#k-d2"))
+            .is_some());
+
+        let mut org_bad = org_entry(ORG, 12, &[ORG_MEMBERSHIP_PROFILE]);
+        org_bad.profiles.push(EMAIL_KEY_HELD_PROFILE.into());
+        assert_eq!(
+            IssuerSet::load(&[org_bad]).unwrap_err(),
             IssuerSetError::IssuerNotPermitted { index: 0 }
         );
     }

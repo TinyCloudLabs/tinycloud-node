@@ -31,8 +31,10 @@ use tinycloud_core::{
     },
     models::space_retirement,
     sea_orm::{DatabaseConnection, EntityTrait},
+    signing_keys::SigningDeletionLedger,
     space_purge_database::{
         encryption_owners, erase_owner_encryption_rows, owner_erasure_retirement, owner_key_rows,
+        owner_signing_key_rows,
     },
     space_purge_ledger::{owner_object_key, LedgerKeys, LedgerRecord},
 };
@@ -56,10 +58,11 @@ fn fail<E>(step: &'static str) -> impl FnOnce(E) -> Error {
     move |_| Error::other(step)
 }
 
-/// Every canonical owner the encryption tables or `deletions.jsonl` name.
+/// Every canonical owner the encryption tables, signing tables, or deletion ledgers name.
 async fn named_owners(
     db: &DatabaseConnection,
     deletions: Option<&Arc<DeletionLedger>>,
+    signing_deletions: Option<&Arc<SigningDeletionLedger>>,
 ) -> Result<BTreeSet<String>, Error> {
     let mut owners = encryption_owners(db)
         .await
@@ -77,6 +80,14 @@ async fn named_owners(
                 }
             }
         }
+    }
+    if let Some(signing_deletions) = signing_deletions {
+        let signing_deletions = signing_deletions.clone();
+        let signing_owners = tokio::task::spawn_blocking(move || signing_deletions.owner_dids())
+            .await
+            .map_err(fail("signing deletion ledger unreadable"))?
+            .map_err(fail("signing deletion ledger unreadable"))?;
+        owners.extend(signing_owners);
     }
     Ok(owners)
 }
@@ -118,13 +129,27 @@ pub async fn publish_erased(
     }
 }
 
-/// Step (c): prune `owner` from `deletions.jsonl`, only when the `erased`
-/// record verifies and zero `encryption_network_key` rows remain for the
-/// owner's networks. Rows that remain are counted as `blocked_rows_present`.
+/// Step (c): prune `owner` from deletion ledgers, only when the `erased`
+/// record verifies and zero key rows remain for the owner. Rows that remain
+/// are counted as `blocked_rows_present`.
 pub async fn prune_if_eligible(
     db: &DatabaseConnection,
     keys: &LedgerKeys,
     deletions: Option<&Arc<DeletionLedger>>,
+    path: &str,
+    body: &[u8],
+    owner: &str,
+    report: &mut OwnerErasureReport,
+) -> Result<(), Error> {
+    prune_if_eligible_with_signing(db, keys, deletions, None, path, body, owner, report).await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn prune_if_eligible_with_signing(
+    db: &DatabaseConnection,
+    keys: &LedgerKeys,
+    deletions: Option<&Arc<DeletionLedger>>,
+    signing_deletions: Option<&Arc<SigningDeletionLedger>>,
     path: &str,
     body: &[u8],
     owner: &str,
@@ -142,34 +167,61 @@ pub async fn prune_if_eligible(
     {
         return Err(Error::other("owner erasure record mismatch"));
     }
+    let mut blocked = false;
+    let mut pruned_any = false;
     if owner_key_rows(db, owner)
         .await
         .map_err(fail("owner key inventory unavailable"))?
         > 0
     {
-        report.blocked_rows_present += 1;
-        return Ok(());
+        blocked = true;
+    } else if let Some(deletions) = deletions {
+        let deletions = deletions.clone();
+        let owners = BTreeSet::from([owner.to_owned()]);
+        let pruned = tokio::task::spawn_blocking(move || deletions.prune_owners(&owners))
+            .await
+            .map_err(fail("deletion ledger prune failed"))?
+            .map_err(fail("deletion ledger prune failed"))?;
+        if pruned.pruned_operations > 0 {
+            pruned_any = true;
+        }
     }
-    let Some(deletions) = deletions else {
-        return Ok(());
-    };
-    let deletions = deletions.clone();
-    let owners = BTreeSet::from([owner.to_owned()]);
-    let pruned = tokio::task::spawn_blocking(move || deletions.prune_owners(&owners))
-        .await
-        .map_err(fail("deletion ledger prune failed"))?
-        .map_err(fail("deletion ledger prune failed"))?;
-    if pruned.pruned_operations > 0 {
+    if signing_deletions.is_some() {
+        if owner_signing_key_rows(db, owner)
+            .await
+            .map_err(fail("owner signing key inventory unavailable"))?
+            > 0
+        {
+            blocked = true;
+        } else if let Some(signing_deletions) = signing_deletions {
+            let signing_deletions = signing_deletions.clone();
+            let owners = BTreeSet::from([owner.to_owned()]);
+            let pruned =
+                tokio::task::spawn_blocking(move || signing_deletions.prune_owners(&owners))
+                    .await
+                    .map_err(fail("signing deletion ledger prune failed"))?
+                    .map_err(fail("signing deletion ledger prune failed"))?;
+            if pruned.pruned_operations > 0 {
+                pruned_any = true;
+            }
+        }
+    }
+    if blocked {
+        report.blocked_rows_present += 1;
+    }
+    if pruned_any {
         report.owners_pruned += 1;
     }
     Ok(())
 }
 
 /// Steps (b) and (c) for an owner whose `erased` record is at `path`.
+#[allow(clippy::too_many_arguments)]
 async fn finish_erasure(
     db: &DatabaseConnection,
     keys: &LedgerKeys,
     deletions: Option<&Arc<DeletionLedger>>,
+    signing_deletions: Option<&Arc<SigningDeletionLedger>>,
     path: &str,
     body: &[u8],
     owner: &str,
@@ -182,20 +234,36 @@ async fn finish_erasure(
     if deleted > 0 {
         report.owners_rows_deleted += 1;
     }
-    prune_if_eligible(db, keys, deletions, path, body, owner, report).await
+    prune_if_eligible_with_signing(
+        db,
+        keys,
+        deletions,
+        signing_deletions,
+        path,
+        body,
+        owner,
+        report,
+    )
+    .await
 }
 
 /// The purge worker's owner-erasure pass, run after a space purge completes
-/// and retried until it succeeds. For every retired owner the encryption
-/// tables or `deletions.jsonl` still name: with a verified `erased` record,
-/// redo (b) and (c); otherwise, once `owner_erasure_retirement` holds (no
-/// live space, every purge of the owner complete), publish the record from
-/// the verified `retired` record and then run (b) and (c).
+/// and retried until it succeeds.
 pub async fn erase_retired_owners(
     db: &DatabaseConnection,
     ledger: &dyn PurgeLedgerStore,
     keys: &LedgerKeys,
     deletions: Option<&Arc<DeletionLedger>>,
+) -> Result<OwnerErasureReport, Error> {
+    erase_retired_owners_with_signing(db, ledger, keys, deletions, None).await
+}
+
+pub async fn erase_retired_owners_with_signing(
+    db: &DatabaseConnection,
+    ledger: &dyn PurgeLedgerStore,
+    keys: &LedgerKeys,
+    deletions: Option<&Arc<DeletionLedger>>,
+    signing_deletions: Option<&Arc<SigningDeletionLedger>>,
 ) -> Result<OwnerErasureReport, Error> {
     let mut report = OwnerErasureReport::default();
     let retired: BTreeSet<(String, Vec<u8>)> = space_retirement::Entity::find()
@@ -208,7 +276,7 @@ pub async fn erase_retired_owners(
     if retired.is_empty() {
         return Ok(report);
     }
-    for owner in named_owners(db, deletions).await? {
+    for owner in named_owners(db, deletions, signing_deletions).await? {
         let mut retirement = None;
         for key_id in keys.key_ids() {
             let digest = keys
@@ -229,6 +297,7 @@ pub async fn erase_retired_owners(
                 db,
                 keys,
                 deletions,
+                signing_deletions,
                 &erased_path,
                 &body,
                 &owner,
@@ -264,19 +333,37 @@ pub async fn erase_retired_owners(
             .map_err(fail("invalid owner erasure record"))?;
         let body = publish_erased(ledger, keys, &record).await?;
         report.owners_erased += 1;
-        finish_erasure(db, keys, deletions, &path, &body, &owner, &mut report).await?;
+        finish_erasure(
+            db,
+            keys,
+            deletions,
+            signing_deletions,
+            &path,
+            &body,
+            &owner,
+            &mut report,
+        )
+        .await?;
     }
     Ok(report)
 }
 
 /// Reconcile (restore runbook step 7): for each verified `erased` record,
-/// re-delete the rows of the owner it names, then prune if eligible. The
-/// owner is found by matching the record's digest over the DIDs the
-/// encryption tables and `deletions.jsonl` name. Idempotent.
+/// re-delete the rows of the owner it names, then prune if eligible.
 pub async fn redelete_erased_owners<'a>(
     db: &DatabaseConnection,
     keys: &LedgerKeys,
     deletions: Option<&Arc<DeletionLedger>>,
+    records: impl IntoIterator<Item = (&'a String, &'a LedgerRecord)>,
+) -> Result<OwnerErasureReport, Error> {
+    redelete_erased_owners_with_signing(db, keys, deletions, None, records).await
+}
+
+pub async fn redelete_erased_owners_with_signing<'a>(
+    db: &DatabaseConnection,
+    keys: &LedgerKeys,
+    deletions: Option<&Arc<DeletionLedger>>,
+    signing_deletions: Option<&Arc<SigningDeletionLedger>>,
     records: impl IntoIterator<Item = (&'a String, &'a LedgerRecord)>,
 ) -> Result<OwnerErasureReport, Error> {
     let mut report = OwnerErasureReport::default();
@@ -287,7 +374,7 @@ pub async fn redelete_erased_owners<'a>(
     if erased.is_empty() {
         return Ok(report);
     }
-    let owners = named_owners(db, deletions).await?;
+    let owners = named_owners(db, deletions, signing_deletions).await?;
     let mut by_digest: HashMap<(&str, String), &str> = HashMap::new();
     let key_ids: BTreeSet<&str> = erased
         .iter()
@@ -309,7 +396,171 @@ pub async fn redelete_erased_owners<'a>(
         let body = record
             .to_bytes()
             .map_err(fail("invalid owner erasure record"))?;
-        finish_erasure(db, keys, deletions, path, &body, owner, &mut report).await?;
+        finish_erasure(
+            db,
+            keys,
+            deletions,
+            signing_deletions,
+            path,
+            &body,
+            owner,
+            &mut report,
+        )
+        .await?;
     }
     Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::storage::purge_ledger::FsPurgeLedger;
+    use std::collections::BTreeMap;
+    use tinycloud_core::{
+        migrations::Migrator,
+        models::{signing_key, signing_quota, space_retirement},
+        sea_orm::{ActiveModelTrait, ActiveValue::Set, ConnectOptions, Database},
+        sea_orm_migration::MigratorTrait,
+        signing_keys::deletion_ledger::{SigningIntent, SigningLedgerKey, SigningRecord},
+    };
+
+    #[tokio::test]
+    async fn owner_erasure_deletes_signing_rows_and_prunes_signing_ledger() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::connect(ConnectOptions::new("sqlite::memory:".to_string()))
+            .await
+            .unwrap();
+        Migrator::up(&db, None).await.unwrap();
+
+        let keys = LedgerKeys::new(
+            "test".into(),
+            BTreeMap::from([("test".into(), vec![21u8; 32])]),
+        )
+        .unwrap();
+        let purge_ledger = FsPurgeLedger::new(dir.path().join("purge-ledger")).unwrap();
+        let signing_deletions = Arc::new(
+            SigningDeletionLedger::open(&dir.path().join("signing-deletions.jsonl")).unwrap(),
+        );
+
+        let owner_a = "did:pkh:eip155:1:0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed";
+        let owner_b = "did:pkh:eip155:1:0x2222222222222222222222222222222222222222";
+
+        for (op, owner) in [("op-a", owner_a), ("op-b", owner_b)] {
+            signing_deletions
+                .append(&SigningRecord::Intent(SigningIntent {
+                    op: op.into(),
+                    owner_did: owner.into(),
+                    keys: vec![SigningLedgerKey {
+                        key_path: "credentials/email".into(),
+                        key_version: 1,
+                        holder_did: None,
+                    }],
+                    deleted_at: "2026-12-17T00:00:00Z".into(),
+                }))
+                .unwrap();
+            signing_deletions
+                .append(&SigningRecord::committed(op))
+                .unwrap();
+        }
+
+        signing_key::ActiveModel {
+            owner_did: Set(owner_a.into()),
+            key_path: Set("credentials/email".into()),
+            purpose: Set("sd-jwt-kb/v1".into()),
+            kind: Set("ed25519".into()),
+            state: Set("active".into()),
+            did_key: Set("did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK".into()),
+            public_key: Set(vec![1u8; 32]),
+            sealed_seed: Set(Some(vec![2u8; 62])),
+            key_version: Set(1),
+            seal_format: Set(2),
+            app_alias: Set(None),
+            created_at: Set("2026-12-17T00:00:00Z".into()),
+            updated_at: Set("2026-12-17T00:00:00Z".into()),
+        }
+        .insert(&db)
+        .await
+        .unwrap();
+
+        signing_quota::ActiveModel {
+            quota_key: Set("grant:root:email".into()),
+            owner_did: Set(owner_a.into()),
+            used_count: Set(1),
+            expires_at: Set("2026-12-18T00:00:00Z".into()),
+            updated_at: Set("2026-12-17T00:00:00Z".into()),
+        }
+        .insert(&db)
+        .await
+        .unwrap();
+
+        let op_id = "01234567-89ab-4cde-8000-0123456789ab";
+        let owner_digest = keys.target_hmac("test", "owner", owner_a).unwrap();
+        let retired = keys
+            .sign(
+                "test",
+                "owner",
+                &owner_digest,
+                op_id,
+                "retired",
+                OffsetDateTime::now_utc().unix_timestamp(),
+            )
+            .unwrap();
+        let erased = keys
+            .erasure_from_retirement(&retired, OffsetDateTime::now_utc().unix_timestamp())
+            .unwrap();
+        let erased_path = erased.object_key().unwrap();
+        let erased_body = publish_erased(&purge_ledger, &keys, &erased).await.unwrap();
+        space_retirement::ActiveModel {
+            owner_hmac: Set(owner_digest),
+            hmac_key_id: Set("test".into()),
+            retirement_id: Set(op_id.into()),
+            accepted_at: Set(OffsetDateTime::now_utc()),
+        }
+        .insert(&db)
+        .await
+        .unwrap();
+
+        // While owner_a still has a signing_key row, pruning is gated.
+        let mut gated_report = OwnerErasureReport::default();
+        prune_if_eligible_with_signing(
+            &db,
+            &keys,
+            None,
+            Some(&signing_deletions),
+            &erased_path,
+            &erased_body,
+            owner_a,
+            &mut gated_report,
+        )
+        .await
+        .unwrap();
+        assert_eq!(gated_report.blocked_rows_present, 1);
+        assert_eq!(gated_report.owners_pruned, 0);
+        assert!(signing_deletions.owner_dids().unwrap().contains(owner_a));
+
+        // Reconcile erases owner_a's signing_key + signing_quota rows and prunes its ledger entry.
+        let records = BTreeMap::from([(erased_path, erased)]);
+        let report = redelete_erased_owners_with_signing(
+            &db,
+            &keys,
+            None,
+            Some(&signing_deletions),
+            &records,
+        )
+        .await
+        .unwrap();
+        assert_eq!(report.owners_rows_deleted, 1);
+        assert_eq!(report.owners_pruned, 1);
+        assert_eq!(report.blocked_rows_present, 0);
+        assert_eq!(owner_signing_key_rows(&db, owner_a).await.unwrap(), 0);
+        assert!(signing_quota::Entity::find()
+            .all(&db)
+            .await
+            .unwrap()
+            .is_empty());
+
+        let remaining_owners = signing_deletions.owner_dids().unwrap();
+        assert!(!remaining_owners.contains(owner_a));
+        assert!(remaining_owners.contains(owner_b));
+    }
 }

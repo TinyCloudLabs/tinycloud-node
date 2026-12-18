@@ -5,12 +5,15 @@
 //! `tinycloud-compute`. Each call runs in a fresh `tinycloud-node
 //! compute-worker` process started by a [`WorkerSupervisor`].
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::SystemTime;
 
+use base64::{encode_config, URL_SAFE_NO_PAD};
+use ed25519_dalek::SigningKey;
+use hkdf::Hkdf;
 use hmac::{Hmac, Mac as _};
 use rand::RngCore as _;
 use rocket::http::Status;
@@ -18,16 +21,26 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use sha2::{Digest as _, Sha256};
 use subtle::ConstantTimeEq as _;
+use time::OffsetDateTime;
 use tinycloud_auth::ipld_core::cid::Cid;
 use tinycloud_auth::resource::SpaceId;
 use tinycloud_compute::binding::{AdmittedBinding, NoTemplates, TemplateRegistry};
-use tinycloud_compute::credential::{CredentialBinding, NoCredentialBinding};
+use tinycloud_compute::credential::{
+    ed25519_did_key_from_bytes, DisclosureSelectionMode, VerifiedSdJwtWithoutKb,
+};
 use tinycloud_compute::limits::ComputeTier;
 use tinycloud_compute::limits::DailyCallLimit;
 use tinycloud_compute::quota::{QuotaKey, UtcDay};
 use tinycloud_compute::routing::{ComputeRouting, GateDecision, NodeDid, RouteDecision};
-use tinycloud_compute::worker::{NetworkIsolation, WorkerSupervisor};
-use tinycloud_compute::{ComputeConfig, ComputeLimits, ExecutionTier, NodeProfile};
+use tinycloud_compute::worker::{
+    CompileLimits, CompileOutcome, NetworkIsolation, WorkerError, WorkerSupervisor,
+};
+use tinycloud_compute::{
+    ComputeConfig, ComputeLimits, ComputeReceipt, CredentialBinding, CredentialBindingError,
+    CredentialBindingPolicy, CredentialInvocationQuota, D2CredentialBinding, ExecutionTier,
+    HolderBinding, HolderBindingRequest, HostKbJwtSigner, NoCredentialBinding, NodeProfile,
+    PinnedIssuerVerifier, PrecompiledArtifact, ReceiptError, SignedComputeReceipt,
+};
 use tinycloud_core::encryption::ColumnEncryption;
 use tinycloud_core::events::Delegation;
 use tinycloud_core::models::{
@@ -38,11 +51,16 @@ use tinycloud_core::sea_orm::{
     ColumnTrait, ConnectionTrait, DbBackend, DbErr, EntityTrait, Order, QueryFilter, QuerySelect,
     TransactionTrait,
 };
+use tinycloud_core::signing_keys::{
+    QuotaCharge, SigningQuotaStore, SigningService, KEY_STATE_ACTIVE,
+};
 use tinycloud_core::space_purge_fence::FenceError;
 use tinycloud_core::types::Facts;
 use tinycloud_core::util::DelegationInfo;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use zeroize::Zeroizing;
 
+use crate::issuer_set::IssuerSet;
 use crate::quota::QuotaCache;
 use crate::TinyCloud;
 
@@ -51,6 +69,8 @@ pub const WORKER_COMMAND: &str = "compute-worker";
 
 /// `/info` feature flag set when compute is enabled.
 pub const FEATURE: &str = "compute-v1";
+/// `/info` feature flag set when node-managed signing keys are enabled.
+pub const SIGNING_KEYS_FEATURE: &str = "signing-keys-v1";
 
 /// The worker arguments when `args` (without the program name) start with
 /// [`WORKER_COMMAND`]. `main` checks this before anything starts a thread:
@@ -85,9 +105,14 @@ pub struct ComputeInfo {
     pub profile: NodeProfile,
     pub execution_tier: ExecutionTier,
     pub network_isolation: NetworkIsolation,
+    pub credential_binding: &'static str,
     /// The ceilings each tier on this node applies: Free and Paid on a
     /// hosted node, the owner's ceilings on a local node.
     pub tiers: Vec<ComputeLimits>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub receipt_signer_did: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub receipt_public_key: Option<String>,
 }
 
 /// The `/info` summary, present only when compute is enabled.
@@ -104,7 +129,10 @@ pub fn info(config: &ComputeConfig) -> Option<ComputeInfo> {
         profile: config.profile,
         execution_tier: config.effective_execution_tier(),
         network_isolation: config.effective_network_isolation(),
+        credential_binding: "sd-jwt-kb-v1",
         tiers,
+        receipt_signer_did: None,
+        receipt_public_key: None,
     })
 }
 
@@ -384,6 +412,46 @@ impl ComputeService {
         mac.finalize().into_bytes().into()
     }
 
+    /// Returns the wire name for an execution tier.
+    pub fn execution_tier_name(tier: ExecutionTier) -> &'static str {
+        match tier {
+            ExecutionTier::Cranelift => "cranelift",
+            ExecutionTier::Pulley => "pulley",
+        }
+    }
+
+    /// Verifies precompiled bytes, runtime metadata, and the constant-time
+    /// node-keyed artifact MAC against expected values.
+    #[allow(clippy::too_many_arguments)]
+    pub fn verify_precompiled_bytes(
+        &self,
+        space_id: &str,
+        function_cid: &str,
+        expected_tier: &str,
+        tier: &str,
+        wasmtime_version: &str,
+        target_triple: &str,
+        precompiled_bytes: &[u8],
+        mac: &[u8],
+    ) -> bool {
+        if tier != expected_tier
+            || wasmtime_version != Self::precompiled_wasmtime_version()
+            || target_triple != Self::precompiled_target_triple()
+            || mac.len() != 32
+        {
+            return false;
+        }
+        let expected = self.mac_precompiled_artifact(
+            space_id,
+            function_cid,
+            wasmtime_version,
+            target_triple,
+            tier,
+            precompiled_bytes,
+        );
+        bool::from(expected.ct_eq(mac))
+    }
+
     /// Verifies that a cached `compute_artifact` row matches the active tier,
     /// Wasmtime version, target triple, and node-held artifact MAC.
     pub fn verify_precompiled_artifact(
@@ -391,22 +459,91 @@ impl ComputeService {
         row: &compute_artifact::Model,
         expected_tier: &str,
     ) -> bool {
-        if row.precompiled_tier != expected_tier
-            || row.precompiled_wasmtime_version != Self::precompiled_wasmtime_version()
-            || row.precompiled_target_triple != Self::precompiled_target_triple()
-            || row.precompiled_mac.len() != 32
-        {
-            return false;
-        }
-        let expected = self.mac_precompiled_artifact(
+        self.verify_precompiled_bytes(
             &row.space_id,
             &row.function_cid,
+            expected_tier,
+            &row.precompiled_tier,
             &row.precompiled_wasmtime_version,
             &row.precompiled_target_triple,
-            &row.precompiled_tier,
             &row.precompiled_bytes,
-        );
-        bool::from(expected.ct_eq(&row.precompiled_mac))
+            &row.precompiled_mac,
+        )
+    }
+
+    /// Precompiles `wasm_bytes` inside an isolated compile worker (never in
+    /// the web server process) and computes its node-keyed HMAC tag.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn compile_and_mac_wasm(
+        &self,
+        supervisor: WorkerSupervisor,
+        _compile_permit: OwnedSemaphorePermit,
+        space_id: &str,
+        function_cid: &str,
+        tier: ExecutionTier,
+        max_wasm_bytes: u64,
+        wasm_bytes: Vec<u8>,
+    ) -> Result<
+        (PrecompiledArtifact, &'static str, &'static str, Vec<u8>),
+        (Status, &'static str, String),
+    > {
+        let compile_limits = CompileLimits {
+            max_wasm_bytes,
+            ..CompileLimits::default()
+        };
+        let compile_call = tokio::task::spawn_blocking(move || {
+            supervisor.precompile(tier, &wasm_bytes, compile_limits)
+        })
+        .await
+        .map_err(|e| {
+            (
+                Status::InternalServerError,
+                "compile_join_error",
+                e.to_string(),
+            )
+        })?
+        .map_err(|err| match err {
+            WorkerError::Timeout(_) => (Status::GatewayTimeout, "compile_timeout", err.to_string()),
+            other => (
+                Status::ServiceUnavailable,
+                "compile_worker_failed",
+                other.to_string(),
+            ),
+        })?;
+
+        let precompiled = match compile_call.response.outcome {
+            CompileOutcome::Compiled { .. } => compile_call.artifact.ok_or_else(|| {
+                (
+                    Status::InternalServerError,
+                    "compile_missing_artifact",
+                    "compile worker did not return an artifact".to_string(),
+                )
+            })?,
+            CompileOutcome::Failed { error } => {
+                return Err((Status::BadRequest, "module_invalid", error.to_string()));
+            }
+            CompileOutcome::Setup { message } => {
+                return Err((
+                    Status::ServiceUnavailable,
+                    "compile_worker_setup_failed",
+                    message,
+                ));
+            }
+        };
+
+        let wasmtime_version = Self::precompiled_wasmtime_version();
+        let target_triple = Self::precompiled_target_triple();
+        let mac = self
+            .mac_precompiled_artifact(
+                space_id,
+                function_cid,
+                wasmtime_version,
+                target_triple,
+                Self::execution_tier_name(tier),
+                precompiled.as_bytes(),
+            )
+            .to_vec();
+        Ok((precompiled, wasmtime_version, target_triple, mac))
     }
 
     /// Approved template catalog.
@@ -669,6 +806,305 @@ impl ComputeService {
     }
 }
 
+/// Pinned issuer verifier backed by the node's validated [`IssuerSet`].
+#[derive(Clone, Debug)]
+pub struct NodeIssuerVerifier(pub Arc<IssuerSet>);
+
+impl PinnedIssuerVerifier for NodeIssuerVerifier {
+    fn verify_issuer_key(
+        &self,
+        issuer_did: &str,
+        kid: &str,
+        vct: &str,
+        profile: &str,
+        now_secs: i64,
+        iat_secs: i64,
+    ) -> Result<[u8; 32], CredentialBindingError> {
+        let entry = self
+            .0
+            .resolve_pinned_issuer(issuer_did, kid)
+            .ok_or_else(|| {
+                CredentialBindingError::Refused("unknown pinned issuer or kid".into())
+            })?;
+        if !entry.admits(vct, profile) {
+            return Err(CredentialBindingError::Refused(
+                "issuer key does not authorize this credential type and profile".into(),
+            ));
+        }
+        let now = OffsetDateTime::from_unix_timestamp(now_secs)
+            .map_err(|_| CredentialBindingError::Refused("timestamp out of range".into()))?;
+        let iat = OffsetDateTime::from_unix_timestamp(iat_secs)
+            .map_err(|_| CredentialBindingError::Refused("credential iat out of range".into()))?;
+        entry.check_now(now).map_err(|_| {
+            CredentialBindingError::Refused("issuer key outside validity window".into())
+        })?;
+        entry.check_issued_at(iat).map_err(|_| {
+            CredentialBindingError::Refused("issuer key retired or not valid at iat".into())
+        })?;
+        Ok(entry.public_key)
+    }
+}
+
+pub const COMPUTE_RECEIPT_HKDF_SALT: &[u8] = b"tinycloud/compute/receipt/v1/salt";
+pub const COMPUTE_RECEIPT_HKDF_INFO: &[u8] = b"tinycloud/compute/receipt/v1/ed25519";
+
+/// Ed25519 node signer for `ComputeReceipt/v1`, derived with its own HKDF label
+/// distinct from HTTP response signing (`tinycloud/node/identity`).
+#[derive(Clone)]
+pub struct NodeComputeSigner {
+    seed: Zeroizing<[u8; 32]>,
+    node_did: String,
+}
+
+impl NodeComputeSigner {
+    pub fn new(seed: [u8; 32], node_did: String) -> Self {
+        Self {
+            seed: Zeroizing::new(seed),
+            node_did,
+        }
+    }
+
+    pub fn derive_from_root(root_secret: &[u8], node_did: String) -> Self {
+        let hk = Hkdf::<Sha256>::new(Some(COMPUTE_RECEIPT_HKDF_SALT), root_secret);
+        let mut okm = Zeroizing::new([0u8; 32]);
+        hk.expand(COMPUTE_RECEIPT_HKDF_INFO, &mut *okm)
+            .expect("32-byte HKDF output");
+        Self {
+            seed: okm,
+            node_did,
+        }
+    }
+
+    pub fn node_did(&self) -> &str {
+        &self.node_did
+    }
+
+    pub fn receipt_signer_did(&self) -> String {
+        ed25519_did_key_from_bytes(&self.verifying_key().to_bytes()).expect("32-byte Ed25519 key")
+    }
+
+    pub fn receipt_public_key_b64u(&self) -> String {
+        encode_config(self.verifying_key().to_bytes(), URL_SAFE_NO_PAD)
+    }
+
+    pub fn sign_receipt(
+        &self,
+        receipt: ComputeReceipt,
+    ) -> Result<SignedComputeReceipt, ReceiptError> {
+        let signing_key = SigningKey::from_bytes(&self.seed);
+        SignedComputeReceipt::sign(receipt, &signing_key)
+    }
+
+    pub fn verifying_key(&self) -> ed25519_dalek::VerifyingKey {
+        SigningKey::from_bytes(&self.seed).verifying_key()
+    }
+}
+
+enum SignerRpc {
+    HolderDidKey {
+        reply: tokio::sync::oneshot::Sender<Result<String, CredentialBindingError>>,
+    },
+    QuotaConsume {
+        space: String,
+        binding_id: String,
+        max_invocations: u64,
+        reply: tokio::sync::oneshot::Sender<Result<(), CredentialBindingError>>,
+    },
+    SignKbJwt {
+        expected_did_key: String,
+        audience: String,
+        nonce: String,
+        sd_hash: String,
+        reply: tokio::sync::oneshot::Sender<Result<String, CredentialBindingError>>,
+    },
+}
+
+struct NodeQuotaBridge {
+    tx: tokio::sync::mpsc::UnboundedSender<SignerRpc>,
+}
+
+impl CredentialInvocationQuota for NodeQuotaBridge {
+    fn consume(
+        &self,
+        space: &str,
+        binding_id: &str,
+        _invoker_did: &str,
+        max_invocations: u64,
+    ) -> Result<(), CredentialBindingError> {
+        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+        self.tx
+            .send(SignerRpc::QuotaConsume {
+                space: space.to_string(),
+                binding_id: binding_id.to_string(),
+                max_invocations,
+                reply: reply_tx,
+            })
+            .map_err(|_| CredentialBindingError::Refused("quota bridge closed".into()))?;
+        reply_rx
+            .blocking_recv()
+            .map_err(|_| CredentialBindingError::Refused("quota response dropped".into()))?
+    }
+}
+
+struct NodeHostKbJwtSigner {
+    tx: tokio::sync::mpsc::UnboundedSender<SignerRpc>,
+}
+
+impl HostKbJwtSigner for NodeHostKbJwtSigner {
+    fn holder_did_key(
+        &self,
+        _space: &str,
+        _invoker_did: &str,
+    ) -> Result<String, CredentialBindingError> {
+        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+        self.tx
+            .send(SignerRpc::HolderDidKey { reply: reply_tx })
+            .map_err(|_| CredentialBindingError::Refused("signing bridge closed".into()))?;
+        reply_rx
+            .blocking_recv()
+            .map_err(|_| CredentialBindingError::Refused("signing response dropped".into()))?
+    }
+
+    fn sign_kb_jwt(
+        &self,
+        _space: &str,
+        _invoker_did: &str,
+        expected_did_key: &str,
+        audience: &str,
+        nonce: &str,
+        sd_hash: &str,
+        _iat_secs: i64,
+    ) -> Result<String, CredentialBindingError> {
+        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+        self.tx
+            .send(SignerRpc::SignKbJwt {
+                expected_did_key: expected_did_key.to_string(),
+                audience: audience.to_string(),
+                nonce: nonce.to_string(),
+                sd_hash: sd_hash.to_string(),
+                reply: reply_tx,
+            })
+            .map_err(|_| CredentialBindingError::Refused("signing bridge closed".into()))?;
+        reply_rx
+            .blocking_recv()
+            .map_err(|_| CredentialBindingError::Refused("signing response dropped".into()))?
+    }
+}
+
+/// Evaluates `D2CredentialBinding` against the node's pinned [`IssuerSet`],
+/// durable [`SigningQuotaStore`], and [`SigningService`] without requiring a
+/// multi-threaded Tokio runtime.
+#[allow(clippy::too_many_arguments)]
+pub async fn present_credential_with_signing_service(
+    signing_service: &SigningService,
+    quota_store: &SigningQuotaStore,
+    issuers: Arc<IssuerSet>,
+    policy: CredentialBindingPolicy,
+    witness_audiences: Vec<String>,
+    owner_did: String,
+    key_path: String,
+    request: HolderBindingRequest,
+) -> Result<HolderBinding, CredentialBindingError> {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let signer = NodeHostKbJwtSigner { tx: tx.clone() };
+    let quota = Arc::new(NodeQuotaBridge { tx });
+    let binding = D2CredentialBinding::with_quota(
+        policy,
+        NodeIssuerVerifier(issuers),
+        signer,
+        witness_audiences,
+        quota,
+    )?;
+
+    let mut handle = tokio::task::spawn_blocking(move || binding.holder_binding(&request));
+    loop {
+        tokio::select! {
+            res = &mut handle => {
+                return res.map_err(|e| CredentialBindingError::Refused(format!("credential binding task failed: {e}")))?;
+            }
+            msg = rx.recv() => {
+                let Some(rpc) = msg else { continue };
+                match rpc {
+                    SignerRpc::HolderDidKey { reply } => {
+                        let out = match signing_service.describe_key(&owner_did, &key_path).await {
+                            Ok(Some(desc)) if desc.state == KEY_STATE_ACTIVE => Ok(desc.holder_did),
+                            Ok(Some(_)) => Err(CredentialBindingError::Refused("signing key is blocked or deleted".into())),
+                            Ok(None) => Err(CredentialBindingError::Refused("signing key not found".into())),
+                            Err(e) => Err(CredentialBindingError::Refused(e.to_string())),
+                        };
+                        let _ = reply.send(out);
+                    }
+                    SignerRpc::QuotaConsume {
+                        space,
+                        binding_id,
+                        max_invocations,
+                        reply,
+                    } => {
+                        let now_secs = OffsetDateTime::now_utc().unix_timestamp();
+                        let charges = vec![QuotaCharge {
+                            quota_key: format!("binding:{space}:{binding_id}"),
+                            max_invocations,
+                            expires_at_unix: None,
+                        }];
+                        let out = quota_store
+                            .consume_all(&owner_did, &charges, now_secs)
+                            .await
+                            .map_err(|e| CredentialBindingError::Refused(e.to_string()));
+                        let _ = reply.send(out);
+                    }
+                    SignerRpc::SignKbJwt {
+                        expected_did_key,
+                        audience,
+                        nonce,
+                        sd_hash,
+                        reply,
+                    } => {
+                        let out = match signing_service
+                            .sign_kb_jwt(&owner_did, &key_path, &audience, &nonce, &sd_hash)
+                            .await
+                        {
+                            Ok(signed) if signed.holder_did == expected_did_key => Ok(signed.kb_jwt),
+                            Ok(_) => Err(CredentialBindingError::Refused("signing key did:key mismatch".into())),
+                            Err(e) => Err(CredentialBindingError::Refused(e.to_string())),
+                        };
+                        let _ = reply.send(out);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Verifies an incoming SD-JWT without `kb+jwt` against the pinned [`IssuerSet`] and active holder key.
+#[allow(clippy::too_many_arguments)]
+pub async fn verify_sd_jwt_with_signing_service(
+    issuers: Arc<IssuerSet>,
+    policy: CredentialBindingPolicy,
+    expected_holder_did: String,
+    sd_jwt_without_kb: String,
+    target_disclosures: BTreeSet<String>,
+    selection_mode: DisclosureSelectionMode,
+    now_secs: i64,
+    ttl_secs: Option<u64>,
+) -> Result<VerifiedSdJwtWithoutKb, CredentialBindingError> {
+    tokio::task::spawn_blocking(move || {
+        tinycloud_compute::credential::verify_sd_jwt_without_kb(
+            &sd_jwt_without_kb,
+            &policy,
+            &NodeIssuerVerifier(issuers),
+            &expected_holder_did,
+            &target_disclosures,
+            selection_mode,
+            now_secs,
+            ttl_secs,
+        )
+    })
+    .await
+    .map_err(|e| {
+        CredentialBindingError::Refused(format!("credential verification task failed: {e}"))
+    })?
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -714,8 +1150,11 @@ mod tests {
 
     #[test]
     fn startup_refuses_inconsistent_local_ceilings() {
+        let dir = tempfile::tempdir().unwrap();
         let mut config = crate::config::Config::default();
         config.compute.enabled = true;
+        config.compute.signing_deletion_ledger_path =
+            Some(dir.path().join("signing-deletions.jsonl"));
         config.compute.profile = NodeProfile::Local;
         assert!(crate::resolve_runtime_config(&config).is_ok());
         config.compute.local.max_duration_ms = Some(0);
@@ -727,8 +1166,23 @@ mod tests {
     }
 
     #[test]
-    fn startup_refuses_compute_on_mysql() {
+    fn startup_requires_signing_deletion_ledger_when_compute_enabled() {
         let mut config = crate::config::Config::default();
+        config.compute.enabled = true;
+        config.compute.signing_deletion_ledger_path = None;
+        let error = crate::resolve_runtime_config(&config).unwrap_err();
+        assert!(
+            error.to_string().contains("signing_deletion_ledger_path"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn startup_refuses_compute_on_mysql() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = crate::config::Config::default();
+        config.compute.signing_deletion_ledger_path =
+            Some(dir.path().join("signing-deletions.jsonl"));
         config.storage.database = Some("mysql://localhost/unused".into());
         assert!(crate::resolve_runtime_config(&config).is_ok());
         config.compute.enabled = true;
@@ -739,7 +1193,10 @@ mod tests {
 
     #[test]
     fn startup_refuses_compute_with_replication() {
+        let dir = tempfile::tempdir().unwrap();
         let mut config = crate::config::Config::default();
+        config.compute.signing_deletion_ledger_path =
+            Some(dir.path().join("signing-deletions.jsonl"));
         config.replication.enabled = true;
         assert!(crate::resolve_runtime_config(&config).is_ok());
         config.compute.enabled = true;
@@ -860,10 +1317,12 @@ mod tests {
         })
         .unwrap();
         assert_eq!(hosted.execution_tier, ExecutionTier::Cranelift);
+        assert_eq!(hosted.credential_binding, "sd-jwt-kb-v1");
         assert_eq!(hosted.tiers, vec![ComputeLimits::FREE, ComputeLimits::PAID]);
         let json = serde_json::to_value(&hosted).unwrap();
         assert_eq!(json["profile"], "hosted");
         assert_eq!(json["executionTier"], "cranelift");
+        assert_eq!(json["credentialBinding"], "sd-jwt-kb-v1");
         assert_eq!(json["networkIsolation"], "required");
         assert_eq!(json["tiers"][0]["maxDurationMs"], 100);
 
@@ -1099,5 +1558,236 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.0, Status::Unauthorized);
         assert_eq!(err.1, "compute-authority-root-non-transferable");
+    }
+
+    #[tokio::test]
+    async fn end_to_end_present_and_receipt_with_signing_service_and_issuer_set() {
+        use base64::{encode_config, URL_SAFE_NO_PAD};
+        use ed25519_dalek::{Signature, Signer as _, Verifier as _};
+        use sha2::{Digest, Sha256};
+        use tinycloud_compute::receipt::MemorySpaceAliasStore;
+        use tinycloud_compute::{ComputeReceipt, SdJwtPresentationRequest, SpaceAliasStore as _};
+        use tinycloud_core::encryption::ColumnEncryption;
+        use tinycloud_core::migrations::Migrator;
+        use tinycloud_core::sea_orm::{ConnectOptions, Database};
+        use tinycloud_core::sea_orm_migration::MigratorTrait;
+        use tinycloud_core::RecoveringConnection;
+
+        let db = Database::connect(ConnectOptions::new("sqlite::memory:".to_string()))
+            .await
+            .unwrap();
+        Migrator::up(&db, None).await.unwrap();
+        let conn = RecoveringConnection::new(db);
+        let signing_service = SigningService::new(
+            conn.clone(),
+            ColumnEncryption::for_signing_keys([0x44u8; 32]),
+            "did:key:z6MkNodeTest".to_string(),
+            vec![],
+            None,
+        );
+        let quota_store = SigningQuotaStore::new(conn);
+        let owner = "did:pkh:eip155:1:0x1111111111111111111111111111111111111111";
+        let key_path = "apps/demo/email";
+        let desc = signing_service
+            .create_key(owner, key_path, None, None)
+            .await
+            .unwrap();
+
+        let issuer_key = SigningKey::from_bytes(&[0x55u8; 32]);
+        let issuer_pk_b64 = encode_config(issuer_key.verifying_key().to_bytes(), URL_SAFE_NO_PAD);
+        let mut issuers_cfg = vec![crate::issuer_set::CredentialIssuerConfig {
+            issuer_did: "did:web:issuer.credentials.org".into(),
+            kid: "did:web:issuer.credentials.org#k1".into(),
+            alg: "EdDSA".into(),
+            public_key: issuer_pk_b64,
+            vcts: vec!["opencredentials.email/v1".into()],
+            profiles: vec![crate::issuer_set::EMAIL_KEY_HELD_PROFILE.into()],
+            not_before: "2020-01-01T00:00:00Z".into(),
+            retired_at: None,
+            not_after: None,
+        }];
+        let issuers = Arc::new(IssuerSet::load(&issuers_cfg.split_off(0)).unwrap());
+
+        let holder_pk =
+            tinycloud_auth::share_email_evidence::did_key_public_key(&desc.holder_did).unwrap();
+        let now_secs = time::OffsetDateTime::now_utc().unix_timestamp();
+        let exp_secs = now_secs + 3600;
+        let disc_email = encode_config(
+            serde_json::to_vec(&serde_json::json!(["s1", "email", "alice@tinycloud.xyz"])).unwrap(),
+            URL_SAFE_NO_PAD,
+        );
+        let disc_dom = encode_config(
+            serde_json::to_vec(&serde_json::json!(["s2", "emailDomain", "tinycloud.xyz"])).unwrap(),
+            URL_SAFE_NO_PAD,
+        );
+        let d1 = encode_config(Sha256::digest(disc_email.as_bytes()), URL_SAFE_NO_PAD);
+        let d2 = encode_config(Sha256::digest(disc_dom.as_bytes()), URL_SAFE_NO_PAD);
+        let hdr = encode_config(
+            serde_json::to_vec(&serde_json::json!({
+                "alg": "EdDSA",
+                "typ": "vc+sd-jwt",
+                "kid": "did:web:issuer.credentials.org#k1",
+            }))
+            .unwrap(),
+            URL_SAFE_NO_PAD,
+        );
+        let pay = encode_config(
+            serde_json::to_vec(&serde_json::json!({
+                "iss": "did:web:issuer.credentials.org",
+                "vct": "opencredentials.email/v1",
+                "profile": crate::issuer_set::EMAIL_KEY_HELD_PROFILE,
+                "profileVersion": 1,
+                "sub": desc.holder_did,
+                "holderBinding": {
+                    "did": desc.holder_did,
+                    "signingDomain": "tinycloud.credentials/key-binding/v1",
+                },
+                "status": { "method": "none" },
+                "iat": now_secs,
+                "nbf": now_secs,
+                "exp": exp_secs,
+                "cnf": {
+                    "jwk": {
+                        "kty": "OKP",
+                        "crv": "Ed25519",
+                        "x": encode_config(holder_pk, URL_SAFE_NO_PAD),
+                    }
+                },
+                "_sd_alg": "sha-256",
+                "_sd": [d1, d2],
+            }))
+            .unwrap(),
+            URL_SAFE_NO_PAD,
+        );
+        let signing_input = format!("{hdr}.{pay}");
+        let sig = issuer_key.sign(signing_input.as_bytes());
+        let sd_jwt = format!(
+            "{signing_input}.{}~{disc_email}~{disc_dom}~",
+            encode_config(sig.to_bytes(), URL_SAFE_NO_PAD)
+        );
+
+        let policy = CredentialBindingPolicy {
+            allowed_disclosures: ["/emailDomain".to_string()].into_iter().collect(),
+            allowed_audiences: ["https://app.example".to_string()].into_iter().collect(),
+            credential_profile: crate::issuer_set::EMAIL_KEY_HELD_PROFILE.to_string(),
+            credential_type: "opencredentials.email/v1".to_string(),
+            max_ttl_seconds: 120,
+            max_invocations: 1,
+        };
+
+        let aliases = MemorySpaceAliasStore::new();
+        let space_alias = aliases
+            .get_or_create_alias(
+                "0x1111111111111111111111111111111111111111",
+                "did:web:app.example",
+            )
+            .unwrap();
+        let pres = SdJwtPresentationRequest {
+            sd_jwt: sd_jwt.clone(),
+            audience: "https://app.example".into(),
+            nonce: "nonce-e2e-1".into(),
+            requested_disclosures: ["/emailDomain".to_string()].into_iter().collect(),
+            ttl_secs: Some(60),
+            session_capabilities: vec![],
+        };
+
+        let bound = present_credential_with_signing_service(
+            &signing_service,
+            &quota_store,
+            Arc::clone(&issuers),
+            policy.clone(),
+            vec![],
+            owner.to_string(),
+            key_path.to_string(),
+            HolderBindingRequest {
+                invoker_did: "did:key:z6MkSession".into(),
+                space: space_alias.as_str().to_string(),
+                binding_id: "verify.email".into(),
+                presentation: serde_json::to_vec(&pres).unwrap(),
+            },
+        )
+        .await
+        .unwrap();
+
+        let claims: serde_json::Value = serde_json::from_slice(&bound.claims_json).unwrap();
+        assert_eq!(claims["emailDomain"], "tinycloud.xyz");
+        assert!(claims.get("email").is_none());
+        let jwt = bound.presentation_jwt.unwrap();
+        let jwt_parts: Vec<&str> = jwt.split('~').collect();
+        assert_eq!(jwt_parts.len(), 3);
+        let holder_vk = ed25519_dalek::VerifyingKey::from_bytes(&holder_pk).unwrap();
+        let kb_parts: Vec<&str> = jwt_parts[2].split('.').collect();
+        let kb_input = format!("{}.{}", kb_parts[0], kb_parts[1]);
+        let kb_sig = base64::decode_config(kb_parts[2], URL_SAFE_NO_PAD).unwrap();
+        let kb_arr: [u8; 64] = kb_sig.try_into().unwrap();
+        holder_vk
+            .verify(kb_input.as_bytes(), &Signature::from_bytes(&kb_arr))
+            .unwrap();
+
+        assert!(present_credential_with_signing_service(
+            &signing_service,
+            &quota_store,
+            Arc::clone(&issuers),
+            policy.clone(),
+            vec![],
+            owner.to_string(),
+            key_path.to_string(),
+            HolderBindingRequest {
+                invoker_did: "did:key:z6MkSession2".into(),
+                space: space_alias.as_str().to_string(),
+                binding_id: "verify.email".into(),
+                presentation: serde_json::to_vec(&pres).unwrap(),
+            },
+        )
+        .await
+        .is_err());
+
+        let node_signer = NodeComputeSigner::derive_from_root(
+            b"test-node-root-secret-material-32!",
+            "did:key:z6MkNodeTest".into(),
+        );
+        assert_ne!(node_signer.receipt_signer_did(), node_signer.node_did());
+        let receipt = node_signer
+            .sign_receipt(
+                ComputeReceipt::new(
+                    space_alias.clone(),
+                    "verify.email".into(),
+                    "bafkreicidf1".into(),
+                    "abc123".into(),
+                    now_secs,
+                    node_signer.node_did().to_string(),
+                    node_signer.receipt_signer_did(),
+                    "nonce-e2e-1".into(),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        assert_eq!(
+            receipt.domain,
+            tinycloud_compute::COMPUTE_RECEIPT_SIGNING_DOMAIN
+        );
+        receipt.verify(&node_signer.verifying_key()).unwrap();
+        let receipt_json = serde_json::to_string(&receipt).unwrap();
+        assert!(!receipt_json.contains("0x1111"));
+
+        let mut witness_pres = pres;
+        witness_pres.audience = "https://witness.credentials.org".into();
+        assert!(present_credential_with_signing_service(
+            &signing_service,
+            &quota_store,
+            issuers,
+            policy,
+            vec![],
+            owner.to_string(),
+            key_path.to_string(),
+            HolderBindingRequest {
+                invoker_did: "did:key:z6MkSession".into(),
+                space: space_alias.as_str().to_string(),
+                binding_id: "verify.email".into(),
+                presentation: serde_json::to_vec(&witness_pres).unwrap(),
+            },
+        )
+        .await
+        .is_err());
     }
 }

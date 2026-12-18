@@ -11498,8 +11498,11 @@ dependencies = [
 name = "tinycloud-compute"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "blake3",
+ "bs58 0.5.1",
  "cid 0.11.1",
+ "ed25519-dalek",
  "getrandom 0.3.4",
  "hex",
  "libc",
@@ -11510,8 +11513,10 @@ dependencies = [
  "sha2 0.10.9",
  "tempfile",
  "thiserror 2.0.18",
+ "time",
  "wasmtime",
  "wat",
+ "zeroize",
 ]
 
 [[package]]

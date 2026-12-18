@@ -678,6 +678,7 @@ async fn compute_routes_refuse_a_purging_or_purged_space() -> Result<()> {
         },
         resource_limits: ResourceRequest::default(),
         reads_presentation: false,
+        credential_policy: None,
     };
     let alias = crate::compute::ComputeService::generate_space_alias();
     compute_binding::ActiveModel {

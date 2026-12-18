@@ -469,6 +469,12 @@ pub struct ComputeConfig {
     pub max_artifacts_per_space: Option<usize>,
     /// Maximum total artifact bytes stored per space (defaults to 64 MiB).
     pub max_space_artifact_bytes: Option<u64>,
+    /// Optional append-only deletion ledger path for node signing keys.
+    #[serde(default)]
+    pub signing_deletion_ledger_path: Option<std::path::PathBuf>,
+    /// Configured witness audiences excluded from `kb+jwt` signing.
+    #[serde(default)]
+    pub witness_audiences: Vec<String>,
 }
 
 impl ComputeConfig {

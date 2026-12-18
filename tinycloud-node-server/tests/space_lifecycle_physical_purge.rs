@@ -172,6 +172,7 @@ async fn reconcile_stores(
         at_rest_keyring: None,
         deletions: Some(deletions.clone()),
         deletion_ledger_backup: None,
+        signing_deletions: None,
     }
 }
 

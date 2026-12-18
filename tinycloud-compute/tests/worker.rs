@@ -79,6 +79,7 @@ fn admitted_binding_runs_in_a_worker_and_the_answer_is_clamped() {
             ..ResourceRequest::default()
         },
         reads_presentation: false,
+        credential_policy: None,
     };
     let confirmation = CustomCodeConfirmation {
         function_cid: spec.function_cid,
@@ -93,6 +94,7 @@ fn admitted_binding_runs_in_a_worker_and_the_answer_is_clamped() {
                 limits: &ComputeLimits::FREE,
                 templates: &NoTemplates,
                 credentials: &NoCredentialBinding,
+                witness_audiences: &[],
                 confirmation: Some(&confirmation),
             },
         )

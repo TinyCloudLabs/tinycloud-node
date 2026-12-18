@@ -1185,4 +1185,63 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn only_signing_key_delete_grants_signing_key_delete() {
+        let actions =
+            accepted_actions("tinycloud.signing").expect("signing actions are registered");
+        assert!(actions.contains(&"tinycloud.signing/key.delete"));
+        assert!(ability_matches(
+            "tinycloud.signing/key.delete",
+            "tinycloud.signing/key.delete"
+        ));
+        for action in actions {
+            assert!(
+                !action.ends_with("/*"),
+                "wildcard action in signing service: {action}"
+            );
+            if *action != "tinycloud.signing/key.delete" {
+                assert!(
+                    !ability_matches(action, "tinycloud.signing/key.delete"),
+                    "{action} must not grant key.delete"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn no_registry_entry_aliases_or_implies_signing_abilities() {
+        let registry: Registry = serde_json::from_str(REGISTRY_JSON).unwrap();
+        let signing_abilities: Vec<&str> = registry
+            .capabilities
+            .iter()
+            .filter(|e| e.service == "tinycloud.signing")
+            .map(|e| e.urn.as_str())
+            .collect();
+        assert_eq!(signing_abilities.len(), 5, "signing abilities");
+        for entry in &registry.capabilities {
+            for target in entry.alias_of.iter().chain(entry.implies.iter()) {
+                assert!(
+                    !target.starts_with("tinycloud.signing/"),
+                    "{} declares {target}",
+                    entry.urn
+                );
+            }
+            for ability in &signing_abilities {
+                if entry.urn == *ability {
+                    continue;
+                }
+                assert!(
+                    !ability_matches(&entry.urn, ability),
+                    "{} matches {ability}",
+                    entry.urn
+                );
+                assert!(
+                    !ability_matches(ability, &entry.urn),
+                    "{ability} matches {}",
+                    entry.urn
+                );
+            }
+        }
+    }
 }

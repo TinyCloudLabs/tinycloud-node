@@ -207,6 +207,9 @@ pub enum DelegationError {
     /// Key deletion is never delegated. Code: `key-delete-not-delegable`.
     #[error("key-delete-not-delegable")]
     KeyDeleteNotDelegable,
+    /// Signing key unblock is direct-owner only and never delegated.
+    #[error("signing-key-unblock-not-delegable")]
+    SigningKeyUnblockNotDelegable,
     /// Grants under `biometrics/` must target `default/biometrics/voiceprint/v1`,
     /// allow only `decrypt` or `key.create` on owner grants, and allow only
     /// `decrypt` on child delegations.
@@ -227,6 +230,12 @@ pub enum DelegationError {
     /// this delegation was not stored before the retire.
     #[error("session_retired: {0}")]
     SessionRetired(String),
+    #[error("invalid_signing_resource: {0}")]
+    InvalidSigningResource(String),
+    #[error("invalid_signing_scope: {0}")]
+    InvalidSigningScope(String),
+    #[error("signing_session_isolation: {0}")]
+    SigningSessionIsolation(String),
 }
 
 impl DelegationError {
@@ -262,7 +271,7 @@ pub(crate) async fn process<C: ConnectionTrait>(
 /// `signature_verified` the caller checked these exact signed bytes with
 /// [`check_signature`] before its transaction (TC-2986); only the time
 /// window is checked here.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, dead_code)]
 pub(crate) async fn process_with<C: ConnectionTrait>(
     db: &C,
     delegation: &Delegation,
@@ -272,7 +281,7 @@ pub(crate) async fn process_with<C: ConnectionTrait>(
     renewal_identity: Option<(&str, &str, u64)>,
     signature_verified: bool,
 ) -> Result<DelegationRegistration, Error> {
-    process_checked(
+    process_checked_with_witnesses(
         db,
         delegation,
         encryption,
@@ -281,6 +290,32 @@ pub(crate) async fn process_with<C: ConnectionTrait>(
         renewal_identity,
         signature_verified,
         true,
+        &[],
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn process_with_witnesses<C: ConnectionTrait>(
+    db: &C,
+    delegation: &Delegation,
+    encryption: Option<&ColumnEncryption>,
+    delegated_sql_caveats: bool,
+    named_keys: bool,
+    renewal_identity: Option<(&str, &str, u64)>,
+    signature_verified: bool,
+    witness_audiences: &[String],
+) -> Result<DelegationRegistration, Error> {
+    process_checked_with_witnesses(
+        db,
+        delegation,
+        encryption,
+        delegated_sql_caveats,
+        named_keys,
+        renewal_identity,
+        signature_verified,
+        true,
+        witness_audiences,
     )
     .await
 }
@@ -303,7 +338,7 @@ pub(crate) async fn process_replicated<C: ConnectionTrait>(
             &delegation.1,
         )));
     }
-    process_checked(
+    process_checked_with_witnesses(
         db,
         delegation,
         encryption,
@@ -312,12 +347,13 @@ pub(crate) async fn process_replicated<C: ConnectionTrait>(
         None,
         true,
         false,
+        &[],
     )
     .await
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn process_checked<C: ConnectionTrait>(
+async fn process_checked_with_witnesses<C: ConnectionTrait>(
     db: &C,
     delegation: &Delegation,
     encryption: Option<&ColumnEncryption>,
@@ -326,6 +362,7 @@ async fn process_checked<C: ConnectionTrait>(
     renewal_identity: Option<(&str, &str, u64)>,
     signature_verified: bool,
     check_time: bool,
+    witness_audiences: &[String],
 ) -> Result<DelegationRegistration, Error> {
     if !signature_verified {
         check_signature(&delegation.0.delegation).await?;
@@ -336,7 +373,7 @@ async fn process_checked<C: ConnectionTrait>(
     for space in delegation.0.spaces() {
         crate::request_telemetry::observe_space(space);
     }
-    let validated = validate_with_encryption(
+    let validated = validate_with_checked_witnesses(
         db,
         &delegation.0,
         delegated_sql_caveats,
@@ -344,6 +381,7 @@ async fn process_checked<C: ConnectionTrait>(
         renewal_identity,
         encryption,
         check_time,
+        witness_audiences,
     )
     .await;
     if let Err(error) = validated {
@@ -647,6 +685,7 @@ async fn validate_with<C: ConnectionTrait>(
     .await
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 async fn validate_with_encryption<C: ConnectionTrait>(
     db: &C,
     delegation: &util::DelegationInfo,
@@ -655,6 +694,53 @@ async fn validate_with_encryption<C: ConnectionTrait>(
     renewal_identity: Option<(&str, &str, u64)>,
     encryption: Option<&ColumnEncryption>,
     check_time: bool,
+) -> Result<(), Error> {
+    validate_with_checked_witnesses(
+        db,
+        delegation,
+        delegated_sql_caveats,
+        named_keys,
+        renewal_identity,
+        encryption,
+        check_time,
+        &[],
+    )
+    .await
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+async fn validate_with_witnesses<C: ConnectionTrait>(
+    db: &C,
+    delegation: &util::DelegationInfo,
+    delegated_sql_caveats: bool,
+    named_keys: bool,
+    renewal_identity: Option<(&str, &str, u64)>,
+    encryption: Option<&ColumnEncryption>,
+    witness_audiences: &[String],
+) -> Result<(), Error> {
+    validate_with_checked_witnesses(
+        db,
+        delegation,
+        delegated_sql_caveats,
+        named_keys,
+        renewal_identity,
+        encryption,
+        true,
+        witness_audiences,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn validate_with_checked_witnesses<C: ConnectionTrait>(
+    db: &C,
+    delegation: &util::DelegationInfo,
+    delegated_sql_caveats: bool,
+    named_keys: bool,
+    renewal_identity: Option<(&str, &str, u64)>,
+    encryption: Option<&ColumnEncryption>,
+    check_time: bool,
+    witness_audiences: &[String],
 ) -> Result<(), Error> {
     if renewal_identity.is_some_and(|(_, renewer_did, _)| delegation.delegator == renewer_did) {
         return Err(DelegationError::UnauthorizedDelegator(delegation.delegator.clone()).into());
@@ -668,6 +754,7 @@ async fn validate_with_encryption<C: ConnectionTrait>(
         renewal_identity,
         encryption,
         check_time,
+        witness_audiences,
     )
     .await
 }
@@ -699,11 +786,13 @@ pub async fn issuer_holds_grant<C: ConnectionTrait>(
         renewal_identity,
         encryption,
         true,
+        &[],
     )
     .await
 }
 
 /// The rules on what `delegation` grants and on the parents it cites.
+#[allow(clippy::too_many_arguments)]
 async fn validate_grant<C: ConnectionTrait>(
     db: &C,
     delegation: &util::DelegationInfo,
@@ -712,9 +801,15 @@ async fn validate_grant<C: ConnectionTrait>(
     renewal_identity: Option<(&str, &str, u64)>,
     encryption: Option<&ColumnEncryption>,
     check_time: bool,
+    witness_audiences: &[String],
 ) -> Result<(), Error> {
     refuse_renewal_lease_parents(db, delegation).await?;
-    check_capability_rules(delegation, delegated_sql_caveats, named_keys)?;
+    check_capability_rules(
+        delegation,
+        delegated_sql_caveats,
+        named_keys,
+        witness_audiences,
+    )?;
 
     // get caps which rely on delegated caps
     let dependant_caps = dependant_capabilities(delegation);
@@ -1059,11 +1154,12 @@ async fn validate_grant<C: ConnectionTrait>(
                 let mut last_reason: Option<String> = None;
                 let mut authorized = false;
                 for (_, pc) in candidates {
-                    match caveats_contain_child(
+                    match caveats_contain_child_with_witnesses(
                         c.ability.as_ref().as_ref(),
                         &pc.caveats,
                         &c.caveats,
                         delegated_sql_caveats,
+                        witness_audiences,
                     ) {
                         Ok(()) => {
                             authorized = true;
@@ -1091,11 +1187,12 @@ async fn validate_grant<C: ConnectionTrait>(
                                 ability.ability.as_ref().as_ref(),
                                 &row.delegator,
                             )
-                            && caveats_contain_child(
+                            && caveats_contain_child_with_witnesses(
                                 c.ability.as_ref().as_ref(),
                                 &ability.caveats,
                                 &c.caveats,
                                 delegated_sql_caveats,
+                                witness_audiences,
                             )
                             .is_ok()
                     };
@@ -1161,6 +1258,7 @@ fn check_capability_rules(
     delegation: &util::DelegationInfo,
     delegated_sql_caveats: bool,
     named_keys: bool,
+    witness_audiences: &[String],
 ) -> Result<(), Error> {
     // Without named keys, a capability on a key or key prefix is refused for
     // every delegation, before the root-authority filter, so a delegation
@@ -1179,14 +1277,25 @@ fn check_capability_rules(
     for cap in &delegation.capabilities {
         check_sql_caveats_supported(cap, delegated_sql_caveats)?;
     }
-    // Key deletion is never delegated, including by the key's owner.
+    // Key deletion and signing key unblock are never delegated, including by the key's owner.
     if delegation.capabilities.iter().any(|cap| {
-        crate::policy_capability::ability_matches(
-            &cap.ability.to_string(),
-            "tinycloud.encryption/key.delete",
-        )
+        let ab = normalize_signing_ability(&cap.ability.to_string());
+        crate::policy_capability::ability_matches(&ab, "tinycloud.encryption/key.delete")
+            || crate::policy_capability::ability_matches(
+                &ab,
+                crate::signing_keys::key_id::SIGNING_KEY_DELETE_ACTION,
+            )
     }) {
         return Err(DelegationError::KeyDeleteNotDelegable.into());
+    }
+    if delegation.capabilities.iter().any(|cap| {
+        let ab = normalize_signing_ability(&cap.ability.to_string());
+        crate::policy_capability::ability_matches(
+            &ab,
+            crate::signing_keys::key_id::SIGNING_KEY_UNBLOCK_ACTION,
+        )
+    }) {
+        return Err(DelegationError::SigningKeyUnblockNotDelegable.into());
     }
     // Biometrics grants allow only exact `default/biometrics/voiceprint/v1`,
     // with `decrypt`/`key.create` for owner grants and `decrypt` only for
@@ -1200,8 +1309,171 @@ fn check_capability_rules(
     }) {
         return Err(DelegationError::BiometricsGrantNotAllowed.into());
     }
+    check_signing_capability_rules(delegation, witness_audiences)?;
     // After the capability rules, so a refusal specific to the capabilities wins.
     check_holder(delegation)
+}
+
+pub(crate) fn normalize_signing_ability(ability: &str) -> String {
+    let trimmed = ability.trim().to_ascii_lowercase();
+    let expanded = if let Some(rest) = trimmed.strip_prefix("kv/") {
+        format!("tinycloud.kv/{rest}")
+    } else if let Some(rest) = trimmed.strip_prefix("vfs/") {
+        format!("tinycloud.vfs/{rest}")
+    } else if let Some(rest) = trimmed.strip_prefix("encryption/") {
+        format!("tinycloud.encryption/{rest}")
+    } else if let Some(rest) = trimmed.strip_prefix("signing/") {
+        format!("tinycloud.signing/{rest}")
+    } else if let Some(rest) = trimmed.strip_prefix("space/") {
+        format!("tinycloud.space/{rest}")
+    } else if let Some(rest) = trimmed.strip_prefix("sql/") {
+        format!("tinycloud.sql/{rest}")
+    } else {
+        trimmed
+    };
+    crate::policy_capability::resolve_alias(&expanded).to_string()
+}
+
+fn check_signing_capability_rules(
+    delegation: &util::DelegationInfo,
+    witness_audiences: &[String],
+) -> Result<(), Error> {
+    let mut has_kb_jwt = false;
+    let mut has_disallowed_co_grant = false;
+    for cap in &delegation.capabilities {
+        let ability_raw = cap.ability.to_string();
+        let ability_str = normalize_signing_ability(&ability_raw);
+        if let Resource::Other(uri) = &cap.resource {
+            if crate::signing_keys::key_id::is_signing_urn(uri.as_str()) {
+                crate::signing_keys::key_id::parse(uri.as_str())
+                    .map_err(|err| DelegationError::InvalidSigningResource(err.to_string()))?;
+            }
+        }
+        if ability_str.starts_with("tinycloud.signing/") {
+            match &cap.resource {
+                Resource::Other(uri)
+                    if crate::signing_keys::key_id::parse(uri.as_str()).is_ok() => {}
+                _ => {
+                    return Err(DelegationError::InvalidSigningResource(
+                        "tinycloud.signing abilities require a valid urn:tinycloud:signing:<owner>:credentials/<path> resource"
+                            .to_string(),
+                    )
+                    .into());
+                }
+            }
+        }
+        if crate::policy_capability::ability_matches(
+            &ability_str,
+            crate::signing_keys::key_id::SIGNING_KB_JWT_ACTION,
+        ) {
+            has_kb_jwt = true;
+            crate::signing_keys::key_id::parse_signing_scope_caveat(
+                &cap.caveats,
+                witness_audiences,
+            )
+            .map_err(|err| DelegationError::InvalidSigningScope(err.to_string()))?;
+        } else if ability_str.contains('*')
+            || ability_str.starts_with("tinycloud.signing/")
+            || ability_str.starts_with("tinycloud.encryption/")
+            || is_raw_credential_kv_capability(&ability_str, &cap.resource)
+        {
+            has_disallowed_co_grant = true;
+        }
+    }
+    if has_kb_jwt && has_disallowed_co_grant {
+        return Err(DelegationError::SigningSessionIsolation(
+            "sign.kb-jwt sessions cannot combine key management, wildcards, decrypt, or raw credential kv abilities"
+                .to_string(),
+        )
+        .into());
+    }
+    Ok(())
+}
+
+fn percent_decode_kv_segment(seg: &str) -> Option<String> {
+    if !seg.contains('%') {
+        return Some(seg.to_string());
+    }
+    let bytes = seg.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let hi = (*bytes.get(i + 1)? as char).to_digit(16)?;
+            let lo = (*bytes.get(i + 2)? as char).to_digit(16)?;
+            out.push(((hi << 4) | lo) as u8);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+fn is_raw_credential_kv_capability(ability: &str, resource: &Resource) -> bool {
+    let matches_kv_read =
+        matches!(
+            ability,
+            "tinycloud.kv/get"
+                | "tinycloud.kv/list"
+                | "tinycloud.kv/sync"
+                | "tinycloud.kv/metadata"
+                | "tinycloud.kv/head"
+                | "tinycloud.kv/read"
+                | "tinycloud.kv/*"
+                | "tinycloud.vfs/get"
+                | "tinycloud.vfs/list"
+                | "tinycloud.vfs/read"
+                | "tinycloud.vfs/metadata"
+                | "tinycloud.vfs/*"
+                | "*/*"
+        ) || crate::policy_capability::ability_matches(ability, "tinycloud.kv/get")
+            || crate::policy_capability::ability_matches(ability, "tinycloud.kv/list")
+            || crate::policy_capability::ability_matches(ability, "tinycloud.kv/sync")
+            || crate::policy_capability::ability_matches(ability, "tinycloud.kv/metadata")
+            || crate::policy_capability::ability_matches(ability, "tinycloud.kv/head")
+            || crate::policy_capability::ability_matches(ability, "tinycloud.kv/read")
+            || crate::policy_capability::ability_matches(ability, "tinycloud.vfs/get")
+            || crate::policy_capability::ability_matches(ability, "tinycloud.vfs/list")
+            || crate::policy_capability::ability_matches(ability, "tinycloud.vfs/read")
+            || crate::policy_capability::ability_matches(ability, "tinycloud.vfs/metadata");
+    if !matches_kv_read {
+        return false;
+    }
+    let Resource::TinyCloud(id) = resource else {
+        return true;
+    };
+    let service = id.service().as_str();
+    if service != "kv" && service != "vfs" {
+        return false;
+    }
+    match id.canonical_kv_path() {
+        None => true,
+        Some(path) => {
+            let trimmed = path.as_str().trim_start_matches('/');
+            if trimmed.is_empty() || trimmed.contains("..") || trimmed.contains('\\') {
+                return true;
+            }
+            trimmed.split('/').any(|raw_seg| {
+                let Some(decoded) = percent_decode_kv_segment(raw_seg) else {
+                    return true;
+                };
+                decoded.split(['/', '\\']).any(|seg| {
+                    matches!(
+                        seg.to_ascii_lowercase().as_str(),
+                        ".." | "credentials"
+                            | "credential"
+                            | "vc"
+                            | "vcs"
+                            | "sd-jwt"
+                            | "sd_jwt"
+                            | "secrets"
+                    )
+                })
+            })
+        }
+    }
 }
 
 /// Whether a delegation or stored proof capability is permitted under the
@@ -1264,6 +1536,7 @@ fn dependant_capabilities(delegation: &util::DelegationInfo) -> Vec<&util::Capab
 /// ancestor is terminal (TC-3810). Every check runs again inside the
 /// transaction, which stays the authority. In error order this follows
 /// [`process_with`].
+#[allow(dead_code)]
 pub(crate) async fn precheck<C: ConnectionTrait>(
     db: &C,
     delegation: &Delegation,
@@ -1272,14 +1545,36 @@ pub(crate) async fn precheck<C: ConnectionTrait>(
     renewer_did: Option<&str>,
     encryption: Option<&ColumnEncryption>,
 ) -> Result<(), Error> {
-    verify_time(&delegation.0.delegation)?;
-    precheck_standing_with_encryption(
+    precheck_with_witnesses(
         db,
         delegation,
         delegated_sql_caveats,
         named_keys,
         renewer_did,
         encryption,
+        &[],
+    )
+    .await
+}
+
+pub(crate) async fn precheck_with_witnesses<C: ConnectionTrait>(
+    db: &C,
+    delegation: &Delegation,
+    delegated_sql_caveats: bool,
+    named_keys: bool,
+    renewer_did: Option<&str>,
+    encryption: Option<&ColumnEncryption>,
+    witness_audiences: &[String],
+) -> Result<(), Error> {
+    verify_time(&delegation.0.delegation)?;
+    precheck_standing_with_witnesses(
+        db,
+        delegation,
+        delegated_sql_caveats,
+        named_keys,
+        renewer_did,
+        encryption,
+        witness_audiences,
     )
     .await
 }
@@ -1306,6 +1601,7 @@ pub(crate) async fn precheck_standing<C: ConnectionTrait>(
     .await
 }
 
+#[allow(dead_code)]
 pub(crate) async fn precheck_standing_with_encryption<C: ConnectionTrait>(
     db: &C,
     delegation: &Delegation,
@@ -1314,13 +1610,39 @@ pub(crate) async fn precheck_standing_with_encryption<C: ConnectionTrait>(
     renewer_did: Option<&str>,
     encryption: Option<&ColumnEncryption>,
 ) -> Result<(), Error> {
+    precheck_standing_with_witnesses(
+        db,
+        delegation,
+        delegated_sql_caveats,
+        named_keys,
+        renewer_did,
+        encryption,
+        &[],
+    )
+    .await
+}
+
+pub(crate) async fn precheck_standing_with_witnesses<C: ConnectionTrait>(
+    db: &C,
+    delegation: &Delegation,
+    delegated_sql_caveats: bool,
+    named_keys: bool,
+    renewer_did: Option<&str>,
+    encryption: Option<&ColumnEncryption>,
+    witness_audiences: &[String],
+) -> Result<(), Error> {
     let delegation = &delegation.0;
     if renewer_did.is_some_and(|renewer_did| delegation.delegator == renewer_did) {
         return Err(DelegationError::UnauthorizedDelegator(delegation.delegator.clone()).into());
     }
     refuse_retired_delegator(db, delegation).await?;
     refuse_renewal_lease_parents(db, delegation).await?;
-    check_capability_rules(delegation, delegated_sql_caveats, named_keys)?;
+    check_capability_rules(
+        delegation,
+        delegated_sql_caveats,
+        named_keys,
+        witness_audiences,
+    )?;
     let dependant_caps = dependant_capabilities(delegation);
     if delegation.parents.is_empty() {
         if dependant_caps.is_empty() {
@@ -1710,6 +2032,16 @@ fn caveats_contain_child(
     child: &Caveats,
     delegated_sql_caveats: bool,
 ) -> Result<(), String> {
+    caveats_contain_child_with_witnesses(ability, parent, child, delegated_sql_caveats, &[])
+}
+
+fn caveats_contain_child_with_witnesses(
+    ability: &str,
+    parent: &Caveats,
+    child: &Caveats,
+    delegated_sql_caveats: bool,
+    witness_audiences: &[String],
+) -> Result<(), String> {
     if let Some(contained) = crate::policy_capability::selector_caveats_contain(&parent.0, &child.0)
     {
         return contained
@@ -1747,6 +2079,13 @@ fn caveats_contain_child(
             }
             _ => {}
         }
+    }
+    if normalize_signing_ability(ability) == crate::signing_keys::key_id::SIGNING_KB_JWT_ACTION {
+        return crate::signing_keys::key_id::caveats_contain_signing_scope(
+            parent,
+            child,
+            witness_audiences,
+        );
     }
     let parent_sql = extract_sql_caveat(parent);
     let child_sql = extract_sql_caveat(child);
@@ -1896,7 +2235,10 @@ fn is_root_authority(cap: &util::Capability, delegator: &str) -> bool {
     }
 
     match &cap.resource {
-        Resource::Other(uri) => key_id::owned_by(uri.as_str(), delegator),
+        Resource::Other(uri) => {
+            key_id::owned_by(uri.as_str(), delegator)
+                || crate::signing_keys::key_id::owned_by(uri.as_str(), delegator)
+        }
         Resource::TinyCloud(_) => false,
     }
 }
@@ -2391,7 +2733,7 @@ mod tests {
         ];
         for holder in &accepted {
             assert!(
-                super::check_capability_rules(&event(&issuer, holder).0, false, true).is_ok(),
+                super::check_capability_rules(&event(&issuer, holder).0, false, true, &[]).is_ok(),
                 "{holder}"
             );
         }
@@ -2404,7 +2746,7 @@ mod tests {
         ] {
             assert!(
                 matches!(
-                    super::check_capability_rules(&event(&issuer, holder).0, false, true),
+                    super::check_capability_rules(&event(&issuer, holder).0, false, true, &[]),
                     Err(super::Error::InvalidDelegation(
                         super::DelegationError::UnverifiableHolder
                     ))
@@ -4407,5 +4749,416 @@ mod tests {
                 DelegationError::UnauthorizedCapability(_, _)
             ))
         ));
+    }
+
+    fn signing_info(
+        delegator: &str,
+        delegate: &str,
+        caps: Vec<(&str, &str, crate::types::Caveats)>,
+        parents: &[Hash],
+    ) -> util::DelegationInfo {
+        use crate::test_support::did_resolution::signed_ucan;
+        use tinycloud_auth::ssi::jwk::{Algorithm, JWK};
+        let ucan = signed_ucan(
+            delegate,
+            &JWK::generate_ed25519().unwrap(),
+            Algorithm::EdDSA,
+        );
+        util::DelegationInfo {
+            capabilities: caps
+                .into_iter()
+                .map(|(res, ab, caveats)| util::Capability {
+                    resource: res.parse().unwrap(),
+                    ability: ab.to_string().try_into().unwrap(),
+                    caveats,
+                })
+                .collect(),
+            delegator: delegator.to_string(),
+            delegate: delegate.to_string(),
+            parents: parents.iter().map(|p| p.to_cid(0x55)).collect(),
+            delegation: tinycloud_auth::authorization::TinyCloudDelegation::Ucan(Box::new(ucan)),
+            expiry: None,
+            not_before: None,
+            issued_at: None,
+            delegation_mode: util::DelegationMode::Attenuable,
+        }
+    }
+
+    fn valid_signing_scope(aud: &str, ttl: u64, inv: u64) -> crate::types::Caveats {
+        use crate::signing_keys::key_id::{
+            scope_to_caveats, SigningScopeCaveat, EMAIL_CREDENTIAL_VCT, EMAIL_KEY_HELD_PROFILE,
+        };
+        scope_to_caveats(&SigningScopeCaveat {
+            allowed_disclosures: ["/emailDomain".to_string()].into_iter().collect(),
+            allowed_audiences: [aud.to_string()].into_iter().collect(),
+            credential_profile: EMAIL_KEY_HELD_PROFILE.to_string(),
+            credential_type: EMAIL_CREDENTIAL_VCT.to_string(),
+            max_ttl_seconds: ttl,
+            max_invocations: inv,
+        })
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn signing_key_delete_is_never_delegable() {
+        let db = database().await;
+        let res = format!("urn:tinycloud:signing:{KEY_OWNER}:credentials/email");
+        let info = signing_info(
+            KEY_OWNER,
+            OTHER_DID,
+            vec![(
+                &res,
+                "tinycloud.signing/key.delete",
+                crate::types::Caveats::default(),
+            )],
+            &[],
+        );
+        assert!(matches!(
+            validate(&db, &info).await,
+            Err(Error::InvalidDelegation(
+                DelegationError::KeyDeleteNotDelegable
+            ))
+        ));
+    }
+
+    #[tokio::test]
+    async fn signing_malformed_urn_and_missing_scope_are_refused() {
+        let db = database().await;
+        let malformed = format!("urn:tinycloud:signing:{KEY_OWNER}:credentials/../bad");
+        let info = signing_info(
+            KEY_OWNER,
+            OTHER_DID,
+            vec![(
+                &malformed,
+                "tinycloud.signing/key.create",
+                crate::types::Caveats::default(),
+            )],
+            &[],
+        );
+        assert!(matches!(
+            validate(&db, &info).await,
+            Err(Error::InvalidDelegation(
+                DelegationError::InvalidSigningResource(_)
+            ))
+        ));
+
+        let valid_res = format!("urn:tinycloud:signing:{KEY_OWNER}:credentials/email");
+        let no_scope = signing_info(
+            KEY_OWNER,
+            OTHER_DID,
+            vec![(
+                &valid_res,
+                "tinycloud.signing/sign.kb-jwt",
+                crate::types::Caveats::default(),
+            )],
+            &[],
+        );
+        assert!(matches!(
+            validate(&db, &no_scope).await,
+            Err(Error::InvalidDelegation(
+                DelegationError::InvalidSigningScope(_)
+            ))
+        ));
+
+        let witness_scope = valid_signing_scope("https://witness.credentials.org", 60, 5);
+        let with_witness = signing_info(
+            KEY_OWNER,
+            OTHER_DID,
+            vec![(&valid_res, "tinycloud.signing/sign.kb-jwt", witness_scope)],
+            &[],
+        );
+        assert!(matches!(
+            validate(&db, &with_witness).await,
+            Err(Error::InvalidDelegation(
+                DelegationError::InvalidSigningScope(_)
+            ))
+        ));
+
+        // Configured witness audience is refused when threaded into validation.
+        let custom_witness_scope = valid_signing_scope("https://witness.example.net", 60, 5);
+        let with_custom_witness = signing_info(
+            KEY_OWNER,
+            OTHER_DID,
+            vec![(
+                &valid_res,
+                "tinycloud.signing/sign.kb-jwt",
+                custom_witness_scope,
+            )],
+            &[],
+        );
+        assert!(matches!(
+            validate_with_witnesses(
+                &db,
+                &with_custom_witness,
+                false,
+                true,
+                None,
+                None,
+                &["https://witness.example.net".to_string()],
+            )
+            .await,
+            Err(Error::InvalidDelegation(
+                DelegationError::InvalidSigningScope(_)
+            ))
+        ));
+    }
+
+    #[tokio::test]
+    async fn signing_scope_containment_allows_narrowing_and_refuses_widening() {
+        let parent_res = format!("urn:tinycloud:signing:{KEY_OWNER}:credentials/apps/");
+        let child_res = format!("urn:tinycloud:signing:{KEY_OWNER}:credentials/apps/email");
+        let parent = valid_signing_scope("https://app.example", 120, 10);
+        let narrower = valid_signing_scope("https://app.example", 60, 5);
+        let wider = valid_signing_scope("https://other.example", 60, 5);
+        let bigger_ttl = valid_signing_scope("https://app.example", 240, 5);
+
+        let p_res: Resource = parent_res.parse().unwrap();
+        let c_res: Resource = child_res.parse().unwrap();
+        assert!(p_res.owned_by(KEY_OWNER));
+        assert!(c_res.extends(&p_res));
+        assert!(
+            caveats_contain_child("tinycloud.signing/sign.kb-jwt", &parent, &narrower, false)
+                .is_ok()
+        );
+        assert!(
+            caveats_contain_child("tinycloud.signing/sign.kb-jwt", &parent, &wider, false).is_err()
+        );
+        assert!(caveats_contain_child(
+            "tinycloud.signing/sign.kb-jwt",
+            &parent,
+            &bigger_ttl,
+            false
+        )
+        .is_err());
+    }
+
+    #[tokio::test]
+    async fn signing_kb_jwt_session_isolation_blocks_key_mgmt_decrypt_and_raw_credential_kv() {
+        let db = database().await;
+        let signing_res = format!("urn:tinycloud:signing:{KEY_OWNER}:credentials/email");
+        let scope = valid_signing_scope("https://app.example", 60, 5);
+        let owner_space = "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK";
+
+        // Same owner identity must own both resources when testing owner co-grants.
+        let signing_res_key_owner =
+            format!("urn:tinycloud:signing:{owner_space}:credentials/apps/demo/email");
+        let bad_key_mgmt = signing_info(
+            owner_space,
+            OTHER_DID,
+            vec![
+                (
+                    &signing_res_key_owner,
+                    "tinycloud.signing/sign.kb-jwt",
+                    scope.clone(),
+                ),
+                (
+                    &signing_res_key_owner,
+                    "tinycloud.signing/key.create",
+                    crate::types::Caveats::default(),
+                ),
+            ],
+            &[],
+        );
+        assert!(matches!(
+            validate(&db, &bad_key_mgmt).await,
+            Err(Error::InvalidDelegation(
+                DelegationError::SigningSessionIsolation(_)
+            ))
+        ));
+
+        let enc_res = format!("urn:tinycloud:encryption:{owner_space}:default/apps/demo/k");
+        let bad_decrypt = signing_info(
+            owner_space,
+            OTHER_DID,
+            vec![
+                (
+                    &signing_res_key_owner,
+                    "tinycloud.signing/sign.kb-jwt",
+                    scope.clone(),
+                ),
+                (
+                    &enc_res,
+                    "tinycloud.encryption/decrypt",
+                    crate::types::Caveats::default(),
+                ),
+            ],
+            &[],
+        );
+        assert!(matches!(
+            validate(&db, &bad_decrypt).await,
+            Err(Error::InvalidDelegation(
+                DelegationError::SigningSessionIsolation(_)
+            ))
+        ));
+
+        let raw_cred_kv = format!(
+            "tinycloud:{}:default/kv/credentials/email",
+            owner_space.trim_start_matches("did:")
+        );
+        let bad_cred_kv = signing_info(
+            owner_space,
+            OTHER_DID,
+            vec![
+                (
+                    &signing_res_key_owner,
+                    "tinycloud.signing/sign.kb-jwt",
+                    scope.clone(),
+                ),
+                (
+                    &raw_cred_kv,
+                    "tinycloud.kv/get",
+                    crate::types::Caveats::default(),
+                ),
+            ],
+            &[],
+        );
+        assert!(matches!(
+            validate(&db, &bad_cred_kv).await,
+            Err(Error::InvalidDelegation(
+                DelegationError::SigningSessionIsolation(_)
+            ))
+        ));
+
+        let bad_short_alias_kv = signing_info(
+            owner_space,
+            OTHER_DID,
+            vec![
+                (
+                    &signing_res_key_owner,
+                    "tinycloud.signing/sign.kb-jwt",
+                    scope.clone(),
+                ),
+                (&raw_cred_kv, "kv/get", crate::types::Caveats::default()),
+            ],
+            &[],
+        );
+        assert!(matches!(
+            validate(&db, &bad_short_alias_kv).await,
+            Err(Error::InvalidDelegation(
+                DelegationError::SigningSessionIsolation(_)
+            ))
+        ));
+
+        let root_kv = format!(
+            "tinycloud:{}:default/kv",
+            owner_space.trim_start_matches("did:")
+        );
+        let bad_root_kv = signing_info(
+            owner_space,
+            OTHER_DID,
+            vec![
+                (
+                    &signing_res_key_owner,
+                    "tinycloud.signing/sign.kb-jwt",
+                    scope.clone(),
+                ),
+                (
+                    &root_kv,
+                    "tinycloud.kv/get",
+                    crate::types::Caveats::default(),
+                ),
+            ],
+            &[],
+        );
+        assert!(matches!(
+            validate(&db, &bad_root_kv).await,
+            Err(Error::InvalidDelegation(
+                DelegationError::SigningSessionIsolation(_)
+            ))
+        ));
+
+        // App-scoped KV path is allowed alongside sign.kb-jwt.
+        let app_kv = format!(
+            "tinycloud:{}:default/kv/apps/demo/state",
+            owner_space.trim_start_matches("did:")
+        );
+        let ok_app_session = signing_info(
+            owner_space,
+            OTHER_DID,
+            vec![
+                (
+                    &signing_res_key_owner,
+                    "tinycloud.signing/sign.kb-jwt",
+                    scope.clone(),
+                ),
+                (
+                    &app_kv,
+                    "tinycloud.kv/get",
+                    crate::types::Caveats::default(),
+                ),
+            ],
+            &[],
+        );
+        validate(&db, &ok_app_session).await.unwrap();
+
+        // signing/key.unblock is refused in all delegations (Bobbie Should-Fix).
+        let bad_unblock = signing_info(
+            owner_space,
+            OTHER_DID,
+            vec![(
+                &signing_res_key_owner,
+                "tinycloud.signing/key.unblock",
+                crate::types::Caveats::default(),
+            )],
+            &[],
+        );
+        assert!(matches!(
+            validate(&db, &bad_unblock).await,
+            Err(Error::InvalidDelegation(
+                DelegationError::SigningKeyUnblockNotDelegable
+            ))
+        ));
+        let bad_unblock_alias = signing_info(
+            owner_space,
+            OTHER_DID,
+            vec![(
+                &signing_res_key_owner,
+                "signing/key.unblock",
+                crate::types::Caveats::default(),
+            )],
+            &[],
+        );
+        assert!(matches!(
+            validate(&db, &bad_unblock_alias).await,
+            Err(Error::InvalidDelegation(
+                DelegationError::SigningKeyUnblockNotDelegable
+            ))
+        ));
+
+        // Nested credentials path and kv/metadata are isolated away from sign.kb-jwt.
+        let nested_cred_kv = format!(
+            "tinycloud:{}:default/kv/apps/credentials/email",
+            owner_space.trim_start_matches("did:")
+        );
+        for (res_str, ab_str) in [
+            (nested_cred_kv.as_str(), "tinycloud.kv/metadata"),
+            (nested_cred_kv.as_str(), "kv/get"),
+            (raw_cred_kv.as_str(), "tinycloud.kv/metadata"),
+        ] {
+            let bad_nested = signing_info(
+                owner_space,
+                OTHER_DID,
+                vec![
+                    (
+                        &signing_res_key_owner,
+                        "tinycloud.signing/sign.kb-jwt",
+                        scope.clone(),
+                    ),
+                    (res_str, ab_str, crate::types::Caveats::default()),
+                ],
+                &[],
+            );
+            assert!(
+                matches!(
+                    validate(&db, &bad_nested).await,
+                    Err(Error::InvalidDelegation(
+                        DelegationError::SigningSessionIsolation(_)
+                    ))
+                ),
+                "expected session isolation refusal for ({res_str}, {ab_str})"
+            );
+        }
+
+        drop(signing_res);
     }
 }

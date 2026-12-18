@@ -601,6 +601,23 @@ pub fn did_key_public_key(did: &str) -> Result<[u8; 32], EvidenceError> {
     }
 }
 
+/// Encodes a validated non-weak 32-byte Ed25519 public key as a canonical
+/// `did:key:z6Mk...` identifier (`0xed 0x01` multicodec + base58btc multibase).
+pub fn ed25519_did_key_from_public_key(public_key: &[u8; 32]) -> Result<String, EvidenceError> {
+    match ed25519_dalek::VerifyingKey::from_bytes(public_key) {
+        Ok(verifying) if !verifying.is_weak() => {}
+        _ => return Err(EvidenceError::Invalid),
+    }
+    let mut prefixed = [0u8; 34];
+    prefixed[..2].copy_from_slice(&[0xed, 0x01]);
+    prefixed[2..].copy_from_slice(public_key);
+    let encoded = crate::ipld_core::cid::multibase::encode(
+        crate::ipld_core::cid::multibase::Base::Base58Btc,
+        prefixed,
+    );
+    Ok(format!("did:key:{encoded}"))
+}
+
 fn canonical_kid(did: &str) -> Result<String, EvidenceError> {
     let fragment = did.strip_prefix("did:key:").ok_or(EvidenceError::Invalid)?;
     Ok(format!("{did}#{fragment}"))
@@ -897,6 +914,19 @@ mod tests {
         for value in [".mailinator.com", "mailinator..com", "mailinator.com/"] {
             assert!(normalize_policy_domain(value).is_err(), "{value}");
         }
+    }
+
+    #[test]
+    fn ed25519_did_key_round_trips_and_rejects_weak_points() {
+        let did = "did:key:z6MktwupdmLXVVqTzCw4i46r4uGyosGXRnR3XjN4Zq7oMMsw";
+        let pk = did_key_public_key(did).unwrap();
+        assert_eq!(ed25519_did_key_from_public_key(&pk).unwrap(), did);
+        let mut identity_point = [0u8; 32];
+        identity_point[0] = 1;
+        assert_eq!(
+            ed25519_did_key_from_public_key(&identity_point),
+            Err(EvidenceError::Invalid)
+        );
     }
 
     #[test]

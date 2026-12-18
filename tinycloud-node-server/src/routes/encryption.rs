@@ -751,7 +751,13 @@ pub async fn unblock_encryption_key(
 
 /// The raw `Authorization` header. The delete route verifies the owner's
 /// credential itself, so it takes the header as sent.
-pub struct RawAuthorization(String);
+pub struct RawAuthorization(pub(crate) String);
+
+impl RawAuthorization {
+    pub(crate) fn as_str(&self) -> &str {
+        &self.0
+    }
+}
 
 #[rocket::async_trait]
 impl<'r> FromRequest<'r> for RawAuthorization {
@@ -836,7 +842,7 @@ pub async fn delete_encryption_key(
     }))
 }
 
-async fn verify_auth(
+pub(crate) async fn verify_auth(
     span: &'static str,
     invocation: Invocation,
     tinycloud: &State<TinyCloud>,
@@ -868,7 +874,14 @@ async fn verify_auth(
             if let Some(code) = err.revocation_code() {
                 return InvokeError::Revoked(code, err.to_string());
             }
+            if matches!(err, TxStoreError::Tx(TxError::SpaceDeleted)) {
+                return InvokeError::Deleted("space_deleted");
+            }
             match &err {
+                TxStoreError::Tx(TxError::SpaceNotFound) => (
+                    Status::NotFound,
+                    "space_not_found: space does not exist on this node".to_string(),
+                ),
                 TxStoreError::Tx(TxError::ReadAudit(error)) => super::read_audit_failure(
                     tinycloud_core::failure_diagnostic::Service::Other,
                     error,

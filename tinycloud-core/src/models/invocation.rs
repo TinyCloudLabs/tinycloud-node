@@ -178,6 +178,7 @@ pub(crate) struct KvOpStamp {
     pub(crate) origin_host: String,
 }
 
+#[allow(dead_code)]
 pub(crate) async fn process<C: ConnectionTrait>(
     db: &C,
     invocation: Invocation,
@@ -186,7 +187,7 @@ pub(crate) async fn process<C: ConnectionTrait>(
     auth_graph: Option<&crate::auth_graph::AuthGraphSnapshot>,
     delegated_sql_caveats: bool,
 ) -> Result<Hash, Error> {
-    process_stamped(
+    process_stamped_with_witnesses(
         db,
         invocation,
         ops,
@@ -194,11 +195,13 @@ pub(crate) async fn process<C: ConnectionTrait>(
         encryption,
         auth_graph,
         delegated_sql_caveats,
+        &[],
     )
     .await
     .map(|(hash, _)| hash)
 }
 
+#[allow(dead_code)]
 pub(crate) async fn process_stamped<C: ConnectionTrait>(
     db: &C,
     invocation: Invocation,
@@ -208,6 +211,30 @@ pub(crate) async fn process_stamped<C: ConnectionTrait>(
     auth_graph: Option<&crate::auth_graph::AuthGraphSnapshot>,
     delegated_sql_caveats: bool,
 ) -> Result<(Hash, bool), Error> {
+    process_stamped_with_witnesses(
+        db,
+        invocation,
+        ops,
+        stamps,
+        encryption,
+        auth_graph,
+        delegated_sql_caveats,
+        &[],
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn process_stamped_with_witnesses<C: ConnectionTrait>(
+    db: &C,
+    invocation: Invocation,
+    ops: Vec<VersionedOperation>,
+    stamps: &[Option<KvOpStamp>],
+    encryption: Option<&ColumnEncryption>,
+    auth_graph: Option<&crate::auth_graph::AuthGraphSnapshot>,
+    delegated_sql_caveats: bool,
+    witness_audiences: &[String],
+) -> Result<(Hash, bool), Error> {
     let (i, serialized) = (invocation.0, invocation.1);
     verify_invocation(&i.invocation).await?;
     for space in i.spaces() {
@@ -215,7 +242,15 @@ pub(crate) async fn process_stamped<C: ConnectionTrait>(
     }
 
     let now = OffsetDateTime::now_utc();
-    validate(db, &i, Some(now), auth_graph, delegated_sql_caveats).await?;
+    validate_with_witnesses(
+        db,
+        &i,
+        Some(now),
+        auth_graph,
+        delegated_sql_caveats,
+        witness_audiences,
+    )
+    .await?;
 
     // Public mode currently dispatches through process_admitted; keep this
     // save boxed if a future entry point dispatches directly to process.
@@ -280,6 +315,7 @@ pub(crate) async fn process_internal_stamped<C: ConnectionTrait>(
 /// from an `AdmittedInvocation` (consumed, or copied from a reference by the
 /// read-only authorization step) — this function does not, and
 /// must not, accept a bare invocation from any other caller.
+#[allow(dead_code)]
 pub(crate) async fn process_admitted<C: ConnectionTrait>(
     db: &C,
     invocation: Invocation,
@@ -288,7 +324,7 @@ pub(crate) async fn process_admitted<C: ConnectionTrait>(
     auth_graph: Option<&crate::auth_graph::AuthGraphSnapshot>,
     delegated_sql_caveats: bool,
 ) -> Result<Hash, Error> {
-    process_admitted_stamped(
+    process_admitted_stamped_with_witnesses(
         db,
         invocation,
         ops,
@@ -296,11 +332,13 @@ pub(crate) async fn process_admitted<C: ConnectionTrait>(
         encryption,
         auth_graph,
         delegated_sql_caveats,
+        &[],
     )
     .await
     .map(|(hash, _)| hash)
 }
 
+#[allow(dead_code)]
 pub(crate) async fn process_admitted_stamped<C: ConnectionTrait>(
     db: &C,
     invocation: Invocation,
@@ -309,6 +347,30 @@ pub(crate) async fn process_admitted_stamped<C: ConnectionTrait>(
     encryption: Option<&ColumnEncryption>,
     auth_graph: Option<&crate::auth_graph::AuthGraphSnapshot>,
     delegated_sql_caveats: bool,
+) -> Result<(Hash, bool), Error> {
+    process_admitted_stamped_with_witnesses(
+        db,
+        invocation,
+        ops,
+        stamps,
+        encryption,
+        auth_graph,
+        delegated_sql_caveats,
+        &[],
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn process_admitted_stamped_with_witnesses<C: ConnectionTrait>(
+    db: &C,
+    invocation: Invocation,
+    ops: Vec<VersionedOperation>,
+    stamps: &[Option<KvOpStamp>],
+    encryption: Option<&ColumnEncryption>,
+    auth_graph: Option<&crate::auth_graph::AuthGraphSnapshot>,
+    delegated_sql_caveats: bool,
+    witness_audiences: &[String],
 ) -> Result<(Hash, bool), Error> {
     let (i, serialized) = (invocation.0, invocation.1);
     i.invocation
@@ -320,7 +382,15 @@ pub(crate) async fn process_admitted_stamped<C: ConnectionTrait>(
     }
 
     let now = OffsetDateTime::now_utc();
-    validate(db, &i, Some(now), auth_graph, delegated_sql_caveats).await?;
+    validate_with_witnesses(
+        db,
+        &i,
+        Some(now),
+        auth_graph,
+        delegated_sql_caveats,
+        witness_audiences,
+    )
+    .await?;
 
     Box::pin(save_with_stamps(
         db,
@@ -339,12 +409,25 @@ pub(crate) async fn process_admitted_stamped<C: ConnectionTrait>(
 /// skips the signature check (already done at admission) and re-checks
 /// signed time validity instead, to close the same TOCTOU window
 /// `process_admitted` closes on the write path.
+#[allow(dead_code)]
 pub(crate) async fn authorize_admitted<C: ConnectionTrait>(
     db: &C,
     invocation: &util::InvocationInfo,
     now: OffsetDateTime,
     auth_graph: Option<&crate::auth_graph::AuthGraphSnapshot>,
     delegated_sql_caveats: bool,
+) -> Result<(), Error> {
+    authorize_admitted_with_witnesses(db, invocation, now, auth_graph, delegated_sql_caveats, &[])
+        .await
+}
+
+pub(crate) async fn authorize_admitted_with_witnesses<C: ConnectionTrait>(
+    db: &C,
+    invocation: &util::InvocationInfo,
+    now: OffsetDateTime,
+    auth_graph: Option<&crate::auth_graph::AuthGraphSnapshot>,
+    delegated_sql_caveats: bool,
+    witness_audiences: &[String],
 ) -> Result<(), Error> {
     invocation
         .invocation
@@ -354,7 +437,15 @@ pub(crate) async fn authorize_admitted<C: ConnectionTrait>(
     for space in invocation.spaces() {
         crate::request_telemetry::observe_space(space);
     }
-    validate(db, invocation, Some(now), auth_graph, delegated_sql_caveats).await
+    validate_with_witnesses(
+        db,
+        invocation,
+        Some(now),
+        auth_graph,
+        delegated_sql_caveats,
+        witness_audiences,
+    )
+    .await
 }
 
 pub async fn verify_invocation(invocation: &TinyCloudInvocation) -> Result<(), Error> {
@@ -427,13 +518,23 @@ pub(crate) async fn verify_and_authorize_with_graph<C: ConnectionTrait>(
     validate(db, invocation, Some(now), auth_graph, delegated_sql_caveats).await
 }
 
-// verify parenthood and authorization
 async fn validate<C: ConnectionTrait>(
     db: &C,
     invocation: &util::InvocationInfo,
     time: Option<OffsetDateTime>,
     auth_graph: Option<&crate::auth_graph::AuthGraphSnapshot>,
     delegated_sql_caveats: bool,
+) -> Result<(), Error> {
+    validate_with_witnesses(db, invocation, time, auth_graph, delegated_sql_caveats, &[]).await
+}
+
+async fn validate_with_witnesses<C: ConnectionTrait>(
+    db: &C,
+    invocation: &util::InvocationInfo,
+    time: Option<OffsetDateTime>,
+    auth_graph: Option<&crate::auth_graph::AuthGraphSnapshot>,
+    delegated_sql_caveats: bool,
+    witness_audiences: &[String],
 ) -> Result<(), Error> {
     validate_capabilities(
         db,
@@ -443,6 +544,7 @@ async fn validate<C: ConnectionTrait>(
         time,
         auth_graph,
         delegated_sql_caveats,
+        witness_audiences,
     )
     .await
 }
@@ -460,7 +562,17 @@ pub async fn authorize_holder<C: ConnectionTrait>(
     parents: &[tinycloud_auth::ipld_core::cid::Cid],
     now: OffsetDateTime,
 ) -> Result<(), Error> {
-    validate_capabilities(db, capabilities, holder, parents, Some(now), None, false).await
+    validate_capabilities(
+        db,
+        capabilities,
+        holder,
+        parents,
+        Some(now),
+        None,
+        false,
+        &[],
+    )
+    .await
 }
 
 /// [`authorize_holder`] with the delegated-SQL-caveat setting stated.
@@ -481,6 +593,7 @@ pub(crate) async fn authorize_holder_with_setting<C: ConnectionTrait>(
         Some(now),
         None,
         delegated_sql_caveats,
+        &[],
     )
     .await
 }
@@ -504,6 +617,7 @@ pub(crate) async fn authorize_holder_with_graph<C: ConnectionTrait>(
         Some(now),
         Some(graph),
         false,
+        &[],
     )
     .await
 }
@@ -631,6 +745,7 @@ pub(crate) async fn preflight_terminal_ancestors<C: ConnectionTrait>(
     check_closure_modes(db, &root_ids, &closure, encryption).await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn validate_capabilities<C: ConnectionTrait>(
     db: &C,
     capabilities: &[util::Capability],
@@ -639,12 +754,16 @@ async fn validate_capabilities<C: ConnectionTrait>(
     time: Option<OffsetDateTime>,
     auth_graph: Option<&crate::auth_graph::AuthGraphSnapshot>,
     delegated_sql_caveats: bool,
+    witness_audiences: &[String],
 ) -> Result<(), Error> {
     // A key prefix names a namespace; it cannot be invoked as a target.
     if capabilities.iter().any(|cap| {
         matches!(&cap.resource, Resource::Other(uri) if matches!(
             key_id::parse(uri.as_str()),
             Ok(key_id::EncryptionResource::KeyPrefix(_))
+        ) || matches!(
+            crate::signing_keys::key_id::parse(uri.as_str()),
+            Ok(crate::signing_keys::key_id::SigningResource::Prefix(_))
         ))
     }) {
         return Err(InvocationError::EncryptionPrefixNotInvocable.into());
@@ -904,6 +1023,7 @@ async fn validate_capabilities<C: ConnectionTrait>(
                         &pc.caveats,
                         &c.caveats,
                         delegated_sql_caveats,
+                        witness_audiences,
                     ) {
                         Ok(()) => {
                             authorized = true;
@@ -945,6 +1065,7 @@ async fn validate_capabilities<C: ConnectionTrait>(
                             &ability.caveats,
                             &c.caveats,
                             delegated_sql_caveats,
+                            witness_audiences,
                         )
                         .is_ok()
                         && crate::models::delegation::unsupported_stored_sql_caveat(
@@ -1038,7 +1159,23 @@ fn ability_caveats_contain_child(
     parent: &Caveats,
     child: &Caveats,
     delegated_sql_caveats: bool,
+    witness_audiences: &[String],
 ) -> Result<(), String> {
+    if crate::models::delegation::normalize_signing_ability(ability)
+        == crate::signing_keys::key_id::SIGNING_KB_JWT_ACTION
+    {
+        let _parent_scope =
+            crate::signing_keys::key_id::parse_signing_scope_caveat(parent, witness_audiences)
+                .map_err(str::to_string)?;
+        if crate::signing_keys::key_id::caveats_are_empty(child) {
+            return Ok(());
+        }
+        return crate::signing_keys::key_id::caveats_contain_signing_scope(
+            parent,
+            child,
+            witness_audiences,
+        );
+    }
     if delegated_sql_caveats && ability.starts_with("tinycloud.sql/") {
         use crate::sql::delegated_caveats::{classify, AbilityCaveats, Reading};
         match (
@@ -1088,7 +1225,10 @@ fn is_root_authority(cap: &util::Capability, invoker: &str) -> bool {
     }
 
     match &cap.resource {
-        Resource::Other(uri) => key_id::owned_by(uri.as_str(), invoker),
+        Resource::Other(uri) => {
+            key_id::owned_by(uri.as_str(), invoker)
+                || crate::signing_keys::key_id::owned_by(uri.as_str(), invoker)
+        }
         Resource::TinyCloud(_) => false,
     }
 }

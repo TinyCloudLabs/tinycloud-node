@@ -25,6 +25,7 @@ pub const FORMAT_V2: i16 = 2;
 pub enum EncryptionPurpose {
     Columns,
     Webhooks,
+    SigningKeys,
 }
 
 /// Stable database identity; PK components are raw database bytes in PK order.
@@ -114,6 +115,7 @@ impl ColumnEncryption {
         let info: &[u8] = match purpose {
             EncryptionPurpose::Columns => b"tinycloud/columns",
             EncryptionPurpose::Webhooks => b"tinycloud/hooks/webhook-secrets",
+            EncryptionPurpose::SigningKeys => b"tinycloud/signing-keys",
         };
         let mut derived = Zeroizing::new([0u8; 32]);
         Hkdf::<Sha256>::new(Some(b"tinycloud/column-encryption/v2"), root.as_ref())
@@ -131,6 +133,26 @@ impl ColumnEncryption {
                 ),
             }),
             strict: false,
+        }
+    }
+
+    /// Derive the strict v2 keyring for node signing-key seeds (no legacy fallback).
+    pub fn for_signing_keys(root: [u8; 32]) -> Self {
+        let root = Zeroizing::new(root);
+        let mut derived = Zeroizing::new([0u8; 32]);
+        Hkdf::<Sha256>::new(Some(b"tinycloud/column-encryption/v2"), root.as_ref())
+            .expand(b"tinycloud/signing-keys", derived.as_mut())
+            .expect("32-byte HKDF output");
+        Self {
+            write_kid: 1,
+            keys: Arc::new(ReadKeys {
+                v2: BTreeMap::from([(
+                    1,
+                    Aes256Gcm::new_from_slice(derived.as_ref()).expect("valid 32-byte key"),
+                )]),
+                legacy_v1: None,
+            }),
+            strict: true,
         }
     }
 
@@ -584,5 +606,43 @@ mod tests {
         let ring = ColumnEncryption::with_keys(1, [(1, std::array::from_fn(|i| i as u8))]).unwrap();
         assert!(ring.decrypt(&unhex(V1), binding()).is_err());
         assert_eq!(ring.decrypt(&unhex(V2_KID1), binding()).unwrap(), [0; 16]);
+    }
+
+    #[test]
+    fn signing_keys_keyring_is_domain_separated_and_row_bound() {
+        let root = [0x42u8; 32];
+        let legacy = [0x11u8; 32];
+        let signing = ColumnEncryption::for_signing_keys(root);
+        let columns = ColumnEncryption::for_purpose(root, legacy, EncryptionPurpose::Columns);
+        let webhooks = ColumnEncryption::for_purpose(root, legacy, EncryptionPurpose::Webhooks);
+
+        let owner = b"did:pkh:eip155:1:0x1111111111111111111111111111111111111111";
+        let path = b"credentials/email";
+        let version = 1u64.to_be_bytes();
+        let purpose = b"sd-jwt-kb/v1";
+        let pk = [
+            owner.as_slice(),
+            path.as_slice(),
+            version.as_slice(),
+            purpose.as_slice(),
+        ];
+        let row = RowBinding::new("signing_key", "sealed_seed", &pk);
+        let seed = [0xABu8; 32];
+
+        let sealed = signing.encrypt(&seed, row);
+        assert_eq!(
+            signing.decrypt_recorded(&sealed, row, FORMAT_V2).unwrap(),
+            seed
+        );
+        assert!(columns.decrypt_recorded(&sealed, row, FORMAT_V2).is_err());
+        assert!(webhooks.decrypt_recorded(&sealed, row, FORMAT_V2).is_err());
+        assert!(signing.decrypt_recorded(&seed, row, FORMAT_LEGACY).is_err());
+
+        let wrong_version = 2u64.to_be_bytes();
+        let wrong_pk = [owner.as_slice(), path.as_slice(), &wrong_version, purpose];
+        let wrong_row = RowBinding::new("signing_key", "sealed_seed", &wrong_pk);
+        assert!(signing
+            .decrypt_recorded(&sealed, wrong_row, FORMAT_V2)
+            .is_err());
     }
 }
