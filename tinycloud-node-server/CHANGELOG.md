@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.26.44](https://github.com/TinyCloudLabs/tinycloud-node/compare/v1.26.43...v1.26.44) - 2026-12-18
+
+### Added
+
+- *(replication)* Multi-host KV replication: hybrid-logical-clock stamps, a signed per-host log, and peer sync between nodes that host the same space, with bounded retries for delegations and revocations that arrive before their parents ([#859](https://github.com/TinyCloudLabs/tinycloud-node/pull/859))
+- *(compute)* WebAssembly runtime, tier ceilings and pinned-primary quotas ([#879](https://github.com/TinyCloudLabs/tinycloud-node/pull/879))
+- *(encryption)* Durable deletion-ledger backup and CLI verification ([#882](https://github.com/TinyCloudLabs/tinycloud-node/pull/882))
+- *(db)* Lock-safe audit/primary-key migrations, bounded shrink pruners, and runbook (Part 2B) ([#869](https://github.com/TinyCloudLabs/tinycloud-node/pull/869))
+
+### Changed
+
+- *(ingress)* Ingress base upgraded to nginx 1.30 / OpenSSL 3.5 with X25519MLKEM768 ([#891](https://github.com/TinyCloudLabs/tinycloud-node/pull/891))
+- *(build)* Move tinycloud-node to dstack 0.6.6 and retire host SSH ([#883](https://github.com/TinyCloudLabs/tinycloud-node/pull/883))
+
+### Other
+
+- *(ci,deps)* Merge-queue triggers (`#888`) and fips204 dev-dependency 0.5.1 (`#885`)
+
 ## [1.26.43](https://github.com/TinyCloudLabs/tinycloud-node/compare/v1.26.42...v1.26.43) - 2026-12-17
 
 ### Added
