@@ -13,8 +13,10 @@ use tinycloud::TinyCloud;
 use tinycloud_auth::ipld_core::cid::Cid;
 use tinycloud_compute::worker::NetworkIsolation;
 use tinycloud_compute::{FunctionCid, NodeDid, NodeProfile};
-use tinycloud_core::models::{compute_artifact, compute_binding_root};
-use tinycloud_core::sea_orm::{ActiveValue::Set, EntityTrait};
+use tinycloud_core::models::{compute_artifact, compute_binding_root, delegation};
+use tinycloud_core::sea_orm::{
+    ActiveValue::Set, ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter,
+};
 
 const OWNER_SEED: [u8; 32] = [0x11; 32];
 const CALLER_SEED: [u8; 32] = [0x22; 32];
@@ -2623,4 +2625,545 @@ async fn restricted_spaces_kv_caveats_and_sql_probes_are_refused() {
     .await;
     assert_eq!(kv_cav_inv, Status::Ok, "{kv_cav_body}");
     assert_eq!(kv_cav_body["output"]["kvErr"], json!(4), "{kv_cav_body}");
+}
+
+/// Posts a delegation and returns its CID.
+async fn post_delegation_cid(client: &Client, token: String) -> String {
+    let resp = client
+        .post("/delegate")
+        .header(Header::new("Authorization", token))
+        .dispatch()
+        .await;
+    let status = resp.status();
+    let text = resp.into_string().await.unwrap_or_default();
+    assert_eq!(status, Status::Ok, "{text}");
+    serde_json::from_str::<Value>(&text).unwrap()["cid"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+fn present_schema() -> Value {
+    json!({
+        "type": "object",
+        "required": ["present"],
+        "properties": { "present": { "type": "boolean" } },
+        "additionalProperties": false
+    })
+}
+
+/// A binding root citing a grant is refused at bind and at invoke once that
+/// grant is revoked, though the root itself is not.
+#[tokio::test]
+async fn binding_root_citing_a_revoked_grant_is_refused() {
+    let (client, _dir, node_did) = boot_node(true).await;
+    let owner = Identity::from_seed(OWNER_SEED);
+    let caller = Identity::from_seed(CALLER_SEED);
+    let space = owner.space_id("default");
+    let binding_id = "chained.v1";
+
+    let wasm = wat_fixed_json(r#"{"present":true}"#);
+    let (dep_status, _, cid) = deploy_artifact(&client, &owner, &node_did, &space, &wasm).await;
+    assert_eq!(dep_status, Status::Ok);
+    let schema = present_schema();
+    let schema_hash = schema_hash_hex(&schema);
+    let root_caps = json!({ format!("{space}/kv/public"): { "tinycloud.kv/get": [{}] } });
+
+    let now = now_secs();
+    let grant_cid = post_delegation_cid(
+        &client,
+        owner.sign_ucan(
+            &caller.did,
+            root_caps.clone(),
+            None,
+            vec![],
+            now - 10,
+            now + 600,
+            Some(&uuid::Uuid::new_v4().to_string()),
+        ),
+    )
+    .await;
+
+    let root = binding_root_token_with_prf(
+        &owner,
+        &node_did,
+        &space,
+        binding_id,
+        &cid,
+        &schema_hash,
+        root_caps.clone(),
+        vec![grant_cid.clone()],
+    );
+    let (bind_status, bind_body) = put_binding_custom(
+        &client,
+        &owner,
+        &node_did,
+        &space,
+        binding_id,
+        cid,
+        &schema,
+        root,
+        json!([{}]),
+        vec![],
+        json!({}),
+        Some(&owner.did),
+    )
+    .await;
+    assert_eq!(bind_status, Status::Ok, "{bind_body}");
+    let invoke_url = bind_body["invokePath"].as_str().unwrap().to_owned();
+
+    let (before_status, before_body) = invoke_path(
+        &client,
+        &owner,
+        &node_did,
+        &space,
+        binding_id,
+        &invoke_url,
+        vec![],
+        json!({}),
+    )
+    .await;
+    assert_eq!(before_status, Status::Ok, "{before_body}");
+
+    let revoke_token = owner.sign_ucan(
+        &node_did,
+        json!({ format!("urn:cid:{grant_cid}"): { "tinycloud.delegation/revoke": [{}] } }),
+        None,
+        vec![],
+        now - 10,
+        now + 300,
+        Some(&uuid::Uuid::new_v4().to_string()),
+    );
+    let rev_resp = client
+        .post("/revoke")
+        .header(Header::new("Authorization", revoke_token))
+        .dispatch()
+        .await;
+    assert_eq!(rev_resp.status(), Status::Ok);
+
+    let (after_status, after_body) = invoke_path(
+        &client,
+        &owner,
+        &node_did,
+        &space,
+        binding_id,
+        &invoke_url,
+        vec![],
+        json!({}),
+    )
+    .await;
+    assert_eq!(after_status, Status::Unauthorized, "{after_body}");
+    assert_eq!(after_body["error"], "compute_binding_root_revoked");
+
+    let fresh_root = binding_root_token_with_prf(
+        &owner,
+        &node_did,
+        &space,
+        binding_id,
+        &cid,
+        &schema_hash,
+        root_caps,
+        vec![grant_cid],
+    );
+    let (rebind_status, rebind_body) = put_binding_custom(
+        &client,
+        &owner,
+        &node_did,
+        &space,
+        binding_id,
+        cid,
+        &schema,
+        fresh_root,
+        json!([{}]),
+        vec![],
+        json!({}),
+        Some(&owner.did),
+    )
+    .await;
+    assert_eq!(rebind_status, Status::Unauthorized, "{rebind_body}");
+    assert_eq!(rebind_body["error"], "compute_binding_root_revoked");
+}
+
+/// A SQL read capability with a delegated `tables` caveat is accepted in a
+/// binding root only where the node reads delegated SQL caveats, and a
+/// delegated root is held to what its issuer was granted.
+#[tokio::test]
+async fn binding_root_sql_caveats_follow_the_node_delegation_rules() {
+    let owner = Identity::from_seed(OWNER_SEED);
+    let delegate = Identity::from_seed(CALLER_SEED);
+    let space = owner.space_id("default");
+    let binding_id = "sqlform.v1";
+    let sql_res = format!("{space}/sql/appdb");
+    let wasm = wat_fixed_json(r#"{"present":true}"#);
+    let schema = present_schema();
+    let schema_hash = schema_hash_hex(&schema);
+    let form_caps = |tables: Value| json!({ sql_res.clone(): { "tinycloud.sql/read": [{ "tables": tables }] } });
+
+    // Without delegated SQL caveats the form is refused.
+    {
+        let (client, _dir, node_did) = boot_node(true).await;
+        let (dep_status, _, cid) = deploy_artifact(&client, &owner, &node_did, &space, &wasm).await;
+        assert_eq!(dep_status, Status::Ok);
+        let root = binding_root_token(
+            &owner,
+            &node_did,
+            &space,
+            binding_id,
+            &cid,
+            &schema_hash,
+            form_caps(json!(["items"])),
+        );
+        let (status, body) = put_binding_custom(
+            &client,
+            &owner,
+            &node_did,
+            &space,
+            binding_id,
+            cid,
+            &schema,
+            root,
+            json!([{}]),
+            vec![],
+            json!({}),
+            Some(&owner.did),
+        )
+        .await;
+        assert_eq!(status, Status::BadRequest, "{body}");
+        assert_eq!(body["error"], "invalid_binding_root");
+    }
+
+    let (client, _dir, node_did) =
+        boot_node_with(true, |cfg| cfg.sql.delegated_caveats_enforced = true).await;
+    let (dep_status, _, cid) = deploy_artifact(&client, &owner, &node_did, &space, &wasm).await;
+    assert_eq!(dep_status, Status::Ok);
+
+    let owner_root = binding_root_token(
+        &owner,
+        &node_did,
+        &space,
+        binding_id,
+        &cid,
+        &schema_hash,
+        form_caps(json!(["items"])),
+    );
+    let (owner_status, owner_body) = put_binding_custom(
+        &client,
+        &owner,
+        &node_did,
+        &space,
+        binding_id,
+        cid,
+        &schema,
+        owner_root,
+        json!([{}]),
+        vec![],
+        json!({}),
+        Some(&owner.did),
+    )
+    .await;
+    assert_eq!(owner_status, Status::Ok, "{owner_body}");
+
+    let now = now_secs();
+    let grant_cid = post_delegation_cid(
+        &client,
+        owner.sign_ucan(
+            &delegate.did,
+            form_caps(json!(["items", "orders"])),
+            None,
+            vec![],
+            now - 10,
+            now + 7200,
+            Some(&uuid::Uuid::new_v4().to_string()),
+        ),
+    )
+    .await;
+    let delegated_bind = |caps: Value| {
+        binding_root_token_with_prf(
+            &delegate,
+            &node_did,
+            &space,
+            binding_id,
+            &cid,
+            &schema_hash,
+            caps,
+            vec![grant_cid.clone()],
+        )
+    };
+
+    // Within the grant: the root passes the authority check and reaches
+    // custom code admission.
+    let (narrow_status, narrow_body) = put_binding_custom(
+        &client,
+        &owner,
+        &node_did,
+        &space,
+        binding_id,
+        cid,
+        &schema,
+        delegated_bind(form_caps(json!(["items"]))),
+        json!([{}]),
+        vec![],
+        json!({}),
+        None,
+    )
+    .await;
+    assert_eq!(narrow_status, Status::Conflict, "{narrow_body}");
+    assert_eq!(narrow_body["error"], "custom_code_confirmation_required");
+
+    // Beyond the grant: refused as authority the issuer does not hold.
+    for wider in [
+        form_caps(json!(["items", "secrets"])),
+        json!({ sql_res.clone(): { "tinycloud.sql/read": [{}] } }),
+    ] {
+        let (status, body) = put_binding_custom(
+            &client,
+            &owner,
+            &node_did,
+            &space,
+            binding_id,
+            cid,
+            &schema,
+            delegated_bind(wider),
+            json!([{}]),
+            vec![],
+            json!({}),
+            None,
+        )
+        .await;
+        assert_eq!(status, Status::Forbidden, "{body}");
+        assert_eq!(body["error"], "binding_root_authority_denied");
+    }
+}
+
+/// A binding root carries the profile fact and nothing else.
+#[tokio::test]
+async fn binding_root_with_facts_beside_the_profile_is_refused() {
+    let (client, _dir, node_did) = boot_node(true).await;
+    let owner = Identity::from_seed(OWNER_SEED);
+    let space = owner.space_id("default");
+    let binding_id = "facts.v1";
+    let wasm = wat_fixed_json(r#"{"present":true}"#);
+    let (dep_status, _, cid) = deploy_artifact(&client, &owner, &node_did, &space, &wasm).await;
+    assert_eq!(dep_status, Status::Ok);
+    let schema = present_schema();
+    let profile = json!({
+        "profile": "compute-binding-root/v1",
+        "space": space,
+        "bindingId": binding_id,
+        "functionCid": cid.to_string(),
+        "outputSchemaHashHex": schema_hash_hex(&schema),
+        "nonTransferable": true,
+    });
+    let root_caps = json!({ format!("{space}/kv/public"): { "tinycloud.kv/get": [{}] } });
+    let now = now_secs();
+    for facts in [
+        vec![
+            json!({ COMPUTE_ROOT_PROFILE_FACT_KEY: profile.clone() }),
+            json!({ "note": "extra" }),
+        ],
+        vec![json!({ COMPUTE_ROOT_PROFILE_FACT_KEY: profile.clone(), "note": "extra" })],
+    ] {
+        let root = owner.sign_ucan(
+            &node_did,
+            root_caps.clone(),
+            Some(facts),
+            vec![],
+            now - 10,
+            now + 3600,
+            Some(&uuid::Uuid::new_v4().to_string()),
+        );
+        let (status, body) = put_binding_custom(
+            &client,
+            &owner,
+            &node_did,
+            &space,
+            binding_id,
+            cid,
+            &schema,
+            root,
+            json!([{}]),
+            vec![],
+            json!({}),
+            Some(&owner.did),
+        )
+        .await;
+        assert_eq!(status, Status::BadRequest, "{body}");
+        assert_eq!(body["error"], "invalid_binding_root");
+    }
+}
+
+/// The registration response names the alias the stored binding row carries.
+#[tokio::test]
+async fn binding_registration_returns_the_stored_space_alias() {
+    let (client, _dir, node_did) = boot_node(true).await;
+    let owner = Identity::from_seed(OWNER_SEED);
+    let space = owner.space_id("default");
+    let binding_id = "aliased.v1";
+    let stored_alias = "ca_00112233445566778899aabbccddeeff";
+    client
+        .rocket()
+        .state::<TinyCloud>()
+        .unwrap()
+        .connection()
+        .execute_unprepared(&format!(
+            "CREATE TRIGGER compute_binding_alias_fixture AFTER INSERT ON compute_binding \
+             BEGIN UPDATE compute_binding SET space_alias = '{stored_alias}' \
+             WHERE space_id = NEW.space_id AND binding_id = NEW.binding_id; END;"
+        ))
+        .await
+        .unwrap();
+
+    let wasm = wat_fixed_json(r#"{"present":true}"#);
+    let (dep_status, _, cid) = deploy_artifact(&client, &owner, &node_did, &space, &wasm).await;
+    assert_eq!(dep_status, Status::Ok);
+    let schema = present_schema();
+    let (bind_status, bind_body) = put_binding_req(
+        &client,
+        &owner,
+        &node_did,
+        &space,
+        binding_id,
+        cid,
+        &schema,
+        json!({ format!("{space}/kv/public"): { "tinycloud.kv/get": [{}] } }),
+        json!({}),
+        false,
+        true,
+    )
+    .await;
+    assert_eq!(bind_status, Status::Ok, "{bind_body}");
+    assert_eq!(bind_body["spaceAlias"], stored_alias);
+    let invoke_url = bind_body["invokePath"].as_str().unwrap().to_owned();
+    assert!(invoke_url.contains(stored_alias), "{invoke_url}");
+
+    let (status, body) = invoke_path(
+        &client,
+        &owner,
+        &node_did,
+        &space,
+        binding_id,
+        &invoke_url,
+        vec![],
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+}
+
+/// A binding root stored encrypted at rest is refused as a proof even when
+/// its fact index and its `compute_binding_root` row are gone.
+#[tokio::test]
+async fn encrypted_binding_root_is_refused_as_a_proof_without_its_index_rows() {
+    let (client, _dir, node_did) = boot_node(true).await;
+    let owner = Identity::from_seed(OWNER_SEED);
+    let caller = Identity::from_seed(CALLER_SEED);
+    let space = owner.space_id("default");
+    let binding_id = "atrest.v1";
+    let wasm = wat_fixed_json(r#"{"present":true}"#);
+    let (dep_status, _, cid) = deploy_artifact(&client, &owner, &node_did, &space, &wasm).await;
+    assert_eq!(dep_status, Status::Ok);
+    let schema = present_schema();
+    let root_caps = json!({ format!("{space}/kv/public"): { "tinycloud.kv/get": [{}] } });
+    let (bind_status, bind_body) = put_binding_req(
+        &client,
+        &owner,
+        &node_did,
+        &space,
+        binding_id,
+        cid,
+        &schema,
+        root_caps.clone(),
+        json!({}),
+        false,
+        true,
+    )
+    .await;
+    assert_eq!(bind_status, Status::Ok, "{bind_body}");
+    let root_cid_str = bind_body["bindingRootCid"].as_str().unwrap().to_owned();
+    let invoke_url = bind_body["invokePath"].as_str().unwrap().to_owned();
+
+    let tinycloud = client.rocket().state::<TinyCloud>().unwrap();
+    let conn = tinycloud.connection();
+    let root_hash = tinycloud_core::hash::Hash::from(root_cid_str.parse::<Cid>().unwrap());
+    let stored = delegation::Entity::find_by_id(root_hash)
+        .one(conn)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.serialization_format, 2, "stored encrypted");
+    assert!(!delegation::stored_bytes_have_compute_root_fact(
+        &stored.serialization
+    ));
+    compute_binding_root::Entity::delete_by_id(root_cid_str.clone())
+        .exec(conn)
+        .await
+        .unwrap();
+    delegation::Entity::update_many()
+        .col_expr(
+            delegation::Column::Facts,
+            tinycloud_core::sea_orm::sea_query::Expr::value(Option::<String>::None),
+        )
+        .filter(delegation::Column::Id.eq(root_hash))
+        .exec(conn)
+        .await
+        .unwrap();
+
+    let now = now_secs();
+    let child = caller.sign_ucan(
+        &owner.did,
+        root_caps.clone(),
+        None,
+        vec![root_cid_str.clone()],
+        now - 10,
+        now + 300,
+        Some(&uuid::Uuid::new_v4().to_string()),
+    );
+    let del_resp = client
+        .post("/delegate")
+        .header(Header::new("Authorization", child))
+        .dispatch()
+        .await;
+    assert_eq!(del_resp.status(), Status::Unauthorized);
+    assert!(del_resp
+        .into_string()
+        .await
+        .unwrap()
+        .contains("compute-authority-root-non-transferable"));
+
+    let kv_with_root = caller.sign_ucan(
+        &node_did,
+        root_caps,
+        None,
+        vec![root_cid_str.clone()],
+        now - 10,
+        now + 300,
+        Some(&uuid::Uuid::new_v4().to_string()),
+    );
+    let inv_kv = client
+        .post("/invoke")
+        .header(Header::new("Authorization", kv_with_root))
+        .dispatch()
+        .await;
+    assert_eq!(inv_kv.status(), Status::Unauthorized);
+    assert!(inv_kv
+        .into_string()
+        .await
+        .unwrap()
+        .contains("compute-authority-root-non-transferable"));
+
+    let (status, body) = invoke_path(
+        &client,
+        &caller,
+        &node_did,
+        &space,
+        binding_id,
+        &invoke_url,
+        vec![root_cid_str],
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, Status::Unauthorized, "{body}");
+    assert!(body
+        .to_string()
+        .contains("compute-authority-root-non-transferable"));
 }

@@ -3331,9 +3331,13 @@ pub async fn authorize_delivery_v2(
     if !runtime.live().await {
         return Err(error(Status::ServiceUnavailable, "capability_unavailable"));
     }
-    crate::compute::refuse_binding_root_proofs(&runtime.conn, &invocation.0 .0.parents)
-        .await
-        .map_err(|_| error(Status::Unauthorized, "delivery_authorization_invalid"))?;
+    crate::compute::refuse_binding_root_proofs(
+        &runtime.conn,
+        &invocation.0 .0.parents,
+        runtime.tinycloud.encryption(),
+    )
+    .await
+    .map_err(|_| error(Status::Unauthorized, "delivery_authorization_invalid"))?;
     invocation_model::verify_and_authorize(
         &runtime.conn,
         &invocation.0 .0,

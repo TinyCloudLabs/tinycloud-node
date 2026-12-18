@@ -12,6 +12,7 @@ use serde_json::{json, Value};
 use sha2::{Digest as _, Sha256};
 use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
+use tinycloud_auth::identity::did_principal_matches;
 use tinycloud_auth::resource::{Path, ResourceId, SpaceId};
 use tinycloud_compute::binding::{AdmissionContext, BindingError, ConfirmationReason, Provenance};
 use tinycloud_compute::limits::{DailyCallLimit, FuelLimit, ResourceRequest};
@@ -26,7 +27,8 @@ use tinycloud_compute::{
     HostCallHandler, PrecompiledArtifact,
 };
 use tinycloud_core::events::{Delegation, Invocation, TinyCloudDelegation};
-use tinycloud_core::failure_diagnostic::Service;
+use tinycloud_core::failure_diagnostic::{ErrorCode, Service};
+use tinycloud_core::hash::Hash;
 use tinycloud_core::models::{
     compute_artifact, compute_binding, compute_binding_root, delegation, revocation,
 };
@@ -35,6 +37,7 @@ use tinycloud_core::sea_orm::{
     ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, DbErr, EntityTrait,
     QueryFilter, QueryOrder, QuerySelect,
 };
+use tinycloud_core::space_purge_fence::{FenceError, SpaceOperation};
 use tinycloud_core::sql::delegated_caveats::{
     classify as classify_sql_caveat, AbilityCaveats, Reading,
 };
@@ -49,12 +52,12 @@ use tinycloud_core::AdmittedInvocation;
 use super::{database_failure, db_internal_error, registry_failure, InvokeError};
 use crate::authorization::AuthHeaderGetter;
 use crate::compute::{
-    refuse_binding_root_proofs, stored_cid, ComputeService, COMPUTE_BINDING_ROOT_PROFILE,
-    COMPUTE_RECEIPT_SCHEMA, COMPUTE_ROOT_PROFILE_FACT_KEY,
+    refuse_binding_root_proofs, stored_cid, AdmitCallError, ComputeService,
+    COMPUTE_BINDING_ROOT_PROFILE, COMPUTE_RECEIPT_SCHEMA, COMPUTE_ROOT_PROFILE_FACT_KEY,
 };
 use crate::config::Config;
 use crate::invocation_replay::{InvocationReplayCache, InvocationReplayError};
-use crate::policy_v3::{self, PolicyV3Runtime};
+use crate::policy_v3::PolicyV3Runtime;
 use crate::quota::QuotaCache;
 use crate::TinyCloud;
 use tokio::sync::OwnedSemaphorePermit;
@@ -223,7 +226,12 @@ async fn verify_compute_invocation(
         .map_err(|error| (Status::Unauthorized, error.to_string()))?;
     // After signature admission, so the proof lookup only runs for a
     // verified invocation.
-    refuse_binding_root_proofs(tinycloud.connection(), &admitted.invocation().0.parents).await?;
+    refuse_binding_root_proofs(
+        tinycloud.connection(),
+        &admitted.invocation().0.parents,
+        tinycloud.encryption(),
+    )
+    .await?;
     for space in admitted.invocation().0.spaces() {
         tinycloud_core::request_telemetry::observe_space(space);
     }
@@ -307,6 +315,130 @@ async fn authorize_compute_request(
         required_ability,
         false,
     )
+}
+
+fn lifecycle_unavailable() -> ComputeRouteError {
+    super::note_error_code(ErrorCode::Lifecycle);
+    (
+        Status::ServiceUnavailable,
+        "Space lifecycle unavailable".to_string(),
+    )
+        .into()
+}
+
+/// The answer for a space that is being purged or was purged: `space_deleted`
+/// to its `did:pkh` owner, not found to anyone else.
+fn space_gone(space: &SpaceId, actor: &str) -> ComputeRouteError {
+    if actor.starts_with("did:pkh:") && did_principal_matches(space.did().as_str(), actor) {
+        InvokeError::Deleted("space_deleted").into()
+    } else {
+        (Status::NotFound, "Space not found".to_string()).into()
+    }
+}
+
+/// Admits `space` against the space purge fence and returns the operations
+/// that keep a purge from starting while the request holds them. A fenced
+/// space is refused. Without space lifecycle this holds nothing.
+async fn hold_compute_space(
+    tinycloud: &TinyCloud,
+    space: &SpaceId,
+    actor: &str,
+) -> Result<Vec<SpaceOperation>, ComputeRouteError> {
+    let Some(fence) = tinycloud.space_purge_fence() else {
+        return Ok(Vec::new());
+    };
+    let probe = fence
+        .probe(tinycloud.connection(), space)
+        .await
+        .map_err(|_| lifecycle_unavailable())?;
+    if probe.fenced {
+        return Err(space_gone(space, actor));
+    }
+    if !probe.exists {
+        return Ok(Vec::new());
+    }
+    match fence
+        .admit_unfenced(tinycloud.connection(), std::slice::from_ref(space))
+        .await
+    {
+        Ok(operations) => Ok(operations),
+        Err(FenceError::Deleted) => Err(space_gone(space, actor)),
+        Err(_) => Err(lifecycle_unavailable()),
+    }
+}
+
+/// Locks `space`'s fence rows in the write transaction `tx` until it ends,
+/// refusing a fenced space.
+pub(crate) async fn lock_compute_space_live(
+    tinycloud: &TinyCloud,
+    tx: &tinycloud_core::sea_orm::DatabaseTransaction,
+    space: &SpaceId,
+    actor: &str,
+) -> Result<(), ComputeRouteError> {
+    let Some(fence) = tinycloud.space_purge_fence() else {
+        return Ok(());
+    };
+    match fence.lock_live(tx, space).await {
+        Ok(()) => Ok(()),
+        Err(FenceError::Deleted) => Err(space_gone(space, actor)),
+        Err(FenceError::Unavailable) => Err(lifecycle_unavailable()),
+        Err(FenceError::Database(error)) => {
+            Err(database_failure(Service::Other, &error, false, error.to_string()).into())
+        }
+    }
+}
+
+/// Whether `did` names the owner of the space owned by `owner_did`, with
+/// `did:pkh` addresses compared in canonical form.
+fn is_space_owner(owner_did: &str, did: &str) -> bool {
+    did_principal_matches(owner_did, did)
+}
+
+/// Refuses a binding root whose issuer does not hold what it grants under
+/// this node's delegation rules, the rules the root is stored under.
+async fn binding_root_issuer_holds_grant(
+    tinycloud: &TinyCloud,
+    binding_root: &Delegation,
+    denied_error: &'static str,
+    denied_message: &'static str,
+) -> Result<(), ComputeRouteError> {
+    match tinycloud
+        .compute_root_issuer_holds_grant(tinycloud.connection(), &binding_root.0)
+        .await
+    {
+        Ok(()) => Ok(()),
+        Err(delegation::Error::Db(error)) => {
+            Err(database_failure(Service::Other, &error, false, error.to_string()).into())
+        }
+        Err(delegation::Error::InvalidDelegation(_)) => Err(ComputeRouteError::json(
+            Status::Forbidden,
+            denied_error,
+            denied_message,
+        )),
+    }
+}
+
+/// Refuses a binding root that is revoked, or that cites (directly or through
+/// its ancestors) a revoked delegation.
+async fn refuse_revoked_binding_root(
+    tinycloud: &TinyCloud,
+    root_hash: &Hash,
+    parents: &[Hash],
+) -> Result<(), ComputeRouteError> {
+    let revoked = || {
+        ComputeRouteError::json(
+            Status::Unauthorized,
+            "compute_binding_root_revoked",
+            "bindingRoot delegation or a delegation it derives from has been revoked",
+        )
+    };
+    match revocation::chain_revoked_from(tinycloud.connection(), root_hash, parents).await {
+        Ok(false) => Ok(()),
+        Ok(true) | Err(revocation::ChainTraversalError::LimitExceeded) => Err(revoked()),
+        Err(revocation::ChainTraversalError::Db(error)) => {
+            Err(database_failure(Service::Other, &error, false, error.to_string()).into())
+        }
+    }
 }
 
 fn parse_space_id(raw: &str) -> Result<SpaceId, ComputeRouteError> {
@@ -438,6 +570,7 @@ fn acquire_execute_permit(
 async fn refresh_precompiled_cache(
     tinycloud: &TinyCloud,
     compute: &ComputeService,
+    actor: &str,
     space_id: &SpaceId,
     space_key: &str,
     function_cid: &str,
@@ -467,6 +600,7 @@ async fn refresh_precompiled_cache(
     tinycloud_core::kv_sync::lock_space_sequences(&tx, std::slice::from_ref(space_id))
         .await
         .map_err(|e| database_failure(Service::Other, &e, false, e.to_string()))?;
+    lock_compute_space_live(tinycloud, &tx, space_id, actor).await?;
     let current_rows = load_space_artifact_usage(&tx, space_key)
         .await
         .map_err(|e| database_failure(Service::Other, &e, false, e.to_string()))?;
@@ -681,6 +815,8 @@ pub async fn put_artifact(
         config,
     )
     .await?;
+    let _space_operations =
+        hold_compute_space(tinycloud, &space_id, &verified.info().invoker).await?;
     verified.consume(replay, config).await?;
 
     let limits = compute
@@ -768,6 +904,7 @@ pub async fn put_artifact(
     tinycloud_core::kv_sync::lock_space_sequences(&tx, std::slice::from_ref(&space_id))
         .await
         .map_err(|e| database_failure(Service::Other, &e, false, e.to_string()))?;
+    lock_compute_space_live(tinycloud, &tx, &space_id, &verified.info().invoker).await?;
 
     let current_rows = load_space_artifact_usage(&tx, &space_key)
         .await
@@ -855,6 +992,7 @@ fn validate_binding_root_profile(
     binding_id: &str,
     function_cid: &FunctionCid,
     output_schema_hash_hex: &str,
+    delegated_sql_caveats: bool,
 ) -> Result<(), ComputeRouteError> {
     let invalid =
         |msg: &str| ComputeRouteError::json(Status::BadRequest, "invalid_binding_root", msg);
@@ -902,10 +1040,15 @@ fn validate_binding_root_profile(
                 ));
             }
         } else if service == "sql" && ability == "tinycloud.sql/read" {
-            if !matches!(
-                classify_sql_caveat(&cap.caveats, Reading::Ingress),
-                Ok(AbilityCaveats::Unrestricted | AbilityCaveats::Form(_))
-            ) {
+            // The delegated form is accepted only where this node's delegation
+            // rules read it, so the root is stored under the same rules that
+            // admit it here.
+            let supported = match classify_sql_caveat(&cap.caveats, Reading::Ingress) {
+                Ok(AbilityCaveats::Unrestricted) => true,
+                Ok(AbilityCaveats::Form(_)) => delegated_sql_caveats,
+                _ => false,
+            };
+            if !supported {
                 return Err(invalid(
                     "tinycloud.sql/read capability in bindingRoot carries unsupported caveats",
                 ));
@@ -927,6 +1070,12 @@ fn validate_binding_root_profile(
         .find_map(|obj| obj.get(COMPUTE_ROOT_PROFILE_FACT_KEY))
         .and_then(Value::as_object)
         .ok_or_else(|| invalid("bindingRoot missing xyz.tinycloud.compute/root-profile fact"))?;
+    // The profile is the root's only fact.
+    if facts.len() != 1 || facts[0].as_object().is_none_or(|obj| obj.len() != 1) {
+        return Err(invalid(
+            "bindingRoot must carry only the xyz.tinycloud.compute/root-profile fact",
+        ));
+    }
 
     let matches_str =
         |key: &str, expected: &str| profile_obj.get(key).and_then(Value::as_str) == Some(expected);
@@ -1171,6 +1320,8 @@ pub async fn put_binding(
     .await?;
     let bind_caveats = extract_bind_caveats(&verified.matched_capabilities)?;
     enforce_manifest_bind_caveats(&bind_caveats, &body.manifest)?;
+    let _space_operations =
+        hold_compute_space(tinycloud, &space_id, &verified.info().invoker).await?;
 
     let space_key = space_id.to_string();
     let artifact_row = compute_artifact::Entity::find_by_id((
@@ -1200,8 +1351,14 @@ pub async fn put_binding(
         binding_id,
         &body.manifest.function_cid,
         &schema_hash_hex,
+        tinycloud.delegated_sql_caveats(),
     )?;
-    refuse_binding_root_proofs(tinycloud.connection(), &binding_root.0.parents).await?;
+    refuse_binding_root_proofs(
+        tinycloud.connection(),
+        &binding_root.0.parents,
+        tinycloud.encryption(),
+    )
+    .await?;
 
     let preverified = tinycloud
         .preverify_delegation(&binding_root)
@@ -1227,45 +1384,11 @@ pub async fn put_binding(
             "bindingRoot delegation is outside its validity window",
         ));
     }
-    policy_v3::owner_holds_capabilities(
-        tinycloud.connection(),
-        &root_issuer_did,
-        &binding_root.0.capabilities,
-        now,
-    )
-    .await
-    .map_err(|_| {
-        ComputeRouteError::json(
-            Status::Forbidden,
-            "binding_root_authority_denied",
-            "bindingRoot issuer does not hold the delegated read-only capabilities",
-        )
-    })?;
-
-    let root_cid = stored_cid(&binding_root);
-    let root_hash = binding_root.content_hash();
-    if revocation::is_revoked(tinycloud.connection(), &root_hash)
-        .await
-        .map_err(db_internal_error)?
-    {
-        return Err(ComputeRouteError::json(
-            Status::Unauthorized,
-            "compute_binding_root_revoked",
-            "bindingRoot delegation has been revoked",
-        ));
-    }
-
-    let limits = compute
-        .limits_for_space(&space_id, quota_cache)
-        .await
-        .map_err(|e| {
-            ComputeRouteError::json(Status::BadRequest, "compute_limits_invalid", e.to_string())
-        })?;
     let space_owner_did = space_id.did().as_str().to_string();
     if body.confirmation.is_some()
         && (verified.policy_session
-            || verified.info().invoker != space_owner_did
-            || root_issuer_did != space_owner_did)
+            || !is_space_owner(&space_owner_did, &verified.info().invoker)
+            || !is_space_owner(&space_owner_did, &root_issuer_did))
     {
         return Err(ComputeRouteError::json(
             Status::Forbidden,
@@ -1273,6 +1396,31 @@ pub async fn put_binding(
             "custom code confirmation requires direct owner invocation and owner-signed bindingRoot",
         ));
     }
+    binding_root_issuer_holds_grant(
+        tinycloud,
+        &binding_root,
+        "binding_root_authority_denied",
+        "bindingRoot issuer does not hold the delegated read-only capabilities",
+    )
+    .await?;
+
+    let root_cid = stored_cid(&binding_root);
+    let root_hash = binding_root.content_hash();
+    let root_parents = binding_root
+        .0
+        .parents
+        .iter()
+        .copied()
+        .map(Hash::from)
+        .collect::<Vec<_>>();
+    refuse_revoked_binding_root(tinycloud, &root_hash, &root_parents).await?;
+
+    let limits = compute
+        .limits_for_space(&space_id, quota_cache)
+        .await
+        .map_err(|e| {
+            ComputeRouteError::json(Status::BadRequest, "compute_limits_invalid", e.to_string())
+        })?;
     let manifest_json = serde_json::to_string(&body.manifest).map_err(|e| {
         ComputeRouteError::json(
             Status::BadRequest,
@@ -1283,7 +1431,7 @@ pub async fn put_binding(
 
     let admitted = body
         .manifest
-        .admit(
+        .admit_with_principal_matcher(
             &artifact_row.wasm_bytes,
             &AdmissionContext {
                 owner_did: &space_owner_did,
@@ -1292,6 +1440,7 @@ pub async fn put_binding(
                 credentials: compute.credentials(),
                 confirmation: body.confirmation.as_ref(),
             },
+            did_principal_matches,
         )
         .map_err(|err| match err {
             BindingError::PresentationUnavailable => ComputeRouteError::json(
@@ -1316,20 +1465,7 @@ pub async fn put_binding(
         })?;
     enforce_limit_bind_caveats(&bind_caveats, admitted.limits())?;
 
-    let existing_binding =
-        compute_binding::Entity::find_by_id((space_key.clone(), binding_id.to_string()))
-            .one(tinycloud.connection())
-            .await
-            .map_err(db_internal_error)?;
     let updated_at = now_rfc3339()?;
-    let space_alias = existing_binding
-        .as_ref()
-        .map(|row| row.space_alias.clone())
-        .unwrap_or_else(ComputeService::generate_space_alias);
-    let created_at = existing_binding
-        .as_ref()
-        .map(|row| row.created_at.clone())
-        .unwrap_or_else(|| updated_at.clone());
 
     verified.consume(replay, config).await?;
 
@@ -1348,6 +1484,7 @@ pub async fn put_binding(
     tinycloud_core::kv_sync::lock_space_sequences(&tx, std::slice::from_ref(&space_id))
         .await
         .map_err(|e| database_failure(Service::Other, &e, false, e.to_string()))?;
+    lock_compute_space_live(tinycloud, &tx, &space_id, &verified.info().invoker).await?;
 
     if delegation::Entity::find_by_id(root_hash)
         .one(&tx)
@@ -1355,8 +1492,14 @@ pub async fn put_binding(
         .map_err(|e| database_failure(Service::Other, &e, false, e.to_string()))?
         .is_none()
     {
+        // A binding root stays on this host: it is stored without a host-log
+        // entry, so no other host receives it.
         tinycloud
-            .delegate_batch_in_transaction_verified(&tx, vec![binding_root.clone()], &preverified)
+            .delegate_local_batch_in_transaction_verified(
+                &tx,
+                vec![binding_root.clone()],
+                &preverified,
+            )
             .await
             .map_err(|e| {
                 ComputeRouteError::json(Status::Forbidden, "delegation_rejected", e.to_string())
@@ -1389,10 +1532,21 @@ pub async fn put_binding(
         .map_err(|e| database_failure(Service::Other, &e, true, e.to_string()))?;
     }
 
+    let existing_binding =
+        compute_binding::Entity::find_by_id((space_key.clone(), binding_id.to_string()))
+            .one(&tx)
+            .await
+            .map_err(|e| database_failure(Service::Other, &e, false, e.to_string()))?;
+    let created_at = existing_binding
+        .as_ref()
+        .map(|row| row.created_at.clone())
+        .unwrap_or_else(|| updated_at.clone());
     let binding_model = compute_binding::ActiveModel {
-        space_id: Set(space_key),
+        space_id: Set(space_key.clone()),
         binding_id: Set(binding_id.to_string()),
-        space_alias: Set(space_alias.clone()),
+        space_alias: Set(existing_binding
+            .map(|row| row.space_alias)
+            .unwrap_or_else(ComputeService::generate_space_alias)),
         function_cid: Set(admitted.function_cid().to_string()),
         output_schema_hash_hex: Set(schema_hash_hex.clone()),
         manifest_json: Set(manifest_json),
@@ -1422,6 +1576,20 @@ pub async fn put_binding(
         .exec(&tx)
         .await
         .map_err(|e| database_failure(Service::Other, &e, true, e.to_string()))?;
+    // The alias the stored row carries: an upsert keeps the alias of a row
+    // written first by a concurrent registration.
+    let space_alias = compute_binding::Entity::find_by_id((space_key, binding_id.to_string()))
+        .one(&tx)
+        .await
+        .map_err(|e| database_failure(Service::Other, &e, false, e.to_string()))?
+        .map(|row| row.space_alias)
+        .ok_or_else(|| {
+            ComputeRouteError::json(
+                Status::InternalServerError,
+                "internal_error",
+                "stored binding was not found after registration",
+            )
+        })?;
 
     tx.commit()
         .await
@@ -1663,6 +1831,17 @@ impl HostCallHandler for ComputeCapabilityProxy {
                 let remaining = self.remaining_budget()?;
                 let bytes = self.handle.block_on(async move {
                     tokio::time::timeout(remaining, async move {
+                        // The invocation holds the space against a purge; a
+                        // fenced space is never read.
+                        if let Some(fence) = tinycloud.space_purge_fence() {
+                            match fence.check(tinycloud.connection(), &space).await {
+                                Ok(()) => {}
+                                Err(FenceError::Deleted) => {
+                                    return Err(HostCallError::ResourceNotFound)
+                                }
+                                Err(_) => return Err(HostCallError::InternalError),
+                            }
+                        }
                         let entry = tinycloud
                             .kv_get(&space, &path)
                             .await
@@ -1863,6 +2042,10 @@ pub async fn invoke_binding(
     };
 
     let execute_caveats = extract_execute_caveats(&verified.matched_capabilities)?;
+    // Held through execution, so the space is not purged while the function
+    // reads from it.
+    let _space_operations =
+        hold_compute_space(tinycloud, &space_id, &verified.info().invoker).await?;
 
     let root_row = compute_binding_root::Entity::find_by_id(binding_row.binding_root_cid.clone())
         .one(tinycloud.connection())
@@ -1901,30 +2084,14 @@ pub async fn invoke_binding(
         ));
     }
     let root_hash = root_delegation.content_hash();
-    if revocation::is_revoked(tinycloud.connection(), &root_hash)
-        .await
-        .map_err(db_internal_error)?
-    {
-        return Err(ComputeRouteError::json(
-            Status::Unauthorized,
-            "compute_binding_root_revoked",
-            "binding authority root has been revoked",
-        ));
-    }
-    policy_v3::owner_holds_capabilities(
-        tinycloud.connection(),
-        &binding_row.owner_did,
-        &root_delegation.0.capabilities,
-        now,
+    refuse_revoked_binding_root(tinycloud, &root_hash, std::slice::from_ref(&root_hash)).await?;
+    binding_root_issuer_holds_grant(
+        tinycloud,
+        &root_delegation,
+        "compute_binding_authority_revoked",
+        "binding authority holder no longer holds the required capabilities",
     )
-    .await
-    .map_err(|_| {
-        ComputeRouteError::json(
-            Status::Forbidden,
-            "compute_binding_authority_revoked",
-            "binding authority holder no longer holds the required capabilities",
-        )
-    })?;
+    .await?;
 
     let artifact_row = compute_artifact::Entity::find_by_id((
         binding_row.space_id.clone(),
@@ -1958,7 +2125,9 @@ pub async fn invoke_binding(
         });
 
     let space_owner_did = space_id.did().as_str().to_string();
-    if binding_row.confirmed_by.is_some() && root_delegation.0.delegator != space_owner_did {
+    if binding_row.confirmed_by.is_some()
+        && !is_space_owner(&space_owner_did, &root_delegation.0.delegator)
+    {
         return Err(ComputeRouteError::json(
             Status::Forbidden,
             "custom_code_confirmation_unauthorized",
@@ -1972,7 +2141,7 @@ pub async fn invoke_binding(
             ComputeRouteError::json(Status::BadRequest, "compute_limits_invalid", e.to_string())
         })?;
     let admitted = manifest
-        .admit(
+        .admit_with_principal_matcher(
             &artifact_row.wasm_bytes,
             &AdmissionContext {
                 owner_did: &space_owner_did,
@@ -1981,6 +2150,7 @@ pub async fn invoke_binding(
                 credentials: compute.credentials(),
                 confirmation: confirmation.as_ref(),
             },
+            did_principal_matches,
         )
         .map_err(|err| match err {
             BindingError::PresentationUnavailable => ComputeRouteError::json(
@@ -2069,6 +2239,7 @@ pub async fn invoke_binding(
     match compute
         .admit_call(
             tinycloud,
+            &space_id,
             &admitted,
             &principal,
             tier_limits.daily_calls,
@@ -2076,8 +2247,12 @@ pub async fn invoke_binding(
             sys_now,
         )
         .await
-        .map_err(|e| {
-            ComputeRouteError::json(Status::InternalServerError, "quota_error", e.to_string())
+        .map_err(|e| match e {
+            AdmitCallError::SpaceDeleted => space_gone(&space_id, &verified.info().invoker),
+            AdmitCallError::LifecycleUnavailable => lifecycle_unavailable(),
+            AdmitCallError::Database(message) => {
+                ComputeRouteError::json(Status::InternalServerError, "quota_error", message)
+            }
         })? {
         GateDecision::Execute { .. } => {}
         GateDecision::Forward { primary } => {
@@ -2142,6 +2317,7 @@ pub async fn invoke_binding(
             refresh_precompiled_cache(
                 tinycloud,
                 compute,
+                &verified.info().invoker,
                 &space_id,
                 &binding_row.space_id,
                 &binding_row.function_cid,
@@ -2318,6 +2494,8 @@ pub async fn list_bindings(
         config,
     )
     .await?;
+    let _space_operations =
+        hold_compute_space(tinycloud, &space_id, &verified.info().invoker).await?;
 
     let rows = compute_binding::Entity::find()
         .filter(compute_binding::Column::SpaceId.eq(space_id.to_string()))
@@ -2356,6 +2534,8 @@ pub async fn get_binding(
         config,
     )
     .await?;
+    let _space_operations =
+        hold_compute_space(tinycloud, &space_id, &verified.info().invoker).await?;
 
     let row = compute_binding::Entity::find_by_id((space_id.to_string(), binding_id.to_string()))
         .one(tinycloud.connection())
@@ -2370,4 +2550,506 @@ pub async fn get_binding(
         })?;
     verified.consume(replay, config).await?;
     model_to_summary(row).map(Json)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+    use tinycloud_core::keys::StaticSecret;
+    use tinycloud_core::models::space as space_model;
+    use tinycloud_core::sea_orm::{ConnectOptions, Database, TransactionTrait};
+    use tinycloud_core::space_purge_fence::SpacePurgeFence;
+    use tinycloud_core::space_purge_ledger::LedgerKeys;
+    use tinycloud_core::storage::either::Either;
+    use tinycloud_core::storage::StorageConfig as _;
+    use tinycloud_core::types::SpaceIdWrap;
+
+    use tinycloud_auth::resolver::DID_METHODS;
+    use tinycloud_auth::ssi::claims::jwt::NumericDate;
+    use tinycloud_auth::ssi::jwk::{Algorithm, JWK};
+    use tinycloud_auth::ssi::ucan::Payload;
+    use tinycloud_auth::ucan_capabilities_object::Capabilities;
+    use tinycloud_core::encryption::ColumnEncryption;
+
+    use crate::policy_v3::owner_holds_capabilities_with_encryption;
+    use crate::storage::file_system::FileSystemConfig;
+
+    /// An EIP-55 mixed-case owner address and its all-lowercase spelling.
+    const OWNER: &str = "did:pkh:eip155:1:0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266";
+    const OWNER_LOWERCASE: &str = "did:pkh:eip155:1:0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266";
+    const OTHER: &str = "did:pkh:eip155:1:0x70997970C51812dc3A010C7d01b50e0d17dc79C8";
+
+    struct FencedNode {
+        _dir: tempfile::TempDir,
+        tinycloud: TinyCloud,
+        fence: Arc<SpacePurgeFence>,
+        keys: Arc<LedgerKeys>,
+    }
+
+    impl FencedNode {
+        async fn new() -> Self {
+            let dir = tempfile::TempDir::new().unwrap();
+            let db = Database::connect(ConnectOptions::new("sqlite::memory:".to_string()))
+                .await
+                .unwrap();
+            let storage = FileSystemConfig::new(dir.path()).open().await.unwrap();
+            let keys = Arc::new(
+                LedgerKeys::new(
+                    "test".into(),
+                    BTreeMap::from([("test".into(), vec![7; 32])]),
+                )
+                .unwrap(),
+            );
+            let fence = Arc::new(SpacePurgeFence::new(keys.clone()));
+            let tinycloud = TinyCloud::new(
+                db.into(),
+                Either::B(storage),
+                StaticSecret::new(vec![0u8; 32]).unwrap(),
+            )
+            .await
+            .unwrap()
+            .with_space_purge_fence(fence.clone());
+            fence.set_serving_ready(true);
+            Self {
+                _dir: dir,
+                tinycloud,
+                fence,
+                keys,
+            }
+        }
+
+        async fn host(&self, space: &SpaceId) {
+            space_model::ActiveModel {
+                id: Set(SpaceIdWrap(space.clone())),
+            }
+            .insert(self.tinycloud.connection())
+            .await
+            .unwrap();
+        }
+
+        async fn unhost(&self, space: &SpaceId) {
+            space_model::Entity::delete_many()
+                .filter(space_model::Column::Id.eq(space.to_string()))
+                .exec(self.tinycloud.connection())
+                .await
+                .unwrap();
+        }
+
+        async fn fence(&self, space: &SpaceId) {
+            let tx = self.tinycloud.connection().begin().await.unwrap();
+            let digest = self
+                .keys
+                .target_hmac("test", "space", &space.to_string())
+                .unwrap();
+            self.fence
+                .fence_hmac(&tx, "space", "test", &digest)
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+        }
+
+        async fn lock_live(&self, space: &SpaceId, actor: &str) -> Result<(), ComputeRouteError> {
+            let tx = self.tinycloud.begin_graph_transaction().await.unwrap();
+            let locked = lock_compute_space_live(&self.tinycloud, &tx, space, actor).await;
+            tx.rollback().await.unwrap();
+            locked
+        }
+    }
+
+    fn owner_space() -> SpaceId {
+        format!("tinycloud:{}:default", OWNER.strip_prefix("did:").unwrap())
+            .parse()
+            .unwrap()
+    }
+
+    fn is_space_deleted(result: Result<impl Sized, ComputeRouteError>) -> bool {
+        matches!(
+            result,
+            Err(ComputeRouteError::Invoke(InvokeError::Deleted(
+                "space_deleted"
+            )))
+        )
+    }
+
+    fn is_space_not_found(result: Result<impl Sized, ComputeRouteError>) -> bool {
+        matches!(
+            result,
+            Err(ComputeRouteError::Invoke(InvokeError::Text(status, ref message)))
+                if status == Status::NotFound && message == "Space not found"
+        )
+    }
+
+    #[test]
+    fn space_owner_comparison_reads_did_pkh_addresses_canonically() {
+        assert!(is_space_owner(OWNER, OWNER));
+        assert!(is_space_owner(OWNER, OWNER_LOWERCASE));
+        assert!(is_space_owner(OWNER_LOWERCASE, OWNER));
+        assert!(!is_space_owner(OWNER, OTHER));
+        assert!(!is_space_owner(
+            OWNER,
+            "did:pkh:eip155:10:0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266"
+        ));
+        let key = "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK";
+        assert!(is_space_owner(key, key));
+        assert!(!is_space_owner(key, &key.to_lowercase()));
+    }
+
+    #[tokio::test]
+    async fn compute_space_hold_admits_a_live_space_and_refuses_a_fenced_one() {
+        let node = FencedNode::new().await;
+        let space = owner_space();
+
+        // A space this node does not host holds nothing and is not refused.
+        assert!(hold_compute_space(&node.tinycloud, &space, OWNER)
+            .await
+            .unwrap()
+            .is_empty());
+        node.host(&space).await;
+        assert_eq!(
+            hold_compute_space(&node.tinycloud, &space, OWNER)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        node.lock_live(&space, OWNER).await.unwrap();
+
+        // Purging: the fence is set while the space row remains.
+        node.fence(&space).await;
+        for actor in [OWNER, OWNER_LOWERCASE] {
+            assert!(is_space_deleted(
+                hold_compute_space(&node.tinycloud, &space, actor).await
+            ));
+            assert!(is_space_deleted(node.lock_live(&space, actor).await));
+        }
+        assert!(is_space_not_found(
+            hold_compute_space(&node.tinycloud, &space, OTHER).await
+        ));
+        assert!(is_space_not_found(node.lock_live(&space, OTHER).await));
+
+        // Purged: the space row is gone and the fence stays.
+        node.unhost(&space).await;
+        assert!(is_space_deleted(
+            hold_compute_space(&node.tinycloud, &space, OWNER).await
+        ));
+        assert!(is_space_not_found(
+            hold_compute_space(&node.tinycloud, &space, OTHER).await
+        ));
+        assert!(is_space_deleted(node.lock_live(&space, OWNER).await));
+    }
+
+    #[tokio::test]
+    async fn compute_space_hold_refuses_while_lifecycle_is_unavailable() {
+        let node = FencedNode::new().await;
+        let space = owner_space();
+        node.host(&space).await;
+        node.fence.set_serving_ready(false);
+        let refused = hold_compute_space(&node.tinycloud, &space, OWNER).await;
+        assert!(matches!(
+            refused,
+            Err(ComputeRouteError::Invoke(InvokeError::Text(status, _)))
+                if status == Status::ServiceUnavailable
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_purge_waits_for_a_held_compute_space() {
+        let node = FencedNode::new().await;
+        let space = owner_space();
+        node.host(&space).await;
+        let held = hold_compute_space(&node.tinycloud, &space, OWNER)
+            .await
+            .unwrap();
+        node.fence(&space).await;
+        let fence = node.fence.clone();
+        let conn = node.tinycloud.connection().clone();
+        let drained_space = space.clone();
+        let mut draining = tokio::spawn(async move { fence.drain(&conn, &drained_space).await });
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut draining)
+                .await
+                .is_err(),
+            "the purge drains only after the held operation ends"
+        );
+        drop(held);
+        let _drained = tokio::time::timeout(Duration::from_secs(5), draining)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+    }
+
+    /// A UCAN delegation from `issuer` granting `tinycloud.kv/get` on
+    /// `resource` to `audience`, valid for the next ten minutes.
+    fn signed_kv_delegation(
+        issuer: &JWK,
+        audience: &str,
+        resource: &str,
+        facts: Option<Vec<Value>>,
+    ) -> Delegation {
+        let mut caps = Capabilities::<Value>::new();
+        caps.with_action(
+            resource.parse().unwrap(),
+            "tinycloud.kv/get".parse().unwrap(),
+            [BTreeMap::<String, Value>::new()],
+        );
+        let did = key_did(issuer);
+        let vm = format!("{did}#{}", did.rsplit(':').next().unwrap());
+        let now = OffsetDateTime::now_utc().unix_timestamp();
+        let jwt = Payload::<Value> {
+            issuer: vm.parse().unwrap(),
+            audience: audience.parse().unwrap(),
+            not_before: Some(NumericDate::try_from_seconds((now - 60) as f64).unwrap()),
+            expiration: NumericDate::try_from_seconds((now + 600) as f64).unwrap(),
+            nonce: Some(uuid::Uuid::new_v4().to_string()),
+            facts,
+            proof: vec![],
+            attenuation: caps,
+        }
+        .sign(Algorithm::EdDSA, issuer)
+        .unwrap()
+        .encode()
+        .unwrap();
+        Delegation::from_header_ser::<TinyCloudDelegation>(&jwt).unwrap()
+    }
+
+    fn key_did(key: &JWK) -> String {
+        DID_METHODS.generate(key, "key").unwrap().to_string()
+    }
+
+    /// A binding root stored encrypted at rest, with no fact index and no
+    /// `compute_binding_root` row, is still refused as a proof and is not
+    /// owner authority; an ordinary grant stored the same way is both.
+    #[tokio::test]
+    async fn encrypted_binding_roots_are_refused_without_a_binding_row() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let db = Database::connect(ConnectOptions::new("sqlite::memory:".to_string()))
+            .await
+            .unwrap();
+        let storage = FileSystemConfig::new(dir.path()).open().await.unwrap();
+        let encryption = ColumnEncryption::new([3u8; 32]);
+        let tinycloud = TinyCloud::new_with_encryption(
+            db.into(),
+            Either::B(storage),
+            StaticSecret::new(vec![0u8; 32]).unwrap(),
+            Some(encryption),
+        )
+        .await
+        .unwrap();
+        let conn = tinycloud.connection();
+
+        let owner = JWK::generate_ed25519().unwrap();
+        let owner_did = key_did(&owner);
+        let root_holder = key_did(&JWK::generate_ed25519().unwrap());
+        let grant_holder = key_did(&JWK::generate_ed25519().unwrap());
+        let resource = format!(
+            "tinycloud:{}:default/kv/public",
+            owner_did.strip_prefix("did:").unwrap()
+        );
+        let root = signed_kv_delegation(
+            &owner,
+            &root_holder,
+            &resource,
+            Some(vec![json!({
+                COMPUTE_ROOT_PROFILE_FACT_KEY: { "profile": COMPUTE_BINDING_ROOT_PROFILE }
+            })]),
+        );
+        let grant = signed_kv_delegation(&owner, &grant_holder, &resource, None);
+        assert!(tinycloud.delegate(root.clone()).await.is_ok());
+        assert!(tinycloud.delegate(grant.clone()).await.is_ok());
+
+        let root_hash = root.content_hash();
+        delegation::Entity::update_many()
+            .col_expr(
+                delegation::Column::Facts,
+                tinycloud_core::sea_orm::sea_query::Expr::value(Option::<String>::None),
+            )
+            .filter(delegation::Column::Id.eq(root_hash))
+            .exec(conn)
+            .await
+            .unwrap();
+        let root_row = delegation::Entity::find_by_id(root_hash)
+            .one(conn)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(root_row.facts.is_none());
+        assert!(
+            !delegation::stored_bytes_have_compute_root_fact(&root_row.serialization),
+            "the serialization is stored encrypted"
+        );
+        assert_eq!(root_row.serialization_format, 2);
+        assert!(delegation::stored_row_is_compute_root(
+            &root_hash,
+            root_row.facts.as_ref(),
+            &root_row.serialization,
+            root_row.serialization_format,
+            tinycloud.encryption(),
+        ));
+        let grant_row = delegation::Entity::find_by_id(grant.content_hash())
+            .one(conn)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!delegation::stored_row_is_compute_root(
+            &grant_row.id,
+            grant_row.facts.as_ref(),
+            &grant_row.serialization,
+            grant_row.serialization_format,
+            tinycloud.encryption(),
+        ));
+        assert!(compute_binding_root::Entity::find()
+            .all(conn)
+            .await
+            .unwrap()
+            .is_empty());
+
+        let root_cid = root_hash.to_cid(0x55);
+        let grant_cid = grant.content_hash().to_cid(0x55);
+        let refused = refuse_binding_root_proofs(conn, &[root_cid], tinycloud.encryption())
+            .await
+            .unwrap_err();
+        assert_eq!(refused.0, Status::Unauthorized);
+        assert_eq!(refused.1, "compute-authority-root-non-transferable");
+        refuse_binding_root_proofs(conn, &[grant_cid], tinycloud.encryption())
+            .await
+            .unwrap();
+
+        let now = OffsetDateTime::now_utc();
+        assert!(owner_holds_capabilities_with_encryption(
+            conn,
+            &root_holder,
+            &root.0.capabilities,
+            now,
+            tinycloud.encryption(),
+        )
+        .await
+        .is_err());
+        owner_holds_capabilities_with_encryption(
+            conn,
+            &grant_holder,
+            &grant.0.capabilities,
+            now,
+            tinycloud.encryption(),
+        )
+        .await
+        .unwrap();
+
+        // A row that cannot be decrypted is not owner authority.
+        let other_key = ColumnEncryption::new([4u8; 32]);
+        assert!(owner_holds_capabilities_with_encryption(
+            conn,
+            &grant_holder,
+            &grant.0.capabilities,
+            now,
+            Some(&other_key),
+        )
+        .await
+        .is_err());
+    }
+
+    /// Call accounting runs in a transaction that locks the space live: a
+    /// fenced space is refused and no quota is counted.
+    #[tokio::test]
+    async fn call_accounting_refuses_a_fenced_space_and_counts_nothing() {
+        use tinycloud_compute::binding::NoTemplates;
+        use tinycloud_compute::credential::NoCredentialBinding;
+        use tinycloud_compute::{
+            ComputeConfig, ComputeRouting, NodeDid, NodeProfile, OutputSchema,
+        };
+        use tinycloud_core::models::compute_quota_daily;
+
+        let node = FencedNode::new().await;
+        let space = owner_space();
+        node.host(&space).await;
+        let compute = ComputeService::new(
+            ComputeConfig {
+                enabled: true,
+                profile: NodeProfile::Local,
+                ..ComputeConfig::default()
+            },
+            StaticSecret::new(vec![5; 32]).unwrap(),
+        )
+        .unwrap();
+        let limits = compute
+            .limits_for_space(&space, &QuotaCache::new(None, None))
+            .await
+            .unwrap();
+        // An empty module: admission reads its size and CID only.
+        let wasm = b"\0asm\x01\0\0\0".to_vec();
+        let schema: OutputSchema = serde_json::from_value(json!({
+            "type": "object",
+            "required": ["present"],
+            "properties": { "present": { "type": "boolean" } },
+            "additionalProperties": false
+        }))
+        .unwrap();
+        let spec = BindingSpec {
+            space: space.to_string(),
+            binding_id: "fenced.v1".into(),
+            function_cid: FunctionCid::of(&wasm),
+            output_schema: schema.clone(),
+            input_schema: None,
+            provenance: Provenance::Custom,
+            routing: ComputeRouting::PinnedPrimary {
+                primary: compute.node_did().parse::<NodeDid>().unwrap(),
+            },
+            resource_limits: ResourceRequest::default(),
+            reads_presentation: false,
+        };
+        let confirmation = CustomCodeConfirmation {
+            function_cid: spec.function_cid,
+            output_schema_hash_hex: schema.hash_hex(),
+            confirmed_by: OWNER.into(),
+        };
+        let binding = spec
+            .admit(
+                &wasm,
+                &AdmissionContext {
+                    owner_did: OWNER,
+                    limits: &limits,
+                    templates: &NoTemplates,
+                    credentials: &NoCredentialBinding,
+                    confirmation: Some(&confirmation),
+                },
+            )
+            .unwrap();
+        let admit = || {
+            compute.admit_call(
+                &node.tinycloud,
+                &space,
+                &binding,
+                OWNER,
+                DailyCallLimit::Unlimited,
+                DailyCallLimit::Unlimited,
+                SystemTime::now(),
+            )
+        };
+        let counted = || async {
+            compute_quota_daily::Entity::find()
+                .all(node.tinycloud.connection())
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|row| row.used)
+                .sum::<i64>()
+        };
+
+        assert!(matches!(admit().await, Ok(GateDecision::Execute { .. })));
+        let before = counted().await;
+        assert!(before > 0);
+
+        node.fence(&space).await;
+        assert!(matches!(admit().await, Err(AdmitCallError::SpaceDeleted)));
+        assert_eq!(counted().await, before);
+
+        node.fence.set_serving_ready(false);
+        assert!(matches!(
+            admit().await,
+            Err(AdmitCallError::LifecycleUnavailable)
+        ));
+        assert_eq!(counted().await, before);
+    }
 }

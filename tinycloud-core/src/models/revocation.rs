@@ -264,6 +264,35 @@ pub(crate) async fn chain_revoked<C: ConnectionTrait>(
     Ok(any_revoked(db, &ids).await?)
 }
 
+/// [`chain_revoked`] for a delegation that may not be stored yet: whether
+/// `target`, any of `starts` (the delegations it cites) or any of their
+/// ancestors is revoked, in either store. With no `starts`, only `target`.
+pub async fn chain_revoked_from<C: ConnectionTrait>(
+    db: &C,
+    target: &Hash,
+    starts: &[Hash],
+) -> Result<bool, ChainTraversalError> {
+    let mut ids = if starts.is_empty() {
+        Vec::new()
+    } else {
+        match ancestor_chain_ids_for_roots(db, starts).await {
+            Ok(ids) => ids,
+            Err(ChainTraversalError::LimitExceeded) => {
+                return if any_revoked(db, &[*target]).await? {
+                    Ok(true)
+                } else {
+                    Err(ChainTraversalError::LimitExceeded)
+                };
+            }
+            Err(error) => return Err(error),
+        }
+    };
+    ids.push(*target);
+    ids.sort_by(|left, right| left.as_ref().cmp(right.as_ref()));
+    ids.dedup();
+    Ok(any_revoked(db, &ids).await?)
+}
+
 /// `SELECT 1 WHERE EXISTS(generic) OR EXISTS(policy root)` over `ids`, after
 /// one read of their stored encodings.
 async fn any_revoked<C: ConnectionTrait>(db: &C, ids: &[Hash]) -> Result<bool, DbErr> {
@@ -1542,6 +1571,35 @@ mod tests {
         insert_revocation_of(&db, hash(b"revocation-of-ancestor"), ancestor).await;
 
         assert!(!revoker_may_revoke(&db, target, "did:key:session", proof).await);
+    }
+
+    // A delegation that is not stored yet is revoked through the delegations
+    // it cites and their ancestors, and through its own revocation.
+    #[tokio::test]
+    async fn chain_revoked_from_reads_cited_parents_and_their_ancestors() {
+        let db = database().await;
+        for did in ["did:key:owner", "did:key:session"] {
+            insert_actor(&db, did).await;
+        }
+        let ancestor = hash(b"chain-from-ancestor");
+        let parent = hash(b"chain-from-parent");
+        let target = hash(b"chain-from-target");
+        insert_delegation_between(&db, ancestor, "did:key:owner", "did:key:owner").await;
+        insert_delegation_between(&db, parent, "did:key:owner", "did:key:session").await;
+        insert_link(&db, parent, ancestor).await;
+
+        assert!(!chain_revoked_from(&db, &target, &[parent]).await.unwrap());
+        assert!(!chain_revoked_from(&db, &target, &[]).await.unwrap());
+
+        insert_revocation_of(&db, hash(b"revocation-of-chain-ancestor"), ancestor).await;
+        assert!(!is_revoked(&db, &target).await.unwrap());
+        assert!(!is_revoked(&db, &parent).await.unwrap());
+        assert!(chain_revoked_from(&db, &target, &[parent]).await.unwrap());
+        assert!(!chain_revoked_from(&db, &target, &[]).await.unwrap());
+
+        insert_delegation_between(&db, target, "did:key:session", "did:key:owner").await;
+        insert_revocation_of(&db, hash(b"revocation-of-chain-target"), target).await;
+        assert!(chain_revoked_from(&db, &target, &[]).await.unwrap());
     }
 
     #[tokio::test]

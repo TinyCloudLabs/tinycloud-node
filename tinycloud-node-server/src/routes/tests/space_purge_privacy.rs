@@ -598,3 +598,241 @@ async fn a_delegated_read_sends_the_expected_statements() -> Result<()> {
     );
     Ok(())
 }
+
+/// A signed invocation of `ability` on `resource`, valid for five minutes.
+fn compute_invocation(key: &JWK, issuer: &str, resource: &str, ability: &str) -> Result<String> {
+    use tinycloud_auth::authorization::{make_invocation_from_uris, Cid, InvocationOptions};
+    let expiration = OffsetDateTime::now_utc().unix_timestamp() as f64 + 300.0;
+    Ok(make_invocation_from_uris(
+        [(resource.parse()?, [ability.parse()?])],
+        &Cid::default(),
+        key,
+        issuer,
+        expiration,
+        InvocationOptions {
+            not_before: None,
+            nonce: Some(uuid::Uuid::new_v4().to_string()),
+            facts: None,
+            proof: Some(vec![]),
+        },
+    )?
+    .encode()?)
+}
+
+/// Every compute route answers the space owner `space_deleted` while the
+/// space is being purged and after it was purged, and serves it while live.
+#[tokio::test]
+async fn compute_routes_refuse_a_purging_or_purged_space() -> Result<()> {
+    use tinycloud_compute::binding::Provenance;
+    use tinycloud_compute::limits::ResourceRequest;
+    use tinycloud_compute::{
+        BindingSpec, ComputeConfig, ComputeRouting, FunctionCid, NodeDid, NodeProfile, OutputSchema,
+    };
+    use tinycloud_core::models::{compute_binding, space as space_model};
+    use tinycloud_core::sea_orm::{
+        ActiveModelTrait, ActiveValue::Set, ColumnTrait, EntityTrait, QueryFilter,
+    };
+
+    let mut owner_key = JWK::generate_secp256k1();
+    owner_key.algorithm = Some(tinycloud_auth::ssi::jwk::Algorithm::ES256KR);
+    let owner = tinycloud_auth::resolver::DID_METHODS
+        .generate(&owner_key, "pkh:eip155")
+        .unwrap()
+        .to_string();
+    let issuer = format!("{owner}#blockchainAccountId");
+    let space = SpaceId::new(owner.parse()?, "compute".parse()?)?;
+    let keys = Arc::new(LedgerKeys::new(
+        "test".into(),
+        std::collections::BTreeMap::from([("test".into(), vec![7; 32])]),
+    )?);
+    let (_dirs, rocket, db, fence) = privacy_world(&space, true, keys.clone()).await?;
+    let compute = crate::compute::ComputeService::new(
+        ComputeConfig {
+            enabled: true,
+            profile: NodeProfile::Local,
+            ..ComputeConfig::default()
+        },
+        StaticSecret::new(vec![5; 32]).unwrap(),
+    )
+    .map_err(anyhow::Error::msg)?;
+
+    // A binding registered before the purge begins.
+    let binding_id = "purged.v1";
+    let wasm = b"\0asm\x01\0\0\0".to_vec();
+    let function_cid = FunctionCid::of(&wasm);
+    let output_schema: OutputSchema = serde_json::from_value(serde_json::json!({
+        "type": "object",
+        "required": ["present"],
+        "properties": { "present": { "type": "boolean" } },
+        "additionalProperties": false
+    }))?;
+    let manifest = BindingSpec {
+        space: space.to_string(),
+        binding_id: binding_id.into(),
+        function_cid,
+        output_schema: output_schema.clone(),
+        input_schema: None,
+        provenance: Provenance::Custom,
+        routing: ComputeRouting::PinnedPrimary {
+            primary: compute.node_did().parse::<NodeDid>()?,
+        },
+        resource_limits: ResourceRequest::default(),
+        reads_presentation: false,
+    };
+    let alias = crate::compute::ComputeService::generate_space_alias();
+    compute_binding::ActiveModel {
+        space_id: Set(space.to_string()),
+        binding_id: Set(binding_id.into()),
+        space_alias: Set(alias.clone()),
+        function_cid: Set(function_cid.to_string()),
+        output_schema_hash_hex: Set(output_schema.hash_hex()),
+        manifest_json: Set(serde_json::to_string(&manifest)?),
+        binding_root_cid: Set("bafkreibindingroot".into()),
+        owner_did: Set(owner.clone()),
+        confirmed_by: Set(Some(owner.clone())),
+        created_at: Set("2026-01-01T00:00:00Z".into()),
+        updated_at: Set("2026-01-01T00:00:00Z".into()),
+    }
+    .insert(&db)
+    .await?;
+
+    let rocket = rocket
+        .mount("/", crate::routes::compute::compute_routes())
+        .manage(compute);
+    let client = Client::tracked(rocket).await?;
+    let binding_resource = format!("{space}/compute/bindings/{binding_id}");
+    let auth = |resource: &str, ability: &str| {
+        Header::new(
+            "Authorization",
+            compute_invocation(&owner_key, &issuer, resource, ability).unwrap(),
+        )
+    };
+
+    // Live: the space is served.
+    let listed = client
+        .get(format!("/{space}/compute/bindings"))
+        .header(auth(
+            &format!("{space}/compute/bindings/"),
+            "tinycloud.compute/list",
+        ))
+        .dispatch()
+        .await;
+    assert_eq!(listed.status(), Status::Ok);
+    let got = client
+        .get(format!("/{space}/compute/bindings/{binding_id}"))
+        .header(auth(&binding_resource, "tinycloud.compute/list"))
+        .dispatch()
+        .await;
+    assert_eq!(got.status(), Status::Ok);
+
+    let assert_refused = |stage: &'static str| {
+        let client = &client;
+        let auth = &auth;
+        let space = &space;
+        let alias = &alias;
+        let binding_resource = &binding_resource;
+        let wasm = &wasm;
+        let manifest = &manifest;
+        async move {
+            let artifact_resource = format!("{space}/compute/artifacts/{function_cid}");
+            let responses = [
+                (
+                    "put_artifact",
+                    client
+                        .put(format!("/{space}/compute/artifacts/{function_cid}"))
+                        .header(auth(&artifact_resource, "tinycloud.compute/deploy"))
+                        .body(wasm.clone())
+                        .dispatch()
+                        .await,
+                ),
+                (
+                    "put_binding",
+                    client
+                        .put(format!("/{space}/compute/bindings/{binding_id}"))
+                        .header(auth(binding_resource, "tinycloud.compute/bind"))
+                        .header(ContentType::JSON)
+                        .body(
+                            serde_json::json!({
+                                "manifest": manifest,
+                                "bindingRoot": "unused",
+                            })
+                            .to_string(),
+                        )
+                        .dispatch()
+                        .await,
+                ),
+                (
+                    "invoke_binding",
+                    client
+                        .post(format!("/{space}/compute/bindings/{binding_id}/invoke"))
+                        .header(auth(binding_resource, "tinycloud.compute/execute"))
+                        .header(ContentType::JSON)
+                        .body("{}")
+                        .dispatch()
+                        .await,
+                ),
+                (
+                    "invoke_binding by alias",
+                    client
+                        .post(format!("/{alias}/compute/bindings/{binding_id}/invoke"))
+                        .header(auth(binding_resource, "tinycloud.compute/execute"))
+                        .header(ContentType::JSON)
+                        .body("{}")
+                        .dispatch()
+                        .await,
+                ),
+                (
+                    "list_bindings",
+                    client
+                        .get(format!("/{space}/compute/bindings"))
+                        .header(auth(
+                            &format!("{space}/compute/bindings/"),
+                            "tinycloud.compute/list",
+                        ))
+                        .dispatch()
+                        .await,
+                ),
+                (
+                    "get_binding",
+                    client
+                        .get(format!("/{space}/compute/bindings/{binding_id}"))
+                        .header(auth(binding_resource, "tinycloud.compute/list"))
+                        .dispatch()
+                        .await,
+                ),
+            ];
+            for (route, response) in responses {
+                assert_eq!(response.status(), Status::Gone, "{stage}: {route}");
+                let body: serde_json::Value =
+                    serde_json::from_slice(&response.into_bytes().await.unwrap_or_default())
+                        .unwrap();
+                assert_eq!(
+                    body,
+                    serde_json::json!({"error":{"code":"space_deleted"}}),
+                    "{stage}: {route}"
+                );
+            }
+        }
+    };
+
+    // Purging: the fence is set while the space row remains.
+    let tx = db.begin().await?;
+    fence
+        .fence_hmac(
+            &tx,
+            "space",
+            "test",
+            &keys.target_hmac("test", "space", &space.to_string())?,
+        )
+        .await?;
+    tx.commit().await?;
+    assert_refused("purging").await;
+
+    // Purged: the space row is gone and the fence stays.
+    space_model::Entity::delete_many()
+        .filter(space_model::Column::Id.eq(tinycloud_core::types::SpaceIdWrap(space.clone())))
+        .exec(&db)
+        .await?;
+    assert_refused("purged").await;
+    Ok(())
+}

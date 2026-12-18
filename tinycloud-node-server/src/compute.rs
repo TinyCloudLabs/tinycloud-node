@@ -22,12 +22,14 @@ use tinycloud_auth::ipld_core::cid::Cid;
 use tinycloud_auth::resource::SpaceId;
 use tinycloud_compute::binding::{AdmittedBinding, NoTemplates, TemplateRegistry};
 use tinycloud_compute::credential::{CredentialBinding, NoCredentialBinding};
+use tinycloud_compute::limits::ComputeTier;
 use tinycloud_compute::limits::DailyCallLimit;
 use tinycloud_compute::quota::{QuotaKey, UtcDay};
 use tinycloud_compute::routing::{ComputeRouting, GateDecision, NodeDid, RouteDecision};
 use tinycloud_compute::worker::{NetworkIsolation, WorkerSupervisor};
 use tinycloud_compute::{ComputeConfig, ComputeLimits, ExecutionTier, NodeProfile};
-use tinycloud_core::events::{Delegation, TinyCloudDelegation};
+use tinycloud_core::encryption::ColumnEncryption;
+use tinycloud_core::events::Delegation;
 use tinycloud_core::models::{
     compute_artifact, compute_binding_root, compute_quota_daily, delegation,
 };
@@ -36,6 +38,7 @@ use tinycloud_core::sea_orm::{
     ColumnTrait, ConnectionTrait, DbBackend, DbErr, EntityTrait, Order, QueryFilter, QuerySelect,
     TransactionTrait,
 };
+use tinycloud_core::space_purge_fence::FenceError;
 use tinycloud_core::types::Facts;
 use tinycloud_core::util::DelegationInfo;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
@@ -109,7 +112,7 @@ pub fn info(config: &ComputeConfig) -> Option<ComputeInfo> {
 pub const COMPUTE_BINDING_ROOT_PROFILE: &str = "compute-binding-root/v1";
 
 /// UCAN fact key holding the Half A binding root profile object.
-pub const COMPUTE_ROOT_PROFILE_FACT_KEY: &str = "xyz.tinycloud.compute/root-profile";
+pub const COMPUTE_ROOT_PROFILE_FACT_KEY: &str = delegation::COMPUTE_ROOT_FACT_KEY;
 
 /// Schema identifier emitted on node-signed Compute over Data receipts.
 pub const COMPUTE_RECEIPT_SCHEMA: &str = "tinycloud.compute/receipt/v1";
@@ -134,60 +137,17 @@ pub fn stored_cid(delegation: &Delegation) -> String {
 
 /// Returns `true` when `delegation` carries a Half A `xyz.tinycloud.compute/root-profile` fact.
 pub fn is_compute_binding_root(delegation: &DelegationInfo) -> bool {
-    let TinyCloudDelegation::Ucan(ucan) = &delegation.delegation else {
-        return false;
-    };
-    ucan.payload().facts.as_ref().is_some_and(|facts| {
-        facts.iter().any(|fact| {
-            fact.as_object()
-                .is_some_and(|obj| obj.contains_key(COMPUTE_ROOT_PROFILE_FACT_KEY))
-        })
-    })
-}
-
-#[derive(serde::Deserialize)]
-struct UcanFactsPeek {
-    fct: Option<Vec<UcanFactPeek>>,
-}
-
-#[derive(serde::Deserialize)]
-#[serde(untagged)]
-enum UcanFactPeek {
-    Object(BTreeMap<String, serde::de::IgnoredAny>),
-    Other(serde::de::IgnoredAny),
-}
-
-/// Whether stored plaintext delegation bytes are a UCAN carrying the
-/// `xyz.tinycloud.compute/root-profile` fact. Reads only the JWT payload's
-/// `fct` keys, so ordinary requests skip a full UCAN decode.
-pub(crate) fn delegation_bytes_have_compute_root_fact(bytes: &[u8]) -> bool {
-    let Ok(token) = std::str::from_utf8(bytes) else {
-        return false;
-    };
-    let mut parts = token.trim().split('.');
-    let (Some(_header), Some(payload), Some(_signature), None) =
-        (parts.next(), parts.next(), parts.next(), parts.next())
-    else {
-        return false;
-    };
-    let Ok(decoded) = base64::decode_config(payload, base64::URL_SAFE_NO_PAD) else {
-        return false;
-    };
-    serde_json::from_slice::<UcanFactsPeek>(&decoded).is_ok_and(|peek| {
-        peek.fct.is_some_and(|facts| {
-            facts.iter().any(|fact| {
-                matches!(fact, UcanFactPeek::Object(object)
-                    if object.contains_key(COMPUTE_ROOT_PROFILE_FACT_KEY))
-            })
-        })
-    })
+    delegation::is_compute_root(&delegation.delegation)
 }
 
 /// Policy/auth error-compatible check refusing any proof citing a stored Half A
 /// compute binding root or a delegation bearing `xyz.tinycloud.compute/root-profile`.
+/// Stored serializations are decrypted with `encryption`; a cited row that
+/// cannot be decrypted is refused.
 pub async fn refuse_binding_root_proofs_auth<C: ConnectionTrait>(
     conn: &C,
     parents: &[Cid],
+    encryption: Option<&ColumnEncryption>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     if parents.is_empty() {
         return Ok(());
@@ -207,20 +167,25 @@ pub async fn refuse_binding_root_proofs_auth<C: ConnectionTrait>(
     }
     let parent_hashes: Vec<tinycloud_core::hash::Hash> =
         parents.iter().copied().map(Into::into).collect();
-    let rows: Vec<(Option<Facts>, Vec<u8>)> = delegation::Entity::find()
-        .select_only()
-        .column(delegation::Column::Facts)
-        .column(delegation::Column::Serialization)
-        .filter(delegation::Column::Id.is_in(parent_hashes))
-        .into_tuple()
-        .all(conn)
-        .await?;
-    for (facts, serialization) in rows {
-        if facts
-            .as_ref()
-            .is_some_and(|f| f.0.contains_key(COMPUTE_ROOT_PROFILE_FACT_KEY))
-            || delegation_bytes_have_compute_root_fact(&serialization)
-        {
+    let rows: Vec<(tinycloud_core::hash::Hash, Option<Facts>, Vec<u8>, i16)> =
+        delegation::Entity::find()
+            .select_only()
+            .column(delegation::Column::Id)
+            .column(delegation::Column::Facts)
+            .column(delegation::Column::Serialization)
+            .column(delegation::Column::SerializationFormat)
+            .filter(delegation::Column::Id.is_in(parent_hashes))
+            .into_tuple()
+            .all(conn)
+            .await?;
+    for (id, facts, serialization, serialization_format) in rows {
+        if delegation::stored_row_is_compute_root(
+            &id,
+            facts.as_ref(),
+            &serialization,
+            serialization_format,
+            encryption,
+        ) {
             return Err("compute-authority-root-non-transferable".into());
         }
     }
@@ -232,8 +197,9 @@ pub async fn refuse_binding_root_proofs_auth<C: ConnectionTrait>(
 pub async fn refuse_binding_root_proofs<C: ConnectionTrait>(
     conn: &C,
     parents: &[Cid],
+    encryption: Option<&ColumnEncryption>,
 ) -> Result<(), (Status, String)> {
-    refuse_binding_root_proofs_auth(conn, parents)
+    refuse_binding_root_proofs_auth(conn, parents, encryption)
         .await
         .map_err(|err| match err.downcast_ref::<DbErr>() {
             Some(db) => crate::routes::database_failure(
@@ -279,6 +245,33 @@ fn canonical_json_bytes(value: &Value) -> Vec<u8> {
     let mut out = Vec::new();
     write_canonical_json(value, &mut out);
     out
+}
+
+/// Why [`ComputeService::admit_call`] did not reach a decision.
+#[derive(Debug)]
+pub enum AdmitCallError {
+    /// The space is being purged or has been purged.
+    SpaceDeleted,
+    /// The space lifecycle state could not be read.
+    LifecycleUnavailable,
+    /// The quota accounting transaction failed.
+    Database(String),
+}
+
+impl std::fmt::Display for AdmitCallError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::SpaceDeleted => f.write_str("space deleted"),
+            Self::LifecycleUnavailable => f.write_str("space lifecycle unavailable"),
+            Self::Database(message) => f.write_str(message),
+        }
+    }
+}
+
+impl From<String> for AdmitCallError {
+    fn from(message: String) -> Self {
+        Self::Database(message)
+    }
 }
 
 /// Stateful compute coordinator managed by Rocket for HTTP routes.
@@ -447,16 +440,16 @@ impl ComputeService {
         match self.config.profile {
             NodeProfile::Local => self.config.local.limits().map_err(|e| e.to_string()),
             NodeProfile::Hosted => {
-                let paid = quota_cache
+                // `account_usage` reads only what the quota cache holds;
+                // `get_limit` fetches the space's quota on first sight.
+                quota_cache.get_limit(space).await;
+                let plan = quota_cache
                     .account_usage(space)
                     .await
-                    .and_then(|usage| usage.plan)
-                    .is_some_and(|plan| !plan.eq_ignore_ascii_case("free"));
-                Ok(if paid {
-                    ComputeLimits::PAID
-                } else {
-                    ComputeLimits::FREE
-                })
+                    .and_then(|usage| usage.plan);
+                Ok(ComputeLimits::for_tier(ComputeTier::for_hosted_plan(
+                    plan.as_deref(),
+                )))
             }
         }
     }
@@ -467,16 +460,19 @@ impl ComputeService {
     }
 
     /// Applies pinned-primary routing and atomic daily quota accounting in the
-    /// configured database (`compute_quota_daily`).
+    /// configured database (`compute_quota_daily`). The accounting
+    /// transaction locks `space_id` live against a purge first.
+    #[allow(clippy::too_many_arguments)]
     pub async fn admit_call(
         &self,
         tinycloud: &TinyCloud,
+        space_id: &SpaceId,
         binding: &AdmittedBinding,
         principal: &str,
         space_daily_calls: DailyCallLimit,
         principal_daily_calls: DailyCallLimit,
         now: SystemTime,
-    ) -> Result<GateDecision, String> {
+    ) -> Result<GateDecision, AdmitCallError> {
         if let RouteDecision::Forward { primary } = binding.routing().route(&self.local_did) {
             return Ok(GateDecision::Forward { primary });
         }
@@ -507,6 +503,16 @@ impl ComputeService {
             .begin()
             .await
             .map_err(|e| e.to_string())?;
+        if let Some(fence) = tinycloud.space_purge_fence() {
+            fence
+                .lock_live(&tx, space_id)
+                .await
+                .map_err(|error| match error {
+                    FenceError::Deleted => AdmitCallError::SpaceDeleted,
+                    FenceError::Unavailable => AdmitCallError::LifecycleUnavailable,
+                    FenceError::Database(error) => AdmitCallError::Database(error.to_string()),
+                })?;
+        }
         let backend = tx.get_database_backend();
 
         for (key, _) in &keys {
@@ -666,6 +672,7 @@ impl ComputeService {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tinycloud_core::events::TinyCloudDelegation;
 
     #[test]
     fn worker_dispatch_needs_the_exact_first_argument() {
@@ -728,6 +735,95 @@ mod tests {
         config.compute.profile = NodeProfile::Local;
         let error = crate::resolve_runtime_config(&config).unwrap_err();
         assert_eq!(error.to_string(), "compute requires PostgreSQL or SQLite");
+    }
+
+    #[test]
+    fn startup_refuses_compute_with_replication() {
+        let mut config = crate::config::Config::default();
+        config.replication.enabled = true;
+        assert!(crate::resolve_runtime_config(&config).is_ok());
+        config.compute.enabled = true;
+        config.compute.profile = NodeProfile::Local;
+        let error = crate::resolve_runtime_config(&config).unwrap_err();
+        assert_eq!(error.to_string(), "compute requires single-host mode");
+        config.replication.enabled = false;
+        assert!(crate::resolve_runtime_config(&config).is_ok());
+    }
+
+    /// A quota service answering one request with `body`.
+    async fn quota_service(body: &'static str) -> String {
+        use tokio::io::AsyncWriteExt as _;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(response.as_bytes()).await.unwrap();
+            stream.shutdown().await.unwrap();
+        });
+        url
+    }
+
+    fn hosted_service() -> ComputeService {
+        let config = ComputeConfig {
+            enabled: true,
+            profile: NodeProfile::Hosted,
+            ..ComputeConfig::default()
+        };
+        ComputeService::new(
+            config,
+            tinycloud_core::keys::StaticSecret::new(vec![5; 32]).unwrap(),
+        )
+        .unwrap()
+    }
+
+    fn quota_space() -> SpaceId {
+        "tinycloud:pkh:eip155:1:0x7BD63AA37326a64d458559F44432103e3d6eEDE9:compute"
+            .parse()
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn hosted_limits_fetch_the_plan_on_a_cold_cache() {
+        let url = quota_service(
+            r#"{"storage_limit_bytes":500,"total_used":1,"account_limit_bytes":10,"plan":"paid"}"#,
+        )
+        .await;
+        let cache = QuotaCache::new(None, Some(url));
+        let limits = hosted_service()
+            .limits_for_space(&quota_space(), &cache)
+            .await
+            .unwrap();
+        assert_eq!(limits, ComputeLimits::PAID);
+    }
+
+    #[tokio::test]
+    async fn hosted_limits_are_free_for_an_empty_or_unknown_plan() {
+        for body in [
+            r#"{"storage_limit_bytes":500,"total_used":1,"account_limit_bytes":10,"plan":""}"#,
+            r#"{"storage_limit_bytes":500,"total_used":1,"account_limit_bytes":10,"plan":"enterprise"}"#,
+            r#"{"storage_limit_bytes":500,"total_used":1,"account_limit_bytes":10,"plan":"PAID"}"#,
+            r#"{"storage_limit_bytes":500,"total_used":1,"account_limit_bytes":10}"#,
+        ] {
+            let cache = QuotaCache::new(None, Some(quota_service(body).await));
+            let limits = hosted_service()
+                .limits_for_space(&quota_space(), &cache)
+                .await
+                .unwrap();
+            assert_eq!(limits, ComputeLimits::FREE, "plan in {body}");
+        }
+        let unconfigured = QuotaCache::new(None, None);
+        assert_eq!(
+            hosted_service()
+                .limits_for_space(&quota_space(), &unconfigured)
+                .await
+                .unwrap(),
+            ComputeLimits::FREE
+        );
     }
 
     #[test]
@@ -998,7 +1094,7 @@ mod tests {
         // Even with NO compute_binding_root row and a non-0x55 (dag-cbor 0x71) CID,
         // delegation fact/serialization fallback refuses the proof.
         let non_raw_cid = hash.to_cid(0x71);
-        let err = refuse_binding_root_proofs(&db, &[non_raw_cid])
+        let err = refuse_binding_root_proofs(&db, &[non_raw_cid], None)
             .await
             .unwrap_err();
         assert_eq!(err.0, Status::Unauthorized);

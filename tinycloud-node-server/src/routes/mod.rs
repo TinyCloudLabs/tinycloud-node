@@ -693,8 +693,12 @@ pub async fn create_signed_kv_url(
     policy_v3: &State<crate::policy_v3::PolicyV3Runtime>,
 ) -> Result<Json<SignedKvUrlResponse>, InvokeError> {
     let invocation_info = invocation.0 .0.clone();
-    crate::compute::refuse_binding_root_proofs(tinycloud.connection(), &invocation_info.parents)
-        .await?;
+    crate::compute::refuse_binding_root_proofs(
+        tinycloud.connection(),
+        &invocation_info.parents,
+        tinycloud.encryption(),
+    )
+    .await?;
     verify_auth("server.signed_kv.auth", invocation.0, tinycloud).await?;
     // Same policy gate as `/invoke`. A policy-session invocation lives at most
     // 60 s, and the ticket never outlives it, so a revoked policy stops new
@@ -920,7 +924,12 @@ pub async fn delegation_status(
     // ancestors must not be `terminal` or `invalid`). Proofless party access
     // (`auth.parents.is_empty()`) is unaffected.
     if !auth.parents.is_empty() {
-        crate::compute::refuse_binding_root_proofs(tinycloud.connection(), &auth.parents).await?;
+        crate::compute::refuse_binding_root_proofs(
+            tinycloud.connection(),
+            &auth.parents,
+            tinycloud.encryption(),
+        )
+        .await?;
         tinycloud
             .preflight_proof_modes(&auth.parents)
             .await
@@ -1019,7 +1028,12 @@ pub async fn delegation_query(
             format!("Invalid delegation query: {error}"),
         )
     })?;
-    crate::compute::refuse_binding_root_proofs(tinycloud.connection(), &auth.parents).await?;
+    crate::compute::refuse_binding_root_proofs(
+        tinycloud.connection(),
+        &auth.parents,
+        tinycloud.encryption(),
+    )
+    .await?;
 
     tinycloud
         .query_account_delegations(auth, &request)

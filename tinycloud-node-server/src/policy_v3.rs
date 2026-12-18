@@ -57,7 +57,7 @@ use crate::{
     delivery_link::{open_link_record, utc_millis, ShortLink},
     links_fetch::{LinkFetchError, LinkRecordFetcher},
 };
-use tinycloud_core::encryption::{maybe_decrypt_cow, RowBinding};
+use tinycloud_core::encryption::{maybe_decrypt_cow, ColumnEncryption, RowBinding};
 
 #[derive(Deserialize)]
 struct UcanFactsPeek {
@@ -142,20 +142,13 @@ impl ParentProbeRow {
     /// Whether the stored parent carries the compute binding root-profile
     /// fact, read from the already-loaded row with no further statements.
     fn has_compute_root_fact(&self, tinycloud: &crate::TinyCloud) -> bool {
-        if self.facts.as_ref().is_some_and(|facts| {
-            facts
-                .0
-                .contains_key(crate::compute::COMPUTE_ROOT_PROFILE_FACT_KEY)
-        }) {
-            return true;
-        }
-        maybe_decrypt_cow(
-            tinycloud.encryption(),
+        delegation_model::stored_row_is_compute_root(
+            &self.id,
+            self.facts.as_ref(),
             &self.serialization,
-            RowBinding::new("delegation", "serialization", &[self.id.as_ref()]),
             self.serialization_format,
+            tinycloud.encryption(),
         )
-        .is_ok_and(|plaintext| crate::compute::delegation_bytes_have_compute_root_fact(&plaintext))
     }
 }
 
@@ -570,7 +563,12 @@ impl PolicyV3Runtime {
         if crate::compute::is_compute_binding_root(&event.0) {
             return Err("compute-authority-root-non-transferable".into());
         }
-        crate::compute::refuse_binding_root_proofs_auth(&self.conn, &event.0.parents).await?;
+        crate::compute::refuse_binding_root_proofs_auth(
+            &self.conn,
+            &event.0.parents,
+            tinycloud.encryption(),
+        )
+        .await?;
         if is_policy_session(&event.0) {
             if event.0.parents.len() == 2 {
                 return self.first_admission_allowed(tinycloud, event).await;
@@ -635,11 +633,12 @@ impl PolicyV3Runtime {
     pub(crate) async fn refuse_policy_root_proofs(
         &self,
         parents: &[tinycloud_auth::ipld_core::cid::Cid],
+        encryption: Option<&ColumnEncryption>,
     ) -> Result<(), AuthorizationError> {
         if parents.is_empty() {
             return Ok(());
         }
-        crate::compute::refuse_binding_root_proofs_auth(&self.conn, parents).await?;
+        crate::compute::refuse_binding_root_proofs_auth(&self.conn, parents, encryption).await?;
         let parent_cids = parents.iter().copied().map(stored_cid).collect::<Vec<_>>();
         if policy_v3_root::Entity::find()
             .filter(policy_v3_root::Column::RootCid.is_in(parent_cids))
@@ -668,7 +667,8 @@ impl PolicyV3Runtime {
             // Reject before ordinary fallback: D_enforce's audience is the
             // enforcer, so an enforcer-signed invocation would otherwise collapse AND.
             // This also refuses compute binding root proofs.
-            self.refuse_policy_root_proofs(&invocation.parents).await?;
+            self.refuse_policy_root_proofs(&invocation.parents, tinycloud.encryption())
+                .await?;
             let parent_cids = invocation
                 .parents
                 .iter()
@@ -1155,11 +1155,16 @@ impl PolicyV3Runtime {
 /// containment). A policy session or root is never owner authority: a
 /// recipient could otherwise re-publish what it was shared under a policy of
 /// its own that the original owner cannot revoke.
-pub(crate) async fn owner_holds_capabilities<C: ConnectionTrait>(
+///
+/// Candidate delegations are read with `encryption`; one that names or
+/// carries a compute binding root profile, or whose serialization cannot be
+/// decrypted, is not owner authority.
+pub(crate) async fn owner_holds_capabilities_with_encryption<C: ConnectionTrait>(
     conn: &C,
     owner_did: &str,
     capabilities: &[tinycloud_core::util::Capability],
     at: OffsetDateTime,
+    encryption: Option<&ColumnEncryption>,
 ) -> Result<(), AuthorizationError> {
     let rows = delegation_model::Entity::find()
         .filter(
@@ -1186,8 +1191,13 @@ pub(crate) async fn owner_holds_capabilities<C: ConnectionTrait>(
             !row.facts.as_ref().is_some_and(|facts| {
                 facts.0.contains_key("xyz.tinycloud.policy/session-fact")
                     || facts.0.contains_key("xyz.tinycloud.policy/root-profile")
-                    || facts.0.contains_key("xyz.tinycloud.compute/root-profile")
-            })
+            }) && !delegation_model::stored_row_is_compute_root(
+                &row.id,
+                row.facts.as_ref(),
+                &row.serialization,
+                row.serialization_format,
+                encryption,
+            )
         })
         .collect::<Vec<_>>();
     let candidate_cids = non_policy
@@ -1233,6 +1243,18 @@ pub(crate) async fn owner_holds_capabilities<C: ConnectionTrait>(
         return Err("policy-owner-not-authorized".into());
     }
     Ok(())
+}
+
+/// [`owner_holds_capabilities_with_encryption`] over a database without
+/// column encryption.
+#[cfg(test)]
+pub(crate) async fn owner_holds_capabilities<C: ConnectionTrait>(
+    conn: &C,
+    owner_did: &str,
+    capabilities: &[tinycloud_core::util::Capability],
+    at: OffsetDateTime,
+) -> Result<(), AuthorizationError> {
+    owner_holds_capabilities_with_encryption(conn, owner_did, capabilities, at, None).await
 }
 
 /// The CID a cited proof names a delegation by, in the form the graph and the
@@ -2608,11 +2630,12 @@ pub async fn register_policy(
         .and_then(Value::as_str)
         .ok_or((Status::BadRequest, "policy-owner-missing".into()))?;
     for root in [&policy_root, &enforcement_root] {
-        owner_holds_capabilities(
+        owner_holds_capabilities_with_encryption(
             &runtime.conn,
             owner_did,
             &root.0.capabilities,
             OffsetDateTime::now_utc(),
+            tinycloud.encryption(),
         )
         .await
         .map_err(authorization_failure)?;
@@ -2998,11 +3021,12 @@ pub async fn mint(
     let registered_at = parse_time(&registration.registered_at)
         .map_err(|_| (Status::Forbidden, "policy-registration-invalid".into()))?;
     for root in [&policy_root, &enforcement_root] {
-        owner_holds_capabilities(
+        owner_holds_capabilities_with_encryption(
             &runtime.conn,
             &registration.owner_did,
             &root.0.capabilities,
             registered_at,
+            tinycloud.encryption(),
         )
         .await
         .map_err(authorization_failure)?;

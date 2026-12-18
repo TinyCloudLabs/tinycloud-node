@@ -721,6 +721,15 @@ mod replicated_auth_disposition_tests {
             ReplicatedAuthDisposition::Retry
         );
     }
+
+    #[test]
+    fn compute_binding_root_refusal_is_skipped() {
+        assert_eq!(
+            Error::InvalidDelegation(delegation::DelegationError::ComputeRootNonTransferable)
+                .replicated_auth_disposition(),
+            ReplicatedAuthDisposition::Skip
+        );
+    }
 }
 
 #[non_exhaustive]
@@ -1552,6 +1561,38 @@ impl<C, B, K> SpaceDatabase<C, B, K> {
     /// Column encryption configuration, if enabled on this node.
     pub fn encryption(&self) -> Option<&ColumnEncryption> {
         self.encryption.as_ref()
+    }
+
+    /// Whether a SQL capability in a delegation may carry the delegated
+    /// `tables` / `columns` / `readOnly` caveat form on this node.
+    pub fn delegated_sql_caveats(&self) -> bool {
+        self.delegated_sql_caveats
+    }
+
+    /// Whether the issuer of a stored compute binding root still holds what
+    /// it grants, by this node's delegation rules (see
+    /// [`delegation::issuer_holds_grant`]).
+    pub async fn compute_root_issuer_holds_grant<T: ConnectionTrait>(
+        &self,
+        db: &T,
+        root: &DelegationInfo,
+    ) -> Result<(), delegation::Error> {
+        let renewal_identity = self.renewal_identity.as_ref().map(|identity| {
+            (
+                identity.stable_node_did.as_str(),
+                identity.renewer_did.as_str(),
+                identity.epoch,
+            )
+        });
+        delegation::issuer_holds_grant(
+            db,
+            root,
+            self.delegated_sql_caveats,
+            self.named_keys,
+            renewal_identity,
+            self.encryption.as_ref(),
+        )
+        .await
     }
 
     /// Share the SQL/DuckDB cutover fence cache with all node data paths.
@@ -3518,6 +3559,31 @@ where
         delegations: Vec<Delegation>,
         verified: &PreVerified,
     ) -> Result<TransactResult, TxError<B, K>> {
+        self.delegate_batch_in_transaction_logged(tx, delegations, verified, self.host_log_ctx())
+            .await
+    }
+
+    /// As [`Self::delegate_batch_in_transaction_verified`] for delegations
+    /// held by this host alone, such as compute binding roots: the batch is
+    /// registered without appending a host-log `auth` entry, so it is not
+    /// served to replication peers.
+    pub async fn delegate_local_batch_in_transaction_verified(
+        &self,
+        tx: &DatabaseTransaction,
+        delegations: Vec<Delegation>,
+        verified: &PreVerified,
+    ) -> Result<TransactResult, TxError<B, K>> {
+        self.delegate_batch_in_transaction_logged(tx, delegations, verified, None)
+            .await
+    }
+
+    async fn delegate_batch_in_transaction_logged(
+        &self,
+        tx: &DatabaseTransaction,
+        delegations: Vec<Delegation>,
+        verified: &PreVerified,
+        host_log: Option<(&crate::hlc::HlcClock, &crate::host_log::HostSigner)>,
+    ) -> Result<TransactResult, TxError<B, K>> {
         if let Some(seed) = self.secrets.renewal_seed() {
             let renewer_did = crate::renewal::renewal_identity_from_seed(seed).0;
             if let Some(delegation) = delegations
@@ -3550,7 +3616,7 @@ where
             self.space_purge_fence.as_deref(),
             verified,
             registry_spaces.as_ref(),
-            self.host_log_ctx(),
+            host_log,
         )
         .await
     }
@@ -4214,6 +4280,12 @@ where
         let parsed = tinycloud_auth::authorization::TinyCloudDelegation::from_bytes(raw_bytes)?;
         let info = DelegationInfo::try_from(parsed)
             .map_err(|e| TxError::InvalidReplicatedObject(format!("delegation payload: {e}")))?;
+        // A compute binding root is held by the host it was bound on.
+        if delegation::is_compute_root(&info.delegation) {
+            return Err(TxError::InvalidDelegation(
+                delegation::DelegationError::ComputeRootNonTransferable,
+            ));
+        }
         let delegation = Delegation::from_raw_bytes(info, raw_bytes.to_vec());
         let verified = PreVerified::replicated_delegation(&delegation).await?;
         self.transact_verified_with_host_log(
@@ -20579,5 +20651,299 @@ mod replicated_auth_tests {
             .await
             .is_err());
         assert!(!stored(&conn, &fresh).await);
+    }
+
+    /// A UCAN delegation valid for the next ten minutes carrying `facts`.
+    fn signed_delegation_with_facts(
+        issuer: &JWK,
+        audience: &str,
+        resource: &str,
+        parents: &[tinycloud_auth::ipld_core::cid::Cid],
+        facts: Option<Vec<serde_json::Value>>,
+    ) -> Vec<u8> {
+        let mut caps = Capabilities::<serde_json::Value>::new();
+        caps.with_action(
+            resource.parse().unwrap(),
+            "tinycloud.kv/get".parse().unwrap(),
+            [std::collections::BTreeMap::new()],
+        );
+        let (_, vm) = did_and_vm(issuer);
+        let now = OffsetDateTime::now_utc().unix_timestamp();
+        Payload::<serde_json::Value> {
+            issuer: vm.parse().unwrap(),
+            audience: audience.parse().unwrap(),
+            not_before: Some(NumericDate::try_from_seconds((now - 60) as f64).unwrap()),
+            expiration: NumericDate::try_from_seconds((now + 600) as f64).unwrap(),
+            nonce: Some(uuid::Uuid::new_v4().to_string()),
+            facts,
+            proof: parents.to_vec(),
+            attenuation: caps,
+        }
+        .sign(Algorithm::EdDSA, issuer)
+        .unwrap()
+        .encode()
+        .unwrap()
+        .into_bytes()
+    }
+
+    fn compute_root_facts() -> Option<Vec<serde_json::Value>> {
+        Some(vec![serde_json::json!({
+            delegation::COMPUTE_ROOT_FACT_KEY: {
+                "profile": "compute-binding-root/v1",
+                "bindingId": "b1",
+            }
+        })])
+    }
+
+    fn parsed(bytes: &[u8]) -> Delegation {
+        let parsed = tinycloud_auth::authorization::TinyCloudDelegation::from_bytes(bytes).unwrap();
+        Delegation::from_raw_bytes(DelegationInfo::try_from(parsed).unwrap(), bytes.to_vec())
+    }
+
+    async fn host_log_rows(conn: &sea_orm::DbConn) -> usize {
+        crate::models::host_log::Entity::find()
+            .all(conn)
+            .await
+            .unwrap()
+            .len()
+    }
+
+    fn is_compute_root_refusal(
+        result: Result<TransactResult, TxError<MemoryStore, StaticSecret>>,
+    ) -> bool {
+        matches!(
+            result,
+            Err(TxError::InvalidDelegation(
+                delegation::DelegationError::ComputeRootNonTransferable
+            ))
+        )
+    }
+
+    /// A replicated compute binding root is refused with a disposition that
+    /// skips it, and nothing is stored.
+    #[tokio::test]
+    async fn replicated_compute_binding_root_is_skipped() {
+        let conn = Database::connect(ConnectOptions::new("sqlite::memory:".to_string()))
+            .await
+            .unwrap();
+        let db = SpaceDatabase::new(
+            conn.clone(),
+            MemoryStore::default(),
+            StaticSecret::new([0u8; 32].to_vec()).unwrap(),
+        )
+        .await
+        .unwrap();
+        let owner = JWK::generate_ed25519().unwrap();
+        let (owner_did, _) = did_and_vm(&owner);
+        let (node_did, _) = did_and_vm(&JWK::generate_ed25519().unwrap());
+        let resource = format!(
+            "tinycloud:{}:default/kv/items/x",
+            owner_did.strip_prefix("did:").unwrap()
+        );
+        let root =
+            signed_delegation_with_facts(&owner, &node_did, &resource, &[], compute_root_facts());
+        let error = db.apply_replicated_delegation(&root).await.unwrap_err();
+        assert!(
+            matches!(
+                error,
+                TxError::InvalidDelegation(delegation::DelegationError::ComputeRootNonTransferable)
+            ),
+            "unexpected refusal: {error}"
+        );
+        assert_eq!(
+            error.replicated_auth_disposition(),
+            ReplicatedAuthDisposition::Skip
+        );
+        assert!(!stored(&conn, &root).await);
+
+        // An ordinary delegation from the same issuer is still applied.
+        let plain = signed_delegation_with_facts(&owner, &node_did, &resource, &[], None);
+        if let Err(error) = db.apply_replicated_delegation(&plain).await {
+            panic!("an ordinary replicated delegation is stored: {error}");
+        }
+        assert!(stored(&conn, &plain).await);
+    }
+
+    /// A compute binding root registered for this host alone appends no
+    /// host-log entry; an ordinary delegation in the same kind of
+    /// transaction does.
+    #[tokio::test]
+    async fn local_delegation_batch_appends_no_host_log_entry() {
+        let conn = Database::connect(ConnectOptions::new("sqlite::memory:".to_string()))
+            .await
+            .unwrap();
+        let db = SpaceDatabase::new(
+            conn.clone(),
+            MemoryStore::default(),
+            StaticSecret::new([0u8; 32].to_vec()).unwrap(),
+        )
+        .await
+        .unwrap()
+        .with_host_log(true);
+        let owner = JWK::generate_ed25519().unwrap();
+        let (owner_did, _) = did_and_vm(&owner);
+        let (node_did, _) = did_and_vm(&JWK::generate_ed25519().unwrap());
+        let resource = format!(
+            "tinycloud:{}:default/kv/items/x",
+            owner_did.strip_prefix("did:").unwrap()
+        );
+        let space: SpaceId = format!(
+            "tinycloud:{}:default",
+            owner_did.strip_prefix("did:").unwrap()
+        )
+        .parse()
+        .unwrap();
+        space::ActiveModel {
+            id: Set(SpaceIdWrap(space)),
+        }
+        .insert(&conn)
+        .await
+        .unwrap();
+
+        let plain = signed_delegation_with_facts(&owner, &node_did, &resource, &[], None);
+        let tx = conn.begin().await.unwrap();
+        let result = db
+            .delegate_batch_in_transaction_verified(
+                &tx,
+                vec![parsed(&plain)],
+                &PreVerified::default(),
+            )
+            .await;
+        assert!(result.is_ok(), "batch stored");
+        tx.commit().await.unwrap();
+        let logged = host_log_rows(&conn).await;
+        assert!(
+            logged > 0,
+            "an ordinary delegation appends a host-log entry"
+        );
+
+        let root =
+            signed_delegation_with_facts(&owner, &node_did, &resource, &[], compute_root_facts());
+        let tx = conn.begin().await.unwrap();
+        let result = db
+            .delegate_local_batch_in_transaction_verified(
+                &tx,
+                vec![parsed(&root)],
+                &PreVerified::default(),
+            )
+            .await;
+        assert!(result.is_ok(), "batch stored");
+        tx.commit().await.unwrap();
+        assert!(stored(&conn, &root).await);
+        assert_eq!(host_log_rows(&conn).await, logged);
+    }
+
+    /// A stored compute binding root has its profile fact indexed and is
+    /// refused as a parent, including a row stored encrypted at rest with no
+    /// fact index.
+    #[tokio::test]
+    async fn compute_binding_root_is_never_a_parent() {
+        let conn = Database::connect(ConnectOptions::new("sqlite::memory:".to_string()))
+            .await
+            .unwrap();
+        let encryption = ColumnEncryption::new([9u8; 32]);
+        let db = SpaceDatabase::new_with_encryption(
+            conn.clone(),
+            MemoryStore::default(),
+            StaticSecret::new([0u8; 32].to_vec()).unwrap(),
+            Some(encryption.clone()),
+        )
+        .await
+        .unwrap();
+        let owner = JWK::generate_ed25519().unwrap();
+        let (owner_did, _) = did_and_vm(&owner);
+        let session = JWK::generate_ed25519().unwrap();
+        let (session_did, _) = did_and_vm(&session);
+        let (other_did, _) = did_and_vm(&JWK::generate_ed25519().unwrap());
+        let resource = format!(
+            "tinycloud:{}:default/kv/items/x",
+            owner_did.strip_prefix("did:").unwrap()
+        );
+
+        let root = signed_delegation_with_facts(
+            &owner,
+            &session_did,
+            &resource,
+            &[],
+            compute_root_facts(),
+        );
+        assert!(db.delegate(parsed(&root)).await.is_ok());
+        let root_id = crate::hash::hash(&root);
+        let row = delegation::Entity::find_by_id(root_id)
+            .one(&conn)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(row
+            .facts
+            .as_ref()
+            .is_some_and(|facts| facts.0.contains_key(delegation::COMPUTE_ROOT_FACT_KEY)));
+        assert_ne!(row.serialization, root, "serialization is stored encrypted");
+
+        let root_cid = root_id.to_cid(0x55);
+        let child =
+            signed_delegation_with_facts(&session, &other_did, &resource, &[root_cid], None);
+        assert!(is_compute_root_refusal(db.delegate(parsed(&child)).await));
+        let owner_child =
+            signed_delegation_with_facts(&owner, &other_did, &resource, &[root_cid], None);
+        assert!(is_compute_root_refusal(
+            db.delegate(parsed(&owner_child)).await
+        ));
+
+        // A row stored before the fact was indexed is read from its
+        // encrypted serialization.
+        delegation::Entity::update_many()
+            .col_expr(
+                delegation::Column::Facts,
+                sea_orm::sea_query::Expr::value(Option::<String>::None),
+            )
+            .filter(delegation::Column::Id.eq(root_id))
+            .exec(&conn)
+            .await
+            .unwrap();
+        let unindexed = delegation::Entity::find_by_id(root_id)
+            .one(&conn)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(unindexed.facts.is_none());
+        assert!(delegation::stored_row_is_compute_root(
+            &unindexed.id,
+            None,
+            &unindexed.serialization,
+            unindexed.serialization_format,
+            Some(&encryption),
+        ));
+        assert!(delegation::stored_row_is_compute_root(
+            &unindexed.id,
+            None,
+            &unindexed.serialization,
+            unindexed.serialization_format,
+            None,
+        ));
+        let child =
+            signed_delegation_with_facts(&session, &other_did, &resource, &[root_cid], None);
+        assert!(is_compute_root_refusal(db.delegate(parsed(&child)).await));
+        assert!(!stored(&conn, &child).await);
+
+        // An ordinary parent is still accepted.
+        let grant = signed_delegation_with_facts(&owner, &session_did, &resource, &[], None);
+        assert!(db.delegate(parsed(&grant)).await.is_ok());
+        let grant_cid = crate::hash::hash(&grant).to_cid(0x55);
+        let child =
+            signed_delegation_with_facts(&session, &other_did, &resource, &[grant_cid], None);
+        assert!(db.delegate(parsed(&child)).await.is_ok());
+        let grant_row = delegation::Entity::find_by_id(crate::hash::hash(&grant))
+            .one(&conn)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!delegation::stored_row_is_compute_root(
+            &grant_row.id,
+            grant_row.facts.as_ref(),
+            &grant_row.serialization,
+            grant_row.serialization_format,
+            Some(&encryption),
+        ));
     }
 }
