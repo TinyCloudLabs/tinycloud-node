@@ -1958,10 +1958,14 @@ async fn app_with_control_inner(
         Ok(ledger) => ledger.map(Arc::new),
         Err(error) => {
             ::tracing::error!(
-                event = "signing_deletion_ledger_open_failed",
+                event = "deletion_ledger_open_failed",
                 error_kind = error.kind(),
-                compute_enabled = tinycloud_config.compute.enabled,
-                "signing deletion ledger could not be opened"
+                "deletion ledger could not be opened: {}",
+                if tinycloud_config.compute.enabled {
+                    "signing deletion ledger; compute is on, so the node does not start"
+                } else {
+                    "signing deletion ledger; compute is off; the node serves"
+                }
             );
             if tinycloud_config.compute.enabled {
                 anyhow::bail!("signing_deletion_ledger_open_failed: {error}");
@@ -1972,10 +1976,14 @@ async fn app_with_control_inner(
     if let Some(ledger) = &signing_deletion_ledger {
         if let Err(error) = ledger.replay_at_start(&seed_conn).await {
             ::tracing::error!(
-                event = "signing_deletion_ledger_replay_failed",
+                event = "deletion_ledger_replay_failed",
                 error_kind = error.kind(),
-                compute_enabled = tinycloud_config.compute.enabled,
-                "signing deletion ledger replay failed"
+                "deletion ledger replay failed: {}",
+                if tinycloud_config.compute.enabled {
+                    "signing deletion ledger; compute is on, so the node does not start"
+                } else {
+                    "signing deletion ledger; compute is off; the node serves"
+                }
             );
             if tinycloud_config.compute.enabled {
                 anyhow::bail!("signing_deletion_ledger_replay_failed: {error}");
