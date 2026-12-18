@@ -1615,7 +1615,9 @@ async fn pending_auth_entry_whose_target_never_arrives_is_dropped() -> Result<()
     )?;
     post_delegation(&client, &node_a, &p_tok).await?;
     post_delegation(&client, &node_b, &p_tok).await?;
-    let (q_tok, q_cid) = sign_delegation(&x, &y_did, &[(&kv_p, "tinycloud.kv/get")], &[p_cid])?;
+    // Shorter than P's lifetime so Q never outlives its parent.
+    let (q_tok, q_cid) =
+        sign_delegation_for(&x, &y_did, &[(&kv_p, "tinycloud.kv/get")], &[p_cid], 1800)?;
     post_delegation(&client, &node_a, &q_tok).await?;
     let revoke_q = sign_revocation(&x, &node_did_a, &q_cid)?;
     let resp = client
