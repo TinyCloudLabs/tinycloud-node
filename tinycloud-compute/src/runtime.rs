@@ -36,7 +36,7 @@ pub use crate::wasi::{HostCallError, HostCallHandler};
 /// The default epoch tick.
 pub const DEFAULT_EPOCH_TICK: Duration = Duration::from_millis(10);
 /// Pinned Wasmtime version recorded in precompiled artifact cache metadata.
-pub const WASMTIME_VERSION: &str = "51.0.1";
+pub const WASMTIME_VERSION: &str = "51.0.2";
 const MAX_TABLES: usize = 4;
 
 /// The code generator a call runs on.
