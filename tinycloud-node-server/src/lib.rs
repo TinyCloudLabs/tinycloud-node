@@ -5879,6 +5879,71 @@ mod retention_archive_sweep_tests {
     }
 
     #[tokio::test]
+    async fn archive_allows_at_rest_mode_off_with_env_root_and_chunked_sql_artifacts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = config::Config::default();
+        cfg.storage.datadir = tmp.path().join("data");
+        cfg.storage.resolve();
+        cfg.retention.enabled = true;
+        cfg.retention.read_audit_archive.enabled = true;
+        cfg.retention.read_audit_archive.retention_days = Some(30);
+        cfg.retention.read_audit_archive.store = Some(ReadAuditArchiveStoreConfig::Local {
+            path: tmp.path().join("read-audit-archive"),
+        });
+        cfg.storage.sql.chunked_artifacts = true;
+        cfg.storage.sql.chunked_artifact_max_bytes =
+            rocket::data::ByteUnit::Byte(320 * 1024 * 1024);
+        cfg.storage.sql.chunked_account_max_bytes =
+            rocket::data::ByteUnit::Byte(4 * 1024 * 1024 * 1024);
+        cfg.at_rest.mode = tinycloud_core::at_rest::AtRestMode::Off;
+        cfg.at_rest.root_source = config::AtRestRootSource::Env;
+
+        cfg.validate_retention_read_audit_archive().unwrap();
+
+        let env_key_bytes: [u8; 32] =
+            std::array::from_fn(|i| (i as u8).wrapping_mul(7).wrapping_add(3));
+        let env_key_b64 = base64::encode(env_key_bytes);
+        let root_env = at_rest::RootEnv::new(Some(zeroize::Zeroizing::new(env_key_b64)), None);
+        at_rest::check_config(
+            &cfg.at_rest,
+            None,
+            at_rest::STORAGE_SEALS_EVERY_WRITE,
+            cfg.storage.sql.chunked_artifacts,
+            at_rest::TeeState {
+                indicated: None,
+                present: false,
+            },
+        )
+        .unwrap();
+
+        let db = Database::connect("sqlite::memory:").await.unwrap();
+        Migrator::up(&db, None).await.unwrap();
+        let seed_conn = tinycloud_core::RecoveringConnection::new(db.clone());
+
+        let runtime = at_rest::AtRestRuntime::new(&cfg.at_rest);
+        runtime.declare_seal_path(at_rest::SealPath::Blocks);
+        runtime.declare_seal_path(at_rest::SealPath::SqlArtifacts);
+        at_rest::setup(
+            &runtime,
+            &cfg.at_rest,
+            &cfg.storage,
+            &[0x11u8; 32],
+            &root_env,
+            seed_conn,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+        assert!(validate_read_audit_archive_boot(&cfg, &runtime)
+            .unwrap()
+            .is_some());
+    }
+
+    #[tokio::test]
     async fn sweeper_emits_bounded_retention_archive_failed_event_and_skips_expired_lookback_partitions(
     ) {
         use std::sync::{Arc, Mutex};

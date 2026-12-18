@@ -261,20 +261,35 @@ So, for any release whose migrations create tables:
    previous binary restart-loops on the unknown `seaql_migrations` rows, so the
    posture for a release carrying them is fix-forward only.
 
-### Verify out-of-band indexes after every node deploy (TC-2062)
+### Verify out-of-band indexes before and after deploy (TC-2062)
 
-Because these indexes are performance-only, a missing one raises no error: the
-node boots, serves and logs one warning, and the affected queries stay slow. Run
-this read-only check after **every** node deploy, on the PlanetScale primary:
+On every node deploy, verify both sets of operator-built indexes on the PlanetScale primary:
+
+1. Performance-only indexes (missing indexes log one warning and keep queries slower until created):
 
 ```sql
 SELECT c.relname, i.indisvalid, i.indisready, i.indislive FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid WHERE c.relname IN ('idx_current_kv_space_deleted_key_c','idx_kv_write_space_value');
 ```
 
-Expect **two rows, every flag `t`**. A missing row, or any `f`, is fixed with
-the statement in that index's own section below (build, or drop and redo for an
-invalid one), **before the next deploy**. Add a row to the `IN (...)` list
-whenever a section here introduces another operator-built index.
+Expect **two rows, every flag `t`**. A missing row, or any `f`, is fixed with the statement in that index's own section below before the next deploy.
+
+2. Boot-required Part 2B indexes (`m20261211_000000_invocation_issued_at_index`, `m20261211_010000_consolidate_epoch_order_and_ability_pks`):
+
+- **Pre-deploy (before `m20261211_010000` has applied):** check the three pre-built indexes directly:
+
+```sql
+SELECT c.relname, i.indisunique, i.indisvalid, i.indisready, i.indislive FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid WHERE c.relname IN ('idx_invocation_issued_at','idx_epoch_order_pk_space_parent_child','idx_ability_pk_delegation_ability_resource') ORDER BY c.relname;
+```
+
+Expect **three rows, every validity/readiness/liveness flag `t`** (`indisunique = f` on `idx_invocation_issued_at`, `t` on the two unique indexes). Fix any missing or `f` index using the Part 2B section below **before deploying**.
+
+- **Post-deploy (after `m20261211_010000` has applied):** `ALTER TABLE ... ADD CONSTRAINT ... PRIMARY KEY USING INDEX` renames the backing indexes in `pg_class` to `pk-epoch_order` (columns `space, parent, child`) and `pk-ability` (columns `delegation, ability, resource`), while `idx_invocation_issued_at` keeps its name. Check all three post-swap rows instead of the pre-swap unique index names (do **not** recreate `idx_epoch_order_pk_*` or `idx_ability_pk_*` once `pk-epoch_order` and `pk-ability` are active on those key columns):
+
+```sql
+SELECT c.relname, pg_get_indexdef(i.indexrelid), i.indisunique, i.indisvalid, i.indisready, i.indislive FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid WHERE c.relname IN ('idx_invocation_issued_at','pk-epoch_order','pk-ability') ORDER BY c.relname;
+```
+
+Expect **three rows** (`idx_invocation_issued_at` with `indisunique = f`, `pk-epoch_order` on `(space, parent, child)` with `indisunique = t`, and `pk-ability` on `(delegation, ability, resource)` with `indisunique = t`, and all validity/readiness/liveness flags `t`). Add a row to the `IN (...)` list whenever a section here introduces another operator-built index.
 
 ### `idx_current_kv_space_deleted_key_c` (TC-1274, `m20261020_000000_current_kv_key_c_index`)
 
@@ -439,6 +454,46 @@ start while `seaql_migrations` lists a migration it does not ship, so a binary
 rollback also needs
 `DELETE FROM seaql_migrations WHERE version = 'm20261026_000000_kv_write_space_value_index';`
 first. The migration's `down` keeps the index.
+
+### Part 2B concurrent indexes (`m20261211_000000`, `m20261211_010000`)
+
+Before deploying a binary carrying `m20261211_000000_invocation_issued_at_index`
+or `m20261211_010000_consolidate_epoch_order_and_ability_pks` against a
+non-empty PostgreSQL database, build these three indexes **online and outside
+any transaction** on the primary (see `docs/runbooks/postgres-audit-shrink.md`
+Section 1 for full operator guidance):
+
+```sql
+CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_invocation_issued_at
+    ON invocation (issued_at);
+
+CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS idx_epoch_order_pk_space_parent_child
+    ON epoch_order (space, parent, child);
+
+CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS idx_ability_pk_delegation_ability_resource
+    ON ability (delegation, ability, resource);
+```
+
+1. Before `m20261211_010000` runs, verify every flag (`indisvalid`, `indisready`,
+   `indislive`) is `t` using the Part 2B pre-deploy query (and after boot, use
+   the post-deploy query checking `idx_invocation_issued_at`, `pk-epoch_order`,
+   and `pk-ability`) in
+   [Verify out-of-band indexes before and after deploy (TC-2062)](#verify-out-of-band-indexes-before-and-after-deploy-tc-2062).
+   If any pre-deploy build failed or was cancelled, `IF NOT EXISTS` leaves the
+   invalid index behind; drop only that index with
+   `DROP INDEX CONCURRENTLY IF EXISTS <failed_index_name>;` and re-run its
+   `CREATE` statement. Once `pk-epoch_order` and `pk-ability` exist on those
+   target key columns, never rebuild `idx_epoch_order_pk_*` or
+   `idx_ability_pk_*`.
+2. Unlike the performance-only indexes above, if any of these three indexes is
+   absent, invalid, or mis-shaped on a non-empty table at startup, the node
+   refuses to take an unguarded table lock and exits cleanly instead of booting.
+3. During startup after all three indexes are valid, `m20261211_010000`
+   promotes `idx_epoch_order_pk_space_parent_child` and
+   `idx_ability_pk_delegation_ability_resource` to primary keys via metadata
+   swaps (`lock_timeout = '500ms'`, 3 attempts) and drops the subsumed
+   secondary indexes. Ensure no long-running transactions hold open locks on
+   `epoch_order` or `ability` across deploy start.
 
 ## Promoting to production (main-only)
 
@@ -846,7 +901,9 @@ Before any CVM mutation the workflow requires:
   is refused by the version guard);
 - the main compose, with its one node digest replaced by 64 zeros, to hash
   to the reviewed N0 template
-  **`28406d30cb9e4871fc84132666d86f3719610b79d2dbaffbed4e1682b0c79829`**
+  **`2f9fb3b94640fe3e9c530b3894819103c3cb7a91b12ead501ee0840e44151573`**
+  (raw `86e5a50661a6e433f9e1825db908d14022d218169e649826d009f42454a20871` normalized). Before the Option B Stage 1 partitioned read-audit and Part 2B bounded retention pruner env settings, the template was
+  `28406d30cb9e4871fc84132666d86f3719610b79d2dbaffbed4e1682b0c79829`
   (raw `6ae2653c206ea5fe7e50ef999d85a228277d3e0feeda2674b008654ea9132143` normalized). Before the durable deletion-ledger backup events (`deletion_ledger_backup_succeeded`, `deletion_ledger_backup_failed`) in the Vector config, the template was
   `86e0b4acca08d1f553e629f0c984d0da665635c8742bf3bcb691f546b40105d6`
   (raw `5728321888023ae43b5ba35f80ac4da21770cfb7ddf3856e80d521bc4db02ed5` normalized). Before the TC-3838 removal of `ssh-gateway`, the template was
@@ -1150,8 +1207,8 @@ gh workflow run docker.yml -R TinyCloudLabs/tinycloud-node --ref main \
 
 The served/OCI identity remains **1.20.6-dstack / e18578ff9162986ddd813259c60f73866e3e60d1**.
 With the template lock on main this redeploys exactly main's raw compose
-`6ae2653c206ea5fe7e50ef999d85a228277d3e0feeda2674b008654ea9132143`
-(main's reviewed N0 compose without the TC-3838 `ssh-gateway` service and with the durable deletion-ledger backup Vector config), whatever digest
+`86e5a50661a6e433f9e1825db908d14022d218169e649826d009f42454a20871`
+(main's reviewed N0 compose without the TC-3838 `ssh-gateway` service, with the durable deletion-ledger backup Vector config, and with Option B Stage 1 partitioned read-audit plus Part 2B bounded retention pruner env settings), whatever digest
 main's template currently pins. **Since TC-3554 only 1.26.15 or later boots
 on this compose, and only once the database holds the `root_wrap` blob:**
 1.26.14 needs the sidecar this compose lacks,
