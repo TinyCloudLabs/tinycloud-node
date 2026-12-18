@@ -631,7 +631,7 @@ pub enum ReplicatedAuthDisposition {
     /// for good): skip it.
     Skip,
     /// It names a delegation, parent or space that has not arrived yet: keep
-    /// it and try again on a later pass.
+    /// it and try again on later passes, up to the puller's retry limit.
     Retry,
     /// Storage failed: the page fails and is pulled again.
     Unavailable,
@@ -658,7 +658,9 @@ impl<S: StorageSetup, K: Secrets> TxError<S, K> {
             | Self::LifecycleUnavailable
             | Self::Encryption(_)
             | Self::ReadAudit(_)
-            | Self::Registry(_) => ReplicatedAuthDisposition::Unavailable,
+            | Self::Registry(crate::registry_admission::RegistryError::Unavailable) => {
+                ReplicatedAuthDisposition::Unavailable
+            }
             // The target or parent delegation, or the control grant that
             // authorizes the revoker, can still arrive from another log.
             Self::InvalidDelegation(delegation::DelegationError::MissingParents)
@@ -669,6 +671,33 @@ impl<S: StorageSetup, K: Secrets> TxError<S, K> {
             | Self::SpaceNotFound => ReplicatedAuthDisposition::Retry,
             _ => ReplicatedAuthDisposition::Skip,
         }
+    }
+}
+
+#[cfg(test)]
+mod replicated_auth_disposition_tests {
+    use super::*;
+    use crate::keys::StaticSecret;
+    use crate::registry_admission::RegistryError;
+    use crate::storage::memory::MemoryStore;
+
+    type Error = TxError<MemoryStore, StaticSecret>;
+
+    #[test]
+    fn registry_refusal_is_final_and_registry_outage_is_retried_later() {
+        assert_eq!(
+            Error::Registry(RegistryError::Denied).replicated_auth_disposition(),
+            ReplicatedAuthDisposition::Skip
+        );
+        assert_eq!(
+            Error::Registry(RegistryError::Unavailable).replicated_auth_disposition(),
+            ReplicatedAuthDisposition::Unavailable
+        );
+        assert_eq!(
+            Error::InvalidRevocation(revocation::RevocationError::MissingParents)
+                .replicated_auth_disposition(),
+            ReplicatedAuthDisposition::Retry
+        );
     }
 }
 

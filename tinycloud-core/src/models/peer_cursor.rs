@@ -15,6 +15,12 @@ pub struct Model {
     /// pulled; the next page must link to it.
     #[sea_orm(nullable)]
     pub last_entry_hash: Option<Vec<u8>>,
+    /// HLC stamp (`l`, `c`) of the entry at `last_host_seq`. A log the peer
+    /// started again must be stamped after it.
+    #[sea_orm(nullable)]
+    pub last_stamp_l: Option<i64>,
+    #[sea_orm(nullable)]
+    pub last_stamp_c: Option<i64>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

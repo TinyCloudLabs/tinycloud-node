@@ -4,8 +4,8 @@ use time::OffsetDateTime;
 /// An `auth` entry pulled from a peer's host log whose delegation or
 /// revocation could not apply yet (its target or parent had not arrived).
 /// The peer cursor moves past the entry; the object is fetched again by its
-/// content hash and retried on later passes until it applies or is refused
-/// for good.
+/// content hash and retried on later passes until it applies, is refused for
+/// good, or runs out of retries.
 #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
 #[sea_orm(table_name = "peer_pending_auth")]
 pub struct Model {

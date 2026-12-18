@@ -370,6 +370,8 @@ pub enum HostLogVerifyError {
     MissingHead,
     #[error("no verified prev_hash anchor for host_seq {after_seq}")]
     MissingAnchor { after_seq: i64 },
+    #[error("host log page does not start a new log: {0}")]
+    NotRestarted(&'static str),
 }
 
 fn push_len_str(buf: &mut Vec<u8>, s: &str) {
@@ -577,6 +579,57 @@ pub fn verify_log_chain(
         }
     }
 
+    Ok(())
+}
+
+/// Verify that `entries`, pulled from the start of a peer's log
+/// (`after_seq = 0`) with the head the peer signed for them, are a log the
+/// peer started again after the entry this node last verified from it
+/// (`last_seq`, `last_hash`, stamped `last_stamp`).
+///
+/// The page must chain from the start of the log to its signed head, must
+/// not contain the entry already verified at `last_seq`, and its head must
+/// be stamped after that entry: an older head of the log already pulled, or
+/// a replay of it, is refused.
+pub fn verify_restarted_log(
+    expected_space: &str,
+    expected_host_did: &str,
+    last_seq: i64,
+    last_hash: [u8; 32],
+    last_stamp: (i64, u32),
+    entries: &[HostLogEntry],
+    head: Option<&HostHead>,
+) -> Result<(), HostLogVerifyError> {
+    if last_seq <= 0 {
+        return Err(HostLogVerifyError::NotRestarted("nothing was pulled yet"));
+    }
+    let Some(head) = head else {
+        return Err(HostLogVerifyError::MissingHead);
+    };
+    if entries.is_empty() {
+        return Err(HostLogVerifyError::NotRestarted("the log is empty"));
+    }
+    verify_log_chain(
+        expected_space,
+        expected_host_did,
+        0,
+        None,
+        entries,
+        Some(head),
+    )?;
+    if entries
+        .iter()
+        .any(|entry| entry.host_seq == last_seq && entry.entry_hash == last_hash)
+    {
+        return Err(HostLogVerifyError::NotRestarted(
+            "the log still holds the entry already pulled",
+        ));
+    }
+    if (head.stamp.l, head.stamp.c) <= last_stamp {
+        return Err(HostLogVerifyError::NotRestarted(
+            "the head is not newer than the entry already pulled",
+        ));
+    }
     Ok(())
 }
 
@@ -897,6 +950,29 @@ pub async fn upsert_peer_cursor<C: ConnectionTrait>(
     last_host_seq: i64,
     last_entry_hash: Option<[u8; 32]>,
 ) -> Result<(), DbErr> {
+    upsert_peer_cursor_at(
+        db,
+        space,
+        peer_did,
+        peer_url,
+        last_host_seq,
+        last_entry_hash,
+        None,
+    )
+    .await
+}
+
+/// [`upsert_peer_cursor`] that also records the HLC stamp (`l`, `c`) of the
+/// entry at `last_host_seq`.
+pub async fn upsert_peer_cursor_at<C: ConnectionTrait>(
+    db: &C,
+    space: &str,
+    peer_did: &str,
+    peer_url: &str,
+    last_host_seq: i64,
+    last_entry_hash: Option<[u8; 32]>,
+    last_stamp: Option<(i64, u32)>,
+) -> Result<(), DbErr> {
     let model = peer_cursor::Model {
         space: space.to_string(),
         peer_did: peer_did.to_string(),
@@ -904,6 +980,8 @@ pub async fn upsert_peer_cursor<C: ConnectionTrait>(
         last_host_seq,
         updated_at: OffsetDateTime::now_utc(),
         last_entry_hash: last_entry_hash.map(|hash| hash.to_vec()),
+        last_stamp_l: last_stamp.map(|(l, _)| l),
+        last_stamp_c: last_stamp.map(|(_, c)| i64::from(c)),
     };
     peer_cursor::Entity::insert(peer_cursor::ActiveModel::from(model))
         .on_conflict(
@@ -913,6 +991,8 @@ pub async fn upsert_peer_cursor<C: ConnectionTrait>(
                     peer_cursor::Column::LastHostSeq,
                     peer_cursor::Column::UpdatedAt,
                     peer_cursor::Column::LastEntryHash,
+                    peer_cursor::Column::LastStampL,
+                    peer_cursor::Column::LastStampC,
                 ])
                 .to_owned(),
         )
@@ -1167,6 +1247,142 @@ mod tests {
                 actual: 2
             })
         ));
+    }
+
+    /// Entries `1..=count` of a log for `s1`, stamped from `start_ms`.
+    fn test_log(
+        signer: &HostSigner,
+        clock: &HlcClock,
+        start_ms: i64,
+        count: i64,
+        tag: &str,
+    ) -> Vec<HostLogEntry> {
+        let mut prev = [0u8; 32];
+        (1..=count)
+            .map(|seq| {
+                let stamp = clock.tick(start_ms + seq, *blake3::hash(tag.as_bytes()).as_bytes());
+                let payload = format!(r#"{{"op":"put","key":"{tag}{seq}"}}"#);
+                let entry_hash = compute_entry_hash(
+                    "s1",
+                    signer.host_did(),
+                    seq,
+                    &prev,
+                    "receipt",
+                    &stamp,
+                    &payload,
+                );
+                let entry = HostLogEntry {
+                    space: "s1".to_string(),
+                    host_did: signer.host_did().to_string(),
+                    host_seq: seq,
+                    prev_hash: prev,
+                    kind: "receipt".to_string(),
+                    stamp,
+                    payload_json: payload,
+                    entry_hash,
+                };
+                prev = entry_hash;
+                entry
+            })
+            .collect()
+    }
+
+    #[test]
+    fn restarted_log_must_chain_to_its_head_and_be_newer() {
+        let signer = HostSigner::from_seed([0x44; 32]);
+        let did = signer.host_did().to_string();
+        let clock = HlcClock::new();
+        let old = test_log(&signer, &clock, 1_000, 3, "old");
+        let last = old.last().unwrap().clone();
+        let last_stamp = (last.stamp.l, last.stamp.c);
+        let head_for = |entries: &[HostLogEntry]| {
+            let end = entries.last().unwrap();
+            signer.build_head("s1", end.host_seq, end.entry_hash, end.stamp)
+        };
+
+        // The peer started again: a new log, stamped later.
+        let new = test_log(&signer, &clock, 5_000, 2, "new");
+        let new_head = head_for(&new);
+        verify_restarted_log(
+            "s1",
+            &did,
+            3,
+            last.entry_hash,
+            last_stamp,
+            &new,
+            Some(&new_head),
+        )
+        .expect("a newer restarted log is accepted");
+
+        // A replay of the log already pulled (an older head) is refused.
+        let replay = old[..2].to_vec();
+        let replay_head = head_for(&replay);
+        assert!(matches!(
+            verify_restarted_log(
+                "s1",
+                &did,
+                3,
+                last.entry_hash,
+                last_stamp,
+                &replay,
+                Some(&replay_head)
+            ),
+            Err(HostLogVerifyError::NotRestarted(_))
+        ));
+        // So is the same log that still holds the pulled entry.
+        let same_head = head_for(&old);
+        assert!(matches!(
+            verify_restarted_log(
+                "s1",
+                &did,
+                3,
+                last.entry_hash,
+                last_stamp,
+                &old,
+                Some(&same_head)
+            ),
+            Err(HostLogVerifyError::NotRestarted(_))
+        ));
+        // Entries that do not chain to the signed head are refused.
+        let mut forged = new.clone();
+        forged[1].payload_json = r#"{"op":"del","key":"x"}"#.to_string();
+        assert!(verify_restarted_log(
+            "s1",
+            &did,
+            3,
+            last.entry_hash,
+            last_stamp,
+            &forged,
+            Some(&new_head)
+        )
+        .is_err());
+        let other_head = head_for(&new[..1]);
+        assert!(matches!(
+            verify_restarted_log(
+                "s1",
+                &did,
+                3,
+                last.entry_hash,
+                last_stamp,
+                &new,
+                Some(&other_head)
+            ),
+            Err(HostLogVerifyError::HeadMismatch)
+        ));
+        // A head signed by another host is refused.
+        let other = HostSigner::from_seed([0x45; 32]);
+        let end = new.last().unwrap();
+        let foreign_head = other.build_head("s1", end.host_seq, end.entry_hash, end.stamp);
+        assert!(verify_restarted_log(
+            "s1",
+            &did,
+            3,
+            last.entry_hash,
+            last_stamp,
+            &new,
+            Some(&foreign_head)
+        )
+        .is_err());
     }
 
     #[tokio::test]

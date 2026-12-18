@@ -7,12 +7,12 @@ use time::OffsetDateTime;
 use tinycloud_auth::identity::did_principal_matches;
 use tinycloud_auth::resource::{Path, SpaceId};
 use tinycloud_core::hash::Hash;
-use tinycloud_core::hlc::{now_ms, MAX_FUTURE_DRIFT_MS};
+use tinycloud_core::hlc::{now_ms, HlcStamp, MAX_FUTURE_DRIFT_MS};
 use tinycloud_core::host_log::{
-    blake3_bytes, hash_from_blake3_digest, prune_host_log, sign_peer_pull_ucan, upsert_peer_cursor,
-    verify_host_head, verify_log_chain, ApplyOutcome, AuthLogPayload, HostHead, HostLogEntry,
-    HostLogVerifyError, KvReceiptPayload, ReplicatedKvEntry, ReplicatedKvOp, HOST_LOG_KIND_AUTH,
-    HOST_LOG_KIND_HOLD, HOST_LOG_KIND_RECEIPT,
+    blake3_bytes, hash_from_blake3_digest, prune_host_log, sign_peer_pull_ucan,
+    upsert_peer_cursor_at, verify_log_chain, verify_restarted_log, ApplyOutcome, AuthLogPayload,
+    HostHead, HostLogEntry, HostLogVerifyError, KvReceiptPayload, ReplicatedKvEntry,
+    ReplicatedKvOp, HOST_LOG_KIND_AUTH, HOST_LOG_KIND_HOLD, HOST_LOG_KIND_RECEIPT,
 };
 use tinycloud_core::models::{peer_cursor, peer_pending_auth, space as space_model};
 use tinycloud_core::registry_admission::RegistryAdmission;
@@ -51,10 +51,21 @@ const LOG_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// chunk. A download that keeps receiving data has no overall limit.
 const BLOB_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 /// `auth` entries kept for retry per space and peer. When it is full, the
-/// peer cursor stops before the next entry that would need a slot.
+/// peer cursor stops before the next entry that would need a slot, until
+/// pending entries apply or run out of retries
+/// (`pending_auth_max_attempts`).
 const MAX_PENDING_AUTH: usize = 64;
+/// Entries asked for per log page.
+const PAGE_LIMIT: u64 = 100;
 /// Longest wait between two retries of one pending `auth` entry.
 const MAX_PENDING_RETRY_DELAY_SECS: i64 = 600;
+
+/// What a round of pending `auth` retries did.
+#[derive(Default)]
+struct RetryOutcome {
+    applied: usize,
+    skipped: usize,
+}
 
 /// A replicated value larger than [`MAX_REPLICATED_BLOB_BYTES`].
 #[derive(Debug)]
@@ -117,6 +128,9 @@ pub struct PeerSyncOutcome {
     /// `auth` entries whose object could not be applied here and was skipped.
     #[serde(default)]
     pub skipped: usize,
+    /// Delegations and revocations among `applied`.
+    #[serde(default)]
+    pub auth_applied: usize,
     pub last_host_seq: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
@@ -398,15 +412,17 @@ impl Replicator {
                     applied: 0,
                     deferred: 0,
                     skipped: 0,
+                    auth_applied: 0,
                     last_host_seq: 0,
                     error: Some(format!("{err:#}")),
                 },
             };
             outcomes.push(outcome);
         }
-        // What one peer delivered can be what another peer's pending
-        // entries were waiting for: retry them once more now.
-        if outcomes.len() > 1 && outcomes.iter().any(|outcome| outcome.applied > 0) {
+        // A delegation or revocation that applied in this pass can be what
+        // pending entries were waiting for: retry them all once more now,
+        // whatever their backoff.
+        if outcomes.iter().any(|outcome| outcome.auth_applied > 0) {
             for outcome in outcomes
                 .iter_mut()
                 .filter(|outcome| outcome.error.is_none())
@@ -415,9 +431,10 @@ impl Replicator {
                     .retry_pending_auth(space, &outcome.peer_did, &outcome.peer_url, true)
                     .await
                 {
-                    Ok((applied, skipped)) => {
-                        outcome.applied += applied;
-                        outcome.skipped += skipped;
+                    Ok(retried) => {
+                        outcome.applied += retried.applied;
+                        outcome.auth_applied += retried.applied;
+                        outcome.skipped += retried.skipped;
                     }
                     Err(err) => outcome.error = Some(format!("{err:#}")),
                 }
@@ -553,50 +570,45 @@ impl Replicator {
         // The last entry hash verified for this peer anchors the next page.
         // A cursor without one (written before it was recorded) starts over:
         // applying a pulled entry twice is a no-op.
-        let (mut cursor, mut anchor) = match stored {
+        let (mut cursor, mut anchor, mut cursor_stamp) = match stored {
             Some(row) if row.last_host_seq > 0 => {
                 match row
                     .last_entry_hash
                     .as_deref()
                     .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
                 {
-                    Some(hash) => (row.last_host_seq, Some(hash)),
-                    None => (0, None),
+                    Some(hash) => {
+                        let stamp = row.last_stamp_l.zip(
+                            row.last_stamp_c
+                                .and_then(|counter| u32::try_from(counter).ok()),
+                        );
+                        (row.last_host_seq, Some(hash), stamp)
+                    }
+                    None => (0, None, None),
                 }
             }
-            _ => (0, None),
+            _ => (0, None, None),
         };
 
         let mut total_fetched = 0usize;
         let mut total_applied = 0usize;
+        let mut total_auth_applied = 0usize;
         let mut total_deferred = 0usize;
         let mut total_skipped = 0usize;
 
-        let (retried, retry_skipped) = self
+        let retried = self
             .retry_pending_auth(space, peer_did, peer_url, false)
             .await?;
-        total_applied += retried;
-        total_skipped += retry_skipped;
+        total_applied += retried.applied;
+        total_auth_applied += retried.applied;
+        total_skipped += retried.skipped;
 
         let mut restarted = false;
-        const PAGE_LIMIT: u64 = 100;
         loop {
-            let token =
-                sign_peer_pull_ucan(self.inner.tinycloud.host_signer(), peer_did, space, 60)
-                    .map_err(|e| anyhow::anyhow!(e))?;
-            let url = format!(
-                "{peer_url}/replication/spaces/{space_str}/log?after_seq={cursor}&limit={PAGE_LIMIT}"
-            );
-            let resp = self
-                .inner
-                .client
-                .get(&url)
-                .bearer_auth(&token)
-                .timeout(LOG_REQUEST_TIMEOUT)
-                .send()
-                .await
-                .with_context(|| format!("GET {url} failed"))?;
-            if resp.status() == reqwest::StatusCode::GONE {
+            let Some(log_page) = self
+                .fetch_log_page(space, peer_did, peer_url, cursor, PAGE_LIMIT)
+                .await?
+            else {
                 tracing::info!(
                     peer_did,
                     after_seq = cursor,
@@ -604,18 +616,11 @@ impl Replicator {
                      replication from it stays behind until resynced"
                 );
                 bail!("peer log pruned after host_seq {cursor}");
-            }
-            if !resp.status().is_success() {
-                bail!("peer log HTTP {}", resp.status());
-            }
-            let log_page: LogResponse = resp
-                .json()
-                .await
-                .context("invalid peer log JSON response")?;
+            };
 
             // The whole page must chain from the verified anchor to a head
             // the peer signed for its last entry before any of it applies.
-            if let Err(err) = verify_log_chain(
+            let log_page = match verify_log_chain(
                 &space_str,
                 peer_did,
                 cursor,
@@ -623,28 +628,49 @@ impl Replicator {
                 &log_page.entries,
                 log_page.head.as_ref(),
             ) {
-                if !restarted && peer_log_restarted(&err, &space_str, peer_did, cursor, &log_page) {
-                    // The peer signed a log that does not extend what was
-                    // pulled from it: it purged the space and started its
-                    // log again. Pull the new log from its start.
+                Ok(()) => log_page,
+                Err(err) if !restarted && restart_suspected(&err, cursor, &log_page) => {
+                    // The peer may have purged the space and started its log
+                    // again. Nothing is reset unless the start of that new
+                    // log verifies against its signed head and is newer than
+                    // what was pulled.
+                    let fresh = self
+                        .verified_restarted_log(
+                            space,
+                            peer_did,
+                            peer_url,
+                            cursor,
+                            anchor,
+                            cursor_stamp,
+                        )
+                        .await
+                        .map_err(|restart_err| {
+                            anyhow::Error::new(err)
+                                .context(format!("peer log verification failed ({restart_err:#})"))
+                        })?;
                     tracing::info!(
                         peer_did,
                         previous_host_seq = cursor,
                         "peer host log was started again; pulling it from the beginning"
                     );
+                    let _operation = self.admit_space(space).await?;
                     peer_pending_auth::Entity::delete_many()
                         .filter(peer_pending_auth::Column::Space.eq(space_str.as_str()))
                         .filter(peer_pending_auth::Column::PeerDid.eq(peer_did))
                         .exec(conn)
                         .await?;
-                    upsert_peer_cursor(conn, &space_str, peer_did, peer_url, 0, None).await?;
+                    upsert_peer_cursor_at(conn, &space_str, peer_did, peer_url, 0, None, None)
+                        .await?;
                     cursor = 0;
                     anchor = None;
+                    cursor_stamp = None;
                     restarted = true;
-                    continue;
+                    fresh
                 }
-                return Err(anyhow::Error::new(err).context("peer log verification failed"));
-            }
+                Err(err) => {
+                    return Err(anyhow::Error::new(err).context("peer log verification failed"));
+                }
+            };
 
             if log_page.entries.is_empty() {
                 break;
@@ -655,16 +681,18 @@ impl Replicator {
                 .ingest_auth_objects(peer_did, &log_page.entries, &log_page.auth_objects)
                 .await?;
             total_applied += ingest.applied;
+            total_auth_applied += ingest.applied;
             total_skipped += ingest.skipped;
             // Entries that can still apply are kept for a later pass; with
             // no room left, the cursor stops before the first that does not
             // fit.
             let hold_at = self
-                .record_pending_auth(&space_str, peer_did, ingest.retry)
+                .record_pending_auth(space, peer_did, ingest.retry)
                 .await?;
 
             let mut advance_to = cursor;
             let mut advance_hash = anchor;
+            let mut advance_stamp = cursor_stamp;
             let mut stop = false;
             let mut failure = None;
 
@@ -682,6 +710,7 @@ impl Replicator {
                     HOST_LOG_KIND_AUTH | HOST_LOG_KIND_HOLD => {
                         advance_to = entry.host_seq;
                         advance_hash = Some(entry.entry_hash);
+                        advance_stamp = Some(stamp_key(&entry.stamp));
                     }
                     HOST_LOG_KIND_RECEIPT => {
                         let outcome =
@@ -714,6 +743,7 @@ impl Replicator {
                             Ok(ApplyOutcome::Applied { .. } | ApplyOutcome::AlreadyApplied) => {
                                 advance_to = entry.host_seq;
                                 advance_hash = Some(entry.entry_hash);
+                                advance_stamp = Some(stamp_key(&entry.stamp));
                                 total_applied += 1;
                             }
                             Err(err) if err.downcast_ref::<BlobTooLarge>().is_some() => {
@@ -725,6 +755,7 @@ impl Replicator {
                                 );
                                 advance_to = entry.host_seq;
                                 advance_hash = Some(entry.entry_hash);
+                                advance_stamp = Some(stamp_key(&entry.stamp));
                                 total_skipped += 1;
                             }
                             Err(err) => {
@@ -748,17 +779,20 @@ impl Replicator {
 
             // Keep what applied even when a later entry of the page failed.
             if advance_to > cursor {
-                upsert_peer_cursor(
+                let _operation = self.admit_space(space).await?;
+                upsert_peer_cursor_at(
                     conn,
                     &space_str,
                     peer_did,
                     peer_url,
                     advance_to,
                     advance_hash,
+                    advance_stamp,
                 )
                 .await?;
                 cursor = advance_to;
                 anchor = advance_hash;
+                cursor_stamp = advance_stamp;
             }
             if let Some(err) = failure {
                 return Err(err);
@@ -776,9 +810,78 @@ impl Replicator {
             applied: total_applied,
             deferred: total_deferred,
             skipped: total_skipped,
+            auth_applied: total_auth_applied,
             last_host_seq: cursor,
             error: None,
         })
+    }
+
+    /// One page of the peer's log for `space` after `after_seq`; `None` when
+    /// the peer pruned the entries after it.
+    async fn fetch_log_page(
+        &self,
+        space: &SpaceId,
+        peer_did: &str,
+        peer_url: &str,
+        after_seq: i64,
+        limit: u64,
+    ) -> Result<Option<LogResponse>> {
+        let token = sign_peer_pull_ucan(self.inner.tinycloud.host_signer(), peer_did, space, 60)
+            .map_err(|e| anyhow::anyhow!(e))?;
+        let url = format!(
+            "{peer_url}/replication/spaces/{space}/log?after_seq={after_seq}&limit={limit}"
+        );
+        let resp = self
+            .inner
+            .client
+            .get(&url)
+            .bearer_auth(&token)
+            .timeout(LOG_REQUEST_TIMEOUT)
+            .send()
+            .await
+            .with_context(|| format!("GET {url} failed"))?;
+        if resp.status() == reqwest::StatusCode::GONE {
+            return Ok(None);
+        }
+        if !resp.status().is_success() {
+            bail!("peer log HTTP {}", resp.status());
+        }
+        let page = resp
+            .json()
+            .await
+            .context("invalid peer log JSON response")?;
+        Ok(Some(page))
+    }
+
+    /// The first page of a log the peer started again for `space`, verified
+    /// from its start to the head the peer signed for it, and newer than the
+    /// entry this node last verified from the peer.
+    async fn verified_restarted_log(
+        &self,
+        space: &SpaceId,
+        peer_did: &str,
+        peer_url: &str,
+        cursor: i64,
+        anchor: Option<[u8; 32]>,
+        cursor_stamp: Option<(i64, u32)>,
+    ) -> Result<LogResponse> {
+        let (Some(anchor), Some(stamp)) = (anchor, cursor_stamp) else {
+            bail!("no verified entry stamp recorded for this peer to compare a new log with");
+        };
+        let page = self
+            .fetch_log_page(space, peer_did, peer_url, 0, PAGE_LIMIT)
+            .await?
+            .context("peer pruned the start of its log")?;
+        verify_restarted_log(
+            &space.to_string(),
+            peer_did,
+            cursor,
+            anchor,
+            stamp,
+            &page.entries,
+            page.head.as_ref(),
+        )?;
+        Ok(page)
     }
 
     /// Apply the delegations and revocations a verified page's `auth`
@@ -872,7 +975,7 @@ impl Replicator {
     /// that did not fit: the cursor must stay before it.
     async fn record_pending_auth(
         &self,
-        space: &str,
+        space: &SpaceId,
         peer_did: &str,
         retry: Vec<(i64, AuthLogPayload)>,
     ) -> Result<Option<i64>> {
@@ -880,8 +983,11 @@ impl Replicator {
             return Ok(None);
         }
         let conn = self.inner.tinycloud.connection();
+        let space_str = space.to_string();
+        // A purge waits for these rows, and a purged space gets none.
+        let _operation = self.admit_space(space).await?;
         let stored: BTreeSet<i64> = peer_pending_auth::Entity::find()
-            .filter(peer_pending_auth::Column::Space.eq(space))
+            .filter(peer_pending_auth::Column::Space.eq(space_str.as_str()))
             .filter(peer_pending_auth::Column::PeerDid.eq(peer_did))
             .all(conn)
             .await?
@@ -900,7 +1006,7 @@ impl Replicator {
                 return Ok(Some(seq));
             }
             peer_pending_auth::Entity::insert(peer_pending_auth::ActiveModel {
-                space: ActiveValue::Set(space.to_string()),
+                space: ActiveValue::Set(space_str.clone()),
                 peer_did: ActiveValue::Set(peer_did.to_string()),
                 host_seq: ActiveValue::Set(seq),
                 auth_kind: ActiveValue::Set(auth.auth_kind),
@@ -932,106 +1038,165 @@ impl Replicator {
     }
 
     /// Retry the pending `auth` entries pulled from `peer_did` for `space`
-    /// that are due (all of them with `force`). Each object is fetched again
-    /// from the peer and checked against the content hash its verified entry
-    /// carried. Returns `(applied, skipped)`.
+    /// whose backoff has passed, or all of them with `force`. Delegations go
+    /// first; once one applies, every pending revocation is retried in the
+    /// same round. Each object is fetched again from the peer and checked
+    /// against the content hash its verified entry carried. An entry still
+    /// waiting after `pending_auth_max_attempts` scheduled retries is
+    /// dropped.
     async fn retry_pending_auth(
         &self,
         space: &SpaceId,
         peer_did: &str,
         peer_url: &str,
         force: bool,
-    ) -> Result<(usize, usize)> {
+    ) -> Result<RetryOutcome> {
         let conn = self.inner.tinycloud.connection();
         let space_str = space.to_string();
         let now = OffsetDateTime::now_utc();
-        let mut rows: Vec<peer_pending_auth::Model> = peer_pending_auth::Entity::find()
+        let rows: Vec<peer_pending_auth::Model> = peer_pending_auth::Entity::find()
             .filter(peer_pending_auth::Column::Space.eq(space_str.as_str()))
             .filter(peer_pending_auth::Column::PeerDid.eq(peer_did))
             .order_by_asc(peer_pending_auth::Column::HostSeq)
             .all(conn)
-            .await?
+            .await?;
+        let (delegations, revocations): (Vec<_>, Vec<_>) = rows
             .into_iter()
-            .filter(|row| force || pending_retry_due(row, now))
-            .collect();
-        // Delegations first: a revocation retried in the same round may
-        // name one of them.
-        rows.sort_by_key(|row| (row.auth_kind == "revocation", row.host_seq));
+            .partition(|row| row.auth_kind != "revocation");
 
-        let mut applied = 0usize;
-        let mut skipped = 0usize;
-        for row in rows {
-            let key = (space_str.clone(), peer_did.to_string(), row.host_seq);
-            let Some(bytes) = self
-                .fetch_pending_object(space, peer_did, peer_url, &row)
+        let mut outcome = RetryOutcome::default();
+        let mut delegation_applied = false;
+        for row in delegations {
+            if !force && !pending_retry_due(&row, now) {
+                continue;
+            }
+            if self
+                .retry_pending_row(space, peer_did, peer_url, &row, now, &mut outcome)
                 .await?
-            else {
+            {
+                delegation_applied = true;
+            }
+        }
+        for row in revocations {
+            if !force && !delegation_applied && !pending_retry_due(&row, now) {
+                continue;
+            }
+            self.retry_pending_row(space, peer_did, peer_url, &row, now, &mut outcome)
+                .await?;
+        }
+        Ok(outcome)
+    }
+
+    /// Retry one pending entry; `true` when it applied. A retry counts
+    /// towards the entry's limit only when its backoff had passed.
+    async fn retry_pending_row(
+        &self,
+        space: &SpaceId,
+        peer_did: &str,
+        peer_url: &str,
+        row: &peer_pending_auth::Model,
+        now: OffsetDateTime,
+        outcome: &mut RetryOutcome,
+    ) -> Result<bool> {
+        let conn = self.inner.tinycloud.connection();
+        let key = (space.to_string(), peer_did.to_string(), row.host_seq);
+        let Some(bytes) = self
+            .fetch_pending_object(space, peer_did, peer_url, row)
+            .await?
+        else {
+            skip_auth_entry(
+                peer_did,
+                row.host_seq,
+                "auth object no longer served by peer",
+            );
+            peer_pending_auth::Entity::delete_by_id(key)
+                .exec(conn)
+                .await?;
+            outcome.skipped += 1;
+            return Ok(false);
+        };
+        let result = if row.auth_kind == "delegation" {
+            self.inner
+                .tinycloud
+                .apply_replicated_delegation(&bytes)
+                .await
+                .map(|_| ())
+        } else {
+            self.inner
+                .tinycloud
+                .apply_replicated_revocation(&bytes)
+                .await
+                .map(|_| ())
+        };
+        let err = match result {
+            Ok(()) => {
+                peer_pending_auth::Entity::delete_by_id(key)
+                    .exec(conn)
+                    .await?;
+                outcome.applied += 1;
+                return Ok(true);
+            }
+            Err(err) => err,
+        };
+        match err.replicated_auth_disposition() {
+            ReplicatedAuthDisposition::Skip => {
                 skip_auth_entry(
                     peer_did,
                     row.host_seq,
-                    "auth object no longer served by peer",
+                    &format!("{} not applied: {err}", row.auth_kind),
                 );
                 peer_pending_auth::Entity::delete_by_id(key)
                     .exec(conn)
                     .await?;
-                skipped += 1;
-                continue;
-            };
-            let result = if row.auth_kind == "delegation" {
-                self.inner
-                    .tinycloud
-                    .apply_replicated_delegation(&bytes)
-                    .await
-                    .map(|_| ())
-            } else {
-                self.inner
-                    .tinycloud
-                    .apply_replicated_revocation(&bytes)
-                    .await
-                    .map(|_| ())
-            };
-            match result {
-                Ok(()) => {
+                outcome.skipped += 1;
+            }
+            ReplicatedAuthDisposition::Retry if pending_retry_due(row, now) => {
+                let attempts = row.attempts.saturating_add(1);
+                let max_attempts = self.inner.config.pending_auth_max_attempts;
+                if u32::try_from(attempts).unwrap_or(u32::MAX) >= max_attempts {
+                    skip_auth_entry(
+                        peer_did,
+                        row.host_seq,
+                        &format!(
+                            "{} still not applied after {attempts} retries: {err}",
+                            row.auth_kind
+                        ),
+                    );
                     peer_pending_auth::Entity::delete_by_id(key)
                         .exec(conn)
                         .await?;
-                    applied += 1;
-                }
-                Err(err) => match err.replicated_auth_disposition() {
-                    ReplicatedAuthDisposition::Skip => {
-                        skip_auth_entry(
-                            peer_did,
-                            row.host_seq,
-                            &format!("{} not applied: {err}", row.auth_kind),
-                        );
-                        peer_pending_auth::Entity::delete_by_id(key)
-                            .exec(conn)
-                            .await?;
-                        skipped += 1;
-                    }
-                    ReplicatedAuthDisposition::Retry => {
-                        peer_pending_auth::Entity::update(peer_pending_auth::ActiveModel {
-                            space: ActiveValue::Unchanged(key.0),
-                            peer_did: ActiveValue::Unchanged(key.1),
-                            host_seq: ActiveValue::Unchanged(key.2),
-                            attempts: ActiveValue::Set(row.attempts.saturating_add(1)),
-                            updated_at: ActiveValue::Set(OffsetDateTime::now_utc()),
-                            ..Default::default()
-                        })
+                    outcome.skipped += 1;
+                } else {
+                    peer_pending_auth::Entity::update_many()
+                        .col_expr(
+                            peer_pending_auth::Column::Attempts,
+                            tinycloud_core::sea_orm::sea_query::Expr::value(attempts),
+                        )
+                        .col_expr(
+                            peer_pending_auth::Column::UpdatedAt,
+                            tinycloud_core::sea_orm::sea_query::Expr::value(
+                                OffsetDateTime::now_utc(),
+                            ),
+                        )
+                        .filter(peer_pending_auth::Column::Space.eq(key.0))
+                        .filter(peer_pending_auth::Column::PeerDid.eq(key.1))
+                        .filter(peer_pending_auth::Column::HostSeq.eq(key.2))
                         .exec(conn)
                         .await?;
-                    }
-                    ReplicatedAuthDisposition::Unavailable => {
-                        bail!(
-                            "failed applying pending {} at host_seq {}: {err}",
-                            row.auth_kind,
-                            row.host_seq
-                        );
-                    }
-                },
+                }
+            }
+            // An early retry, forced by something else applying, leaves the
+            // entry's schedule as it was.
+            ReplicatedAuthDisposition::Retry => {}
+            ReplicatedAuthDisposition::Unavailable => {
+                bail!(
+                    "failed applying pending {} at host_seq {}: {err}",
+                    row.auth_kind,
+                    row.host_seq
+                );
             }
         }
-        Ok((applied, skipped))
+        Ok(false)
     }
 
     /// The signed object of a pending `auth` entry, fetched again with the
@@ -1044,30 +1209,13 @@ impl Replicator {
         peer_url: &str,
         row: &peer_pending_auth::Model,
     ) -> Result<Option<Vec<u8>>> {
-        let token = sign_peer_pull_ucan(self.inner.tinycloud.host_signer(), peer_did, space, 60)
-            .map_err(|e| anyhow::anyhow!(e))?;
         let after_seq = row.host_seq.saturating_sub(1);
-        let url =
-            format!("{peer_url}/replication/spaces/{space}/log?after_seq={after_seq}&limit=1");
-        let resp = self
-            .inner
-            .client
-            .get(&url)
-            .bearer_auth(&token)
-            .timeout(LOG_REQUEST_TIMEOUT)
-            .send()
-            .await
-            .with_context(|| format!("GET {url} failed"))?;
-        if resp.status() == reqwest::StatusCode::GONE {
+        let Some(page) = self
+            .fetch_log_page(space, peer_did, peer_url, after_seq, 1)
+            .await?
+        else {
             return Ok(None);
-        }
-        if !resp.status().is_success() {
-            bail!("peer log HTTP {}", resp.status());
-        }
-        let page: LogResponse = resp
-            .json()
-            .await
-            .context("invalid peer log JSON response")?;
+        };
         let auth = AuthLogPayload {
             auth_kind: row.auth_kind.clone(),
             object_id_hex: row.object_id_hex.clone(),
@@ -1126,7 +1274,14 @@ impl Replicator {
                             return Err(BlobTooLarge.into());
                         }
                         let bytes = self
-                            .fetch_and_verify_blob(space, peer_did, peer_url, &hex_digest, &digest)
+                            .fetch_and_verify_blob(
+                                space,
+                                peer_did,
+                                peer_url,
+                                &hex_digest,
+                                &digest,
+                                receipt.size,
+                            )
                             .await?;
                         let len = bytes.len() as i64;
                         fetched_blob = Some(bytes);
@@ -1182,6 +1337,10 @@ impl Replicator {
             .map_err(|e| anyhow::anyhow!("failed applying replicated KV entry: {e}"))
     }
 
+    /// Download and check a replicated value. Only a value whose receipt
+    /// gives no size and whose download runs over the cap is
+    /// [`BlobTooLarge`]; every other failure, a refusal by the peer included,
+    /// is retried on a later pass.
     async fn fetch_and_verify_blob(
         &self,
         space: &SpaceId,
@@ -1189,6 +1348,7 @@ impl Replicator {
         peer_url: &str,
         hex_digest: &str,
         expected_digest: &[u8; 32],
+        expected_size: Option<i64>,
     ) -> Result<Vec<u8>> {
         let token = sign_peer_pull_ucan(self.inner.tinycloud.host_signer(), peer_did, space, 60)
             .map_err(|e| anyhow::anyhow!(e))?;
@@ -1198,16 +1358,20 @@ impl Replicator {
             .await
             .map_err(|_| anyhow::anyhow!("GET {url} timed out waiting for a response"))?
             .with_context(|| format!("GET {url} failed"))?;
-        if resp.status() == reqwest::StatusCode::PAYLOAD_TOO_LARGE {
-            return Err(BlobTooLarge.into());
-        }
         if !resp.status().is_success() {
             bail!("peer blob HTTP {}", resp.status());
         }
-        if resp
-            .content_length()
-            .is_some_and(|len| len > MAX_REPLICATED_BLOB_BYTES as u64)
-        {
+        let limit = match expected_size {
+            Some(size) => usize::try_from(size)
+                .ok()
+                .filter(|size| *size <= MAX_REPLICATED_BLOB_BYTES)
+                .with_context(|| format!("invalid replicated blob size for {hex_digest}"))?,
+            None => MAX_REPLICATED_BLOB_BYTES,
+        };
+        if resp.content_length().is_some_and(|len| len > limit as u64) {
+            if expected_size.is_some() {
+                bail!("replicated blob size mismatch for {hex_digest}");
+            }
             return Err(BlobTooLarge.into());
         }
         let mut resp = resp;
@@ -1220,7 +1384,10 @@ impl Replicator {
             let Some(chunk) = chunk else {
                 break;
             };
-            if bytes.len().saturating_add(chunk.len()) > MAX_REPLICATED_BLOB_BYTES {
+            if bytes.len().saturating_add(chunk.len()) > limit {
+                if expected_size.is_some() {
+                    bail!("replicated blob size mismatch for {hex_digest}");
+                }
                 return Err(BlobTooLarge.into());
             }
             bytes.extend_from_slice(&chunk);
@@ -1292,30 +1459,24 @@ fn pending_retry_due(row: &peer_pending_auth::Model, now: OffsetDateTime) -> boo
     (now - row.updated_at).whole_seconds() >= delay
 }
 
-/// Whether a page that failed verification shows the peer started its log
-/// again (purged and re-created the space): the head it signed does not
-/// extend the entry the cursor stands on.
-fn peer_log_restarted(
-    err: &HostLogVerifyError,
-    space: &str,
-    peer_did: &str,
-    after_seq: i64,
-    page: &LogResponse,
-) -> bool {
+/// Whether a page that failed verification can come from a log the peer
+/// started again (purged and re-created the space): its first entry does not
+/// link to the entry the cursor stands on, or the log is now shorter. The
+/// new log is verified from its start before anything is reset.
+fn restart_suspected(err: &HostLogVerifyError, after_seq: i64, page: &LogResponse) -> bool {
     if after_seq == 0 {
         return false;
     }
-    let restarted = match err {
+    match err {
         HostLogVerifyError::BrokenPrevHash { host_seq } => *host_seq == after_seq + 1,
         HostLogVerifyError::HeadMismatch => page.entries.is_empty(),
         _ => false,
-    };
-    restarted
-        && page.head.as_ref().is_some_and(|head| {
-            head.space == space
-                && did_principal_matches(&head.host_did, peer_did)
-                && verify_host_head(head).is_ok()
-        })
+    }
+}
+
+/// The ordering part (`l`, `c`) of an entry stamp.
+fn stamp_key(stamp: &HlcStamp) -> (i64, u32) {
+    (stamp.l, stamp.c)
 }
 
 fn skip_auth_entry(peer_did: &str, host_seq: i64, reason: &str) {

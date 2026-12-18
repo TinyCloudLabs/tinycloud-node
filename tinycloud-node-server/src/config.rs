@@ -130,6 +130,10 @@ pub struct ReplicationConfig {
     /// A peer whose cursor falls behind the kept range can no longer catch
     /// up from this node's log.
     pub log_retention_days: u64,
+    /// Scheduled retries of a pulled delegation or revocation whose parent,
+    /// target or space has not arrived. After the last one it is dropped.
+    /// Retries back off from 2 s to 10 min, so 24 retries span about 2.6 h.
+    pub pending_auth_max_attempts: u32,
 }
 
 impl Default for ReplicationConfig {
@@ -140,6 +144,7 @@ impl Default for ReplicationConfig {
             peers: Vec::new(),
             registry_url: None,
             log_retention_days: 0,
+            pending_auth_max_attempts: 24,
         }
     }
 }

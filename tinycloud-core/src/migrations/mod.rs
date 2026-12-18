@@ -70,6 +70,7 @@ pub mod m20261205_000000_replay_vacuum_truncate;
 pub mod m20261206_000000_kv_erasure_counts;
 pub mod m20261210_000000_sql_store_freeze;
 pub mod m20261210_010000_host_log_and_hlc;
+pub mod m20261218_000000_peer_pending_auth;
 
 pub struct Migrator;
 
@@ -144,10 +145,11 @@ impl MigratorTrait for Migrator {
             Box::new(m20261118_000000_at_rest_keys::Migration),
             Box::new(m20261118_010000_artifact_payload_encoding::Migration),
             // Reversible. Listed ahead of `m20261210_000000_sql_store_freeze`
-            // so the freeze migration and the two forward-only migrations stay
-            // the last three entries, which the release-line upgrade tests
-            // rely on.
+            // (as is `m20261218_000000_peer_pending_auth`) so the freeze
+            // migration and the two forward-only migrations stay the last
+            // three entries, which the release-line upgrade tests rely on.
             Box::new(m20261210_010000_host_log_and_hlc::Migration),
+            Box::new(m20261218_000000_peer_pending_auth::Migration),
             Box::new(m20261210_000000_sql_store_freeze::Migration),
             Box::new(m20261113_020000_artifact_chunk_wal::Migration),
             Box::new(m20261113_030000_artifact_part_lifecycle::Migration),

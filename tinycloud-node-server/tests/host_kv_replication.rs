@@ -13,7 +13,7 @@ use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::net::TcpListener;
 use std::path::Path as StdPath;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tempfile::TempDir;
@@ -161,17 +161,48 @@ fn sign_revocation(issuer: &JWK, audience: &str, cid: &Cid) -> Result<String> {
 struct ProxyState {
     target_base: String,
     partitioned: Arc<AtomicBool>,
+    blobs: BlobMode,
     client: reqwest::Client,
 }
+
+/// How a proxy answers blob downloads: [`BLOBS_FORWARD`], [`BLOBS_REFUSE`]
+/// (a bare HTTP 413), or [`BLOBS_OVERSIZED`] (a body one byte over the
+/// replication cap for the blob named by `oversized_digest`).
+#[derive(Clone)]
+struct BlobMode {
+    mode: Arc<AtomicU8>,
+    oversized_digest: Option<String>,
+}
+
+const BLOBS_FORWARD: u8 = 0;
+const BLOBS_REFUSE: u8 = 1;
+const BLOBS_OVERSIZED: u8 = 2;
 
 async fn spawn_proxy(
     target_port: u16,
     partitioned: Arc<AtomicBool>,
 ) -> Result<(u16, tokio::task::JoinHandle<()>)> {
+    spawn_proxy_with(
+        target_port,
+        partitioned,
+        BlobMode {
+            mode: Arc::new(AtomicU8::new(BLOBS_FORWARD)),
+            oversized_digest: None,
+        },
+    )
+    .await
+}
+
+async fn spawn_proxy_with(
+    target_port: u16,
+    partitioned: Arc<AtomicBool>,
+    blobs: BlobMode,
+) -> Result<(u16, tokio::task::JoinHandle<()>)> {
     let port = reserve_port();
     let state = ProxyState {
         target_base: format!("http://127.0.0.1:{target_port}"),
         partitioned,
+        blobs,
         client: reqwest::Client::new(),
     };
     async fn forward(
@@ -183,6 +214,24 @@ async fn spawn_proxy(
     ) -> impl IntoResponse {
         if state.partitioned.load(Ordering::Relaxed) {
             return (StatusCode::SERVICE_UNAVAILABLE, "partitioned").into_response();
+        }
+        if uri.path().contains("/blob/") {
+            match state.blobs.mode.load(Ordering::Relaxed) {
+                BLOBS_REFUSE => {
+                    return (StatusCode::PAYLOAD_TOO_LARGE, "refused").into_response();
+                }
+                BLOBS_OVERSIZED
+                    if state
+                        .blobs
+                        .oversized_digest
+                        .as_deref()
+                        .is_some_and(|digest| uri.path().ends_with(digest)) =>
+                {
+                    let body = vec![7u8; tinycloud::replicator::MAX_REPLICATED_BLOB_BYTES + 1];
+                    return (StatusCode::OK, body).into_response();
+                }
+                _ => {}
+            }
         }
         let path_q = uri
             .path_and_query()
@@ -243,6 +292,15 @@ async fn start_real_node(
     port: u16,
     peers: Vec<StaticPeerConfig>,
 ) -> Result<RunningNode> {
+    start_real_node_with(secret_bytes, port, peers, |_| {}).await
+}
+
+async fn start_real_node_with(
+    secret_bytes: [u8; 32],
+    port: u16,
+    peers: Vec<StaticPeerConfig>,
+    configure: impl FnOnce(&mut Config),
+) -> Result<RunningNode> {
     let dir = tempfile::tempdir()?;
     let db_path = dir.path().join("node.sqlite");
     let db_url = format!("sqlite://{}?mode=rwc", db_path.display());
@@ -257,6 +315,7 @@ async fn start_real_node(
     config.replication.enabled = true;
     config.replication.poll_interval_ms = 120;
     config.replication.peers = peers;
+    configure(&mut config);
 
     let node_did = StaticSecret::new(secret_bytes.to_vec()).unwrap().node_did();
 
@@ -1326,7 +1385,8 @@ async fn revocation_pulled_before_its_target_applies_once_the_target_arrives() -
 }
 
 /// A value larger than a puller takes is skipped on its own: the entries
-/// after it still replicate.
+/// after it still replicate. A peer refusing a download (a bare HTTP 413) is
+/// retried, not taken as "too large".
 #[tokio::test]
 async fn oversized_value_is_skipped_without_stalling_the_space() -> Result<()> {
     let secret_a = [0xD1u8; 32];
@@ -1334,8 +1394,21 @@ async fn oversized_value_is_skipped_without_stalling_the_space() -> Result<()> {
     let node_did_a = StaticSecret::new(secret_a.to_vec()).unwrap().node_did();
     let node_did_b = StaticSecret::new(secret_b.to_vec()).unwrap().node_did();
     let (port_a, port_b) = (reserve_port(), reserve_port());
+    let max = tinycloud::replicator::MAX_REPLICATED_BLOB_BYTES;
+    let oversized_digest = hex::encode(blake3_bytes(&vec![7u8; max + 1]));
+    let blob_mode = Arc::new(AtomicU8::new(BLOBS_REFUSE));
+    // B reaches A through a proxy that answers blob downloads.
+    let (proxy_a_port, proxy_a_handle) = spawn_proxy_with(
+        port_a,
+        Arc::new(AtomicBool::new(false)),
+        BlobMode {
+            mode: blob_mode.clone(),
+            oversized_digest: Some(oversized_digest.clone()),
+        },
+    )
+    .await?;
     let node_a = start_real_node(secret_a, port_a, vec![peer(&node_did_b, port_b)]).await?;
-    let node_b = start_real_node(secret_b, port_b, vec![peer(&node_did_a, port_a)]).await?;
+    let node_b = start_real_node(secret_b, port_b, vec![peer(&node_did_a, proxy_a_port)]).await?;
     let client = reqwest::Client::new();
 
     let owner = JWK::generate_ed25519()?;
@@ -1356,21 +1429,20 @@ async fn oversized_value_is_skipped_without_stalling_the_space() -> Result<()> {
             .derive_key(b"tinycloud/node/identity"),
     );
     let conn_a = Database::connect(ConnectOptions::new(node_a.db_url.clone())).await?;
-    let receipt = |key: &str, value: &[u8], size: Option<i64>| {
+    let receipt = |key: &str, value_hash: [u8; 32], size: Option<i64>| {
         serde_json::to_string(&KvReceiptPayload {
             op: "put".to_string(),
             key: key.to_string(),
             invocation_hash_hex: hex::encode(Vec::<u8>::from(hash(key.as_bytes()))),
             invoker: owner_did.clone(),
             issued_at_unix: now_ms() / 1000,
-            value_hash_hex: Some(hex::encode(blake3_bytes(value))),
+            value_hash_hex: Some(hex::encode(value_hash)),
             size,
             generation: Some(0),
             metadata: Some(BTreeMap::new()),
             origin_host: node_did_a.clone(),
         })
     };
-    let max = tinycloud::replicator::MAX_REPLICATED_BLOB_BYTES;
 
     // A receipt that declares a size over the limit is skipped unfetched.
     append_host_log_entry(
@@ -1383,18 +1455,19 @@ async fn oversized_value_is_skipped_without_stalling_the_space() -> Result<()> {
             c: 0,
             h: blake3_bytes(b"declared-large"),
         },
-        receipt("items/declared", b"not stored", Some(max as i64 + 1))?,
+        receipt(
+            "items/declared",
+            blake3_bytes(b"not stored"),
+            Some(max as i64 + 1),
+        )?,
     )
     .await?;
+    let declared_seq = local_head_seq(&node_a.db_url, &space, &node_did_a)
+        .await?
+        .context("A has a head")?;
 
-    // A receipt without a size whose blob the origin refuses as too large.
-    let large = vec![7u8; max + 1];
-    let fs_a = FileSystemConfig::new(node_a.dir.path().join("blocks"));
-    let blocks_a = fs_a.open().await?;
-    let mut stage = TempFileSystemStage.stage(&space).await?;
-    stage.write_all(&large).await?;
-    stage.close().await?;
-    ImmutableWriteStore::<TempFileSystemStage>::persist(&blocks_a, &space, stage, 0).await?;
+    // A receipt without a size, whose download turns out over the limit.
+    let oversized_hash: [u8; 32] = hex::decode(&oversized_digest)?.try_into().unwrap();
     append_host_log_entry(
         &conn_a,
         &signer_a,
@@ -1405,10 +1478,9 @@ async fn oversized_value_is_skipped_without_stalling_the_space() -> Result<()> {
             c: 0,
             h: blake3_bytes(b"served-large"),
         },
-        receipt("items/served", &large, None)?,
+        receipt("items/served", oversized_hash, None)?,
     )
     .await?;
-    drop(large);
 
     // A normal write after both.
     kv_put_node(
@@ -1421,11 +1493,29 @@ async fn oversized_value_is_skipped_without_stalling_the_space() -> Result<()> {
         &[session_cid],
     )
     .await?;
-
     let a_head = local_head_seq(&node_a.db_url, &space, &node_did_a)
         .await?
         .context("A has a head")?;
-    wait_until(Duration::from_secs(20), || async {
+
+    // While downloads are refused, B skips the declared entry and waits at
+    // the next one.
+    wait_until(Duration::from_secs(10), || async {
+        Ok(read_peer_cursor(&node_b.db_url, &space, &node_did_a).await? == Some(declared_seq))
+    })
+    .await?;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(
+        read_peer_cursor(&node_b.db_url, &space, &node_did_a).await?,
+        Some(declared_seq)
+    );
+    assert_eq!(
+        count_kv_writes(&node_b.db_url, &space, "items/small").await?,
+        0
+    );
+
+    // Downloads come through; the unsized value runs over the limit.
+    blob_mode.store(BLOBS_OVERSIZED, Ordering::Relaxed);
+    wait_until(Duration::from_secs(30), || async {
         let (status, body) = kv_get_node(
             &client,
             &node_b,
@@ -1449,8 +1539,135 @@ async fn oversized_value_is_skipped_without_stalling_the_space() -> Result<()> {
         0
     );
 
+    proxy_a_handle.abort();
     stop_node(node_a).await;
     stop_node(node_b).await;
+    Ok(())
+}
+
+/// A pulled revocation whose target can never arrive is dropped after its
+/// retries run out instead of staying pending. Here C revokes P (pulled from
+/// B) before it sees child Q from A, so Q is refused and A's revocation of Q
+/// names a delegation C never stores.
+#[tokio::test]
+async fn pending_auth_entry_whose_target_never_arrives_is_dropped() -> Result<()> {
+    let secret_a = [0xF1u8; 32];
+    let secret_b = [0xF2u8; 32];
+    let secret_c = [0xF3u8; 32];
+    let node_did_a = StaticSecret::new(secret_a.to_vec()).unwrap().node_did();
+    let node_did_b = StaticSecret::new(secret_b.to_vec()).unwrap().node_did();
+    let node_did_c = StaticSecret::new(secret_c.to_vec()).unwrap().node_did();
+    let (port_a, port_b, port_c) = (reserve_port(), reserve_port(), reserve_port());
+    let a_unreachable = Arc::new(AtomicBool::new(true));
+    let (proxy_a_port, proxy_a_handle) = spawn_proxy(port_a, a_unreachable.clone()).await?;
+
+    let node_a = start_real_node(
+        secret_a,
+        port_a,
+        vec![peer(&node_did_b, port_b), peer(&node_did_c, port_c)],
+    )
+    .await?;
+    let node_b = start_real_node(
+        secret_b,
+        port_b,
+        vec![peer(&node_did_a, port_a), peer(&node_did_c, port_c)],
+    )
+    .await?;
+    let node_c = start_real_node_with(
+        secret_c,
+        port_c,
+        vec![peer(&node_did_a, proxy_a_port), peer(&node_did_b, port_b)],
+        |config| config.replication.pending_auth_max_attempts = 2,
+    )
+    .await?;
+    let client = reqwest::Client::new();
+
+    let owner = JWK::generate_ed25519()?;
+    let (owner_did, _) = did_and_vm(&owner);
+    let space: SpaceId = format!(
+        "tinycloud:{}:dropped",
+        owner_did.strip_prefix("did:").unwrap()
+    )
+    .parse()?;
+    let space_res = format!("{space}/space");
+    for node in [&node_a, &node_b, &node_c] {
+        let (host_tok, _) = sign_delegation(
+            &owner,
+            &node.node_did,
+            &[(&space_res, "tinycloud.space/host")],
+            &[],
+        )?;
+        post_delegation(&client, node, &host_tok).await?;
+    }
+
+    // P (owner to X) is posted on A and B; Q (X to Y, under P) on A only,
+    // and X revokes Q there.
+    let x = JWK::generate_ed25519()?;
+    let (x_did, _) = did_and_vm(&x);
+    let y = JWK::generate_ed25519()?;
+    let (y_did, _) = did_and_vm(&y);
+    let kv_p = format!("{space}/kv/items/p");
+    let (p_tok, p_cid) = sign_delegation(
+        &owner,
+        &x_did,
+        &[(&kv_p, "tinycloud.kv/put"), (&kv_p, "tinycloud.kv/get")],
+        &[],
+    )?;
+    post_delegation(&client, &node_a, &p_tok).await?;
+    post_delegation(&client, &node_b, &p_tok).await?;
+    let (q_tok, q_cid) = sign_delegation(&x, &y_did, &[(&kv_p, "tinycloud.kv/get")], &[p_cid])?;
+    post_delegation(&client, &node_a, &q_tok).await?;
+    let revoke_q = sign_revocation(&x, &node_did_a, &q_cid)?;
+    let resp = client
+        .post(format!("{}/revoke", node_a.base_url))
+        .header("Authorization", revoke_q)
+        .send()
+        .await?;
+    assert!(
+        resp.status().is_success(),
+        "revoke Q on A: {}",
+        resp.status()
+    );
+
+    // The owner revokes P on B; C pulls that while A is out of reach.
+    let revoke_p = sign_revocation(&owner, &node_did_b, &p_cid)?;
+    let resp = client
+        .post(format!("{}/revoke", node_b.base_url))
+        .header("Authorization", revoke_p)
+        .send()
+        .await?;
+    assert!(
+        resp.status().is_success(),
+        "revoke P on B: {}",
+        resp.status()
+    );
+    wait_until(Duration::from_secs(10), || async {
+        Ok(count_revocations_of(&node_c.db_url, &p_cid).await? == 1)
+    })
+    .await?;
+
+    // C pulls A: Q is refused (its parent is revoked), and the revocation
+    // of Q waits for a target that cannot arrive, until its retries run out.
+    a_unreachable.store(false, Ordering::Relaxed);
+    let a_head = local_head_seq(&node_a.db_url, &space, &node_did_a)
+        .await?
+        .context("A has a head")?;
+    wait_until(Duration::from_secs(10), || async {
+        Ok(count_pending_auth(&node_c.db_url, &space).await? == 1)
+    })
+    .await?;
+    wait_until(Duration::from_secs(20), || async {
+        Ok(count_pending_auth(&node_c.db_url, &space).await? == 0
+            && read_peer_cursor(&node_c.db_url, &space, &node_did_a).await? == Some(a_head))
+    })
+    .await?;
+    assert_eq!(count_delegations(&node_c.db_url, &q_cid).await?, 0);
+    assert_eq!(count_revocations_of(&node_c.db_url, &q_cid).await?, 0);
+
+    proxy_a_handle.abort();
+    stop_node(node_a).await;
+    stop_node(node_b).await;
+    stop_node(node_c).await;
     Ok(())
 }
 
