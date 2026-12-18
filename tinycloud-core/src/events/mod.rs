@@ -37,6 +37,10 @@ impl<T> SerializedEvent<T> {
             .and_then(|(i, s)| Ok(Self(T::try_from(i).map_err(FromReqErr::TryFrom)?, s)))
     }
 
+    pub fn from_raw_bytes(info: T, raw_bytes: Vec<u8>) -> Self {
+        Self(info, raw_bytes)
+    }
+
     pub fn serialized_bytes(&self) -> &[u8] {
         &self.1
     }

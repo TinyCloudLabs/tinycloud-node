@@ -223,6 +223,10 @@ async fn assert_prune_read_invocations_exclusions<C: ConnectionTrait + Transacti
         generation: Set(0),
         metadata: Set(empty_metadata()),
         size: Set(Some(2)),
+        stamp_l: Set(None),
+        stamp_c: Set(None),
+        stamp_h: Set(None),
+        origin_host: Set(None),
     }
     .insert(conn)
     .await
@@ -253,6 +257,10 @@ async fn assert_prune_read_invocations_exclusions<C: ConnectionTrait + Transacti
         generation: Set(0),
         metadata: Set(empty_metadata()),
         size: Set(Some(2)),
+        stamp_l: Set(None),
+        stamp_c: Set(None),
+        stamp_h: Set(None),
+        origin_host: Set(None),
     }
     .insert(conn)
     .await
@@ -297,6 +305,10 @@ async fn assert_prune_read_invocations_exclusions<C: ConnectionTrait + Transacti
         metadata: Set(empty_metadata()),
         size: Set(Some(2)),
         deleted: Set(false),
+        stamp_l: Set(None),
+        stamp_c: Set(None),
+        stamp_h: Set(None),
+        origin_host: Set(None),
     }
     .insert(conn)
     .await

@@ -12,6 +12,7 @@ use serde::Serialize;
 use std::collections::BTreeMap;
 use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 use tinycloud_core::hash::Hash;
+use tinycloud_core::hlc::HlcStamp;
 use tinycloud_core::kv_sync::{
     kv_sync_cursor_is_well_formed, KvSyncPage, KvSyncRequest, KvSyncResetReason,
     KvSyncRetentionError, KV_SYNC_DEFAULT_LIMIT, KV_SYNC_MAX_LIMIT,
@@ -103,6 +104,10 @@ struct KvSyncResponseChange {
     etag: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     metadata: Option<BTreeMap<String, String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stamp: Option<HlcStamp>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    origin_host: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -144,12 +149,16 @@ pub(crate) fn kv_sync_response(
                     deleted: false,
                     etag: Some(format!("\"blake3-{}\"", hex::encode(hash.as_ref()))),
                     metadata: Some(filter_metadata(metadata.clone()).0),
+                    stamp: change.stamp,
+                    origin_host: change.origin_host.clone(),
                 },
                 None => KvSyncResponseChange {
                     key: change.key.to_string(),
                     deleted: true,
                     etag: None,
                     metadata: None,
+                    stamp: change.stamp,
+                    origin_host: change.origin_host.clone(),
                 },
             })
             .collect(),

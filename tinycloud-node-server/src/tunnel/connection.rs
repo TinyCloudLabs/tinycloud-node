@@ -136,6 +136,7 @@ const PREFIX_PERMITTED_TUNNEL_PATHS: &[&str] = &[
     "/encryption/",
     "/policy/v3/",
     "/peer/",
+    "/replication/",
 ];
 
 fn has_valid_percent_escapes(value: &str) -> bool {
@@ -1113,6 +1114,7 @@ mod tests {
     fn validate_request_path_accepts_a_plain_absolute_path() {
         assert!(validate_request_path("/").is_ok());
         assert!(validate_request_path("/foo/bar?x=1").is_ok());
+        assert!(validate_request_path("/replication/spaces/sp1/log?after_seq=0").is_ok());
     }
 
     #[::core::prelude::v1::test]
@@ -1190,6 +1192,7 @@ mod tests {
             "/encryption/networks",
             "/policy/v3/challenges",
             "/peer/generate/default",
+            "/replication/spaces/sp1/log?after_seq=0",
         ] {
             assert!(
                 is_permitted_tunnel_path(allowed),
@@ -1202,6 +1205,10 @@ mod tests {
             "/admin",
             "/admin/stats",
             "/admin/quota",
+            "/admin/quota/sp1",
+            "/admin/replication/status",
+            "/replication/../admin/stats",
+            "/replication/%2e%2e/admin/stats",
             "/metrics",
             "/v1/names/test",
             "/public/../admin/stats",

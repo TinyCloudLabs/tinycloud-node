@@ -268,10 +268,67 @@ pub(crate) async fn process_with<C: ConnectionTrait>(
     renewal_identity: Option<(&str, &str, u64)>,
     signature_verified: bool,
 ) -> Result<DelegationRegistration, Error> {
+    process_checked(
+        db,
+        delegation,
+        encryption,
+        delegated_sql_caveats,
+        named_keys,
+        renewal_identity,
+        signature_verified,
+        true,
+    )
+    .await
+}
+
+/// Register a delegation pulled from a replication peer's log. The caller
+/// checked its signature with [`check_signature`]. Its chain is validated as
+/// for a local write, but not its time window or its parents': it was
+/// valid when the origin host accepted it, and it is stored as-is even when
+/// it has since expired (an expired delegation authorizes nothing). An
+/// already stored delegation answers `Existing`.
+pub(crate) async fn process_replicated<C: ConnectionTrait>(
+    db: &C,
+    delegation: &Delegation,
+    encryption: Option<&ColumnEncryption>,
+    delegated_sql_caveats: bool,
+    named_keys: bool,
+) -> Result<DelegationRegistration, Error> {
+    if is_stored(db, delegation).await? {
+        return Ok(DelegationRegistration::Existing(crate::hash::hash(
+            &delegation.1,
+        )));
+    }
+    process_checked(
+        db,
+        delegation,
+        encryption,
+        delegated_sql_caveats,
+        named_keys,
+        None,
+        true,
+        false,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn process_checked<C: ConnectionTrait>(
+    db: &C,
+    delegation: &Delegation,
+    encryption: Option<&ColumnEncryption>,
+    delegated_sql_caveats: bool,
+    named_keys: bool,
+    renewal_identity: Option<(&str, &str, u64)>,
+    signature_verified: bool,
+    check_time: bool,
+) -> Result<DelegationRegistration, Error> {
     if !signature_verified {
         check_signature(&delegation.0.delegation).await?;
     }
-    verify_time(&delegation.0.delegation)?;
+    if check_time {
+        verify_time(&delegation.0.delegation)?;
+    }
     for space in delegation.0.spaces() {
         crate::request_telemetry::observe_space(space);
     }
@@ -282,6 +339,7 @@ pub(crate) async fn process_with<C: ConnectionTrait>(
         named_keys,
         renewal_identity,
         encryption,
+        check_time,
     )
     .await;
     if let Err(error) = validated {
@@ -580,6 +638,7 @@ async fn validate_with<C: ConnectionTrait>(
         named_keys,
         renewal_identity,
         None,
+        true,
     )
     .await
 }
@@ -591,6 +650,7 @@ async fn validate_with_encryption<C: ConnectionTrait>(
     named_keys: bool,
     renewal_identity: Option<(&str, &str, u64)>,
     encryption: Option<&ColumnEncryption>,
+    check_time: bool,
 ) -> Result<(), Error> {
     if renewal_identity.is_some_and(|(_, renewer_did, _)| delegation.delegator == renewer_did) {
         return Err(DelegationError::UnauthorizedDelegator(delegation.delegator.clone()).into());
@@ -750,10 +810,11 @@ async fn validate_with_encryption<C: ConnectionTrait>(
                     .effective_expiry(&parent.id)
                     .and_then(|expiry| OffsetDateTime::from_unix_timestamp(expiry).ok())
                     .or(parent.expiry);
-                if effective_expiry.is_some_and(|expiry| verifier_now >= expiry)
-                    || parent
-                        .not_before
-                        .is_some_and(|not_before| verifier_now < not_before)
+                if check_time
+                    && (effective_expiry.is_some_and(|expiry| verifier_now >= expiry)
+                        || parent
+                            .not_before
+                            .is_some_and(|not_before| verifier_now < not_before))
                 {
                     return Err(DelegationError::InvalidTime.into());
                 }

@@ -50,6 +50,7 @@ pub mod policy_v3;
 pub mod prometheus;
 pub mod quota;
 pub mod renewal;
+pub mod replicator;
 pub mod routes;
 pub mod runtime;
 pub mod share_email;
@@ -1408,6 +1409,7 @@ async fn app_with_control_inner(
     .with_sql_sizes(sql_sizes.clone())
     .with_delegated_sql_caveats(tinycloud_config.sql.delegated_caveats_enforced)
     .with_named_keys(tinycloud_config.encryption_network.named_keys_v1)
+    .with_host_log(tinycloud_config.replication.enabled)
     .with_registry_admission(
         tinycloud_config
             .spaces
@@ -1833,6 +1835,11 @@ async fn app_with_control_inner(
     spawn_webhook_dispatcher(webhook_dispatcher);
 
     let staging_store = tinycloud_config.storage.staging.open().await?;
+    let replicator = replicator::Replicator::new(
+        tinycloud.clone(),
+        staging_store.clone(),
+        tinycloud_config.replication.clone(),
+    )?;
     Ok(build_rocket(RocketBuildInputs {
         config,
         tinycloud_config: &tinycloud_config,
@@ -1869,6 +1876,7 @@ async fn app_with_control_inner(
         encryption_service,
         policy_v3_runtime,
         staging_store,
+        replicator,
         lifecycle,
         threshold_share_guard,
         deletion_ledger_backup,
@@ -1911,6 +1919,7 @@ struct RocketBuildInputs<'a> {
     encryption_service: EncryptionService,
     policy_v3_runtime: PolicyV3Runtime,
     staging_store: BlockStage,
+    replicator: replicator::Replicator,
     lifecycle: Option<(
         space_lifecycle::LifecycleRuntime,
         Arc<space_purge_executor::PurgeStores>,
@@ -1957,6 +1966,7 @@ fn build_rocket(inputs: RocketBuildInputs<'_>) -> Rocket<Build> {
         encryption_service,
         policy_v3_runtime,
         staging_store,
+        replicator,
         lifecycle,
         threshold_share_guard,
         deletion_ledger_backup,
@@ -2043,6 +2053,17 @@ fn build_rocket(inputs: RocketBuildInputs<'_>) -> Rocket<Build> {
                 .into_iter()
                 .map(tracing::instrument_route)
                 .collect::<Vec<_>>(),
+        )
+        .mount(
+            "/",
+            if tinycloud_config.replication.enabled {
+                routes::replication::routes()
+                    .into_iter()
+                    .map(tracing::instrument_route)
+                    .collect::<Vec<_>>()
+            } else {
+                Vec::new()
+            },
         )
         .attach(AdHoc::config::<Config>())
         .attach(tracing_fairing)
@@ -2212,7 +2233,7 @@ fn build_rocket(inputs: RocketBuildInputs<'_>) -> Rocket<Build> {
                 });
             })
         }))
-        .manage(tinycloud)
+        .manage(tinycloud.clone())
         .manage(node_public_keys)
         .manage(sql_service);
 
@@ -2228,6 +2249,8 @@ fn build_rocket(inputs: RocketBuildInputs<'_>) -> Rocket<Build> {
     let rocket = rocket.manage(bench_state);
     #[cfg(feature = "duckdb")]
     let rocket = rocket.manage(duckdb_service);
+    let replicator_worker = replicator.clone();
+    let replication_enabled = tinycloud_config.replication.enabled;
     let rocket = rocket
         .manage(quota_cache)
         .manage(invocation_replay_cache)
@@ -2243,7 +2266,21 @@ fn build_rocket(inputs: RocketBuildInputs<'_>) -> Rocket<Build> {
         .manage(encryption_service)
         .manage(policy_v3_runtime)
         .manage(seed_conn.clone())
-        .manage(staging_store);
+        .manage(staging_store)
+        .manage(replicator);
+    let rocket = if replication_enabled {
+        rocket.attach(AdHoc::on_liftoff("host-replicator", move |rocket| {
+            let replicator = replicator_worker.clone();
+            let shutdown = rocket.shutdown();
+            Box::pin(async move {
+                tokio::spawn(async move {
+                    replicator.run_loop(shutdown).await;
+                });
+            })
+        }))
+    } else {
+        rocket
+    };
 
     // TC-287: opt-in retention sweeper. Mirrors the invocation-replay cleanup
     // fairing above — an on-liftoff task that prunes terminal hook deliveries

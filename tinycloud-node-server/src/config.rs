@@ -75,6 +75,8 @@ pub struct Config {
     #[serde(default)]
     pub sql: SqlConfig,
     #[serde(default)]
+    pub replication: ReplicationConfig,
+    #[serde(default)]
     pub at_rest: AtRestConfig,
     /// `[compute]`: compute bindings. Off unless `enabled = true`.
     #[serde(default)]
@@ -89,6 +91,71 @@ pub struct Config {
     /// never serialized or printed.
     #[serde(default, skip_serializing)]
     pub purge_ledger_keys: Option<PurgeLedgerKeys>,
+}
+
+#[derive(Default, Serialize, Deserialize, Debug, Clone, Hash, PartialEq, Eq)]
+#[serde(default)]
+pub struct StaticPeerConfig {
+    pub did: String,
+    pub url: String,
+    /// Spaces replicated with this peer: an explicit list of space IDs, or
+    /// `["*"]` for every space. Empty means none.
+    #[serde(default)]
+    pub spaces: Vec<String>,
+}
+
+/// `spaces` entry that matches every space.
+pub const ALL_SPACES: &str = "*";
+
+impl StaticPeerConfig {
+    pub fn all_spaces(&self) -> bool {
+        self.spaces.iter().any(|s| s == ALL_SPACES)
+    }
+
+    pub fn covers(&self, space: &str) -> bool {
+        self.spaces.iter().any(|s| s == ALL_SPACES || s == space)
+    }
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Hash, PartialEq, Eq)]
+#[serde(default)]
+pub struct ReplicationConfig {
+    pub enabled: bool,
+    pub poll_interval_ms: u64,
+    #[serde(default)]
+    pub peers: Vec<StaticPeerConfig>,
+    pub registry_url: Option<String>,
+    /// Days of `host_log` history kept for peers to pull; older entries are
+    /// pruned (each log's newest entry is always kept). `0` keeps everything.
+    /// A peer whose cursor falls behind the kept range can no longer catch
+    /// up from this node's log.
+    pub log_retention_days: u64,
+    /// Scheduled retries of a pulled delegation or revocation whose parent,
+    /// target or space has not arrived. After the last one it is dropped.
+    /// Retries back off from 2 s to 10 min, so 24 retries span about 2.6 h.
+    pub pending_auth_max_attempts: u32,
+}
+
+impl Default for ReplicationConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            poll_interval_ms: 5_000,
+            peers: Vec::new(),
+            registry_url: None,
+            log_retention_days: 0,
+            pending_auth_max_attempts: 24,
+        }
+    }
+}
+
+impl ReplicationConfig {
+    /// Whether this node has anyone to replicate with: static peers or a
+    /// registry. The registry admission configured for the node counts too
+    /// (`registry_admission`).
+    pub fn has_peer_source(&self, registry_admission: bool) -> bool {
+        !self.peers.is_empty() || self.registry_url.is_some() || registry_admission
+    }
 }
 
 /// The purge ledger's HMAC keys, accepted only in the JSON form

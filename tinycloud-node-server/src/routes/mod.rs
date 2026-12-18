@@ -86,6 +86,7 @@ pub(crate) mod kv_sync;
 mod meeting_publication;
 pub mod node_keys;
 pub mod public;
+pub mod replication;
 pub mod session;
 #[cfg(feature = "tc-bench-v1")]
 pub mod tc_bench;
@@ -538,6 +539,13 @@ fn build_info(
     }
     if config.sql.delegated_caveats_enforced {
         features.push("sql-delegated-caveats-v1");
+    }
+    if config.replication.enabled
+        && config
+            .replication
+            .has_peer_source(config.spaces.registry_v2.is_some())
+    {
+        features.push("kv-host-replication-v1");
     }
     let compute = crate::compute::info(&config.compute);
     if compute.is_some() {
@@ -13991,6 +13999,10 @@ mod tests {
                 metadata: Set(Metadata(Default::default())),
                 size: Set(Some(999)),
                 deleted: Set(false),
+                stamp_l: Set(None),
+                stamp_c: Set(None),
+                stamp_h: Set(None),
+                origin_host: Set(None),
             }
             .insert(&fixture.conn)
             .await?;
@@ -15702,6 +15714,10 @@ mod tests {
                 metadata: Set(Metadata(Default::default())),
                 size: Set(None),
                 deleted: Set(false),
+                stamp_l: Set(None),
+                stamp_c: Set(None),
+                stamp_h: Set(None),
+                origin_host: Set(None),
             }
             .insert(&fixture.conn)
             .await?;

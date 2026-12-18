@@ -214,6 +214,8 @@ pub struct KvSyncRequest {
 pub struct KvSyncChange {
     pub key: Path,
     pub value: Option<(Hash, Metadata)>,
+    pub stamp: Option<crate::hlc::HlcStamp>,
+    pub origin_host: Option<String>,
 }
 
 impl KvSyncChange {
@@ -672,6 +674,10 @@ fn feed_select(
             (current_kv::Entity, current_kv::Column::Value),
             (current_kv::Entity, current_kv::Column::Metadata),
             (current_kv::Entity, current_kv::Column::Deleted),
+            (current_kv::Entity, current_kv::Column::StampL),
+            (current_kv::Entity, current_kv::Column::StampC),
+            (current_kv::Entity, current_kv::Column::StampH),
+            (current_kv::Entity, current_kv::Column::OriginHost),
         ])
         .from(current_kv::Entity)
         .cond_where(condition);
@@ -728,10 +734,17 @@ struct FeedRow {
     key: String,
     anchor: KvSyncAnchor,
     value: Option<(Hash, Metadata)>,
+    stamp: Option<crate::hlc::HlcStamp>,
+    origin_host: Option<String>,
 }
 
 fn feed_row(row: QueryResult) -> Result<FeedRow, DbErr> {
     let deleted: bool = row.try_get("", current_kv::Column::Deleted.as_str())?;
+    let stamp_l: Option<i64> = row.try_get("", current_kv::Column::StampL.as_str())?;
+    let stamp_c: Option<i32> = row.try_get("", current_kv::Column::StampC.as_str())?;
+    let stamp_h: Option<Vec<u8>> = row.try_get("", current_kv::Column::StampH.as_str())?;
+    let origin_host: Option<String> = row.try_get("", current_kv::Column::OriginHost.as_str())?;
+    let stamp = crate::hlc::HlcStamp::from_db_cols(stamp_l, stamp_c, stamp_h.as_deref());
     Ok(FeedRow {
         key: row.try_get("", current_kv::Column::Key.as_str())?,
         anchor: KvSyncAnchor {
@@ -747,6 +760,8 @@ fn feed_row(row: QueryResult) -> Result<FeedRow, DbErr> {
                 row.try_get("", current_kv::Column::Metadata.as_str())?,
             ))
         },
+        stamp,
+        origin_host,
     })
 }
 
@@ -859,6 +874,8 @@ pub(crate) async fn kv_sync_page<C: ConnectionTrait>(
                     DbErr::Custom(format!("invalid persisted KV path: {error}"))
                 })?,
                 value: row.value,
+                stamp: row.stamp,
+                origin_host: row.origin_host,
             })
         })
         .collect::<Result<Vec<_>, DbErr>>()?;

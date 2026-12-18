@@ -93,11 +93,33 @@ jobs:
     - name: Add the wasm32 target
       run: rustup target add wasm32-unknown-unknown
 
+    # The debug build of every workspace target (about one hundred node test
+    # binaries at over 1 GB each) plus the wasm32 build fills the runner's
+    # free disk after the narrower cleanup. Drop the same preinstalled SDKs,
+    # tool caches, browsers, and package caches as the DuckDB test leg.
     - name: Free runner disk for the workspace build
       run: |
         set -euo pipefail
         df -h /
-        sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+        sudo rm -rf \
+          /usr/share/dotnet \
+          /usr/local/lib/android \
+          /opt/ghc \
+          /usr/local/.ghcup \
+          /opt/hostedtoolcache \
+          /usr/share/swift \
+          /usr/lib/jvm \
+          /usr/lib/google-cloud-sdk \
+          /opt/google \
+          /opt/microsoft \
+          /opt/az \
+          /usr/local/share/powershell \
+          /usr/local/share/chromium \
+          /usr/local/aws-cli \
+          /usr/local/aws-sam-cli \
+          /usr/local/lib/node_modules \
+          /home/linuxbrew \
+          /var/cache/apt
         df -h /
 
     - name: Build the workspace
@@ -106,7 +128,10 @@ jobs:
     # The wasm crates ship as wasm32 artifacts; building them only for the host
     # target would not prove they still compile for the target they exist for.
     - name: Build the wasm crates for wasm32-unknown-unknown
-      run: cargo build -p tinycloud-sdk-wasm -p tinycloud-verifier-wasm --target wasm32-unknown-unknown
+      run: |
+        set -euo pipefail
+        df -h /
+        cargo build -p tinycloud-sdk-wasm -p tinycloud-verifier-wasm --target wasm32-unknown-unknown
 
   test:
     name: test (workspace, PostgreSQL-backed, ${{ matrix.group }})

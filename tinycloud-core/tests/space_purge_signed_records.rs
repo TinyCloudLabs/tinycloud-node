@@ -734,6 +734,10 @@ async fn postgres_current_value_keeps_expired_invocation_proof_until_its_last_li
         generation: Set(0),
         metadata: Set(tinycloud_core::types::Metadata(BTreeMap::new())),
         deleted: Set(false),
+        stamp_l: Set(None),
+        stamp_c: Set(None),
+        stamp_h: Set(None),
+        origin_host: Set(None),
     }
     .insert(&f.db)
     .await
@@ -1436,6 +1440,10 @@ async fn postgres_parent_edge_prune_retains_cross_space_current_kv_proof_closure
         generation: Set(0),
         metadata: Set(tinycloud_core::types::Metadata(BTreeMap::new())),
         deleted: Set(false),
+        stamp_l: Set(None),
+        stamp_c: Set(None),
+        stamp_h: Set(None),
+        origin_host: Set(None),
     }
     .insert(&f.db)
     .await
@@ -1541,5 +1549,184 @@ async fn postgres_parent_edge_prune_retains_cross_space_current_kv_proof_closure
         .await
         .unwrap()
         .is_none());
+    f.dispose().await;
+}
+
+/// A write pulled from a replication peer leaves an invocation row with no
+/// signed bytes; purging its space still completes and removes that row.
+#[tokio::test]
+async fn postgres_purge_completes_for_a_space_with_a_replicated_write() {
+    use tinycloud_core::{
+        db::SpaceDatabase,
+        hlc::{now_ms, HlcStamp},
+        host_log::{blake3_bytes, ApplyOutcome, ReplicatedKvEntry, ReplicatedKvOp},
+        keys::StaticSecret,
+        storage::memory::MemoryStore,
+        types::Metadata,
+    };
+
+    for encrypted in [false, true] {
+        let Some(f) = Fixture::new(encrypted).await else {
+            return;
+        };
+        let space_db = SpaceDatabase::new(
+            f.db.clone(),
+            MemoryStore::default(),
+            StaticSecret::new(vec![7; 32]).unwrap(),
+        )
+        .await
+        .unwrap();
+        let invocation_hash = hash(format!("replicated-{encrypted}").as_bytes());
+        let outcome = space_db
+            .apply_replicated_kv_entry(ReplicatedKvEntry {
+                space: A.parse().unwrap(),
+                origin_host: f.issuer.clone(),
+                origin_host_seq: 1,
+                origin_entry_hash: blake3_bytes(b"origin entry"),
+                key: "key".parse().unwrap(),
+                stamp: HlcStamp {
+                    l: now_ms(),
+                    c: 0,
+                    h: blake3_bytes(b"op"),
+                },
+                invocation_hash,
+                invoker: f.issuer.clone(),
+                issued_at: OffsetDateTime::now_utc(),
+                op: ReplicatedKvOp::Put {
+                    value: hash(b"value"),
+                    size: 5,
+                    generation: 0,
+                    metadata: Metadata(Default::default()),
+                },
+            })
+            .await;
+        assert!(
+            matches!(outcome, Ok(ApplyOutcome::Applied { .. })),
+            "replicated write applied"
+        );
+        assert!(invocation::Entity::find_by_id(invocation_hash)
+            .one(&f.db)
+            .await
+            .unwrap()
+            .is_some());
+
+        let job = f.accept(A).await;
+        assert!(f.finish(&job).await);
+        assert!(invocation::Entity::find_by_id(invocation_hash)
+            .one(&f.db)
+            .await
+            .unwrap()
+            .is_none());
+        drop(space_db);
+        f.dispose().await;
+    }
+}
+
+/// A purged space stays purged: a write pulled from a replication peer
+/// afterwards is refused by the space's fence and does not create the space,
+/// its store or its keys again.
+#[tokio::test]
+async fn postgres_replicated_write_does_not_recreate_a_purged_space() {
+    use std::sync::Arc;
+    use tinycloud_core::{
+        db::SpaceDatabase,
+        hlc::{now_ms, HlcStamp},
+        host_log::{blake3_bytes, ApplyOutcome, ReplicatedKvEntry, ReplicatedKvOp},
+        keys::StaticSecret,
+        space_purge_fence::SpacePurgeFence,
+        storage::memory::MemoryStore,
+        types::Metadata,
+        TxError,
+    };
+
+    let Some(f) = Fixture::new(false).await else {
+        return;
+    };
+    let fence_keys = Arc::new(
+        LedgerKeys::new(
+            "test".into(),
+            BTreeMap::from([("test".into(), vec![5; 32])]),
+        )
+        .unwrap(),
+    );
+    let fence = Arc::new(SpacePurgeFence::new(fence_keys.clone()));
+    fence.set_serving_ready(true);
+    let space_db = SpaceDatabase::new(
+        f.db.clone(),
+        MemoryStore::default(),
+        StaticSecret::new(vec![7; 32]).unwrap(),
+    )
+    .await
+    .unwrap()
+    .with_space_purge_fence(fence.clone());
+    let entry = |space: &str, seq: i64| ReplicatedKvEntry {
+        space: space.parse().unwrap(),
+        origin_host: f.issuer.clone(),
+        origin_host_seq: seq,
+        origin_entry_hash: blake3_bytes(format!("origin entry {space} {seq}").as_bytes()),
+        key: "key".parse().unwrap(),
+        stamp: HlcStamp {
+            l: now_ms(),
+            c: 0,
+            h: blake3_bytes(format!("op {space} {seq}").as_bytes()),
+        },
+        invocation_hash: hash(format!("replicated {space} {seq}").as_bytes()),
+        invoker: f.issuer.clone(),
+        issued_at: OffsetDateTime::now_utc(),
+        op: ReplicatedKvOp::Put {
+            value: hash(b"value"),
+            size: 5,
+            generation: 0,
+            metadata: Metadata(Default::default()),
+        },
+    };
+    let space_row = |space: &'static str| {
+        let db = f.db.clone();
+        async move {
+            models::space::Entity::find_by_id(tinycloud_core::types::SpaceIdWrap(
+                space.parse().unwrap(),
+            ))
+            .one(&db)
+            .await
+            .unwrap()
+            .is_some()
+        }
+    };
+
+    assert!(matches!(
+        space_db.apply_replicated_kv_entry(entry(A, 1)).await,
+        Ok(ApplyOutcome::Applied { .. })
+    ));
+
+    let job = f.accept(A).await;
+    let tx = f.db.begin().await.unwrap();
+    let digest = fence_keys.target_hmac("test", "space", A).unwrap();
+    fence
+        .fence_hmac(&tx, "space", "test", &digest)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    assert!(f.finish(&job).await);
+    assert!(!space_row(A).await);
+
+    let refused = entry(A, 2);
+    let refused_hash = refused.invocation_hash;
+    assert!(matches!(
+        space_db.apply_replicated_kv_entry(refused).await,
+        Err(TxError::SpaceDeleted)
+    ));
+    assert!(!space_row(A).await, "the purged space is not created again");
+    assert!(invocation::Entity::find_by_id(refused_hash)
+        .one(&f.db)
+        .await
+        .unwrap()
+        .is_none());
+
+    // Another space is unaffected.
+    assert!(matches!(
+        space_db.apply_replicated_kv_entry(entry(B, 1)).await,
+        Ok(ApplyOutcome::Applied { .. })
+    ));
+    drop(space_db);
     f.dispose().await;
 }
