@@ -47,11 +47,13 @@ use super::budget::DiskBudget;
 use super::machine::ArtifactHead;
 use super::metrics::{RestoreMetrics, RestoreResult};
 use super::source::{ShadowSource, SourceError};
+use crate::at_rest::{DataKeyProvider, PayloadEncoding};
 use crate::models::{sql_store_manifest as manifest_row, sql_store_object as object};
+use crate::sql::store::crypto::open_file_from_store;
 use crate::sql::store::key::{lineage_prefix, DbRef, ObjectKey, ObjectKind};
 use crate::sql::store::manifest::{
-    object_pk, DbSqlManifest, Frontier, ObjectState, SqlManifest, DELTA_FORMAT, SEGMENT_FORMAT,
-    SNAPSHOT_FORMAT,
+    decode_row_encoding, object_pk, DbSqlManifest, Frontier, ObjectState, SqlManifest,
+    DELTA_FORMAT, SEGMENT_FORMAT, SNAPSHOT_FORMAT,
 };
 use crate::sql::store::object::{
     discard_download, private_file_options, sha256_file, ObjectMeta, SqlObjectStore, SqlStoreError,
@@ -107,6 +109,7 @@ pub struct RestoreDeps {
     /// Scratch space for the restored and the Postgres copies.
     pub disk: Arc<DiskBudget>,
     pub metrics: Arc<dyn RestoreMetrics>,
+    pub encryption: Option<Arc<dyn DataKeyProvider>>,
 }
 
 /// The verdict on one database.
@@ -279,10 +282,14 @@ fn not_comparable(reason: impl Into<String>) -> Verdict {
     }
 }
 
-/// One object of the chain and its recorded size.
+/// One object of the chain and its recorded size and encoding metadata.
 struct Link {
     key: ObjectKey,
     bytes: u64,
+    format: String,
+    encoding: PayloadEncoding,
+    plaintext_sha256: Option<[u8; 32]>,
+    plaintext_bytes: u64,
 }
 
 /// What a restore at the frontier reads.
@@ -298,6 +305,44 @@ impl Chain {
             .iter()
             .fold(0, |total, s| u64::saturating_add(total, s.bytes))
     }
+
+    fn wal_plain_bytes(&self) -> u64 {
+        self.segments
+            .iter()
+            .fold(0, |total, s| u64::saturating_add(total, s.plaintext_bytes))
+    }
+}
+
+fn scratch_need_for_chain(chain: &Chain) -> u64 {
+    let snap_phase = if chain.snapshot.encoding == PayloadEncoding::Tce1 {
+        chain
+            .snapshot
+            .bytes
+            .saturating_add(chain.snapshot.plaintext_bytes)
+    } else {
+        chain.snapshot.bytes
+    };
+    let wal_plain = chain.wal_plain_bytes();
+    let max_segment_tce1 = chain
+        .segments
+        .iter()
+        .filter(|s| s.encoding == PayloadEncoding::Tce1)
+        .map(|s| s.bytes.saturating_add(s.plaintext_bytes))
+        .max()
+        .unwrap_or(0);
+    let max_segment_plain = chain
+        .segments
+        .iter()
+        .map(|s| s.bytes.max(s.plaintext_bytes))
+        .max()
+        .unwrap_or(0);
+    let wal_phase = chain
+        .snapshot
+        .plaintext_bytes
+        .saturating_add(wal_plain)
+        .saturating_add(max_segment_tce1.max(max_segment_plain));
+    let checkpoint_phase = scratch_need(chain.snapshot.plaintext_bytes, wal_plain);
+    snap_phase.max(wal_phase).max(checkpoint_phase)
 }
 
 /// Stream the frontier's base snapshot and WAL segments from `store` into
@@ -309,6 +354,7 @@ pub async fn stream_frontier_to_scratch(
     store: &dyn SqlObjectStore,
     disk: &Arc<DiskBudget>,
     db: &DbRef<'_>,
+    encryption: Option<&dyn DataKeyProvider>,
 ) -> Result<MaterialisedFrontier, RestoreFrontierError> {
     let frontier = DbSqlManifest::new(control.clone())
         .current(db)
@@ -319,9 +365,8 @@ pub async fn stream_frontier_to_scratch(
     let chain = resolve_chain(control, db, &frontier, Some(&mut segments_required))
         .await
         .map_err(|v| RestoreFrontierError::Unreadable(v.reason))?;
-    let wal_bytes = chain.wal_bytes();
-    let base_snapshot_bytes = chain.snapshot.bytes;
-    let need = scratch_need(base_snapshot_bytes, wal_bytes);
+    let base_snapshot_bytes = chain.snapshot.plaintext_bytes;
+    let need = scratch_need_for_chain(&chain);
     if need > disk.capacity() {
         return Err(RestoreFrontierError::DiskBudget(format!(
             "needs {need} scratch bytes, the budget holds {}",
@@ -342,6 +387,8 @@ pub async fn stream_frontier_to_scratch(
     });
     let (db_path, meta, wal_frames_replayed) = stream_chain_into_dir(
         store,
+        db,
+        encryption,
         &chain,
         scratch.dir.path(),
         Some(Arc::clone(&scratch)),
@@ -361,13 +408,15 @@ pub async fn stream_frontier_to_scratch(
 
 async fn stream_chain_into_dir(
     store: &dyn SqlObjectStore,
+    db: &DbRef<'_>,
+    encryption: Option<&dyn DataKeyProvider>,
     chain: &Chain,
     dir: &Path,
     keep_alive: Option<Arc<ScratchHold>>,
 ) -> Result<(PathBuf, ObjectMeta, u64), Verdict> {
     let db_path = dir.join(DB_FILE);
-    download(store, &chain.snapshot, &db_path).await?;
-    assemble_wal(store, &chain.segments, &db_path).await?;
+    download(store, db, encryption, &chain.snapshot, &db_path).await?;
+    assemble_wal(store, db, encryption, &chain.segments, &db_path).await?;
     let (meta, wal_frames) = materialise_file_with_frames(
         db_path.clone(),
         !chain.segments.is_empty(),
@@ -415,7 +464,7 @@ async fn check(deps: &RestoreDeps, db: &DbRef<'_>, report: &mut DbReport) -> Res
         ));
     }
 
-    let need = scratch_need(chain.snapshot.bytes, chain.wal_bytes()).max(scratch_need(
+    let need = scratch_need_for_chain(&chain).max(scratch_need(
         head.checkpoint_bytes,
         if head.has_delta { head.delta_bytes } else { 0 },
     ));
@@ -434,8 +483,15 @@ async fn check(deps: &RestoreDeps, db: &DbRef<'_>, report: &mut DbReport) -> Res
     // before the next one is written, so the reservation covers one at a time.
     let restored = {
         let dir = reservation.scratch_dir().map_err(scratch_verdict)?;
-        let (_db_path, restored, _frames) =
-            stream_chain_into_dir(&*deps.store, &chain, dir.path(), None).await?;
+        let (_db_path, restored, _frames) = stream_chain_into_dir(
+            &*deps.store,
+            db,
+            deps.encryption.as_deref(),
+            &chain,
+            dir.path(),
+            None,
+        )
+        .await?;
         report.segments_verified = chain.segments.len() as u64;
         restored
     };
@@ -517,6 +573,20 @@ async fn resolve_chain<C: ConnectionTrait>(
         return Err(unreadable("frontier_bytes disagrees with the inventory"));
     }
     Ok(chain)
+}
+
+/// Plaintext byte total for `f`'s verified frontier chain (`snapshot` + active segments).
+pub(crate) async fn frontier_plaintext_bytes<C: ConnectionTrait>(
+    conn: &C,
+    db: &DbRef<'_>,
+    f: &Frontier,
+) -> Option<u64> {
+    let chain = resolve_chain(conn, db, f, None).await.ok()?;
+    let wal_plain: u64 = chain
+        .segments
+        .iter()
+        .fold(0u64, |acc, s| acc.saturating_add(s.plaintext_bytes));
+    Some(chain.snapshot.plaintext_bytes.saturating_add(wal_plain))
 }
 
 /// The base snapshot's key, rebuilt from the frontier's columns and the hash
@@ -638,28 +708,100 @@ fn link(prefix: &str, key: &ObjectKey, row: &object::Model, format: &str) -> Res
     }
     let bytes = u64::try_from(row.bytes)
         .map_err(|_| unreadable(format!("the {kind}'s size is negative")))?;
+    let (encoding, plaintext_sha256, plaintext_bytes) = decode_row_encoding(
+        bytes,
+        row.encoding,
+        row.plaintext_sha256.as_deref(),
+        row.plaintext_bytes,
+    )
+    .map_err(unreadable)?;
     Ok(Link {
         key: key.clone(),
         bytes,
+        format: row.format.clone(),
+        encoding,
+        plaintext_sha256,
+        plaintext_bytes: plaintext_bytes.unwrap_or(bytes),
     })
 }
 
-/// Stream one object into `path`, capped at its recorded size. A refused
-/// download is removed here (the backend already emptied it) and never opened.
-async fn download(store: &dyn SqlObjectStore, link: &Link, path: &Path) -> Result<(), Verdict> {
-    let refused = match store.get_to_file(&link.key, path, link.bytes).await {
-        Ok(Some(meta)) if meta.bytes == link.bytes => return Ok(()),
-        Ok(Some(_)) => "it is shorter than its recorded size".to_owned(),
-        Ok(None) => "it is missing from the store".to_owned(),
-        Err(e) => format!("the download was refused ({})", store_reason(&e)),
-    };
-    if std::fs::remove_file(path).is_err() {
-        discard_download(path);
+struct TempCipherGuard(PathBuf);
+
+impl Drop for TempCipherGuard {
+    fn drop(&mut self) {
+        if std::fs::remove_file(&self.0).is_err() {
+            discard_download(&self.0);
+        }
     }
-    Err(unreadable(format!(
-        "{}: {refused}",
-        link.key.kind().as_str()
-    )))
+}
+
+/// Stream one object into `path`, capped at its recorded size (and decrypt if
+/// recorded with `PayloadEncoding::Tce1`). A refused download or decryption
+/// failure discards all unverified bytes cleanly.
+async fn download(
+    store: &dyn SqlObjectStore,
+    db: &DbRef<'_>,
+    encryption: Option<&dyn DataKeyProvider>,
+    link: &Link,
+    path: &Path,
+) -> Result<(), Verdict> {
+    let kind = link.key.kind().as_str();
+    match link.encoding {
+        PayloadEncoding::LegacyPlaintext => {
+            let refused = match store.get_to_file(&link.key, path, link.bytes).await {
+                Ok(Some(meta)) if meta.bytes == link.bytes => return Ok(()),
+                Ok(Some(_)) => "it is shorter than its recorded size".to_owned(),
+                Ok(None) => "it is missing from the store".to_owned(),
+                Err(e) => format!("the download was refused ({})", store_reason(&e)),
+            };
+            if std::fs::remove_file(path).is_err() {
+                discard_download(path);
+            }
+            Err(unreadable(format!("{kind}: {refused}")))
+        }
+        PayloadEncoding::Tce1 => {
+            let Some(provider) = encryption else {
+                return Err(unreadable(format!(
+                    "{kind}: at-rest encryption provider is unavailable"
+                )));
+            };
+            let Some(plain_sha) = link.plaintext_sha256 else {
+                return Err(unreadable(format!(
+                    "{kind}: encrypted object is missing plaintext digest"
+                )));
+            };
+            let enc_path = sibling(path, ".tce1");
+            let _cipher_guard = TempCipherGuard(enc_path.clone());
+            let download_refused = match store.get_to_file(&link.key, &enc_path, link.bytes).await {
+                Ok(Some(meta)) if meta.bytes == link.bytes => None,
+                Ok(Some(_)) => Some("it is shorter than its recorded size".to_owned()),
+                Ok(None) => Some("it is missing from the store".to_owned()),
+                Err(e) => Some(format!("the download was refused ({})", store_reason(&e))),
+            };
+            if let Some(reason) = download_refused {
+                return Err(unreadable(format!("{kind}: {reason}")));
+            }
+            if let Err(err) = open_file_from_store(
+                provider,
+                db,
+                &link.key,
+                &link.format,
+                link.bytes,
+                link.plaintext_bytes,
+                plain_sha,
+                &enc_path,
+                path,
+            )
+            .await
+            {
+                if std::fs::remove_file(path).is_err() {
+                    discard_download(path);
+                }
+                return Err(unreadable(format!("{kind}: {}", store_reason(&err))));
+            }
+            Ok(())
+        }
+    }
 }
 
 /// The chain's segments, in order, as the `-wal` file beside `db_path`. The
@@ -667,6 +809,8 @@ async fn download(store: &dyn SqlObjectStore, link: &Link, path: &Path) -> Resul
 /// appended and removed, so the scratch holds the WAL and one segment.
 async fn assemble_wal(
     store: &dyn SqlObjectStore,
+    db: &DbRef<'_>,
+    encryption: Option<&dyn DataKeyProvider>,
     segments: &[Link],
     db_path: &Path,
 ) -> Result<(), Verdict> {
@@ -674,10 +818,10 @@ async fn assemble_wal(
         return Ok(());
     };
     let wal = wal_path(db_path);
-    download(store, first, &wal).await?;
+    download(store, db, encryption, first, &wal).await?;
     let part = sibling(db_path, "-part");
     for segment in rest {
-        download(store, segment, &part).await?;
+        download(store, db, encryption, segment, &part).await?;
         append(&part, &wal).await.map_err(scratch_verdict)?;
         tokio::fs::remove_file(&part)
             .await
@@ -755,7 +899,10 @@ fn store_reason(error: &SqlStoreError) -> &'static str {
         SqlStoreError::File(_) => "scratch file error",
         SqlStoreError::Manifest(_) => "control database error",
         SqlStoreError::ObjectNotUploaded => "object not uploaded",
-        SqlStoreError::Invalid(why) => why,
+        SqlStoreError::EncryptionUnavailable(why)
+        | SqlStoreError::EncryptionKeyPurged(why)
+        | SqlStoreError::EncryptionIntegrity(why)
+        | SqlStoreError::Invalid(why) => why,
     }
 }
 
@@ -1299,6 +1446,7 @@ mod tests {
                 source: Arc::new(PgArtifactSource::new(self.repo.clone())),
                 disk: DiskBudget::new(self.scratch.path(), 1 << 26),
                 metrics: self.metrics.clone(),
+                encryption: None,
             }
         }
 
@@ -1321,6 +1469,7 @@ mod tests {
                         Arc::new(NoopMetrics),
                     )),
                     metrics: Arc::new(NoopMetrics),
+                    encryption: None,
                 },
                 SchedulerConfig {
                     policy: Policy {
@@ -1476,12 +1625,7 @@ mod tests {
         manifest
             .record_object(
                 &db("main"),
-                &ObjectRecord {
-                    key: key.clone(),
-                    format: SNAPSHOT_FORMAT.into(),
-                    bytes: 2,
-                    created_at: now_timestamp(),
-                },
+                &ObjectRecord::plaintext(key.clone(), SNAPSHOT_FORMAT, 2, now_timestamp()),
             )
             .await
             .unwrap();
@@ -1731,16 +1875,15 @@ mod tests {
                 .put_file(key, &path, body.len() as u64)
                 .await
                 .unwrap();
-            records.push(ObjectRecord {
-                key: key.clone(),
-                format: match key.kind() {
+            records.push(ObjectRecord::plaintext(
+                key.clone(),
+                match key.kind() {
                     ObjectKind::Snapshot => SNAPSHOT_FORMAT,
                     ObjectKind::Segment => SEGMENT_FORMAT,
-                }
-                .into(),
-                bytes: body.len() as u64,
-                created_at: now_timestamp(),
-            });
+                },
+                body.len() as u64,
+                now_timestamp(),
+            ));
         }
         rig.manifest()
             .publish_chain(
@@ -2069,6 +2212,7 @@ mod tests {
                         Arc::new(NoopMetrics),
                     )),
                     metrics: Arc::new(NoopMetrics),
+                    encryption: None,
                 },
                 SchedulerConfig {
                     policy: Policy {
@@ -2311,6 +2455,9 @@ mod tests {
             format: Set("wal-delta-v1".into()),
             key: Set(beyond.as_str().into()),
             bytes: Set(7),
+            encoding: Set(None),
+            plaintext_sha256: Set(None),
+            plaintext_bytes: Set(None),
             state: Set("published".into()),
             created_at: Set(now_timestamp()),
         })
@@ -2534,5 +2681,261 @@ mod tests {
         std::fs::write(&probe, &wal).unwrap();
         assert_eq!(committed_wal_len(&probe).unwrap(), 0);
         assert!(check_wal(&probe, 4096).is_err());
+    }
+
+    #[tokio::test]
+    async fn encrypted_snapshot_and_wal_delta_chain_restores_and_hides_plaintext() {
+        let rig = rig().await;
+        let provider = Arc::new(crate::at_rest::FixedKeyProvider::new([0x42; 32]));
+        let mut live = Live::new(4096);
+        live.write(3);
+        let ckpt = live.checkpoint();
+        let meta = saved(&rig.repo, "main", &ckpt, &[]).await;
+
+        let upload_with = |encryption: Option<Arc<dyn DataKeyProvider>>, target_rev: u64| {
+            let conn = rig.conn.clone();
+            let store = rig.store.clone();
+            let repo = rig.repo.clone();
+            async move {
+                let upload_scratch = tempfile::tempdir().unwrap();
+                let handle = scheduler::spawn(
+                    ShadowDeps {
+                        control: conn.clone(),
+                        manifest: Arc::new(DbSqlManifest::new(conn.clone())),
+                        store,
+                        source: Arc::new(PgArtifactSource::new(repo)),
+                        disk: DiskBudget::new(upload_scratch.path(), 1 << 24),
+                        board: Arc::new(NoticeBoard::new(
+                            SpaceAllowlist::new([SPACE.to_string()]),
+                            Arc::new(NoopMetrics),
+                        )),
+                        metrics: Arc::new(NoopMetrics),
+                        encryption,
+                    },
+                    SchedulerConfig {
+                        policy: Policy {
+                            interval: Duration::ZERO,
+                            backoff_base: Duration::from_millis(10),
+                            backoff_max: Duration::from_millis(50),
+                        },
+                        tick: Duration::from_millis(5),
+                        delta_min_wal_bytes: 0,
+                        ..SchedulerConfig::default()
+                    },
+                );
+                let manifest = DbSqlManifest::new(conn);
+                tokio::time::timeout(Duration::from_secs(10), async {
+                    loop {
+                        if let Some(f) = manifest.current(&db("main")).await.unwrap() {
+                            if f.last_seq >= target_rev {
+                                return f;
+                            }
+                        }
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                })
+                .await
+                .expect("encrypted uploader reaches target revision");
+                let report = handle.drain(Duration::from_secs(5)).await;
+                assert!(report.databases.iter().all(|d| d.caught_up()));
+            }
+        };
+
+        // 1. Upload checkpoint (sqlite-v1), cumulative WAL (wal-cum-v1), and delta (wal-delta-v1) encrypted.
+        upload_with(Some(provider.clone()), 1).await;
+        live.write(3);
+        let rev2 = rig
+            .save_delta(
+                "main",
+                &live.wal(),
+                meta.revision,
+                &meta.checkpoint_content_hash,
+            )
+            .await;
+        upload_with(Some(provider.clone()), rev2 as u64).await;
+        live.write(2);
+        let rev3 = rig
+            .save_delta("main", &live.wal(), rev2, &meta.checkpoint_content_hash)
+            .await;
+        upload_with(Some(provider.clone()), rev3 as u64).await;
+
+        let objects = rig
+            .manifest()
+            .list_objects(&db("main"), Some(ObjectState::Published))
+            .await
+            .unwrap();
+        assert_eq!(objects.len(), 3);
+        for rec in &objects {
+            assert_eq!(rec.encoding, PayloadEncoding::Tce1);
+            assert!(rec.plaintext_bytes.is_some());
+            assert!(rec.plaintext_sha256.is_some());
+            let raw = rig
+                .store
+                .bytes(rec.key.as_str())
+                .expect("stored body exists");
+            assert_eq!(&raw[0..4], b"TCE1", "object must carry TCE1 header");
+            assert!(
+                !raw.windows(b"SQLite format 3".len())
+                    .any(|w| w == b"SQLite format 3"),
+                "ciphertext must never contain raw SQLite header"
+            );
+        }
+
+        // 2. Restore with unlocked provider succeeds across snapshot + wal-cum-v1 + wal-delta-v1.
+        let ok_deps = RestoreDeps {
+            encryption: Some(provider.clone()),
+            ..rig.deps()
+        };
+        let report = check_database(&ok_deps, &db("main")).await;
+        assert_result(&report, RestoreResult::Ok);
+        assert_eq!((report.segments_required, report.segments_verified), (2, 2));
+        assert!(rig.scratch_is_empty());
+
+        // 3. Hydrate into a working copy with the unlocked provider succeeds cleanly.
+        let working_dir = tempfile::tempdir().unwrap();
+        let target_db = working_dir.path().join("hydrated.db");
+        let hydrated = crate::sql::store::hydrate::hydrate_from_store(
+            &rig.conn,
+            &*rig.store,
+            &ok_deps.disk,
+            &db("main"),
+            &target_db,
+            None,
+            crate::sql::store::hydrate::HydrationConfig::default(),
+            Some(&*provider),
+        )
+        .await
+        .unwrap();
+        assert_eq!(hydrated.frontier_seq, 3);
+        assert_eq!(hydrated.segments_verified, 2);
+        assert!(rig.scratch_is_empty());
+
+        // 4. Without encryption provider, restoring encrypted objects fails closed with clean scratch.
+        let no_key_report = rig.check("main").await;
+        assert_result(&no_key_report, RestoreResult::Unreadable);
+        assert!(rig.scratch_is_empty());
+
+        // 5. Crypto-shredding the space's DEK permanently prevents restore.
+        let shred_provider = provider.clone();
+        shred_provider.purge_space(SPACE);
+        let shredded_report = check_database(
+            &RestoreDeps {
+                encryption: Some(shred_provider),
+                ..rig.deps()
+            },
+            &db("main"),
+        )
+        .await;
+        assert_result(&shredded_report, RestoreResult::Unreadable);
+        assert!(rig.scratch_is_empty());
+
+        // 6. Tampering any encrypted object in store fails authentication cleanly.
+        let fresh_provider = Arc::new(crate::at_rest::FixedKeyProvider::new([0x42; 32]));
+        let victim = &objects[0];
+        let mut bad = rig.store.bytes(victim.key.as_str()).unwrap();
+        let idx = bad.len() - 5;
+        bad[idx] ^= 0x55;
+        rig.store.plant(victim.key.as_str(), bad);
+        let tampered_report = check_database(
+            &RestoreDeps {
+                encryption: Some(fresh_provider),
+                ..rig.deps()
+            },
+            &db("main"),
+        )
+        .await;
+        assert_result(&tampered_report, RestoreResult::Unreadable);
+        assert!(rig.scratch_is_empty());
+    }
+
+    #[tokio::test]
+    async fn mixed_legacy_plaintext_snapshot_and_encrypted_wal_delta_restores() {
+        let rig = rig().await;
+        let provider = Arc::new(crate::at_rest::FixedKeyProvider::new([0x55; 32]));
+        let mut live = Live::new(4096);
+        live.write(3);
+        let ckpt = live.checkpoint();
+        let meta = saved(&rig.repo, "main", &ckpt, &[]).await;
+
+        // First publish plaintext snapshot (legacy row with encoding = None).
+        rig.upload("main", 1).await;
+
+        // Now save WAL delta and publish it encrypted via P4.5.
+        live.write(2);
+        let rev2 = rig
+            .save_delta(
+                "main",
+                &live.wal(),
+                meta.revision,
+                &meta.checkpoint_content_hash,
+            )
+            .await;
+        let upload_scratch = tempfile::tempdir().unwrap();
+        let handle = scheduler::spawn(
+            ShadowDeps {
+                control: rig.conn.clone(),
+                manifest: Arc::new(rig.manifest()),
+                store: rig.store.clone(),
+                source: Arc::new(PgArtifactSource::new(rig.repo.clone())),
+                disk: DiskBudget::new(upload_scratch.path(), 1 << 24),
+                board: Arc::new(NoticeBoard::new(
+                    SpaceAllowlist::new([SPACE.to_string()]),
+                    Arc::new(NoopMetrics),
+                )),
+                metrics: Arc::new(NoopMetrics),
+                encryption: Some(provider.clone()),
+            },
+            SchedulerConfig {
+                policy: Policy {
+                    interval: Duration::ZERO,
+                    backoff_base: Duration::from_millis(10),
+                    backoff_max: Duration::from_millis(50),
+                },
+                tick: Duration::from_millis(5),
+                ..SchedulerConfig::default()
+            },
+        );
+        let manifest = rig.manifest();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Some(f) = manifest.current(&db("main")).await.unwrap() {
+                    if f.last_seq >= rev2 as u64 {
+                        return;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("encrypted WAL uploaded atop plaintext snapshot");
+        handle.drain(Duration::from_secs(5)).await;
+
+        let objects = manifest
+            .list_objects(&db("main"), Some(ObjectState::Published))
+            .await
+            .unwrap();
+        assert_eq!(objects.len(), 2);
+        let snap = objects
+            .iter()
+            .find(|r| r.key.kind() == ObjectKind::Snapshot)
+            .unwrap();
+        let seg = objects
+            .iter()
+            .find(|r| r.key.kind() == ObjectKind::Segment)
+            .unwrap();
+        assert_eq!(snap.encoding, PayloadEncoding::LegacyPlaintext);
+        assert_eq!(seg.encoding, PayloadEncoding::Tce1);
+        assert_eq!(&rig.store.bytes(seg.key.as_str()).unwrap()[0..4], b"TCE1");
+
+        let report = check_database(
+            &RestoreDeps {
+                encryption: Some(provider),
+                ..rig.deps()
+            },
+            &db("main"),
+        )
+        .await;
+        assert_result(&report, RestoreResult::Ok);
+        assert!(rig.scratch_is_empty());
     }
 }

@@ -438,12 +438,12 @@ async fn postgres_space_purge_during_store_master_clears_db_objects_local_and_ga
                 &db_ref,
                 None,
                 PublishChain {
-                    objects: vec![ObjectRecord {
-                        key: snap_key.clone(),
-                        format: "sqlite-v1".into(),
-                        bytes: 14,
-                        created_at: "2026-12-10T00:00:00Z".into(),
-                    }],
+                    objects: vec![ObjectRecord::plaintext(
+                        snap_key.clone(),
+                        "sqlite-v1",
+                        14,
+                        "2026-12-10T00:00:00Z",
+                    )],
                     base_checkpoint_cid: "cid-6".into(),
                     publish_id: PublishId::random(),
                     now: "2026-12-10T00:00:00Z".into(),
@@ -613,12 +613,7 @@ async fn postgres_space_purge_during_store_master_clears_db_objects_local_and_ga
     assert!(manifest
         .record_object(
             &db_ref,
-            &ObjectRecord {
-                key: snap_key,
-                format: "sqlite-v1".into(),
-                bytes: 14,
-                created_at: "2026-12-10T00:01:00Z".into(),
-            },
+            &ObjectRecord::plaintext(snap_key, "sqlite-v1", 14, "2026-12-10T00:01:00Z"),
         )
         .await
         .is_err());

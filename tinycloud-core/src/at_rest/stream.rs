@@ -153,6 +153,10 @@ impl<R: AsyncRead + Unpin> EncryptReader<R> {
             self.filling = false;
         }
     }
+
+    pub fn into_inner(self) -> R {
+        self.inner
+    }
 }
 
 impl<R: AsyncRead + Unpin> AsyncRead for EncryptReader<R> {

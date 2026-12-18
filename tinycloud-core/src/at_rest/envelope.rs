@@ -109,6 +109,19 @@ pub enum BlobIdentity<'a> {
         part_index: u32,
         gzip_sha256: &'a str,
     },
+    /// One encrypted object under `sql/v1/` (`TC-1491 P4.5`).
+    SqlStoreObject {
+        space: &'a str,
+        db_id: &'a str,
+        lineage: &'a str,
+        kind: &'a str,
+        base_seq: u64,
+        from_seq: u64,
+        to_seq: u64,
+        format: &'a str,
+        plaintext_sha256: &'a str,
+        plaintext_bytes: u64,
+    },
 }
 
 /// One stored part of a SQL artifact as its manifest records it.
@@ -219,6 +232,30 @@ impl BlobIdentity<'_> {
                 push_lp(&mut c, part_tag.as_bytes());
                 push_lp(&mut c, &part_index.to_be_bytes());
                 push_lp(&mut c, gzip_sha256.as_bytes());
+            }
+            Self::SqlStoreObject {
+                space,
+                db_id,
+                lineage,
+                kind,
+                base_seq,
+                from_seq,
+                to_seq,
+                format,
+                plaintext_sha256,
+                plaintext_bytes,
+            } => {
+                push_lp(&mut c, b"sql-store-object");
+                push_lp(&mut c, space.as_bytes());
+                push_lp(&mut c, db_id.as_bytes());
+                push_lp(&mut c, lineage.as_bytes());
+                push_lp(&mut c, kind.as_bytes());
+                push_lp(&mut c, &base_seq.to_be_bytes());
+                push_lp(&mut c, &from_seq.to_be_bytes());
+                push_lp(&mut c, &to_seq.to_be_bytes());
+                push_lp(&mut c, format.as_bytes());
+                push_lp(&mut c, plaintext_sha256.as_bytes());
+                push_lp(&mut c, &plaintext_bytes.to_be_bytes());
             }
         }
         c

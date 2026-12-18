@@ -516,24 +516,24 @@ async fn run_prepare(args: &Args) -> Result<()> {
             None,
             PublishChain {
                 objects: vec![
-                    ObjectRecord {
-                        key: snap_key,
-                        format: SNAPSHOT_FORMAT.to_owned(),
-                        bytes: snap_meta.bytes,
-                        created_at: now_timestamp(),
-                    },
-                    ObjectRecord {
-                        key: seg1_key,
-                        format: SEGMENT_FORMAT.to_owned(),
-                        bytes: seg1_meta.bytes,
-                        created_at: now_timestamp(),
-                    },
-                    ObjectRecord {
-                        key: seg2_key,
-                        format: DELTA_FORMAT.to_owned(),
-                        bytes: seg2_meta.bytes,
-                        created_at: now_timestamp(),
-                    },
+                    ObjectRecord::plaintext(
+                        snap_key,
+                        SNAPSHOT_FORMAT,
+                        snap_meta.bytes,
+                        now_timestamp(),
+                    ),
+                    ObjectRecord::plaintext(
+                        seg1_key,
+                        SEGMENT_FORMAT,
+                        seg1_meta.bytes,
+                        now_timestamp(),
+                    ),
+                    ObjectRecord::plaintext(
+                        seg2_key,
+                        DELTA_FORMAT,
+                        seg2_meta.bytes,
+                        now_timestamp(),
+                    ),
                 ],
                 base_checkpoint_cid: snap_cid,
                 publish_id: PublishId::random(),
@@ -668,6 +668,7 @@ async fn run_hydrate_service(args: &Args) -> Result<()> {
         lease_ttl: Duration::from_secs(30),
         lease_safety_margin: Duration::from_secs(5),
         hydration: Some(HydrationConfig::default()),
+        encryption: None,
     };
 
     let (stop, peak_scratch, sampler) = spawn_disk_peak_sampler(disk.clone());
@@ -757,6 +758,7 @@ async fn run_hydrate_breakdown(args: &Args) -> Result<()> {
         &db_ref,
         Some(frozen_pg_revision),
         HydrationConfig::default(),
+        None,
     )
     .await?;
     let prepare_elapsed = prep_start.elapsed();

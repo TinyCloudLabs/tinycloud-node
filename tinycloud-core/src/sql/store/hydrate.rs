@@ -34,6 +34,7 @@ use super::shadow::budget::DiskBudget;
 use super::shadow::restore::{
     materialise, stream_frontier_to_scratch, MaterialisedFrontier, RestoreFrontierError,
 };
+use crate::at_rest::DataKeyProvider;
 use crate::database_artifacts::{
     read_artifact, CacheFileSink, DatabaseArtifactError, DatabaseArtifactRepository,
 };
@@ -303,11 +304,12 @@ pub async fn prepare_store_hydration(
     db: &DbRef<'_>,
     frozen_pg_revision: Option<i64>,
     config: HydrationConfig,
+    encryption: Option<&dyn DataKeyProvider>,
 ) -> Result<PreparedStoreHydration, HydrateStoreError> {
     let started = Instant::now();
     let staged = tokio::time::timeout(
         config.timeout,
-        stream_frontier_to_scratch(control, store, disk, db),
+        stream_frontier_to_scratch(control, store, disk, db, encryption),
     )
     .await
     .map_err(|_| HydrateStoreError::TimedOut(config.timeout))??;
@@ -326,6 +328,7 @@ pub async fn prepare_store_hydration(
 ///
 /// Never overwrites an intact working copy, never leaves `<db>.db` without
 /// `<db>.db.seq`, and cleans up all scratch/staging files on error or timeout.
+#[allow(clippy::too_many_arguments)]
 pub async fn hydrate_from_store(
     control: &DatabaseConnection,
     store: &dyn SqlObjectStore,
@@ -334,6 +337,7 @@ pub async fn hydrate_from_store(
     target_db_path: &Path,
     frozen_pg_revision: Option<i64>,
     config: HydrationConfig,
+    encryption: Option<&dyn DataKeyProvider>,
 ) -> Result<HydrateFromStoreReport, HydrateStoreError> {
     ensure_target_absent(target_db_path, None)?;
 
@@ -343,8 +347,16 @@ pub async fn hydrate_from_store(
     // timeout can never leave its blocking task linking files in the
     // background.
     let started = Instant::now();
-    let prepared =
-        prepare_store_hydration(control, store, disk, db, frozen_pg_revision, config).await?;
+    let prepared = prepare_store_hydration(
+        control,
+        store,
+        disk,
+        db,
+        frozen_pg_revision,
+        config,
+        encryption,
+    )
+    .await?;
     if config.timeout.saturating_sub(started.elapsed()).is_zero() {
         return Err(HydrateStoreError::TimedOut(config.timeout));
     }
@@ -696,12 +708,12 @@ mod tests {
                 db,
                 None,
                 PublishChain {
-                    objects: vec![ObjectRecord {
-                        key: key.clone(),
-                        format: SNAPSHOT_FORMAT.to_owned(),
-                        bytes: meta.bytes,
-                        created_at: now_timestamp(),
-                    }],
+                    objects: vec![ObjectRecord::plaintext(
+                        key.clone(),
+                        SNAPSHOT_FORMAT,
+                        meta.bytes,
+                        now_timestamp(),
+                    )],
                     base_checkpoint_cid: cid.clone(),
                     publish_id: PublishId::random(),
                     now: now_timestamp(),
@@ -741,6 +753,7 @@ mod tests {
             &target_db,
             frozen_pg_revision,
             HydrationConfig::default(),
+            None,
         )
         .await
         .expect("hydrate_from_store should succeed");
@@ -827,6 +840,7 @@ mod tests {
             &db_path,
             Some(5),
             HydrationConfig::default(),
+            None,
         )
         .await
         .expect_err("hydrate_from_store must fail closed on stale seq < SEED");
@@ -846,6 +860,7 @@ mod tests {
             &db_path,
             Some(5),
             HydrationConfig::default(),
+            None,
         )
         .await
         .expect_err("orphan stale seq must fail closed without creating un-sequenced db");
@@ -892,6 +907,7 @@ mod tests {
             &target,
             None,
             HydrationConfig::default(),
+            None,
         )
         .await
         .expect_err("intact working copy must never be overwritten");
@@ -963,7 +979,7 @@ mod tests {
         };
         let target = dir.path().join("working").join("db");
         let cfg = HydrationConfig::new(Duration::from_millis(60)).unwrap();
-        let err = hydrate_from_store(&control, &slow, &disk, &db, &target, None, cfg)
+        let err = hydrate_from_store(&control, &slow, &disk, &db, &target, None, cfg, None)
             .await
             .expect_err("slow download must hit timeout");
         assert!(
@@ -1052,6 +1068,7 @@ mod tests {
             &small_restored,
             Some(small_saved.revision),
             HydrationConfig::default(),
+            None,
         )
         .await
         .expect("hydrate restored <10 MiB DB");
@@ -1176,6 +1193,7 @@ mod tests {
             &large_restored,
             Some(delta_saved.revision),
             HydrationConfig::default(),
+            None,
         )
         .await
         .expect("hydrate restored >=10 MiB DB");

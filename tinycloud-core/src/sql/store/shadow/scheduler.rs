@@ -35,6 +35,8 @@ use super::metrics::{PublishResult, ShadowMetrics, UploadResult};
 use super::scan::scan_space;
 use super::source::{Copied, ShadowSource, SourceError};
 use super::{DbKey, NoticeBoard};
+use crate::at_rest::{ciphertext_len, DataKeyProvider};
+use crate::sql::store::crypto::{seal_file_for_store, SealTarget};
 use crate::sql::store::key::{DbRef, Lineage, ObjectKey, PublishId};
 use crate::sql::store::local::{ModeAccess, StoreMasterGate};
 use crate::sql::store::manifest::{
@@ -53,6 +55,7 @@ pub struct ShadowDeps {
     pub disk: Arc<DiskBudget>,
     pub board: Arc<NoticeBoard>,
     pub metrics: Arc<dyn ShadowMetrics>,
+    pub encryption: Option<Arc<dyn DataKeyProvider>>,
 }
 
 #[derive(Debug, Clone)]
@@ -251,6 +254,7 @@ struct JobDeps {
     source: Arc<dyn ShadowSource>,
     disk: Arc<DiskBudget>,
     metrics: Arc<dyn ShadowMetrics>,
+    encryption: Option<Arc<dyn DataKeyProvider>>,
     mode_gate: Option<Arc<dyn StoreMasterGate>>,
     pg: Semaphore,
     bytes: Semaphore,
@@ -355,6 +359,7 @@ impl Scheduler {
                 source: deps.source,
                 disk: deps.disk,
                 metrics: deps.metrics,
+                encryption: deps.encryption,
                 mode_gate,
                 pg: Semaphore::new(config.pg_concurrency.max(1)),
                 bytes: Semaphore::new(bytes_kib as usize),
@@ -825,17 +830,20 @@ fn store_failure(error: SqlStoreError) -> JobError {
         | SqlStoreError::Conflict
         | SqlStoreError::BodyMismatch
         | SqlStoreError::Oversize
+        | SqlStoreError::EncryptionIntegrity(_)
+        | SqlStoreError::EncryptionKeyPurged(_)
         | SqlStoreError::Invalid(_) => JobError::Policy(PolicyReason::Refused),
         SqlStoreError::ObjectNotUploaded => JobError::Transient {
             infra: false,
             observed: None,
         },
-        SqlStoreError::Backend(_) | SqlStoreError::File(_) | SqlStoreError::Manifest(_) => {
-            JobError::Transient {
-                infra: true,
-                observed: None,
-            }
-        }
+        SqlStoreError::Backend(_)
+        | SqlStoreError::File(_)
+        | SqlStoreError::Manifest(_)
+        | SqlStoreError::EncryptionUnavailable(_) => JobError::Transient {
+            infra: true,
+            observed: None,
+        },
     }
 }
 
@@ -864,6 +872,101 @@ fn plan_bytes(plan: &PublishPlan, head: &ArtifactHead) -> u64 {
         } => head.total_bytes(),
         PublishPlan::Chain { .. } => head.checkpoint_bytes,
         PublishPlan::Segment { .. } => head.delta_bytes,
+    }
+}
+
+fn plan_upload_bytes(encrypted: bool, plan: &PublishPlan, head: &ArtifactHead) -> u64 {
+    if !encrypted {
+        return plan_bytes(plan, head);
+    }
+    let ceil = |n: u64| ciphertext_len(n).unwrap_or(u64::MAX);
+    match plan {
+        PublishPlan::Chain {
+            segment_to: Some(_),
+            ..
+        } => ceil(head.checkpoint_bytes).saturating_add(ceil(head.delta_bytes)),
+        PublishPlan::Chain { .. } => ceil(head.checkpoint_bytes),
+        PublishPlan::Segment { .. } => ceil(head.delta_bytes),
+    }
+}
+
+fn plan_scratch_bytes(encrypted: bool, plan: &PublishPlan, head: &ArtifactHead) -> u64 {
+    if !encrypted {
+        return plan_bytes(plan, head);
+    }
+    let ceil = |n: u64| ciphertext_len(n).unwrap_or(u64::MAX);
+    match plan {
+        PublishPlan::Chain {
+            segment_to: Some(_),
+            ..
+        } => {
+            let ckpt_p = head.checkpoint_bytes;
+            let ckpt_c = ceil(ckpt_p);
+            let wal_p = head.delta_bytes;
+            let wal_c = ceil(wal_p);
+            ckpt_p
+                .saturating_add(ckpt_c)
+                .max(ckpt_c.saturating_add(wal_p).saturating_add(wal_c))
+        }
+        PublishPlan::Chain { .. } => head
+            .checkpoint_bytes
+            .saturating_add(ceil(head.checkpoint_bytes)),
+        PublishPlan::Segment { .. } => head.delta_bytes.saturating_add(ceil(head.delta_bytes)),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn prepare_object_upload(
+    deps: &JobDeps,
+    reservation: &Reservation,
+    db: &DbRef<'_>,
+    lineage: &Lineage,
+    target: SealTarget,
+    format: &str,
+    plain_path: tempfile::TempPath,
+    plain_bytes: u64,
+    plain_sha256: [u8; 32],
+) -> Result<(ObjectRecord, tempfile::TempPath), JobError> {
+    let make_key = |sha: &[u8; 32]| -> Result<ObjectKey, JobError> {
+        target
+            .build_key(db, lineage, sha)
+            .map_err(|e| store_failure(e.into()))
+    };
+    if let Some(provider) = &deps.encryption {
+        let (cipher_path, cipher_file) = scratch(reservation).await?;
+        drop(cipher_file);
+        let sealed = seal_file_for_store(
+            &**provider,
+            db,
+            lineage,
+            target,
+            format,
+            &plain_path,
+            plain_bytes,
+            plain_sha256,
+            &cipher_path,
+        )
+        .await
+        .map_err(store_failure)?;
+        drop(plain_path);
+        let key: ObjectKey = make_key(&sealed.cipher_sha256)?;
+        Ok((
+            ObjectRecord::encrypted(
+                key,
+                format,
+                sealed.cipher_bytes,
+                sealed.plaintext_sha256,
+                sealed.plaintext_bytes,
+                now_timestamp(),
+            ),
+            cipher_path,
+        ))
+    } else {
+        let key: ObjectKey = make_key(&plain_sha256)?;
+        Ok((
+            ObjectRecord::plaintext(key, format, plain_bytes, now_timestamp()),
+            plain_path,
+        ))
     }
 }
 
@@ -1013,20 +1116,21 @@ async fn upload(
             observed: head.head(),
         });
     };
-    let bytes = plan_bytes(&plan, &head);
-    if budget_left.is_some_and(|left| bytes > left) {
+    let upload_bytes = plan_upload_bytes(deps.encryption.is_some(), &plan, &head);
+    let reserve = plan_scratch_bytes(deps.encryption.is_some(), &plan, &head);
+    if budget_left.is_some_and(|left| upload_bytes > left) {
         return Err(JobError::Policy(PolicyReason::DailyBudget));
     }
-    if bytes > deps.disk.capacity() {
+    if reserve > deps.disk.capacity() {
         return Err(JobError::Policy(PolicyReason::TooLarge));
     }
-    let reservation = deps.disk.try_reserve(bytes).ok_or(JobError::Transient {
+    let reservation = deps.disk.try_reserve(reserve).ok_or(JobError::Transient {
         infra: false,
         observed: None,
     })?;
     let _streaming = deps
         .bytes
-        .acquire_many(deps.charge(bytes))
+        .acquire_many(deps.charge(upload_bytes))
         .await
         .expect("the upload byte semaphore is never closed");
 
@@ -1048,17 +1152,23 @@ async fn upload(
                 deps.source.checkpoint_to(&db, &head.cid, &mut file).await
             }
             .map_err(source_failure)?;
-            let key = ObjectKey::snapshot(&db, &lineage, snapshot_at, &copied.sha256)
-                .map_err(|e| store_failure(e.into()))?;
-            objects.push((
-                ObjectRecord {
-                    key,
-                    format: "sqlite-v1".into(),
-                    bytes: copied.bytes,
-                    created_at: now_timestamp(),
-                },
-                path,
-            ));
+            drop(file);
+            objects.push(
+                prepare_object_upload(
+                    deps,
+                    &reservation,
+                    &db,
+                    &lineage,
+                    SealTarget::Snapshot {
+                        at_seq: snapshot_at,
+                    },
+                    "sqlite-v1",
+                    path,
+                    copied.bytes,
+                    copied.sha256,
+                )
+                .await?,
+            );
             (lineage, snapshot_at, segment_to.is_some())
         }
         PublishPlan::Segment { base_seq, .. } => {
@@ -1104,6 +1214,11 @@ async fn upload(
                                 .first()
                                 .map_or(0, |(record, _)| record.bytes)
                                 .saturating_add(now.delta_bytes)
+                                .saturating_add(if deps.encryption.is_some() {
+                                    ciphertext_len(now.delta_bytes).unwrap_or(u64::MAX)
+                                } else {
+                                    0
+                                })
                                 <= reservation.bytes();
                             if now.cid != head.cid || !now.has_delta || !fits {
                                 return Err(JobError::Transient {
@@ -1121,17 +1236,25 @@ async fn upload(
                 (path, copied, base_seq + 1, to_seq)
             }
         };
-        let key = ObjectKey::segment(&db, &lineage, base_seq, from_seq, to_seq, &copied.sha256)
-            .map_err(|e| store_failure(e.into()))?;
-        objects.push((
-            ObjectRecord {
-                key,
-                format: segment_format(base_seq, from_seq).into(),
-                bytes: copied.bytes,
-                created_at: now_timestamp(),
-            },
-            path,
-        ));
+        let format = segment_format(base_seq, from_seq);
+        objects.push(
+            prepare_object_upload(
+                deps,
+                &reservation,
+                &db,
+                &lineage,
+                SealTarget::Segment {
+                    base_seq,
+                    from_seq,
+                    to_seq,
+                },
+                format,
+                path,
+                copied.bytes,
+                copied.sha256,
+            )
+            .await?,
+        );
     }
 
     let mut streamed = 0u64;
@@ -1267,6 +1390,7 @@ mod tests {
                 disk: DiskBudget::new(rig._scratch.path(), 1 << 20),
                 board,
                 metrics: Arc::new(NoopMetrics),
+                encryption: None,
             },
             fast(),
         );
@@ -1351,6 +1475,7 @@ mod tests {
                 disk: DiskBudget::new(scratch.path(), 1 << 20),
                 board: board.clone(),
                 metrics: Arc::new(NoopMetrics),
+                encryption: None,
             },
             fast(),
         );
@@ -1509,6 +1634,7 @@ mod tests {
                     Arc::new(NoopMetrics),
                 )),
                 metrics: Arc::new(NoopMetrics),
+                encryption: None,
             },
             fast(),
         );
@@ -1595,6 +1721,7 @@ mod tests {
                 disk: DiskBudget::new(scratch.path(), 1 << 20),
                 board: board.clone(),
                 metrics: Arc::new(NoopMetrics),
+                encryption: None,
             },
             fast(),
             gate_a.clone(),
@@ -1762,6 +1889,7 @@ mod tests {
                 disk: DiskBudget::new(scratch.path(), 1 << 20),
                 board: board.clone(),
                 metrics: Arc::new(NoopMetrics),
+                encryption: None,
             },
             fast(),
             gate.clone(),

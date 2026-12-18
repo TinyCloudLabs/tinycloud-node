@@ -65,6 +65,7 @@ pub async fn run(config: &Config, options: &RestoreCheckOptions) -> Result<RunRe
         "[sql_store] spaces is empty: no database is allowlisted for the restore check"
     );
     let conn = crate::connect_database(config).await?;
+    let encryption = crate::unlock_cli_at_rest(config, &conn).await?;
     let store: Arc<dyn SqlObjectStore> = match PurgeSqlObjects::open(&config.storage).await? {
         PurgeSqlObjects::S3(store) => Arc::new(store),
         PurgeSqlObjects::FileSystem(store) => Arc::new(store),
@@ -84,6 +85,7 @@ pub async fn run(config: &Config, options: &RestoreCheckOptions) -> Result<RunRe
         source: Arc::new(PgArtifactSource::new(Arc::new(artifacts))),
         disk: DiskBudget::new(run_dir.path(), options.scratch_bytes),
         metrics: metrics.clone(),
+        encryption,
     };
     let report = check_sample(&deps, spaces, options.sample, options.seed).await?;
     if let Some(path) = &options.metrics_file {
@@ -310,6 +312,7 @@ mod tests {
                         Arc::new(NoopMetrics),
                     )),
                     metrics: Arc::new(NoopMetrics),
+                    encryption: None,
                 },
                 SchedulerConfig {
                     policy: Policy {
@@ -348,6 +351,7 @@ mod tests {
                 source: Arc::new(PgArtifactSource::new(self.artifacts.clone())),
                 disk: DiskBudget::new(self.scratch.path(), 1 << 24),
                 metrics,
+                encryption: None,
             }
         }
     }
@@ -435,5 +439,101 @@ mod tests {
             .await
             .unwrap();
         assert_eq!((report.sampled, report.ok), (2, 2), "{report:?}");
+    }
+
+    #[tokio::test]
+    async fn encrypted_sample_verifies_with_provider_and_fails_closed_without() {
+        let rig = rig().await;
+        let provider: Arc<dyn tinycloud_core::at_rest::DataKeyProvider> =
+            Arc::new(tinycloud_core::at_rest::FixedKeyProvider::new([0x33; 32]));
+        let (checkpoint, wal) = sqlite_artifact();
+        let base = rig
+            .artifacts
+            .save(
+                "sql",
+                SPACE,
+                "enc-db",
+                bytes::Bytes::from(checkpoint),
+                ArtifactExpectation::Absent,
+            )
+            .await
+            .unwrap();
+        let head = rig
+            .artifacts
+            .save_delta(
+                "sql",
+                SPACE,
+                "enc-db",
+                bytes::Bytes::from(wal),
+                ArtifactExpectation::Derived {
+                    revision: base.revision,
+                    checkpoint_content_hash: base.checkpoint_content_hash,
+                },
+            )
+            .await
+            .unwrap();
+        let upload_scratch = tempfile::tempdir().unwrap();
+        let handle = scheduler::spawn(
+            ShadowDeps {
+                control: rig.conn.clone(),
+                manifest: Arc::new(DbSqlManifest::new(rig.conn.clone())),
+                store: rig.store.clone(),
+                source: Arc::new(PgArtifactSource::new(rig.artifacts.clone())),
+                disk: DiskBudget::new(upload_scratch.path(), 1 << 24),
+                board: Arc::new(NoticeBoard::new(
+                    SpaceAllowlist::new([SPACE.to_string()]),
+                    Arc::new(NoopMetrics),
+                )),
+                metrics: Arc::new(NoopMetrics),
+                encryption: Some(provider.clone()),
+            },
+            SchedulerConfig {
+                policy: Policy {
+                    interval: Duration::ZERO,
+                    ..Default::default()
+                },
+                tick: Duration::from_millis(5),
+                ..SchedulerConfig::default()
+            },
+        );
+        let manifest = DbSqlManifest::new(rig.conn.clone());
+        let db = DbRef {
+            space: SPACE,
+            db_id: "enc-db",
+        };
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Some(f) = manifest.current(&db).await.unwrap() {
+                    if f.last_seq >= head.revision as u64 {
+                        break;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let _ = handle.drain(Duration::from_secs(5)).await;
+
+        let ok_deps = RestoreDeps {
+            encryption: Some(provider),
+            ..rig.deps(Arc::new(PrometheusRestoreMetrics::new().unwrap()))
+        };
+        let ok_report = check_sample(&ok_deps, &[SPACE.to_string()], 1, Some(1))
+            .await
+            .unwrap();
+        assert_eq!((ok_report.sampled, ok_report.ok), (1, 1), "{ok_report:?}");
+        assert!(ok_report.passed());
+
+        let locked_report = check_sample(
+            &rig.deps(Arc::new(PrometheusRestoreMetrics::new().unwrap())),
+            &[SPACE.to_string()],
+            1,
+            Some(1),
+        )
+        .await
+        .unwrap();
+        assert_eq!(locked_report.unreadable, 1, "{locked_report:?}");
+        assert!(!locked_report.passed());
     }
 }

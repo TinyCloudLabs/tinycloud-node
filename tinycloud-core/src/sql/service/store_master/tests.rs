@@ -2088,12 +2088,12 @@ async fn space_purge_during_store_master_removes_local_files_seq_sizes_gate_and_
             &db,
             None,
             PublishChain {
-                objects: vec![ObjectRecord {
-                    key: snap_key.clone(),
-                    format: SNAPSHOT_FORMAT.into(),
-                    bytes: 32,
-                    created_at: "2026-12-10T00:00:00Z".into(),
-                }],
+                objects: vec![ObjectRecord::plaintext(
+                    snap_key.clone(),
+                    SNAPSHOT_FORMAT,
+                    32,
+                    "2026-12-10T00:00:00Z",
+                )],
                 base_checkpoint_cid: "cid-51".into(),
                 publish_id: PublishId::random(),
                 now: "2026-12-10T00:00:00Z".into(),
@@ -2138,12 +2138,7 @@ async fn space_purge_during_store_master_removes_local_files_seq_sizes_gate_and_
     let man_err = manifest
         .record_object(
             &db,
-            &ObjectRecord {
-                key: snap_key,
-                format: SNAPSHOT_FORMAT.into(),
-                bytes: 32,
-                created_at: "2026-12-10T00:01:00Z".into(),
-            },
+            &ObjectRecord::plaintext(snap_key, SNAPSHOT_FORMAT, 32, "2026-12-10T00:01:00Z"),
         )
         .await
         .unwrap_err();
@@ -2844,12 +2839,12 @@ async fn publish_local_copy_to_store(
             &db_ref,
             None,
             PublishChain {
-                objects: vec![ObjectRecord {
+                objects: vec![ObjectRecord::plaintext(
                     key,
-                    format: SNAPSHOT_FORMAT.to_owned(),
-                    bytes: meta.bytes,
-                    created_at: now_timestamp(),
-                }],
+                    SNAPSHOT_FORMAT,
+                    meta.bytes,
+                    now_timestamp(),
+                )],
                 base_checkpoint_cid: cid.clone(),
                 publish_id: PublishId::random(),
                 now: now_timestamp(),
@@ -3081,6 +3076,7 @@ async fn p43_missing_working_copy_never_auto_hydrates_and_recover_from_store_rec
         lease_ttl: Duration::from_secs(30),
         lease_safety_margin: Duration::from_secs(5),
         hydration: Some(HydrationConfig::default()),
+        encryption: None,
     };
     let report = svc_b
         .recover_from_store(&rig.space, DB, &ctx)
@@ -3200,6 +3196,7 @@ async fn p43_single_flight_hydration_returns_busy_hydration_to_concurrent_reques
         lease_ttl: Duration::from_secs(30),
         lease_safety_margin: Duration::from_secs(5),
         hydration: None,
+        encryption: None,
     });
 
     // Spawn single-flight hydration and wait until it enters object-store download.
@@ -3376,6 +3373,7 @@ async fn p43_recovery_timeout_releases_flight_slot_cleans_disk_and_allows_retry(
         lease_ttl: Duration::from_secs(30),
         lease_safety_margin: Duration::from_secs(5),
         hydration: None,
+        encryption: None,
     };
 
     let err = svc
@@ -3458,6 +3456,7 @@ async fn p43_recover_from_store_refuses_purged_space_without_materialising() {
         lease_ttl: Duration::from_secs(30),
         lease_safety_margin: Duration::from_secs(5),
         hydration: None,
+        encryption: None,
     };
     let err = svc
         .recover_from_store(&rig.space, DB, &ctx)
@@ -3581,6 +3580,7 @@ async fn p43_recover_from_store_fails_closed_on_orphan_seq_without_downloading()
         lease_ttl: Duration::from_secs(30),
         lease_safety_margin: Duration::from_secs(5),
         hydration: None,
+        encryption: None,
     };
 
     let err = svc
@@ -3673,6 +3673,7 @@ fn p43_recovery_context(
         lease_ttl: Duration::from_secs(30),
         lease_safety_margin: Duration::from_secs(5),
         hydration: None,
+        encryption: None,
     }
 }
 

@@ -187,12 +187,12 @@ mod tests {
                 &dbref,
                 None,
                 PublishChain {
-                    objects: vec![ObjectRecord {
+                    objects: vec![ObjectRecord::plaintext(
                         key,
-                        format: "sqlite-v1".into(),
-                        bytes: 1,
-                        created_at: "2026-10-21T00:00:00Z".into(),
-                    }],
+                        "sqlite-v1",
+                        1,
+                        "2026-10-21T00:00:00Z",
+                    )],
                     base_checkpoint_cid: cid.into(),
                     publish_id: PublishId::random(),
                     now: "2026-10-21T00:00:00Z".into(),

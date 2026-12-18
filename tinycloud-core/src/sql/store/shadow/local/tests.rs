@@ -77,6 +77,7 @@ fn start(
             disk: DiskBudget::new(scratch, 512 * 1024 * 1024),
             board,
             metrics: Arc::new(NoopMetrics),
+            encryption: None,
         },
         config(interval),
     )
@@ -134,6 +135,7 @@ async fn assert_restore_equals_local(
             source,
             disk: DiskBudget::new(scratch, 512 * 1024 * 1024),
             metrics: Arc::new(NoopMetrics),
+            encryption: None,
         },
         &DbRef {
             space: &space,
@@ -1136,6 +1138,7 @@ async fn after_the_seq_file_went_back(
             disk: DiskBudget::new(scratch.path(), 512 * 1024 * 1024),
             board,
             metrics: blocks.clone(),
+            encryption: None,
         },
         config(Duration::ZERO),
     );
@@ -1256,6 +1259,7 @@ fn start_with_metrics(
             disk: DiskBudget::new(scratch, 512 * 1024 * 1024),
             board,
             metrics,
+            encryption: None,
         },
         SchedulerConfig {
             daily_upload_byte_budget,

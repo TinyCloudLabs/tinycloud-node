@@ -366,6 +366,7 @@ impl Rig {
                 scheduler: scheduler.map(SchedulerHandle::clean_probe),
                 allowlist,
                 restore_metrics: default_restore_metrics(),
+                encryption: None,
             },
             CutoverConfig::default(),
         )
@@ -383,6 +384,7 @@ impl Rig {
             disk: self.disk.clone(),
             board: self.board.clone(),
             metrics: Arc::new(NoopMetrics),
+            encryption: None,
         };
         let cfg = SchedulerConfig {
             policy: Policy {
@@ -538,6 +540,7 @@ async fn cutover_preflight_enforces_conditional_put_mode_nodes_clean_and_size_ca
             scheduler: Some(scheduler.clean_probe()),
             allowlist: SpaceAllowlist::new([rig.space.to_string()]),
             restore_metrics: default_restore_metrics(),
+            encryption: None,
         },
         CutoverConfig::default(),
     );
@@ -840,6 +843,7 @@ async fn cutover_crash_matrix_all_points_recover_cleanly_on_boot() {
                 scheduler: None,
                 allowlist: SpaceAllowlist::new([rig.space.to_string()]),
                 restore_metrics: default_restore_metrics(),
+                encryption: None,
             },
             CutoverConfig::default(),
         );
@@ -1735,4 +1739,223 @@ async fn copy_back_ignores_uncommitted_wal_tail_and_preflight_enforces_allowlist
         assert_eq!(ok.cutover_revision, saved.revision);
         let _ = scheduler2.drain(Duration::from_secs(1)).await;
     }
+}
+
+#[tokio::test]
+async fn p45_encrypted_cutover_and_recover_from_store_round_trip() {
+    let rig = Rig::sqlite("p45-encrypted-cutover").await;
+    rig.set_shadow_mode().await;
+    let provider = Arc::new(crate::at_rest::FixedKeyProvider::new([0x66; 32]));
+    let service = rig.service(0);
+    let pg = PgArtifactSource::new(rig.repo.clone());
+    let local = LocalFileSource::new(service.clone(), rig.gate.clone());
+    let source = Arc::new(RoutedSource::new(pg, local));
+    let scheduler = spawn_with_mode_gate(
+        crate::sql::store::shadow::scheduler::ShadowDeps {
+            control: rig.control.clone(),
+            manifest: Arc::new(DbSqlManifest::new(rig.control.clone())),
+            store: rig.store.clone(),
+            source,
+            disk: rig.disk.clone(),
+            board: rig.board.clone(),
+            metrics: Arc::new(NoopMetrics),
+            encryption: Some(provider.clone()),
+        },
+        SchedulerConfig {
+            policy: Policy {
+                interval: Duration::ZERO,
+                backoff_base: Duration::from_millis(10),
+                backoff_max: Duration::from_millis(50),
+            },
+            tick: Duration::from_millis(5),
+            scan_every: Duration::from_millis(20),
+            ..Default::default()
+        },
+        rig.gate.clone(),
+    );
+
+    exec_sql(&service, &rig.space, "CREATE TABLE items (v TEXT NOT NULL)")
+        .await
+        .unwrap();
+    exec_sql(&service, &rig.space, "INSERT INTO items (v) VALUES ('one')")
+        .await
+        .unwrap();
+    exec_sql(&service, &rig.space, "INSERT INTO items (v) VALUES ('two')")
+        .await
+        .unwrap();
+    let rev = rig
+        .repo
+        .load_meta("sql", &rig.space.to_string(), DB)
+        .await
+        .unwrap()
+        .unwrap()
+        .revision;
+    rig.wait_for_clean(&scheduler, rev).await;
+
+    let coord = CutoverCoordinator::new(
+        CutoverDeps {
+            control: rig.control.clone(),
+            store: rig.store.clone(),
+            sql_service: service.clone(),
+            disk: rig.disk.clone(),
+            node_id: NODE_A.to_string(),
+            scheduler: Some(scheduler.clean_probe()),
+            allowlist: SpaceAllowlist::new([rig.space.to_string()]),
+            restore_metrics: default_restore_metrics(),
+            encryption: Some(provider.clone()),
+        },
+        CutoverConfig::default(),
+    );
+    let report = coord.cutover(&rig.space, DB).await.unwrap();
+    assert!(report.seed_seq > rev as u64);
+
+    let (main_path, _) = service.local_paths(&rig.space, DB);
+    let (_, db_ref) = rig.db_ref();
+    let objects = DbSqlManifest::new(rig.control.clone())
+        .list_objects(&db_ref, Some(crate::sql::store::ObjectState::Published))
+        .await
+        .unwrap();
+    assert!(!objects.is_empty());
+    for rec in &objects {
+        assert_eq!(rec.encoding, crate::at_rest::PayloadEncoding::Tce1);
+        let raw = rig.store.bytes(rec.key.as_str()).unwrap();
+        assert_eq!(&raw[0..4], b"TCE1");
+        assert!(!raw
+            .windows(b"SQLite format 3".len())
+            .any(|w| w == b"SQLite format 3"));
+    }
+
+    // Remove local working copy and verify `recover_from_store` fails without key
+    // and succeeds cleanly with the unlocked provider.
+    let _ = scheduler.drain(Duration::from_secs(1)).await;
+    service.stop_actor(&rig.space, DB).await;
+    let _ = std::fs::remove_file(&main_path);
+    let _ = std::fs::remove_file(crate::sql::store::local::seq_path(&main_path));
+    let _ = std::fs::remove_file(format!("{}-wal", main_path.display()));
+    let _ = std::fs::remove_file(format!("{}-shm", main_path.display()));
+
+    let missing_key_ctx = crate::sql::service::StoreRecoveryContext {
+        control: rig.control.clone(),
+        store: rig.store.clone(),
+        disk: rig.disk.clone(),
+        node_id: NODE_A.to_owned(),
+        lease_ttl: Duration::from_secs(30),
+        lease_safety_margin: Duration::from_secs(5),
+        hydration: None,
+        encryption: None,
+    };
+    assert!(service
+        .recover_from_store(&rig.space, DB, &missing_key_ctx)
+        .await
+        .is_err());
+
+    let ok_ctx = crate::sql::service::StoreRecoveryContext {
+        encryption: Some(provider),
+        ..missing_key_ctx
+    };
+    let recovered = service
+        .recover_from_store(&rig.space, DB, &ok_ctx)
+        .await
+        .unwrap();
+    assert!(recovered.seed_seq >= report.seed_seq);
+    exec_sql(
+        &service,
+        &rig.space,
+        "INSERT INTO items (v) VALUES ('three')",
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn cutover_preflight_checks_plaintext_size_not_ciphertext_overhead() {
+    let rig = Rig::sqlite("p45-preflight-plain-cap").await;
+    rig.set_shadow_mode().await;
+    let provider = Arc::new(crate::at_rest::FixedKeyProvider::new([0x77; 32]));
+    let seed_service = rig.service(0);
+    exec_sql(
+        &seed_service,
+        &rig.space,
+        "CREATE TABLE items (v TEXT NOT NULL)",
+    )
+    .await
+    .unwrap();
+    exec_sql(
+        &seed_service,
+        &rig.space,
+        "INSERT INTO items (v) VALUES ('hello')",
+    )
+    .await
+    .unwrap();
+    let meta = rig
+        .repo
+        .load_meta("sql", &rig.space.to_string(), DB)
+        .await
+        .unwrap()
+        .unwrap();
+    let exact_plain_cap = u64::try_from(meta.size_bytes.max(meta.checkpoint_size_bytes)).unwrap();
+    seed_service.stop_actor(&rig.space, DB).await;
+
+    // Limit max write bytes to exact plaintext size, while encrypted frontier carries TCE1 overhead.
+    let capped_repo = Arc::new(
+        SeaOrmDatabaseArtifactRepository::new(rig.control.clone())
+            .with_max_write_bytes(exact_plain_cap),
+    );
+    let service = rig.service_with_repo(0, capped_repo);
+    let pg = PgArtifactSource::new(rig.repo.clone());
+    let local = LocalFileSource::new(service.clone(), rig.gate.clone());
+    let source = Arc::new(RoutedSource::new(pg, local));
+    let scheduler = spawn_with_mode_gate(
+        crate::sql::store::shadow::scheduler::ShadowDeps {
+            control: rig.control.clone(),
+            manifest: Arc::new(DbSqlManifest::new(rig.control.clone())),
+            store: rig.store.clone(),
+            source,
+            disk: rig.disk.clone(),
+            board: rig.board.clone(),
+            metrics: Arc::new(NoopMetrics),
+            encryption: Some(provider.clone()),
+        },
+        SchedulerConfig {
+            policy: Policy {
+                interval: Duration::ZERO,
+                backoff_base: Duration::from_millis(10),
+                backoff_max: Duration::from_millis(50),
+            },
+            tick: Duration::from_millis(5),
+            scan_every: Duration::from_millis(20),
+            ..Default::default()
+        },
+        rig.gate.clone(),
+    );
+    rig.wait_for_clean(&scheduler, meta.revision).await;
+
+    let (_, db_ref) = rig.db_ref();
+    let frontier = DbSqlManifest::new(rig.control.clone())
+        .current(&db_ref)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        frontier.frontier_bytes > exact_plain_cap,
+        "encrypted frontier {} must exceed plaintext cap {exact_plain_cap}",
+        frontier.frontier_bytes
+    );
+
+    let coord = CutoverCoordinator::new(
+        CutoverDeps {
+            control: rig.control.clone(),
+            store: rig.store.clone(),
+            sql_service: service,
+            disk: rig.disk.clone(),
+            node_id: NODE_A.to_string(),
+            scheduler: Some(scheduler.clean_probe()),
+            allowlist: SpaceAllowlist::new([rig.space.to_string()]),
+            restore_metrics: default_restore_metrics(),
+            encryption: Some(provider),
+        },
+        CutoverConfig::default(),
+    );
+    coord.cutover(&rig.space, DB).await.unwrap();
+    let _ = scheduler.drain(Duration::from_secs(1)).await;
 }

@@ -38,6 +38,15 @@ pub enum SqlStoreError {
     /// published); the CAS transaction was rolled back.
     #[error("sql store object is not in the uploaded state")]
     ObjectNotUploaded,
+    /// At-rest encryption keys are locked, missing, or unavailable.
+    #[error("sql store encryption unavailable: {0}")]
+    EncryptionUnavailable(&'static str),
+    /// Space at-rest keys were purged or deleted; fail permanently rather than retrying.
+    #[error("sql store space encryption key purged: {0}")]
+    EncryptionKeyPurged(&'static str),
+    /// Encrypted object header, AAD, tag, or plaintext digest verification failed.
+    #[error("sql store encryption integrity failed: {0}")]
+    EncryptionIntegrity(&'static str),
     #[error("sql store request is invalid: {0}")]
     Invalid(&'static str),
 }

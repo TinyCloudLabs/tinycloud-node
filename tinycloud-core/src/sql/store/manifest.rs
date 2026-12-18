@@ -17,6 +17,7 @@ use time::{format_description::well_known::Rfc3339, OffsetDateTime, UtcOffset};
 
 use super::key::{DbRef, Lineage, ObjectKey, ObjectKind, PublishId};
 use super::object::SqlStoreError;
+use crate::at_rest::{ciphertext_len, PayloadEncoding};
 use crate::models::{
     sql_store_manifest as manifest, sql_store_mode as mode, sql_store_object as object,
 };
@@ -127,7 +128,132 @@ pub struct ObjectRecord {
     /// revisions it spans).
     pub format: String,
     pub bytes: u64,
+    pub encoding: PayloadEncoding,
+    pub plaintext_sha256: Option<[u8; 32]>,
+    pub plaintext_bytes: Option<u64>,
     pub created_at: String,
+}
+
+impl ObjectRecord {
+    pub fn plaintext(
+        key: ObjectKey,
+        format: impl Into<String>,
+        bytes: u64,
+        created_at: impl Into<String>,
+    ) -> Self {
+        Self {
+            key,
+            format: format.into(),
+            bytes,
+            encoding: PayloadEncoding::LegacyPlaintext,
+            plaintext_sha256: None,
+            plaintext_bytes: None,
+            created_at: created_at.into(),
+        }
+    }
+
+    pub fn encrypted(
+        key: ObjectKey,
+        format: impl Into<String>,
+        cipher_bytes: u64,
+        plaintext_sha256: [u8; 32],
+        plaintext_bytes: u64,
+        created_at: impl Into<String>,
+    ) -> Self {
+        Self {
+            key,
+            format: format.into(),
+            bytes: cipher_bytes,
+            encoding: PayloadEncoding::Tce1,
+            plaintext_sha256: Some(plaintext_sha256),
+            plaintext_bytes: Some(plaintext_bytes),
+            created_at: created_at.into(),
+        }
+    }
+}
+
+pub(crate) type EncodedRecordColumns = (Option<i16>, Option<String>, Option<i64>);
+pub(crate) type DecodedRowEncoding = (PayloadEncoding, Option<[u8; 32]>, Option<u64>);
+
+pub(crate) fn encode_record_columns(
+    record: &ObjectRecord,
+) -> Result<EncodedRecordColumns, SqlStoreError> {
+    match record.encoding {
+        PayloadEncoding::LegacyPlaintext => {
+            if record.plaintext_sha256.is_some() || record.plaintext_bytes.is_some() {
+                return Err(SqlStoreError::Invalid(
+                    "plaintext object must not carry encryption metadata",
+                ));
+            }
+            Ok((None, None, None))
+        }
+        PayloadEncoding::Tce1 => {
+            let (Some(plain_sha), Some(plain_bytes)) =
+                (record.plaintext_sha256, record.plaintext_bytes)
+            else {
+                return Err(SqlStoreError::Invalid(
+                    "encrypted object requires plaintext digest and size",
+                ));
+            };
+            let expected_cipher = ciphertext_len(plain_bytes)
+                .map_err(|_| SqlStoreError::Invalid("plaintext size exceeds TCE1 maximum"))?;
+            if expected_cipher != record.bytes {
+                return Err(SqlStoreError::Invalid(
+                    "encrypted object size disagrees with TCE1 length",
+                ));
+            }
+            Ok((
+                record.encoding.to_column(),
+                Some(hex::encode(plain_sha)),
+                Some(to_i64(plain_bytes)?),
+            ))
+        }
+    }
+}
+
+pub(crate) fn decode_row_encoding(
+    bytes: u64,
+    encoding: Option<i16>,
+    plaintext_sha256: Option<&str>,
+    plaintext_bytes: Option<i64>,
+) -> Result<DecodedRowEncoding, &'static str> {
+    let enc = PayloadEncoding::from_column(encoding)
+        .map_err(|_| "object encoding is invalid or unsupported")?;
+    match enc {
+        PayloadEncoding::LegacyPlaintext => {
+            if plaintext_sha256.is_some() || plaintext_bytes.is_some() {
+                return Err("plaintext object carries unexpected encryption metadata");
+            }
+            Ok((enc, None, None))
+        }
+        PayloadEncoding::Tce1 => {
+            let Some(sha_hex) = plaintext_sha256 else {
+                return Err("encrypted object is missing plaintext digest");
+            };
+            if sha_hex.len() != 64
+                || !sha_hex
+                    .bytes()
+                    .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+            {
+                return Err("encrypted object plaintext digest is malformed");
+            }
+            let sha: [u8; 32] = hex::decode(sha_hex)
+                .ok()
+                .and_then(|b| b.try_into().ok())
+                .ok_or("encrypted object plaintext digest is malformed")?;
+            let Some(pbytes_raw) = plaintext_bytes else {
+                return Err("encrypted object is missing plaintext size");
+            };
+            let pbytes = u64::try_from(pbytes_raw)
+                .map_err(|_| "encrypted object plaintext size is negative")?;
+            let expected_cipher = ciphertext_len(pbytes)
+                .map_err(|_| "encrypted object plaintext size exceeds TCE1 maximum")?;
+            if expected_cipher != bytes {
+                return Err("encrypted object ciphertext size disagrees with TCE1 length");
+            }
+            Ok((enc, Some(sha), Some(pbytes)))
+        }
+    }
 }
 
 /// The manifest row.
@@ -660,6 +786,7 @@ impl DbSqlManifest {
             ));
         }
         let created_at = canonical_timestamp(&record.created_at)?;
+        let (encoding, plaintext_sha256, plaintext_bytes) = encode_record_columns(record)?;
         let row = object::ActiveModel {
             space: Set(db.space.to_owned()),
             db_id: Set(db.db_id.to_owned()),
@@ -672,6 +799,9 @@ impl DbSqlManifest {
             format: Set(record.format.clone()),
             key: Set(key.as_str().to_owned()),
             bytes: Set(to_i64(record.bytes)?),
+            encoding: Set(encoding),
+            plaintext_sha256: Set(plaintext_sha256.clone()),
+            plaintext_bytes: Set(plaintext_bytes),
             state: Set(ObjectState::Uploaded.as_str().to_owned()),
             created_at: Set(created_at),
         };
@@ -701,7 +831,11 @@ impl DbSqlManifest {
             .one(conn)
             .await?
             .ok_or(SqlStoreError::Invalid("object row vanished"))?;
-        if existing.bytes != to_i64(record.bytes)? {
+        if existing.bytes != to_i64(record.bytes)?
+            || existing.encoding != encoding
+            || existing.plaintext_sha256 != plaintext_sha256
+            || existing.plaintext_bytes != plaintext_bytes
+        {
             return Err(SqlStoreError::Conflict);
         }
         ObjectState::parse(&existing.state)
@@ -1056,11 +1190,22 @@ impl SqlManifest for DbSqlManifest {
                         ObjectKey::segment(&dbref, &lineage, base, from, to, &hash)?
                     }
                 };
+                let bytes = u64::try_from(row.bytes)
+                    .map_err(|_| SqlStoreError::Invalid("negative size"))?;
+                let (encoding, plaintext_sha256, plaintext_bytes) = decode_row_encoding(
+                    bytes,
+                    row.encoding,
+                    row.plaintext_sha256.as_deref(),
+                    row.plaintext_bytes,
+                )
+                .map_err(SqlStoreError::Invalid)?;
                 Ok(ObjectRecord {
                     key,
                     format: row.format,
-                    bytes: u64::try_from(row.bytes)
-                        .map_err(|_| SqlStoreError::Invalid("negative size"))?,
+                    bytes,
+                    encoding,
+                    plaintext_sha256,
+                    plaintext_bytes,
                     created_at: row.created_at,
                 })
             })
@@ -1108,12 +1253,7 @@ mod tests {
         };
         m.record_object(
             &DB,
-            &ObjectRecord {
-                key: key.clone(),
-                format: format.into(),
-                bytes: 10,
-                created_at: "2026-10-21T00:00:00Z".into(),
-            },
+            &ObjectRecord::plaintext(key.clone(), format, 10, "2026-10-21T00:00:00Z"),
         )
         .await
         .unwrap()
@@ -1580,12 +1720,8 @@ CREATE TRIGGER tc1836_fail_manifest_readback BEFORE UPDATE ON sql_store_manifest
         let a = snap(&l, 1, "a");
         assert_eq!(record(&m, &a).await, ObjectState::Uploaded);
         assert_eq!(record(&m, &a).await, ObjectState::Uploaded);
-        let different_size = ObjectRecord {
-            key: a.clone(),
-            format: "sqlite-v1".into(),
-            bytes: 11,
-            created_at: "2026-10-21T00:00:00Z".into(),
-        };
+        let different_size =
+            ObjectRecord::plaintext(a.clone(), "sqlite-v1", 11, "2026-10-21T00:00:00Z");
         assert!(matches!(
             m.record_object(&DB, &different_size).await,
             Err(SqlStoreError::Conflict)
@@ -1688,12 +1824,7 @@ CREATE TRIGGER tc1836_fail_manifest_readback BEFORE UPDATE ON sql_store_manifest
         let s = snap(&l, 1, "fmt-s");
         let g = seg(&l, 1, 2, 3, "fmt-g");
         for (key, format) in [(&s, "wal-cum-v1"), (&g, "sqlite-v1")] {
-            let rec = ObjectRecord {
-                key: key.clone(),
-                format: format.into(),
-                bytes: 10,
-                created_at: "2026-10-21T00:00:00Z".into(),
-            };
+            let rec = ObjectRecord::plaintext(key.clone(), format, 10, "2026-10-21T00:00:00Z");
             assert!(matches!(
                 m.record_object(&DB, &rec).await,
                 Err(SqlStoreError::Invalid(_))
@@ -1704,12 +1835,12 @@ CREATE TRIGGER tc1836_fail_manifest_readback BEFORE UPDATE ON sql_store_manifest
 
     async fn created_at_is_stored_canonically(m: DbSqlManifest) {
         let l = Lineage::random();
-        let rec = ObjectRecord {
-            key: snap(&l, 1, "ts-a"),
-            format: "sqlite-v1".into(),
-            bytes: 10,
-            created_at: "2026-10-21T02:00:00+02:00".into(),
-        };
+        let rec = ObjectRecord::plaintext(
+            snap(&l, 1, "ts-a"),
+            "sqlite-v1",
+            10,
+            "2026-10-21T02:00:00+02:00",
+        );
         assert_eq!(
             m.record_object(&DB, &rec).await.unwrap(),
             ObjectState::Uploaded
@@ -1717,12 +1848,7 @@ CREATE TRIGGER tc1836_fail_manifest_readback BEFORE UPDATE ON sql_store_manifest
         let listed = m.list_objects(&DB, None).await.unwrap();
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].created_at, "2026-10-21T00:00:00.000000Z");
-        let malformed = ObjectRecord {
-            key: snap(&l, 2, "ts-b"),
-            format: "sqlite-v1".into(),
-            bytes: 10,
-            created_at: "not a time".into(),
-        };
+        let malformed = ObjectRecord::plaintext(snap(&l, 2, "ts-b"), "sqlite-v1", 10, "not a time");
         assert!(matches!(
             m.record_object(&DB, &malformed).await,
             Err(SqlStoreError::Invalid(_))
@@ -1741,12 +1867,12 @@ CREATE TRIGGER tc1836_fail_manifest_readback BEFORE UPDATE ON sql_store_manifest
     }
 
     fn rec(key: &ObjectKey) -> ObjectRecord {
-        ObjectRecord {
-            key: key.clone(),
-            format: required_format(key.kind()).into(),
-            bytes: 10,
-            created_at: "2026-10-21T00:00:00Z".into(),
-        }
+        ObjectRecord::plaintext(
+            key.clone(),
+            required_format(key.kind()),
+            10,
+            "2026-10-21T00:00:00Z",
+        )
     }
 
     fn chain(keys: &[&ObjectKey]) -> PublishChain {
@@ -1883,12 +2009,7 @@ CREATE TRIGGER tc1836_fail_manifest_readback BEFORE UPDATE ON sql_store_manifest
     // ---- TC-1491 P3: wal-delta-v1 ---------------------------------------
 
     fn delta_rec(key: &ObjectKey) -> ObjectRecord {
-        ObjectRecord {
-            key: key.clone(),
-            format: DELTA_FORMAT.into(),
-            bytes: 10,
-            created_at: "2026-10-21T00:00:00Z".into(),
-        }
+        ObjectRecord::plaintext(key.clone(), DELTA_FORMAT, 10, "2026-10-21T00:00:00Z")
     }
 
     fn delta_kind(f: &Frontier) -> PublishKind {
@@ -2312,12 +2433,8 @@ CREATE TRIGGER tc1836_fail_manifest_readback BEFORE UPDATE ON sql_store_manifest
         .await
         .unwrap();
         let s_fresh = ObjectKey::snapshot(&db2, &l0, 1, &[0x11; 32]).unwrap();
-        let rec_fresh = ObjectRecord {
-            key: s_fresh,
-            format: SNAPSHOT_FORMAT.into(),
-            bytes: 16,
-            created_at: "2026-10-21T00:00:00Z".into(),
-        };
+        let rec_fresh =
+            ObjectRecord::plaintext(s_fresh, SNAPSHOT_FORMAT, 16, "2026-10-21T00:00:00Z");
         let PublishOutcome::Published(f_fresh) = m
             .publish_chain_at_epoch(
                 &db2,
@@ -2389,6 +2506,80 @@ CREATE TRIGGER tc1836_fail_manifest_readback BEFORE UPDATE ON sql_store_manifest
         );
     }
 
+    async fn encrypted_record_metadata_invariants_and_conflict_checks(m: DbSqlManifest) {
+        let l = Lineage::random();
+        let plain_sha = [0x33u8; 32];
+        let plain_bytes = 4096u64;
+        let cipher_bytes = ciphertext_len(plain_bytes).unwrap();
+        let key = snap(&l, 3, "tce1-snap");
+
+        // Reject plaintext record carrying encryption metadata.
+        let mut bad_plain = ObjectRecord::plaintext(
+            key.clone(),
+            SNAPSHOT_FORMAT,
+            plain_bytes,
+            "2026-12-18T00:00:00Z",
+        );
+        bad_plain.plaintext_sha256 = Some(plain_sha);
+        assert!(matches!(
+            m.record_object(&DB, &bad_plain).await,
+            Err(SqlStoreError::Invalid(_))
+        ));
+
+        // Reject encrypted record with wrong ciphertext size.
+        let bad_size = ObjectRecord::encrypted(
+            key.clone(),
+            SNAPSHOT_FORMAT,
+            cipher_bytes + 1,
+            plain_sha,
+            plain_bytes,
+            "2026-12-18T00:00:00Z",
+        );
+        assert!(matches!(
+            m.record_object(&DB, &bad_size).await,
+            Err(SqlStoreError::Invalid(_))
+        ));
+
+        // Valid TCE1 record succeeds and lists back with exact encoding metadata.
+        let valid = ObjectRecord::encrypted(
+            key.clone(),
+            SNAPSHOT_FORMAT,
+            cipher_bytes,
+            plain_sha,
+            plain_bytes,
+            "2026-12-18T00:00:00Z",
+        );
+        assert_eq!(
+            m.record_object(&DB, &valid).await.unwrap(),
+            ObjectState::Uploaded
+        );
+        // Idempotent retry succeeds.
+        assert_eq!(
+            m.record_object(&DB, &valid).await.unwrap(),
+            ObjectState::Uploaded
+        );
+        // Re-recording the same key with a different plaintext digest conflicts.
+        let conflict = ObjectRecord::encrypted(
+            key.clone(),
+            SNAPSHOT_FORMAT,
+            cipher_bytes,
+            [0x44u8; 32],
+            plain_bytes,
+            "2026-12-18T00:00:00Z",
+        );
+        assert!(matches!(
+            m.record_object(&DB, &conflict).await,
+            Err(SqlStoreError::Conflict)
+        ));
+
+        let listed = m.list_objects(&DB, None).await.unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].encoding, PayloadEncoding::Tce1);
+        assert_eq!(listed[0].plaintext_sha256, Some(plain_sha));
+        assert_eq!(listed[0].plaintext_bytes, Some(plain_bytes));
+        assert_eq!(listed[0].bytes, cipher_bytes);
+    }
+
     on_both!(
         a_delta_after_a_cumulative_segment_passes_and_a_cumulative_one_heals,
         a_delta_must_start_exactly_after_the_frontier,
@@ -2397,5 +2588,6 @@ CREATE TRIGGER tc1836_fail_manifest_readback BEFORE UPDATE ON sql_store_manifest
         delta_chains_add_their_bytes_and_a_cumulative_segment_replaces_them,
         a_delta_for_a_superseded_checkpoint_is_never_published,
         publish_chain_at_epoch_checks_mode_bumps_epoch_and_rejects_stale_owner_even_before_winner_publishes,
+        encrypted_record_metadata_invariants_and_conflict_checks,
     );
 }

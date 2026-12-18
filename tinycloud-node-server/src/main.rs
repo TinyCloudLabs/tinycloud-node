@@ -249,6 +249,7 @@ mod tests {
             "TINYCLOUD_SQL_STORE__UPLOAD_INTERVAL_SECS",
             "TINYCLOUD_SQL_STORE__UPLOAD_BYTES",
             "TINYCLOUD_SQL_STORE__RETENTION__HISTORY_DAYS__FREE",
+            "TINYCLOUD_SQL_STORE__ALLOW_PLAINTEXT",
         ];
         let _unset: Vec<_> = keys.iter().map(|k| EnvVarGuard::unset(k)).collect();
         let extract = || {
@@ -259,14 +260,17 @@ mod tests {
         };
         let defaults = extract();
         assert!(!defaults.enabled);
+        assert!(!defaults.allow_plaintext);
         assert_eq!(defaults.upload_interval_secs, 60);
 
         let _e = EnvVarGuard::set(keys[0], "true");
         let _i = EnvVarGuard::set(keys[1], "15");
         let _b = EnvVarGuard::set(keys[2], "2 MiB");
         let _r = EnvVarGuard::set(keys[3], "7");
+        let _p = EnvVarGuard::set(keys[4], "true");
         let loaded = extract();
         assert!(loaded.enabled);
+        assert!(loaded.allow_plaintext);
         assert_eq!(loaded.upload_interval_secs, 15);
         assert_eq!(loaded.upload_bytes, rocket::data::ByteUnit::Mebibyte(2));
         assert_eq!(loaded.retention.history_days.get("free"), Some(&7));
