@@ -32,11 +32,14 @@ use tinycloud_compute::{
     CredentialBindingError, CredentialBindingPolicy, FunctionCid, HolderBindingRequest,
     OpaqueSpaceAlias, PrecompiledArtifact, SignedComputeReceipt,
 };
-use tinycloud_core::compute_aliases::{ComputeAliasError, ComputeAliasStore};
-use tinycloud_core::compute_bindings::{
-    validate_credential_kv_path, ComputeBindingError, ComputeBindingRecord, ComputeBindingStore,
-    MAX_WASM_BINDING_BYTES,
+use tinycloud_core::compute_aliases::{
+    get_or_create_alias as create_alias_in_tx, ComputeAliasError, ComputeAliasStore,
 };
+use tinycloud_core::compute_bindings::{
+    put_binding_in_tx, validate_credential_kv_path, ComputeBindingError, ComputeBindingRecord,
+    ComputeBindingStore, MAX_WASM_BINDING_BYTES,
+};
+use tinycloud_core::db::begin_write_transaction;
 use tinycloud_core::hash::Hash;
 use tinycloud_core::models::{delegation, space};
 use tinycloud_core::policy_capability::ability_matches;
@@ -51,14 +54,19 @@ use tinycloud_core::types::SpaceIdWrap;
 use tinycloud_core::util::InvocationInfo;
 use tinycloud_core::RecoveringConnection;
 
-use super::encryption::verify_auth;
+use super::compute::{
+    check_compute_space_unfenced, compute_route_err_to_invoke, ensure_compute_space_allowed,
+    hold_compute_space, lock_compute_space_live,
+};
 use super::signing::{
-    inspect_signing_chain, map_quota_err, normalize_ability, verify_exact_key_capability,
+    inspect_signing_chain, map_quota_err, normalize_ability, validate_signing_facts,
+    verify_exact_key_capability, verify_signing_invocation, SIGNING_KB_JWT_FACT_TYPE,
 };
 use super::InvokeError;
 use crate::authorization::AuthHeaderGetter;
 use crate::compute::{verify_sd_jwt_with_signing_service, ComputeService, NodeComputeSigner};
 use crate::config::Config;
+use crate::invocation_replay::InvocationReplayCache;
 use crate::issuer_set::IssuerSet;
 use crate::policy_v3::PolicyV3Runtime;
 use crate::TinyCloud;
@@ -375,6 +383,7 @@ pub async fn create_compute_alias(
     node_signer: &State<NodeComputeSigner>,
     tinycloud: &State<TinyCloud>,
     policy_v3: &State<PolicyV3Runtime>,
+    replay: &State<InvocationReplayCache>,
     config: &State<Config>,
 ) -> Result<Json<ComputeAliasView>, InvokeError> {
     let canonical_space = SpaceId::from_str(&body.space).map_err(|_| {
@@ -383,24 +392,29 @@ pub async fn create_compute_alias(
             "invalid_input: invalid space identifier".to_string(),
         )
     })?;
+    ensure_compute_space_allowed(&canonical_space).map_err(compute_route_err_to_invoke)?;
 
-    let invocation = authorization.0;
-    let info = invocation.0.clone();
-    verify_auth(
+    let verified_inv = verify_signing_invocation(
         "server.compute.alias_create.auth",
-        invocation,
+        authorization.0,
         tinycloud,
         policy_v3,
+        config,
         node_signer.node_did(),
     )
     .await?;
+    let info = verified_inv.info();
     authorize_alias_creator(
         signing.db(),
-        &info,
+        info,
         &canonical_space,
         &config.compute.witness_audiences,
     )
     .await?;
+
+    let _space_ops = hold_compute_space(tinycloud, &canonical_space, &info.invoker)
+        .await
+        .map_err(compute_route_err_to_invoke)?;
 
     if space::Entity::find_by_id(SpaceIdWrap(canonical_space.clone()))
         .one(signing.db())
@@ -415,11 +429,20 @@ pub async fn create_compute_alias(
             .into());
     }
 
-    let derived_app_did = derive_authenticated_app_did(signing.db(), &info).await?;
-    let raw_alias = alias_store
-        .get_or_create_alias(&canonical_space.to_string(), &derived_app_did)
+    let derived_app_did = derive_authenticated_app_did(signing.db(), info).await?;
+    verified_inv.consume(replay, config).await?;
+    let tx = begin_write_transaction(alias_store.db(), None)
+        .await
+        .map_err(|e| (Status::InternalServerError, e.to_string()))?;
+    lock_compute_space_live(tinycloud, &tx, &canonical_space, &info.invoker)
+        .await
+        .map_err(compute_route_err_to_invoke)?;
+    let raw_alias = create_alias_in_tx(&tx, &canonical_space.to_string(), &derived_app_did)
         .await
         .map_err(map_alias_err)?;
+    tx.commit()
+        .await
+        .map_err(|e| (Status::InternalServerError, e.to_string()))?;
     let alias = OpaqueSpaceAlias::parse(&raw_alias)
         .map_err(|e| (Status::InternalServerError, e.to_string()))?;
     Ok(Json(ComputeAliasView {
@@ -445,6 +468,7 @@ pub async fn put_compute_binding(
     compute: &State<ComputeService>,
     tinycloud: &State<TinyCloud>,
     policy_v3: &State<PolicyV3Runtime>,
+    replay: &State<InvocationReplayCache>,
     config: &State<Config>,
 ) -> Result<Json<PutComputeBindingView>, InvokeError> {
     let decoded_space = percent_encoding::percent_decode_str(space)
@@ -461,6 +485,7 @@ pub async fn put_compute_binding(
             "invalid_input: invalid space identifier".to_string(),
         )
     })?;
+    ensure_compute_space_allowed(&canonical_space).map_err(compute_route_err_to_invoke)?;
     if !validate_binding_id(binding_id) {
         return Err((
             Status::BadRequest,
@@ -469,17 +494,21 @@ pub async fn put_compute_binding(
             .into());
     }
 
-    let invocation = authorization.0;
-    let info = invocation.0.clone();
-    verify_auth(
+    let verified_inv = verify_signing_invocation(
         "server.compute.binding_put.auth",
-        invocation,
+        authorization.0,
         tinycloud,
         policy_v3,
+        config,
         node_signer.node_did(),
     )
     .await?;
-    authorize_space_admin(&info, &canonical_space)?;
+    let info = verified_inv.info();
+    authorize_space_admin(info, &canonical_space)?;
+
+    let _space_ops = hold_compute_space(tinycloud, &canonical_space, &info.invoker)
+        .await
+        .map_err(compute_route_err_to_invoke)?;
 
     if space::Entity::find_by_id(SpaceIdWrap(canonical_space.clone()))
         .one(signing.db())
@@ -645,8 +674,16 @@ pub async fn put_compute_binding(
     let limits_json = serde_json::to_string(admitted.limits())
         .map_err(|e| (Status::InternalServerError, e.to_string()))?;
 
-    let saved = binding_store
-        .put_binding(ComputeBindingRecord {
+    verified_inv.consume(replay, config).await?;
+    let tx = begin_write_transaction(binding_store.db(), None)
+        .await
+        .map_err(|e| (Status::InternalServerError, e.to_string()))?;
+    lock_compute_space_live(tinycloud, &tx, &canonical_space, &info.invoker)
+        .await
+        .map_err(compute_route_err_to_invoke)?;
+    let saved = put_binding_in_tx(
+        &tx,
+        ComputeBindingRecord {
             space: canonical_space.to_string(),
             binding_id: binding_id.to_string(),
             owner_did: loc.owner_did().to_string(),
@@ -664,9 +701,13 @@ pub async fn put_compute_binding(
             limits_json,
             created_at: String::new(),
             updated_at: String::new(),
-        })
+        },
+    )
+    .await
+    .map_err(map_binding_err)?;
+    tx.commit()
         .await
-        .map_err(map_binding_err)?;
+        .map_err(|e| (Status::InternalServerError, e.to_string()))?;
 
     Ok(Json(PutComputeBindingView {
         space: saved.space,
@@ -701,6 +742,7 @@ pub async fn present_compute_credential(
     compute: &State<ComputeService>,
     tinycloud: &State<TinyCloud>,
     policy_v3: &State<PolicyV3Runtime>,
+    replay: &State<InvocationReplayCache>,
     config: &State<Config>,
     quota_store: &State<SigningQuotaStore>,
 ) -> Result<Json<PresentComputeCredentialView>, InvokeError> {
@@ -710,22 +752,32 @@ pub async fn present_compute_credential(
         return Err((Status::BadRequest, "invalid binding_id".to_string()).into());
     }
 
-    let invocation = authorization.0;
-    let info = invocation.0.clone();
-    verify_auth(
+    let verified_inv = verify_signing_invocation(
         "server.compute.present.auth",
-        invocation,
+        authorization.0,
         tinycloud,
         policy_v3,
+        config,
         node_signer.node_did(),
     )
     .await?;
+    let info = verified_inv.info();
 
-    let authenticated_app_did = derive_authenticated_app_did(signing.db(), &info).await?;
+    let authenticated_app_did = derive_authenticated_app_did(signing.db(), info).await?;
     let (resolved_space, _app) = alias_store
         .resolve_alias(alias.as_str(), Some(&authenticated_app_did))
         .await
         .map_err(map_alias_err)?;
+    let resolved_space_id = SpaceId::from_str(&resolved_space).map_err(|_| {
+        (
+            Status::InternalServerError,
+            "corrupt alias space".to_string(),
+        )
+    })?;
+    ensure_compute_space_allowed(&resolved_space_id).map_err(compute_route_err_to_invoke)?;
+    let _space_ops = hold_compute_space(tinycloud, &resolved_space_id, &info.invoker)
+        .await
+        .map_err(compute_route_err_to_invoke)?;
     let binding_rec = binding_store
         .get_binding(&resolved_space, binding_id)
         .await
@@ -776,10 +828,10 @@ pub async fn present_compute_credential(
         )
             .into());
     }
-    verify_exact_key_capability(&info, &loc, SIGNING_KB_JWT_ACTION)?;
+    verify_exact_key_capability(info, &loc, SIGNING_KB_JWT_ACTION)?;
 
     let inspection =
-        inspect_signing_chain(signing.db(), &info, &loc, &config.compute.witness_audiences).await?;
+        inspect_signing_chain(signing.db(), info, &loc, &config.compute.witness_audiences).await?;
     enforce_app_session_isolation(&inspection.session_caps)
         .map_err(|e| (Status::Forbidden, e.to_string()))?;
 
@@ -864,6 +916,17 @@ pub async fn present_compute_credential(
     }
     validate_canonical_https_origin(&body.audience)
         .map_err(|e| (Status::Forbidden, e.to_string()))?;
+    validate_signing_facts(
+        info,
+        SIGNING_KB_JWT_FACT_TYPE,
+        node_signer.node_did(),
+        &loc,
+        None,
+        Some(&body.audience),
+        None,
+        None,
+        false,
+    )?;
     if !policy.allowed_audiences.contains(&body.audience) {
         return Err((
             Status::Forbidden,
@@ -942,12 +1005,9 @@ pub async fn present_compute_credential(
         body.requested_disclosures.clone()
     };
 
-    let resolved_space_id = SpaceId::from_str(&resolved_space).map_err(|_| {
-        (
-            Status::InternalServerError,
-            "corrupt alias space".to_string(),
-        )
-    })?;
+    check_compute_space_unfenced(tinycloud, &resolved_space_id, &info.invoker)
+        .await
+        .map_err(compute_route_err_to_invoke)?;
     let cred_kv_path = ResourcePath::from_str(&binding_rec.credential_kv_path).map_err(|_| {
         (
             Status::InternalServerError,
@@ -1060,6 +1120,8 @@ pub async fn present_compute_credential(
             )
         })?)
     };
+
+    verified_inv.consume(replay, config).await?;
 
     let mut charges = inspection.ancestor_charges;
     charges.push(QuotaCharge {

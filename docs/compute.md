@@ -11,6 +11,7 @@ receives only the schema-clamped answer. The node-side code lives in the
 [compute]
 enabled = true            # off by default; /info lists "compute-v1" when on
 profile = "hosted"        # "hosted" (Free/Paid by plan) or "local"
+signing_deletion_ledger_path = "/var/lib/tinycloud/ledger/signing-deletions.jsonl" # required when enabled = true
 # execution_tier = "cranelift"     # default; "pulley" selects the interpreter
 # network_isolation = "required"   # default for hosted; "best-effort" for local
 
@@ -138,7 +139,7 @@ node-managed Ed25519 signing keys:
   with `PUT /compute/spaces/<space>/bindings/<binding_id>` (defaulting the
   owner credential store path to `credentials/<keyPath>`), executed in the
   isolated `compute-worker` process on `POST /compute/spaces/<space_alias>/bindings/<binding_id>/present`,
-  clamped to the bound output schema, and attested in `ComputeReceipt/v1`
+  clamped to the bound output schema, and attested in `xyz.tinycloud.compute/ExecutionReceipt/v1`
   receipts signed with a dedicated HKDF-derived receipt key advertised on `/info`
   using opaque per-app space aliases (`tcsa_<32 base32>`). See
   [`docs/feature-flags.json`](./feature-flags.json) for the `[compute].enabled`
@@ -169,9 +170,7 @@ credential-binding routes (`tinycloud.signing/*`):
   output schema, and returns a node-signed `ComputeReceipt/v1` carrying the
   opaque `spaceAlias`.
 - `POST /signing/keys`, `GET /signing/keys/<owner>/credentials/<key_path>`,
-  `POST /signing/keys/<owner>/credentials/<key_path>/{block,unblock}`,
-  `DELETE /signing/keys/<owner>/credentials/<key_path>`,
-  `POST /signing/keys/<owner>/credentials/<key_path>/rebind-proof`,
+  `POST /signing/key-actions/{block,unblock,delete,rebind-proof}`,
   `POST /signing/sign/kb-jwt`, `POST /compute/aliases`,
   `PUT /compute/spaces/<space>/bindings/<binding_id>`, and
   `POST /compute/spaces/<space_alias>/bindings/<binding_id>/present`: manage

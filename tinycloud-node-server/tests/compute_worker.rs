@@ -407,6 +407,9 @@ async fn http_signing_and_compute_bindings_enforce_auth_sd_jwt_quotas_and_worker
         .manage(tee_ctx)
         .manage(quota_cache)
         .manage(encryption_service)
+        .manage(tinycloud::invocation_replay::InvocationReplayCache::new(
+            tinycloud.connection().clone(),
+        ))
         .manage(tinycloud)
         .manage(policy_v3)
         .manage(signing_service)
@@ -648,6 +651,7 @@ async fn http_signing_and_compute_bindings_enforce_auth_sd_jwt_quotas_and_worker
         "sdJwtWithoutKb": sd_jwt_domain_only,
         "iat": 1000,
     });
+    let caller_iat_sd_hash = compute_sd_hash(&sd_jwt_domain_only);
     let caller_iat_ucan = session_a.sign_ucan(
         &node_did,
         vec![(
@@ -656,7 +660,16 @@ async fn http_signing_and_compute_bindings_enforce_auth_sd_jwt_quotas_and_worker
             BTreeMap::new(),
         )],
         vec![sub_a_cid],
-        vec![],
+        vec![json!({
+            "type": "tinycloud.signing.sign-kb-jwt/v1",
+            "targetNode": node_did,
+            "ownerDid": owner.did,
+            "keyPath": key_path,
+            "purpose": "sd-jwt-kb/v1",
+            "aud": "https://app.example",
+            "sdHash": caller_iat_sd_hash,
+            "bodyHash": tinycloud_core::encryption_network::canonical::canonical_hash(&caller_iat_body),
+        })],
         "inv-caller-iat",
     );
     assert_eq!(
@@ -686,7 +699,16 @@ async fn http_signing_and_compute_bindings_enforce_auth_sd_jwt_quotas_and_worker
             BTreeMap::new(),
         )],
         vec![sub_a_cid],
-        vec![],
+        vec![json!({
+            "type": "tinycloud.signing.sign-kb-jwt/v1",
+            "targetNode": node_did,
+            "ownerDid": owner.did,
+            "keyPath": key_path,
+            "purpose": "sd-jwt-kb/v1",
+            "aud": "https://app.example",
+            "sdHash": caller_iat_sd_hash,
+            "bodyHash": tinycloud_core::encryption_network::canonical::canonical_hash(&over_ttl_body),
+        })],
         "inv-over-ttl",
     );
     assert_eq!(
@@ -718,7 +740,16 @@ async fn http_signing_and_compute_bindings_enforce_auth_sd_jwt_quotas_and_worker
             BTreeMap::new(),
         )],
         vec![sub_a_cid],
-        vec![],
+        vec![json!({
+            "type": "tinycloud.signing.sign-kb-jwt/v1",
+            "targetNode": node_did,
+            "ownerDid": owner.did,
+            "keyPath": key_path,
+            "purpose": "sd-jwt-kb/v1",
+            "aud": "https://app.example",
+            "sdHash": bad_typ_hash,
+            "bodyHash": tinycloud_core::encryption_network::canonical::canonical_hash(&bad_typ_body),
+        })],
         "inv-bad-typ",
     );
     let bad_typ_resp = client
@@ -747,7 +778,16 @@ async fn http_signing_and_compute_bindings_enforce_auth_sd_jwt_quotas_and_worker
             BTreeMap::new(),
         )],
         vec![sub_a_cid],
-        vec![],
+        vec![json!({
+            "type": "tinycloud.signing.sign-kb-jwt/v1",
+            "targetNode": node_did,
+            "ownerDid": owner.did,
+            "keyPath": key_path,
+            "purpose": "sd-jwt-kb/v1",
+            "aud": "https://app.example",
+            "sdHash": bad_disc_hash,
+            "bodyHash": tinycloud_core::encryption_network::canonical::canonical_hash(&bad_disc_body),
+        })],
         "inv-bad-disc",
     );
     let bad_disc_resp = client
@@ -826,7 +866,16 @@ async fn http_signing_and_compute_bindings_enforce_auth_sd_jwt_quotas_and_worker
             BTreeMap::new(),
         )],
         vec![sub_b_cid],
-        vec![],
+        vec![json!({
+            "type": "tinycloud.signing.sign-kb-jwt/v1",
+            "targetNode": node_did,
+            "ownerDid": owner.did,
+            "keyPath": key_path,
+            "purpose": "sd-jwt-kb/v1",
+            "aud": "https://app.example",
+            "sdHash": ok_sd_hash,
+            "bodyHash": tinycloud_core::encryption_network::canonical::canonical_hash(&over_body),
+        })],
         "inv-over",
     );
     let over_resp = client
@@ -1308,7 +1357,14 @@ async fn http_signing_and_compute_bindings_enforce_auth_sd_jwt_quotas_and_worker
         &node_did,
         vec![(key_urn_2, SIGNING_KEY_CREATE_ACTION.into(), BTreeMap::new())],
         vec![],
-        vec![],
+        vec![json!({
+            "type": "tinycloud.signing.key-admin/v1",
+            "targetNode": node_did,
+            "ownerDid": owner.did,
+            "keyPath": key_path_2,
+            "action": SIGNING_KEY_CREATE_ACTION,
+            "bodyHash": tinycloud_core::encryption_network::canonical::canonical_hash(&create_body_2),
+        })],
         "n-create-next",
     );
     let create_resp_2 = client
@@ -1557,6 +1613,9 @@ impl BindingTestHarness {
             .manage(tee_ctx)
             .manage(quota_cache)
             .manage(encryption_service)
+            .manage(tinycloud::invocation_replay::InvocationReplayCache::new(
+                tinycloud.connection().clone(),
+            ))
             .manage(tinycloud.clone())
             .manage(policy_v3)
             .manage(signing_service)

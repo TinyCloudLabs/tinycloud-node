@@ -90,6 +90,10 @@ impl ComputeAliasStore {
         Self { db }
     }
 
+    pub fn db(&self) -> &RecoveringConnection {
+        &self.db
+    }
+
     pub async fn get_or_create_alias(
         &self,
         space: &str,

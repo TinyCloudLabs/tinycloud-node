@@ -133,6 +133,13 @@ impl<'r> Responder<'r, 'static> for ComputeRouteError {
     }
 }
 
+pub(crate) fn compute_route_err_to_invoke(err: ComputeRouteError) -> InvokeError {
+    match err {
+        ComputeRouteError::Invoke(inner) => inner,
+        ComputeRouteError::Json { status, body } => InvokeError::Text(status, body.to_string()),
+    }
+}
+
 struct VerifiedComputeInvocation {
     admitted: AdmittedInvocation,
     policy_session: bool,
@@ -173,7 +180,7 @@ fn is_restricted_compute_space(space: &SpaceId) -> bool {
     name.eq_ignore_ascii_case("secrets") || name.eq_ignore_ascii_case("biometrics")
 }
 
-fn ensure_compute_space_allowed(space: &SpaceId) -> Result<(), ComputeRouteError> {
+pub(crate) fn ensure_compute_space_allowed(space: &SpaceId) -> Result<(), ComputeRouteError> {
     if is_restricted_compute_space(space) {
         return Err(ComputeRouteError::json(
             Status::BadRequest,
@@ -326,7 +333,7 @@ fn lifecycle_unavailable() -> ComputeRouteError {
 
 /// The answer for a space that is being purged or was purged: `space_deleted`
 /// to its `did:pkh` owner, not found to anyone else.
-fn space_gone(space: &SpaceId, actor: &str) -> ComputeRouteError {
+pub(crate) fn space_gone(space: &SpaceId, actor: &str) -> ComputeRouteError {
     if actor.starts_with("did:pkh:") && did_principal_matches(space.did().as_str(), actor) {
         InvokeError::Deleted("space_deleted").into()
     } else {
@@ -334,10 +341,25 @@ fn space_gone(space: &SpaceId, actor: &str) -> ComputeRouteError {
     }
 }
 
+pub(crate) async fn check_compute_space_unfenced(
+    tinycloud: &TinyCloud,
+    space: &SpaceId,
+    actor: &str,
+) -> Result<(), ComputeRouteError> {
+    let Some(fence) = tinycloud.space_purge_fence() else {
+        return Ok(());
+    };
+    match fence.check(tinycloud.connection(), space).await {
+        Ok(()) => Ok(()),
+        Err(FenceError::Deleted) => Err(space_gone(space, actor)),
+        Err(_) => Err(lifecycle_unavailable()),
+    }
+}
+
 /// Admits `space` against the space purge fence and returns the operations
 /// that keep a purge from starting while the request holds them. A fenced
 /// space is refused. Without space lifecycle this holds nothing.
-async fn hold_compute_space(
+pub(crate) async fn hold_compute_space(
     tinycloud: &TinyCloud,
     space: &SpaceId,
     actor: &str,

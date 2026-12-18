@@ -4,6 +4,7 @@
 use std::collections::{BTreeSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Instant;
 
 use rocket::http::uri::{error::PathError, Origin};
 use rocket::http::Status;
@@ -18,6 +19,8 @@ use tinycloud_compute::credential::{
     enforce_app_session_isolation, CredentialBindingError, CredentialBindingPolicy,
 };
 use tinycloud_core::encryption_network::canonical::canonical_hash;
+use tinycloud_core::encryption_network::service::EncryptionServiceError;
+use tinycloud_core::events::Invocation;
 use tinycloud_core::hash::Hash;
 use tinycloud_core::models::{abilities, delegation};
 use tinycloud_core::policy_capability::{ability_matches, resolve_alias};
@@ -34,13 +37,14 @@ use tinycloud_core::signing_keys::{
 };
 use tinycloud_core::types::Resource;
 use tinycloud_core::util::InvocationInfo;
-use tinycloud_core::RecoveringConnection;
+use tinycloud_core::{AdmittedInvocation, RecoveringConnection};
 
-use super::encryption::{verify_auth, RawAuthorization};
+use super::encryption::RawAuthorization;
 use super::InvokeError;
 use crate::authorization::AuthHeaderGetter;
 use crate::compute::verify_sd_jwt_with_signing_service;
 use crate::config::Config;
+use crate::invocation_replay::InvocationReplayCache;
 use crate::issuer_set::IssuerSet;
 use crate::policy_v3::PolicyV3Runtime;
 use crate::TinyCloud;
@@ -321,8 +325,96 @@ fn resolve_location_from_request(
     }
 }
 
+pub(crate) struct VerifiedSigningInvocation {
+    admitted: AdmittedInvocation,
+    policy_session: bool,
+}
+
+impl VerifiedSigningInvocation {
+    pub(crate) fn info(&self) -> &InvocationInfo {
+        &self.admitted.invocation().0
+    }
+
+    pub(crate) async fn consume(
+        &self,
+        replay: &InvocationReplayCache,
+        config: &Config,
+    ) -> Result<(), InvokeError> {
+        if self.policy_session {
+            replay
+                .check_and_insert_invoker_nonce(self.admitted.invocation(), 60)
+                .await?;
+        } else {
+            replay
+                .check_and_insert(&self.admitted, config.invocation.max_lifetime_secs)
+                .await?;
+        }
+        Ok(())
+    }
+}
+
+pub(crate) async fn verify_signing_invocation(
+    span: &'static str,
+    invocation: Invocation,
+    tinycloud: &TinyCloud,
+    policy_v3: &PolicyV3Runtime,
+    config: &Config,
+    node_did: &str,
+) -> Result<VerifiedSigningInvocation, InvokeError> {
+    if invocation.0.invocation.payload().audience != node_did {
+        return Err((
+            Status::Unauthorized,
+            EncryptionServiceError::AudienceMismatch.to_string(),
+        )
+            .into());
+    }
+    let now = OffsetDateTime::now_utc();
+    let admitted = AdmittedInvocation::admit(invocation, config.invocation.max_lifetime_secs)
+        .await
+        .map_err(|error| (Status::Unauthorized, error.to_string()))?;
+    policy_v3
+        .refuse_policy_root_proofs(&admitted.invocation().0.parents, tinycloud.encryption())
+        .await
+        .map_err(crate::policy_v3::authorization_failure)?;
+    crate::compute::refuse_binding_root_proofs(
+        tinycloud.connection(),
+        &admitted.invocation().0.parents,
+        tinycloud.encryption(),
+    )
+    .await?;
+    for space in admitted.invocation().0.spaces() {
+        tinycloud_core::request_telemetry::observe_space(space);
+    }
+    tinycloud
+        .check_registry_capabilities(&admitted.invocation().0.capabilities)
+        .await
+        .map_err(super::registry_failure)?;
+    let start = Instant::now();
+    let auth_res = tinycloud.authorize_admitted(&admitted, now).await;
+    crate::prometheus::observe_span(
+        span,
+        if auth_res.is_ok() { "ok" } else { "error" },
+        start.elapsed(),
+    );
+    auth_res.map_err(|error| {
+        super::authorization_refusal(
+            span,
+            &tinycloud_core::db::TxStoreError::Tx(error.into()),
+            false,
+        )
+    })?;
+    let policy_session = policy_v3
+        .authorize_invocation(tinycloud, &admitted.invocation().0, None, now)
+        .await
+        .map_err(crate::policy_v3::authorization_failure)?;
+    Ok(VerifiedSigningInvocation {
+        admitted,
+        policy_session,
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
-fn validate_signing_facts(
+pub(crate) fn validate_signing_facts(
     invocation: &InvocationInfo,
     expected_type: &str,
     node_did: &str,
@@ -331,8 +423,16 @@ fn validate_signing_facts(
     expected_aud: Option<&str>,
     expected_sd_hash: Option<&str>,
     body_value: Option<&Value>,
+    require_facts: bool,
 ) -> Result<(), InvokeError> {
     let Some(facts) = invocation.invocation.payload().facts.as_ref() else {
+        if require_facts {
+            return Err((
+                Status::Forbidden,
+                "caveat_violation: missing required signing invocation facts".to_string(),
+            )
+                .into());
+        }
         return Ok(());
     };
     let signing_facts: Vec<&serde_json::Map<String, Value>> = facts
@@ -345,6 +445,13 @@ fn validate_signing_facts(
         })
         .collect();
     if signing_facts.is_empty() {
+        if require_facts {
+            return Err((
+                Status::Forbidden,
+                "caveat_violation: missing required signing invocation facts".to_string(),
+            )
+                .into());
+        }
         return Ok(());
     }
     let expected_body_hash = body_value.map(canonical_hash);
@@ -579,6 +686,8 @@ pub async fn create_signing_key(
     signing: &State<SigningService>,
     tinycloud: &State<TinyCloud>,
     policy_v3: &State<PolicyV3Runtime>,
+    replay: &State<InvocationReplayCache>,
+    config: &State<Config>,
 ) -> Result<Json<SigningDescriptorView>, InvokeError> {
     let body_value = body.into_inner();
     let parsed: CreateSigningKeyBody = serde_json::from_value(body_value.clone())
@@ -591,25 +700,25 @@ pub async fn create_signing_key(
             .into());
     }
 
-    let invocation = authorization.0;
-    let info = invocation.0.clone();
-    verify_auth(
+    let verified_inv = verify_signing_invocation(
         "server.signing.key_create.auth",
-        invocation,
+        authorization.0,
         tinycloud,
         policy_v3,
+        config,
         signing.node_did(),
     )
     .await?;
+    let info = verified_inv.info();
 
     let loc = resolve_location_from_request(
-        &info,
+        info,
         parsed.owner_did.as_deref(),
         &parsed.key_path,
         &[SIGNING_KEY_CREATE_ACTION],
     )?;
     validate_signing_facts(
-        &info,
+        info,
         SIGNING_KEY_ADMIN_FACT_TYPE,
         signing.node_did(),
         &loc,
@@ -617,7 +726,9 @@ pub async fn create_signing_key(
         None,
         None,
         Some(&body_value),
+        true,
     )?;
+    verified_inv.consume(replay, config).await?;
     let descriptor = signing
         .create_key(
             loc.owner_did(),
@@ -631,6 +742,7 @@ pub async fn create_signing_key(
 }
 
 #[get("/signing/keys/<owner_did>/credentials/<key_path..>")]
+#[allow(clippy::too_many_arguments)]
 pub async fn describe_signing_key(
     owner_did: &str,
     key_path: Result<PathBuf, PathError>,
@@ -639,6 +751,8 @@ pub async fn describe_signing_key(
     signing: &State<SigningService>,
     tinycloud: &State<TinyCloud>,
     policy_v3: &State<PolicyV3Runtime>,
+    replay: &State<InvocationReplayCache>,
+    config: &State<Config>,
 ) -> Result<Json<SigningDescriptorView>, InvokeError> {
     let _ = (owner_did, key_path);
     let tail = origin
@@ -683,18 +797,18 @@ pub async fn describe_signing_key(
     let loc = SigningKeyLocation::new(&canonical_owner, &key_path_str)
         .map_err(|e| (Status::BadRequest, format!("key_path_invalid: {e}")))?;
 
-    let invocation = authorization.0;
-    let info = invocation.0.clone();
-    verify_auth(
+    let verified_inv = verify_signing_invocation(
         "server.signing.key_describe.auth",
-        invocation,
+        authorization.0,
         tinycloud,
         policy_v3,
+        config,
         signing.node_did(),
     )
     .await?;
+    let info = verified_inv.info();
     verify_exact_key_capability_any(
-        &info,
+        info,
         &loc,
         &[
             SIGNING_KEY_CREATE_ACTION,
@@ -704,7 +818,7 @@ pub async fn describe_signing_key(
         ],
     )?;
     validate_signing_facts(
-        &info,
+        info,
         SIGNING_KEY_DESCRIBE_FACT_TYPE,
         signing.node_did(),
         &loc,
@@ -712,7 +826,9 @@ pub async fn describe_signing_key(
         None,
         None,
         None,
+        true,
     )?;
+    verified_inv.consume(replay, config).await?;
 
     let descriptor = signing
         .describe_key(loc.owner_did(), loc.path())
@@ -734,28 +850,30 @@ pub async fn block_signing_key(
     signing: &State<SigningService>,
     tinycloud: &State<TinyCloud>,
     policy_v3: &State<PolicyV3Runtime>,
+    replay: &State<InvocationReplayCache>,
+    config: &State<Config>,
 ) -> Result<Json<SigningDescriptorView>, InvokeError> {
     let body_value = body.into_inner();
     let parsed: SigningKeyActionBody = serde_json::from_value(body_value.clone())
         .map_err(|e| (Status::BadRequest, format!("invalid_input: {e}")))?;
-    let invocation = authorization.0;
-    let info = invocation.0.clone();
-    verify_auth(
+    let verified_inv = verify_signing_invocation(
         "server.signing.key_block.auth",
-        invocation,
+        authorization.0,
         tinycloud,
         policy_v3,
+        config,
         signing.node_did(),
     )
     .await?;
+    let info = verified_inv.info();
     let loc = resolve_location_from_request(
-        &info,
+        info,
         parsed.owner_did.as_deref(),
         &parsed.key_path,
         &[SIGNING_KEY_BLOCK_ACTION],
     )?;
     validate_signing_facts(
-        &info,
+        info,
         SIGNING_KEY_ADMIN_FACT_TYPE,
         signing.node_did(),
         &loc,
@@ -763,7 +881,9 @@ pub async fn block_signing_key(
         None,
         None,
         Some(&body_value),
+        true,
     )?;
+    verified_inv.consume(replay, config).await?;
     let descriptor = signing
         .block_key(loc.owner_did(), loc.path())
         .await
@@ -778,22 +898,24 @@ pub async fn unblock_signing_key(
     signing: &State<SigningService>,
     tinycloud: &State<TinyCloud>,
     policy_v3: &State<PolicyV3Runtime>,
+    replay: &State<InvocationReplayCache>,
+    config: &State<Config>,
 ) -> Result<Json<SigningDescriptorView>, InvokeError> {
     let body_value = body.into_inner();
     let parsed: SigningKeyActionBody = serde_json::from_value(body_value.clone())
         .map_err(|e| (Status::BadRequest, format!("invalid_input: {e}")))?;
-    let invocation = authorization.0;
-    let info = invocation.0.clone();
-    verify_auth(
+    let verified_inv = verify_signing_invocation(
         "server.signing.key_unblock.auth",
-        invocation,
+        authorization.0,
         tinycloud,
         policy_v3,
+        config,
         signing.node_did(),
     )
     .await?;
+    let info = verified_inv.info();
     let loc = resolve_location_from_request(
-        &info,
+        info,
         parsed.owner_did.as_deref(),
         &parsed.key_path,
         &[SIGNING_KEY_UNBLOCK_ACTION],
@@ -806,7 +928,7 @@ pub async fn unblock_signing_key(
             .into());
     }
     validate_signing_facts(
-        &info,
+        info,
         SIGNING_KEY_ADMIN_FACT_TYPE,
         signing.node_did(),
         &loc,
@@ -814,7 +936,9 @@ pub async fn unblock_signing_key(
         None,
         None,
         Some(&body_value),
+        true,
     )?;
+    verified_inv.consume(replay, config).await?;
     let descriptor = signing
         .unblock_key(loc.owner_did(), loc.path())
         .await
@@ -831,6 +955,7 @@ pub async fn sign_kb_jwt_route(
     issuers: &State<Arc<IssuerSet>>,
     tinycloud: &State<TinyCloud>,
     policy_v3: &State<PolicyV3Runtime>,
+    replay: &State<InvocationReplayCache>,
     config: &State<Config>,
     quota_store: &State<SigningQuotaStore>,
 ) -> Result<Json<SignKbJwtView>, InvokeError> {
@@ -853,19 +978,19 @@ pub async fn sign_kb_jwt_route(
     let clean_aud = validate_canonical_https_origin(&parsed.aud)
         .map_err(|e| (Status::BadRequest, format!("invalid_input: {e}")))?;
 
-    let invocation = authorization.0;
-    let info = invocation.0.clone();
-    verify_auth(
+    let verified_inv = verify_signing_invocation(
         "server.signing.kb_jwt.auth",
-        invocation,
+        authorization.0,
         tinycloud,
         policy_v3,
+        config,
         signing.node_did(),
     )
     .await?;
+    let info = verified_inv.info();
 
     let loc = resolve_location_from_request(
-        &info,
+        info,
         parsed.owner_did.as_deref(),
         &parsed.key_path,
         &[SIGNING_KB_JWT_ACTION],
@@ -882,7 +1007,7 @@ pub async fn sign_kb_jwt_route(
         }
     }
     validate_signing_facts(
-        &info,
+        info,
         SIGNING_KB_JWT_FACT_TYPE,
         signing.node_did(),
         &loc,
@@ -890,10 +1015,11 @@ pub async fn sign_kb_jwt_route(
         Some(&clean_aud),
         Some(&host_sd_hash),
         Some(&body_value),
+        true,
     )?;
 
     let inspection =
-        inspect_signing_chain(signing.db(), &info, &loc, &config.compute.witness_audiences).await?;
+        inspect_signing_chain(signing.db(), info, &loc, &config.compute.witness_audiences).await?;
     enforce_app_session_isolation(&inspection.session_caps)
         .map_err(|e| (Status::Forbidden, format!("caveat_violation: {e}")))?;
 
@@ -1005,6 +1131,8 @@ pub async fn sign_kb_jwt_route(
         )
             .into());
     }
+
+    verified_inv.consume(replay, config).await?;
 
     if !inspection.ancestor_charges.is_empty() {
         quota_store

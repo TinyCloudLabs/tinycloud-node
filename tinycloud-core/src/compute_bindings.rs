@@ -124,6 +124,10 @@ impl ComputeBindingStore {
         Self { db }
     }
 
+    pub fn db(&self) -> &RecoveringConnection {
+        &self.db
+    }
+
     pub async fn put_binding(
         &self,
         record: ComputeBindingRecord,
@@ -140,7 +144,7 @@ impl ComputeBindingStore {
     }
 }
 
-pub async fn put_binding<C: ConnectionTrait + TransactionTrait>(
+pub async fn put_binding_in_tx<C: ConnectionTrait>(
     conn: &C,
     mut record: ComputeBindingRecord,
 ) -> Result<ComputeBindingRecord, ComputeBindingError> {
@@ -166,19 +170,18 @@ pub async fn put_binding<C: ConnectionTrait + TransactionTrait>(
     record.updated_at = now.clone();
 
     let backend = conn.get_database_backend();
-    let tx = begin_write_transaction(conn, None).await?;
     let existing = compute_credential_binding::Entity::find_by_id((
         record.space.clone(),
         record.binding_id.clone(),
     ))
-    .one(&tx)
+    .one(conn)
     .await?;
     let created_at = existing
         .map(|row| row.created_at)
         .unwrap_or_else(|| now.clone());
     record.created_at = created_at.clone();
 
-    tx.execute(Statement::from_sql_and_values(
+    conn.execute(Statement::from_sql_and_values(
         backend,
         "INSERT INTO compute_credential_binding (
             space, binding_id, owner_did, key_path, credential_kv_path, function_cid, wasm_bytes,
@@ -221,8 +224,17 @@ pub async fn put_binding<C: ConnectionTrait + TransactionTrait>(
         ],
     ))
     .await?;
-    tx.commit().await?;
     Ok(record)
+}
+
+pub async fn put_binding<C: ConnectionTrait + TransactionTrait>(
+    conn: &C,
+    record: ComputeBindingRecord,
+) -> Result<ComputeBindingRecord, ComputeBindingError> {
+    let tx = begin_write_transaction(conn, None).await?;
+    let saved = put_binding_in_tx(&tx, record).await?;
+    tx.commit().await?;
+    Ok(saved)
 }
 
 pub async fn get_binding<C: ConnectionTrait>(
