@@ -263,18 +263,23 @@ So, for any release whose migrations create tables:
 
 ### Verify out-of-band indexes after every node deploy (TC-2062)
 
-Because these indexes are performance-only, a missing one raises no error: the
-node boots, serves and logs one warning, and the affected queries stay slow. Run
-this read-only check after **every** node deploy, on the PlanetScale primary:
+On every node deploy, verify both sets of operator-built indexes on the PlanetScale primary:
+
+1. Performance-only indexes (missing indexes log one warning and keep queries slower until created):
 
 ```sql
 SELECT c.relname, i.indisvalid, i.indisready, i.indislive FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid WHERE c.relname IN ('idx_current_kv_space_deleted_key_c','idx_kv_write_space_value');
 ```
 
-Expect **two rows, every flag `t`**. A missing row, or any `f`, is fixed with
-the statement in that index's own section below (build, or drop and redo for an
-invalid one), **before the next deploy**. Add a row to the `IN (...)` list
-whenever a section here introduces another operator-built index.
+Expect **two rows, every flag `t`**.
+
+2. Boot-required Part 2B indexes (required pre-deploy on non-empty Postgres for `m20261211_000000_invocation_issued_at_index` and `m20261211_010000_consolidate_epoch_order_and_ability_pks`, which stop startup if absent or invalid without locking live tables):
+
+```sql
+SELECT c.relname, i.indisunique, i.indisvalid, i.indisready, i.indislive FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid WHERE c.relname IN ('idx_invocation_issued_at','idx_epoch_order_pk_space_parent_child','idx_ability_pk_delegation_ability_resource') ORDER BY c.relname;
+```
+
+Expect **three rows, every validity/readiness/liveness flag `t`** (`indisunique = f` on `idx_invocation_issued_at`, `t` on the two primary-key swap indexes). A missing row, or any `f`, is fixed with the statement in that index's own section below (build, or drop and redo for an invalid one), **before deploying or before the next deploy**. Add a row to the `IN (...)` list whenever a section here introduces another operator-built index.
 
 ### `idx_current_kv_space_deleted_key_c` (TC-1274, `m20261020_000000_current_kv_key_c_index`)
 
@@ -439,6 +444,42 @@ start while `seaql_migrations` lists a migration it does not ship, so a binary
 rollback also needs
 `DELETE FROM seaql_migrations WHERE version = 'm20261026_000000_kv_write_space_value_index';`
 first. The migration's `down` keeps the index.
+
+### Part 2B concurrent indexes (`m20261211_000000`, `m20261211_010000`)
+
+Before deploying a binary carrying `m20261211_000000_invocation_issued_at_index`
+or `m20261211_010000_consolidate_epoch_order_and_ability_pks` against a
+non-empty PostgreSQL database, build these three indexes **online and outside
+any transaction** on the primary (see `docs/runbooks/postgres-audit-shrink.md`
+Section 1 for full operator guidance):
+
+```sql
+CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_invocation_issued_at
+    ON invocation (issued_at);
+
+CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS idx_epoch_order_pk_space_parent_child
+    ON epoch_order (space, parent, child);
+
+CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS idx_ability_pk_delegation_ability_resource
+    ON ability (delegation, ability, resource);
+```
+
+1. Verify every flag (`indisvalid`, `indisready`, `indislive`) is `t` using the
+   post-deploy / pre-deploy `IN (...)` query in
+   [Verify out-of-band indexes after every node deploy (TC-2062)](#verify-out-of-band-indexes-after-every-node-deploy-tc-2062).
+   If any build failed or was cancelled, `IF NOT EXISTS` leaves the invalid
+   index behind; drop only that index with
+   `DROP INDEX CONCURRENTLY IF EXISTS <failed_index_name>;` and re-run its
+   `CREATE` statement.
+2. Unlike the performance-only indexes above, if any of these three indexes is
+   absent, invalid, or mis-shaped on a non-empty table at startup, the node
+   refuses to take an unguarded table lock and exits cleanly instead of booting.
+3. During startup after all three indexes are valid, `m20261211_010000`
+   promotes `idx_epoch_order_pk_space_parent_child` and
+   `idx_ability_pk_delegation_ability_resource` to primary keys via metadata
+   swaps (`lock_timeout = '500ms'`, 3 attempts) and drops the subsumed
+   secondary indexes. Ensure no long-running transactions hold open locks on
+   `epoch_order` or `ability` across deploy start.
 
 ## Promoting to production (main-only)
 
