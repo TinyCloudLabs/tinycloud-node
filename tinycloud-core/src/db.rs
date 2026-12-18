@@ -617,6 +617,24 @@ pub enum TxError<S: StorageSetup, K: Secrets> {
     /// (TC-1317).
     #[error(transparent)]
     ReadAudit(#[from] crate::read_audit::ReadAuditError),
+    /// A delegation or revocation pulled from a replication peer does not
+    /// decode.
+    #[error("invalid replicated object: {0}")]
+    InvalidReplicatedObject(String),
+}
+
+/// What a replication puller does with a delegation or revocation from a
+/// peer's log that did not apply.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReplicatedAuthDisposition {
+    /// It can never apply here (bad signature or chain, malformed, refused
+    /// for good): skip it.
+    Skip,
+    /// It names a delegation, parent or space that has not arrived yet: keep
+    /// it and try again on a later pass.
+    Retry,
+    /// Storage failed: the page fails and is pulled again.
+    Unavailable,
 }
 
 impl<S: StorageSetup, K: Secrets> TxError<S, K> {
@@ -626,6 +644,30 @@ impl<S: StorageSetup, K: Secrets> TxError<S, K> {
             Self::InvalidInvocation(error) => error.revocation_code(),
             Self::InvalidDelegation(error) => error.revocation_code(),
             _ => None,
+        }
+    }
+
+    /// How a replication puller treats this refusal of a replicated
+    /// delegation or revocation.
+    pub fn replicated_auth_disposition(&self) -> ReplicatedAuthDisposition {
+        match self {
+            Self::Db(_)
+            | Self::EpochInsert(_)
+            | Self::StoreSetup(_)
+            | Self::Secrets(_)
+            | Self::LifecycleUnavailable
+            | Self::Encryption(_)
+            | Self::ReadAudit(_)
+            | Self::Registry(_) => ReplicatedAuthDisposition::Unavailable,
+            // The target or parent delegation, or the control grant that
+            // authorizes the revoker, can still arrive from another log.
+            Self::InvalidDelegation(delegation::DelegationError::MissingParents)
+            | Self::InvalidRevocation(
+                revocation::RevocationError::MissingParents
+                | revocation::RevocationError::UnauthorizedRevoker(_),
+            )
+            | Self::SpaceNotFound => ReplicatedAuthDisposition::Retry,
+            _ => ReplicatedAuthDisposition::Skip,
         }
     }
 }
@@ -4092,7 +4134,7 @@ where
     {
         let parsed = tinycloud_auth::authorization::TinyCloudDelegation::from_bytes(raw_bytes)?;
         let info = DelegationInfo::try_from(parsed)
-            .map_err(|e| TxError::Db(DbErr::Custom(format!("invalid delegation payload: {e}"))))?;
+            .map_err(|e| TxError::InvalidReplicatedObject(format!("delegation payload: {e}")))?;
         let delegation = Delegation::from_raw_bytes(info, raw_bytes.to_vec());
         let verified = PreVerified::replicated_delegation(&delegation).await?;
         self.transact_verified_with_host_log(
@@ -4114,7 +4156,7 @@ where
     {
         let parsed = tinycloud_auth::authorization::TinyCloudRevocation::from_bytes(raw_bytes)?;
         let info = crate::util::RevocationInfo::try_from(parsed)
-            .map_err(|e| TxError::Db(DbErr::Custom(format!("invalid revocation payload: {e}"))))?;
+            .map_err(|e| TxError::InvalidReplicatedObject(format!("revocation payload: {e}")))?;
         let revocation = Revocation::from_raw_bytes(info, raw_bytes.to_vec());
         let verified = PreVerified::replicated_revocation(&revocation).await?;
         self.transact_verified_with_host_log(
@@ -4168,6 +4210,10 @@ where
         };
         let tx = self.begin_graph_transaction().await?;
         crate::kv_sync::lock_space_sequences(&tx, std::slice::from_ref(&entry.space)).await?;
+        // A purged space stays purged: its fence refuses the entry before
+        // anything below could create the space, its store or its keys.
+        space_purge::lock_replicated::<B, K>(&tx, self.space_purge_fence.as_deref(), &entry.space)
+            .await?;
 
         let space_wrap = SpaceIdWrap(entry.space.clone());
         let space_created = space::Entity::find_by_id(space_wrap.clone())

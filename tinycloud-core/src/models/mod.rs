@@ -33,6 +33,7 @@ pub mod kv_write;
 pub mod meeting_legacy_write_guard;
 pub mod owner_share_policy;
 pub mod peer_cursor;
+pub mod peer_pending_auth;
 pub mod policy_challenge;
 pub mod policy_delegation;
 pub mod policy_edge;

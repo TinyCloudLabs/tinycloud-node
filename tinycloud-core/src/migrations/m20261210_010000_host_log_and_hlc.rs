@@ -1,4 +1,4 @@
-use crate::models::{host_head, host_log, peer_cursor};
+use crate::models::{host_head, host_log, peer_cursor, peer_pending_auth};
 use sea_orm::{ConnectionTrait, DbBackend, Schema, Statement};
 use sea_orm_migration::prelude::*;
 
@@ -188,6 +188,14 @@ impl MigrationTrait for Migration {
                     .to_owned(),
             )
             .await?;
+        manager
+            .create_table(
+                schema
+                    .create_table_from_entity(peer_pending_auth::Entity)
+                    .if_not_exists()
+                    .to_owned(),
+            )
+            .await?;
         // A `peer_cursor` created before it recorded the verified anchor.
         if !manager.has_column("peer_cursor", "last_entry_hash").await? {
             if manager.get_database_backend() == DbBackend::Postgres {
@@ -215,6 +223,11 @@ impl MigrationTrait for Migration {
     }
 
     async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        if manager.has_table("peer_pending_auth").await? {
+            manager
+                .drop_table(Table::drop().table(peer_pending_auth::Entity).to_owned())
+                .await?;
+        }
         if manager.has_table("peer_cursor").await? {
             manager
                 .drop_table(Table::drop().table(peer_cursor::Entity).to_owned())
@@ -412,17 +425,17 @@ mod tests {
                 assert!(manager.has_column(table, col.name()).await.unwrap());
             }
         }
-        for table in ["host_log", "host_head", "peer_cursor"] {
+        for table in ["host_log", "host_head", "peer_cursor", "peer_pending_auth"] {
             assert!(manager.has_table(table).await.unwrap());
         }
 
         // Apply again cleanly (down then up for this migration).
         Migration.down(&manager).await.unwrap();
-        for table in ["host_log", "host_head", "peer_cursor"] {
+        for table in ["host_log", "host_head", "peer_cursor", "peer_pending_auth"] {
             assert!(!manager.has_table(table).await.unwrap());
         }
         Migration.up(&manager).await.unwrap();
-        for table in ["host_log", "host_head", "peer_cursor"] {
+        for table in ["host_log", "host_head", "peer_cursor", "peer_pending_auth"] {
             assert!(manager.has_table(table).await.unwrap());
         }
         for table in STAMP_TABLES {

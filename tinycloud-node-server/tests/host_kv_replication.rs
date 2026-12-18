@@ -1106,3 +1106,443 @@ async fn host_kv_replication_end_to_end() -> Result<()> {
     let _ = StdPath::new(node_a.dir.path());
     Ok(())
 }
+
+async fn post_delegation(client: &reqwest::Client, node: &RunningNode, token: &str) -> Result<()> {
+    let resp = client
+        .post(format!("{}/delegate", node.base_url))
+        .header("Authorization", token)
+        .send()
+        .await?;
+    let status = resp.status();
+    let body = resp.text().await?;
+    anyhow::ensure!(status.is_success(), "delegate failed ({status}): {body}");
+    Ok(())
+}
+
+/// Host `space` on each node and post `session` a KV grant on `items` there.
+async fn host_space_with_session(
+    client: &reqwest::Client,
+    nodes: &[&RunningNode],
+    owner: &JWK,
+    session_did: &str,
+    space: &SpaceId,
+) -> Result<Cid> {
+    let space_res = format!("{space}/space");
+    let items = format!("{space}/kv/items");
+    for node in nodes {
+        let (host_tok, _) = sign_delegation(
+            owner,
+            &node.node_did,
+            &[(&space_res, "tinycloud.space/host")],
+            &[],
+        )?;
+        post_delegation(client, node, &host_tok).await?;
+    }
+    let (session_tok, session_cid) = sign_delegation(
+        owner,
+        session_did,
+        &[
+            (&items, "tinycloud.kv/put"),
+            (&items, "tinycloud.kv/get"),
+            (&items, "tinycloud.kv/sync"),
+        ],
+        &[],
+    )?;
+    for node in nodes {
+        post_delegation(client, node, &session_tok).await?;
+    }
+    Ok(session_cid)
+}
+
+async fn count_revocations_of(db_url: &str, cid: &Cid) -> Result<i64> {
+    let conn = Database::connect(ConnectOptions::new(db_url.to_string())).await?;
+    let id: Vec<u8> = tinycloud_core::hash::Hash::from(*cid).into();
+    let row = conn
+        .query_one(Statement::from_sql_and_values(
+            DbBackend::Sqlite,
+            "SELECT COUNT(*) AS cnt FROM revocation WHERE revoked = ?",
+            [id.into()],
+        ))
+        .await?
+        .context("count query failed")?;
+    Ok(row.try_get("", "cnt")?)
+}
+
+async fn count_pending_auth(db_url: &str, space: &SpaceId) -> Result<i64> {
+    let conn = Database::connect(ConnectOptions::new(db_url.to_string())).await?;
+    let row = conn
+        .query_one(Statement::from_sql_and_values(
+            DbBackend::Sqlite,
+            "SELECT COUNT(*) AS cnt FROM peer_pending_auth WHERE space = ?",
+            [space.to_string().into()],
+        ))
+        .await?
+        .context("count query failed")?;
+    Ok(row.try_get("", "cnt")?)
+}
+
+async fn local_head_seq(db_url: &str, space: &SpaceId, host_did: &str) -> Result<Option<i64>> {
+    let conn = Database::connect(ConnectOptions::new(db_url.to_string())).await?;
+    let row = conn
+        .query_one(Statement::from_sql_and_values(
+            DbBackend::Sqlite,
+            "SELECT host_seq FROM host_head WHERE space = ? AND host_did = ?",
+            [space.to_string().into(), host_did.to_string().into()],
+        ))
+        .await?;
+    row.map(|r| r.try_get::<i64>("", "host_seq"))
+        .transpose()
+        .map_err(Into::into)
+}
+
+fn peer(did: &str, port: u16) -> StaticPeerConfig {
+    StaticPeerConfig {
+        did: did.to_string(),
+        url: format!("http://127.0.0.1:{port}"),
+        spaces: vec!["*".to_string()],
+    }
+}
+
+async fn stop_node(node: RunningNode) {
+    node.shutdown.notify();
+    let _ = node.server.await;
+}
+
+/// B pulls delegation D from A and revokes it. C pulls B first, while A is
+/// out of reach: the revocation's target has not arrived, so C keeps the
+/// entry pending instead of dropping it, and revokes D once A delivers it.
+#[tokio::test]
+async fn revocation_pulled_before_its_target_applies_once_the_target_arrives() -> Result<()> {
+    let secret_a = [0xC1u8; 32];
+    let secret_b = [0xC2u8; 32];
+    let secret_c = [0xC3u8; 32];
+    let node_did_a = StaticSecret::new(secret_a.to_vec()).unwrap().node_did();
+    let node_did_b = StaticSecret::new(secret_b.to_vec()).unwrap().node_did();
+    let node_did_c = StaticSecret::new(secret_c.to_vec()).unwrap().node_did();
+    let (port_a, port_b, port_c) = (reserve_port(), reserve_port(), reserve_port());
+    let a_unreachable = Arc::new(AtomicBool::new(true));
+    let (proxy_a_port, proxy_a_handle) = spawn_proxy(port_a, a_unreachable.clone()).await?;
+
+    // Every node serves the others; C reaches A only through the proxy.
+    let node_a = start_real_node(
+        secret_a,
+        port_a,
+        vec![peer(&node_did_b, port_b), peer(&node_did_c, port_c)],
+    )
+    .await?;
+    let node_b = start_real_node(
+        secret_b,
+        port_b,
+        vec![peer(&node_did_a, port_a), peer(&node_did_c, port_c)],
+    )
+    .await?;
+    let node_c = start_real_node(
+        secret_c,
+        port_c,
+        vec![peer(&node_did_a, proxy_a_port), peer(&node_did_b, port_b)],
+    )
+    .await?;
+    let client = reqwest::Client::new();
+
+    let owner = JWK::generate_ed25519()?;
+    let (owner_did, _) = did_and_vm(&owner);
+    let space: SpaceId = format!(
+        "tinycloud:{}:revoke3",
+        owner_did.strip_prefix("did:").unwrap()
+    )
+    .parse()?;
+    let space_res = format!("{space}/space");
+    for node in [&node_a, &node_b, &node_c] {
+        let (host_tok, _) = sign_delegation(
+            &owner,
+            &node.node_did,
+            &[(&space_res, "tinycloud.space/host")],
+            &[],
+        )?;
+        post_delegation(&client, node, &host_tok).await?;
+    }
+
+    // D is posted on A only; B pulls it.
+    let delegate = JWK::generate_ed25519()?;
+    let (delegate_did, _) = did_and_vm(&delegate);
+    let kv_d = format!("{space}/kv/items/d");
+    let (d_tok, d_cid) = sign_delegation(
+        &owner,
+        &delegate_did,
+        &[(&kv_d, "tinycloud.kv/put"), (&kv_d, "tinycloud.kv/get")],
+        &[],
+    )?;
+    post_delegation(&client, &node_a, &d_tok).await?;
+    wait_until(Duration::from_secs(10), || async {
+        Ok(count_delegations(&node_b.db_url, &d_cid).await? == 1)
+    })
+    .await?;
+
+    // B revokes D; its log names the revocation but not D.
+    let rev_tok = sign_revocation(&owner, &node_did_b, &d_cid)?;
+    let resp = client
+        .post(format!("{}/revoke", node_b.base_url))
+        .header("Authorization", rev_tok)
+        .send()
+        .await?;
+    assert!(resp.status().is_success(), "revoke on B: {}", resp.status());
+
+    // C pulls B while A is unreachable: the revocation is kept pending.
+    wait_until(Duration::from_secs(10), || async {
+        Ok(count_pending_auth(&node_c.db_url, &space).await? == 1)
+    })
+    .await?;
+    assert_eq!(count_delegations(&node_c.db_url, &d_cid).await?, 0);
+    assert_eq!(count_revocations_of(&node_c.db_url, &d_cid).await?, 0);
+    let b_head = local_head_seq(&node_b.db_url, &space, &node_did_b)
+        .await?
+        .context("B has a head")?;
+    wait_until(Duration::from_secs(10), || async {
+        Ok(read_peer_cursor(&node_c.db_url, &space, &node_did_b).await? == Some(b_head))
+    })
+    .await?;
+
+    // A becomes reachable: C pulls D, then the pending revocation applies.
+    a_unreachable.store(false, Ordering::Relaxed);
+    wait_until(Duration::from_secs(15), || async {
+        Ok(count_delegations(&node_c.db_url, &d_cid).await? == 1
+            && count_revocations_of(&node_c.db_url, &d_cid).await? == 1
+            && count_pending_auth(&node_c.db_url, &space).await? == 0)
+    })
+    .await?;
+
+    // D no longer authorizes anything on C.
+    let (status, _) = kv_get_node(&client, &node_c, &delegate, &space, "items/d", &[d_cid]).await?;
+    assert!(
+        status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN,
+        "revoked delegation still authorizes on C: {status}"
+    );
+
+    proxy_a_handle.abort();
+    stop_node(node_a).await;
+    stop_node(node_b).await;
+    stop_node(node_c).await;
+    Ok(())
+}
+
+/// A value larger than a puller takes is skipped on its own: the entries
+/// after it still replicate.
+#[tokio::test]
+async fn oversized_value_is_skipped_without_stalling_the_space() -> Result<()> {
+    let secret_a = [0xD1u8; 32];
+    let secret_b = [0xD2u8; 32];
+    let node_did_a = StaticSecret::new(secret_a.to_vec()).unwrap().node_did();
+    let node_did_b = StaticSecret::new(secret_b.to_vec()).unwrap().node_did();
+    let (port_a, port_b) = (reserve_port(), reserve_port());
+    let node_a = start_real_node(secret_a, port_a, vec![peer(&node_did_b, port_b)]).await?;
+    let node_b = start_real_node(secret_b, port_b, vec![peer(&node_did_a, port_a)]).await?;
+    let client = reqwest::Client::new();
+
+    let owner = JWK::generate_ed25519()?;
+    let (owner_did, _) = did_and_vm(&owner);
+    let session = JWK::generate_ed25519()?;
+    let (session_did, _) = did_and_vm(&session);
+    let space: SpaceId = format!(
+        "tinycloud:{}:large",
+        owner_did.strip_prefix("did:").unwrap()
+    )
+    .parse()?;
+    let session_cid =
+        host_space_with_session(&client, &[&node_a, &node_b], &owner, &session_did, &space).await?;
+
+    let signer_a = HostSigner::from_seed(
+        StaticSecret::new(secret_a.to_vec())
+            .unwrap()
+            .derive_key(b"tinycloud/node/identity"),
+    );
+    let conn_a = Database::connect(ConnectOptions::new(node_a.db_url.clone())).await?;
+    let receipt = |key: &str, value: &[u8], size: Option<i64>| {
+        serde_json::to_string(&KvReceiptPayload {
+            op: "put".to_string(),
+            key: key.to_string(),
+            invocation_hash_hex: hex::encode(Vec::<u8>::from(hash(key.as_bytes()))),
+            invoker: owner_did.clone(),
+            issued_at_unix: now_ms() / 1000,
+            value_hash_hex: Some(hex::encode(blake3_bytes(value))),
+            size,
+            generation: Some(0),
+            metadata: Some(BTreeMap::new()),
+            origin_host: node_did_a.clone(),
+        })
+    };
+    let max = tinycloud::replicator::MAX_REPLICATED_BLOB_BYTES;
+
+    // A receipt that declares a size over the limit is skipped unfetched.
+    append_host_log_entry(
+        &conn_a,
+        &signer_a,
+        &space.to_string(),
+        HOST_LOG_KIND_RECEIPT,
+        HlcStamp {
+            l: now_ms(),
+            c: 0,
+            h: blake3_bytes(b"declared-large"),
+        },
+        receipt("items/declared", b"not stored", Some(max as i64 + 1))?,
+    )
+    .await?;
+
+    // A receipt without a size whose blob the origin refuses as too large.
+    let large = vec![7u8; max + 1];
+    let fs_a = FileSystemConfig::new(node_a.dir.path().join("blocks"));
+    let blocks_a = fs_a.open().await?;
+    let mut stage = TempFileSystemStage.stage(&space).await?;
+    stage.write_all(&large).await?;
+    stage.close().await?;
+    ImmutableWriteStore::<TempFileSystemStage>::persist(&blocks_a, &space, stage, 0).await?;
+    append_host_log_entry(
+        &conn_a,
+        &signer_a,
+        &space.to_string(),
+        HOST_LOG_KIND_RECEIPT,
+        HlcStamp {
+            l: now_ms(),
+            c: 0,
+            h: blake3_bytes(b"served-large"),
+        },
+        receipt("items/served", &large, None)?,
+    )
+    .await?;
+    drop(large);
+
+    // A normal write after both.
+    kv_put_node(
+        &client,
+        &node_a,
+        &session,
+        &space,
+        "items/small",
+        "small-value",
+        &[session_cid],
+    )
+    .await?;
+
+    let a_head = local_head_seq(&node_a.db_url, &space, &node_did_a)
+        .await?
+        .context("A has a head")?;
+    wait_until(Duration::from_secs(20), || async {
+        let (status, body) = kv_get_node(
+            &client,
+            &node_b,
+            &session,
+            &space,
+            "items/small",
+            &[session_cid],
+        )
+        .await?;
+        Ok(status == reqwest::StatusCode::OK
+            && body == "small-value"
+            && read_peer_cursor(&node_b.db_url, &space, &node_did_a).await? == Some(a_head))
+    })
+    .await?;
+    assert_eq!(
+        count_kv_writes(&node_b.db_url, &space, "items/declared").await?,
+        0
+    );
+    assert_eq!(
+        count_kv_writes(&node_b.db_url, &space, "items/served").await?,
+        0
+    );
+
+    stop_node(node_a).await;
+    stop_node(node_b).await;
+    Ok(())
+}
+
+/// A peer that purged a space and started its log again serves a log that
+/// does not extend the pulled one: the puller starts over from the new log's
+/// beginning instead of failing every pass.
+#[tokio::test]
+async fn restarted_peer_log_is_pulled_again_from_its_start() -> Result<()> {
+    let secret_a = [0xE1u8; 32];
+    let secret_b = [0xE2u8; 32];
+    let node_did_a = StaticSecret::new(secret_a.to_vec()).unwrap().node_did();
+    let node_did_b = StaticSecret::new(secret_b.to_vec()).unwrap().node_did();
+    let (port_a, port_b) = (reserve_port(), reserve_port());
+    let node_a = start_real_node(secret_a, port_a, vec![peer(&node_did_b, port_b)]).await?;
+    let node_b = start_real_node(secret_b, port_b, vec![peer(&node_did_a, port_a)]).await?;
+    let client = reqwest::Client::new();
+
+    let owner = JWK::generate_ed25519()?;
+    let (owner_did, _) = did_and_vm(&owner);
+    let session = JWK::generate_ed25519()?;
+    let (session_did, _) = did_and_vm(&session);
+    let space: SpaceId = format!(
+        "tinycloud:{}:restart",
+        owner_did.strip_prefix("did:").unwrap()
+    )
+    .parse()?;
+    let session_cid =
+        host_space_with_session(&client, &[&node_a, &node_b], &owner, &session_did, &space).await?;
+    for (key, value) in [("items/one", "1"), ("items/two", "2"), ("items/three", "3")] {
+        kv_put_node(
+            &client,
+            &node_a,
+            &session,
+            &space,
+            key,
+            value,
+            &[session_cid],
+        )
+        .await?;
+    }
+    let old_head = local_head_seq(&node_a.db_url, &space, &node_did_a)
+        .await?
+        .context("A has a head")?;
+    assert!(old_head >= 3);
+    wait_until(Duration::from_secs(10), || async {
+        Ok(read_peer_cursor(&node_b.db_url, &space, &node_did_a).await? == Some(old_head))
+    })
+    .await?;
+
+    // A's log for the space starts again, shorter than what B pulled.
+    let conn_a = Database::connect(ConnectOptions::new(node_a.db_url.clone())).await?;
+    for table in ["host_log", "host_head"] {
+        conn_a
+            .execute(Statement::from_sql_and_values(
+                DbBackend::Sqlite,
+                format!("DELETE FROM {table} WHERE space = ?"),
+                [space.to_string().into()],
+            ))
+            .await?;
+    }
+    kv_put_node(
+        &client,
+        &node_a,
+        &session,
+        &space,
+        "items/again",
+        "after-restart",
+        &[session_cid],
+    )
+    .await?;
+    assert_eq!(
+        local_head_seq(&node_a.db_url, &space, &node_did_a).await?,
+        Some(1)
+    );
+
+    wait_until(Duration::from_secs(10), || async {
+        let (status, body) = kv_get_node(
+            &client,
+            &node_b,
+            &session,
+            &space,
+            "items/again",
+            &[session_cid],
+        )
+        .await?;
+        Ok(status == reqwest::StatusCode::OK
+            && body == "after-restart"
+            && read_peer_cursor(&node_b.db_url, &space, &node_did_a).await? == Some(1))
+    })
+    .await?;
+
+    stop_node(node_a).await;
+    stop_node(node_b).await;
+    Ok(())
+}

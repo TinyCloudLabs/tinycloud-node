@@ -53,7 +53,7 @@ pub use auth_graph::PreflightGraph;
 pub use db::{
     kv_mixes_writes_and_reads, kv_mutation_keys, Commit, DelegationStatus, InvocationOutcome,
     KvBatchReadItem, KvBatchReadValue, KvInvokeOptions, KvPrecondition, KvValueDetails, Preflight,
-    SpaceDatabase, TransactResult, TxError, TxStoreError,
+    ReplicatedAuthDisposition, SpaceDatabase, TransactResult, TxError, TxStoreError,
 };
 pub use db_pool::RecoveringConnection;
 pub use encryption::{ColumnEncryption, RowBinding};

@@ -91,6 +91,24 @@ pub(super) async fn lock_live<B: StorageSetup, K: Secrets>(
     }
 }
 
+/// [`lock_live`] for a write pulled from a replication peer: a purged space
+/// is refused as deleted whoever wrote it, so replication never creates it
+/// again.
+pub(super) async fn lock_replicated<B: StorageSetup, K: Secrets>(
+    tx: &DatabaseTransaction,
+    fence: Option<&SpacePurgeFence>,
+    space: &SpaceId,
+) -> Result<(), TxError<B, K>> {
+    let Some(fence) = fence else {
+        return Ok(());
+    };
+    match fence.lock_live(tx, space).await {
+        Ok(()) => Ok(()),
+        Err(FenceError::Deleted) => Err(TxError::SpaceDeleted),
+        Err(error) => Err(database_error::<B, K>(error)),
+    }
+}
+
 pub(super) async fn lock_delegation<B: StorageSetup, K: Secrets>(
     tx: &DatabaseTransaction,
     fence: Option<&SpacePurgeFence>,

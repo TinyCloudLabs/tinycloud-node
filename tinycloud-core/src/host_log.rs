@@ -492,7 +492,7 @@ pub fn verify_log_chain(
                 actual: entry.space.clone(),
             });
         }
-        if entry.host_did != expected_host_did {
+        if !tinycloud_auth::identity::did_principal_matches(&entry.host_did, expected_host_did) {
             return Err(HostLogVerifyError::HostDidMismatch {
                 expected: expected_host_did.to_string(),
                 actual: entry.host_did.clone(),
@@ -549,7 +549,7 @@ pub fn verify_log_chain(
             actual: head.space.clone(),
         });
     }
-    if head.host_did != expected_host_did {
+    if !tinycloud_auth::identity::did_principal_matches(&head.host_did, expected_host_did) {
         return Err(HostLogVerifyError::HostDidMismatch {
             expected: expected_host_did.to_string(),
             actual: head.host_did.clone(),
