@@ -1577,7 +1577,8 @@ async fn pending_auth_entry_whose_target_never_arrives_is_dropped() -> Result<()
         secret_c,
         port_c,
         vec![peer(&node_did_a, proxy_a_port), peer(&node_did_b, port_b)],
-        |config| config.replication.pending_auth_max_attempts = 2,
+        // Retries at once, then 2 s and 4 s later: pending for about 6 s.
+        |config| config.replication.pending_auth_max_attempts = 3,
     )
     .await?;
     let client = reqwest::Client::new();
@@ -1646,7 +1647,8 @@ async fn pending_auth_entry_whose_target_never_arrives_is_dropped() -> Result<()
     wait_until(Duration::from_secs(10), || async {
         Ok(count_revocations_of(&node_c.db_url, &p_cid).await? == 1)
     })
-    .await?;
+    .await
+    .context("C pulls the revocation of P from B")?;
 
     // C pulls A: Q is refused (its parent is revoked), and the revocation
     // of Q waits for a target that cannot arrive, until its retries run out.
@@ -1657,12 +1659,14 @@ async fn pending_auth_entry_whose_target_never_arrives_is_dropped() -> Result<()
     wait_until(Duration::from_secs(10), || async {
         Ok(count_pending_auth(&node_c.db_url, &space).await? == 1)
     })
-    .await?;
+    .await
+    .context("C keeps the revocation of Q pending")?;
     wait_until(Duration::from_secs(20), || async {
         Ok(count_pending_auth(&node_c.db_url, &space).await? == 0
             && read_peer_cursor(&node_c.db_url, &space, &node_did_a).await? == Some(a_head))
     })
-    .await?;
+    .await
+    .context("C drops the pending revocation and reaches A's head")?;
     assert_eq!(count_delegations(&node_c.db_url, &q_cid).await?, 0);
     assert_eq!(count_revocations_of(&node_c.db_url, &q_cid).await?, 0);
 
