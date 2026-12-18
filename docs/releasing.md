@@ -261,7 +261,7 @@ So, for any release whose migrations create tables:
    previous binary restart-loops on the unknown `seaql_migrations` rows, so the
    posture for a release carrying them is fix-forward only.
 
-### Verify out-of-band indexes after every node deploy (TC-2062)
+### Verify out-of-band indexes before and after deploy (TC-2062)
 
 On every node deploy, verify both sets of operator-built indexes on the PlanetScale primary:
 
@@ -271,15 +271,25 @@ On every node deploy, verify both sets of operator-built indexes on the PlanetSc
 SELECT c.relname, i.indisvalid, i.indisready, i.indislive FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid WHERE c.relname IN ('idx_current_kv_space_deleted_key_c','idx_kv_write_space_value');
 ```
 
-Expect **two rows, every flag `t`**.
+Expect **two rows, every flag `t`**. A missing row, or any `f`, is fixed with the statement in that index's own section below before the next deploy.
 
-2. Boot-required Part 2B indexes (required pre-deploy on non-empty Postgres for `m20261211_000000_invocation_issued_at_index` and `m20261211_010000_consolidate_epoch_order_and_ability_pks`, which stop startup if absent or invalid without locking live tables):
+2. Boot-required Part 2B indexes (`m20261211_000000_invocation_issued_at_index`, `m20261211_010000_consolidate_epoch_order_and_ability_pks`):
+
+- **Pre-deploy (before `m20261211_010000` has applied):** check the three pre-built indexes directly:
 
 ```sql
 SELECT c.relname, i.indisunique, i.indisvalid, i.indisready, i.indislive FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid WHERE c.relname IN ('idx_invocation_issued_at','idx_epoch_order_pk_space_parent_child','idx_ability_pk_delegation_ability_resource') ORDER BY c.relname;
 ```
 
-Expect **three rows, every validity/readiness/liveness flag `t`** (`indisunique = f` on `idx_invocation_issued_at`, `t` on the two primary-key swap indexes). A missing row, or any `f`, is fixed with the statement in that index's own section below (build, or drop and redo for an invalid one), **before deploying or before the next deploy**. Add a row to the `IN (...)` list whenever a section here introduces another operator-built index.
+Expect **three rows, every validity/readiness/liveness flag `t`** (`indisunique = f` on `idx_invocation_issued_at`, `t` on the two unique indexes). Fix any missing or `f` index using the Part 2B section below **before deploying**.
+
+- **Post-deploy (after `m20261211_010000` has applied):** `ALTER TABLE ... ADD CONSTRAINT ... PRIMARY KEY USING INDEX` renames the backing indexes in `pg_class` to `pk-epoch_order` (columns `space, parent, child`) and `pk-ability` (columns `delegation, ability, resource`), while `idx_invocation_issued_at` keeps its name. Check all three post-swap rows instead of the pre-swap unique index names (do **not** recreate `idx_epoch_order_pk_*` or `idx_ability_pk_*` once `pk-epoch_order` and `pk-ability` are active on those key columns):
+
+```sql
+SELECT c.relname, pg_get_indexdef(i.indexrelid), i.indisunique, i.indisvalid, i.indisready, i.indislive FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid WHERE c.relname IN ('idx_invocation_issued_at','pk-epoch_order','pk-ability') ORDER BY c.relname;
+```
+
+Expect **three rows** (`idx_invocation_issued_at` with `indisunique = f`, `pk-epoch_order` on `(space, parent, child)` with `indisunique = t`, and `pk-ability` on `(delegation, ability, resource)` with `indisunique = t`, and all validity/readiness/liveness flags `t`). Add a row to the `IN (...)` list whenever a section here introduces another operator-built index.
 
 ### `idx_current_kv_space_deleted_key_c` (TC-1274, `m20261020_000000_current_kv_key_c_index`)
 
@@ -464,13 +474,17 @@ CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS idx_ability_pk_delegation_ability
     ON ability (delegation, ability, resource);
 ```
 
-1. Verify every flag (`indisvalid`, `indisready`, `indislive`) is `t` using the
-   post-deploy / pre-deploy `IN (...)` query in
-   [Verify out-of-band indexes after every node deploy (TC-2062)](#verify-out-of-band-indexes-after-every-node-deploy-tc-2062).
-   If any build failed or was cancelled, `IF NOT EXISTS` leaves the invalid
-   index behind; drop only that index with
+1. Before `m20261211_010000` runs, verify every flag (`indisvalid`, `indisready`,
+   `indislive`) is `t` using the Part 2B pre-deploy query (and after boot, use
+   the post-deploy query checking `idx_invocation_issued_at`, `pk-epoch_order`,
+   and `pk-ability`) in
+   [Verify out-of-band indexes before and after deploy (TC-2062)](#verify-out-of-band-indexes-before-and-after-deploy-tc-2062).
+   If any pre-deploy build failed or was cancelled, `IF NOT EXISTS` leaves the
+   invalid index behind; drop only that index with
    `DROP INDEX CONCURRENTLY IF EXISTS <failed_index_name>;` and re-run its
-   `CREATE` statement.
+   `CREATE` statement. Once `pk-epoch_order` and `pk-ability` exist on those
+   target key columns, never rebuild `idx_epoch_order_pk_*` or
+   `idx_ability_pk_*`.
 2. Unlike the performance-only indexes above, if any of these three indexes is
    absent, invalid, or mis-shaped on a non-empty table at startup, the node
    refuses to take an unguarded table lock and exits cleanly instead of booting.
