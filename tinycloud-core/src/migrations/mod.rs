@@ -69,6 +69,8 @@ pub mod m20261204_000000_encryption_network_kem;
 pub mod m20261205_000000_replay_vacuum_truncate;
 pub mod m20261206_000000_kv_erasure_counts;
 pub mod m20261210_000000_sql_store_freeze;
+pub mod m20261211_000000_invocation_issued_at_index;
+pub mod m20261211_010000_consolidate_epoch_order_and_ability_pks;
 
 pub struct Migrator;
 
@@ -143,6 +145,8 @@ impl MigratorTrait for Migrator {
             Box::new(m20261118_000000_at_rest_keys::Migration),
             Box::new(m20261118_010000_artifact_payload_encoding::Migration),
             Box::new(m20261210_000000_sql_store_freeze::Migration),
+            Box::new(m20261211_000000_invocation_issued_at_index::Migration),
+            Box::new(m20261211_010000_consolidate_epoch_order_and_ability_pks::Migration),
             Box::new(m20261113_020000_artifact_chunk_wal::Migration),
             Box::new(m20261113_030000_artifact_part_lifecycle::Migration),
         ]
