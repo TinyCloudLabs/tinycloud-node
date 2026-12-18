@@ -1790,17 +1790,23 @@ impl EpochHeadBackfillConfig {
 /// `TINYCLOUD_SQL_STORE__ENABLED`, `TINYCLOUD_SQL_STORE__UPLOAD_INTERVAL_SECS`,
 /// `TINYCLOUD_SQL_STORE__UPLOAD_BYTES`, `TINYCLOUD_SQL_STORE__SPACES`,
 /// `TINYCLOUD_SQL_STORE__RETENTION__HISTORY_DAYS__<TIER>`, ...
-///
-/// The slice-0 contract only defines and validates these settings; no uploader
-/// reads them yet.
+/// `[sql_store]` configuration for the SQL store-master and shadow uploader.
 #[derive(Serialize, Deserialize, Debug, Clone, Hash, PartialEq, Eq)]
 pub struct SqlStoreConfig {
     #[serde(default)]
     pub enabled: bool,
+    /// Stop starting new cutovers (`shadow -> cutting_over`); active operations
+    /// finish and copy-back stays available.
+    #[serde(default)]
+    pub cutovers_paused: bool,
     /// Upload this long after a database's first un-uploaded commit. Default
     /// 60 s for every tier.
     #[serde(default = "default_sql_store_upload_interval_secs")]
     pub upload_interval_secs: u64,
+    /// Refuse store-master writes once an object-store outage lasts this
+    /// many seconds.
+    #[serde(default = "default_sql_store_outage_deadline_secs")]
+    pub store_outage_deadline_secs: u64,
     /// Or once this many bytes are pending (checked between transactions).
     #[serde(default = "default_sql_store_upload_bytes")]
     pub upload_bytes: ByteUnit,
@@ -1852,6 +1858,10 @@ fn default_sql_store_upload_interval_secs() -> u64 {
     60
 }
 
+fn default_sql_store_outage_deadline_secs() -> u64 {
+    120
+}
+
 fn default_sql_store_upload_bytes() -> ByteUnit {
     ByteUnit::Mebibyte(8)
 }
@@ -1892,7 +1902,9 @@ impl Default for SqlStoreConfig {
     fn default() -> Self {
         Self {
             enabled: false,
+            cutovers_paused: false,
             upload_interval_secs: default_sql_store_upload_interval_secs(),
+            store_outage_deadline_secs: default_sql_store_outage_deadline_secs(),
             upload_bytes: default_sql_store_upload_bytes(),
             backlog_cap: default_sql_store_backlog_cap(),
             snapshot_every_secs: default_sql_store_snapshot_every_secs(),
@@ -1918,6 +1930,9 @@ impl SqlStoreConfig {
         }
         if self.upload_interval_secs < 1 {
             return Err("sql_store.upload_interval_secs must be at least 1");
+        }
+        if self.store_outage_deadline_secs < 1 {
+            return Err("sql_store.store_outage_deadline_secs must be at least 1");
         }
         if self.upload_bytes < ByteUnit::Mebibyte(1) {
             return Err("sql_store.upload_bytes must be at least 1 MiB");
@@ -1950,8 +1965,8 @@ impl SqlStoreConfig {
     }
 
     /// Checks that need the database backend and the space list. Runs only
-    /// when `enabled`. An enabled store is refused after these checks, because
-    /// this build has no uploader.
+    /// when `enabled`. Empty `spaces` stays valid and uploads nothing
+    /// (fail-closed allowlist).
     pub fn validate_for_database(&self, database: &str) -> Result<(), &'static str> {
         if !self.enabled {
             return Ok(());
@@ -1966,7 +1981,7 @@ impl SqlStoreConfig {
         {
             return Err("sql_store.spaces must contain only canonical space IDs");
         }
-        Err("sql_store is not available in this build")
+        Ok(())
     }
 
     pub fn upload_policy(&self) -> tinycloud_core::sql::store::UploadPolicy {
@@ -1984,6 +1999,15 @@ impl SqlStoreConfig {
         tinycloud_core::sql::store::RetentionPolicy::new(
             self.retention.default_history_days,
             self.retention.history_days.clone(),
+        )
+    }
+
+    /// Per-database un-uploaded backlog age and byte limits (`2 * upload_interval_secs`,
+    /// `2 * upload_bytes` = `16 MiB` default, separate from node-wide `backlog_cap`).
+    pub fn store_backlog_bounds(&self) -> (Duration, u64) {
+        (
+            Duration::from_secs(self.upload_interval_secs.saturating_mul(2).max(1)),
+            self.upload_bytes.as_u64().saturating_mul(2),
         )
     }
 
@@ -3883,7 +3907,7 @@ encryption_key = "{key}"
         ] {
             assert_eq!(
                 enabled.validate_for_database(database),
-                Err("sql_store is not available in this build"),
+                Ok(()),
                 "{database}"
             );
         }
@@ -3921,6 +3945,34 @@ encryption_key = "{key}"
             ..SqlStoreConfig::default()
         };
         assert!(disabled.validate_for_database(postgres).is_ok());
+
+        let zero_outage = SqlStoreConfig {
+            enabled: true,
+            store_outage_deadline_secs: 0,
+            ..SqlStoreConfig::default()
+        };
+        assert_eq!(
+            zero_outage.validate(),
+            Err("sql_store.store_outage_deadline_secs must be at least 1")
+        );
+        let paused_cutovers = SqlStoreConfig {
+            enabled: true,
+            cutovers_paused: true,
+            store_outage_deadline_secs: 45,
+            ..SqlStoreConfig::default()
+        };
+        assert!(paused_cutovers.validate().is_ok());
+        assert!(paused_cutovers.validate_for_database(postgres).is_ok());
+
+        let defaults = SqlStoreConfig::default();
+        assert_eq!(
+            defaults.store_backlog_bounds(),
+            (
+                Duration::from_secs(120),
+                tinycloud_core::sql::store::local::DEFAULT_MAX_BACKLOG_BYTES,
+            )
+        );
+        assert_eq!(defaults.store_backlog_bounds().1, 16 * 1024 * 1024);
     }
 
     /// TC-1274: a running backfill needs a positive rate and progress

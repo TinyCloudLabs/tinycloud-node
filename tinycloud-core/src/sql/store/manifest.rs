@@ -391,6 +391,29 @@ impl DbSqlManifest {
             && row.epoch == epoch)
     }
 
+    async fn verify_shadow_mode_txn<C: ConnectionTrait>(
+        txn: &C,
+        db: &DbRef<'_>,
+    ) -> Result<bool, SqlStoreError> {
+        use crate::models::sql_store_mode;
+        use sea_orm::DbBackend;
+        let mut query =
+            sql_store_mode::Entity::find_by_id((db.space.to_owned(), db.db_id.to_owned()));
+        if matches!(
+            txn.get_database_backend(),
+            DbBackend::Postgres | DbBackend::MySql
+        ) {
+            query = query.lock_shared();
+        }
+        let Some(row) = query.one(txn).await? else {
+            return Ok(true);
+        };
+        Ok(matches!(
+            row.mode.as_str(),
+            "pg_master" | "shadow" | "cutting_over"
+        ))
+    }
+
     async fn publish_chain_with_epoch(
         &self,
         db: &DbRef<'_>,
@@ -717,6 +740,8 @@ impl DbSqlManifest {
             if !Self::verify_store_master_mode_txn(txn, db, target_epoch, owner_node).await? {
                 return Ok(ChainStep::Lost);
             }
+        } else if target_epoch > SHADOW_EPOCH && !Self::verify_shadow_mode_txn(txn, db).await? {
+            return Ok(ChainStep::Lost);
         }
         for record in &chain.objects {
             Self::record_in(txn, db, record).await?;
@@ -792,6 +817,70 @@ impl DbSqlManifest {
             .map(ChainStep::Won)
             .ok_or(SqlStoreError::Invalid("empty publish chain"))
     }
+
+    /// Lock and read `sql_store_manifest` for `db` inside an open control-DB
+    /// transaction (`SELECT ... FOR UPDATE` on Postgres/MySQL), so `SEED` is
+    /// computed atomically against the lineage row (`design §5.3`, `§6`).
+    pub async fn lock_frontier_in_txn(
+        txn: &DatabaseTransaction,
+        db: &DbRef<'_>,
+    ) -> Result<Option<Frontier>, SqlStoreError> {
+        check_db(db)?;
+        let mut query = manifest::Entity::find_by_id((db.space.to_owned(), db.db_id.to_owned()));
+        if matches!(
+            txn.get_database_backend(),
+            DbBackend::Postgres | DbBackend::MySql
+        ) {
+            query = query.lock_exclusive();
+        }
+        query.one(txn).await?.map(Frontier::from_model).transpose()
+    }
+
+    /// Re-anchor `sql_store_manifest` onto a newly verified store-master
+    /// local snapshot inside an active cutover transaction (`design §6` step 5).
+    /// Requires the caller to hold the purge fence / mode flip at `target_epoch`
+    /// owned by `store_master_owner` and never regresses `last_seq`.
+    pub async fn reanchor_for_cutover_in_txn(
+        &self,
+        txn: &DatabaseTransaction,
+        db: &DbRef<'_>,
+        expected: Option<&Frontier>,
+        chain: PublishChain,
+        target_epoch: i64,
+        store_master_owner: &str,
+    ) -> Result<PublishOutcome, SqlStoreError> {
+        check_db(db)?;
+        if store_master_owner.trim().is_empty() {
+            return Err(SqlStoreError::Invalid(
+                "store-master owner_node is required",
+            ));
+        }
+        if chain.objects.len() != 1 || chain.objects[0].key.kind() != ObjectKind::Snapshot {
+            return Err(SqlStoreError::Invalid(
+                "cutover lineage re-anchor requires a single snapshot object",
+            ));
+        }
+        let target_seq = chain.objects[0].key.to_seq();
+        if expected.is_some_and(|f| target_seq < f.last_seq) {
+            return Err(SqlStoreError::Invalid(
+                "cutover lineage re-anchor would regress last_seq",
+            ));
+        }
+        match self
+            .chain_in(
+                txn,
+                db,
+                expected,
+                &chain,
+                target_epoch,
+                Some(store_master_owner),
+            )
+            .await?
+        {
+            ChainStep::Won(frontier) => Ok(PublishOutcome::Published(frontier)),
+            ChainStep::Lost => Ok(PublishOutcome::Lost(Self::read(txn, db).await?)),
+        }
+    }
 }
 
 /// What the transactional part of a chain publish decided.
@@ -848,9 +937,10 @@ impl SqlManifest for DbSqlManifest {
         check_db(db)?;
         check_publish(&publish, expected)?;
         let txn = self.db.begin().await?;
+        let target_epoch = expected.map_or(SHADOW_EPOCH, |t| t.epoch.max(SHADOW_EPOCH));
         let step = match async {
             self.check_purge_fence_txn(&txn, db).await?;
-            Self::publish_in(&txn, db, expected, &publish, SHADOW_EPOCH).await
+            Self::publish_in(&txn, db, expected, &publish, target_epoch).await
         }
         .await
         {
@@ -893,7 +983,8 @@ impl SqlManifest for DbSqlManifest {
         expected: Option<&Frontier>,
         chain: PublishChain,
     ) -> Result<PublishOutcome, SqlStoreError> {
-        self.publish_chain_with_epoch(db, expected, chain, SHADOW_EPOCH, None)
+        let target_epoch = expected.map_or(SHADOW_EPOCH, |f| f.epoch.max(SHADOW_EPOCH));
+        self.publish_chain_with_epoch(db, expected, chain, target_epoch, None)
             .await
     }
 
@@ -2096,7 +2187,8 @@ CREATE TRIGGER tc1836_fail_manifest_readback BEFORE UPDATE ON sql_store_manifest
         m: DbSqlManifest,
     ) {
         use crate::sql::store::mode::{
-            mark_owner_lost, reclaim_owner_lost, transition_row, Expected, ReclaimSource, StoreMode,
+            begin_copy_back, complete_copy_back, mark_owner_lost, read_mode, reclaim_owner_lost,
+            transition_row, Expected, ReclaimSource, StoreMode,
         };
         use std::time::Duration;
 
@@ -2256,6 +2348,45 @@ CREATE TRIGGER tc1836_fail_manifest_readback BEFORE UPDATE ON sql_store_manifest
             panic!("reclaimed owner publish lost");
         };
         assert_eq!((f3.epoch, f3.last_seq), (3, 10));
+
+        // Shadow publish_chain must still be refused while StoreMaster or CopyingBack.
+        let l1 = Lineage::random();
+        let s_after_cb = snap(&l1, 12, "after-cb");
+        let stale_shadow = lost(
+            m.publish_chain(&DB, Some(&f3), chain(&[&s_after_cb]))
+                .await
+                .unwrap(),
+        );
+        assert_eq!(stale_shadow.as_ref(), Some(&f3));
+
+        // Simulate complete_copy_back returning to Shadow at unchanged epoch (3),
+        // then publishing a Shadow snapshot atop f3 without forcing Epoch <= 0.
+        begin_copy_back(&m.db, &DB, grant_b.epoch, "node-b")
+            .await
+            .unwrap();
+        let cb_shadow = lost(
+            m.publish_chain(&DB, Some(&f3), chain(&[&s_after_cb]))
+                .await
+                .unwrap(),
+        );
+        assert_eq!(cb_shadow.as_ref(), Some(&f3));
+        complete_copy_back(&m.db, &DB, grant_b.epoch, "node-b", StoreMode::Shadow)
+            .await
+            .unwrap();
+        let mode_after_cb = read_mode(&m.db, &DB).await.unwrap().unwrap();
+        assert_eq!(mode_after_cb.mode, StoreMode::Shadow);
+        assert_eq!(mode_after_cb.epoch, 3);
+        let PublishOutcome::Published(f_shadow_after_cb) = m
+            .publish_chain(&DB, Some(&f3), chain(&[&s_after_cb]))
+            .await
+            .unwrap()
+        else {
+            panic!("shadow publish at epoch >= 1 after copy-back should succeed");
+        };
+        assert_eq!(
+            (f_shadow_after_cb.epoch, f_shadow_after_cb.last_seq),
+            (3, 12)
+        );
     }
 
     on_both!(

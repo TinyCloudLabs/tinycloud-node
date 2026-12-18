@@ -624,6 +624,292 @@ pub async fn transition_row<C: ConnectionTrait>(
     }
 }
 
+/// Begin fenced cutover (`shadow -> cutting_over`) while recording the
+/// initiating node as the provisional fence holder (`design §6`).
+pub async fn begin_cutting_over<C: ConnectionTrait>(
+    conn: &C,
+    db: &DbRef<'_>,
+    expected_epoch: i64,
+    initiator: &str,
+    lease_ttl: Duration,
+) -> Result<(), ModeError> {
+    check(db)?;
+    validate_holder(initiator)?;
+    let ttl_time = duration_to_time(lease_ttl)?;
+    let now_utc = OffsetDateTime::now_utc();
+    let now_str = canonical_timestamp_from(now_utc);
+    let expires_at = canonical_timestamp_from(now_utc + ttl_time);
+    use row::Column as C;
+    let changed = row::Entity::update_many()
+        .col_expr(C::Mode, Expr::value(StoreMode::CuttingOver.as_str()))
+        .col_expr(C::LeaseHolder, Expr::value(Some(initiator.to_owned())))
+        .col_expr(C::LeaseExpiresAt, Expr::value(Some(expires_at)))
+        .col_expr(C::CutoverRevision, Expr::value(Option::<i64>::None))
+        .col_expr(C::ModeChangedAt, Expr::value(now_str))
+        .filter(C::Space.eq(db.space))
+        .filter(C::DbId.eq(db.db_id))
+        .filter(C::Mode.eq(StoreMode::Shadow.as_str()))
+        .filter(C::Epoch.eq(expected_epoch))
+        .exec(conn)
+        .await?
+        .rows_affected;
+    if changed == 1 {
+        Ok(())
+    } else {
+        Err(ModeError::Stale)
+    }
+}
+
+/// Record the frozen Postgres artifact revision `R` on an in-flight
+/// `cutting_over` mode row (`design §6` step 3).
+pub async fn record_cutover_revision<C: ConnectionTrait>(
+    conn: &C,
+    db: &DbRef<'_>,
+    expected_epoch: i64,
+    revision: i64,
+) -> Result<(), ModeError> {
+    check(db)?;
+    use row::Column as C;
+    let changed = row::Entity::update_many()
+        .col_expr(C::CutoverRevision, Expr::value(Some(revision)))
+        .filter(C::Space.eq(db.space))
+        .filter(C::DbId.eq(db.db_id))
+        .filter(C::Mode.eq(StoreMode::CuttingOver.as_str()))
+        .filter(C::Epoch.eq(expected_epoch))
+        .exec(conn)
+        .await?
+        .rows_affected;
+    if changed == 1 {
+        Ok(())
+    } else {
+        Err(ModeError::Stale)
+    }
+}
+
+/// Abort a fenced cutover cleanly back to `shadow`, clearing any tentative
+/// `cutover_revision` or provisional holder (`design §6`).
+pub async fn abort_cutting_over<C: ConnectionTrait>(
+    conn: &C,
+    db: &DbRef<'_>,
+    expected_epoch: i64,
+) -> Result<(), ModeError> {
+    check(db)?;
+    use row::Column as C;
+    let changed = row::Entity::update_many()
+        .col_expr(C::Mode, Expr::value(StoreMode::Shadow.as_str()))
+        .col_expr(C::CutoverRevision, Expr::value(Option::<i64>::None))
+        .col_expr(C::LeaseHolder, Expr::value(Option::<String>::None))
+        .col_expr(C::LeaseExpiresAt, Expr::value(Option::<String>::None))
+        .col_expr(C::ModeChangedAt, Expr::value(now_timestamp()))
+        .filter(C::Space.eq(db.space))
+        .filter(C::DbId.eq(db.db_id))
+        .filter(C::Mode.eq(StoreMode::CuttingOver.as_str()))
+        .filter(C::Epoch.eq(expected_epoch))
+        .exec(conn)
+        .await?
+        .rows_affected;
+    if changed == 1 {
+        Ok(())
+    } else {
+        Err(ModeError::Stale)
+    }
+}
+
+/// Atomically complete step 5 of fenced cutover (`cutting_over -> store_master`,
+/// `epoch + 1`, `owner_node`, `cutover_revision`, and lease grant, `design §6`).
+pub async fn commit_store_master_cutover<C: ConnectionTrait>(
+    conn: &C,
+    db: &DbRef<'_>,
+    expected_epoch: i64,
+    owner: &str,
+    cutover_revision: i64,
+    ttl: Duration,
+    safety_margin: Duration,
+) -> Result<LeaseGrant, ModeError> {
+    check(db)?;
+    validate_holder(owner)?;
+    let ttl_time = duration_to_time(ttl)?;
+    let next_epoch = expected_epoch
+        .checked_add(1)
+        .ok_or(ModeError::Invalid("epoch exhausted"))?;
+    let started = Instant::now();
+    let now_utc = OffsetDateTime::now_utc();
+    let now_str = canonical_timestamp_from(now_utc);
+    let expires_at = canonical_timestamp_from(now_utc + ttl_time);
+    let safe_until = started + ttl.saturating_sub(safety_margin);
+    use row::Column as C;
+    let changed = row::Entity::update_many()
+        .col_expr(C::Mode, Expr::value(StoreMode::StoreMaster.as_str()))
+        .col_expr(C::Epoch, Expr::value(next_epoch))
+        .col_expr(C::OwnerNode, Expr::value(Some(owner.to_owned())))
+        .col_expr(C::LeaseHolder, Expr::value(Some(owner.to_owned())))
+        .col_expr(C::LeaseExpiresAt, Expr::value(Some(expires_at.clone())))
+        .col_expr(C::CutoverRevision, Expr::value(Some(cutover_revision)))
+        .col_expr(C::OwnerLostEvidence, Expr::value(Option::<String>::None))
+        .col_expr(C::ModeChangedAt, Expr::value(now_str))
+        .filter(C::Space.eq(db.space))
+        .filter(C::DbId.eq(db.db_id))
+        .filter(C::Mode.eq(StoreMode::CuttingOver.as_str()))
+        .filter(C::Epoch.eq(expected_epoch))
+        .exec(conn)
+        .await?
+        .rows_affected;
+    if changed == 1 {
+        Ok(LeaseGrant {
+            epoch: next_epoch,
+            holder: owner.to_owned(),
+            expires_at,
+            safe_until,
+        })
+    } else {
+        Err(ModeError::Stale)
+    }
+}
+
+/// Begin fenced copy-back (`store_master -> copying_back`, `design §8`).
+pub async fn begin_copy_back<C: ConnectionTrait>(
+    conn: &C,
+    db: &DbRef<'_>,
+    expected_epoch: i64,
+    owner: &str,
+) -> Result<(), ModeError> {
+    check(db)?;
+    validate_holder(owner)?;
+    use row::Column as C;
+    let changed = row::Entity::update_many()
+        .col_expr(C::Mode, Expr::value(StoreMode::CopyingBack.as_str()))
+        .col_expr(C::ModeChangedAt, Expr::value(now_timestamp()))
+        .filter(C::Space.eq(db.space))
+        .filter(C::DbId.eq(db.db_id))
+        .filter(C::Mode.eq(StoreMode::StoreMaster.as_str()))
+        .filter(C::Epoch.eq(expected_epoch))
+        .filter(C::OwnerNode.eq(owner))
+        .exec(conn)
+        .await?
+        .rows_affected;
+    if changed == 1 {
+        Ok(())
+    } else {
+        Err(ModeError::Stale)
+    }
+}
+
+/// Complete copy-back (`copying_back -> pg_master` or `shadow`) inside the
+/// atomic copy-back commit transaction (`design §8`).
+pub async fn complete_copy_back<C: ConnectionTrait>(
+    conn: &C,
+    db: &DbRef<'_>,
+    expected_epoch: i64,
+    owner: &str,
+    target: StoreMode,
+) -> Result<(), ModeError> {
+    check(db)?;
+    validate_holder(owner)?;
+    if !matches!(target, StoreMode::PgMaster | StoreMode::Shadow) {
+        return Err(ModeError::Illegal {
+            from: StoreMode::CopyingBack,
+            to: target,
+        });
+    }
+    let now_str = now_timestamp();
+    use row::Column as C;
+    let changed = row::Entity::update_many()
+        .col_expr(C::Mode, Expr::value(StoreMode::PgMaster.as_str()))
+        .col_expr(C::OwnerNode, Expr::value(Option::<String>::None))
+        .col_expr(C::LeaseHolder, Expr::value(Option::<String>::None))
+        .col_expr(C::LeaseExpiresAt, Expr::value(Option::<String>::None))
+        .col_expr(C::CutoverRevision, Expr::value(Option::<i64>::None))
+        .col_expr(C::OwnerLostEvidence, Expr::value(Option::<String>::None))
+        .col_expr(C::ModeChangedAt, Expr::value(now_str))
+        .filter(C::Space.eq(db.space))
+        .filter(C::DbId.eq(db.db_id))
+        .filter(C::Mode.eq(StoreMode::CopyingBack.as_str()))
+        .filter(C::Epoch.eq(expected_epoch))
+        .filter(C::OwnerNode.eq(owner))
+        .exec(conn)
+        .await?
+        .rows_affected;
+    if changed != 1 {
+        return Err(ModeError::Stale);
+    }
+    if target == StoreMode::Shadow {
+        transition_row(
+            conn,
+            db,
+            Some(Expected {
+                mode: StoreMode::PgMaster,
+                epoch: expected_epoch,
+            }),
+            StoreMode::Shadow,
+            None,
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+/// Roll back an aborted or failed copy-back cleanly (`copying_back -> store_master`).
+pub async fn abort_copy_back<C: ConnectionTrait>(
+    conn: &C,
+    db: &DbRef<'_>,
+    expected_epoch: i64,
+    owner: &str,
+) -> Result<(), ModeError> {
+    check(db)?;
+    validate_holder(owner)?;
+    use row::Column as C;
+    let changed = row::Entity::update_many()
+        .col_expr(C::Mode, Expr::value(StoreMode::StoreMaster.as_str()))
+        .col_expr(C::ModeChangedAt, Expr::value(now_timestamp()))
+        .filter(C::Space.eq(db.space))
+        .filter(C::DbId.eq(db.db_id))
+        .filter(C::Mode.eq(StoreMode::CopyingBack.as_str()))
+        .filter(C::Epoch.eq(expected_epoch))
+        .filter(C::OwnerNode.eq(owner))
+        .exec(conn)
+        .await?
+        .rows_affected;
+    if changed == 1 {
+        Ok(())
+    } else {
+        Err(ModeError::Stale)
+    }
+}
+
+/// List all `cutting_over`, `copying_back`, and `store_master` rows for boot
+/// recovery inspection (`design §6`).
+pub async fn list_modes_for_boot_recovery<C: ConnectionTrait>(
+    conn: &C,
+) -> Result<Vec<(String, String, ModeRow)>, ModeError> {
+    let rows = row::Entity::find()
+        .filter(row::Column::Mode.is_in([
+            StoreMode::CuttingOver.as_str(),
+            StoreMode::CopyingBack.as_str(),
+            StoreMode::StoreMaster.as_str(),
+        ]))
+        .all(conn)
+        .await?;
+    rows.into_iter()
+        .map(|model| {
+            let mode = StoreMode::parse(&model.mode).ok_or(ModeError::Unknown)?;
+            Ok((
+                model.space,
+                model.db_id,
+                ModeRow {
+                    mode,
+                    epoch: model.epoch,
+                    owner_node: model.owner_node,
+                    lease_holder: model.lease_holder,
+                    lease_expires_at: model.lease_expires_at,
+                    mode_changed_at: model.mode_changed_at,
+                    cutover_revision: model.cutover_revision,
+                    owner_lost_evidence: model.owner_lost_evidence,
+                },
+            ))
+        })
+        .collect()
+}
+
 /// Inserts `first` if the database has no row; `false` if one exists.
 ///
 /// Postgres and SQLite: `INSERT … ON CONFLICT DO NOTHING`, decided by the row

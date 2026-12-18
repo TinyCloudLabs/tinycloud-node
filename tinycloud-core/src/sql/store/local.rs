@@ -74,6 +74,10 @@ pub const DEFAULT_MAX_BACKLOG_AGE: Duration = Duration::from_secs(120);
 /// 2 x 8 MiB window = 16 MiB).
 pub const DEFAULT_MAX_BACKLOG_BYTES: u64 = 2 * WINDOW_BYTES;
 
+/// Default store-outage deadline (`2 x 60 s` window) after which store-master
+/// writes are refused while an object-store outage persists (`design §5.4`, `§11`).
+pub const DEFAULT_STORE_OUTAGE_DEADLINE: Duration = Duration::from_secs(120);
+
 /// A write is refused (retryable, nothing applied) once the WAL holds this
 /// many bytes. The uploader rotates at [`WINDOW_BYTES`]; reaching this means
 /// it is not keeping up, or never runs for this database (not allowlisted,
@@ -385,7 +389,7 @@ pub fn is_seq_already_exists_error(err: &SqlError) -> bool {
 }
 
 /// fsync `path` and the directory that holds it.
-fn sync_file_and_directory(path: &Path) -> Result<(), SqlError> {
+pub(super) fn sync_file_and_directory(path: &Path) -> Result<(), SqlError> {
     std::fs::File::open(path)
         .and_then(|file| file.sync_all())
         .map_err(io)?;
@@ -647,6 +651,7 @@ pub struct LeasedModeGate {
     ttl: Duration,
     safety_margin: Duration,
     cache: Mutex<HashMap<DbKey, CachedMode>>,
+    leases: Mutex<HashMap<DbKey, LeaseGrant>>,
     fenced_epochs: Mutex<HashMap<DbKey, i64>>,
 }
 
@@ -658,6 +663,7 @@ impl LeasedModeGate {
             ttl: DEFAULT_LEASE_TTL,
             safety_margin: DEFAULT_LEASE_SAFETY_MARGIN,
             cache: Mutex::new(HashMap::new()),
+            leases: Mutex::new(HashMap::new()),
             fenced_epochs: Mutex::new(HashMap::new()),
         }
     }
@@ -690,6 +696,10 @@ impl LeasedModeGate {
         let epoch = grant.epoch;
         let holder = grant.holder.clone();
         let expires_at = grant.expires_at.clone();
+        self.leases
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(key.clone(), grant.clone());
         let mut cache = self
             .cache
             .lock()
@@ -957,36 +967,85 @@ impl StoreMasterGate for LeasedModeGate {
         let Some(row) = row else {
             return Ok(ModeAccess::PgMaster);
         };
-        if fenced_epoch.is_some_and(|fe| fe >= row.epoch) {
-            return Ok(ModeAccess::Fenced);
-        }
 
         match row.mode {
-            StoreMode::PgMaster | StoreMode::Shadow => Ok(ModeAccess::PgMaster),
-            StoreMode::CuttingOver => Ok(ModeAccess::CuttingOver),
+            StoreMode::PgMaster | StoreMode::Shadow => {
+                self.leases
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove(&key);
+                if fenced_epoch.is_some_and(|fe| fe <= row.epoch) {
+                    self.fenced_epochs
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .remove(&key);
+                }
+                if fenced_epoch.is_some_and(|fe| fe > row.epoch) {
+                    Ok(ModeAccess::Fenced)
+                } else {
+                    Ok(ModeAccess::PgMaster)
+                }
+            }
+            StoreMode::CuttingOver => {
+                self.leases
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove(&key);
+                if fenced_epoch.is_some_and(|fe| fe >= row.epoch) {
+                    Ok(ModeAccess::Fenced)
+                } else {
+                    Ok(ModeAccess::CuttingOver)
+                }
+            }
             StoreMode::CopyingBack => {
-                if row.owner_node.as_deref() != Some(self.node_id.as_str()) {
+                if fenced_epoch.is_some_and(|fe| fe >= row.epoch)
+                    || row.owner_node.as_deref() != Some(self.node_id.as_str())
+                {
                     self.fence_epoch(db, row.epoch);
                     Ok(ModeAccess::Fenced)
                 } else {
                     Ok(ModeAccess::CopyingBack)
                 }
             }
-            StoreMode::OwnerLost => Ok(ModeAccess::Fenced),
+            StoreMode::OwnerLost => {
+                self.leases
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove(&key);
+                Ok(ModeAccess::Fenced)
+            }
             StoreMode::StoreMaster => {
+                if fenced_epoch.is_some_and(|fe| fe >= row.epoch) {
+                    return Ok(ModeAccess::Fenced);
+                }
                 if row.owner_node.as_deref() != Some(self.node_id.as_str()) {
                     self.fence_epoch(db, row.epoch);
                     return Ok(ModeAccess::Fenced);
                 }
+                let grant = {
+                    let mut leases = self
+                        .leases
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    match leases.get(&key) {
+                        Some(g)
+                            if g.epoch == row.epoch
+                                && g.holder == self.node_id
+                                && row.lease_holder.as_deref() == Some(self.node_id.as_str()) =>
+                        {
+                            Some(g.clone())
+                        }
+                        Some(_) => {
+                            leases.remove(&key);
+                            None
+                        }
+                        None => None,
+                    }
+                };
                 let mut cache = self
                     .cache
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let grant = cache
-                    .get(&key)
-                    .and_then(|c| c.lease.as_ref())
-                    .filter(|g| g.epoch == row.epoch && g.holder == self.node_id)
-                    .cloned();
                 let lease_valid_for_write = grant.as_ref().is_some_and(|g| g.is_valid_at(now));
                 let lease_deadline = grant.as_ref().map(|g| g.safe_until);
                 let epoch = row.epoch;
@@ -1025,6 +1084,10 @@ impl StoreMasterGate for LeasedModeGate {
             .and_modify(|e| *e = (*e).max(observed_higher_epoch))
             .or_insert(observed_higher_epoch);
         drop(fenced);
+        self.leases
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&key);
         self.cache
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1045,6 +1108,10 @@ impl StoreMasterGate for LeasedModeGate {
 
     fn invalidate_space(&self, space: &str) {
         self.cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|key, _| key.0 != space);
+        self.leases
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .retain(|key, _| key.0 != space);
@@ -1123,6 +1190,8 @@ struct Entry {
 #[derive(Default)]
 pub struct LocalFiles {
     entries: Mutex<HashMap<DbKey, Entry>>,
+    /// Timestamp when the current uninterrupted object-store outage began.
+    store_outage_since: Mutex<Option<Instant>>,
 }
 
 impl LocalFiles {
@@ -1187,6 +1256,42 @@ impl LocalFiles {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(key);
+    }
+
+    /// Record the start of an uninterrupted object-store outage at `now`
+    /// (idempotent until [`Self::clear_store_outage`] runs).
+    pub fn record_store_outage(&self, now: Instant) {
+        let mut guard = self
+            .store_outage_since
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.get_or_insert(now);
+    }
+
+    /// Clear the active object-store outage timer once a store operation succeeds.
+    pub fn clear_store_outage(&self) {
+        *self
+            .store_outage_since
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    }
+
+    /// When the current object-store outage began, if any.
+    pub fn store_outage_since(&self) -> Option<Instant> {
+        *self
+            .store_outage_since
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Whether an active object-store outage has persisted at least `deadline`
+    /// by `now`.
+    pub fn store_outage_exceeded(&self, now: Instant, deadline: Duration) -> bool {
+        let guard = self
+            .store_outage_since
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.is_some_and(|since| now.saturating_duration_since(since) >= deadline)
     }
 
     /// Whether anything is remembered about the databases of `space`.

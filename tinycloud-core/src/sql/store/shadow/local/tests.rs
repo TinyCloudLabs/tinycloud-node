@@ -14,7 +14,9 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use super::*;
 use crate::sql::durability::{CommitSeams, DurabilityPolicy};
 use crate::sql::store::key::{DbRef, Lineage, ObjectKey};
-use crate::sql::store::local::rig::{count, insert, run, ProbeSink, Rig, DB};
+use crate::sql::store::local::rig::{
+    count, fill_wal_past_refuse_bound, insert, run, ProbeSink, Rig, DB,
+};
 use crate::sql::store::local::{
     hash_file, PILOT_CAP_BYTES, WAL_REFUSE_BYTES, WINDOW, WINDOW_BYTES,
 };
@@ -663,7 +665,11 @@ async fn a_database_over_the_cap_still_has_its_wal_rotated() {
     let rig = Rig::new("over-cap-rotates").await;
     rig.create_working_copy(10);
     rig.make_store_master().await;
-    let service = rig.service(Arc::new(ProbeSink::default()), DurabilityPolicy::default());
+    let service = rig.service_with_copy_cap(
+        Arc::new(ProbeSink::default()),
+        DurabilityPolicy::default(),
+        256 * 1024 * 1024,
+    );
     let source = source(&rig, &service);
     let space = rig.space.to_string();
     let db = DbRef {
@@ -1307,7 +1313,11 @@ async fn writes_keep_working_after_a_spill_with_the_database_clean() {
     rig.make_store_master().await;
     let scratch = tempfile::tempdir().unwrap();
     let board = board(&rig);
-    let service = rig.service(board.clone(), DurabilityPolicy::default());
+    let service = rig.service_with_copy_cap(
+        board.clone(),
+        DurabilityPolicy::default(),
+        256 * 1024 * 1024,
+    );
     let blocks = Arc::new(Blocks::default());
     let uploader = start_with_metrics(
         &rig,
@@ -1335,7 +1345,11 @@ async fn writes_keep_working_after_a_spill_with_the_database_over_the_cap() {
     rig.make_store_master().await;
     let scratch = tempfile::tempdir().unwrap();
     let board = board(&rig);
-    let service = rig.service(board.clone(), DurabilityPolicy::default());
+    let service = rig.service_with_copy_cap(
+        board.clone(),
+        DurabilityPolicy::default(),
+        256 * 1024 * 1024,
+    );
     let blocks = Arc::new(Blocks::default());
     run(
         &service,
@@ -1370,7 +1384,11 @@ async fn writes_keep_working_after_a_spill_with_the_daily_budget_spent() {
     rig.make_store_master().await;
     let scratch = tempfile::tempdir().unwrap();
     let board = board(&rig);
-    let service = rig.service(board.clone(), DurabilityPolicy::default());
+    let service = rig.service_with_copy_cap(
+        board.clone(),
+        DurabilityPolicy::default(),
+        256 * 1024 * 1024,
+    );
     let blocks = Arc::new(Blocks::default());
     let uploader = start_with_metrics(
         &rig,
@@ -1419,7 +1437,11 @@ async fn writes_keep_working_after_a_spill_with_the_database_blocked_as_regresse
     // main file ahead of the frontier's counter and blocks the database.
     std::fs::write(&seq, &older[0]).unwrap();
     let board = board(&rig);
-    let service = rig.service(board.clone(), DurabilityPolicy::default());
+    let service = rig.service_with_copy_cap(
+        board.clone(),
+        DurabilityPolicy::default(),
+        256 * 1024 * 1024,
+    );
     let blocks = Arc::new(Blocks::default());
     let uploader = start_with_metrics(
         &rig,
@@ -1470,7 +1492,11 @@ async fn a_refusal_at_the_bound_on_a_blocked_database_is_cleared_by_the_actors_o
     }
     std::fs::write(&seq, &older[0]).unwrap();
     let board = board(&rig);
-    let service = rig.service(board.clone(), DurabilityPolicy::default());
+    let service = rig.service_with_copy_cap(
+        board.clone(),
+        DurabilityPolicy::default(),
+        256 * 1024 * 1024,
+    );
     let blocks = Arc::new(Blocks::default());
     let uploader = start_with_metrics(
         &rig,
@@ -1488,16 +1514,7 @@ async fn a_refusal_at_the_bound_on_a_blocked_database_is_cleared_by_the_actors_o
     reader
         .execute_batch("BEGIN; SELECT count(*) FROM items")
         .unwrap();
-    run(
-        &service,
-        &rig.space,
-        &format!(
-            "INSERT INTO items (v) VALUES (zeroblob({}))",
-            WAL_REFUSE_BYTES + 1024 * 1024
-        ),
-    )
-    .await
-    .unwrap();
+    fill_wal_past_refuse_bound(&service, &rig.space).await;
     assert!(
         std::fs::metadata(rig.wal_path()).unwrap().len() >= WAL_REFUSE_BYTES,
         "the reader kept the commit path from truncating"
@@ -1527,7 +1544,15 @@ async fn cost_of_rolled_back_spills(main_mib: u64, spill_mib: u64, rounds: u64) 
     rig.create_working_copy(10);
     rig.make_store_master().await;
     let board = board(&rig);
-    let service = rig.service(board.clone(), DurabilityPolicy::default());
+    let service = if main_mib + spill_mib > 63 {
+        rig.service_with_copy_cap(
+            board.clone(),
+            DurabilityPolicy::default(),
+            256 * 1024 * 1024,
+        )
+    } else {
+        rig.service(board.clone(), DurabilityPolicy::default())
+    };
     let store = Arc::new(CountingStore {
         inner: MemorySqlObjectStore::default(),
         bytes: Default::default(),

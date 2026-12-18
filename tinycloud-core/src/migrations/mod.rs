@@ -73,6 +73,7 @@ pub mod m20261210_010000_host_log_and_hlc;
 pub mod m20261211_000000_invocation_issued_at_index;
 pub mod m20261211_010000_consolidate_epoch_order_and_ability_pks;
 pub mod m20261218_000000_peer_pending_auth;
+pub mod m20261218_000000_sql_store_copy_back_revision;
 
 pub struct Migrator;
 
@@ -155,6 +156,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20261210_000000_sql_store_freeze::Migration),
             Box::new(m20261211_000000_invocation_issued_at_index::Migration),
             Box::new(m20261211_010000_consolidate_epoch_order_and_ability_pks::Migration),
+            Box::new(m20261218_000000_sql_store_copy_back_revision::Migration),
             Box::new(m20261113_020000_artifact_chunk_wal::Migration),
             Box::new(m20261113_030000_artifact_part_lifecycle::Migration),
         ]

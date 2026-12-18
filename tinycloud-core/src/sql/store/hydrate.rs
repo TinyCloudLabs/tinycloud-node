@@ -527,7 +527,10 @@ fn install_materialised_db_with_seed(
     }
 }
 
-fn copy_and_sync_private_file(src: &Path, dest: &Path) -> Result<u64, HydrateStoreError> {
+pub(crate) fn copy_and_sync_private_file(
+    src: &Path,
+    dest: &Path,
+) -> Result<u64, HydrateStoreError> {
     let mut input =
         File::open(src).map_err(|e| HydrateStoreError::Io(format!("open staged: {e}")))?;
     let mut options = private_file_options();
@@ -555,22 +558,22 @@ fn copy_and_sync_private_file(src: &Path, dest: &Path) -> Result<u64, HydrateSto
     Ok(total)
 }
 
-fn next_temp_file_path(parent: &Path) -> PathBuf {
+pub(crate) fn next_temp_file_path(parent: &Path) -> PathBuf {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let id = NEXT.fetch_add(1, Ordering::Relaxed);
     parent.join(format!(".hydrating-{}-{id}.tmp", std::process::id()))
 }
 
-struct TempPathGuard {
+pub(crate) struct TempPathGuard {
     path: Option<PathBuf>,
 }
 
 impl TempPathGuard {
-    fn new(path: PathBuf) -> Self {
+    pub(crate) fn new(path: PathBuf) -> Self {
         Self { path: Some(path) }
     }
 
-    fn remove_now(&mut self) {
+    pub(crate) fn remove_now(&mut self) {
         if let Some(path) = self.path.take() {
             let _ = std::fs::remove_file(path);
         }
@@ -583,17 +586,17 @@ impl Drop for TempPathGuard {
     }
 }
 
-fn is_sqlite_database(payload: &[u8]) -> bool {
+pub(crate) fn is_sqlite_database(payload: &[u8]) -> bool {
     payload.starts_with(SQLITE_MAGIC)
 }
 
-fn is_sqlite_wal(payload: &[u8]) -> bool {
+pub(crate) fn is_sqlite_wal(payload: &[u8]) -> bool {
     SQLITE_WAL_MAGIC
         .iter()
         .any(|magic| payload.starts_with(magic))
 }
 
-fn map_artifact_error(err: DatabaseArtifactError) -> HydrateStoreError {
+pub(crate) fn map_artifact_error(err: DatabaseArtifactError) -> HydrateStoreError {
     match err {
         DatabaseArtifactError::SpaceDeleted => HydrateStoreError::Sql(SqlError::SpaceDeleted),
         other => HydrateStoreError::DatabaseArtifact(other.to_string()),

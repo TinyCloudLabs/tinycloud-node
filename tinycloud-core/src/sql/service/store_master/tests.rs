@@ -15,7 +15,9 @@ use crate::sql::database::{spawn_actor, GrowthPolicy};
 use crate::sql::durability::{CommitSeams, DurabilityPolicy};
 use crate::sql::service::SqlService;
 use crate::sql::store::key::DbRef;
-use crate::sql::store::local::rig::{count, insert, query, run, ProbeSink, Rig, DB};
+use crate::sql::store::local::rig::{
+    count, fill_wal_past_refuse_bound, insert, query, run, ProbeSink, Rig, DB,
+};
 use crate::sql::store::local::{
     hash_file, read_seq, seq_path, validate_working_copy, StoreMasterGate, PILOT_CAP_BYTES,
     WAL_BACKSTOP_BYTES, WAL_REFUSE_BYTES, WINDOW_BYTES,
@@ -108,7 +110,7 @@ async fn every_write_counts_once_and_a_read_does_not() {
     rig.create_working_copy(10);
     rig.make_store_master().await;
     let sink = Arc::new(ProbeSink::default());
-    let service = rig.service(sink.clone(), plain());
+    let service = rig.service_with_copy_cap(sink.clone(), plain(), 256 * 1024 * 1024);
 
     insert(&service, &rig.space, "a").await.unwrap();
     insert(&service, &rig.space, "b").await.unwrap();
@@ -130,7 +132,7 @@ async fn a_rejected_write_leaves_the_counter_and_the_data_alone() {
     rig.create_working_copy(10);
     rig.make_store_master().await;
     let sink = Arc::new(ProbeSink::default());
-    let service = rig.service(sink.clone(), plain());
+    let service = rig.service_with_copy_cap(sink.clone(), plain(), 256 * 1024 * 1024);
 
     insert(&service, &rig.space, "a").await.unwrap();
     // NOT NULL violation: the statement fails, the transaction rolls back.
@@ -367,7 +369,7 @@ async fn the_seq_a_notice_carries_is_read_from_the_seq_file() {
     rig.create_working_copy(10);
     rig.make_store_master().await;
     let sink = Arc::new(ProbeSink::default());
-    let service = rig.service(sink.clone(), plain());
+    let service = rig.service_with_copy_cap(sink.clone(), plain(), 256 * 1024 * 1024);
     insert(&service, &rig.space, "a").await.unwrap();
     assert_eq!(sink.notices().last().unwrap().seq, 11);
 
@@ -515,7 +517,7 @@ async fn a_user_table_with_the_old_counters_name_is_an_ordinary_table() {
     rig.create_working_copy(10);
     rig.make_store_master().await;
     let sink = Arc::new(ProbeSink::default());
-    let service = rig.service(sink.clone(), plain());
+    let service = rig.service_with_copy_cap(sink.clone(), plain(), 256 * 1024 * 1024);
     insert(&service, &rig.space, "a").await.unwrap();
 
     run(
@@ -760,7 +762,7 @@ async fn a_temp_table_cannot_stand_in_for_the_counter() {
     rig.create_working_copy(10);
     rig.make_store_master().await;
     let sink = Arc::new(ProbeSink::default());
-    let service = rig.service(sink.clone(), plain());
+    let service = rig.service_with_copy_cap(sink.clone(), plain(), 256 * 1024 * 1024);
     insert(&service, &rig.space, "a").await.unwrap();
 
     // The exact statements of the review: temp.x holds a made-up seq of 3 and
@@ -829,14 +831,7 @@ async fn a_write_is_refused_once_the_wal_holds_64_mib_and_resumes_after_a_rotati
     reader
         .execute_batch("BEGIN; SELECT count(*) FROM items")
         .unwrap();
-    let big = (WAL_REFUSE_BYTES + 1024 * 1024) as i64;
-    run(
-        &service,
-        &rig.space,
-        &format!("INSERT INTO items (v) VALUES (zeroblob({big}))"),
-    )
-    .await
-    .unwrap();
+    fill_wal_past_refuse_bound(&service, &rig.space).await;
     assert!(std::fs::metadata(rig.wal_path()).unwrap().len() >= WAL_REFUSE_BYTES);
 
     let refused = insert(&service, &rig.space, "more").await;
@@ -874,14 +869,7 @@ async fn the_wal_a_refused_write_folds_in_stays_in_the_backlog_until_published()
     reader
         .execute_batch("BEGIN; SELECT count(*) FROM items")
         .unwrap();
-    let big = (WAL_REFUSE_BYTES + 1024 * 1024) as i64;
-    run(
-        &service,
-        &rig.space,
-        &format!("INSERT INTO items (v) VALUES (zeroblob({big}))"),
-    )
-    .await
-    .unwrap();
+    fill_wal_past_refuse_bound(&service, &rig.space).await;
     drop(reader);
     let refused = insert(&service, &rig.space, "more").await;
     assert!(
@@ -995,14 +983,7 @@ async fn a_refusal_with_the_checkpoint_busy_moves_the_counter_once() {
     reader
         .execute_batch("BEGIN; SELECT count(*) FROM items")
         .unwrap();
-    let big = (WAL_REFUSE_BYTES + 1024 * 1024) as i64;
-    run(
-        &service,
-        &rig.space,
-        &format!("INSERT INTO items (v) VALUES (zeroblob({big}))"),
-    )
-    .await
-    .unwrap();
+    fill_wal_past_refuse_bound(&service, &rig.space).await;
 
     let before = validate_working_copy(&rig.main_path()).unwrap();
     let refused = insert(&service, &rig.space, "refused").await;
@@ -1031,14 +1012,7 @@ async fn the_actor_rotates_after_a_refusal_with_no_service_behind_it() {
     reader
         .execute_batch("BEGIN; SELECT count(*) FROM items")
         .unwrap();
-    let big = (WAL_REFUSE_BYTES + 1024 * 1024) as i64;
-    run(
-        &service,
-        &rig.space,
-        &format!("INSERT INTO items (v) VALUES (zeroblob({big}))"),
-    )
-    .await
-    .unwrap();
+    fill_wal_past_refuse_bound(&service, &rig.space).await;
     drop(reader);
 
     let handle = service.local_handle(&rig.space, DB).await.unwrap();
@@ -1137,7 +1111,7 @@ async fn a_write_path_truncates_the_wal_of_a_database_nobody_uploads() {
     rig.create_working_copy(10);
     rig.make_store_master().await;
     let sink = Arc::new(ProbeSink::default());
-    let service = rig.service(sink.clone(), plain());
+    let service = rig.service_with_copy_cap(sink.clone(), plain(), 256 * 1024 * 1024);
 
     let blob = 25 * 1024 * 1024;
     let mut max_wal = 0;
@@ -1332,7 +1306,8 @@ async fn a_rolled_back_spill_past_the_bound_does_not_lock_writes_out() {
     let rig = Rig::new("spill-lockout").await;
     rig.create_working_copy(10);
     rig.make_store_master().await;
-    let service = rig.service(Arc::new(ProbeSink::default()), plain());
+    let service =
+        rig.service_with_copy_cap(Arc::new(ProbeSink::default()), plain(), 256 * 1024 * 1024);
     insert(&service, &rig.space, "a").await.unwrap();
 
     spill_and_roll_back(&service, &rig, WAL_REFUSE_BYTES + 6 * 1024 * 1024).await;
@@ -1391,14 +1366,7 @@ async fn a_write_refused_at_the_bound_clears_the_bound_itself_and_the_retry_succ
     reader
         .execute_batch("BEGIN; SELECT count(*) FROM items")
         .unwrap();
-    let big = (WAL_REFUSE_BYTES + 1024 * 1024) as i64;
-    run(
-        &service,
-        &rig.space,
-        &format!("INSERT INTO items (v) VALUES (zeroblob({big}))"),
-    )
-    .await
-    .unwrap();
+    fill_wal_past_refuse_bound(&service, &rig.space).await;
     let refused = insert(&service, &rig.space, "while the reader holds").await;
     assert!(
         matches!(refused, Err(SqlError::DiskHeadroom)),
@@ -2660,6 +2628,137 @@ async fn a_lease_enforcing_gate_refuses_a_live_actor_when_the_mode_cannot_be_rea
     assert!(matches!(write, Err(SqlError::Unavailable)), "{write:?}");
     let read = query(&service, &rig.space, "SELECT count(*) FROM items").await;
     assert!(matches!(read, Err(SqlError::Unavailable)), "{read:?}");
+}
+
+#[tokio::test]
+async fn lease_enforcing_gate_refuses_live_pg_master_actor_when_mode_unreadable() {
+    use crate::sql::store::local::LeasedModeGate;
+    use sea_orm::ConnectionTrait;
+
+    let rig = Rig::new("pg-actor-mode-unreadable").await;
+    let space = rig.space.to_string();
+    let db = DbRef {
+        space: &space,
+        db_id: DB,
+    };
+    let gate = Arc::new(LeasedModeGate::new(rig.control.clone(), "node-a"));
+    let service =
+        SqlService::new(rig.base(), 0, rig.repo.clone()).with_store_master_gate(gate.clone());
+
+    run(&service, &rig.space, "CREATE TABLE items (v TEXT)")
+        .await
+        .unwrap();
+    insert(&service, &rig.space, "pg-row").await.unwrap();
+    let live = service.databases.get(&key(&rig)).unwrap();
+    assert!(!live.is_store_master());
+    drop(live);
+
+    gate.invalidate(&db);
+    rig.control
+        .execute_unprepared("DROP TABLE sql_store_mode")
+        .await
+        .unwrap();
+
+    let write = insert(&service, &rig.space, "refused").await;
+    assert!(matches!(write, Err(SqlError::Unavailable)), "{write:?}");
+    let read = query(&service, &rig.space, "SELECT count(*) FROM items").await;
+    assert!(matches!(read, Err(SqlError::Unavailable)), "{read:?}");
+}
+
+#[tokio::test]
+async fn replaced_pg_master_actor_rotation_records_folded_wal_backlog() {
+    use crate::sql::store::local::init_working_copy;
+    use crate::sql::types::SqlBusyStage;
+    use std::time::{Duration, Instant};
+
+    let rig = Rig::new("pg-actor-replaced-rotation").await;
+    let sink = Arc::new(ProbeSink::default());
+    let gate = rig.gate();
+    let service = SqlService::new(rig.base(), 0, rig.repo.clone())
+        .with_shadow(sink)
+        .with_store_master_gate(gate.clone())
+        .with_store_backlog_bounds(Duration::from_secs(600), 512 * 1024);
+
+    // Seed table in PgMaster, establish a valid working-copy counter at 10,
+    // then reopen the pg-master actor and leave > 512 KiB of committed WAL
+    // frames open inside its SQLite WAL before store-master takes over.
+    run(&service, &rig.space, "CREATE TABLE items (v BLOB)")
+        .await
+        .unwrap();
+    service.stop_actor(&rig.space, DB).await;
+    init_working_copy(&rig.main_path(), 10).unwrap();
+
+    run(
+        &service,
+        &rig.space,
+        "INSERT INTO items (v) VALUES (zeroblob(1048576))",
+    )
+    .await
+    .unwrap();
+    let old_actor = service.databases.get(&key(&rig)).unwrap().clone();
+    assert!(!old_actor.is_store_master());
+
+    rig.make_store_master().await;
+    let space_str = rig.space.to_string();
+    gate.invalidate(&DbRef {
+        space: &space_str,
+        db_id: DB,
+    });
+
+    // First store-master write swaps the pg-master actor out and rotates.
+    run(
+        &service,
+        &rig.space,
+        "INSERT INTO items (v) VALUES (zeroblob(16))",
+    )
+    .await
+    .unwrap();
+
+    // The ~1 MiB WAL folded during the pg-master actor swap must be accounted
+    // for in the store backlog right away, refusing the next write.
+    assert!(
+        service.local_files().backlog_exceeded(
+            &key(&rig),
+            Instant::now(),
+            Duration::ZERO,
+            512 * 1024
+        ),
+        "folded WAL bytes from replaced pg-master actor must stay in backlog"
+    );
+    let refused = run(
+        &service,
+        &rig.space,
+        "INSERT INTO items (v) VALUES (zeroblob(16))",
+    )
+    .await;
+    assert!(
+        matches!(refused, Err(SqlError::Busy(SqlBusyStage::StoreBacklog))),
+        "{refused:?}"
+    );
+
+    // Late publish before the rotation seq must NOT clear the backlog, whereas
+    // publishing at the post-rotation seq clears it.
+    let seq = validate_working_copy(&rig.main_path()).unwrap();
+    let cid = hash_file(&rig.main_path()).unwrap();
+    service
+        .local_files()
+        .set_published(&key(&rig), "stale-cid", 10);
+    assert!(
+        service.local_files().backlog_exceeded(
+            &key(&rig),
+            Instant::now(),
+            Duration::ZERO,
+            512 * 1024
+        ),
+        "publish prior to replaced-actor rotation must not clear folded backlog"
+    );
+    service.local_files().set_published(&key(&rig), &cid, seq);
+    assert!(!service.local_files().backlog_exceeded(
+        &key(&rig),
+        Instant::now(),
+        Duration::ZERO,
+        512 * 1024
+    ));
 }
 
 #[derive(Default)]
@@ -3991,4 +4090,210 @@ async fn p43_recovery_forgets_what_was_remembered_about_the_lost_copy() {
     assert!(!svc.lineage.contains_key(&key));
     insert(&svc, &rig.space, "after-recovery").await.unwrap();
     assert_eq!(count(&svc, &rig.space).await, 2);
+}
+
+#[tokio::test]
+async fn store_master_precommit_growth_guard_clamps_to_pilot_cap_and_allows_chunked_override() {
+    use crate::database_artifacts::{
+        ArtifactExpectation, ArtifactMeta, ArtifactSink, CopyBackPrep, DatabaseArtifact,
+        DatabaseArtifactError, DatabaseArtifactRepository, SeaOrmDatabaseArtifactRepository,
+    };
+
+    struct ToggleChunkedRepo {
+        inner: Arc<SeaOrmDatabaseArtifactRepository>,
+        chunked_cap: Arc<std::sync::atomic::AtomicU64>,
+    }
+
+    #[async_trait]
+    impl DatabaseArtifactRepository for ToggleChunkedRepo {
+        fn max_write_bytes(&self) -> u64 {
+            self.inner.max_write_bytes()
+        }
+
+        fn effective_max_write_bytes(&self, _service: &str, _space: &str, _name: &str) -> u64 {
+            self.chunked_cap.load(Ordering::Acquire)
+        }
+
+        fn max_read_bytes(&self) -> u64 {
+            self.inner.max_read_bytes()
+        }
+
+        fn chunked_checkpoints(&self, _service: &str, _space: &str, _name: &str) -> bool {
+            self.chunked_cap.load(Ordering::Acquire) > 0
+        }
+
+        async fn load_meta(
+            &self,
+            service: &str,
+            space: &str,
+            name: &str,
+        ) -> Result<Option<ArtifactMeta>, DatabaseArtifactError> {
+            self.inner.load_meta(service, space, name).await
+        }
+
+        async fn read_chunks(
+            &self,
+            service: &str,
+            space: &str,
+            name: &str,
+            meta: &ArtifactMeta,
+            sink: &mut dyn ArtifactSink,
+        ) -> Result<(), DatabaseArtifactError> {
+            self.inner
+                .read_chunks(service, space, name, meta, sink)
+                .await
+        }
+
+        async fn save(
+            &self,
+            service: &str,
+            space: &str,
+            name: &str,
+            payload: bytes::Bytes,
+            expected: ArtifactExpectation,
+        ) -> Result<DatabaseArtifact, DatabaseArtifactError> {
+            self.inner
+                .save(service, space, name, payload, expected)
+                .await
+        }
+
+        async fn prepare_copy_back(
+            &self,
+            service: &str,
+            space: &str,
+            name: &str,
+        ) -> Result<CopyBackPrep, DatabaseArtifactError> {
+            self.inner.prepare_copy_back(service, space, name).await
+        }
+
+        async fn copy_back_checkpoint_in_txn(
+            &self,
+            txn: &sea_orm::DatabaseTransaction,
+            service: &str,
+            space: &str,
+            name: &str,
+            snapshot: tempfile::NamedTempFile,
+            min_revision: i64,
+            prep: &CopyBackPrep,
+        ) -> Result<ArtifactMeta, DatabaseArtifactError> {
+            self.inner
+                .copy_back_checkpoint_in_txn(
+                    txn,
+                    service,
+                    space,
+                    name,
+                    snapshot,
+                    min_revision,
+                    prep,
+                )
+                .await
+        }
+    }
+
+    // 1. Both default unlimited (0) and production 320 MiB node caps clamp
+    //    store-master writes at the 64 MiB pilot cap pre-commit.
+    for (label, node_cap) in [("sm-cap-zero", 0_u64), ("sm-cap-320mib", 320 * 1024 * 1024)] {
+        let rig = Rig::new(label).await;
+        rig.create_working_copy(10);
+        rig.make_store_master().await;
+        let service = SqlService::new(rig.base(), 0, rig.repo.clone())
+            .with_shadow(Arc::new(ProbeSink::default()))
+            .with_store_master_gate(rig.gate())
+            .with_durability(DurabilityPolicy {
+                max_database_bytes: node_cap,
+                ..plain()
+            });
+        for _ in 0..2 {
+            run(
+                &service,
+                &rig.space,
+                "INSERT INTO items (v) VALUES (zeroblob(24117248))",
+            )
+            .await
+            .unwrap();
+        }
+        let refused = run(
+            &service,
+            &rig.space,
+            "INSERT INTO items (v) VALUES (zeroblob(24117248))",
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(refused, SqlError::DatabaseSizeLimit),
+            "{label}: expected DatabaseSizeLimit, got {refused:?}"
+        );
+        assert_eq!(count(&service, &rig.space).await, 2);
+    }
+
+    // 2. Chunked copy-back repo with explicit 96 MiB capacity admits > 64 MiB writes.
+    {
+        let rig = Rig::new("sm-cap-chunked").await;
+        rig.create_working_copy(10);
+        rig.make_store_master().await;
+        let chunked = Arc::new(ToggleChunkedRepo {
+            inner: rig.repo.clone(),
+            chunked_cap: Arc::new(std::sync::atomic::AtomicU64::new(96 * 1024 * 1024)),
+        });
+        let service = SqlService::new(rig.base(), 0, chunked)
+            .with_shadow(Arc::new(ProbeSink::default()))
+            .with_store_master_gate(rig.gate())
+            .with_durability(DurabilityPolicy {
+                max_database_bytes: 320 * 1024 * 1024,
+                ..plain()
+            });
+        for _ in 0..3 {
+            run(
+                &service,
+                &rig.space,
+                "INSERT INTO items (v) VALUES (zeroblob(24117248))",
+            )
+            .await
+            .unwrap();
+        }
+        assert_eq!(count(&service, &rig.space).await, 3);
+        let file_bytes = std::fs::metadata(rig.main_path()).unwrap().len()
+            + std::fs::metadata(rig.wal_path())
+                .map(|m| m.len())
+                .unwrap_or(0);
+        assert!(file_bytes > PILOT_CAP_BYTES);
+    }
+}
+
+#[tokio::test]
+async fn pending_actor_rotation_persists_if_local_handle_retries_after_rotate() {
+    use crate::sql::store::local::init_working_copy;
+    use std::time::{Duration, Instant};
+
+    let rig = Rig::new("pending-rotation-retry").await;
+    let service = SqlService::new(rig.base(), 0, rig.repo.clone())
+        .with_shadow(Arc::new(ProbeSink::default()))
+        .with_store_master_gate(rig.gate())
+        .with_store_backlog_bounds(Duration::from_secs(600), 256 * 1024);
+
+    run(&service, &rig.space, "CREATE TABLE items (v BLOB)")
+        .await
+        .unwrap();
+    service.stop_actor(&rig.space, DB).await;
+    init_working_copy(&rig.main_path(), 5).unwrap();
+    run(
+        &service,
+        &rig.space,
+        "INSERT INTO items (v) VALUES (zeroblob(524288))",
+    )
+    .await
+    .unwrap();
+
+    // Simulate a replaced-actor shutdown whose `.seq` rotation remained pending
+    // until the replacement store-master actor finishes rotating.
+    let key = (rig.space.to_string(), DB.to_string());
+    rig.make_store_master().await;
+    service.local_handle(&rig.space, DB).await.unwrap();
+    assert!(service.pending_actor_rotations.get(&key).is_none());
+    assert!(
+        service
+            .local_files()
+            .backlog_exceeded(&key, Instant::now(), Duration::ZERO, 256 * 1024),
+        "rotation backlog must be recorded cleanly"
+    );
 }

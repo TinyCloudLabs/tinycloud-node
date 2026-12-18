@@ -34,7 +34,7 @@ BEGIN
      END IF;
      IF NEW.checkpoint_part_id IS NULL OR NEW.storage_mode<>'checkpoint-parts-v1'
         OR NEW.layout_generation<>OLD.layout_generation+1
-        OR NEW.revision<>OLD.revision+1
+        OR NEW.revision<=OLD.revision
         OR (NEW.checkpoint_part_id,NEW.delta_part_id) IS NOT DISTINCT FROM (OLD.checkpoint_part_id,OLD.delta_part_id) THEN
        RAISE EXCEPTION 'TC2917_LAYOUT: legacy writes cannot replace checkpoint parts';
      END IF;

@@ -20,10 +20,11 @@ use tinycloud_auth::resource::SpaceId;
 use tokio::sync::OwnedMutexGuard;
 
 use super::{begin_write, log_busy, note_busy, sql_wal_path, ReservationGuard, SqlService};
-use crate::database_artifacts::DatabaseArtifactError;
+use crate::database_artifacts::{effective_copy_back_cap, DatabaseArtifactError};
 use crate::failure_diagnostic::Service;
 use crate::request_telemetry;
 use crate::sql::database::{spawn_store_master_actor, DatabaseHandle, GrowthPolicy};
+use crate::sql::durability::DurabilityPolicy;
 use crate::sql::storage::{open_store_master_connection, StorageMode};
 use crate::sql::store::hydrate::{
     compute_seed_seq, ensure_target_absent, has_stray_sibling, prepare_store_hydration,
@@ -31,7 +32,8 @@ use crate::sql::store::hydrate::{
 };
 use crate::sql::store::key::DbRef;
 use crate::sql::store::local::{
-    seq_path, validate_working_copy, LocalFiles, ModeAccess, StoreMasterGate, WAL_BACKSTOP_BYTES,
+    committed_wal_bytes, seq_path, validate_working_copy, LocalFiles, ModeAccess, StoreMasterGate,
+    WAL_BACKSTOP_BYTES,
 };
 use crate::sql::store::manifest::{DbSqlManifest, SqlManifest};
 use crate::sql::store::mode::{
@@ -249,6 +251,10 @@ impl SqlService {
                             lease_deadline: None,
                         })
                     }
+                    Some(false) if gate.enforces_leases() => {
+                        tracing::warn!(%error, "sql store mode unreadable; refusing the request");
+                        Err(SqlError::Unavailable)
+                    }
                     Some(false) => {
                         tracing::info!(
                             %error,
@@ -265,7 +271,7 @@ impl SqlService {
         }
     }
 
-    pub(super) async fn check_store_master_purge_fence(
+    pub(crate) async fn check_store_master_purge_fence(
         &self,
         space: &SpaceId,
     ) -> Result<(), SqlError> {
@@ -287,6 +293,133 @@ impl SqlService {
         let main = self.cache_path(space, db_name);
         let wal = sql_wal_path(&main);
         (main, wal)
+    }
+
+    pub fn artifact_repository(
+        &self,
+    ) -> &Arc<dyn crate::database_artifacts::DatabaseArtifactRepository> {
+        &self.artifact_repository
+    }
+
+    pub fn shadow_sink(&self) -> &Arc<dyn crate::sql::store::ShadowSink> {
+        &self.shadow
+    }
+
+    pub fn store_gate(&self) -> Option<&Arc<dyn StoreMasterGate>> {
+        self.store_gate.as_ref()
+    }
+
+    pub(crate) fn space_purge_fence_pair(
+        &self,
+    ) -> Option<&(
+        Arc<crate::space_purge_fence::SpacePurgeFence>,
+        crate::db_pool::RecoveringConnection,
+    )> {
+        self.purge_fence.as_ref()
+    }
+
+    /// Close any open actor (pg-master or store-master) under the caller's held
+    /// operation lock and clear its in-memory PG lineage.
+    pub(crate) async fn close_actor_for_maintenance_locked(
+        &self,
+        key: &(String, String),
+    ) -> Result<(), SqlError> {
+        self.lineage.remove(key);
+        if let Some((_, handle)) = self.databases.remove(key) {
+            handle.shutdown().await?;
+        }
+        Ok(())
+    }
+
+    /// Publish cutover state locally and open the gate after step 5 commits.
+    pub(crate) async fn open_gate_after_cutover(
+        &self,
+        space: &SpaceId,
+        db_name: &str,
+        cid: &str,
+        anchor_seq: u64,
+        bytes: u64,
+        grant: crate::sql::store::mode::LeaseGrant,
+    ) {
+        let space_str = space.to_string();
+        let key = (space_str.clone(), db_name.to_string());
+        let db_ref = DbRef {
+            space: &space_str,
+            db_id: db_name,
+        };
+        self.suspect_working_copies.remove(&key);
+        self.lineage.remove(&key);
+        self.local.forget(&key);
+        self.local.invalidate(&key);
+        self.local.set_published(&key, cid, anchor_seq);
+        if let Some(sizes) = &self.sql_sizes {
+            sizes.update("sql", &space_str, db_name, bytes).await;
+        }
+        if let Some(gate) = &self.store_gate {
+            gate.invalidate(&db_ref);
+            gate.record_lease(&key, grant);
+        }
+    }
+
+    /// Fence a working copy after boot verification failed on a post-step-5
+    /// `store_master` database.
+    pub(crate) fn mark_working_copy_fenced(
+        &self,
+        space: &str,
+        db_name: &str,
+        epoch: i64,
+        reason: &str,
+    ) {
+        let key = (space.to_string(), db_name.to_string());
+        self.suspect_working_copies.insert(key, reason.to_string());
+        if let Some(gate) = &self.store_gate {
+            let db_ref = DbRef {
+                space,
+                db_id: db_name,
+            };
+            gate.invalidate(&db_ref);
+            gate.fence_epoch(&db_ref, epoch);
+        }
+    }
+
+    /// Discard local store-master working copy + seq state after copy-back commits.
+    pub(crate) async fn finish_copy_back_cleanup_locked(
+        &self,
+        space: &SpaceId,
+        db_name: &str,
+        new_revision: i64,
+        checkpoint_cid: &str,
+        bytes: u64,
+        notify_shadow: bool,
+    ) -> Result<(), SqlError> {
+        let space_str = space.to_string();
+        let key = (space_str.clone(), db_name.to_string());
+        self.close_actor_for_maintenance_locked(&key).await?;
+        let (main, _) = self.local_paths(space, db_name);
+        super::remove_sql_cache_files(&main).await?;
+        let seq = seq_path(&main);
+        match tokio::fs::remove_file(&seq).await {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(SqlError::Internal(err.to_string())),
+        }
+        self.suspect_working_copies.remove(&key);
+        self.pending_actor_rotations.remove(&key);
+        self.local.forget(&key);
+        if let Some(sizes) = &self.sql_sizes {
+            sizes.update("sql", &space_str, db_name, bytes).await;
+        }
+        if let Some(gate) = &self.store_gate {
+            let db_ref = DbRef {
+                space: &space_str,
+                db_id: db_name,
+            };
+            gate.invalidate(&db_ref);
+        }
+        if notify_shadow {
+            self.notify_shadow(space, db_name, new_revision, checkpoint_cid);
+        }
+        Ok(())
     }
 
     /// The per-database operation lock, for the local-file source. The source
@@ -387,6 +520,26 @@ impl SqlService {
         }
     }
 
+    /// Store-master writes must never outgrow the active Postgres copy-back
+    /// limit (`64 MiB` pilot cap unless `chunked_checkpoints` is configured with
+    /// an explicit capacity, `design §§8, 12, 13.3(a)`), respecting any tighter
+    /// non-zero node durability cap.
+    fn store_master_durability(&self, space: &SpaceId, db_name: &str) -> DurabilityPolicy {
+        let mut policy = self.durability.clone();
+        let copy_cap = effective_copy_back_cap(
+            &*self.artifact_repository,
+            "sql",
+            &space.to_string(),
+            db_name,
+        );
+        policy.max_database_bytes = if policy.max_database_bytes > 0 {
+            policy.max_database_bytes.min(copy_cap)
+        } else {
+            copy_cap
+        };
+        policy
+    }
+
     /// The actor of a store-master working copy, started on the existing
     /// local file. Never creates, hydrates or seeds the file. The caller
     /// holds the operation lock.
@@ -400,26 +553,40 @@ impl SqlService {
         if self.suspect_working_copies.contains_key(&key) {
             return Err(SqlError::Unavailable);
         }
-        let mut replaced = false;
+        let (main, _) = self.local_paths(space, db_name);
         if let Some(handle) = self.databases.get(&key).map(|h| h.clone()) {
-            if handle.is_store_master() {
+            if !handle.is_store_master() {
+                // An actor opened while Postgres was master. Its files stay; it
+                // is replaced by one that does not checkpoint on close. Its own
+                // close does checkpoint, folding the WAL into the main file with
+                // no seq bump: the settle below makes the next store-master seq
+                // account for that change and keeps folded WAL bytes in the
+                // backlog accounting until a publish at or past the rotation lands.
+                let pre_rotation_cid = self.current_cid(&key, space, db_name).await;
+                let main_for_wal = main.clone();
+                let pre_shutdown_wal_bytes = tokio::task::spawn_blocking(move || {
+                    committed_wal_bytes(&main_for_wal).unwrap_or(0)
+                })
+                .await
+                .unwrap_or(0);
+                self.databases.remove(&key);
+                self.lineage.remove(&key);
+                handle.shutdown().await?;
+                self.pending_actor_rotations
+                    .entry(key.clone())
+                    .and_modify(|entry| {
+                        entry.1 = entry.1.saturating_add(pre_shutdown_wal_bytes);
+                    })
+                    .or_insert((pre_rotation_cid, pre_shutdown_wal_bytes));
+            } else if !self.pending_actor_rotations.contains_key(&key) {
                 return Ok(handle);
             }
-            // An actor opened while Postgres was master. Its files stay; it
-            // is replaced by one that does not checkpoint on close. Its own
-            // close does checkpoint, folding the WAL into the main file with
-            // no seq bump: the settle below makes the next store-master seq
-            // account for that change.
-            self.databases.remove(&key);
-            self.lineage.remove(&key);
-            handle.shutdown().await?;
-            replaced = true;
         }
-        let (main, _) = self.local_paths(space, db_name);
         // The counter must be there: a file without it was never cut over.
         tokio::task::spawn_blocking(move || validate_working_copy(&main))
             .await
             .map_err(|error| SqlError::Internal(error.to_string()))??;
+        let policy = self.store_master_durability(space, db_name);
         let handle = self
             .databases
             .entry(key.clone())
@@ -429,21 +596,52 @@ impl SqlService {
                     db_name.to_string(),
                     self.base_path.clone(),
                     self.databases.clone(),
-                    self.durability.clone(),
+                    policy,
                 )
             })
             .clone();
-        if replaced {
+        if let Some((pre_rotation_cid, pre_shutdown_wal_bytes)) =
+            self.pending_actor_rotations.get(&key).map(|e| e.clone())
+        {
             // The previous actor's close changed the main file at an
             // unchanged seq, which the uploader would read as a foreign write
             // (cid_conflict). A rotation bumps the seq and truncates the WAL
-            // in one step, so the file and the counter move together. If it
-            // fails the request fails; the next write's bump gives the file a
-            // new seq anyway, so this self-heals, loudly, rather than
-            // publishing a wrong lineage.
+            // in one step, so the file and the counter move together. Track
+            // `.seq` across failures so folded WAL backlog accounting is never
+            // lost even if `rotate()` errs mid-step.
+            let before_seq = handle.local_state().await.map_or(0, |s| s.seq);
+            let extra_wal_bytes = handle.local_state().await.map_or(0, |s| s.wal_bytes);
             self.local.invalidate(&key);
-            handle.rotate().await?;
-            self.local.invalidate(&key);
+            match handle.rotate().await {
+                Ok(()) => {
+                    self.pending_actor_rotations.remove(&key);
+                    self.local.invalidate(&key);
+                    let after = handle.local_state().await?;
+                    self.local.record_local_rotation(
+                        &key,
+                        pre_rotation_cid.as_deref(),
+                        pre_shutdown_wal_bytes.saturating_add(extra_wal_bytes),
+                        after.seq,
+                        Instant::now(),
+                    );
+                }
+                Err(err) => {
+                    if let Ok(after) = handle.local_state().await {
+                        if after.seq > before_seq {
+                            self.pending_actor_rotations.remove(&key);
+                            self.local.invalidate(&key);
+                            self.local.record_local_rotation(
+                                &key,
+                                pre_rotation_cid.as_deref(),
+                                pre_shutdown_wal_bytes.saturating_add(extra_wal_bytes),
+                                after.seq,
+                                Instant::now(),
+                            );
+                        }
+                    }
+                    return Err(err);
+                }
+            }
         }
         Ok(handle)
     }
@@ -472,6 +670,18 @@ impl SqlService {
                 StoreMasterWriteLease::ValidUntil(_) | StoreMasterWriteLease::Unconstrained
             ) {
                 return Err(SqlError::Unavailable);
+            }
+            if self.store_master_writes_paused() {
+                super::log_busy(SqlBusyStage::StoreBacklog, Duration::ZERO, Duration::ZERO);
+                super::note_busy("artifact_transfer", Some((space, db_name)));
+                return Err(SqlError::Busy(SqlBusyStage::StoreBacklog));
+            }
+            if let Some(deadline) = self.store_outage_deadline {
+                if self.local.store_outage_exceeded(Instant::now(), deadline) {
+                    super::log_busy(SqlBusyStage::StoreBacklog, deadline, deadline);
+                    super::note_busy("artifact_transfer", Some((space, db_name)));
+                    return Err(SqlError::Busy(SqlBusyStage::StoreBacklog));
+                }
             }
             if let Some((max_age, max_bytes)) = self.store_backlog_bounds {
                 if self

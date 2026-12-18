@@ -432,6 +432,14 @@ impl ShadowSource for LocalFileSource {
         }
         heads
     }
+
+    fn note_infra_outage(&self) {
+        self.files.record_store_outage(std::time::Instant::now());
+    }
+
+    fn note_upload_recovered(&self) {
+        self.files.clear_store_outage();
+    }
 }
 
 /// Reads store-master databases from their local files and every other
@@ -519,6 +527,14 @@ impl ShadowSource for RoutedSource {
 
     async fn local_heads(&self) -> Vec<(DbKey, Head)> {
         self.local.local_heads().await
+    }
+
+    fn note_infra_outage(&self) {
+        self.local.note_infra_outage();
+    }
+
+    fn note_upload_recovered(&self) {
+        self.local.note_upload_recovered();
     }
 }
 

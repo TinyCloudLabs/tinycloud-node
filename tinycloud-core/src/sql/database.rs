@@ -614,7 +614,7 @@ fn spawn_actor_inner(
                     let _ = response_tx.send(result);
                 }
                 DbMessage::Snapshot { response_tx } => {
-                    let result = handle_snapshot(&conn, &mode);
+                    let result = handle_snapshot(&conn, &mode, &file_path);
                     if result.is_ok() {
                         policy.budget.forget(&key);
                     }
@@ -888,22 +888,30 @@ fn handle_export(
 fn handle_snapshot(
     conn: &rusqlite::Connection,
     mode: &StorageMode,
+    file_path: &PathBuf,
 ) -> Result<tempfile::NamedTempFile, SqlError> {
-    if matches!(mode, StorageMode::File(_)) {
-        let busy: i64 = conn
-            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))
-            .map_err(|e| SqlError::Internal(e.to_string()))?;
-        if busy != 0 {
-            return Err(SqlError::Internal("Database checkpoint is busy".into()));
+    let snapshot = tempfile::NamedTempFile::new().map_err(|e| SqlError::Internal(e.to_string()))?;
+    match mode {
+        StorageMode::File(_) => {
+            let busy: i64 = conn
+                .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))
+                .map_err(|e| SqlError::Internal(e.to_string()))?;
+            if busy != 0 {
+                return Err(SqlError::Internal("Database checkpoint is busy".into()));
+            }
+            std::fs::copy(file_path, snapshot.path())
+                .map_err(|e| SqlError::Internal(e.to_string()))?;
+        }
+        StorageMode::InMemory => {
+            let mut dest = rusqlite::Connection::open(snapshot.path())
+                .map_err(|e| SqlError::Internal(e.to_string()))?;
+            rusqlite::backup::Backup::new(conn, &mut dest)
+                .and_then(|backup| {
+                    backup.run_to_completion(i32::MAX, std::time::Duration::ZERO, None)
+                })
+                .map_err(|e| SqlError::Internal(e.to_string()))?;
         }
     }
-    let snapshot = tempfile::NamedTempFile::new().map_err(|e| SqlError::Internal(e.to_string()))?;
-    let mut dest = rusqlite::Connection::open(snapshot.path())
-        .map_err(|e| SqlError::Internal(e.to_string()))?;
-    rusqlite::backup::Backup::new(conn, &mut dest)
-        .and_then(|backup| backup.run_to_completion(i32::MAX, std::time::Duration::ZERO, None))
-        .map_err(|e| SqlError::Internal(e.to_string()))?;
-    drop(dest);
     Ok(snapshot)
 }
 

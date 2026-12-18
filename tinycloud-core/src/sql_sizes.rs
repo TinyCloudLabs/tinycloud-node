@@ -196,6 +196,30 @@ impl DatabaseArtifactRepository for SizeTrackingArtifactRepository {
         self.inner.chunked_checkpoints(service, space, name)
     }
 
+    async fn prepare_copy_back(
+        &self,
+        service: &str,
+        space: &str,
+        name: &str,
+    ) -> Result<crate::database_artifacts::CopyBackPrep, DatabaseArtifactError> {
+        self.inner.prepare_copy_back(service, space, name).await
+    }
+
+    async fn copy_back_checkpoint_in_txn(
+        &self,
+        txn: &sea_orm::DatabaseTransaction,
+        service: &str,
+        space: &str,
+        name: &str,
+        snapshot: tempfile::NamedTempFile,
+        min_revision: i64,
+        prep: &crate::database_artifacts::CopyBackPrep,
+    ) -> Result<ArtifactMeta, DatabaseArtifactError> {
+        self.inner
+            .copy_back_checkpoint_in_txn(txn, service, space, name, snapshot, min_revision, prep)
+            .await
+    }
+
     async fn save_snapshot(
         &self,
         service: &str,

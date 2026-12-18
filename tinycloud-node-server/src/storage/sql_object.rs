@@ -474,8 +474,133 @@ impl S3SqlObjectStore {
     }
 }
 
+impl S3SqlObjectStore {
+    pub fn write_mode(&self) -> WriteMode {
+        self.mode
+    }
+
+    pub async fn load_raw_object(
+        &self,
+        key: &str,
+        max_bytes: u64,
+    ) -> Result<Option<Vec<u8>>, SqlStoreError> {
+        let output = match self
+            .client
+            .get_object()
+            .bucket(&self.bucket)
+            .key(key)
+            .send()
+            .await
+        {
+            Ok(output) => output,
+            Err(error) => {
+                if matches!(error.as_service_error(), Some(GetObjectError::NoSuchKey(_))) {
+                    return Ok(None);
+                }
+                return Err(backend("get", &error));
+            }
+        };
+        if let Some(len) = output.content_length() {
+            let len = u64::try_from(len)
+                .map_err(|_| SqlStoreError::Backend("s3 object has a negative length".into()))?;
+            if len > max_bytes {
+                return Err(SqlStoreError::Oversize);
+            }
+        }
+        let data = output
+            .body
+            .collect()
+            .await
+            .map_err(|_| SqlStoreError::Backend("s3 get body failed".into()))?
+            .into_bytes()
+            .to_vec();
+        if data.len() as u64 > max_bytes {
+            return Err(SqlStoreError::Oversize);
+        }
+        Ok(Some(data))
+    }
+
+    pub async fn create_raw_object_once(
+        &self,
+        key: &str,
+        body: Vec<u8>,
+    ) -> Result<PutOutcome, SqlStoreError> {
+        let guard = GateGuard::new(&self.gates, key);
+        let _lock = guard.gate.lock().await;
+        let sha = sha256(&body);
+        let len = body.len() as u64;
+        if self.mode == WriteMode::Conditional {
+            for attempt in 0..=CONFLICT_RETRIES {
+                match put_object(
+                    &self.client,
+                    &self.bucket,
+                    key,
+                    ByteStream::from(body.clone()),
+                    &sha,
+                    len,
+                    true,
+                )
+                .await
+                {
+                    PutResult::Created => return Ok(PutOutcome::Created),
+                    PutResult::PreconditionFailed(_) => {
+                        return match self.load_raw_object(key, len.max(1024)).await? {
+                            Some(existing) if existing == body => Ok(PutOutcome::AlreadyPresent),
+                            Some(_) => Err(SqlStoreError::Conflict),
+                            None => Err(SqlStoreError::Backend(
+                                "s3 object is missing after the create was refused".into(),
+                            )),
+                        };
+                    }
+                    PutResult::InFlight(_) => {
+                        tokio::time::sleep(Duration::from_millis(100 * (u64::from(attempt) + 1)))
+                            .await
+                    }
+                    PutResult::Unsupported(answer) => {
+                        return Err(SqlStoreError::Backend(format!("s3 put failed ({answer})")))
+                    }
+                    PutResult::Failed(error) => return Err(error),
+                }
+            }
+            return Err(SqlStoreError::Backend(
+                "s3 conditional create stayed in conflict".into(),
+            ));
+        }
+
+        if let Some(existing) = self.load_raw_object(key, u64::MAX).await? {
+            return if existing == body {
+                Ok(PutOutcome::AlreadyPresent)
+            } else {
+                Err(SqlStoreError::Conflict)
+            };
+        }
+        match put_object(
+            &self.client,
+            &self.bucket,
+            key,
+            ByteStream::from(body.clone()),
+            &sha,
+            len,
+            false,
+        )
+        .await
+        {
+            PutResult::Created => match self.load_raw_object(key, len.max(1024)).await? {
+                Some(existing) if existing == body => Ok(PutOutcome::Created),
+                Some(_) | None => Err(SqlStoreError::Conflict),
+            },
+            PutResult::Failed(error) => Err(error),
+            _ => Err(SqlStoreError::Backend("s3 put was refused".into())),
+        }
+    }
+}
+
 #[async_trait]
 impl SqlObjectStore for S3SqlObjectStore {
+    fn supports_conditional_put(&self) -> bool {
+        self.mode == WriteMode::Conditional
+    }
+
     async fn put_file(
         &self,
         key: &ObjectKey,
@@ -1002,6 +1127,70 @@ where
         .map_err(|_| SqlStoreError::Backend("filesystem task failed".into()))?
 }
 
+fn fs_load_raw(path: &Path, max_bytes: u64) -> Result<Option<Vec<u8>>, SqlStoreError> {
+    let mut file = match File::open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(io_error("open", &e)),
+    };
+    let metadata = file.metadata().map_err(|e| io_error("stat", &e))?;
+    if !metadata.is_file() {
+        return Err(SqlStoreError::Backend(
+            "filesystem entry is not a file".into(),
+        ));
+    }
+    if metadata.len() > max_bytes {
+        return Err(SqlStoreError::Oversize);
+    }
+    let mut data = Vec::with_capacity(metadata.len() as usize);
+    file.read_to_end(&mut data)
+        .map_err(|e| io_error("read", &e))?;
+    if data.len() as u64 > max_bytes {
+        return Err(SqlStoreError::Oversize);
+    }
+    Ok(Some(data))
+}
+
+fn fs_create_raw_once(path: &Path, root: &Path, body: &[u8]) -> Result<PutOutcome, SqlStoreError> {
+    let dir = path
+        .parent()
+        .ok_or(SqlStoreError::Invalid("key is not a valid store path"))?;
+    create_dirs(root, dir)?;
+    let temp = TempFile(dir.join(format!(
+        "{TEMP_PREFIX}{}",
+        hex::encode(rand::random::<[u8; 16]>())
+    )));
+    {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp.0)
+            .map_err(|e| io_error("create temp file", &e))?;
+        file.write_all(body)
+            .map_err(|e| io_error("write temp file", &e))?;
+        file.sync_all()
+            .map_err(|e| io_error("write temp file", &e))?;
+    }
+    let outcome = match std::fs::hard_link(&temp.0, path) {
+        Ok(()) => Ok(PutOutcome::Created),
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+            match fs_load_raw(path, body.len() as u64)? {
+                Some(existing) if existing == body => Ok(PutOutcome::AlreadyPresent),
+                Some(_) => Err(SqlStoreError::Conflict),
+                None => Err(SqlStoreError::Backend(
+                    "filesystem object is missing after the link was refused".into(),
+                )),
+            }
+        }
+        Err(e) => Err(io_error("link", &e)),
+    };
+    let synced = sync_dir(dir);
+    match outcome {
+        Ok(outcome) => synced.map(|()| outcome),
+        Err(error) => Err(error),
+    }
+}
+
 impl FsSqlObjectStore {
     /// Open the store at `root` (`{datadir}/sql-store`), creating it if
     /// needed, after [`check_fs_root`] against the KV block-store root.
@@ -1023,6 +1212,25 @@ impl FsSqlObjectStore {
     /// The file an object is stored in.
     pub fn path_for(&self, key: &ObjectKey) -> Result<PathBuf, SqlStoreError> {
         resolve_path(&self.root, key.as_str())
+    }
+
+    pub async fn load_raw_object(
+        &self,
+        key: &str,
+        max_bytes: u64,
+    ) -> Result<Option<Vec<u8>>, SqlStoreError> {
+        let path = resolve_path(&self.root, key)?;
+        blocking(move || fs_load_raw(&path, max_bytes)).await
+    }
+
+    pub async fn create_raw_object_once(
+        &self,
+        key: &str,
+        body: Vec<u8>,
+    ) -> Result<PutOutcome, SqlStoreError> {
+        let target = resolve_path(&self.root, key)?;
+        let root = self.root.clone();
+        blocking(move || fs_create_raw_once(&target, &root, &body)).await
     }
 }
 
@@ -1340,5 +1548,38 @@ mod tests {
             assert!(lock_gates(&store.gates).is_empty(), "{mode:?}");
         }
         accepter.abort();
+    }
+
+    #[tokio::test]
+    async fn fs_store_raw_object_create_once_and_conflict() {
+        let dir = tempfile::tempdir().unwrap();
+        let store =
+            FsSqlObjectStore::open(dir.path().join("sql-store"), &dir.path().join("blocks"))
+                .unwrap();
+        let key = "sql/v1/_owner/v1";
+        assert_eq!(store.load_raw_object(key, 64).await.unwrap(), None);
+        assert_eq!(
+            store
+                .create_raw_object_once(key, b"store-id-a".to_vec())
+                .await
+                .unwrap(),
+            PutOutcome::Created
+        );
+        assert_eq!(
+            store.load_raw_object(key, 64).await.unwrap().as_deref(),
+            Some(b"store-id-a".as_slice())
+        );
+        assert_eq!(
+            store
+                .create_raw_object_once(key, b"store-id-a".to_vec())
+                .await
+                .unwrap(),
+            PutOutcome::AlreadyPresent
+        );
+        let conflict = store
+            .create_raw_object_once(key, b"store-id-b".to_vec())
+            .await
+            .unwrap_err();
+        assert!(matches!(conflict, SqlStoreError::Conflict), "{conflict:?}");
     }
 }

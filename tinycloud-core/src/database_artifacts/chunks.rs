@@ -255,6 +255,235 @@ impl SeaOrmDatabaseArtifactRepository {
         .await
     }
 
+    /// Persist a full chunked checkpoint inside an active Postgres
+    /// copy-back transaction at `revision >= min_revision`. Assumes `txn` has
+    /// already unfrozen any existing `database_artifact` row.
+    pub(super) async fn write_chunk_snapshot_in_txn(
+        &self,
+        txn: &sea_orm::DatabaseTransaction,
+        service: &str,
+        space: &str,
+        name: &str,
+        snapshot: tempfile::NamedTempFile,
+        min_revision: i64,
+    ) -> Result<ArtifactMeta, DatabaseArtifactError> {
+        if txn.get_database_backend() != DbBackend::Postgres {
+            return Err(DatabaseArtifactError::IncrementalPersistenceUnsupported);
+        }
+        let limits = match self.chunk_limits {
+            Some(limits) => limits,
+            None => {
+                let row = txn
+                    .query_one(statement(
+                        "SELECT account_limit,artifact_limit FROM artifact_storage_settings WHERE id=1",
+                        vec![],
+                    ))
+                    .await?
+                    .ok_or(DatabaseArtifactError::IncrementalPersistenceUnsupported)?;
+                ChunkLimits {
+                    artifact_bytes: row.try_get::<i64>("", "artifact_limit")?.max(0) as u64,
+                    account_bytes: row.try_get::<i64>("", "account_limit")?.max(0) as u64,
+                }
+            }
+        };
+        let size = snapshot.as_file().metadata().map_err(io_error)?.len();
+        if limits.artifact_bytes == 0
+            || limits.account_bytes == 0
+            || size > limits.artifact_bytes
+            || size > i64::MAX as u64
+        {
+            return Err(DatabaseArtifactError::StorageLimit);
+        }
+        let space_id: SpaceId = space
+            .parse()
+            .map_err(|_| DatabaseArtifactError::Backend("invalid artifact space".into()))?;
+        let owner = space_id.did().to_string();
+        let current = database_artifact::Entity::find_by_id((
+            service.to_string(),
+            space.to_string(),
+            name.to_string(),
+        ))
+        .select_only()
+        .column(database_artifact::Column::Revision)
+        .column(database_artifact::Column::CheckpointContentHash)
+        .into_tuple::<(i64, String)>()
+        .one(txn)
+        .await?;
+
+        let mut random = [0u8; 16];
+        rand::rngs::OsRng.fill_bytes(&mut random);
+        let part_id = hex::encode(random);
+        let count = i32::try_from(size.div_ceil(CHUNK_BYTES as u64))
+            .map_err(|_| DatabaseArtifactError::StorageLimit)?;
+        txn.execute(statement(
+            "INSERT INTO artifact_account(owner) VALUES($1) ON CONFLICT DO NOTHING",
+            vec![owner.clone().into()],
+        ))
+        .await?;
+        let reserved = txn
+            .query_one(statement(
+                "SELECT artifact_reserve_part($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) AS admitted",
+                vec![
+                    service.into(),
+                    space.into(),
+                    name.into(),
+                    part_id.clone().into(),
+                    owner.clone().into(),
+                    (size as i64).into(),
+                    count.into(),
+                    current.as_ref().map(|(r, _)| *r).into(),
+                    current.as_ref().map(|(_, h)| h.clone()).into(),
+                    false.into(),
+                ],
+            ))
+            .await?
+            .ok_or(DatabaseArtifactError::ArtifactChanged)?;
+        if !reserved.try_get::<bool>("", "admitted")? {
+            return Err(DatabaseArtifactError::StorageLimit);
+        }
+
+        let mut file = tokio::fs::File::open(snapshot.path())
+            .await
+            .map_err(io_error)?;
+        let mut hasher = Blake3Hasher::new();
+        let mut total = 0u64;
+        let mut ordinal = 0i32;
+        loop {
+            let mut buffer = vec![0u8; CHUNK_BYTES];
+            let mut used = 0;
+            while used < buffer.len() {
+                let n = file.read(&mut buffer[used..]).await.map_err(io_error)?;
+                if n == 0 {
+                    break;
+                }
+                used += n;
+            }
+            if used == 0 {
+                break;
+            }
+            total += used as u64;
+            if total > size {
+                return Err(DatabaseArtifactError::StorageLimit);
+            }
+            buffer.truncate(used);
+            hasher.update(&buffer);
+            let inserted = txn
+                .execute(statement(
+                    "INSERT INTO artifact_chunk(service,space,name,part_id,ordinal,payload) SELECT $1,$2,$3,$4,$5,$6 FROM artifact_part WHERE service=$1 AND space=$2 AND name=$3 AND part_id=$4 AND state='uploading'",
+                    vec![
+                        service.into(),
+                        space.into(),
+                        name.into(),
+                        part_id.clone().into(),
+                        ordinal.into(),
+                        buffer.into(),
+                    ],
+                ))
+                .await?;
+            if inserted.rows_affected() != 1 {
+                return Err(DatabaseArtifactError::ArtifactChanged);
+            }
+            ordinal += 1;
+        }
+        if total != size || ordinal != count {
+            return Err(DatabaseArtifactError::SizeMismatch {
+                part: ArtifactPart::Checkpoint.as_str(),
+                expected: size,
+                actual: total,
+            });
+        }
+        let cid = hasher.finalize().to_cid(0x55).to_string();
+        let sealed = txn
+            .execute(statement(
+                r#"
+UPDATE artifact_part p SET state='sealed',content_hash=$5
+WHERE service=$1 AND space=$2 AND name=$3 AND part_id=$4 AND state='uploading'
+ AND (SELECT count(*) FROM artifact_chunk c WHERE
+ (c.service,c.space,c.name,c.part_id)=(p.service,p.space,p.name,p.part_id))=p.chunk_count
+ AND (SELECT COALESCE(sum(octet_length(payload)),0) FROM artifact_chunk c WHERE
+ (c.service,c.space,c.name,c.part_id)=(p.service,p.space,p.name,p.part_id))=p.size_bytes
+"#,
+                vec![
+                    service.into(),
+                    space.into(),
+                    name.into(),
+                    part_id.clone().into(),
+                    cid.clone().into(),
+                ],
+            ))
+            .await?;
+        if sealed.rows_affected() != 1 {
+            return Err(DatabaseArtifactError::ArtifactChanged);
+        }
+        let revision = current
+            .as_ref()
+            .map_or(min_revision, |(r, _)| (r + 1).max(min_revision));
+        let now = OffsetDateTime::now_utc()
+            .format(&Rfc3339)
+            .expect("timestamp");
+        let sql = if current.is_some() {
+            r#"WITH owner_lock AS MATERIALIZED (SELECT owner FROM artifact_account
+ WHERE owner=(SELECT owner FROM artifact_part WHERE service=$1 AND space=$2 AND name=$3 AND part_id=$4) FOR UPDATE),
+ ready AS (SELECT p.part_id FROM artifact_part p CROSS JOIN owner_lock
+ WHERE service=$1 AND space=$2 AND name=$3 AND part_id=$4 AND state='sealed' FOR UPDATE OF p)
+UPDATE database_artifact SET checkpoint_part_id=$4,delta_part_id=NULL,
+ revision=$5,content_hash=$6,checkpoint_content_hash=$6,size_bytes=$7,
+ checkpoint_size_bytes=$7,payload=''::bytea,delta_payload=NULL,
+ delta_content_hash=NULL,delta_size_bytes=0,storage_mode='checkpoint-parts-v1',
+ payload_encoding=NULL,delta_encoding=NULL,manifest=NULL,frozen=false,
+ layout_generation=layout_generation+1,updated_at=$8
+WHERE service=$1 AND space=$2 AND name=$3
+ AND NOT frozen
+ AND EXISTS(SELECT 1 FROM ready)"#
+        } else {
+            r#"WITH owner_lock AS MATERIALIZED (SELECT owner FROM artifact_account
+ WHERE owner=(SELECT owner FROM artifact_part WHERE service=$1 AND space=$2 AND name=$3 AND part_id=$4) FOR UPDATE),
+ ready AS (SELECT p.part_id FROM artifact_part p CROSS JOIN owner_lock
+ WHERE service=$1 AND space=$2 AND name=$3 AND part_id=$4 AND state='sealed' FOR UPDATE OF p)
+INSERT INTO database_artifact(service,space,name,checkpoint_part_id,revision,content_hash,
+ checkpoint_content_hash,size_bytes,checkpoint_size_bytes,payload,backend,storage_mode,
+ created_at,updated_at,delta_size_bytes,frozen,layout_generation)
+SELECT $1,$2,$3,$4,$5,$6,$6,$7,$7,''::bytea,'storage.database','checkpoint-parts-v1',$8,$8,0,false,1
+FROM ready ON CONFLICT DO NOTHING"#
+        };
+        if txn
+            .execute(statement(
+                sql,
+                vec![
+                    service.into(),
+                    space.into(),
+                    name.into(),
+                    part_id.into(),
+                    revision.into(),
+                    cid.clone().into(),
+                    (size as i64).into(),
+                    now.clone().into(),
+                ],
+            ))
+            .await?
+            .rows_affected()
+            != 1
+        {
+            return Err(DatabaseArtifactError::ArtifactChanged);
+        }
+        drop_wal_marks_on(txn, service, space, name).await?;
+        Ok(ArtifactMeta {
+            revision,
+            size_bytes: size as i64,
+            content_hash: cid.clone(),
+            checkpoint_content_hash: cid,
+            checkpoint_size_bytes: size as i64,
+            delta_content_hash: None,
+            delta_size_bytes: 0,
+            updated_at: now,
+            storage_mode: "checkpoint-parts-v1".into(),
+            backend: "storage.database".into(),
+            payload_encoding: None,
+            delta_encoding: None,
+            manifest: None,
+        })
+    }
+
     pub(super) async fn write_chunk_file(
         &self,
         service: &str,
