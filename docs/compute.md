@@ -89,6 +89,9 @@ any other function or schema is refused.
   response leaves the daily counters unchanged.
 - Compute runs on PostgreSQL or SQLite. A node configured with a MySQL database
   refuses to start with compute enabled.
+- Compute runs in single-host mode. A node with `[replication] enabled = true`
+  refuses to start with compute enabled, and binding roots are stored without a
+  host-log entry, so they stay on the host that registered the binding.
 
 ## Host requirements
 
@@ -98,7 +101,7 @@ syscall filter before launching worker threads. With
 `network_isolation = "required"` the host and its container runtime must allow
 user/network namespacing; otherwise each call returns a setup error that names the isolation step.
 The worker's `IsolationReport` (`networkNamespace`, `noNewPrivs`, `rlimits`,
-`filesystemIsolated`) shows what each call applied.
+`filesystemIsolated`, `landlock`) shows what each call applied.
 
 ## Precompilation
 
