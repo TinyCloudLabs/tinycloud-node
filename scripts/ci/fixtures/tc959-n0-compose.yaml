@@ -179,7 +179,7 @@ services:
       ROCKET_MAX_BLOCKING: "4096"
 
   dstack-ingress:
-    image: ghcr.io/tinycloudlabs/tinycloud-node-ingress@sha256:7e5dc37a04ad45a900b5da2761368ddad28b2c126a7240e1f50a813e2e875e9d
+    image: ghcr.io/tinycloudlabs/tinycloud-node-ingress@sha256:646b24738b6695966730d681ceda963e4a0f52659754847a8783523424010cda
     ports:
       - "443:443"
     depends_on:
