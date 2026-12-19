@@ -901,7 +901,11 @@ Before any CVM mutation the workflow requires:
   is refused by the version guard);
 - the main compose, with its one node digest replaced by 64 zeros, to hash
   to the reviewed N0 template
-  **`3fc1fa20668ccee6cd46428fbfba5a2a2d8d747b2625f156e21c320eddb63e53`**
+  **`4016091b3728820b3b52fadcecd2476d4a235931f4bd0ce4aea3796570b44586`**
+  (raw `7ed25ae06d3dfce4bda73a640f128fee06d5d8d764628d07e99f724801beb6fa` normalized). Before the hosted Asymmetric Compute env settings, the template was
+  `22f2e0cd7514482f4b0910a0aa920a3ec71d4c8e8b78054e4dd73000b854ab74`
+  (raw `7aa7b4eb…` normalized). Before the TC-2518 OpenSSL 3.5 ingress digest pin, the template was
+  `3fc1fa20668ccee6cd46428fbfba5a2a2d8d747b2625f156e21c320eddb63e53`
   (raw `53d7b7ede5a481372324dedb234c3c9d4f99be0da16dd16aabd4b2f2ccefc409` normalized). Before the TC-1491 P4.5 `sql_store_plaintext_uploads_enabled` diagnostic in the Vector config, the template was
   `2f9fb3b94640fe3e9c530b3894819103c3cb7a91b12ead501ee0840e44151573`
   (raw `86e5a50661a6e433f9e1825db908d14022d218169e649826d009f42454a20871` normalized). Before the Option B Stage 1 partitioned read-audit and Part 2B bounded retention pruner env settings, the template was
@@ -1209,8 +1213,8 @@ gh workflow run docker.yml -R TinyCloudLabs/tinycloud-node --ref main \
 
 The served/OCI identity remains **1.20.6-dstack / e18578ff9162986ddd813259c60f73866e3e60d1**.
 With the template lock on main this redeploys exactly main's raw compose
-`86e5a50661a6e433f9e1825db908d14022d218169e649826d009f42454a20871`
-(main's reviewed N0 compose without the TC-3838 `ssh-gateway` service, with the durable deletion-ledger backup Vector config, and with Option B Stage 1 partitioned read-audit plus Part 2B bounded retention pruner env settings), whatever digest
+`7ed25ae06d3dfce4bda73a640f128fee06d5d8d764628d07e99f724801beb6fa`
+(main's reviewed N0 compose without the TC-3838 `ssh-gateway` service, with the durable deletion-ledger backup Vector config, Option B Stage 1 partitioned read-audit plus Part 2B bounded retention pruner env settings, the TC-1491 P4.5 `sql_store_plaintext_uploads_enabled` diagnostic, the TC-2518 OpenSSL 3.5 ingress pin, and hosted Asymmetric Compute env settings), whatever digest
 main's template currently pins. **Since TC-3554 only 1.26.15 or later boots
 on this compose, and only once the database holds the `root_wrap` blob:**
 1.26.14 needs the sidecar this compose lacks,

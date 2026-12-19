@@ -5,10 +5,10 @@
     {
       "name": "tinycloud-node-compute-enabled",
       "surface": "[compute].enabled",
-      "prodState": "off",
+      "prodState": "on",
       "owner": "Amos",
       "targetFlipDate": "2026-12-24",
-      "reason": "Asymmetric Compute worker runtime, node-managed signing keys, and credential-binding routes ship off by default behind [compute].enabled pending companion SDK and client deployment."
+      "reason": "Asymmetric Compute worker runtime, node-managed signing keys, and credential-binding routes are enabled in production on the hosted TEE node compose."
     },
     {
       "name": "sql_store.enabled",

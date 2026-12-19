@@ -129,6 +129,11 @@ fn lock_filesystem_platform(
 }
 
 #[cfg(target_os = "linux")]
+fn is_landlock_probe_unavailable(errno: Option<libc::c_int>) -> bool {
+    matches!(errno, Some(libc::ENOSYS | libc::EOPNOTSUPP | libc::EPERM))
+}
+
+#[cfg(target_os = "linux")]
 #[allow(unsafe_code)]
 fn apply_landlock_deny_all() -> Result<bool, WorkerError> {
     const SYS_LANDLOCK_CREATE_RULESET: libc::c_long = 444;
@@ -167,7 +172,7 @@ fn apply_landlock_deny_all() -> Result<bool, WorkerError> {
     };
     if abi < 0 {
         let err = std::io::Error::last_os_error();
-        if matches!(err.raw_os_error(), Some(libc::ENOSYS | libc::EOPNOTSUPP)) {
+        if is_landlock_probe_unavailable(err.raw_os_error()) {
             return Ok(false);
         }
         return Err(WorkerError::Isolation(format!(
@@ -586,6 +591,28 @@ mod tests {
                     + 1
                     + filter.iter().position(|x| std::ptr::eq(x, insn)).unwrap()
                     == allow_idx));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn landlock_probe_error_classification_allows_seccomp_fallback() {
+        for errno in [libc::ENOSYS, libc::EOPNOTSUPP, libc::EPERM] {
+            assert!(
+                super::is_landlock_probe_unavailable(Some(errno)),
+                "expected errno {errno} to fall back to seccomp-bpf"
+            );
+        }
+        for errno in [
+            Some(libc::EINVAL),
+            Some(libc::EACCES),
+            Some(libc::ENOMEM),
+            None,
+        ] {
+            assert!(
+                !super::is_landlock_probe_unavailable(errno),
+                "expected errno {errno:?} to fail closed"
+            );
         }
     }
 
