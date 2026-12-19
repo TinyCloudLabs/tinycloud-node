@@ -1310,40 +1310,47 @@ async fn app_with_control_inner(
     // TC-3554: a `DstackKmsEpoch` root opens from the database's `root_wrap`
     // blob, so that source connects the database itself; nothing else
     // touches it before the identity checks below pass.
-    let (key_setup, early_database): (StaticSecret, Option<RecoveringConnection>) =
-        match &tinycloud_config.keys.source {
-            #[cfg(feature = "dstack")]
-            Keys::DstackKmsEpoch(source) => {
-                let (root, database) =
-                    Box::pin(dstack_kms::wrapped_node_root(&source.legacy, || {
-                        connect_database(&tinycloud_config)
-                    }))
-                    .await?;
-                (root, Some(database))
-            }
-            keys => match Box::pin(resolve_keys(keys, &tinycloud_config.tee)).await? {
-                Some(key_setup) => (key_setup, None),
-                None => {
-                    // The node's stored identity, generated on its first start. The
-                    // control plane only probed it at spawn, so publish what serve
-                    // resolved.
-                    let identity = key_provider::resolve_identity_state(
-                        Some(&tinycloud_config.keys),
-                        &tinycloud_config.storage.datadir,
-                        IdentityPurpose::Serve,
-                    )?;
-                    if let Some(control) = control.as_ref() {
-                        control
-                            .set_identity_snapshot(key_provider::identity_snapshot(&identity))
-                            .await;
-                    }
-                    let key_setup = identity
-                        .secret
-                        .ok_or_else(|| anyhow::anyhow!("node identity is not ready"))?;
-                    (key_setup, None)
+    let (key_setup, early_database, key_custody_lock): (
+        StaticSecret,
+        Option<RecoveringConnection>,
+        Option<key_provider::KeyCustodyLock>,
+    ) = match &tinycloud_config.keys.source {
+        #[cfg(feature = "dstack")]
+        Keys::DstackKmsEpoch(source) => {
+            let (root, database) = Box::pin(dstack_kms::wrapped_node_root(&source.legacy, || {
+                connect_database(&tinycloud_config)
+            }))
+            .await?;
+            (root, Some(database), None)
+        }
+        keys => match Box::pin(resolve_keys(keys, &tinycloud_config.tee)).await? {
+            Some(key_setup) => (key_setup, None, None),
+            None => {
+                // Acquire the shared key-custody lock only after TEE/static
+                // checks pass and we enter local key-provider custody, holding
+                // it for the lifetime of Rocket so key migration never overlaps
+                // an active `serve` instance.
+                let lock = key_provider::acquire_key_serve_lock(&tinycloud_config.storage.datadir)?;
+                // The node's stored identity, generated on its first start. The
+                // control plane only probed it at spawn, so publish what serve
+                // resolved.
+                let identity = key_provider::resolve_identity_state(
+                    Some(&tinycloud_config.keys),
+                    &tinycloud_config.storage.datadir,
+                    IdentityPurpose::Serve,
+                )?;
+                if let Some(control) = control.as_ref() {
+                    control
+                        .set_identity_snapshot(key_provider::identity_snapshot(&identity))
+                        .await;
                 }
-            },
-        };
+                let key_setup = identity
+                    .secret
+                    .ok_or_else(|| anyhow::anyhow!("node identity is not ready"))?;
+                (key_setup, None, Some(lock))
+            }
+        },
+    };
     // TC-3554: a pinned node DID is checked before anything uses the key or
     // writes to the database (other than `root_wrap`), and for every other
     // key source before the database is opened.
@@ -2172,6 +2179,7 @@ async fn app_with_control_inner(
         replicator,
         lifecycle,
         threshold_share_guard,
+        key_custody_lock,
         deletion_ledger_backup,
         archive_store,
         archive_provider,
@@ -2261,6 +2269,7 @@ struct RocketBuildInputs<'a> {
         Arc<space_purge_executor::PurgeStores>,
     )>,
     threshold_share_guard: Option<threshold_share::ThresholdShareGuard>,
+    key_custody_lock: Option<key_provider::KeyCustodyLock>,
     deletion_ledger_backup:
         Option<Arc<storage::deletion_ledger_backup::DeletionLedgerBackupCoordinator>>,
     archive_store: Option<crate::storage::read_audit_archive::ReadAuditArchiveStoreHandle>,
@@ -2316,6 +2325,7 @@ fn build_rocket(inputs: RocketBuildInputs<'_>) -> Rocket<Build> {
         replicator,
         lifecycle,
         threshold_share_guard,
+        key_custody_lock,
         deletion_ledger_backup,
         archive_store,
         archive_provider,
@@ -2955,6 +2965,10 @@ fn build_rocket(inputs: RocketBuildInputs<'_>) -> Rocket<Build> {
     // guard.
     let rocket = match threshold_share_guard {
         Some(guard) => rocket.manage(guard),
+        None => rocket,
+    };
+    let rocket = match key_custody_lock {
+        Some(lock) => rocket.manage(lock),
         None => rocket,
     };
     let rocket = match deletion_ledger_backup {
