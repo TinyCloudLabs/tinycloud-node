@@ -921,7 +921,9 @@ jobs:
           # 70c71aa0… / 8e602959… with the sidecar, 417719648a0c… / d6af7a70… before TC-3554,
           # 5419a6fb… before TC-1491, d703d69b… before TC-2917, 298ea356… before TC-2346,
           # 192dfb7e… before TC-1777), its single node digest normalized to 64 zeros.
-          n0_template_hash = '3fc1fa20668ccee6cd46428fbfba5a2a2d8d747b2625f156e21c320eddb63e53'
+          # TC-2518: OpenSSL 3.5 / X25519MLKEM768 dstack-ingress digest pin
+          # (raw 7aa7b4eb… / 22f2e0cd…; prior 3fc1fa20… was before the ingress pin)
+          n0_template_hash = '22f2e0cd7514482f4b0910a0aa920a3ec71d4c8e8b78054e4dd73000b854ab74'
           node_pin = re.compile(rb'(?m)^    image: ghcr\.io/tinycloudlabs/tinycloud-node@sha256:([0-9a-f]{64})$')
           def n0_template(raw):
               pins = list(node_pin.finditer(raw))
