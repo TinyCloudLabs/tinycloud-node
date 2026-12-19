@@ -9,6 +9,22 @@
       "owner": "Amos",
       "targetFlipDate": "2026-12-24",
       "reason": "Asymmetric Compute worker runtime, node-managed signing keys, and credential-binding routes ship off by default behind [compute].enabled pending companion SDK and client deployment."
+    },
+    {
+      "name": "sql_store.enabled",
+      "surface": "[sql_store].enabled",
+      "prodState": "off",
+      "owner": "Clarissa",
+      "targetFlipDate": "2027-01-07",
+      "reason": "Staged TC-1491 S3 SQLite master rollout gated on live S3 conditional PUT probe and CVM disk headroom verification."
+    },
+    {
+      "name": "sql_store.allow_plaintext",
+      "surface": "[sql_store].allow_plaintext",
+      "prodState": "off",
+      "owner": "Clarissa",
+      "targetFlipDate": "2027-01-07",
+      "reason": "Opt-in local dev/test override when at_rest is disabled; production deployments keep false so sql/v1 objects are TCE1-encrypted."
     }
   ]
 }
