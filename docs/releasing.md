@@ -901,7 +901,9 @@ Before any CVM mutation the workflow requires:
   is refused by the version guard);
 - the main compose, with its one node digest replaced by 64 zeros, to hash
   to the reviewed N0 template
-  **`2f9fb3b94640fe3e9c530b3894819103c3cb7a91b12ead501ee0840e44151573`**
+  **`3fc1fa20668ccee6cd46428fbfba5a2a2d8d747b2625f156e21c320eddb63e53`**
+  (raw `53d7b7ede5a481372324dedb234c3c9d4f99be0da16dd16aabd4b2f2ccefc409` normalized). Before the TC-1491 P4.5 `sql_store_plaintext_uploads_enabled` diagnostic in the Vector config, the template was
+  `2f9fb3b94640fe3e9c530b3894819103c3cb7a91b12ead501ee0840e44151573`
   (raw `86e5a50661a6e433f9e1825db908d14022d218169e649826d009f42454a20871` normalized). Before the Option B Stage 1 partitioned read-audit and Part 2B bounded retention pruner env settings, the template was
   `28406d30cb9e4871fc84132666d86f3719610b79d2dbaffbed4e1682b0c79829`
   (raw `6ae2653c206ea5fe7e50ef999d85a228277d3e0feeda2674b008654ea9132143` normalized). Before the durable deletion-ledger backup events (`deletion_ledger_backup_succeeded`, `deletion_ledger_backup_failed`) in the Vector config, the template was

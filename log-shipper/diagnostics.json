@@ -116,6 +116,7 @@
     "store-master backstop rotation failed": "store_master_backstop_rotation_failed",
     "sql_store: a store-master database has no working copy": "shadow_local_working_copy_missing",
     "sql_store local source could not read a working copy": "shadow_local_read_failed",
+    "sql_store.allow_plaintext = true enabled: uploading unencrypted SQL objects because at_rest is disabled": "sql_store_plaintext_uploads_enabled",
     "database connection lost": "db_connection_lost",
     "database client statement timed out": "db_client_statement_timeout",
     "retries suppressed after a database overload signal": "db_retries_suppressed",

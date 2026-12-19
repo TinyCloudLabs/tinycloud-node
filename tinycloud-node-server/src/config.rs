@@ -266,6 +266,21 @@ impl Config {
         self.retention
             .validate_read_audit_archive(&self.storage.data_store_location())
     }
+
+    /// Fail closed unless at-rest encryption is configured before `[sql_store]` uploads run,
+    /// or `sql_store.allow_plaintext` is explicitly opted in for local/dev testing.
+    pub fn validate_sql_store_encryption(&self) -> Result<(), String> {
+        if self.sql_store.enabled
+            && !self.sql_store.allow_plaintext
+            && !crate::at_rest::enabled(&self.at_rest)
+        {
+            return Err(
+                "sql_store.enabled = true requires at_rest encryption to be enabled and unlocked (or set sql_store.allow_plaintext = true for unencrypted tests)"
+                    .into(),
+            );
+        }
+        Ok(())
+    }
 }
 
 /// Recorded column reads may require encrypted storage when explicitly enabled.
@@ -1997,6 +2012,9 @@ pub struct SqlStoreConfig {
     /// Disk bytes the local upload spool may hold. Captures are shed before the spool would exceed this.
     #[serde(default = "default_sql_store_spool_cap")]
     pub spool_cap: ByteUnit,
+    /// Allow plaintext SQL store uploads when `at_rest` keys are absent (off by default, fail closed).
+    #[serde(default)]
+    pub allow_plaintext: bool,
 }
 
 /// History window per tier id (`free`, `paid`, ...). Absent keeps everything.
@@ -2071,6 +2089,7 @@ impl Default for SqlStoreConfig {
             snapshot_min_interval_secs: default_sql_store_snapshot_min_interval_secs(),
             daily_upload_byte_budget: default_sql_store_daily_upload_byte_budget(),
             spool_cap: default_sql_store_spool_cap(),
+            allow_plaintext: false,
         }
     }
 }

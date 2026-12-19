@@ -983,6 +983,9 @@ pub fn resolve_runtime_config(tinycloud_config: &Config) -> Result<Config> {
         .validate_retention_read_audit_archive()
         .map_err(anyhow::Error::msg)?;
     resolved
+        .validate_sql_store_encryption()
+        .map_err(anyhow::Error::msg)?;
+    resolved
         .validate_space_lifecycle()
         .map_err(anyhow::Error::msg)?;
     resolved
@@ -1368,41 +1371,8 @@ async fn app_with_control_inner(
         signed_urls::SignedUrlRuntime::new(key_setup.derive_key(b"tinycloud/kv/signed-urls"));
 
     // Initialize TEE context if running in dstack mode
-    let tee_context: Option<TeeContext> = {
-        #[cfg(feature = "dstack")]
-        {
-            if dstack::is_available() {
-                match dstack::get_info().await {
-                    Ok(info) => {
-                        ::tracing::info!(
-                            app_id = %info.app_id,
-                            compose_hash = %info.compose_hash,
-                            "Running in dstack TEE mode"
-                        );
-                        Some(TeeContext {
-                            app_id: info.app_id,
-                            compose_hash: info.compose_hash,
-                            instance_id: info.instance_id,
-                            enforcer_did: key_setup.node_did(),
-                        })
-                    }
-                    Err(e) => {
-                        // TC-887: at-rest must not boot as non-TEE when it
-                        // can't tell; that would skip its TEE checks.
-                        at_rest::refuse_unknown_tee(&tinycloud_config.at_rest, &e)?;
-                        ::tracing::warn!("dstack socket available but get_info failed: {}", e);
-                        None
-                    }
-                }
-            } else {
-                None
-            }
-        }
-        #[cfg(not(feature = "dstack"))]
-        {
-            None
-        }
-    };
+    let tee_context: Option<TeeContext> =
+        resolve_dstack_tee_context(&tinycloud_config.at_rest, &key_setup.node_did()).await?;
     // Test-only, key-derived fallback for hosts with no real dstack TEE
     // (local dev, canonical local-launch harnesses). Gated by the
     // `local-tee` feature, which is never part of a production build. It
@@ -1845,6 +1815,7 @@ async fn app_with_control_inner(
     if sql_store_enabled {
         sql_service = sql_service.with_store_master_gate(sql_store_gate.clone());
     }
+    let sql_store_encryption = validate_sql_store_boot(&tinycloud_config, &at_rest_runtime)?;
     let (sql_store_shadow, cutover_coordinator) = if sql_store_enabled
         && !sql_store_allowlist.is_empty()
     {
@@ -1883,6 +1854,7 @@ async fn app_with_control_inner(
             tinycloud.space_purge_fence().cloned(),
             Some(sql_store_gate.clone()),
             Some(sql_service.clone()),
+            sql_store_encryption.clone(),
         )
         .await
         .map_err(|e| anyhow::anyhow!("{e}"))?;
@@ -1904,6 +1876,7 @@ async fn app_with_control_inner(
                         restore_metrics: Arc::new(
                             tinycloud_core::sql::store::shadow::metrics::NoopMetrics,
                         ),
+                        encryption: sql_store_encryption.clone(),
                     },
                     tinycloud_core::sql::store::cutover::CutoverConfig {
                         initial_cutovers_paused: tinycloud_config.sql_store.cutovers_paused,
@@ -2185,6 +2158,28 @@ async fn app_with_control_inner(
     }))
 }
 
+fn unlocked_at_rest_provider(
+    feature: &str,
+    cfg: &config::Config,
+    at_rest_runtime: &at_rest::AtRestRuntime,
+) -> anyhow::Result<Arc<dyn tinycloud_core::at_rest::DataKeyProvider>> {
+    if !at_rest::enabled(&cfg.at_rest) {
+        anyhow::bail!("{feature} requires at_rest encryption to be enabled and unlocked");
+    }
+    let provider = at_rest_runtime.provider().ok_or_else(|| {
+        anyhow::anyhow!("{feature} requires an initialized at_rest DataKeyProvider")
+    })?;
+    if let Some(keyring) = at_rest_runtime.keyring() {
+        if keyring.state() != tinycloud_core::at_rest::KeyringState::Unlocked {
+            anyhow::bail!("{feature} refuses to boot while at_rest keyring is locked");
+        }
+    }
+    provider.object_name_key().map_err(|e| {
+        anyhow::anyhow!("{feature} requires an unlocked at_rest DataKeyProvider: {e}")
+    })?;
+    Ok(provider)
+}
+
 fn validate_read_audit_archive_boot(
     cfg: &config::Config,
     at_rest_runtime: &at_rest::AtRestRuntime,
@@ -2192,29 +2187,131 @@ fn validate_read_audit_archive_boot(
     if !cfg.retention.read_audit_archive.enabled {
         return Ok(None);
     }
-    if !at_rest::enabled(&cfg.at_rest) {
-        anyhow::bail!(
-            "retention.read_audit_archive.enabled = true requires at_rest encryption to be enabled and unlocked"
-        );
+    unlocked_at_rest_provider(
+        "retention.read_audit_archive.enabled = true",
+        cfg,
+        at_rest_runtime,
+    )
+    .map(Some)
+}
+
+fn validate_sql_store_boot(
+    cfg: &config::Config,
+    at_rest_runtime: &at_rest::AtRestRuntime,
+) -> anyhow::Result<Option<Arc<dyn tinycloud_core::at_rest::DataKeyProvider>>> {
+    if !cfg.sql_store.enabled {
+        return Ok(None);
     }
-    let provider = at_rest_runtime.provider().ok_or_else(|| {
-        anyhow::anyhow!(
-            "retention.read_audit_archive.enabled = true requires an initialized at_rest DataKeyProvider"
-        )
-    })?;
-    if let Some(keyring) = at_rest_runtime.keyring() {
-        if keyring.state() != tinycloud_core::at_rest::KeyringState::Unlocked {
-            anyhow::bail!(
-                "retention.read_audit_archive.enabled = true refuses to boot while at_rest keyring is locked"
+    match unlocked_at_rest_provider("sql_store.enabled = true", cfg, at_rest_runtime) {
+        Ok(provider) => Ok(Some(provider)),
+        Err(err) if cfg.sql_store.allow_plaintext && !at_rest::enabled(&cfg.at_rest) => {
+            ::tracing::warn!(
+                reason = %err,
+                "sql_store.allow_plaintext = true enabled: uploading unencrypted SQL objects because at_rest is disabled"
             );
+            Ok(None)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+async fn resolve_dstack_tee_context(
+    at_rest_cfg: &config::AtRestConfig,
+    enforcer_did: &str,
+) -> Result<Option<TeeContext>> {
+    #[cfg(feature = "dstack")]
+    {
+        if dstack::is_available() {
+            match dstack::get_info().await {
+                Ok(info) => {
+                    ::tracing::info!(
+                        app_id = %info.app_id,
+                        compose_hash = %info.compose_hash,
+                        "Running in dstack TEE mode"
+                    );
+                    Ok(Some(TeeContext {
+                        app_id: info.app_id,
+                        compose_hash: info.compose_hash,
+                        instance_id: info.instance_id,
+                        enforcer_did: enforcer_did.to_owned(),
+                    }))
+                }
+                Err(e) => {
+                    // TC-887: at-rest must not boot as non-TEE when it
+                    // can't tell; that would skip its TEE checks.
+                    at_rest::refuse_unknown_tee(at_rest_cfg, &e)?;
+                    ::tracing::warn!("dstack socket available but get_info failed: {}", e);
+                    Ok(None)
+                }
+            }
+        } else {
+            Ok(None)
         }
     }
-    provider.object_name_key().map_err(|e| {
-        anyhow::anyhow!(
-            "retention.read_audit_archive.enabled = true requires an unlocked at_rest DataKeyProvider: {e}"
-        )
-    })?;
-    Ok(Some(provider))
+    #[cfg(not(feature = "dstack"))]
+    {
+        let _ = (at_rest_cfg, enforcer_did);
+        Ok(None)
+    }
+}
+
+pub(crate) async fn unlock_cli_at_rest(
+    config: &Config,
+    conn: &RecoveringConnection,
+) -> Result<Option<Arc<dyn tinycloud_core::at_rest::DataKeyProvider>>> {
+    if !at_rest::enabled(&config.at_rest) {
+        return Ok(None);
+    }
+    let root_env = at_rest::RootEnv::for_boot()?;
+    let (node_root_bytes, enforcer_did): (Vec<u8>, String) = match &config.keys.source {
+        #[cfg(feature = "dstack")]
+        Keys::DstackKmsEpoch(source) => {
+            let db = conn.clone();
+            let secret = dstack_kms::wrapped_node_root(&source.legacy, move || {
+                let db = db.clone();
+                async move { Ok(db) }
+            })
+            .await?;
+            (secret.as_bytes().to_vec(), secret.node_did())
+        }
+        keys => match Box::pin(resolve_keys(keys, &config.tee)).await? {
+            Some(secret) => (secret.as_bytes().to_vec(), secret.node_did()),
+            None => {
+                let identity = key_provider::resolve_identity_state(
+                    Some(&config.keys),
+                    &config.storage.datadir,
+                    IdentityPurpose::Probe,
+                )?;
+                match identity.secret {
+                    Some(secret) => (secret.as_bytes().to_vec(), secret.node_did()),
+                    None => {
+                        if config.at_rest.root_source == config::AtRestRootSource::Escrow {
+                            anyhow::bail!("node identity is required to unlock escrow at_rest keys")
+                        }
+                        (vec![0u8; 32], identity.node_did.unwrap_or_default())
+                    }
+                }
+            }
+        },
+    };
+    let runtime = at_rest::AtRestRuntime::new(&config.at_rest);
+    runtime.declare_seal_path(at_rest::SealPath::Blocks);
+    runtime.declare_seal_path(at_rest::SealPath::SqlArtifacts);
+    let tee_context = resolve_dstack_tee_context(&config.at_rest, &enforcer_did).await?;
+    Box::pin(at_rest::setup(
+        &runtime,
+        &config.at_rest,
+        &config.storage,
+        &node_root_bytes,
+        &root_env,
+        conn.clone(),
+        None,
+        None,
+        tee_context.as_ref(),
+        dstack_indication(&config.tee),
+    ))
+    .await?;
+    unlocked_at_rest_provider("sql-store restore-check", config, &runtime).map(Some)
 }
 
 struct RocketBuildInputs<'a> {
@@ -6208,6 +6305,131 @@ mod retention_archive_sweep_tests {
         assert!(windows[0].end <= cutoff);
         assert_eq!(windows[1].name, "read_audit_event_w2026w50");
         assert!(windows[1].end > cutoff);
+    }
+}
+
+#[cfg(test)]
+mod validate_sql_store_encryption_tests {
+    use super::*;
+    use tinycloud_core::migrations::Migrator;
+    use tinycloud_core::sea_orm::Database;
+    use tinycloud_core::sea_orm_migration::MigratorTrait;
+
+    fn declared_runtime(cfg: &config::AtRestConfig) -> std::sync::Arc<at_rest::AtRestRuntime> {
+        let runtime = at_rest::AtRestRuntime::new(cfg);
+        runtime.declare_seal_path(at_rest::SealPath::Blocks);
+        runtime.declare_seal_path(at_rest::SealPath::SqlArtifacts);
+        runtime
+    }
+
+    #[tokio::test]
+    async fn sql_store_encryption_validation_requires_at_rest_unless_allow_plaintext() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = config::Config::default();
+        cfg.storage.datadir = tmp.path().join("data");
+        cfg.storage.resolve();
+        cfg.sql_store.enabled = true;
+        cfg.sql_store.allow_plaintext = false;
+        cfg.at_rest.mode = tinycloud_core::at_rest::AtRestMode::Off;
+
+        let err = cfg.validate_sql_store_encryption().unwrap_err();
+        assert!(err.contains("at_rest"), "{err}");
+
+        let uninit = at_rest::AtRestRuntime::new(&cfg.at_rest);
+        assert!(validate_sql_store_boot(&cfg, &uninit).is_err());
+
+        // Opt-in plaintext escape hatch warns and proceeds when `at_rest` is absent.
+        cfg.sql_store.allow_plaintext = true;
+        assert!(cfg.validate_sql_store_encryption().is_ok());
+        assert!(validate_sql_store_boot(&cfg, &uninit).unwrap().is_none());
+
+        // With `allow_plaintext = false`, `mode = "off" + root_source = "env" + chunked_artifacts = true`
+        // satisfies config validation and unlocks the DataKeyProvider for TCE1 SQL store uploads.
+        cfg.sql_store.allow_plaintext = false;
+        cfg.storage.sql.chunked_artifacts = true;
+        cfg.at_rest.mode = tinycloud_core::at_rest::AtRestMode::Off;
+        cfg.at_rest.root_source = config::AtRestRootSource::Env;
+        cfg.validate_sql_store_encryption().unwrap();
+
+        let env_key_bytes: [u8; 32] =
+            std::array::from_fn(|i| (i as u8).wrapping_mul(11).wrapping_add(5));
+        let root_env = at_rest::RootEnv::new(
+            Some(zeroize::Zeroizing::new(base64::encode(env_key_bytes))),
+            None,
+        );
+        at_rest::check_config(
+            &cfg.at_rest,
+            None,
+            at_rest::STORAGE_SEALS_EVERY_WRITE,
+            cfg.storage.sql.chunked_artifacts,
+            at_rest::TeeState {
+                indicated: None,
+                present: false,
+            },
+        )
+        .unwrap();
+
+        let db = Database::connect("sqlite::memory:").await.unwrap();
+        Migrator::up(&db, None).await.unwrap();
+        let seed_conn = tinycloud_core::RecoveringConnection::new(db);
+        let runtime = declared_runtime(&cfg.at_rest);
+        at_rest::setup(
+            &runtime,
+            &cfg.at_rest,
+            &cfg.storage,
+            &[0x13u8; 32],
+            &root_env,
+            seed_conn.clone(),
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(validate_sql_store_boot(&cfg, &runtime).unwrap().is_some());
+
+        // Locked keyring fails closed even if `at_rest` is enabled.
+        cfg.at_rest.mode = tinycloud_core::at_rest::AtRestMode::Encrypt;
+        cfg.at_rest.root_source = config::AtRestRootSource::Escrow;
+        cfg.at_rest.escrow_none = true;
+        cfg.storage.sql.chunked_artifacts = false;
+        let locked_runtime = declared_runtime(&cfg.at_rest);
+        let root_empty = at_rest::RootEnv::new(None, None);
+        at_rest::setup(
+            &locked_runtime,
+            &cfg.at_rest,
+            &cfg.storage,
+            &[0x13u8; 32],
+            &root_empty,
+            seed_conn.clone(),
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let wrong_node = declared_runtime(&cfg.at_rest);
+        at_rest::setup(
+            &wrong_node,
+            &cfg.at_rest,
+            &cfg.storage,
+            &[0x24u8; 32],
+            &root_empty,
+            seed_conn,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(validate_sql_store_boot(&cfg, &wrong_node).is_err());
+
+        // `allow_plaintext = true` must never downgrade a configured, locked `at_rest` node.
+        cfg.sql_store.allow_plaintext = true;
+        assert!(validate_sql_store_boot(&cfg, &wrong_node).is_err());
     }
 }
 

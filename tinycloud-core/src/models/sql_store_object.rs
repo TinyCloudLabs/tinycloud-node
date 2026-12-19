@@ -28,6 +28,13 @@ pub struct Model {
     #[sea_orm(column_type = "Text")]
     pub key: String,
     pub bytes: i64,
+    /// `None` for legacy plaintext, `Some(1)` for TCE1 (`PayloadEncoding`).
+    pub encoding: Option<i16>,
+    /// Lowercase hex SHA-256 of the plaintext before encryption (`None` for legacy plaintext).
+    #[sea_orm(column_type = "Text", nullable)]
+    pub plaintext_sha256: Option<String>,
+    /// Plaintext byte length before encryption (`None` for legacy plaintext).
+    pub plaintext_bytes: Option<i64>,
     pub state: String,
     pub created_at: String,
 }

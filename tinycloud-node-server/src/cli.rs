@@ -569,7 +569,10 @@ fn run_node(args: NodeArgs) -> Result<()> {
         NodeCommand::DeletionLedger(args) => run_deletion_ledger(args.command),
         NodeCommand::PurgeLedger(args) => run_purge_ledger(args.command),
         NodeCommand::SqlStore(args) => match args.command {
-            SqlStoreCommand::RestoreCheck(args) => block_on(sql_store_restore_check(args)),
+            SqlStoreCommand::RestoreCheck(args) => {
+                crate::at_rest::RootEnv::take()?.stash();
+                block_on(sql_store_restore_check(args))
+            }
         },
     }
 }

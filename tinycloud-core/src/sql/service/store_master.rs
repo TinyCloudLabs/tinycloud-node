@@ -59,6 +59,7 @@ pub struct StoreRecoveryContext {
     pub lease_ttl: Duration,
     pub lease_safety_margin: Duration,
     pub hydration: Option<HydrationConfig>,
+    pub encryption: Option<Arc<dyn crate::at_rest::DataKeyProvider>>,
 }
 
 /// Summary of an explicit store-master recovery from the object store.
@@ -1049,6 +1050,7 @@ impl SqlService {
             &db_ref,
             frozen_pg_revision,
             config,
+            ctx.encryption.as_deref(),
         )
         .await
         {

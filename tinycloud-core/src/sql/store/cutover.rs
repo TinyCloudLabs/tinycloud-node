@@ -13,6 +13,7 @@ use sea_orm::{DatabaseConnection, TransactionTrait};
 use tokio::sync::Semaphore;
 use tracing::{info, warn};
 
+use super::crypto::{seal_file_for_store, SealTarget};
 use super::hydrate::{
     compute_seed_seq, copy_and_sync_private_file, has_stray_sibling, next_temp_file_path,
     seed_working_copy_at, HydrateStoreError, TempPathGuard,
@@ -36,10 +37,11 @@ use super::policy::SpaceAllowlist;
 use super::shadow::budget::DiskBudget;
 use super::shadow::metrics::{NoopMetrics, RestoreMetrics, RestoreResult};
 use super::shadow::restore::{
-    check_database, materialise, stream_frontier_to_scratch, RestoreDeps,
+    check_database, frontier_plaintext_bytes, materialise, stream_frontier_to_scratch, RestoreDeps,
 };
 use super::shadow::scheduler::SchedulerCleanProbe;
 use super::shadow::source::{PgArtifactSource, ShadowSource};
+use crate::at_rest::{ciphertext_len, DataKeyProvider};
 use crate::database_artifacts::{
     effective_copy_back_cap, freeze_artifact, ArtifactMeta, DatabaseArtifactError,
 };
@@ -216,6 +218,7 @@ pub struct CutoverDeps {
     pub scheduler: Option<SchedulerCleanProbe>,
     pub allowlist: SpaceAllowlist,
     pub restore_metrics: Arc<dyn RestoreMetrics>,
+    pub encryption: Option<Arc<dyn DataKeyProvider>>,
 }
 
 #[cfg(test)]
@@ -361,6 +364,7 @@ impl CutoverCoordinator {
             ))),
             disk: Arc::clone(&self.deps.disk),
             metrics: Arc::clone(&self.deps.restore_metrics),
+            encryption: self.deps.encryption.clone(),
         }
     }
 
@@ -555,15 +559,15 @@ impl CutoverCoordinator {
         }
 
         let cap = effective_copy_back_cap(&**artifacts, "sql", db_ref.space, db_ref.db_id);
-        let max_seen = [
-            meta.size_bytes,
-            meta.checkpoint_size_bytes,
-            i64::try_from(frontier.frontier_bytes).unwrap_or(i64::MAX),
-        ]
-        .into_iter()
-        .filter_map(|v| u64::try_from(v).ok())
-        .max()
-        .unwrap_or(0);
+        let frontier_plain_bytes = frontier_plaintext_bytes(&self.deps.control, db_ref, &frontier)
+            .await
+            .and_then(|n| i64::try_from(n).ok());
+        let max_seen = [meta.size_bytes, meta.checkpoint_size_bytes]
+            .into_iter()
+            .chain(frontier_plain_bytes)
+            .filter_map(|v| u64::try_from(v).ok())
+            .max()
+            .unwrap_or(0);
         if max_seen > cap {
             return Err(CutoverError::SizeCapExceeded {
                 size: max_seen,
@@ -641,6 +645,7 @@ impl CutoverCoordinator {
             &*self.deps.store,
             &self.deps.disk,
             db_ref,
+            self.deps.encryption.as_deref(),
         )
         .await
         .map_err(|e| CutoverError::RestoreCheckFailed(e.to_string()))?;
@@ -775,9 +780,16 @@ impl CutoverCoordinator {
             return Err(CutoverError::ArtifactMovedOn);
         }
 
-        let need = head
-            .total_bytes()
-            .saturating_add(64 * 1024)
+        let base_need = head.total_bytes().saturating_add(64 * 1024);
+        let enc_extra = if self.deps.encryption.is_some() {
+            ciphertext_len(head.checkpoint_bytes)
+                .unwrap_or(u64::MAX)
+                .saturating_add(ciphertext_len(head.delta_bytes).unwrap_or(u64::MAX))
+        } else {
+            0
+        };
+        let need = base_need
+            .saturating_add(enc_extra)
             .min(self.deps.disk.capacity());
         self.deps
             .disk
@@ -819,17 +831,29 @@ impl CutoverCoordinator {
             } else {
                 pg_rev
             };
-            let key = ObjectKey::snapshot(db_ref, &lineage, snap_seq, &copied.sha256)?;
-            self.deps
-                .store
-                .put_file(&key, named.path(), copied.bytes)
-                .await?;
-            records.push(ObjectRecord {
-                key,
-                format: SNAPSHOT_FORMAT.into(),
-                bytes: copied.bytes,
-                created_at: now_timestamp(),
-            });
+            let cipher_named = if self.deps.encryption.is_some() {
+                Some(
+                    reservation
+                        .scratch()
+                        .map_err(|e| CutoverError::Io(e.to_string()))?,
+                )
+            } else {
+                None
+            };
+            let rec = put_maybe_encrypted(
+                &*self.deps.store,
+                self.deps.encryption.as_deref(),
+                db_ref,
+                &lineage,
+                SealTarget::Snapshot { at_seq: snap_seq },
+                SNAPSHOT_FORMAT,
+                named.path(),
+                copied.bytes,
+                copied.sha256,
+                cipher_named.as_ref().map(|n| n.path()),
+            )
+            .await?;
+            records.push(rec);
             snap_seq
         } else {
             current.as_ref().expect("checked").base_seq
@@ -849,24 +873,33 @@ impl CutoverCoordinator {
                 .await
                 .map_err(|e| CutoverError::RestoreCheckFailed(e.to_string()))?;
             drop(tokio_file);
-            let key = ObjectKey::segment(
+            let cipher_named = if self.deps.encryption.is_some() {
+                Some(
+                    reservation
+                        .scratch()
+                        .map_err(|e| CutoverError::Io(e.to_string()))?,
+                )
+            } else {
+                None
+            };
+            let rec = put_maybe_encrypted(
+                &*self.deps.store,
+                self.deps.encryption.as_deref(),
                 db_ref,
                 &lineage,
-                base_seq,
-                base_seq + 1,
-                pg_rev,
-                &copied.sha256,
-            )?;
-            self.deps
-                .store
-                .put_file(&key, named.path(), copied.bytes)
-                .await?;
-            records.push(ObjectRecord {
-                key,
-                format: SEGMENT_FORMAT.into(),
-                bytes: copied.bytes,
-                created_at: now_timestamp(),
-            });
+                SealTarget::Segment {
+                    base_seq,
+                    from_seq: base_seq + 1,
+                    to_seq: pg_rev,
+                },
+                SEGMENT_FORMAT,
+                named.path(),
+                copied.bytes,
+                copied.sha256,
+                cipher_named.as_ref().map(|n| n.path()),
+            )
+            .await?;
+            records.push(rec);
         }
 
         let expected_epoch = current.as_ref().map(|f| f.epoch);
@@ -1021,19 +1054,42 @@ impl CutoverCoordinator {
 
         for attempt in 0..=2 {
             let new_lineage = Lineage::random();
-            let snap_key =
-                ObjectKey::snapshot(db_ref, &new_lineage, prepared_anchor_seq, &local_sha256)?;
-            self.deps
-                .store
-                .put_file(&snap_key, main_path, local_bytes)
-                .await?;
+            let step5_cipher_res = if self.deps.encryption.is_some() {
+                let cipher_cap = ciphertext_len(local_bytes).map_err(|_| {
+                    CutoverError::Store(SqlStoreError::Invalid("plaintext too large for TCE1"))
+                })?;
+                self.deps
+                    .disk
+                    .ensure_dir()
+                    .map_err(|e| CutoverError::Io(e.to_string()))?;
+                let res = self
+                    .deps
+                    .disk
+                    .try_reserve(cipher_cap)
+                    .ok_or_else(|| CutoverError::Io("cutover scratch budget busy".into()))?;
+                let named = res.scratch().map_err(|e| CutoverError::Io(e.to_string()))?;
+                Some((res, named))
+            } else {
+                None
+            };
+            let rec = put_maybe_encrypted(
+                &*self.deps.store,
+                self.deps.encryption.as_deref(),
+                db_ref,
+                &new_lineage,
+                SealTarget::Snapshot {
+                    at_seq: prepared_anchor_seq,
+                },
+                SNAPSHOT_FORMAT,
+                main_path,
+                local_bytes,
+                local_sha256,
+                step5_cipher_res.as_ref().map(|(_, n)| n.path()),
+            )
+            .await?;
+            drop(step5_cipher_res);
             let chain = PublishChain {
-                objects: vec![ObjectRecord {
-                    key: snap_key,
-                    format: SNAPSHOT_FORMAT.into(),
-                    bytes: local_bytes,
-                    created_at: now_timestamp(),
-                }],
+                objects: vec![rec],
                 base_checkpoint_cid: local_cid_hex.to_owned(),
                 publish_id: PublishId::random(),
                 now: now_timestamp(),
@@ -1679,6 +1735,61 @@ fn map_db_artifact_err(err: DatabaseArtifactError) -> CutoverError {
 /// [`CutoverDeps`] without Prometheus collectors.
 pub fn default_restore_metrics() -> Arc<dyn RestoreMetrics> {
     Arc::new(NoopMetrics)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn put_maybe_encrypted(
+    store: &dyn SqlObjectStore,
+    encryption: Option<&dyn DataKeyProvider>,
+    db: &DbRef<'_>,
+    lineage: &Lineage,
+    target: SealTarget,
+    format: &str,
+    plain_path: &Path,
+    plain_bytes: u64,
+    plain_sha256: [u8; 32],
+    cipher_scratch_path: Option<&Path>,
+) -> Result<ObjectRecord, CutoverError> {
+    let make_key = |sha: &[u8; 32]| -> Result<ObjectKey, CutoverError> {
+        target.build_key(db, lineage, sha).map_err(Into::into)
+    };
+    if let Some(provider) = encryption {
+        let cipher_path = cipher_scratch_path
+            .ok_or_else(|| CutoverError::Io("cutover missing ciphertext scratch path".into()))?;
+        let sealed = seal_file_for_store(
+            provider,
+            db,
+            lineage,
+            target,
+            format,
+            plain_path,
+            plain_bytes,
+            plain_sha256,
+            cipher_path,
+        )
+        .await?;
+        let key: ObjectKey = make_key(&sealed.cipher_sha256)?;
+        store
+            .put_file(&key, cipher_path, sealed.cipher_bytes)
+            .await?;
+        Ok(ObjectRecord::encrypted(
+            key,
+            format,
+            sealed.cipher_bytes,
+            sealed.plaintext_sha256,
+            sealed.plaintext_bytes,
+            now_timestamp(),
+        ))
+    } else {
+        let key = make_key(&plain_sha256)?;
+        store.put_file(&key, plain_path, plain_bytes).await?;
+        Ok(ObjectRecord::plaintext(
+            key,
+            format,
+            plain_bytes,
+            now_timestamp(),
+        ))
+    }
 }
 
 #[cfg(test)]

@@ -42,6 +42,7 @@ use std::future::Future;
 use std::pin::Pin;
 
 use crate::storage::sql_object::{FsSqlObjectStore, S3SqlObjectStore};
+use tinycloud_core::at_rest::DataKeyProvider;
 use tinycloud_core::database_artifacts::DatabaseArtifactRepository;
 use tinycloud_core::sql::store::{
     local::StoreMasterGate,
@@ -351,6 +352,7 @@ where
         purge_fence,
         None,
         None,
+        None,
     )
     .await
 }
@@ -365,6 +367,7 @@ pub async fn maybe_build_for_node<I, R>(
     purge_fence: Option<Arc<tinycloud_core::space_purge_fence::SpacePurgeFence>>,
     mode_gate: Option<Arc<dyn StoreMasterGate>>,
     sql_service: Option<SqlService>,
+    encryption: Option<Arc<dyn DataKeyProvider>>,
 ) -> Result<Option<ShadowHandle>, ShadowBuildError>
 where
     I: OwnerMarkerIo,
@@ -401,6 +404,7 @@ where
         disk: DiskBudget::new(scratch_dir.clone(), scratch_bytes),
         board: board.clone(),
         metrics: runtime.metrics,
+        encryption,
     };
     let scheduler = match mode_gate {
         Some(gate) => scheduler::spawn_with_mode_gate(deps, runtime.scheduler, gate),
