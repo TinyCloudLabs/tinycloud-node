@@ -1615,8 +1615,13 @@ async fn pending_auth_entry_whose_target_never_arrives_is_dropped() -> Result<()
         post_delegation(&client, node, &host_tok).await?;
     }
 
-    // P (owner to X) is posted on A and B; Q (X to Y, under P) on A only,
-    // and X revokes Q there.
+    // P (owner to X) is posted on B and A; Q (X to Y, under P) on A only,
+    // and X revokes Q there. P goes to B first: C reaches only B, so P must
+    // be in B's own log for C to get it, and a host logs only its local
+    // writes. Posted to A first, B could pull P from A before the client
+    // posts it to B; B then stores P without logging it, and C never sees P.
+    // A may likewise pull P from B first, which is fine: A only has to hold
+    // P before it takes Q.
     let x = JWK::generate_ed25519()?;
     let (x_did, _) = did_and_vm(&x);
     let y = JWK::generate_ed25519()?;
@@ -1628,8 +1633,8 @@ async fn pending_auth_entry_whose_target_never_arrives_is_dropped() -> Result<()
         &[(&kv_p, "tinycloud.kv/put"), (&kv_p, "tinycloud.kv/get")],
         &[],
     )?;
-    post_delegation(&client, &node_a, &p_tok).await?;
     post_delegation(&client, &node_b, &p_tok).await?;
+    post_delegation(&client, &node_a, &p_tok).await?;
     // Shorter than P's lifetime so Q never outlives its parent.
     let (q_tok, q_cid) =
         sign_delegation_for(&x, &y_did, &[(&kv_p, "tinycloud.kv/get")], &[p_cid], 1800)?;
