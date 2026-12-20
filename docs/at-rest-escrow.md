@@ -152,6 +152,7 @@ The same settings as compose env: `TINYCLOUD_AT_REST__MODE`, `TINYCLOUD_AT_REST_
   - With `verified_fp` set, the node uses only the pinned bundle, restoring it from the block store if the database lost it, and refuses to boot if that bundle is not for the configured recipients and the newest key.
 - **If the node's root can no longer unseal the key** (new app id or KMS), it boots **locked**:
   - `/info` shows `at_rest.state = "locked"` and encryption is unavailable;
+  - features that seal their output still start, paused: with `[sql_store] enabled`, shadow uploads, cutovers and copy-backs wait (cutovers and copy-backs answer 503 `at-rest keys are locked`); with `retention.read_audit_archive.enabled`, the archiver writes, detaches and drops nothing. Neither falls back to plaintext, `sql_store.allow_plaintext` included. Both resume on their own once the key is recovered;
   - two holders recover it through the endpoints below, which needs `verified_fp` to be pinned;
   - the node then re-seals the key under its new root, with no restart and no data rewrite.
 

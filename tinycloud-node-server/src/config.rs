@@ -268,14 +268,14 @@ impl Config {
     }
 
     /// Fail closed unless at-rest encryption is configured before `[sql_store]` uploads run,
-    /// or `sql_store.allow_plaintext` is explicitly opted in for local/dev testing.
+    /// or the operator has chosen plaintext uploads with `sql_store.allow_plaintext = true`.
     pub fn validate_sql_store_encryption(&self) -> Result<(), String> {
         if self.sql_store.enabled
             && !self.sql_store.allow_plaintext
             && !crate::at_rest::enabled(&self.at_rest)
         {
             return Err(
-                "sql_store.enabled = true requires at_rest encryption to be enabled and unlocked (or set sql_store.allow_plaintext = true for unencrypted tests)"
+                "sql_store.enabled = true requires at_rest encryption to be enabled and unlocked (or set sql_store.allow_plaintext = true to upload SQL objects unencrypted)"
                     .into(),
             );
         }
@@ -2012,7 +2012,9 @@ pub struct SqlStoreConfig {
     /// Disk bytes the local upload spool may hold. Captures are shed before the spool would exceed this.
     #[serde(default = "default_sql_store_spool_cap")]
     pub spool_cap: ByteUnit,
-    /// Allow plaintext SQL store uploads when `at_rest` keys are absent (off by default, fail closed).
+    /// Operator choice: upload SQL objects unencrypted while `at_rest` is disabled.
+    /// Off by default (fail closed). It never downgrades a node whose `at_rest`
+    /// is configured: a locked keyring pauses uploads instead.
     #[serde(default)]
     pub allow_plaintext: bool,
 }
@@ -3602,6 +3604,32 @@ mod tests {
                 "write {write:?} read {read:?}"
             );
         }
+    }
+
+    /// Chunked artifacts on a non-PostgreSQL database are switched off with a
+    /// warning; the node still starts and stores SQL artifacts whole.
+    #[test]
+    fn chunked_artifacts_on_non_postgres_are_ignored_not_refused() {
+        for database in [None, Some("mysql://test@localhost/test")] {
+            let mut config = Config::default();
+            config.storage.database = database.map(str::to_string);
+            config.storage.sql.chunked_artifacts = true;
+            let resolved = crate::resolve_runtime_config(&config)
+                .unwrap_or_else(|e| panic!("{database:?}: {e:#}"));
+            assert!(!resolved.storage.sql.chunked_artifacts, "{database:?}");
+        }
+        let mut postgres = Config::default();
+        postgres.storage.database = Some("postgres://test@localhost/test".into());
+        postgres.storage.sql.chunked_artifacts = true;
+        postgres.storage.sql.chunked_artifact_max_bytes = ByteUnit::Byte(320 << 20);
+        postgres.storage.sql.chunked_account_max_bytes = ByteUnit::Byte(4 << 30);
+        assert!(
+            crate::resolve_runtime_config(&postgres)
+                .unwrap()
+                .storage
+                .sql
+                .chunked_artifacts
+        );
     }
 
     #[test]

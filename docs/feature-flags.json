@@ -24,7 +24,7 @@
       "prodState": "off",
       "owner": "Clarissa",
       "targetFlipDate": "2027-01-07",
-      "reason": "Opt-in local dev/test override when at_rest is disabled; production deployments keep false so sql/v1 objects are TCE1-encrypted."
+      "reason": "Operator choice to run the SQL store before at_rest encryption is available: with at_rest disabled, sql/v1 objects upload unencrypted. It has no effect on a node with at_rest configured. Production keeps false so sql/v1 objects are TCE1-encrypted; flip once at_rest is on in production."
     }
   ]
 }

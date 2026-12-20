@@ -971,7 +971,7 @@ This section applies from slice 1b PR A. Where sections 4.1, 5.1, 5.2, 5.3 or 8 
 ### 11.3 Backend and gating
 
 - When `enabled = true`, boot refuses a database URL whose scheme is not `postgres`, `postgresql` or `sqlite` (case-insensitive), with the error `sql_store supports PostgreSQL and SQLite control databases`.
-- When `enabled = true`, boot refuses to start in this build, because the uploader is not part of it. `enabled = false` is unaffected.
+- When `enabled = true`, the uploader runs and boot starts normally. The PR A rule that refused boot with `enabled = true` was removed once the uploader shipped. Encryption of uploaded objects follows `at_rest` and `sql_store.allow_plaintext` (11.4).
 - When `enabled = true`, every `sql_store.spaces` entry must be a canonical space ID: it parses as a space ID and renders back to the same string, for example `tinycloud:pkh:eip155:1:0x<checksummed 40 hex>:default`. Boot refuses any other value. The error does not repeat the value.
 
 ### 11.4 Settings
@@ -983,6 +983,7 @@ These keys sit under `[sql_store]`. They are checked at boot only when `enabled 
 - `snapshot_min_interval_secs`, default 900, at least 1: minimum interval between two snapshots of one database. It applies together with `snapshot_every` in section 5.3.
 - `daily_upload_byte_budget`, default 2 GiB, nonzero: bytes the uploader may upload for one database per UTC day. An upload that would exceed it is not started; the database is blocked until the UTC day changes and then catches up from Postgres. Nothing is queued.
 - `spool_cap`, default 1 GiB, at least `upload_bytes`: in the shadow phase, the bytes uploads may stream at once and hold in scratch files (11.5).
+- `allow_plaintext`, default `false`: an operator choice for running the SQL store before at-rest encryption is available. With `at_rest` disabled, boot refuses `enabled = true` unless `allow_plaintext = true`, which uploads `sql/v1` objects unencrypted (a warning is logged at boot). With `at_rest` configured the setting has no effect: objects are always sealed, and while the keyring is locked uploads and cutovers pause until it unlocks.
 
 ### 11.5 Rules for the uploader: scratch and disk
 
