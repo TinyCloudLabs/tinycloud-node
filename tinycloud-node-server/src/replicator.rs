@@ -26,7 +26,7 @@ use tinycloud_core::sea_orm::{
 };
 use tinycloud_core::space_purge_fence::{FenceError, SpaceOperation};
 use tinycloud_core::types::Metadata;
-use tinycloud_core::ReplicatedAuthDisposition;
+use tinycloud_core::{PendingRevocationPrune, ReplicatedAuthDisposition, ReplicatedRevocation};
 use tokio::sync::Mutex;
 
 use crate::config::ReplicationConfig;
@@ -95,6 +95,8 @@ impl std::error::Error for BlobTooLarge {}
 struct AuthIngest {
     applied: usize,
     skipped: usize,
+    /// Revocations kept until the delegation they wait for is stored.
+    kept: usize,
     /// Entries whose target, parent or space has not arrived yet.
     retry: Vec<(i64, AuthLogPayload)>,
 }
@@ -539,6 +541,25 @@ impl Replicator {
         Ok(prune_host_log(self.inner.tinycloud.connection(), cutoff).await?)
     }
 
+    /// Delete kept revocations (`pending_revocation`) older than
+    /// `pending_revocation_max_age_days`, or all of them when
+    /// `keep_pending_revocations` is off.
+    pub async fn prune_pending_revocations_once(&self) -> Result<PendingRevocationPrune> {
+        let config = &self.inner.config;
+        let cutoff = config.keep_pending_revocations.then(|| {
+            let days = config.pending_revocation_max_age_days.max(1);
+            let age = i64::try_from(days.saturating_mul(24 * 60 * 60)).unwrap_or(i64::MAX);
+            OffsetDateTime::now_utc()
+                .checked_sub(time::Duration::seconds(age))
+                .unwrap_or(OffsetDateTime::UNIX_EPOCH)
+        });
+        Ok(self
+            .inner
+            .tinycloud
+            .prune_pending_revocations(cutoff)
+            .await?)
+    }
+
     pub async fn run_loop(&self, mut shutdown: rocket::Shutdown) {
         let period = Duration::from_millis(self.inner.config.poll_interval_ms.max(50));
         let mut interval = tokio::time::interval(period);
@@ -557,6 +578,15 @@ impl Replicator {
                         Ok(0) => {}
                         Ok(removed) => tracing::info!(removed, "host log entries pruned"),
                         Err(err) => tracing::info!(%err, "host log pruning failed"),
+                    }
+                    match self.prune_pending_revocations_once().await {
+                        Ok(prune) if prune.removed > 0 => tracing::info!(
+                            removed = prune.removed,
+                            remaining = prune.remaining,
+                            "kept revocations pruned"
+                        ),
+                        Ok(_) => {}
+                        Err(err) => tracing::info!(%err, "kept revocation pruning failed"),
                     }
                 }
                 _ = &mut shutdown => break,
@@ -998,7 +1028,11 @@ impl Replicator {
 
         for (seq, auth, raw) in revocations {
             match self.inner.tinycloud.apply_replicated_revocation(&raw).await {
-                Ok(_) => ingest.applied += 1,
+                Ok(ReplicatedRevocation::Applied(_)) => ingest.applied += 1,
+                Ok(ReplicatedRevocation::Kept { pending }) => {
+                    kept_revocation(peer_did, seq, pending);
+                    ingest.kept += 1;
+                }
                 Err(err) => {
                     let disposition = err.replicated_auth_disposition();
                     settle_auth_failure(
@@ -1167,11 +1201,24 @@ impl Replicator {
                 .await
                 .map(|_| ())
         } else {
-            self.inner
+            match self
+                .inner
                 .tinycloud
                 .apply_replicated_revocation(&bytes)
                 .await
-                .map(|_| ())
+            {
+                Ok(ReplicatedRevocation::Applied(_)) => Ok(()),
+                // Kept until its delegation is stored: it no longer needs
+                // this entry, nor a retry limit.
+                Ok(ReplicatedRevocation::Kept { pending }) => {
+                    kept_revocation(peer_did, row.host_seq, pending);
+                    peer_pending_auth::Entity::delete_by_id(key)
+                        .exec(conn)
+                        .await?;
+                    return Ok(false);
+                }
+                Err(err) => Err(err),
+            }
         };
         let err = match result {
             Ok(()) => {
@@ -1723,6 +1770,17 @@ fn restart_suspected(err: &HostLogVerifyError, after_seq: i64, page: &LogRespons
 /// The ordering part (`l`, `c`) of an entry stamp.
 fn stamp_key(stamp: &HlcStamp) -> (i64, u32) {
     (stamp.l, stamp.c)
+}
+
+/// A pulled revocation whose delegation is not stored yet was kept, to be
+/// applied when that delegation is stored.
+fn kept_revocation(peer_did: &str, host_seq: i64, pending: u64) {
+    tracing::info!(
+        peer_did,
+        host_seq,
+        pending,
+        "kept replicated revocation until its delegation arrives"
+    );
 }
 
 fn skip_auth_entry(peer_did: &str, host_seq: i64, reason: &str) {

@@ -1254,6 +1254,19 @@ async fn count_pending_auth(db_url: &str, space: &SpaceId) -> Result<i64> {
     Ok(row.try_get("", "cnt")?)
 }
 
+/// Revocations this host keeps until the delegation they wait for arrives.
+async fn count_pending_revocations(db_url: &str) -> Result<i64> {
+    let conn = Database::connect(ConnectOptions::new(db_url.to_string())).await?;
+    let row = conn
+        .query_one(Statement::from_string(
+            DbBackend::Sqlite,
+            "SELECT COUNT(*) AS cnt FROM pending_revocation",
+        ))
+        .await?
+        .context("count query failed")?;
+    Ok(row.try_get("", "cnt")?)
+}
+
 async fn local_head_seq(db_url: &str, space: &SpaceId, host_did: &str) -> Result<Option<i64>> {
     let conn = Database::connect(ConnectOptions::new(db_url.to_string())).await?;
     let row = conn
@@ -1283,7 +1296,9 @@ async fn stop_node(node: RunningNode) {
 
 /// B pulls delegation D from A and revokes it. C pulls B first, while A is
 /// out of reach: the revocation's target has not arrived, so C keeps the
-/// entry pending instead of dropping it, and revokes D once A delivers it.
+/// revocation, and revokes D once A delivers it. The revocation is kept on
+/// its own, not as a pending entry: it does not hold C's cursor, and C's
+/// pending-entry retry limit (one retry here) does not apply to it.
 #[tokio::test]
 async fn revocation_pulled_before_its_target_applies_once_the_target_arrives() -> Result<()> {
     let secret_a = [0xC1u8; 32];
@@ -1309,10 +1324,11 @@ async fn revocation_pulled_before_its_target_applies_once_the_target_arrives() -
         vec![peer(&node_did_a, port_a), peer(&node_did_c, port_c)],
     )
     .await?;
-    let node_c = start_real_node(
+    let node_c = start_real_node_with(
         secret_c,
         port_c,
         vec![peer(&node_did_a, proxy_a_port), peer(&node_did_b, port_b)],
+        |config| config.replication.pending_auth_max_attempts = 1,
     )
     .await?;
     let client = reqwest::Client::new();
@@ -1360,9 +1376,10 @@ async fn revocation_pulled_before_its_target_applies_once_the_target_arrives() -
         .await?;
     assert!(resp.status().is_success(), "revoke on B: {}", resp.status());
 
-    // C pulls B while A is unreachable: the revocation is kept pending.
+    // C pulls B while A is unreachable: the revocation is kept, and C's
+    // cursor on B reaches B's head without a pending entry.
     wait_until(Duration::from_secs(10), || async {
-        Ok(count_pending_auth(&node_c.db_url, &space).await? == 1)
+        Ok(count_pending_revocations(&node_c.db_url).await? == 1)
     })
     .await?;
     assert_eq!(count_delegations(&node_c.db_url, &d_cid).await?, 0);
@@ -1374,12 +1391,21 @@ async fn revocation_pulled_before_its_target_applies_once_the_target_arrives() -
         Ok(read_peer_cursor(&node_c.db_url, &space, &node_did_b).await? == Some(b_head))
     })
     .await?;
+    assert_eq!(count_pending_auth(&node_c.db_url, &space).await?, 0);
 
-    // A becomes reachable: C pulls D, then the pending revocation applies.
+    // After the time C's one pending-entry retry takes, the revocation is
+    // still kept.
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    assert_eq!(count_pending_revocations(&node_c.db_url).await?, 1);
+    assert_eq!(count_delegations(&node_c.db_url, &d_cid).await?, 0);
+
+    // A becomes reachable: C pulls D, and the kept revocation applies as D
+    // is stored.
     a_unreachable.store(false, Ordering::Relaxed);
     wait_until(Duration::from_secs(15), || async {
         Ok(count_delegations(&node_c.db_url, &d_cid).await? == 1
             && count_revocations_of(&node_c.db_url, &d_cid).await? == 1
+            && count_pending_revocations(&node_c.db_url).await? == 0
             && count_pending_auth(&node_c.db_url, &space).await? == 0)
     })
     .await?;
@@ -1559,12 +1585,15 @@ async fn oversized_value_is_skipped_without_stalling_the_space() -> Result<()> {
     Ok(())
 }
 
-/// A pulled revocation whose target can never arrive is dropped after its
-/// retries run out instead of staying pending. Here C revokes P (pulled from
-/// B) before it sees child Q from A, so Q is refused and A's revocation of Q
-/// names a delegation C never stores.
+/// A pulled revocation whose target has not arrived is kept on its own, not
+/// as a pending entry: it does not hold the puller's cursor, and the
+/// pending-entry retry limit does not apply to it. Here C revokes P (pulled
+/// from B) before it sees child Q from A, so Q is refused and A's revocation
+/// of Q names a delegation C does not store; it stays kept until the age
+/// limit (`pending_revocation_max_age_days`) removes it.
 #[tokio::test]
-async fn pending_auth_entry_whose_target_never_arrives_is_dropped() -> Result<()> {
+async fn revocation_whose_target_does_not_arrive_is_kept_without_holding_the_cursor() -> Result<()>
+{
     let secret_a = [0xF1u8; 32];
     let secret_b = [0xF2u8; 32];
     let secret_c = [0xF3u8; 32];
@@ -1591,7 +1620,7 @@ async fn pending_auth_entry_whose_target_never_arrives_is_dropped() -> Result<()
         secret_c,
         port_c,
         vec![peer(&node_did_a, proxy_a_port), peer(&node_did_b, port_b)],
-        // Retries at once, then 2 s and 4 s later: pending for about 6 s.
+        // Pending-entry retries span about 6 s.
         |config| config.replication.pending_auth_max_attempts = 3,
     )
     .await?;
@@ -1670,22 +1699,23 @@ async fn pending_auth_entry_whose_target_never_arrives_is_dropped() -> Result<()
     .context("C pulls the revocation of P from B")?;
 
     // C pulls A: Q is refused (its parent is revoked), and the revocation
-    // of Q waits for a target that cannot arrive, until its retries run out.
+    // of Q is kept for a target C does not store. C's cursor on A reaches
+    // A's head, with no pending entry left.
     a_unreachable.store(false, Ordering::Relaxed);
     let a_head = local_head_seq(&node_a.db_url, &space, &node_did_a)
         .await?
         .context("A has a head")?;
-    wait_until(Duration::from_secs(10), || async {
-        Ok(count_pending_auth(&node_c.db_url, &space).await? == 1)
-    })
-    .await
-    .context("C keeps the revocation of Q pending")?;
     wait_until(Duration::from_secs(20), || async {
-        Ok(count_pending_auth(&node_c.db_url, &space).await? == 0
+        Ok(count_pending_revocations(&node_c.db_url).await? == 1
+            && count_pending_auth(&node_c.db_url, &space).await? == 0
             && read_peer_cursor(&node_c.db_url, &space, &node_did_a).await? == Some(a_head))
     })
     .await
-    .context("C drops the pending revocation and reaches A's head")?;
+    .context("C keeps the revocation of Q and reaches A's head")?;
+    // Past the time a pending entry would have been dropped, it is kept.
+    tokio::time::sleep(Duration::from_secs(8)).await;
+    assert_eq!(count_pending_revocations(&node_c.db_url).await?, 1);
+    assert_eq!(count_pending_auth(&node_c.db_url, &space).await?, 0);
     assert_eq!(count_delegations(&node_c.db_url, &q_cid).await?, 0);
     assert_eq!(count_revocations_of(&node_c.db_url, &q_cid).await?, 0);
 

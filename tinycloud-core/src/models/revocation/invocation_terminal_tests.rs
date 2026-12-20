@@ -355,11 +355,16 @@ async fn policy_terminal_special_controls() {
                     ControlProofDecision::Ungranted | ControlProofDecision::Denied => {}
                     _ => panic!("proof must not become direct authority: {decision:?}"),
                 }
-                assert!(
-                    !revoker_is_authorized(&db, &target_row, &target, &holder, &[root])
-                        .await
-                        .unwrap()
-                );
+                assert!(!revoker_is_authorized(
+                    &db,
+                    &target_row,
+                    &target,
+                    &holder,
+                    &[root],
+                    time::OffsetDateTime::now_utc()
+                )
+                .await
+                .unwrap());
                 assert!(store
                     .delegation_status(target, &holder, &[root])
                     .await
@@ -426,7 +431,8 @@ async fn policy_terminal_special_controls() {
             &target_row,
             &target,
             &holder,
-            &[grant.content_hash().to_cid(0x55)]
+            &[grant.content_hash().to_cid(0x55)],
+            time::OffsetDateTime::now_utc()
         )
         .await
         .unwrap());

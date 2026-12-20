@@ -1200,6 +1200,46 @@ read-audit one):
 
 The same timing applies: run the `DELETE` immediately before the dispatch.
 
+For `m20261220_030000_pending_revocation` (one new table, `pending_revocation`,
+written by host replication for a pulled revocation that arrives before its
+delegation, and emptied as those delegations are stored):
+
+1. Read-only check; the result must be `0`. The gauge
+   `tinycloud_replication_pending_revocations` shows the same count:
+
+   ```sql
+   SELECT count(*) FROM pending_revocation WHERE serialization IS NOT NULL;
+   ```
+
+   If it is not `0`, drain the table as the database owner:
+
+   ```sql
+   DELETE FROM pending_revocation;
+   ```
+
+   Deleting a row has the same effect as the age limit
+   (`replication.pending_revocation_max_age_days`, 30 days by default)
+   removing it. Where the newer node's configuration can be changed instead,
+   `TINYCLOUD_REPLICATION__KEEP_PENDING_REVOCATIONS=false` and a restart
+   drain it too: the node then keeps no new rows, and the replication prune
+   (at startup, then hourly) deletes the kept ones.
+
+2. Remove the migration's row. The table stays in place, has no foreign keys,
+   and the older node never reads it:
+
+   ```sql
+   DELETE FROM seaql_migrations
+   WHERE version = 'm20261220_030000_pending_revocation';
+   ```
+
+3. Dispatch the rollback below. `Verify rollback database compatibility`
+   repeats the checks read-only and fails before any deployment if a row was
+   kept after the drain; drain again and re-dispatch. Going forward again, the
+   migration finds the table (`IF NOT EXISTS`), changes nothing and records
+   its row again.
+
+Run both `DELETE`s immediately before the dispatch, as above.
+
 A migration joins the list by a reviewed change to
 `ops/rollback/additive-migrations.json`. Editing a listed migration file
 changes its hash and fails the guard's test until the entry is reviewed again.

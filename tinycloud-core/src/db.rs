@@ -35,6 +35,9 @@ pub use retention_prune::{
     ReadInvocationPruneScope,
 };
 #[cfg(test)]
+#[path = "db/pending_revocation_tests.rs"]
+mod pending_revocation_tests;
+#[cfg(test)]
 #[path = "db/session_retire_tests.rs"]
 mod session_retire_tests;
 #[cfg(test)]
@@ -478,6 +481,9 @@ pub struct SpaceDatabase<C, B, S> {
     /// Whether local writes append to the replication `host_log`. Off unless
     /// the node replicates ([`Self::with_host_log`]).
     host_log_enabled: bool,
+    /// Whether a replicated revocation that arrives before its delegation is
+    /// kept ([`Self::with_pending_revocations`]). On by default.
+    keep_pending_revocations: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -647,6 +653,31 @@ pub enum TxError<S: StorageSetup, K: Secrets> {
     /// decode.
     #[error("invalid replicated object: {0}")]
     InvalidReplicatedObject(String),
+    /// A replicated revocation waits for a delegation that is not stored, and
+    /// [`pending_revocation::MAX_PENDING_REVOCATIONS`] are kept already, or
+    /// [`pending_revocation::MAX_PENDING_PER_DELEGATION`] for that delegation.
+    #[error("pending revocation store is full")]
+    PendingRevocationsFull,
+}
+
+/// What [`SpaceDatabase::prune_pending_revocations`] did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PendingRevocationPrune {
+    /// Revocations deleted.
+    pub removed: u64,
+    /// Revocations kept afterwards.
+    pub remaining: u64,
+}
+
+/// What [`SpaceDatabase::apply_replicated_revocation`] did.
+#[derive(Debug)]
+pub enum ReplicatedRevocation {
+    /// It applied (or was already stored).
+    Applied(TransactResult),
+    /// Its target delegation, or the control grant it cites, is not stored
+    /// yet: it is kept and applied when that delegation is stored. `pending`
+    /// revocations are kept now.
+    Kept { pending: u64 },
 }
 
 /// What a replication puller does with a delegation or revocation from a
@@ -694,7 +725,9 @@ impl<S: StorageSetup, K: Secrets> TxError<S, K> {
                 revocation::RevocationError::MissingParents
                 | revocation::RevocationError::UnauthorizedRevoker(_),
             )
-            | Self::SpaceNotFound => ReplicatedAuthDisposition::Retry,
+            | Self::SpaceNotFound
+            // Past a cap a revocation is not kept: it is retried.
+            | Self::PendingRevocationsFull => ReplicatedAuthDisposition::Retry,
             _ => ReplicatedAuthDisposition::Skip,
         }
     }
@@ -722,6 +755,14 @@ mod replicated_auth_disposition_tests {
         assert_eq!(
             Error::InvalidRevocation(revocation::RevocationError::MissingParents)
                 .replicated_auth_disposition(),
+            ReplicatedAuthDisposition::Retry
+        );
+    }
+
+    #[test]
+    fn a_revocation_past_the_pending_cap_is_retried() {
+        assert_eq!(
+            Error::PendingRevocationsFull.replicated_auth_disposition(),
             ReplicatedAuthDisposition::Retry
         );
     }
@@ -1210,6 +1251,7 @@ where
             hlc,
             host_signer,
             host_log_enabled: false,
+            keep_pending_revocations: true,
         })
     }
 
@@ -1564,6 +1606,15 @@ impl<C, B, K> SpaceDatabase<C, B, K> {
 
     pub fn host_log_enabled(&self) -> bool {
         self.host_log_enabled
+    }
+
+    /// Whether [`Self::apply_replicated_revocation`] keeps a revocation that
+    /// arrives before its delegation (`pending_revocation`). On by default.
+    /// When off, such a revocation is refused as missing its delegation and
+    /// the replication puller retries it as a pending entry.
+    pub fn with_pending_revocations(mut self, keep: bool) -> Self {
+        self.keep_pending_revocations = keep;
+        self
     }
 
     fn host_log_ctx(&self) -> Option<(&crate::hlc::HlcClock, &crate::host_log::HostSigner)> {
@@ -4303,20 +4354,81 @@ where
         // as on the host it was bound on.
         let delegation = Delegation::from_raw_bytes(info, raw_bytes.to_vec());
         let verified = PreVerified::replicated_delegation(&delegation).await?;
-        self.transact_verified_with_host_log(
-            vec![Event::Delegation(Box::new(delegation))],
-            &verified,
-            false,
-        )
-        .await
+        let result = self
+            .transact_verified_with_host_log(
+                vec![Event::Delegation(Box::new(delegation))],
+                &verified,
+                false,
+            )
+            .await;
+        if let Err(TxError::InvalidDelegation(
+            delegation::DelegationError::Revoked(_)
+            | delegation::DelegationError::ParentRevoked(_)
+            | delegation::DelegationError::AncestorRevoked { .. },
+        )) = &result
+        {
+            // Revoked, or below a revoked delegation: these bytes are never
+            // stored, so a revocation kept for them never applies.
+            self.forget_pending_revocations(raw_bytes).await;
+        }
+        result
+    }
+
+    /// Delete the revocations kept for the delegation `raw_bytes`, which was
+    /// refused for good. Best effort: a failure leaves them to the age limit.
+    async fn forget_pending_revocations(&self, raw_bytes: &[u8]) {
+        let Ok((canonical, _)) =
+            crate::models::delegation_cid_alias::canonical_and_twin_hash(raw_bytes)
+        else {
+            return;
+        };
+        let ids = [crate::hash::hash(raw_bytes), canonical];
+        let _writer = match &self.writer_lock {
+            Some(lock) => Some(lock.lock().await),
+            None => None,
+        };
+        match pending_revocation::forget(&self.conn, &ids).await {
+            Ok(removed) => crate::telemetry::observe_pending_revocations(
+                crate::telemetry::PendingRevocationOutcome::TargetRefused,
+                removed,
+            ),
+            Err(err) => tracing::info!(%err, "kept revocations of a refused delegation stay"),
+        }
+    }
+
+    /// Delete the revocations kept before `cutoff`, or all of them when
+    /// `cutoff` is `None`, and return how many are kept afterwards. Sets
+    /// `tinycloud_replication_pending_revocations`.
+    pub async fn prune_pending_revocations(
+        &self,
+        cutoff: Option<OffsetDateTime>,
+    ) -> Result<PendingRevocationPrune, DbErr> {
+        let _writer = match &self.writer_lock {
+            Some(lock) => Some(lock.lock().await),
+            None => None,
+        };
+        let removed = pending_revocation::prune(&self.conn, cutoff).await?;
+        let remaining = pending_revocation::count(&self.conn).await?;
+        crate::telemetry::observe_pending_revocations(
+            crate::telemetry::PendingRevocationOutcome::Expired,
+            removed,
+        );
+        crate::telemetry::set_pending_revocations(remaining);
+        Ok(PendingRevocationPrune { removed, remaining })
     }
 
     /// Apply a raw signed revocation pulled from a replication peer without
     /// re-originating a local `auth` log entry.
+    ///
+    /// A revocation whose target delegation (or the control grant it cites as
+    /// proof) is not stored yet is kept in `pending_revocation` and applied
+    /// when that delegation is stored ([`ReplicatedRevocation::Kept`]). Its
+    /// signature is checked first; whether its revoker may revoke the target
+    /// is checked when the target is stored.
     pub async fn apply_replicated_revocation(
         &self,
         raw_bytes: &[u8],
-    ) -> Result<TransactResult, TxError<B, K>>
+    ) -> Result<ReplicatedRevocation, TxError<B, K>>
     where
         B: StorageSetup,
     {
@@ -4325,12 +4437,59 @@ where
             .map_err(|e| TxError::InvalidReplicatedObject(format!("revocation payload: {e}")))?;
         let revocation = Revocation::from_raw_bytes(info, raw_bytes.to_vec());
         let verified = PreVerified::replicated_revocation(&revocation).await?;
-        self.transact_verified_with_host_log(
-            vec![Event::Revocation(Box::new(revocation))],
-            &verified,
-            false,
-        )
-        .await
+        let kept = Revocation::from_raw_bytes(revocation.0.clone(), raw_bytes.to_vec());
+        match self
+            .transact_verified_with_host_log(
+                vec![Event::Revocation(Box::new(revocation))],
+                &verified,
+                false,
+            )
+            .await
+        {
+            Ok(result) => Ok(ReplicatedRevocation::Applied(result)),
+            Err(
+                error @ TxError::InvalidRevocation(
+                    revocation::RevocationError::MissingParents
+                    | revocation::RevocationError::UnauthorizedRevoker(_),
+                ),
+            ) if self.keep_pending_revocations => {
+                use crate::telemetry::{observe_pending_revocations, PendingRevocationOutcome};
+                match self.keep_pending_revocation(&kept).await? {
+                    pending_revocation::Keep::Kept { pending } => {
+                        observe_pending_revocations(PendingRevocationOutcome::Kept, 1);
+                        crate::telemetry::set_pending_revocations(pending);
+                        Ok(ReplicatedRevocation::Kept { pending })
+                    }
+                    pending_revocation::Keep::NotAwaiting
+                    | pending_revocation::Keep::Unsupported => Err(error),
+                    pending_revocation::Keep::Full => {
+                        observe_pending_revocations(PendingRevocationOutcome::Full, 1);
+                        Err(TxError::PendingRevocationsFull)
+                    }
+                    pending_revocation::Keep::FullForDelegation => {
+                        observe_pending_revocations(PendingRevocationOutcome::FullForDelegation, 1);
+                        Err(TxError::PendingRevocationsFull)
+                    }
+                }
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Keep a signature-checked revocation until the delegation it waits for
+    /// is stored, in its own write transaction.
+    async fn keep_pending_revocation(
+        &self,
+        revocation: &Revocation,
+    ) -> Result<pending_revocation::Keep, DbErr> {
+        let _writer = match &self.writer_lock {
+            Some(lock) => Some(lock.lock().await),
+            None => None,
+        };
+        let tx = self.begin_graph_transaction().await?;
+        let kept = pending_revocation::keep(&tx, revocation, OffsetDateTime::now_utc()).await?;
+        tx.commit().await?;
+        Ok(kept)
     }
 
     /// Apply a replicated KV entry under HLC drift bounds and `(l, c, h)` LWW ordering.

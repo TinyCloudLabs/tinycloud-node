@@ -82,6 +82,7 @@ pub mod m20261220_000000_artifact_part_encoding;
 pub mod m20261220_000000_compute_binding_stamp;
 pub mod m20261220_010000_read_audit_archived_invocation;
 pub mod m20261220_020000_compute_mysql_payload_columns;
+pub mod m20261220_030000_pending_revocation;
 
 pub struct Migrator;
 
@@ -161,6 +162,8 @@ impl MigratorTrait for Migrator {
             // release-line upgrade tests rely on.
             Box::new(m20261210_010000_host_log_and_hlc::Migration),
             Box::new(m20261218_000000_peer_pending_auth::Migration),
+            // Reversible: listed with the two above for the same reason.
+            Box::new(m20261220_030000_pending_revocation::Migration),
             Box::new(m20261210_000000_sql_store_freeze::Migration),
             Box::new(m20261211_000000_invocation_issued_at_index::Migration),
             Box::new(m20261211_010000_consolidate_epoch_order_and_ability_pks::Migration),

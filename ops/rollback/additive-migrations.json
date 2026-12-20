@@ -30,6 +30,16 @@
         "table": "read_audit_archived_invocation",
         "column": "invocation_id"
       }
+    },
+    {
+      "name": "m20261220_030000_pending_revocation",
+      "sha256": "eba3cba3fc59c862043342018972a794e2f0d5fafe6be17111a3edcd4fcb2708",
+      "reason": "Adds one new table, pending_revocation, with its own index and no foreign key; a node from before it never reads it, and up() is re-runnable (IF NOT EXISTS). Rollback: drain pending_revocation first (see docs/releasing.md).",
+      "proof_test": "pending_revocation_up_is_rerunnable_and_down_drops_the_table",
+      "requires_no_rows": {
+        "table": "pending_revocation",
+        "column": "serialization"
+      }
     }
   ]
 }

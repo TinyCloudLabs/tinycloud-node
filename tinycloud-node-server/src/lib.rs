@@ -1530,6 +1530,7 @@ async fn app_with_control_inner(
     .with_delegated_sql_caveats(tinycloud_config.sql.delegated_caveats_enforced)
     .with_named_keys(tinycloud_config.encryption_network.named_keys_v1)
     .with_host_log(tinycloud_config.replication.enabled)
+    .with_pending_revocations(tinycloud_config.replication.keep_pending_revocations)
     .with_registry_admission(
         tinycloud_config
             .spaces

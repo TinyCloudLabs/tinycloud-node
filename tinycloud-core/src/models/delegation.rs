@@ -2293,17 +2293,21 @@ async fn save<C: ConnectionTrait>(
     let retire_lock = (db.get_database_backend() == sea_orm::DatabaseBackend::Postgres
         && session_retire::is_retirable(&delegation.delegate))
     .then(|| session_retire::lock_key(&delegation.delegate));
-    save_actors(
-        &[&delegation.delegator, &delegation.delegate],
-        retire_lock,
-        db,
-    )
-    .await?;
-
     // The signed row remains the idempotency gate. Persist its alias in the
     // same transaction; PostgreSQL uses a dependent INSERT CTE to keep the
     // existing registration round-trip budget.
     let (canonical, twin) = delegation_cid_alias::canonical_and_twin_hash(&serialization)?;
+    // Kept revocations that name these bytes by their own or canonical hash
+    // (see `revocation::target_for_cid`) are applied once the row is stored.
+    // The same statement takes these keys' shared pending-revocation locks.
+    let settle_keys = [hash, canonical];
+    save_actors(
+        &[&delegation.delegator, &delegation.delegate],
+        retire_lock,
+        &settle_keys,
+        db,
+    )
+    .await?;
     // TC-4092/TC-4366: tombstones that refuse these bytes. A tombstone written
     // before TC-4366 (or by an older image after a rollback) names only the
     // stored id of the encoding it purged, so the other ECDSA encoding of these
@@ -2334,6 +2338,9 @@ async fn save<C: ConnectionTrait>(
         // insert's time.
         first_seen_at: Some(now),
     });
+    // SQLite always looks; PostgreSQL reads it from the insert below. MySQL
+    // keeps none (see `pending_revocation::keep`).
+    let mut awaited = db.get_database_backend() != DbBackend::MySql;
     if db.get_database_backend() == DbBackend::Postgres {
         let claimed = Alias::new("registered_delegation");
         // TC-4092: the row is inserted only while no tombstone names these
@@ -2402,7 +2409,13 @@ async fn save<C: ConnectionTrait>(
             .map_err(|error| DbErr::Custom(error.to_string()))?
             .returning(
                 Query::returning()
-                    .column(delegation_cid_alias::Column::Id)
+                    .exprs([
+                        Expr::col(delegation_cid_alias::Column::Id).into(),
+                        // Whether a kept revocation waits for these bytes,
+                        // read in this statement so a fresh registration
+                        // costs no extra round trip.
+                        pending_revocation::awaits_statement(&settle_keys),
+                    ])
                     .to_owned(),
             )
             .with_cte({
@@ -2456,16 +2469,16 @@ async fn save<C: ConnectionTrait>(
                 }
                 with
             });
-        if db
+        let Some(row) = db
             .query_one(db.get_database_backend().build(&alias_insert))
             .await?
-            .is_none()
-        {
+        else {
             // Not inserted: already stored, or refused by the tombstone or
             // revocation guard in the insert. One lookup tells them apart; a
             // fresh registration never reaches it.
             return Box::pin(refuse_unstored(db, hash, &tombstone_keys)).await;
-        }
+        };
+        awaited = row.try_get_by_index::<bool>(1)?;
     } else {
         refuse_tombstoned(db, hash, &tombstone_keys).await?;
         match Entity::insert(model)
@@ -2536,6 +2549,14 @@ async fn save<C: ConnectionTrait>(
         }))
         .exec(db)
         .await?;
+    }
+
+    // A revocation kept before these bytes arrived is applied now, in this
+    // transaction, once it is checked against the stored chain; one whose
+    // revoker has no authority over them is dropped. The shared locks taken
+    // in `save_actors` order this against a revocation being kept.
+    if awaited {
+        Box::pin(pending_revocation::settle(db, &settle_keys)).await?;
     }
 
     Ok(DelegationRegistration::New(hash))
@@ -2651,9 +2672,11 @@ async fn refuse_unstored<C: ConnectionTrait>(
 async fn save_actors<C: ConnectionTrait>(
     actors: &[&str],
     retire_lock: Option<i64>,
+    pending_keys: &[Hash],
     db: &C,
 ) -> Result<(), DbErr> {
-    crate::space_purge_records::operation_actors_locking(db, actors, retire_lock).await
+    crate::space_purge_records::operation_actors_locking(db, actors, retire_lock, pending_keys)
+        .await
 }
 
 #[cfg(test)]
