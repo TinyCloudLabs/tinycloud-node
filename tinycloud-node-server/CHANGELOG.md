@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.26.47](https://github.com/TinyCloudLabs/tinycloud-node/compare/v1.26.46...v1.26.47) - 2026-12-20
+
+### Added
+
+- *(at-rest)* Chunked SQL artifact parts are sealed with TCE1 under `at_rest.mode = "encrypt"` or `"strict"`, with a paced background reseal job (`artifact-part-reseal`) and new `artifact_part.encoding` and `artifact_part_strict` (migration `m20261220_000000_artifact_part_encoding`, PostgreSQL). Off unless at-rest encryption is configured; production does not set it ([#903](https://github.com/TinyCloudLabs/tinycloud-node/pull/903))
+
+### Changed
+
+- *(config)* Feature flags no longer block each other at startup: escrow nodes with a locked keyring start with the SQL store or read-audit archive on and pause them until keys unlock (`tinycloud_paused_keys_locked`), chunked artifacts are ignored on SQLite and MySQL, compute and KV erasure `dry_run` are allowed on MySQL, and read-audit pruning combines with legacy archiving (migrations `m20261220_010000_read_audit_archived_invocation`, additive, and `m20261220_020000_compute_mysql_payload_columns`, MySQL only) ([#904](https://github.com/TinyCloudLabs/tinycloud-node/pull/904))
+
+### Fixed
+
+- *(artifacts)* A chunked write whose publish does not apply ends its transaction before cleanup, and cleanup retries briefly instead of leaving the part to its lease ([#903](https://github.com/TinyCloudLabs/tinycloud-node/pull/903))
+- *(tests)* Deterministic host replication and retention prune tests ([#906](https://github.com/TinyCloudLabs/tinycloud-node/pull/906), [#907](https://github.com/TinyCloudLabs/tinycloud-node/pull/907))
+
+### Rollback
+
+- Fix-forward only below this release: #903 edits test assertions in shipped migration files, which the rollback guard refuses to cross. Production has no sealed parts, so no data step is needed.
+
 ## [1.26.46](https://github.com/TinyCloudLabs/tinycloud-node/compare/v1.26.45...v1.26.46) - 2026-12-20
 
 ### Added
