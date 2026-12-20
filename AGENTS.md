@@ -175,7 +175,7 @@ All use the `TINYCLOUD_` prefix:
 | `TINYCLOUD_STORAGE_LIMIT` | Storage quota | `10 MiB` |
 | `TINYCLOUD_KEYS_SECRET` | Key derivation secret | Base64URL string |
 | `TINYCLOUD_SPACES_ALLOWLIST` | Allowlist endpoint | `http://localhost:10000` |
-| `TINYCLOUD_DATABASE__TLS__SSLMODE` | PostgreSQL TLS policy for the main and read-audit pools: `disabled` (default; the URL decides) or `verify-full` (enforced; loopback and unix-socket targets exempt). `TINYCLOUD_DATABASE__TLS__ROOT_CERT_PATH` adds a private CA. Ignored with a warning on non-PostgreSQL. Replaces the deprecated `TINYCLOUD_SHARE_EMAIL__POSTGRES_TLS__*` (README "PostgreSQL TLS") | `verify-full` |
+| `TINYCLOUD_DATABASE__TLS__SSLMODE` | PostgreSQL TLS policy for the main and read-audit pools: `disabled` (default; the URL decides) or `verify-full` (enforced; loopback and unix-socket targets exempt). `TINYCLOUD_DATABASE__TLS__ROOT_CERT_PATH` adds a private CA. Ignored (logged at startup) on non-PostgreSQL. Replaces the deprecated `TINYCLOUD_SHARE_EMAIL__POSTGRES_TLS__*` (README "PostgreSQL TLS") | `verify-full` |
 | `TINYCLOUD_STORAGE__SQL__SYNCHRONOUS` | SQL `PRAGMA synchronous` for file-backed databases: `full` (default) or `normal` (rollback flag) | `full` |
 | `TINYCLOUD_STORAGE__SQL__MAX_DATABASE_BYTES` | Per-database SQL size cap; `0` (default) = off. Sam's decision (card `sql-storage-report-read`) | `1 GiB` |
 | `TINYCLOUD_STORAGE__SQL__MIN_FREE_BYTES` | Disk kept free after in-flight SQL writes; `0` (default) = check off. Sam's decision (card `sql-storage-report-read`) | `512 MiB` |

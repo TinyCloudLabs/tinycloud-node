@@ -392,9 +392,9 @@ Under `verify-full`:
 - `sslrootcert` (and its `ssl-root-cert`/`ssl-ca` spellings; set `root_cert_path` instead), `sslpassword`, `sslcrl`, `sslcrldir` and `hostaddr` in the URL are refused.
 - A URL whose target never leaves the host needs no `sslmode`: a unix socket (a path host, a percent-encoded path host such as `%2Fvar%2Frun%2Fpostgresql`, or a `host=/path` parameter), `localhost`, or a loopback address (`127.0.0.0/8`, `::1`). The target is the one the driver resolves from the URL.
 
-On a node whose database is not PostgreSQL the block is ignored, with a warning at startup.
+On a node whose database is not PostgreSQL the block is ignored, and a notice is logged at startup.
 
-`share_email.postgres_tls` (`TINYCLOUD_SHARE_EMAIL__POSTGRES_TLS__SSLMODE`, `…__ROOT_CERT_PATH`) is a deprecated alias of `database.tls`. When `database.tls` is left at its default and the alias is set, the alias's value is used, whether or not share email is enabled, and a deprecation warning is logged. When both are set and differ, `database.tls` is used with a warning, except that the node refuses to start when the alias sets `verify-full` and `database.tls` does not. Share email itself places no requirement on the node's database connection.
+`share_email.postgres_tls` (`TINYCLOUD_SHARE_EMAIL__POSTGRES_TLS__SSLMODE`, `…__ROOT_CERT_PATH`) is a deprecated alias of `database.tls`. When `database.tls` is left at its default and the alias is set, the alias's value is used, whether or not share email is enabled, and a deprecation notice is logged. When both are set and differ, `database.tls` is used and a notice is logged, except that the node refuses to start when the alias sets `verify-full` and `database.tls` does not. Share email itself places no requirement on the node's database connection.
 
 Schema migrations always run with no statement timeout. On PostgreSQL they wait at most 30 s for any lock (`lock_timeout`), so a session holding a conflicting table lock makes the node fail to start with an error naming the lock wait instead of hanging; the migrations roll back together and the next start applies them (TC-1176). Customer SQL (`tinycloud.sql/*`) runs in the node's local SQLite engine, never on PostgreSQL, so `statement_timeout` does not limit it.
 

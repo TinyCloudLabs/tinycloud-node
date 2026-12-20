@@ -926,11 +926,11 @@ pub fn resolve_runtime_config(tinycloud_config: &Config) -> Result<Config> {
     resolved.storage.resolve();
     // Chunked artifacts are stored in PostgreSQL tables only. On any other
     // database the flag has nothing to act on, so it is switched off with a
-    // warning instead of stopping the node.
+    // notice instead of stopping the node.
     if resolved.storage.sql.chunked_artifacts
         && !resolved.storage.database().starts_with("postgres")
     {
-        ::tracing::warn!(
+        ::tracing::info!(
             "storage.sql.chunked_artifacts = true is ignored: chunked artifacts need a PostgreSQL database; SQL artifacts are stored whole"
         );
         resolved.storage.sql.chunked_artifacts = false;
@@ -2190,7 +2190,7 @@ fn boot_at_rest_provider(
         anyhow::anyhow!("{feature} requires an initialized at_rest DataKeyProvider")
     })?;
     if provider.object_name_key().is_err() {
-        ::tracing::warn!(
+        ::tracing::info!(
             event = "at_rest_feature_paused_keys_locked",
             feature,
             "at-rest keys are locked: {feature} is paused until escrow recovery unlocks them"

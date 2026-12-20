@@ -83,7 +83,7 @@ cors = true
 
 [global.database.tls]
     ## PostgreSQL TLS policy for the main and read-audit pools; see README
-    ## "PostgreSQL TLS". Ignored, with a warning, on a non-PostgreSQL database.
+    ## "PostgreSQL TLS". Ignored (logged at startup) on a non-PostgreSQL database.
     ## Env: TINYCLOUD_DATABASE__TLS__SSLMODE, TINYCLOUD_DATABASE__TLS__ROOT_CERT_PATH
     ## Replaces the deprecated [global.share_email.postgres_tls].
     # sslmode = "disabled"        # disabled (the URL decides) | verify-full (enforced)

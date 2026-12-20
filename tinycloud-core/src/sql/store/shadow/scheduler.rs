@@ -399,7 +399,7 @@ impl Scheduler {
         if locked != self.keys_locked {
             self.keys_locked = locked;
             if locked {
-                tracing::warn!(
+                tracing::info!(
                     event = "sql_store_shadow_paused_keys_locked",
                     "sql_store shadow uploads paused: at-rest keys are locked"
                 );

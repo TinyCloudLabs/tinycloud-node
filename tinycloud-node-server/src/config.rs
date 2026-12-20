@@ -194,24 +194,24 @@ impl Config {
     /// warning.
     ///
     /// On a node whose database is not PostgreSQL a non-default policy is
-    /// ignored with a warning.
+    /// ignored and logged.
     pub fn resolve_database_tls(&mut self) -> Result<(), &'static str> {
         let legacy = DatabaseTlsConfig::from(&self.share_email.postgres_tls);
         let default = DatabaseTlsConfig::default();
         if legacy != default {
             if self.database.tls == default {
-                ::tracing::warn!(
+                ::tracing::info!(
                     "share_email.postgres_tls is deprecated; its value now configures database.tls (TINYCLOUD_DATABASE__TLS__*), which should be set instead"
                 );
                 self.database.tls = legacy;
             } else if self.database.tls == legacy {
-                ::tracing::warn!(
+                ::tracing::info!(
                     "share_email.postgres_tls is deprecated and repeats database.tls; remove it"
                 );
             } else if legacy.enforces_verify_full() && !self.database.tls.enforces_verify_full() {
                 return Err("share_email.postgres_tls (deprecated) sets sslmode = \"verify-full\" but database.tls does not; set database.tls.sslmode = \"verify-full\" or remove the deprecated setting");
             } else {
-                ::tracing::warn!(
+                ::tracing::info!(
                     "share_email.postgres_tls is deprecated and differs from database.tls; database.tls is used"
                 );
             }
@@ -219,7 +219,7 @@ impl Config {
         let database = self.storage.database();
         if !is_postgres_database(database) {
             if self.database.tls != default {
-                ::tracing::warn!("database.tls is ignored: the node database is not PostgreSQL");
+                ::tracing::info!("database.tls is ignored: the node database is not PostgreSQL");
             }
             return Ok(());
         }
@@ -5027,7 +5027,7 @@ encryption_key = "{key}"
     }
 
     /// The warnings `run` logs, as text.
-    fn warnings_of<T>(run: impl FnOnce() -> T) -> (T, String) {
+    fn notices_of<T>(run: impl FnOnce() -> T) -> (T, String) {
         #[derive(Clone, Default)]
         struct Capture(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
         impl std::io::Write for Capture {
@@ -5047,7 +5047,7 @@ encryption_key = "{key}"
         }
         let capture = Capture::default();
         let subscriber = tracing_subscriber::fmt()
-            .with_max_level(::tracing::Level::WARN)
+            .with_max_level(::tracing::Level::INFO)
             .without_time()
             .with_ansi(false)
             .with_writer(capture.clone())
@@ -5366,7 +5366,7 @@ encryption_key = "{key}"
     }
 
     /// On a node whose database is not PostgreSQL a `[database.tls]` block,
-    /// even an invalid one, is ignored with a warning.
+    /// even an invalid one, is ignored and logged.
     #[test]
     fn a_non_postgres_node_ignores_database_tls_with_a_warning() {
         for database in ["sqlite::memory:", "mysql://user@db.example/tinycloud"] {
@@ -5377,7 +5377,7 @@ encryption_key = "{key}"
             ] {
                 let mut config = node_on(database, ShareEmailConfig::default());
                 config.database.tls = tls;
-                let (resolved, warnings) = warnings_of(|| resolve(&config));
+                let (resolved, warnings) = notices_of(|| resolve(&config));
                 assert!(resolved.is_ok(), "{database}: {resolved:?}");
                 assert!(
                     warnings
@@ -5386,7 +5386,7 @@ encryption_key = "{key}"
                 );
             }
             let (resolved, warnings) =
-                warnings_of(|| resolve(&node_on(database, ShareEmailConfig::default())));
+                notices_of(|| resolve(&node_on(database, ShareEmailConfig::default())));
             assert!(resolved.is_ok());
             assert!(!warnings.contains("database.tls"), "{warnings}");
         }
@@ -5402,7 +5402,7 @@ encryption_key = "{key}"
         let (mut share_email, _bundle) = share_email_v2();
         share_email.postgres_tls.sslmode = "verify-full".into();
         let config = node_on("sqlite::memory:", share_email);
-        let (resolved, warnings) = warnings_of(|| resolve(&config));
+        let (resolved, warnings) = notices_of(|| resolve(&config));
         let resolved = resolved.unwrap();
         assert!(resolved.share_email.enabled);
         assert!(
@@ -5421,7 +5421,7 @@ encryption_key = "{key}"
 
     /// `share_email.postgres_tls` is a deprecated alias: with `database.tls`
     /// at its default it is copied there, whether or not share email is
-    /// enabled, with a deprecation warning.
+    /// enabled, with a deprecation notice.
     #[cfg(not(feature = "mounted-fixture"))]
     #[test]
     fn the_deprecated_share_email_alias_configures_database_tls() {
@@ -5440,7 +5440,7 @@ encryption_key = "{key}"
                     root_cert_path: legacy.root_cert_path.clone(),
                 };
                 let config = node_on(REMOTE_VERIFY_FULL, share_email);
-                let (resolved, warnings) = warnings_of(|| resolve(&config));
+                let (resolved, warnings) = notices_of(|| resolve(&config));
                 assert_eq!(resolved.unwrap().database.tls, legacy);
                 assert!(
                     warnings.contains("share_email.postgres_tls is deprecated"),
@@ -5464,13 +5464,13 @@ encryption_key = "{key}"
             .contains("database.tls.sslmode must be"));
         // Nothing set: no warning.
         let (resolved, warnings) =
-            warnings_of(|| resolve(&node_on(REMOTE_VERIFY_FULL, ShareEmailConfig::default())));
+            notices_of(|| resolve(&node_on(REMOTE_VERIFY_FULL, ShareEmailConfig::default())));
         assert_eq!(resolved.unwrap().database.tls, DatabaseTlsConfig::default());
         assert!(!warnings.contains("postgres_tls"), "{warnings}");
     }
 
-    /// Both set: equal is a deprecation warning; different, `database.tls`
-    /// wins with a warning, unless the alias asks for `verify-full` and
+    /// Both set: equal is a deprecation notice; different, `database.tls`
+    /// wins with a notice, unless the alias asks for `verify-full` and
     /// `database.tls` does not, which is refused.
     #[test]
     fn database_tls_wins_over_a_differing_alias_unless_it_drops_verify_full() {
@@ -5485,7 +5485,7 @@ encryption_key = "{key}"
                 sslmode: legacy.sslmode,
                 root_cert_path: legacy.root_cert_path,
             };
-            warnings_of(|| resolve(&config))
+            notices_of(|| resolve(&config))
         };
         let (resolved, warnings) = with(
             database_tls("verify-full", Some(&first)),
