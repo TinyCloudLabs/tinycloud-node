@@ -18,6 +18,12 @@ const CONFIGURE_LOCK_TIMEOUT_RETRIES: usize = 5;
 /// 800 ms between them (about 7 s in all).
 const UPLOAD_CLEANUP_LOCK_RETRIES: u32 = 12;
 const UPLOAD_CLEANUP_RETRY_BASE: std::time::Duration = std::time::Duration::from_millis(25);
+/// How long a write spends freeing its own database's retired parts before
+/// it reserves its part, and freeing the owner's other unused parts (before
+/// it reserves, and again after it publishes). A pass stops between
+/// statements once its time is up (`reap_parts`).
+const PREDECESSOR_REAP_BUDGET: std::time::Duration = std::time::Duration::from_secs(2);
+const OWNER_REAP_BUDGET: std::time::Duration = std::time::Duration::from_millis(100);
 
 fn is_lock_timeout_db_err(error: &sea_orm::DbErr) -> bool {
     let message = error.to_string();
@@ -465,7 +471,7 @@ impl SeaOrmDatabaseArtifactRepository {
     /// Each call frees at most one payload chunk per statement. Selection is
     /// advisory; the database rechecks pointers and takes the owner/part locks.
     pub async fn reap_unused_parts(&self, max_steps: usize) -> Result<(), DatabaseArtifactError> {
-        self.reap_parts(ReapScope::All, max_steps).await
+        self.reap_parts(ReapScope::All, max_steps, None).await
     }
 
     /// Test helper (TC-4520): [`Self::reap_unused_parts`] that tries again when
@@ -498,21 +504,37 @@ impl SeaOrmDatabaseArtifactRepository {
     async fn reap_owner_best_effort(&self, owner: &str) {
         // A request never pays another owner's cleanup bill. The background
         // collector completes larger passes independently of request success.
-        let _ = tokio::time::timeout(
-            std::time::Duration::from_millis(100),
-            self.reap_parts(ReapScope::Owner(owner), 16),
-        )
-        .await;
+        let _ = self
+            .reap_parts(
+                ReapScope::Owner(owner),
+                16,
+                Some(tokio::time::Instant::now() + OWNER_REAP_BUDGET),
+            )
+            .await;
     }
 
+    /// Frees up to `max_steps` payload chunks of unused parts in `scope`.
+    ///
+    /// With a `deadline`, the pass stops between statements once the
+    /// deadline is past. Do not bound it by dropping its future instead: a
+    /// statement cut off on the client keeps running on the server, and
+    /// `artifact_reap_one` then holds the owner's account row after this
+    /// returns. The owner's next write or pass waits 50 ms for that row and
+    /// fails (55P03, or `ReplacementBusy` from `artifact_reserve_part`). Each
+    /// statement waits at most 50 ms for a lock, so a pass ends about one
+    /// statement after its deadline.
     async fn reap_parts(
         &self,
         scope: ReapScope<'_>,
         max_steps: usize,
+        deadline: Option<tokio::time::Instant>,
     ) -> Result<(), DatabaseArtifactError> {
         let mut excluded_owners: Vec<String> = Vec::new();
         let mut last_error = None;
         for _ in 0..max_steps {
+            if deadline.is_some_and(|deadline| tokio::time::Instant::now() >= deadline) {
+                break;
+            }
             let (sql, mut values): (&str, Vec<Value>) = match scope {
                 ReapScope::Owner(owner) => (OWNER_REAP_CANDIDATE, vec![owner.into()]),
                 ReapScope::All => (REAP_CANDIDATE, vec![]),
@@ -897,11 +919,13 @@ FROM ready ON CONFLICT DO NOTHING"#
         });
         // Prioritize this database's retired predecessor over the shared
         // collector. Active uploads retain their lease and are never stolen.
-        let _ = tokio::time::timeout(
-            std::time::Duration::from_secs(2),
-            self.reap_parts(ReapScope::Database(service, space, name), 4096),
-        )
-        .await;
+        let _ = self
+            .reap_parts(
+                ReapScope::Database(service, space, name),
+                4096,
+                Some(tokio::time::Instant::now() + PREDECESSOR_REAP_BUDGET),
+            )
+            .await;
         self.reap_owner_best_effort(&owner).await;
         let current = self.load_meta(service, space, name).await?;
         if self.is_artifact_frozen(service, space, name).await? {
@@ -2165,6 +2189,11 @@ mod tests {
     use super::*;
     use std::io::Write;
 
+    /// How long [`await_staged`] waits for an upload that is still running to
+    /// stage its part. An upload that ends early fails the wait at once, so
+    /// this only guards against a hang and must cover a slow, loaded runner.
+    const STAGE_BOUND: std::time::Duration = std::time::Duration::from_secs(5);
+
     fn snapshot(bytes: &[u8]) -> tempfile::NamedTempFile {
         let mut file = tempfile::NamedTempFile::new().unwrap();
         file.write_all(bytes).unwrap();
@@ -3408,25 +3437,17 @@ mod tests {
         let mut racing = repo.clone();
         racing.chunk_publish_barrier = Some(barrier.clone());
         let expected = derived(&first);
-        let upload = tokio::spawn(async move {
+        let mut upload = tokio::spawn(async move {
             racing
                 .save_wal_snapshot("sql", space, "main", snapshot(&[2; 64]), expected)
                 .await
         });
-        let bound = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
-        while stored_bytes(
+        await_staged(
             &fixture,
-            "SELECT count(*) FROM artifact_part WHERE state='sealed'",
+            "SELECT 1 AS ready FROM artifact_part WHERE state='sealed'",
+            &mut upload,
         )
-        .await
-            == 0
-        {
-            assert!(
-                tokio::time::Instant::now() < bound,
-                "the WAL part is not sealed"
-            );
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
+        .await;
         // The row moves on under the upload, which then publishes nothing.
         fixture
             .conn
@@ -3515,28 +3536,17 @@ mod tests {
         let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(2));
         let mut racing = repo.clone();
         racing.chunk_publish_barrier = Some(barrier.clone());
-        let upload = tokio::spawn(async move {
+        let mut upload = tokio::spawn(async move {
             racing
                 .save_snapshot("sql", space, "main", snapshot(&[1; 128]), expected)
                 .await
         });
-        let bound = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
-        loop {
-            if fixture
-                .conn
-                .query_one(statement(
-                    "SELECT 1 AS ready FROM artifact_part WHERE state='sealed'",
-                    vec![],
-                ))
-                .await
-                .unwrap()
-                .is_some()
-            {
-                break;
-            }
-            assert!(tokio::time::Instant::now() < bound);
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
+        await_staged(
+            &fixture,
+            "SELECT 1 AS ready FROM artifact_part WHERE state='sealed'",
+            &mut upload,
+        )
+        .await;
         let second = repo
             .save_snapshot(
                 "sql",
@@ -3559,24 +3569,10 @@ mod tests {
             matches!(outcome, Err(DatabaseArtifactError::StaleLineage)),
             "stale publication was admitted: {outcome:?}"
         );
-        for _ in 0..100 {
-            repo.reap_unused_parts(64).await.unwrap();
-            let n = fixture
-                .conn
-                .query_one(statement(
-                    "SELECT count(*)::bigint AS n FROM artifact_part",
-                    vec![],
-                ))
-                .await
-                .unwrap()
-                .unwrap()
-                .try_get::<i64>("", "n")
-                .unwrap();
-            if n == 0 {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
+        // The stale upload's cleanup runs in the background. Its part still
+        // marks the row as being replaced, so wait until it is gone: past
+        // this point every write must be admitted.
+        reap_down_to(&repo, &fixture, 0).await;
         // Replacements must not accumulate quota charges or deleted bytes.
         for byte in 3..15 {
             repo.save_snapshot(
@@ -3732,7 +3728,7 @@ mod tests {
         );
         let mut blocked = repo.clone();
         blocked.chunk_publish_barrier = Some(std::sync::Arc::new(tokio::sync::Barrier::new(2)));
-        let upload = tokio::spawn(async move {
+        let mut upload = tokio::spawn(async move {
             blocked
                 .save_snapshot(
                     "sql",
@@ -3743,26 +3739,12 @@ mod tests {
                 )
                 .await
         });
-        let bound = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
-        loop {
-            let staged = fixture
-                .conn
-                .query_one(statement(
-                    "SELECT 1 AS ready FROM artifact_part WHERE state='sealed'",
-                    vec![],
-                ))
-                .await
-                .unwrap()
-                .is_some();
-            if staged {
-                break;
-            }
-            assert!(
-                tokio::time::Instant::now() < bound,
-                "upload did not reach publication barrier"
-            );
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
+        await_staged(
+            &fixture,
+            "SELECT 1 AS ready FROM artifact_part WHERE state='sealed'",
+            &mut upload,
+        )
+        .await;
         upload.abort();
         assert!(upload.await.unwrap_err().is_cancelled());
         let bound = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
@@ -3843,7 +3825,7 @@ mod tests {
         let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(2));
         let mut blocked = repo.clone();
         blocked.chunk_publish_barrier = Some(barrier.clone());
-        let shrink = tokio::spawn(async move {
+        let mut shrink = tokio::spawn(async move {
             blocked
                 .save_snapshot(
                     "sql",
@@ -3854,23 +3836,7 @@ mod tests {
                 )
                 .await
         });
-        let bound = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
-        loop {
-            if fixture
-                .conn
-                .query_one(statement(
-                    "SELECT 1 AS ready FROM artifact_part WHERE replacing AND state='sealed'",
-                    vec![],
-                ))
-                .await
-                .unwrap()
-                .is_some()
-            {
-                break;
-            }
-            assert!(tokio::time::Instant::now() < bound);
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
+        await_replacement(&fixture, &mut shrink).await;
         let second = repo
             .save_snapshot(
                 "sql",
@@ -3934,22 +3900,49 @@ mod tests {
         )
     }
 
-    async fn await_replacement(fixture: &crate::test_support::PostgresTestSchema) {
-        let bound = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+    async fn await_replacement<T: std::fmt::Debug>(
+        fixture: &crate::test_support::PostgresTestSchema,
+        upload: &mut tokio::task::JoinHandle<T>,
+    ) {
+        await_staged(
+            fixture,
+            "SELECT 1 AS ready FROM artifact_part WHERE replacing AND state='sealed'",
+            upload,
+        )
+        .await;
+    }
+
+    /// Waits until `staged`, a query, returns a row: the spawned `upload`
+    /// has sealed its part and waits at its publish barrier. If the upload
+    /// ends first, this fails at once with the upload's outcome, so a write
+    /// that was refused is reported as such rather than as a timeout.
+    async fn await_staged<T: std::fmt::Debug>(
+        fixture: &crate::test_support::PostgresTestSchema,
+        staged: &str,
+        upload: &mut tokio::task::JoinHandle<T>,
+    ) {
+        let started = tokio::time::Instant::now();
         loop {
             if fixture
                 .conn
-                .query_one(statement(
-                    "SELECT 1 AS ready FROM artifact_part WHERE replacing AND state='sealed'",
-                    vec![],
-                ))
+                .query_one(statement(staged, vec![]))
                 .await
                 .unwrap()
                 .is_some()
             {
-                break;
+                return;
             }
-            assert!(tokio::time::Instant::now() < bound);
+            if upload.is_finished() {
+                panic!(
+                    "the upload ended before it staged its part: {:?}",
+                    upload.await
+                );
+            }
+            assert!(
+                started.elapsed() < STAGE_BOUND,
+                "the upload is still running but has not staged its part after {:?}",
+                started.elapsed()
+            );
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
     }
@@ -3984,7 +3977,7 @@ mod tests {
         for _ in 0..3 {
             let mut blocked = repo.clone();
             blocked.chunk_publish_barrier = Some(std::sync::Arc::new(tokio::sync::Barrier::new(2)));
-            let upload = tokio::spawn(async move {
+            let mut upload = tokio::spawn(async move {
                 blocked
                     .save_snapshot(
                         "sql",
@@ -3995,7 +3988,7 @@ mod tests {
                     )
                     .await
             });
-            await_replacement(&fixture).await;
+            await_replacement(&fixture, &mut upload).await;
             assert_eq!(ledger(&fixture).await, (768, 256));
             upload.abort();
             assert!(upload.await.unwrap_err().is_cancelled());
@@ -4075,7 +4068,7 @@ mod tests {
         let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(2));
         let mut blocked = repo.clone();
         blocked.chunk_publish_barrier = Some(barrier.clone());
-        let upload = tokio::spawn(async move {
+        let mut upload = tokio::spawn(async move {
             blocked
                 .save_snapshot(
                     "sql",
@@ -4086,7 +4079,7 @@ mod tests {
                 )
                 .await
         });
-        await_replacement(&fixture).await;
+        await_replacement(&fixture, &mut upload).await;
         fixture
             .conn
             .execute_unprepared("DELETE FROM database_artifact")
@@ -5129,12 +5122,12 @@ mod tests {
         let mut racing = repo.clone();
         racing.chunk_publish_barrier = Some(barrier.clone());
         let expected = expectation(&third);
-        let upload = tokio::spawn(async move {
+        let mut upload = tokio::spawn(async move {
             racing
                 .save_wal_snapshot("sql", space, "main", snapshot(&[4; 64]), expected)
                 .await
         });
-        await_replacement(&fixture).await;
+        await_replacement(&fixture, &mut upload).await;
         // Administrative injection advances the durable revision after seal.
         fixture.conn.execute_unprepared("ALTER TABLE database_artifact DISABLE TRIGGER artifact_layout_guard; UPDATE database_artifact SET revision=revision+1; ALTER TABLE database_artifact ENABLE TRIGGER artifact_layout_guard;").await.unwrap();
         barrier.wait().await;
@@ -5522,31 +5515,17 @@ CREATE TRIGGER reject_legacy_part_update BEFORE UPDATE ON artifact_part
         blocked.chunk_publish_barrier = Some(barrier.clone());
         let expected = expectation(&second);
         let owned_space = space.to_string();
-        let racing = tokio::spawn(async move {
+        let mut racing = tokio::spawn(async move {
             blocked
                 .save_wal_snapshot("sql", &owned_space, "main", snapshot(&[3; 48]), expected)
                 .await
         });
-        let bound = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
-        loop {
-            if fixture
-                .conn
-                .query_one(statement(
-                    "SELECT 1 AS sealed FROM artifact_part WHERE state='sealed'",
-                    vec![],
-                ))
-                .await
-                .unwrap()
-                .is_some()
-            {
-                break;
-            }
-            assert!(
-                tokio::time::Instant::now() < bound,
-                "the WAL part never sealed"
-            );
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
+        await_staged(
+            &fixture,
+            "SELECT 1 AS sealed FROM artifact_part WHERE state='sealed'",
+            &mut racing,
+        )
+        .await;
         let tx = fixture.conn.begin().await.unwrap();
         fence
             .fence_hmac(
