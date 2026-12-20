@@ -18,7 +18,7 @@ use tinycloud_core::{
         load_host_log_since, oldest_host_log_seq, AuthLogPayload, HostHead, HOST_LOG_KIND_AUTH,
     },
     models::compute_artifact,
-    sea_orm::EntityTrait,
+    sea_orm::{EntityTrait, QuerySelect},
     storage::Content,
 };
 use tokio_util::compat::FuturesAsyncReadCompatExt;
@@ -304,24 +304,42 @@ pub async fn get_space_compute_artifact(
     let function_cid: tinycloud_compute::FunctionCid = cid
         .parse()
         .map_err(|_| (Status::BadRequest, "Invalid function CID"))?;
-    let artifact =
-        compute_artifact::Entity::find_by_id((space.to_string(), function_cid.to_string()))
-            .one(tinycloud.connection())
-            .await
-            .map_err(|_| {
-                (
-                    Status::InternalServerError,
-                    "Failed reading compute artifact",
-                )
-            })?
-            .ok_or((Status::NotFound, "Compute artifact not found"))?;
-    if artifact.wasm_bytes.len() > MAX_REPLICATED_BLOB_BYTES {
-        return Err((
-            Status::PayloadTooLarge,
-            "Compute artifact exceeds the replication size limit",
-        ));
+    let key = (space.to_string(), function_cid.to_string());
+    let read_failed = |_| {
+        (
+            Status::InternalServerError,
+            "Failed reading compute artifact",
+        )
+    };
+    // The recorded size is checked before the bytes are read; the
+    // precompiled cache, this host's own, is never read here.
+    let size_bytes = compute_artifact::Entity::find_by_id(key.clone())
+        .select_only()
+        .column(compute_artifact::Column::SizeBytes)
+        .into_tuple::<i64>()
+        .one(tinycloud.connection())
+        .await
+        .map_err(read_failed)?
+        .ok_or((Status::NotFound, "Compute artifact not found"))?;
+    let too_large = (
+        Status::PayloadTooLarge,
+        "Compute artifact exceeds the replication size limit",
+    );
+    if usize::try_from(size_bytes).map_or(true, |size| size > MAX_REPLICATED_BLOB_BYTES) {
+        return Err(too_large);
     }
-    Ok((ContentType::Binary, artifact.wasm_bytes))
+    let wasm_bytes = compute_artifact::Entity::find_by_id(key)
+        .select_only()
+        .column(compute_artifact::Column::WasmBytes)
+        .into_tuple::<Vec<u8>>()
+        .one(tinycloud.connection())
+        .await
+        .map_err(read_failed)?
+        .ok_or((Status::NotFound, "Compute artifact not found"))?;
+    if wasm_bytes.len() > MAX_REPLICATED_BLOB_BYTES {
+        return Err(too_large);
+    }
+    Ok((ContentType::Binary, wasm_bytes))
 }
 
 #[derive(Serialize)]

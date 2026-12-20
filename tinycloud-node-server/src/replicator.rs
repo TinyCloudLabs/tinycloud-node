@@ -22,6 +22,7 @@ use tinycloud_core::models::{
 use tinycloud_core::registry_admission::RegistryAdmission;
 use tinycloud_core::sea_orm::{
     sea_query::OnConflict, ActiveValue, ColumnTrait, EntityTrait, QueryFilter, QueryOrder,
+    QuerySelect,
 };
 use tinycloud_core::space_purge_fence::{FenceError, SpaceOperation};
 use tinycloud_core::types::Metadata;
@@ -779,11 +780,24 @@ impl Replicator {
                             .apply_compute_entry(space, entry, peer_did, peer_url)
                             .await
                         {
-                            Ok(applied) => {
+                            Ok(ComputeEntryOutcome::DeferredClockAhead) => {
+                                tracing::info!(
+                                    peer_did,
+                                    host_seq = entry.host_seq,
+                                    entry_stamp_ms = entry.stamp.l,
+                                    max_future_drift_ms = MAX_FUTURE_DRIFT_MS,
+                                    "peer log entry is stamped ahead of this node's clock; \
+                                     replication from this peer waits until the clock catches up"
+                                );
+                                total_deferred += 1;
+                                stop = true;
+                                break;
+                            }
+                            Ok(outcome) => {
                                 advance_to = entry.host_seq;
                                 advance_hash = Some(entry.entry_hash);
                                 advance_stamp = Some(stamp_key(&entry.stamp));
-                                if applied {
+                                if outcome == ComputeEntryOutcome::Applied {
                                     total_applied += 1;
                                 } else {
                                     total_skipped += 1;
@@ -1430,11 +1444,24 @@ impl Replicator {
     }
 }
 
+/// What applying a peer's `compute` entry did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ComputeEntryOutcome {
+    /// The binding is stored, or this host already holds it or a later
+    /// version.
+    Applied,
+    /// The entry can never apply here; it is logged and passed over.
+    Skipped,
+    /// The entry is stamped further ahead of this node's clock than
+    /// `MAX_FUTURE_DRIFT_MS`; the cursor stops before it.
+    DeferredClockAhead,
+}
+
 impl Replicator {
     /// Store the compute binding a peer's `compute` entry names, with its
-    /// root and, when this host has none, its artifact. Returns `false` for
-    /// an entry that can never apply here, which is logged and passed over;
-    /// a download or storage failure is an error, and the entry is pulled
+    /// root and, when this host has none, its artifact. An entry that can
+    /// never apply here is skipped; a download or storage failure, or a root
+    /// whose parents have not arrived, is an error, and the page is pulled
     /// again on a later pass.
     async fn apply_compute_entry(
         &self,
@@ -1442,23 +1469,30 @@ impl Replicator {
         entry: &HostLogEntry,
         peer_did: &str,
         peer_url: &str,
-    ) -> Result<bool> {
+    ) -> Result<ComputeEntryOutcome> {
         let tinycloud = &self.inner.tinycloud;
+        let now = now_ms();
+        if entry.stamp.l > now.saturating_add(MAX_FUTURE_DRIFT_MS) {
+            return Ok(ComputeEntryOutcome::DeferredClockAhead);
+        }
         let Ok(payload) = serde_json::from_str::<ComputeBindingLogPayload>(&entry.payload_json)
         else {
             skip_compute_entry(peer_did, entry.host_seq, "invalid compute payload");
-            return Ok(false);
+            return Ok(ComputeEntryOutcome::Skipped);
         };
         let binding = match check_replicated_binding(tinycloud, space, peer_did, &payload).await? {
             Ok(binding) => binding,
             Err(reason) => {
                 skip_compute_entry(peer_did, entry.host_seq, &reason);
-                return Ok(false);
+                return Ok(ComputeEntryOutcome::Skipped);
             }
         };
 
         let present =
             compute_artifact::Entity::find_by_id((space.to_string(), payload.function_cid.clone()))
+                .select_only()
+                .column(compute_artifact::Column::SpaceId)
+                .into_tuple::<String>()
                 .one(tinycloud.connection())
                 .await?
                 .is_some();
@@ -1478,13 +1512,14 @@ impl Replicator {
                 Some(bytes) => Some(bytes),
                 None => {
                     skip_compute_entry(peer_did, entry.host_seq, "artifact unavailable from peer");
-                    return Ok(false);
+                    return Ok(ComputeEntryOutcome::Skipped);
                 }
             }
         };
 
         // The root's own `auth` entry usually stored it already; a root that
-        // was stored on the peer before replication was on arrives here.
+        // was stored on the peer before replication was on arrives here. A
+        // root this host refuses leaves the binding unstored.
         let root_hash = binding.root.content_hash();
         if delegation_model::Entity::find_by_id(root_hash)
             .one(tinycloud.connection())
@@ -1493,27 +1528,49 @@ impl Replicator {
         {
             let raw = payload.binding_root.as_bytes();
             if let Err(err) = tinycloud.apply_replicated_delegation(raw).await {
-                if err.replicated_auth_disposition() == ReplicatedAuthDisposition::Unavailable {
-                    bail!("failed storing replicated binding root: {err}");
+                match err.replicated_auth_disposition() {
+                    ReplicatedAuthDisposition::Unavailable => {
+                        bail!("failed storing replicated binding root: {err}");
+                    }
+                    ReplicatedAuthDisposition::Retry => {
+                        bail!("replicated binding root waits for its parents: {err}");
+                    }
+                    ReplicatedAuthDisposition::Skip => {
+                        skip_compute_entry(
+                            peer_did,
+                            entry.host_seq,
+                            "binding root is refused on this host",
+                        );
+                        return Ok(ComputeEntryOutcome::Skipped);
+                    }
                 }
-                tracing::info!(
-                    peer_did,
-                    host_seq = entry.host_seq,
-                    "replicated binding root kept with its binding only"
-                );
             }
         }
 
         let _operation = self.admit_space(space).await?;
-        match store_replicated_binding(tinycloud, space, &payload, wasm_bytes).await? {
-            ReplicatedBindingOutcome::Applied | ReplicatedBindingOutcome::Kept => Ok(true),
+        let outcome = store_replicated_binding(
+            tinycloud,
+            space,
+            &payload,
+            &binding,
+            entry.stamp,
+            wasm_bytes,
+        )
+        .await?;
+        // Within the drift bound, checked above: a later write here orders
+        // after this one.
+        let _ = tinycloud.hlc().merge(now, entry.stamp.l, entry.stamp.c);
+        match outcome {
+            ReplicatedBindingOutcome::Applied | ReplicatedBindingOutcome::Kept => {
+                Ok(ComputeEntryOutcome::Applied)
+            }
             ReplicatedBindingOutcome::RootConflict => {
                 skip_compute_entry(
                     peer_did,
                     entry.host_seq,
                     "binding root is stored here for another binding",
                 );
-                Ok(false)
+                Ok(ComputeEntryOutcome::Skipped)
             }
         }
     }
