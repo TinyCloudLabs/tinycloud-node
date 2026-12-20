@@ -13,6 +13,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - *(at-rest)* Chunked SQL artifact parts are sealed with TCE1 under `at_rest.mode = "encrypt"` or `"strict"`, with a paced background reseal job (`artifact-part-reseal`) and new `artifact_part.encoding` and `artifact_part_strict` (migration `m20261220_000000_artifact_part_encoding`, PostgreSQL). Off unless at-rest encryption is configured; production does not set it ([#903](https://github.com/TinyCloudLabs/tinycloud-node/pull/903))
 
+- *(replication)* Revocations received before their delegation are kept (new `pending_revocation` table, migration `m20261220_030000_pending_revocation`, additive) and applied when the delegation is stored; kept rows expire after `replication.pending_revocation_max_age_days` (default 30), and `replication.keep_pending_revocations = false` drains them. Rollback: drain `pending_revocation` first (see `docs/releasing.md`) ([#910](https://github.com/TinyCloudLabs/tinycloud-node/pull/910))
+
 ### Changed
 
 - *(config)* Feature flags no longer block each other at startup: escrow nodes with a locked keyring start with the SQL store or read-audit archive on and pause them until keys unlock (`tinycloud_paused_keys_locked`), chunked artifacts are ignored on SQLite and MySQL, compute and KV erasure `dry_run` are allowed on MySQL, and read-audit pruning combines with legacy archiving (migrations `m20261220_010000_read_audit_archived_invocation`, additive, and `m20261220_020000_compute_mysql_payload_columns`, MySQL only) ([#904](https://github.com/TinyCloudLabs/tinycloud-node/pull/904))
