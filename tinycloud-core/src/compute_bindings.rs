@@ -363,8 +363,9 @@ mod tests {
     }
 
     /// Not run in CI (no MySQL service): set `TINYCLOUD_TEST_MYSQL_URL` to a
-    /// disposable server. The table comes from its own migration, since the
-    /// full migrator does not run on MySQL.
+    /// disposable server. The table comes from its own migration and the one
+    /// that widens its payload columns on MySQL, since the full migrator does
+    /// not run on MySQL.
     #[tokio::test]
     async fn mysql_put_and_get_canonicalize_space_and_preserve_created_at() {
         use sea_orm_migration::{MigrationTrait, SchemaManager};
@@ -377,10 +378,15 @@ mod tests {
         else {
             return;
         };
+        let manager = SchemaManager::new(&fixture.conn);
         crate::migrations::m20261217_000002_signing_keys::Migration
-            .up(&SchemaManager::new(&fixture.conn))
+            .up(&manager)
             .await
             .expect("create compute_credential_binding");
+        crate::migrations::m20261220_020000_compute_mysql_payload_columns::Migration
+            .up(&manager)
+            .await
+            .expect("widen compute_credential_binding");
         assert_put_and_get_round_trip(&fixture.conn).await;
         assert_full_size_binding_round_trip(&fixture.conn).await;
     }

@@ -1161,12 +1161,11 @@ again.
 
 For `m20261220_010000_read_audit_archived_invocation` (one new table,
 `read_audit_archived_invocation`, written only when `retention.read_audit_days`
-runs together with `retention.read_audit_archive.archive_legacy_invocations`),
-the steps below apply when it is the only migration difference. The same
-release also changes the MySQL column types in
-`m20261217_000001_compute_phase2a` and `m20261217_000002_signing_keys`, which
-are modified files and not additions, so the guard refuses a rollback from
-that release to an earlier image. That path is fix-forward.
+runs together with `retention.read_audit_archive.archive_legacy_invocations`)
+and `m20261220_020000_compute_mysql_payload_columns` (same release; it widens
+compute payload columns on MySQL only and changes nothing on PostgreSQL, so it
+has no data precondition of its own and its allowlist entry repeats the
+read-audit one):
 
 1. Read-only check; the result must be `0`. The table is empty unless that
    combination has run:
@@ -1183,17 +1182,19 @@ that release to an earlier image. That path is fix-forward.
    an invocation is already in the archive; without it the invocation is
    archived again by a later pass, and nothing is pruned on its account.
 
-2. Remove the migration's row. The table stays in place, has no foreign keys,
-   and the older node never reads it:
+2. Remove both migrations' rows in one statement. The table stays in place,
+   has no foreign keys, and the older node never reads it:
 
    ```sql
    DELETE FROM seaql_migrations
-   WHERE version = 'm20261220_010000_read_audit_archived_invocation';
+   WHERE version IN ('m20261220_010000_read_audit_archived_invocation',
+                     'm20261220_020000_compute_mysql_payload_columns');
    ```
 
 3. Dispatch the rollback below. `Verify rollback database compatibility`
-   repeats both checks read-only. Going forward again, the migration finds the
-   table (`IF NOT EXISTS`), changes nothing and records its row again.
+   repeats the checks read-only for both migrations. Going forward again, the
+   read-audit migration finds the table (`IF NOT EXISTS`) and the compute one
+   finds nothing to change; both change nothing and record their rows again.
 
 The same timing applies: run the `DELETE` immediately before the dispatch.
 

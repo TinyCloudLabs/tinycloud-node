@@ -1,7 +1,6 @@
 //! Schema for node-managed signing keys, signing lifecycle nonces, and
 //! per-app opaque space aliases.
 
-use sea_orm::DbBackend;
 use sea_orm_migration::prelude::*;
 
 use crate::models::{
@@ -159,26 +158,18 @@ impl MigrationTrait for Migration {
             )
             .await?;
 
-        if !mysql_has_index(
-            manager,
-            "compute_app_alias",
-            IDX_COMPUTE_APP_ALIAS_SPACE_APP,
-        )
-        .await?
-        {
-            manager
-                .create_index(
-                    Index::create()
-                        .name(IDX_COMPUTE_APP_ALIAS_SPACE_APP)
-                        .table(compute_app_alias::Entity)
-                        .col(compute_app_alias::Column::Space)
-                        .col(compute_app_alias::Column::AppDid)
-                        .unique()
-                        .if_not_exists()
-                        .to_owned(),
-                )
-                .await?;
-        }
+        manager
+            .create_index(
+                Index::create()
+                    .name(IDX_COMPUTE_APP_ALIAS_SPACE_APP)
+                    .table(compute_app_alias::Entity)
+                    .col(compute_app_alias::Column::Space)
+                    .col(compute_app_alias::Column::AppDid)
+                    .unique()
+                    .if_not_exists()
+                    .to_owned(),
+            )
+            .await?;
 
         manager
             .create_table(
@@ -215,65 +206,149 @@ impl MigrationTrait for Migration {
             )
             .await?;
 
-        if !mysql_has_index(manager, "signing_quota", IDX_SIGNING_QUOTA_OWNER_DID).await? {
-            manager
-                .create_index(
-                    Index::create()
-                        .name(IDX_SIGNING_QUOTA_OWNER_DID)
-                        .table(signing_quota::Entity)
-                        .col(signing_quota::Column::OwnerDid)
-                        .if_not_exists()
-                        .to_owned(),
-                )
-                .await?;
-        }
-
-        if !mysql_has_index(manager, "signing_quota", IDX_SIGNING_QUOTA_EXPIRES_AT).await? {
-            manager
-                .create_index(
-                    Index::create()
-                        .name(IDX_SIGNING_QUOTA_EXPIRES_AT)
-                        .table(signing_quota::Entity)
-                        .col(signing_quota::Column::ExpiresAt)
-                        .if_not_exists()
-                        .to_owned(),
-                )
-                .await?;
-        }
-
         manager
-            .create_table(credential_binding_table(manager.get_database_backend()))
+            .create_index(
+                Index::create()
+                    .name(IDX_SIGNING_QUOTA_OWNER_DID)
+                    .table(signing_quota::Entity)
+                    .col(signing_quota::Column::OwnerDid)
+                    .if_not_exists()
+                    .to_owned(),
+            )
             .await?;
 
-        if !mysql_has_index(
-            manager,
-            "compute_credential_binding",
-            IDX_COMPUTE_CREDENTIAL_BINDING_OWNER_DID,
-        )
-        .await?
-        {
-            manager
-                .create_index(
-                    Index::create()
-                        .name(IDX_COMPUTE_CREDENTIAL_BINDING_OWNER_DID)
-                        .table(compute_credential_binding::Entity)
-                        .col(compute_credential_binding::Column::OwnerDid)
-                        .if_not_exists()
-                        .to_owned(),
-                )
-                .await?;
-        }
-        Ok(())
+        manager
+            .create_index(
+                Index::create()
+                    .name(IDX_SIGNING_QUOTA_EXPIRES_AT)
+                    .table(signing_quota::Entity)
+                    .col(signing_quota::Column::ExpiresAt)
+                    .if_not_exists()
+                    .to_owned(),
+            )
+            .await?;
+
+        manager
+            .create_table(
+                Table::create()
+                    .table(compute_credential_binding::Entity)
+                    .if_not_exists()
+                    .col(
+                        ColumnDef::new(compute_credential_binding::Column::Space)
+                            .string()
+                            .not_null(),
+                    )
+                    .col(
+                        ColumnDef::new(compute_credential_binding::Column::BindingId)
+                            .string()
+                            .not_null(),
+                    )
+                    .col(
+                        ColumnDef::new(compute_credential_binding::Column::OwnerDid)
+                            .string()
+                            .not_null(),
+                    )
+                    .col(
+                        ColumnDef::new(compute_credential_binding::Column::KeyPath)
+                            .string()
+                            .not_null(),
+                    )
+                    .col(
+                        ColumnDef::new(compute_credential_binding::Column::CredentialKvPath)
+                            .string()
+                            .not_null(),
+                    )
+                    .col(
+                        ColumnDef::new(compute_credential_binding::Column::FunctionCid)
+                            .string()
+                            .not_null(),
+                    )
+                    .col(
+                        ColumnDef::new(compute_credential_binding::Column::WasmBytes)
+                            .blob()
+                            .not_null(),
+                    )
+                    .col(
+                        ColumnDef::new(compute_credential_binding::Column::PrecompiledBytes)
+                            .blob()
+                            .not_null(),
+                    )
+                    .col(
+                        ColumnDef::new(compute_credential_binding::Column::WasmtimeVersion)
+                            .string()
+                            .not_null(),
+                    )
+                    .col(
+                        ColumnDef::new(compute_credential_binding::Column::TargetTriple)
+                            .string()
+                            .not_null(),
+                    )
+                    .col(
+                        ColumnDef::new(compute_credential_binding::Column::ExecutionTier)
+                            .string()
+                            .not_null(),
+                    )
+                    .col(
+                        ColumnDef::new(compute_credential_binding::Column::ArtifactMac)
+                            .blob()
+                            .not_null(),
+                    )
+                    .col(
+                        ColumnDef::new(compute_credential_binding::Column::PolicyJson)
+                            .string()
+                            .not_null(),
+                    )
+                    .col(
+                        ColumnDef::new(compute_credential_binding::Column::OutputSchemaJson)
+                            .string()
+                            .not_null(),
+                    )
+                    .col(
+                        ColumnDef::new(compute_credential_binding::Column::LimitsJson)
+                            .string()
+                            .not_null(),
+                    )
+                    .col(
+                        ColumnDef::new(compute_credential_binding::Column::CreatedAt)
+                            .string()
+                            .not_null(),
+                    )
+                    .col(
+                        ColumnDef::new(compute_credential_binding::Column::UpdatedAt)
+                            .string()
+                            .not_null(),
+                    )
+                    .primary_key(
+                        Index::create()
+                            .col(compute_credential_binding::Column::Space)
+                            .col(compute_credential_binding::Column::BindingId),
+                    )
+                    .to_owned(),
+            )
+            .await?;
+
+        manager
+            .create_index(
+                Index::create()
+                    .name(IDX_COMPUTE_CREDENTIAL_BINDING_OWNER_DID)
+                    .table(compute_credential_binding::Entity)
+                    .col(compute_credential_binding::Column::OwnerDid)
+                    .if_not_exists()
+                    .to_owned(),
+            )
+            .await
     }
 
     async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
-        drop_index_if_exists(
-            manager,
-            compute_credential_binding::Entity,
-            "compute_credential_binding",
-            IDX_COMPUTE_CREDENTIAL_BINDING_OWNER_DID,
-        )
-        .await?;
+        manager
+            .drop_index(
+                Index::drop()
+                    .name(IDX_COMPUTE_CREDENTIAL_BINDING_OWNER_DID)
+                    .table(compute_credential_binding::Entity)
+                    .if_exists()
+                    .to_owned(),
+            )
+            .await?;
 
         manager
             .drop_table(
@@ -284,21 +359,25 @@ impl MigrationTrait for Migration {
             )
             .await?;
 
-        drop_index_if_exists(
-            manager,
-            signing_quota::Entity,
-            "signing_quota",
-            IDX_SIGNING_QUOTA_EXPIRES_AT,
-        )
-        .await?;
+        manager
+            .drop_index(
+                Index::drop()
+                    .name(IDX_SIGNING_QUOTA_EXPIRES_AT)
+                    .table(signing_quota::Entity)
+                    .if_exists()
+                    .to_owned(),
+            )
+            .await?;
 
-        drop_index_if_exists(
-            manager,
-            signing_quota::Entity,
-            "signing_quota",
-            IDX_SIGNING_QUOTA_OWNER_DID,
-        )
-        .await?;
+        manager
+            .drop_index(
+                Index::drop()
+                    .name(IDX_SIGNING_QUOTA_OWNER_DID)
+                    .table(signing_quota::Entity)
+                    .if_exists()
+                    .to_owned(),
+            )
+            .await?;
 
         manager
             .drop_table(
@@ -309,13 +388,15 @@ impl MigrationTrait for Migration {
             )
             .await?;
 
-        drop_index_if_exists(
-            manager,
-            compute_app_alias::Entity,
-            "compute_app_alias",
-            IDX_COMPUTE_APP_ALIAS_SPACE_APP,
-        )
-        .await?;
+        manager
+            .drop_index(
+                Index::drop()
+                    .name(IDX_COMPUTE_APP_ALIAS_SPACE_APP)
+                    .table(compute_app_alias::Entity)
+                    .if_exists()
+                    .to_owned(),
+            )
+            .await?;
 
         manager
             .drop_table(
@@ -346,173 +427,6 @@ impl MigrationTrait for Migration {
     }
 }
 
-/// Whether MySQL already has this index. MySQL has no `CREATE INDEX IF NOT
-/// EXISTS`, so `up` checks there to stay re-runnable as on the other backends.
-async fn mysql_has_index(
-    manager: &SchemaManager<'_>,
-    table: &str,
-    name: &str,
-) -> Result<bool, DbErr> {
-    Ok(
-        manager.get_database_backend() == DbBackend::MySql
-            && manager.has_index(table, name).await?,
-    )
-}
-
-/// Drops index `name` on `table` if it exists. MySQL has no `DROP INDEX IF
-/// EXISTS`, so there the index is looked up first and dropped by name.
-async fn drop_index_if_exists<T: IntoTableRef>(
-    manager: &SchemaManager<'_>,
-    table: T,
-    table_name: &str,
-    name: &str,
-) -> Result<(), DbErr> {
-    let mut drop = Index::drop();
-    drop.name(name).table(table);
-    if manager.get_database_backend() == DbBackend::MySql {
-        if !manager.has_index(table_name, name).await? {
-            return Ok(());
-        }
-    } else {
-        drop.if_exists();
-    }
-    manager.drop_index(drop).await
-}
-
-/// `def` with the MySQL type `mysql` there and, on PostgreSQL and SQLite, the
-/// type `other` sets. MySQL renders `blob()` as a 64 KiB BLOB and `string()`
-/// as VARCHAR(255), too small for a binding's module and JSON documents.
-fn typed(
-    mut def: ColumnDef,
-    backend: DbBackend,
-    mysql: &'static str,
-    other: fn(&mut ColumnDef) -> &mut ColumnDef,
-) -> ColumnDef {
-    if backend == DbBackend::MySql {
-        def.custom(Alias::new(mysql));
-    } else {
-        other(&mut def);
-    }
-    def
-}
-
-fn credential_binding_table(backend: DbBackend) -> TableCreateStatement {
-    Table::create()
-        .table(compute_credential_binding::Entity)
-        .if_not_exists()
-        .col(
-            ColumnDef::new(compute_credential_binding::Column::Space)
-                .string()
-                .not_null(),
-        )
-        .col(
-            ColumnDef::new(compute_credential_binding::Column::BindingId)
-                .string()
-                .not_null(),
-        )
-        .col(
-            ColumnDef::new(compute_credential_binding::Column::OwnerDid)
-                .string()
-                .not_null(),
-        )
-        .col(
-            ColumnDef::new(compute_credential_binding::Column::KeyPath)
-                .string()
-                .not_null(),
-        )
-        .col(
-            ColumnDef::new(compute_credential_binding::Column::CredentialKvPath)
-                .string()
-                .not_null(),
-        )
-        .col(
-            ColumnDef::new(compute_credential_binding::Column::FunctionCid)
-                .string()
-                .not_null(),
-        )
-        .col(
-            typed(
-                ColumnDef::new(compute_credential_binding::Column::WasmBytes),
-                backend,
-                "longblob",
-                ColumnDef::blob,
-            )
-            .not_null(),
-        )
-        .col(
-            typed(
-                ColumnDef::new(compute_credential_binding::Column::PrecompiledBytes),
-                backend,
-                "longblob",
-                ColumnDef::blob,
-            )
-            .not_null(),
-        )
-        .col(
-            ColumnDef::new(compute_credential_binding::Column::WasmtimeVersion)
-                .string()
-                .not_null(),
-        )
-        .col(
-            ColumnDef::new(compute_credential_binding::Column::TargetTriple)
-                .string()
-                .not_null(),
-        )
-        .col(
-            ColumnDef::new(compute_credential_binding::Column::ExecutionTier)
-                .string()
-                .not_null(),
-        )
-        .col(
-            ColumnDef::new(compute_credential_binding::Column::ArtifactMac)
-                .blob()
-                .not_null(),
-        )
-        .col(
-            typed(
-                ColumnDef::new(compute_credential_binding::Column::PolicyJson),
-                backend,
-                "longtext",
-                ColumnDef::string,
-            )
-            .not_null(),
-        )
-        .col(
-            typed(
-                ColumnDef::new(compute_credential_binding::Column::OutputSchemaJson),
-                backend,
-                "longtext",
-                ColumnDef::string,
-            )
-            .not_null(),
-        )
-        .col(
-            typed(
-                ColumnDef::new(compute_credential_binding::Column::LimitsJson),
-                backend,
-                "longtext",
-                ColumnDef::string,
-            )
-            .not_null(),
-        )
-        .col(
-            ColumnDef::new(compute_credential_binding::Column::CreatedAt)
-                .string()
-                .not_null(),
-        )
-        .col(
-            ColumnDef::new(compute_credential_binding::Column::UpdatedAt)
-                .string()
-                .not_null(),
-        )
-        .primary_key(
-            Index::create()
-                .col(compute_credential_binding::Column::Space)
-                .col(compute_credential_binding::Column::BindingId),
-        )
-        .to_owned()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -522,37 +436,6 @@ mod tests {
         EntityTrait,
     };
     use sea_orm_migration::MigratorTrait;
-
-    #[test]
-    fn credential_binding_payloads_are_long_on_mysql_and_unchanged_elsewhere() {
-        let mysql = credential_binding_table(DbBackend::MySql).to_string(MysqlQueryBuilder);
-        for column in [
-            "`wasm_bytes` longblob NOT NULL",
-            "`precompiled_bytes` longblob NOT NULL",
-            "`artifact_mac` blob NOT NULL",
-            "`policy_json` longtext NOT NULL",
-            "`output_schema_json` longtext NOT NULL",
-            "`limits_json` longtext NOT NULL",
-        ] {
-            assert!(mysql.contains(column), "{column}: {mysql}");
-        }
-        let postgres =
-            credential_binding_table(DbBackend::Postgres).to_string(PostgresQueryBuilder);
-        for column in [
-            "\"wasm_bytes\" bytea NOT NULL",
-            "\"precompiled_bytes\" bytea NOT NULL",
-            "\"policy_json\" varchar NOT NULL",
-        ] {
-            assert!(postgres.contains(column), "{column}: {postgres}");
-        }
-        let sqlite = credential_binding_table(DbBackend::Sqlite).to_string(SqliteQueryBuilder);
-        for column in [
-            "\"wasm_bytes\" blob NOT NULL",
-            "\"limits_json\" varchar NOT NULL",
-        ] {
-            assert!(sqlite.contains(column), "{column}: {sqlite}");
-        }
-    }
 
     async fn fresh_db() -> DatabaseConnection {
         let db = Database::connect(ConnectOptions::new("sqlite::memory:".to_string()))
@@ -640,47 +523,5 @@ mod tests {
             .await
             .expect("empty after re-up")
             .is_empty());
-    }
-
-    /// Not run in CI (no MySQL service): set `TINYCLOUD_TEST_MYSQL_URL` to a
-    /// disposable server. This migration alone, since the full migrator does
-    /// not run on MySQL.
-    #[tokio::test]
-    async fn mysql_up_is_rerunnable_and_down_reverses_cleanly() {
-        let Some(fixture) = crate::test_support::MySqlTestDatabase::new(
-            "mysql_up_is_rerunnable_and_down_reverses_cleanly",
-            &[],
-        )
-        .await
-        else {
-            return;
-        };
-        let manager = SchemaManager::new(&fixture.conn);
-        Migration.up(&manager).await.expect("up migration");
-        Migration.up(&manager).await.expect("re-run up migration");
-        for (table, index) in [
-            ("compute_app_alias", IDX_COMPUTE_APP_ALIAS_SPACE_APP),
-            ("signing_quota", IDX_SIGNING_QUOTA_OWNER_DID),
-            ("signing_quota", IDX_SIGNING_QUOTA_EXPIRES_AT),
-            (
-                "compute_credential_binding",
-                IDX_COMPUTE_CREDENTIAL_BINDING_OWNER_DID,
-            ),
-        ] {
-            assert!(manager.has_index(table, index).await.unwrap(), "{index}");
-        }
-        Migration.down(&manager).await.expect("down migration");
-        for table in [
-            "signing_key",
-            "signing_nonce",
-            "compute_app_alias",
-            "signing_quota",
-            "compute_credential_binding",
-        ] {
-            assert!(
-                !manager.has_table(table).await.unwrap(),
-                "remaining {table}"
-            );
-        }
     }
 }
