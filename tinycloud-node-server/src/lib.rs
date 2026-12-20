@@ -2259,17 +2259,13 @@ pub(crate) async fn unlock_cli_at_rest(
     let (node_root_bytes, enforcer_did): (Vec<u8>, String) = match &config.keys.source {
         #[cfg(feature = "dstack")]
         Keys::DstackKmsEpoch(source) => {
-            // `wrapped_node_root` hands back the connection its `connect`
-            // closure opened, so `serve` keeps using the pool it read
-            // `root_wrap` through. Here the closure only clones `conn`, which
-            // the caller already holds, so the returned handle is that same
-            // pool and is dropped.
             let db = conn.clone();
-            let (secret, _same_pool) = dstack_kms::wrapped_node_root(&source.legacy, move || {
-                let db = db.clone();
-                async move { Ok(db) }
-            })
-            .await?;
+            let (secret, _db) =
+                Box::pin(dstack_kms::wrapped_node_root(&source.legacy, move || {
+                    let db = db.clone();
+                    async move { Ok(db) }
+                }))
+                .await?;
             (secret.as_bytes().to_vec(), secret.node_did())
         }
         keys => match Box::pin(resolve_keys(keys, &config.tee)).await? {

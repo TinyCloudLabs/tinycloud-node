@@ -125,6 +125,9 @@ jobs:
     - name: Build the workspace
       run: cargo build --workspace --all-targets
 
+    - name: Check tinycloud-node with dstack feature
+      run: cargo check -p tinycloud-node --features dstack --all-targets
+
     # The wasm crates ship as wasm32 artifacts; building them only for the host
     # target would not prove they still compile for the target they exist for.
     - name: Build the wasm crates for wasm32-unknown-unknown
