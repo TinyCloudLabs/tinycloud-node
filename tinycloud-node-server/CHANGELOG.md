@@ -21,6 +21,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - *(artifacts)* A chunked write whose publish does not apply ends its transaction before cleanup, and cleanup retries briefly instead of leaving the part to its lease ([#903](https://github.com/TinyCloudLabs/tinycloud-node/pull/903))
 - *(artifacts)* Chunked cleanup passes stop between statements at their deadline instead of being cut mid-statement, so a pass no longer leaves the owner's account row locked after the write has moved on ([#909](https://github.com/TinyCloudLabs/tinycloud-node/pull/909))
+- *(ci)* The workspace unit test step may run 40 minutes instead of 25; it was timing out on busy runners after every test passed
 - *(tests)* Deterministic host replication and retention prune tests ([#906](https://github.com/TinyCloudLabs/tinycloud-node/pull/906), [#907](https://github.com/TinyCloudLabs/tinycloud-node/pull/907))
 
 ### Rollback
