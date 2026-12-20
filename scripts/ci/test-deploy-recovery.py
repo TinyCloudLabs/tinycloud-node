@@ -837,7 +837,7 @@ class RecoveryTests(unittest.TestCase):
             self.assertEqual(result["events"], [])
 
     def test_wrong_oci_labels_refuse_before_compose_or_cvm_mutation(self):
-        for label, revision in (("1.20.6-dstack-duckdb", None), (None, "f" * 40)):
+        for label, revision in (("1.20.6", None), (None, "f" * 40)):
             result = self.run_deploy(N0, oci_label=label, oci_revision=revision)
             self.assertFalse(result["success"])
             self.assertNotIn("cvm-deploy", result["events"])
