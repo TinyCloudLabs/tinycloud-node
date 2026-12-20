@@ -121,7 +121,8 @@ pub(crate) fn widen_statement(
 mod tests {
     use super::*;
     use crate::migrations::{
-        m20261217_000001_compute_phase2a, m20261217_000002_signing_keys, Migrator,
+        m20261217_000001_compute_phase2a, m20261217_000002_signing_keys,
+        m20261220_000000_compute_binding_stamp, Migrator,
     };
     use sea_orm::{ConnectOptions, Database, DatabaseConnection};
     use sea_orm_migration::MigratorTrait;
@@ -322,7 +323,7 @@ mod tests {
     }
 
     /// Not run in CI (no MySQL service): set `TINYCLOUD_TEST_MYSQL_URL` to a
-    /// disposable server. The two shipped compute migrations, then this one
+    /// disposable server. The shipped compute migrations, then this one
     /// (twice), since the full migrator does not run on MySQL.
     #[tokio::test]
     async fn mysql_widens_the_shipped_compute_columns_and_stores_full_size_payloads() {
@@ -340,6 +341,10 @@ mod tests {
             .await
             .unwrap();
         m20261217_000002_signing_keys::Migration
+            .up(&mgr)
+            .await
+            .unwrap();
+        m20261220_000000_compute_binding_stamp::Migration
             .up(&mgr)
             .await
             .unwrap();
@@ -454,6 +459,9 @@ mod tests {
             confirmed_by: Set(None),
             created_at: Set("2026-12-20T00:00:00Z".into()),
             updated_at: Set("2026-12-20T00:00:00Z".into()),
+            stamp_l: Set(None),
+            stamp_c: Set(None),
+            stamp_h: Set(None),
         }
         .insert(db)
         .await

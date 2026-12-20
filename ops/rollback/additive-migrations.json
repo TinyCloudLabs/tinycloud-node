@@ -23,7 +23,7 @@
     },
     {
       "name": "m20261220_020000_compute_mysql_payload_columns",
-      "sha256": "98efbd4fe051dfea34369588ca1a20a2026ad4199ffc2db597f96946e6c8f7de",
+      "sha256": "a00673b7d8bcd5568aac7428a497399f2d1ec21e4f663ff4732a7fb1da7a4a03",
       "reason": "Issues no statement on PostgreSQL or SQLite; on MySQL it only widens compute payload columns, which an older node reads as before. It has no data of its own, so it repeats the same release's read-audit precondition, and up() is re-runnable after its row is deregistered.",
       "proof_test": "is_a_no_op_off_mysql_and_up_reregisters_after_deregistration",
       "requires_no_rows": {
