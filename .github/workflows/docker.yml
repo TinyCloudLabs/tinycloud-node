@@ -458,7 +458,7 @@ jobs:
           from pathlib import Path
           text = Path("docker-compose.dstack-postgres.yaml").read_text()
           for line in text.splitlines():
-              m = re.match(r"^      (TINYCLOUD_COMPUTE__[A-Z0-9_]+):\s*(.+?)\s*$", line)
+              m = re.match(r"^      (TINYCLOUD_(?:COMPUTE|REPLICATION)__[A-Z0-9_]+):\s*(.+?)\s*$", line)
               if not m:
                   continue
               key, val = m.group(1), m.group(2)
@@ -1009,8 +1009,9 @@ jobs:
           # 192dfb7e… before TC-1777), its single node digest normalized to 64 zeros.
           # TC-2518: OpenSSL 3.5 / X25519MLKEM768 dstack-ingress digest pin
           # and hosted Asymmetric Compute env settings
-          # (raw 7ed25ae0… / 4016091b…; prior 22f2e0cd… was before hosted Asymmetric Compute env settings; 3fc1fa20… before the ingress pin)
-          n0_template_hash = '4016091b3728820b3b52fadcecd2476d4a235931f4bd0ce4aea3796570b44586'
+          # and the host replication turn-on next to them
+          # (raw 4fe534dc… / fba1d3df…; prior 7ed25ae0… / 4016091b… was before the replication turn-on; 22f2e0cd… before hosted Asymmetric Compute env settings; 3fc1fa20… before the ingress pin)
+          n0_template_hash = 'fba1d3dfeaba20b60c69bc303ea29430ea3f9ed4f822121ac756d48a6be4ae83'
           node_pin = re.compile(rb'(?m)^    image: ghcr\.io/tinycloudlabs/tinycloud-node@sha256:([0-9a-f]{64})$')
           def n0_template(raw):
               pins = list(node_pin.finditer(raw))
@@ -1239,7 +1240,7 @@ jobs:
           import re
           from pathlib import Path
           for line in Path("docker-compose.dstack-postgres.yaml").read_text().splitlines():
-              m = re.match(r"^      (TINYCLOUD_COMPUTE__[A-Z0-9_]+):\s*(.+?)\s*$", line)
+              m = re.match(r"^      (TINYCLOUD_(?:COMPUTE|REPLICATION)__[A-Z0-9_]+):\s*(.+?)\s*$", line)
               if not m:
                   continue
               key, val = m.group(1), m.group(2)
