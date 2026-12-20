@@ -29,13 +29,16 @@ readiness_max_age_seconds = 300
 challenge_ttl_seconds = 120
 space_name = "documents"
 
-[global.share_email.postgres_tls]
+# PostgreSQL TLS policy for the node database (main and read-audit pools).
+# The former [global.share_email.postgres_tls] table is a deprecated alias.
+[global.database.tls]
 sslmode = "verify-full"
 root_cert_path = "/run/tinycloud/postgres-ca.pem"
 
 [global.storage]
 # Supplied by TINYCLOUD_STORAGE__DATABASE. Production must be a PostgreSQL
-# URL containing exactly sslmode=verify-full.
+# URL containing exactly one sslmode=verify-full (required by
+# [global.database.tls] above).
 staging = "FileSystem"
 
 [global.keys]

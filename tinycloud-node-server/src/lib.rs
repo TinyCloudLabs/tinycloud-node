@@ -458,11 +458,7 @@ pub async fn connect_database(tinycloud_config: &Config) -> Result<RecoveringCon
     if database.starts_with("postgres://") || database.starts_with("postgresql://") {
         return postgres_pool(
             connect_opts,
-            tinycloud_config
-                .share_email
-                .postgres_tls
-                .root_cert_path
-                .as_deref(),
+            tinycloud_config.database.tls.root_cert_path.as_deref(),
             &tinycloud_config.database,
         )
         .await;
@@ -509,11 +505,7 @@ pub async fn connect_read_audit_pool(
     Ok(Some(
         postgres_pool_with_recovery_named(
             connect_opts,
-            tinycloud_config
-                .share_email
-                .postgres_tls
-                .root_cert_path
-                .as_deref(),
+            tinycloud_config.database.tls.root_cert_path.as_deref(),
             &tinycloud_config.database,
             PoolRecovery::new(),
             "audit",
@@ -613,6 +605,7 @@ async fn postgres_pool_with_recovery_named(
     if let Some(root_cert_path) = root_cert_path {
         options = options.ssl_root_cert(root_cert_path);
     }
+    options = database.tls.apply_to_postgres(options);
     // Registered per connect target before the pool opens its first
     // connection; the vendored sqlx-core applies it in `connect_tcp`.
     let keepalive = database.tcp_keepalive();
@@ -999,13 +992,16 @@ pub fn resolve_runtime_config(tinycloud_config: &Config) -> Result<Config> {
         .sql_store
         .validate_for_database(resolved.storage.database())
         .map_err(anyhow::Error::msg)?;
+    resolved
+        .resolve_database_tls()
+        .map_err(anyhow::Error::msg)?;
     resolved.share_email = resolved
         .share_email
         .resolve_trust_bundle()
         .map_err(|error| anyhow::anyhow!(error))?;
     resolved
         .share_email
-        .validate_for_v2_database(resolved.storage.database())
+        .validate_v2()
         .map_err(|error| anyhow::anyhow!(error))?;
     resolved.share_email.credential_issuer_set()?;
     resolved
