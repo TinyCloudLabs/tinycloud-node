@@ -954,13 +954,6 @@ pub fn resolve_runtime_config(tinycloud_config: &Config) -> Result<Config> {
             "storage.duckdb.min_free_bytes must be at least storage.sql.chunked_artifact_max_bytes when chunked artifacts are enabled"
         );
     }
-    // Compute bindings, their roots and daily call counts are held by the
-    // host they were bound on.
-    anyhow::ensure!(
-        !resolved.compute.enabled || !resolved.replication.enabled,
-        "compute requires single-host mode"
-    );
-
     resolved
         .storage
         .validate_purge_ledger()

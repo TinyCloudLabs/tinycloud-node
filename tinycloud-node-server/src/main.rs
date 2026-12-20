@@ -242,6 +242,34 @@ mod tests {
     }
 
     #[test]
+    fn replication_and_compute_load_from_the_double_underscore_keys() {
+        let _lock = lock_env();
+        let keys = [
+            "TINYCLOUD_REPLICATION_ENABLED",
+            "TINYCLOUD_REPLICATION__ENABLED",
+            "TINYCLOUD_COMPUTE__ENABLED",
+        ];
+        let _unset: Vec<_> = keys.iter().map(|k| EnvVarGuard::unset(k)).collect();
+        let extract = || {
+            build_config_figment()
+                .extract::<config::Config>()
+                .expect("config should parse")
+        };
+        let defaults = extract();
+        assert!(!defaults.replication.enabled);
+        assert!(!defaults.compute.enabled);
+
+        // The production compose sets both keys and no peer source.
+        let _r = EnvVarGuard::set(keys[1], "true");
+        let _c = EnvVarGuard::set(keys[2], "true");
+        let cfg = extract();
+        assert!(cfg.replication.enabled);
+        assert!(cfg.compute.enabled);
+        assert!(cfg.replication.peers.is_empty());
+        assert!(cfg.replication.registry_url.is_none());
+    }
+
+    #[test]
     fn sql_store_loads_from_the_double_underscore_keys() {
         let _lock = lock_env();
         let keys = [

@@ -1238,18 +1238,21 @@ mod tests {
         }
     }
 
+    /// Compute and replication run together: a node with both on passes the
+    /// startup checks, as it does with either alone.
     #[test]
-    fn startup_refuses_compute_with_replication() {
+    fn startup_accepts_compute_with_replication() {
         let dir = tempfile::tempdir().unwrap();
         let mut config = crate::config::Config::default();
         config.compute.signing_deletion_ledger_path =
             Some(dir.path().join("signing-deletions.jsonl"));
+        config.compute.profile = NodeProfile::Local;
         config.replication.enabled = true;
         assert!(crate::resolve_runtime_config(&config).is_ok());
         config.compute.enabled = true;
-        config.compute.profile = NodeProfile::Local;
-        let error = crate::resolve_runtime_config(&config).unwrap_err();
-        assert_eq!(error.to_string(), "compute requires single-host mode");
+        let resolved = crate::resolve_runtime_config(&config).unwrap();
+        assert!(resolved.compute.enabled);
+        assert!(resolved.replication.enabled);
         config.replication.enabled = false;
         assert!(crate::resolve_runtime_config(&config).is_ok());
     }

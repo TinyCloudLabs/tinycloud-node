@@ -11,6 +11,14 @@
       "reason": "Asymmetric Compute worker runtime, node-managed signing keys, and credential-binding routes are enabled in production on the hosted TEE node compose."
     },
     {
+      "name": "tinycloud-node-replication-enabled",
+      "surface": "[replication].enabled",
+      "prodState": "on",
+      "owner": "Sam",
+      "targetFlipDate": "2026-12-20",
+      "reason": "Host replication runs alongside Asymmetric Compute on the hosted TEE node compose; no peers or registry are configured yet, so the node writes its host log for peers added later."
+    },
+    {
       "name": "sql_store.enabled",
       "surface": "[sql_store].enabled",
       "prodState": "off",
