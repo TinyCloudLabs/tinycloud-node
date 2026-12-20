@@ -364,13 +364,11 @@ pub struct TeeState<'a> {
 /// and `--validate-config` runs the same function, so the preflight refuses
 /// whatever these refuse at boot. `storage_seals`: whether storage seals
 /// every write (startup: the declared seal paths; validation:
-/// [`STORAGE_SEALS_EVERY_WRITE`]). `chunked_artifacts`:
-/// `storage.sql.chunked_artifacts`, whose checkpoint parts are plaintext.
+/// [`STORAGE_SEALS_EVERY_WRITE`]).
 pub fn check_config(
     config: &AtRestConfig,
     previous: Option<&RootKey>,
     storage_seals: bool,
-    chunked_artifacts: bool,
     tee: TeeState<'_>,
 ) -> Result<()> {
     let escrow = &config.escrow;
@@ -384,12 +382,6 @@ pub fn check_config(
     if config.mode != AtRestMode::Off && !storage_seals {
         bail!(
             "at_rest.mode = \"{}\" is refused: this build's storage has no at-rest seal path, so nothing would be encrypted; use mode = \"off\"",
-            mode_name(config.mode)
-        );
-    }
-    if config.mode != AtRestMode::Off && chunked_artifacts {
-        bail!(
-            "at_rest.mode = \"{}\" is refused while storage.sql.chunked_artifacts is on: SQL checkpoint parts are stored in plaintext; turn chunked artifacts off or use mode = \"off\"",
             mode_name(config.mode)
         );
     }
@@ -470,6 +462,10 @@ pub struct AtRestRuntime {
     /// boot and `encrypting` stays false.
     blocks_seal: AtomicBool,
     sql_seal: AtomicBool,
+    /// Set once `strict` mode's re-seal pass finds no plaintext SQL artifact
+    /// part left (TC-887); shared by every SQL artifact repository the node
+    /// builds, which then refuse plaintext parts.
+    sql_parts_resealed: Arc<AtomicBool>,
     share_failures: ShareFailureLimiter,
 }
 
@@ -559,12 +555,19 @@ impl AtRestRuntime {
             encrypting: AtomicBool::new(false),
             blocks_seal: AtomicBool::new(false),
             sql_seal: AtomicBool::new(false),
+            sql_parts_resealed: Arc::new(AtomicBool::new(false)),
             share_failures: ShareFailureLimiter::new(),
         })
     }
 
     pub fn mode(&self) -> AtRestMode {
         self.mode
+    }
+
+    /// The flag `strict` mode's re-seal pass sets once no plaintext SQL
+    /// artifact part is left.
+    pub fn sql_parts_resealed(&self) -> Arc<AtomicBool> {
+        self.sql_parts_resealed.clone()
     }
 
     /// Whether new writes may be sealed now: storage has a seal path, the
@@ -737,7 +740,6 @@ pub async fn setup(
         config,
         env_roots.previous.as_ref(),
         runtime.has_seal_path(),
-        storage.sql.chunked_artifacts,
         TeeState {
             indicated: tee_indicated,
             present: tee.is_some(),
@@ -745,18 +747,6 @@ pub async fn setup(
     )?;
     if !enabled(config) {
         return Ok(());
-    }
-    // With the flag off, a database already stored in parts keeps writing
-    // plaintext parts (TC-2917), so their presence refuses encryption too.
-    if config.mode != AtRestMode::Off
-        && tinycloud_core::database_artifacts::chunks::published_parts_exist(&db)
-            .await
-            .context("at-rest: checking for SQL checkpoint parts")?
-    {
-        bail!(
-            "at_rest.mode = \"{}\" is refused: SQL databases are stored in checkpoint parts, which are plaintext; use mode = \"off\"",
-            mode_name(config.mode)
-        );
     }
     // In a TEE every at-rest configuration is checked against the measured
     // compose and, for an env root, the OS image.
@@ -1202,29 +1192,29 @@ mod tests {
 
     #[test]
     fn root_source_provider_has_no_escrow_and_stays_out_of_a_tee_unless_opted_in() {
-        check_config(&provider_config(), None, true, false, NO_TEE).unwrap();
+        check_config(&provider_config(), None, true, NO_TEE).unwrap();
         let mut with_escrow_none = provider_config();
         with_escrow_none.escrow_none = true;
-        let err = check_config(&with_escrow_none, None, true, false, NO_TEE).unwrap_err();
+        let err = check_config(&with_escrow_none, None, true, NO_TEE).unwrap_err();
         assert!(err.to_string().contains("has no escrow"), "{err}");
         let mut with_recipients = provider_config();
         with_recipients.escrow.allow_software = true;
-        assert!(check_config(&with_recipients, None, true, false, NO_TEE).is_err());
+        assert!(check_config(&with_recipients, None, true, NO_TEE).is_err());
 
         let tee = TeeState {
             indicated: Some("tee.mode"),
             present: true,
         };
-        let err = check_config(&provider_config(), None, true, false, tee).unwrap_err();
+        let err = check_config(&provider_config(), None, true, tee).unwrap_err();
         assert!(err.to_string().contains("provider_root_in_tee"), "{err}");
         let mut opted_in = provider_config();
         opted_in.provider_root_in_tee = true;
-        check_config(&opted_in, None, true, false, tee).unwrap();
+        check_config(&opted_in, None, true, tee).unwrap();
 
         // The opt-in means nothing for another root source.
         let mut misplaced = env_config();
         misplaced.provider_root_in_tee = true;
-        assert!(check_config(&misplaced, None, true, false, NO_TEE).is_err());
+        assert!(check_config(&misplaced, None, true, NO_TEE).is_err());
     }
 
     #[test]

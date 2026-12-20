@@ -48,6 +48,12 @@ def context(ident: dict) -> bytes:
             c += lp(b"\x00")
         else:
             c += lp(b"\x01") + manifest_part(ident["delta"])
+    elif p == "sql-part-chunk":
+        for f in ("service", "space", "name", "kind", "part_id"):
+            c += lp(ident[f].encode())
+        c += lp(struct.pack(">Q", ident["part_size_bytes"]))
+        c += lp(struct.pack(">I", ident["chunk_count"]))
+        c += lp(struct.pack(">I", ident["ordinal"]))
     else:
         raise ValueError(p)
     return c
@@ -113,6 +119,9 @@ MANIFEST_NO_DELTA = {"purpose": "sql-manifest", "service": "sqlite", "space": SP
                      "checkpoint": {"content_hash": "bafkreiexamplecheckpoint",
                                     "size_bytes": 200000, "encoding": None},
                      "delta": None}
+PART_CHUNK = {"purpose": "sql-part-chunk", "service": "duckdb", "space": SPACE, "name": "notes",
+              "kind": "wal", "part_id": "00112233445566778899aabbccddeeff",
+              "part_size_bytes": 1048586, "chunk_count": 2, "ordinal": 1}
 
 CASES = [
     ("kv-empty", 1, KV, {"hex": ""}),
@@ -125,6 +134,7 @@ CASES = [
     ("sql-wal-short", 0xFFFFFFFF, WAL, {"hex": b"wal frame bytes".hex()}),
     ("sql-manifest-with-delta", 3, MANIFEST, {"hex": ""}),
     ("sql-manifest-no-delta", 3, MANIFEST_NO_DELTA, {"hex": ""}),
+    ("sql-part-chunk-last", 5, PART_CHUNK, {"hex": b"last chunk".hex()}),
 ]
 MAX_PLAIN = (1 << 32) * SEG  # 2^48: the largest plaintext TCE1 can hold
 U64_MAX = (1 << 64) - 1

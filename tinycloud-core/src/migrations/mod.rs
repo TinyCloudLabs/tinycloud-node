@@ -78,6 +78,7 @@ pub mod m20261217_000002_signing_keys;
 pub mod m20261218_000000_peer_pending_auth;
 pub mod m20261218_000000_sql_store_copy_back_revision;
 pub mod m20261218_010000_sql_store_object_encoding;
+pub mod m20261220_000000_artifact_part_encoding;
 
 pub struct Migrator;
 
@@ -167,6 +168,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20261218_010000_sql_store_object_encoding::Migration),
             Box::new(m20261113_020000_artifact_chunk_wal::Migration),
             Box::new(m20261113_030000_artifact_part_lifecycle::Migration),
+            Box::new(m20261220_000000_artifact_part_encoding::Migration),
         ]
     }
 }

@@ -52,11 +52,36 @@ older writers before enabling this format; turning the switch off does not
 convert published parts back to legacy blobs. Current readers understand both
 layouts; legacy persistence refuses a database already using parts.
 
-Parts are stored in plaintext. At-rest encryption (TC-887) therefore refuses
-`at_rest.mode = "encrypt"` or `"strict"` while `chunked_artifacts` is on, and,
-with it off, while any published part exists: the node does not start, and
-`--validate-config` refuses the first case. A part read in `strict` mode is
-refused like any legacy plaintext.
+With at-rest encryption on (TC-887, `at_rest.mode = "encrypt"` or `"strict"`),
+each part is written sealed: every chunk of up to 1 MiB of plaintext is its own
+TCE1 envelope, bound to the row, the part's kind, id, plaintext size and chunk
+count, and the chunk's position (`docs/at-rest/INTERFACES.md` §4 and §8).
+`artifact_part.encoding` records it per part (`NULL` = plaintext, `1` = TCE1),
+migration `m20261220_000000_artifact_part_encoding`. A row's parts may differ:
+a plaintext checkpoint can carry a sealed WAL.
+
+- **Accounting:** `size_bytes`, `chunk_count` and the content hashes stay those
+  of the plaintext. Reservations, credits and reclamation charge the bytes a
+  part stores, `artifact_part_stored_bytes(size_bytes, encoding)`, so a sealed
+  part's charge includes the envelope overhead (64 bytes per chunk plus 16 per
+  64 KiB segment). `chunked_artifact_max_bytes` still caps the plaintext size.
+- **`encrypt`:** reads plaintext and sealed parts; writes sealed parts only.
+- **`strict`:** a background job (`artifact-part-reseal`) copies each published
+  plaintext part of an unfrozen row into a sealed part with the same plaintext,
+  checked against the part's hash, and swaps it in at the same revision. A write
+  that lands first wins and the copy is dropped. The copy is charged with no
+  quota check, so a full account still converts; the overlap ends when the
+  collector frees the plaintext part. A frozen row (SQL store cutover) is
+  converted once it is unfrozen. Until the job finds no plaintext part left on
+  any row, `strict` reads plaintext parts like `encrypt`; afterwards it refuses
+  them (`LegacyPlaintextRefused`), including ones a node in mode `off` writes
+  later. The job runs while the keys are unlocked and logs
+  `artifact_part_reseal_completed` when done, or `artifact_part_reseal_failed`
+  for a deferred pass.
+- **Rollback:** a build without this change cannot read sealed parts, and the
+  migration is forward-only. Roll back below it only with no sealed part
+  (`SELECT count(*) FROM artifact_part WHERE encoding IS NOT NULL`); a
+  deregister rollback must include `m20261220_000000_artifact_part_encoding`.
 
 Do not enable for prolonged operation until the approved ceiling load acceptance and
 remaining conversion slice is complete. On each test release, report

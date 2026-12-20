@@ -244,14 +244,18 @@ mod tests {
             .iter()
             .position(|m| m.name() == "m20261206_000000_kv_erasure_counts")
             .expect("m20261206 registered");
-        assert!(erasure_pos < migrations.len() - 2);
+        assert!(erasure_pos < migrations.len() - 3);
         assert_eq!(
-            migrations[migrations.len() - 2].name(),
+            migrations[migrations.len() - 3].name(),
             "m20261113_020000_artifact_chunk_wal"
         );
         assert_eq!(
-            migrations[migrations.len() - 1].name(),
+            migrations[migrations.len() - 2].name(),
             "m20261113_030000_artifact_part_lifecycle"
+        );
+        assert_eq!(
+            migrations[migrations.len() - 1].name(),
+            "m20261220_000000_artifact_part_encoding"
         );
         for backend in [
             sea_orm::DbBackend::Postgres,

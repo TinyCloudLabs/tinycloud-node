@@ -202,6 +202,29 @@
    "ciphertext_len": 80,
    "ciphertext_sha256": "784d9c44867981b528e5d0756bebc51d60382f31ee17775e28d1e9fec6b05b50",
    "ciphertext": "5443453101010000000000030000000000000000404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f100000000000000000000000bff95f7c1fe0275697e77f181a65b3d4"
+  },
+  {
+   "name": "sql-part-chunk-last",
+   "dek": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+   "dek_id": 5,
+   "salt": "404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f",
+   "identity": {
+    "purpose": "sql-part-chunk",
+    "service": "duckdb",
+    "space": "tinycloud:pkh:eip155:1:0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266:default",
+    "name": "notes",
+    "kind": "wal",
+    "part_id": "00112233445566778899aabbccddeeff",
+    "part_size_bytes": 1048586,
+    "chunk_count": 2,
+    "ordinal": 1
+   },
+   "plaintext": {
+    "hex": "6c617374206368756e6b"
+   },
+   "ciphertext_len": 90,
+   "ciphertext_sha256": "d52d030a4b5aae0c8cf4ae088d5d24e5abb6fc268c9032dd4cceb3668714b4ab",
+   "ciphertext": "544345310101000000000005000000000000000a404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f100000000000000000000000342870211047fd51e5ae5fc40e80b3e3d9b3836db0f8cca6be84"
   }
  ],
  "object_names": [

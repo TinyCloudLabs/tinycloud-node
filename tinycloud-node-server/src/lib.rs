@@ -706,7 +706,54 @@ fn node_artifact_repository(
     SeaOrmDatabaseArtifactRepository::new(tinycloud.connection().clone())
         .with_sqlite_writer_lock(tinycloud.sqlite_writer_lock())
         .with_at_rest(at_rest.clone())
+        .with_parts_resealed(at_rest.sql_parts_resealed())
         .with_space_purge_fence(tinycloud.space_purge_fence().cloned())
+}
+
+/// TC-887: `strict` mode's re-seal job. Converts plaintext SQL artifact
+/// parts into sealed copies a few at a time while the keys are unlocked,
+/// and stops once none is left; the repository then refuses plaintext
+/// parts. A pass that fails is retried on the next tick.
+async fn reseal_artifact_parts(
+    repository: SeaOrmDatabaseArtifactRepository,
+    at_rest: Arc<at_rest::AtRestRuntime>,
+    shutdown: rocket::Shutdown,
+) {
+    use tinycloud_core::database_artifacts::chunks::ResealPass;
+    const IDLE: Duration = Duration::from_secs(10);
+    const BUSY: Duration = Duration::from_millis(250);
+    tokio::pin!(shutdown);
+    let mut wait = Duration::ZERO;
+    loop {
+        tokio::select! {
+            _ = tokio::time::sleep(wait) => {},
+            _ = &mut shutdown => return,
+        }
+        wait = IDLE;
+        if !at_rest.encrypting() {
+            continue;
+        }
+        match repository.reseal_plaintext_parts(16).await {
+            Ok(ResealPass::Complete) => {
+                ::tracing::info!(
+                    event = "artifact_part_reseal_completed",
+                    "Plaintext SQL artifact parts re-sealed"
+                );
+                return;
+            }
+            // More may be left: keep going.
+            Ok(ResealPass::Resealed(_)) => wait = BUSY,
+            // Only frozen or skipped rows are left: check again later.
+            Ok(ResealPass::Idle) => {}
+            Err(error) => {
+                ::tracing::warn!(
+                    event = "artifact_part_reseal_failed",
+                    error = %error,
+                    "SQL artifact part re-seal deferred"
+                );
+            }
+        }
+    }
 }
 
 /// TC-2871: the space lifecycle runtime and its ledger, present only when
@@ -1025,7 +1072,6 @@ pub fn validate_at_rest(tinycloud_config: &Config, root_env: &at_rest::RootEnv) 
         &tinycloud_config.at_rest,
         roots.previous.as_ref(),
         at_rest::STORAGE_SEALS_EVERY_WRITE,
-        tinycloud_config.storage.sql.chunked_artifacts,
         at_rest::TeeState {
             indicated: dstack_indication(&tinycloud_config.tee),
             present: false,
@@ -1729,6 +1775,10 @@ async fn app_with_control_inner(
         .chunk_storage_active()
         .await?
         .then_some(raw_artifact_repository.clone());
+    // TC-887: `strict` re-seals the plaintext parts written before at-rest
+    // was on, then refuses plaintext parts.
+    let part_resealer = (at_rest_runtime.mode() == tinycloud_core::at_rest::AtRestMode::Strict)
+        .then(|| raw_artifact_repository.clone());
     let database_artifact_repository: Arc<dyn DatabaseArtifactRepository> = Arc::new(
         SizeTrackingArtifactRepository::new(Arc::new(raw_artifact_repository), sql_sizes.clone()),
     );
@@ -2110,6 +2160,7 @@ async fn app_with_control_inner(
         control,
         routes,
         artifact_collector,
+        part_resealer,
         kem_backfill,
         egress_policy,
         delivery_fetch_limiter,
@@ -2321,6 +2372,8 @@ struct RocketBuildInputs<'a> {
     control: Option<ControlPlaneHandle>,
     routes: Vec<Route>,
     artifact_collector: Option<SeaOrmDatabaseArtifactRepository>,
+    /// TC-887: `strict` mode's re-seal job, see [`reseal_artifact_parts`].
+    part_resealer: Option<SeaOrmDatabaseArtifactRepository>,
     kem_backfill: Option<Arc<EncryptionService>>,
     egress_policy: Arc<egress::EgressPolicy>,
     delivery_fetch_limiter: Arc<delivery_limiter::FetchLimiter>,
@@ -2379,6 +2432,7 @@ fn build_rocket(inputs: RocketBuildInputs<'_>) -> Rocket<Build> {
         control,
         routes,
         artifact_collector,
+        part_resealer,
         kem_backfill,
         egress_policy,
         delivery_fetch_limiter,
@@ -2443,6 +2497,7 @@ fn build_rocket(inputs: RocketBuildInputs<'_>) -> Rocket<Build> {
     let renewal_scheduler_tinycloud = tinycloud.clone();
     let retention_purge_fence = tinycloud.space_purge_fence().cloned();
 
+    let reseal_at_rest = at_rest_runtime.clone();
     let rocket = rocket::custom(config)
         .attach(AdHoc::on_liftoff("artifact-part-collector", move |rocket| {
             let collector=artifact_collector.clone();
@@ -2467,6 +2522,16 @@ fn build_rocket(inputs: RocketBuildInputs<'_>) -> Rocket<Build> {
                             }
                         }
                     });
+                }
+            })
+        }))
+        .attach(AdHoc::on_liftoff("artifact-part-reseal", move |rocket| {
+            let resealer = part_resealer.clone();
+            let at_rest = reseal_at_rest.clone();
+            let shutdown = rocket.shutdown();
+            Box::pin(async move {
+                if let Some(repository) = resealer {
+                    tokio::spawn(reseal_artifact_parts(repository, at_rest, shutdown));
                 }
             })
         }))
@@ -6160,7 +6225,6 @@ mod retention_archive_sweep_tests {
             &cfg.at_rest,
             None,
             at_rest::STORAGE_SEALS_EVERY_WRITE,
-            cfg.storage.sql.chunked_artifacts,
             at_rest::TeeState {
                 indicated: None,
                 present: false,
@@ -6362,7 +6426,6 @@ mod validate_sql_store_encryption_tests {
             &cfg.at_rest,
             None,
             at_rest::STORAGE_SEALS_EVERY_WRITE,
-            cfg.storage.sql.chunked_artifacts,
             at_rest::TeeState {
                 indicated: None,
                 present: false,

@@ -61,7 +61,7 @@ mod tests {
 
     /// TC-3755 rollback: deleting a migration's `seaql_migrations` row leaves
     /// its schema in place, so going forward again runs `up` on a schema it
-    /// already changed. The two forward-only artifact migrations must tolerate
+    /// already changed. The forward-only artifact migrations must tolerate
     /// that (and leave the final function bodies in place).
     #[tokio::test]
     async fn postgres_artifact_wal_and_lifecycle_up_again_after_deregister() {
@@ -74,10 +74,12 @@ mod tests {
         };
         let db = &fixture.conn;
         let deregister = "DELETE FROM seaql_migrations WHERE version IN \
-            ('m20261113_020000_artifact_chunk_wal', 'm20261113_030000_artifact_part_lifecycle')";
+            ('m20261113_020000_artifact_chunk_wal', 'm20261113_030000_artifact_part_lifecycle', \
+            'm20261220_000000_artifact_part_encoding')";
         let registered = "SELECT COUNT(*) AS n FROM seaql_migrations WHERE version IN \
-            ('m20261113_020000_artifact_chunk_wal', 'm20261113_030000_artifact_part_lifecycle')";
-        assert_eq!(one(db, registered).await, 2);
+            ('m20261113_020000_artifact_chunk_wal', 'm20261113_030000_artifact_part_lifecycle', \
+            'm20261220_000000_artifact_part_encoding')";
+        assert_eq!(one(db, registered).await, 3);
         db.execute(Statement::from_string(DbBackend::Postgres, deregister))
             .await
             .unwrap();
@@ -85,9 +87,10 @@ mod tests {
 
         Migrator::up(db, None).await.unwrap();
 
-        assert_eq!(one(db, registered).await, 2);
-        // One of each object, and the lifecycle version of the reserve function (the
-        // WAL migration's body, which has no lock timeout, must not be the survivor).
+        assert_eq!(one(db, registered).await, 3);
+        // One of each object, and the encoding-aware reserve function (the WAL
+        // migration's body, which has no lock timeout, must not be the survivor;
+        // the ten-argument form is a wrapper over it).
         assert_eq!(
             one(db, "SELECT COUNT(*) AS n FROM pg_constraint WHERE conname = 'artifact_part_replaced_delta_fk' \
                  AND conrelid = 'artifact_part'::regclass")

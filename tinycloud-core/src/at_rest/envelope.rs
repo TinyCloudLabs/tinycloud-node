@@ -122,6 +122,22 @@ pub enum BlobIdentity<'a> {
         plaintext_sha256: &'a str,
         plaintext_bytes: u64,
     },
+    /// One stored chunk of a SQL or DuckDB artifact kept in parts
+    /// (`checkpoint-parts-v1`). Each chunk is its own TCE1 blob, bound to its
+    /// part and its position in it, so a chunk moved to another position,
+    /// part or artifact does not open (`docs/at-rest/INTERFACES.md` §8).
+    SqlPartChunk {
+        service: &'a str,
+        space: &'a str,
+        name: &'a str,
+        /// `checkpoint` or `wal`.
+        kind: &'a str,
+        part_id: &'a str,
+        /// The whole part's plaintext size.
+        part_size_bytes: u64,
+        chunk_count: u32,
+        ordinal: u32,
+    },
 }
 
 /// One stored part of a SQL artifact as its manifest records it.
@@ -256,6 +272,26 @@ impl BlobIdentity<'_> {
                 push_lp(&mut c, format.as_bytes());
                 push_lp(&mut c, plaintext_sha256.as_bytes());
                 push_lp(&mut c, &plaintext_bytes.to_be_bytes());
+            }
+            Self::SqlPartChunk {
+                service,
+                space,
+                name,
+                kind,
+                part_id,
+                part_size_bytes,
+                chunk_count,
+                ordinal,
+            } => {
+                push_lp(&mut c, b"sql-part-chunk");
+                push_lp(&mut c, service.as_bytes());
+                push_lp(&mut c, space.as_bytes());
+                push_lp(&mut c, name.as_bytes());
+                push_lp(&mut c, kind.as_bytes());
+                push_lp(&mut c, part_id.as_bytes());
+                push_lp(&mut c, &part_size_bytes.to_be_bytes());
+                push_lp(&mut c, &chunk_count.to_be_bytes());
+                push_lp(&mut c, &ordinal.to_be_bytes());
             }
         }
         c
