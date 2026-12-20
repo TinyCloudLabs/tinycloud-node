@@ -710,19 +710,28 @@ fn node_artifact_repository(
         .with_space_purge_fence(tinycloud.space_purge_fence().cloned())
 }
 
-/// TC-887: `strict` mode's re-seal job. Converts plaintext SQL artifact
-/// parts into sealed copies a few at a time while the keys are unlocked,
-/// and stops once none is left; the repository then refuses plaintext
-/// parts. A pass that fails is retried on the next tick.
+/// TC-887: the at-rest re-seal job. In `encrypt` and `strict` it converts
+/// plaintext SQL artifact parts into sealed copies while the keys are
+/// unlocked, at about `bytes_per_second` of plaintext. In `strict` it stops
+/// once it has stored the completion record; from then on every repository,
+/// on this node and on any node that reads the record, refuses plaintext
+/// parts. In `encrypt` it keeps checking for parts a node in mode `off`
+/// writes. Progress and the parts left are exported as metrics.
 async fn reseal_artifact_parts(
     repository: SeaOrmDatabaseArtifactRepository,
     at_rest: Arc<at_rest::AtRestRuntime>,
+    bytes_per_second: u64,
     shutdown: rocket::Shutdown,
 ) {
-    use tinycloud_core::database_artifacts::chunks::ResealPass;
+    use tinycloud_core::database_artifacts::chunks::{reseal_failure_class, ResealState};
     const IDLE: Duration = Duration::from_secs(10);
     const BUSY: Duration = Duration::from_millis(250);
+    const DONE: Duration = Duration::from_secs(60);
+    const COUNT_EVERY: Duration = Duration::from_secs(30);
     tokio::pin!(shutdown);
+    let mut state = ResealState::new(bytes_per_second);
+    let mut counted: Option<std::time::Instant> = None;
+    let mut announced = false;
     let mut wait = Duration::ZERO;
     loop {
         tokio::select! {
@@ -733,23 +742,49 @@ async fn reseal_artifact_parts(
         if !at_rest.encrypting() {
             continue;
         }
-        match repository.reseal_plaintext_parts(16).await {
-            Ok(ResealPass::Complete) => {
-                ::tracing::info!(
-                    event = "artifact_part_reseal_completed",
-                    "Plaintext SQL artifact parts re-sealed"
-                );
-                return;
+        let pass = repository.reseal_plaintext_parts(&mut state, 16).await;
+        let complete = matches!(&pass, Ok(progress) if progress.complete);
+        if complete || counted.is_none_or(|at| at.elapsed() >= COUNT_EVERY) {
+            if let Ok(counts) = repository.reseal_counts().await {
+                prometheus::set_sql_part_reseal_remaining(counts, state.failing_parts());
             }
-            // More may be left: keep going.
-            Ok(ResealPass::Resealed(_)) => wait = BUSY,
-            // Only frozen or skipped rows are left: check again later.
-            Ok(ResealPass::Idle) => {}
-            // Retried on the next tick. An integrity failure is logged
-            // where it is found; the error itself is not logged.
-            Err(_) => {
+            counted = Some(std::time::Instant::now());
+        }
+        match pass {
+            Ok(progress) => {
+                prometheus::observe_sql_part_reseal(
+                    progress.parts,
+                    progress.bytes,
+                    &progress.failures,
+                );
+                if progress.complete {
+                    if !announced {
+                        ::tracing::info!(
+                            event = "artifact_part_reseal_completed",
+                            mode = at_rest.mode_name(),
+                            "Plaintext SQL artifact parts re-sealed"
+                        );
+                        announced = true;
+                    }
+                    if at_rest.mode() == tinycloud_core::at_rest::AtRestMode::Strict {
+                        return;
+                    }
+                    wait = DONE;
+                } else {
+                    announced = false;
+                    if progress.parts > 0 || !progress.failures.is_empty() {
+                        wait = BUSY;
+                    }
+                }
+            }
+            // Retried on the next tick. A failing part is logged, with its
+            // reason class, by the pass; the error itself is not logged.
+            Err(error) => {
+                let class = reseal_failure_class(&error);
+                prometheus::observe_sql_part_reseal(0, 0, &[class]);
                 ::tracing::info!(
                     event = "artifact_part_reseal_deferred",
+                    error_class = class,
                     "SQL artifact part re-seal deferred"
                 );
             }
@@ -1776,10 +1811,16 @@ async fn app_with_control_inner(
         .chunk_storage_active()
         .await?
         .then_some(raw_artifact_repository.clone());
-    // TC-887: `strict` re-seals the plaintext parts written before at-rest
-    // was on, then refuses plaintext parts.
-    let part_resealer = (at_rest_runtime.mode() == tinycloud_core::at_rest::AtRestMode::Strict)
-        .then(|| raw_artifact_repository.clone());
+    // TC-887: `encrypt` and `strict` re-seal the plaintext parts written
+    // before at-rest was on; `strict` then refuses plaintext parts.
+    let part_reseal_pace = tinycloud_config
+        .storage
+        .sql
+        .part_reseal_bytes_per_second
+        .as_u64();
+    let part_resealer = (at_rest_runtime.mode() != tinycloud_core::at_rest::AtRestMode::Off
+        && part_reseal_pace != 0)
+        .then(|| (raw_artifact_repository.clone(), part_reseal_pace));
     let database_artifact_repository: Arc<dyn DatabaseArtifactRepository> = Arc::new(
         SizeTrackingArtifactRepository::new(Arc::new(raw_artifact_repository), sql_sizes.clone()),
     );
@@ -2310,7 +2351,7 @@ async fn resolve_dstack_tee_context(
 pub(crate) async fn unlock_cli_at_rest(
     config: &Config,
     conn: &RecoveringConnection,
-) -> Result<Option<Arc<dyn tinycloud_core::at_rest::DataKeyProvider>>> {
+) -> Result<Option<CliAtRest>> {
     if !at_rest::enabled(&config.at_rest) {
         return Ok(None);
     }
@@ -2364,7 +2405,15 @@ pub(crate) async fn unlock_cli_at_rest(
         dstack_indication(&config.tee),
     ))
     .await?;
-    unlocked_at_rest_provider("sql-store restore-check", config, &runtime).map(Some)
+    let provider = unlocked_at_rest_provider("sql-store restore-check", config, &runtime)?;
+    Ok(Some(CliAtRest { runtime, provider }))
+}
+
+/// A CLI tool's unlocked at-rest state: the runtime, which reads sealed
+/// SQL artifacts by the node's mode (TC-887), and its key provider.
+pub(crate) struct CliAtRest {
+    pub runtime: Arc<at_rest::AtRestRuntime>,
+    pub provider: Arc<dyn tinycloud_core::at_rest::DataKeyProvider>,
 }
 
 struct RocketBuildInputs<'a> {
@@ -2373,8 +2422,9 @@ struct RocketBuildInputs<'a> {
     control: Option<ControlPlaneHandle>,
     routes: Vec<Route>,
     artifact_collector: Option<SeaOrmDatabaseArtifactRepository>,
-    /// TC-887: `strict` mode's re-seal job, see [`reseal_artifact_parts`].
-    part_resealer: Option<SeaOrmDatabaseArtifactRepository>,
+    /// TC-887: the at-rest re-seal job and its pace in plaintext bytes per
+    /// second, see [`reseal_artifact_parts`].
+    part_resealer: Option<(SeaOrmDatabaseArtifactRepository, u64)>,
     kem_backfill: Option<Arc<EncryptionService>>,
     egress_policy: Arc<egress::EgressPolicy>,
     delivery_fetch_limiter: Arc<delivery_limiter::FetchLimiter>,
@@ -2531,8 +2581,8 @@ fn build_rocket(inputs: RocketBuildInputs<'_>) -> Rocket<Build> {
             let at_rest = reseal_at_rest.clone();
             let shutdown = rocket.shutdown();
             Box::pin(async move {
-                if let Some(repository) = resealer {
-                    tokio::spawn(reseal_artifact_parts(repository, at_rest, shutdown));
+                if let Some((repository, pace)) = resealer {
+                    tokio::spawn(reseal_artifact_parts(repository, at_rest, pace, shutdown));
                 }
             })
         }))

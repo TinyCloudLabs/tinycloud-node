@@ -65,19 +65,54 @@ a plaintext checkpoint can carry a sealed WAL.
   part stores, `artifact_part_stored_bytes(size_bytes, encoding)`, so a sealed
   part's charge includes the envelope overhead (64 bytes per chunk plus 16 per
   64 KiB segment). `chunked_artifact_max_bytes` still caps the plaintext size.
-- **`encrypt`:** reads plaintext and sealed parts; writes sealed parts only.
-- **`strict`:** a background job (`artifact-part-reseal`) copies each published
-  plaintext part of an unfrozen row into a sealed part with the same plaintext,
-  checked against the part's hash, and swaps it in at the same revision. A write
-  that lands first wins and the copy is dropped. The copy is charged with no
-  quota check, so a full account still converts; the overlap ends when the
-  collector frees the plaintext part. A frozen row (SQL store cutover) is
-  converted once it is unfrozen. Until the job finds no plaintext part left on
-  any row, `strict` reads plaintext parts like `encrypt`; afterwards it refuses
-  them (`LegacyPlaintextRefused`), including ones a node in mode `off` writes
-  later. The job runs while the keys are unlocked and logs
-  `artifact_part_reseal_completed` when done, or `artifact_part_reseal_deferred`
-  for a deferred pass.
+- **Quota for rewrites:** a write that replaces a part with one of no more
+  plaintext bytes is admitted even when sealing it puts the account over its
+  cap, so an account filled with plaintext parts can still be rewritten after
+  `encrypt` is on. A larger write is admitted only within the cap.
+- **Re-seal job (`artifact-part-reseal`):** runs in `encrypt` and `strict` while
+  the keys are unlocked. It copies a published plaintext part into a sealed part
+  with the same plaintext, checked against the part's hash, and swaps it in at
+  the same revision with a new manifest tag. A write that lands first wins and
+  the copy is dropped. The copy is charged with no quota check, so a full
+  account still converts; the overlap ends when the collector frees the
+  plaintext part. A copy left by a stopped process is freed once its lease runs
+  out. A frozen row (SQL store cutover) is converted once it is unfrozen.
+  - **Pace:** `storage.sql.part_reseal_bytes_per_second` (default `4 MiB`,
+    minimum `256 KiB`; `0` turns the job off) caps the plaintext copied per
+    second.
+  - **Failures:** a part whose copy fails for a reason other than contention is
+    tried again after a wait that starts at 10 s and doubles per failure, up to
+    an hour. Each failure is logged at warn with `stage=artifact_part_reseal`, an
+    `error_class` (`hash_mismatch`, `size_mismatch`, `integrity`, `database`,
+    `other`) and the failure count. A part whose bytes do not match its hash or
+    size cannot be read either way; it is reported but does not hold up
+    completion.
+  - **Metrics:** `tinycloud_sql_part_reseal_remaining_parts{state}` (`tagged`,
+    `untagged`, `frozen`, and `failing` for parts waiting to be retried),
+    `tinycloud_sql_part_resealed_total{unit="parts"|"bytes"}` and
+    `tinycloud_sql_part_reseal_failures_total{reason}`. The job logs
+    `artifact_part_reseal_completed` when a walk finds nothing left to convert,
+    and `artifact_part_reseal_deferred` for a pass that could not run.
+- **`encrypt`:** reads plaintext and sealed parts and writes sealed parts only.
+  The job converts every plaintext part of an unfrozen row.
+- **`strict`:** reads sealed parts. Before conversion is recorded it also reads
+  the plaintext parts of a row whose manifest tag verifies (a row a node in
+  `encrypt` or `strict` wrote), and the job converts those. It refuses
+  (`LegacyPlaintextRefused`) the plaintext parts of a row without a manifest tag
+  (a row written in mode `off`), never converts them and does not tag a WAL
+  written over such a checkpoint. When a walk finds no tagged plaintext part
+  left on any row, frozen rows included, the job stores a completion record in
+  `artifact_part_strict`: an authenticated tag under a key derived from the
+  deployment's object-name key (`docs/at-rest/INTERFACES.md` §4). Every node in
+  `strict` that reads a valid record refuses every plaintext part from then on,
+  across restarts, as it refuses legacy single-row payloads; the job does not
+  run again. A record that is missing or does not verify counts as not
+  recorded, and the job runs again and stores a new one.
+- **Order:** run `encrypt` until `tinycloud_sql_part_reseal_remaining_parts`
+  reports no `tagged`, `untagged` or `frozen` parts, then switch to `strict`.
+  Rows still holding untagged plaintext parts when `strict` starts become
+  unreadable until a node in `encrypt` rewrites or converts them. With the job
+  off (`part_reseal_bytes_per_second = 0`) `strict` never records completion.
 - **Rollback:** a build without this change cannot read sealed parts, and the
   migration is forward-only. Roll back below it only with no sealed part
   (`SELECT count(*) FROM artifact_part WHERE encoding IS NOT NULL`); a
