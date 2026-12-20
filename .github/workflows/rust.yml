@@ -265,7 +265,9 @@ jobs:
     #                     new integration test lands in exactly one leg)
     - name: Run the workspace unit tests
       if: matrix.group == 'unit'
-      timeout-minutes: 25
+      # The unit leg takes 15 to 25 minutes on a busy runner; 40 leaves room
+      # without masking a hang (the job cap is 90).
+      timeout-minutes: 40
       run: cargo test --workspace --lib
 
     - name: Start disposable LocalStack for live S3 storage tests
