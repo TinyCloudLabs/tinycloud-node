@@ -389,7 +389,8 @@ impl Scheduler {
     /// Whether uploads must wait for the at-rest keyring. A node that booted
     /// locked (escrow recovery pending) keeps its provider; sealing would
     /// fail, so no upload starts until the keys unlock. Logged once per
-    /// change.
+    /// change and reported as `tinycloud_paused_keys_locked{feature=
+    /// "sql_store_shadow"}`.
     fn uploads_wait_for_keys(&mut self) -> bool {
         let locked = self
             .deps
@@ -398,6 +399,10 @@ impl Scheduler {
             .is_some_and(|provider| provider.object_name_key().is_err());
         if locked != self.keys_locked {
             self.keys_locked = locked;
+            crate::telemetry::set_paused_keys_locked(
+                crate::telemetry::KeysLockedPause::SqlStoreShadow,
+                locked,
+            );
             if locked {
                 tracing::info!(
                     event = "sql_store_shadow_paused_keys_locked",

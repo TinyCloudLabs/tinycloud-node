@@ -3863,13 +3863,22 @@ async fn run_retention_sweep_with_archive<
             // keyring as the provider. Nothing can be sealed, so nothing is
             // archived, detached or pruned by the archiver until the keys
             // unlock; the next sweep after recovery resumes on its own. The
-            // pass still counts as failed (`archive_crypto`) so a paused
-            // archive stays visible.
+            // pass still counts as failed (`archive_crypto`) and sets
+            // `tinycloud_paused_keys_locked{feature="read_audit_archive"}`, so
+            // a paused archive stays visible.
             (Some(_), Some(_), Some(provider)) if provider.object_name_key().is_err() => {
                 succeeded = false;
                 emit_retention_archive_failed("archive_crypto");
+                tinycloud_core::telemetry::set_paused_keys_locked(
+                    tinycloud_core::telemetry::KeysLockedPause::ReadAuditArchive,
+                    true,
+                );
             }
             (Some(cutoff), Some(store), Some(provider)) => {
+                tinycloud_core::telemetry::set_paused_keys_locked(
+                    tinycloud_core::telemetry::KeysLockedPause::ReadAuditArchive,
+                    false,
+                );
                 if conn.get_database_backend() == tinycloud_core::sea_orm::DbBackend::Postgres {
                     let opts = tinycloud_core::db::PartitionArchiveOptions {
                         older_than: cutoff,
