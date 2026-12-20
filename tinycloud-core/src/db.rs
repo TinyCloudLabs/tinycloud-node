@@ -3588,20 +3588,6 @@ where
             .await
     }
 
-    /// As [`Self::delegate_batch_in_transaction_verified`] for delegations
-    /// held by this host alone, such as compute binding roots: the batch is
-    /// registered without appending a host-log `auth` entry, so it is not
-    /// served to replication peers.
-    pub async fn delegate_local_batch_in_transaction_verified(
-        &self,
-        tx: &DatabaseTransaction,
-        delegations: Vec<Delegation>,
-        verified: &PreVerified,
-    ) -> Result<TransactResult, TxError<B, K>> {
-        self.delegate_batch_in_transaction_logged(tx, delegations, verified, None)
-            .await
-    }
-
     async fn delegate_batch_in_transaction_logged(
         &self,
         tx: &DatabaseTransaction,
@@ -4309,12 +4295,9 @@ where
         let parsed = tinycloud_auth::authorization::TinyCloudDelegation::from_bytes(raw_bytes)?;
         let info = DelegationInfo::try_from(parsed)
             .map_err(|e| TxError::InvalidReplicatedObject(format!("delegation payload: {e}")))?;
-        // A compute binding root is held by the host it was bound on.
-        if delegation::is_compute_root(&info.delegation) {
-            return Err(TxError::InvalidDelegation(
-                delegation::DelegationError::ComputeRootNonTransferable,
-            ));
-        }
+        // A compute binding root is stored like any delegation: its profile
+        // fact is indexed, so it is refused as a parent or proof on this host
+        // as on the host it was bound on.
         let delegation = Delegation::from_raw_bytes(info, raw_bytes.to_vec());
         let verified = PreVerified::replicated_delegation(&delegation).await?;
         self.transact_verified_with_host_log(
@@ -20795,10 +20778,10 @@ mod replicated_auth_tests {
         )
     }
 
-    /// A replicated compute binding root is refused with a disposition that
-    /// skips it, and nothing is stored.
+    /// A replicated compute binding root is stored, and stays refused as a
+    /// parent on the host that pulled it.
     #[tokio::test]
-    async fn replicated_compute_binding_root_is_skipped() {
+    async fn replicated_compute_binding_root_is_stored_and_non_transferable() {
         let conn = Database::connect(ConnectOptions::new("sqlite::memory:".to_string()))
             .await
             .unwrap();
@@ -20811,26 +20794,37 @@ mod replicated_auth_tests {
         .unwrap();
         let owner = JWK::generate_ed25519().unwrap();
         let (owner_did, _) = did_and_vm(&owner);
-        let (node_did, _) = did_and_vm(&JWK::generate_ed25519().unwrap());
+        let node = JWK::generate_ed25519().unwrap();
+        let (node_did, _) = did_and_vm(&node);
+        let (other_did, _) = did_and_vm(&JWK::generate_ed25519().unwrap());
         let resource = format!(
             "tinycloud:{}:default/kv/items/x",
             owner_did.strip_prefix("did:").unwrap()
         );
         let root =
             signed_delegation_with_facts(&owner, &node_did, &resource, &[], compute_root_facts());
-        let error = db.apply_replicated_delegation(&root).await.unwrap_err();
-        assert!(
-            matches!(
-                error,
-                TxError::InvalidDelegation(delegation::DelegationError::ComputeRootNonTransferable)
-            ),
-            "unexpected refusal: {error}"
-        );
-        assert_eq!(
-            error.replicated_auth_disposition(),
-            ReplicatedAuthDisposition::Skip
-        );
-        assert!(!stored(&conn, &root).await);
+        if let Err(error) = db.apply_replicated_delegation(&root).await {
+            panic!("a replicated compute binding root is stored: {error}");
+        }
+        assert!(stored(&conn, &root).await);
+        let row = delegation::Entity::find_by_id(crate::hash::hash(&root))
+            .one(&conn)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(row
+            .facts
+            .as_ref()
+            .is_some_and(|facts| facts.0.contains_key(delegation::COMPUTE_ROOT_FACT_KEY)));
+
+        // Neither a replicated nor a local delegation can cite it.
+        let root_cid = crate::hash::hash(&root).to_cid(0x55);
+        let child = signed_delegation_with_facts(&node, &other_did, &resource, &[root_cid], None);
+        assert!(is_compute_root_refusal(
+            db.apply_replicated_delegation(&child).await
+        ));
+        assert!(is_compute_root_refusal(db.delegate(parsed(&child)).await));
+        assert!(!stored(&conn, &child).await);
 
         // An ordinary delegation from the same issuer is still applied.
         let plain = signed_delegation_with_facts(&owner, &node_did, &resource, &[], None);
@@ -20840,11 +20834,10 @@ mod replicated_auth_tests {
         assert!(stored(&conn, &plain).await);
     }
 
-    /// A compute binding root registered for this host alone appends no
-    /// host-log entry; an ordinary delegation in the same kind of
-    /// transaction does.
+    /// With the host log on, a compute binding root registered in a
+    /// transaction appends an `auth` entry, as an ordinary delegation does.
     #[tokio::test]
-    async fn local_delegation_batch_appends_no_host_log_entry() {
+    async fn compute_binding_root_delegation_appends_host_log_entry() {
         let conn = Database::connect(ConnectOptions::new("sqlite::memory:".to_string()))
             .await
             .unwrap();
@@ -20897,7 +20890,7 @@ mod replicated_auth_tests {
             signed_delegation_with_facts(&owner, &node_did, &resource, &[], compute_root_facts());
         let tx = conn.begin().await.unwrap();
         let result = db
-            .delegate_local_batch_in_transaction_verified(
+            .delegate_batch_in_transaction_verified(
                 &tx,
                 vec![parsed(&root)],
                 &PreVerified::default(),
@@ -20906,7 +20899,7 @@ mod replicated_auth_tests {
         assert!(result.is_ok(), "batch stored");
         tx.commit().await.unwrap();
         assert!(stored(&conn, &root).await);
-        assert_eq!(host_log_rows(&conn).await, logged);
+        assert!(host_log_rows(&conn).await > logged);
     }
 
     /// A stored compute binding root has its profile fact indexed and is

@@ -320,6 +320,10 @@ async fn start_real_node_with(
     config.replication.poll_interval_ms = 120;
     config.replication.peers = peers;
     configure(&mut config);
+    if config.compute.enabled && config.compute.signing_deletion_ledger_path.is_none() {
+        config.compute.signing_deletion_ledger_path =
+            Some(dir.path().join("signing-deletions.jsonl"));
+    }
 
     let node_did = StaticSecret::new(secret_bytes.to_vec()).unwrap().node_did();
 
@@ -331,7 +335,12 @@ async fn start_real_node_with(
     })
     .merge(Serialized::defaults(&config));
 
-    let rocket = tinycloud::app_with_control(&figment, &config, None).await?;
+    let rocket = if config.compute.enabled {
+        let worker = std::path::PathBuf::from(env!("CARGO_BIN_EXE_tinycloud-node"));
+        tinycloud::app_with_compute_worker(&figment, &config, worker).await?
+    } else {
+        tinycloud::app_with_control(&figment, &config, None).await?
+    };
     let ignited = rocket.ignite().await?;
     let shutdown = ignited.shutdown();
     let server = tokio::spawn(async move {
@@ -1812,11 +1821,11 @@ fn sign_compute_root_delegation(
     Ok((token, cid))
 }
 
-/// A delegation carrying the compute binding root fact is not applied by a
-/// peer: when a host's log names one, the puller skips it, keeps nothing
-/// pending for it, and goes on to apply the entries after it.
+/// A delegation carrying the compute binding root fact replicates like any
+/// delegation: the puller stores it, keeps nothing pending for it, and goes
+/// on to apply the entries after it. On the peer it still authorizes nothing.
 #[tokio::test]
-async fn compute_binding_root_delegation_is_not_applied_by_a_peer() -> Result<()> {
+async fn compute_binding_root_delegation_replicates_and_authorizes_nothing() -> Result<()> {
     let secret_a = [0xD1u8; 32];
     let secret_b = [0xD2u8; 32];
     let node_did_a = StaticSecret::new(secret_a.to_vec()).unwrap().node_did();
@@ -1919,7 +1928,7 @@ async fn compute_binding_root_delegation_is_not_applied_by_a_peer() -> Result<()
             && read_peer_cursor(&node_b.db_url, &space, &node_did_a).await? == Some(a_head))
     })
     .await?;
-    assert_eq!(count_delegations(&node_b.db_url, &root_cid).await?, 0);
+    assert_eq!(count_delegations(&node_b.db_url, &root_cid).await?, 1);
     assert_eq!(count_pending_auth(&node_b.db_url, &space).await?, 0);
 
     // The root authorizes nothing on B.
@@ -1929,6 +1938,398 @@ async fn compute_binding_root_delegation_is_not_applied_by_a_peer() -> Result<()
         status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN,
         "root delegation authorizes on B: {status}"
     );
+
+    stop_node(node_a).await;
+    stop_node(node_b).await;
+    Ok(())
+}
+
+/// Signs a UCAN from `issuer` to `audience` with `facts`.
+fn sign_ucan_with_facts(
+    issuer: &JWK,
+    audience: &str,
+    grants: &[(&str, &str)],
+    facts: Option<Vec<Value>>,
+) -> Result<String> {
+    let mut caps = Capabilities::<Value>::new();
+    for (resource, ability) in grants {
+        caps.with_action(
+            resource.parse().unwrap(),
+            ability.parse().unwrap(),
+            [BTreeMap::new()],
+        );
+    }
+    let now = OffsetDateTime::now_utc().unix_timestamp();
+    let (_, vm) = did_and_vm(issuer);
+    Ok(UcanPayload::<Value> {
+        issuer: vm.parse().unwrap(),
+        audience: audience.parse().unwrap(),
+        not_before: Some(NumericDate::try_from_seconds((now - 15) as f64)?),
+        expiration: NumericDate::try_from_seconds((now + 3600) as f64)?,
+        nonce: Some(format!("ucan-{}", rand::random::<u64>())),
+        facts,
+        proof: Vec::new(),
+        attenuation: caps,
+    }
+    .sign(Algorithm::EdDSA, issuer)?
+    .encode()?)
+}
+
+/// A guest that reads its input and writes `{"present":true}` to stdout.
+fn present_guest() -> Vec<u8> {
+    let body = r#"{"present":true}"#;
+    wat::parse_str(format!(
+        r#"
+(module
+  (import "wasi_snapshot_preview1" "fd_read" (func $read (param i32 i32 i32 i32) (result i32)))
+  (import "wasi_snapshot_preview1" "fd_write" (func $write (param i32 i32 i32 i32) (result i32)))
+  (memory (export "memory") 1)
+  (data (i32.const 256) "{}")
+  (func (export "_start")
+    (i32.store (i32.const 0) (i32.const 512))
+    (i32.store (i32.const 4) (i32.const 1024))
+    (drop (call $read (i32.const 0) (i32.const 0) (i32.const 1) (i32.const 16)))
+    (i32.store (i32.const 0) (i32.const 256))
+    (i32.store (i32.const 4) (i32.const {}))
+    (drop (call $write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 16)))))
+"#,
+        body.replace('"', "\\\""),
+        body.len()
+    ))
+    .unwrap()
+}
+
+async fn start_compute_node(
+    secret_bytes: [u8; 32],
+    port: u16,
+    peers: Vec<StaticPeerConfig>,
+) -> Result<RunningNode> {
+    start_real_node_with(secret_bytes, port, peers, |config| {
+        config.compute.enabled = true;
+        config.compute.profile = tinycloud_compute::NodeProfile::Local;
+        config.compute.network_isolation =
+            Some(tinycloud_compute::worker::NetworkIsolation::BestEffort);
+    })
+    .await
+}
+
+/// Bind `binding_id` on `node` to `wasm`, with `primary` as its executing
+/// host. Returns the response body.
+async fn bind_on(
+    client: &reqwest::Client,
+    node: &RunningNode,
+    owner: &JWK,
+    space: &SpaceId,
+    binding_id: &str,
+    function_cid: &tinycloud_compute::FunctionCid,
+    primary: &str,
+) -> Result<Value> {
+    let (owner_did, _) = did_and_vm(owner);
+    let schema = json!({
+        "type": "object",
+        "required": ["present"],
+        "properties": { "present": { "type": "boolean" } },
+        "additionalProperties": false
+    });
+    let schema_hash =
+        serde_json::from_value::<tinycloud_compute::OutputSchema>(schema.clone())?.hash_hex();
+    let public = format!("{space}/kv/public");
+    let root = sign_ucan_with_facts(
+        owner,
+        &node.node_did,
+        &[(&public, "tinycloud.kv/get")],
+        Some(vec![json!({
+            tinycloud::compute::COMPUTE_ROOT_PROFILE_FACT_KEY: {
+                "profile": "compute-binding-root/v1",
+                "space": space.to_string(),
+                "bindingId": binding_id,
+                "functionCid": function_cid.to_string(),
+                "outputSchemaHashHex": schema_hash,
+                "nonTransferable": true,
+            }
+        })]),
+    )?;
+    let body = json!({
+        "manifest": {
+            "space": space.to_string(),
+            "bindingId": binding_id,
+            "functionCid": function_cid.to_string(),
+            "outputSchema": schema,
+            "provenance": { "kind": "custom" },
+            "routing": { "mode": "pinned-primary", "primary": primary },
+            "resourceLimits": {},
+            "readsPresentation": false,
+        },
+        "bindingRoot": root,
+        "confirmation": {
+            "functionCid": function_cid.to_string(),
+            "outputSchemaHashHex": schema_hash,
+            "confirmedBy": owner_did,
+        },
+    });
+    let binding_res = format!("{space}/compute/bindings/{binding_id}");
+    let auth = sign_invocation(
+        owner,
+        &node.node_did,
+        &[(&binding_res, "tinycloud.compute/bind")],
+        &[],
+    )?;
+    let resp = client
+        .put(format!(
+            "{}/{space}/compute/bindings/{binding_id}",
+            node.base_url
+        ))
+        .header("Authorization", auth)
+        .json(&body)
+        .send()
+        .await?;
+    let status = resp.status();
+    let text = resp.text().await?;
+    anyhow::ensure!(status.is_success(), "bind failed ({status}): {text}");
+    Ok(serde_json::from_str(&text)?)
+}
+
+/// Call `binding_id` through `alias` on `node`; returns status and body.
+async fn invoke_on(
+    client: &reqwest::Client,
+    node: &RunningNode,
+    owner: &JWK,
+    space: &SpaceId,
+    alias: &str,
+    binding_id: &str,
+) -> Result<(reqwest::StatusCode, Value)> {
+    let binding_res = format!("{space}/compute/bindings/{binding_id}");
+    let auth = sign_invocation(
+        owner,
+        &node.node_did,
+        &[(&binding_res, "tinycloud.compute/execute")],
+        &[],
+    )?;
+    let resp = client
+        .post(format!(
+            "{}/{alias}/compute/bindings/{binding_id}/invoke",
+            node.base_url
+        ))
+        .header("Authorization", auth)
+        .header("Content-Type", "application/json")
+        .body("{}")
+        .send()
+        .await?;
+    let status = resp.status();
+    let text = resp.text().await?;
+    Ok((
+        status,
+        serde_json::from_str(&text).unwrap_or(Value::String(text)),
+    ))
+}
+
+struct StoredBinding {
+    space_alias: String,
+    binding_root_cid: String,
+    updated_at: String,
+}
+
+async fn stored_binding(
+    db_url: &str,
+    space: &SpaceId,
+    binding_id: &str,
+) -> Result<Option<StoredBinding>> {
+    let conn = Database::connect(ConnectOptions::new(db_url.to_string())).await?;
+    let row = conn
+        .query_one(Statement::from_sql_and_values(
+            DbBackend::Sqlite,
+            "SELECT space_alias, binding_root_cid, updated_at FROM compute_binding \
+             WHERE space_id = ? AND binding_id = ?",
+            [space.to_string().into(), binding_id.to_string().into()],
+        ))
+        .await?;
+    row.map(|r| {
+        Ok(StoredBinding {
+            space_alias: r.try_get("", "space_alias")?,
+            binding_root_cid: r.try_get("", "binding_root_cid")?,
+            updated_at: r.try_get("", "updated_at")?,
+        })
+    })
+    .transpose()
+}
+
+async fn count_rows(
+    db_url: &str,
+    sql: &str,
+    values: Vec<tinycloud_core::sea_orm::Value>,
+) -> Result<i64> {
+    let conn = Database::connect(ConnectOptions::new(db_url.to_string())).await?;
+    let row = conn
+        .query_one(Statement::from_sql_and_values(
+            DbBackend::Sqlite,
+            sql,
+            values,
+        ))
+        .await?
+        .context("count query failed")?;
+    Ok(row.try_get("", "cnt")?)
+}
+
+/// Compute and replication run together. A binding made on A reaches B
+/// through A's host log: B stores the binding with A's alias, its root, and
+/// the artifact (without A's precompiled cache). A call to B is forwarded to
+/// A, the binding's primary, and A runs it. B never runs a binding whose
+/// root was delegated to A, even when the manifest names B as primary.
+#[tokio::test]
+async fn compute_binding_made_on_one_host_reaches_its_peer() -> Result<()> {
+    let secret_a = [0xE1u8; 32];
+    let secret_b = [0xE2u8; 32];
+    let node_did_a = StaticSecret::new(secret_a.to_vec()).unwrap().node_did();
+    let node_did_b = StaticSecret::new(secret_b.to_vec()).unwrap().node_did();
+    let (port_a, port_b) = (reserve_port(), reserve_port());
+    let node_a = start_compute_node(secret_a, port_a, vec![peer(&node_did_b, port_b)]).await?;
+    let node_b = start_compute_node(secret_b, port_b, vec![peer(&node_did_a, port_a)]).await?;
+    let client = reqwest::Client::new();
+
+    let owner = JWK::generate_ed25519()?;
+    let (owner_did, _) = did_and_vm(&owner);
+    let space: SpaceId = format!(
+        "tinycloud:{}:computerepl",
+        owner_did.strip_prefix("did:").unwrap()
+    )
+    .parse()?;
+    let space_res = format!("{space}/space");
+    for node in [&node_a, &node_b] {
+        let (host_tok, _) = sign_delegation(
+            &owner,
+            &node.node_did,
+            &[(&space_res, "tinycloud.space/host")],
+            &[],
+        )?;
+        post_delegation(&client, node, &host_tok).await?;
+    }
+
+    let wasm = present_guest();
+    let function_cid = tinycloud_compute::FunctionCid::of(&wasm);
+    let artifact_res = format!("{space}/compute/artifacts/{function_cid}");
+    let deploy = sign_invocation(
+        &owner,
+        &node_a.node_did,
+        &[(&artifact_res, "tinycloud.compute/deploy")],
+        &[],
+    )?;
+    let resp = client
+        .put(format!(
+            "{}/{space}/compute/artifacts/{function_cid}",
+            node_a.base_url
+        ))
+        .header("Authorization", deploy)
+        .body(wasm.clone())
+        .send()
+        .await?;
+    anyhow::ensure!(
+        resp.status().is_success(),
+        "deploy failed: {}",
+        resp.status()
+    );
+
+    let bound = bind_on(
+        &client,
+        &node_a,
+        &owner,
+        &space,
+        "present.v1",
+        &function_cid,
+        &node_did_a,
+    )
+    .await?;
+    let alias = bound["spaceAlias"].as_str().context("alias")?.to_string();
+    let root_cid = bound["bindingRootCid"]
+        .as_str()
+        .context("root")?
+        .to_string();
+
+    wait_until(Duration::from_secs(20), || async {
+        Ok(stored_binding(&node_b.db_url, &space, "present.v1")
+            .await?
+            .is_some())
+    })
+    .await?;
+    let on_a = stored_binding(&node_a.db_url, &space, "present.v1")
+        .await?
+        .context("A holds the binding")?;
+    let on_b = stored_binding(&node_b.db_url, &space, "present.v1")
+        .await?
+        .context("B holds the binding")?;
+    assert_eq!(on_b.space_alias, alias);
+    assert_eq!(on_b.binding_root_cid, root_cid);
+    assert_eq!(on_b.updated_at, on_a.updated_at);
+    assert_eq!(
+        count_rows(
+            &node_b.db_url,
+            "SELECT COUNT(*) AS cnt FROM compute_binding_root \
+             WHERE root_cid = ? AND space_id = ? AND binding_id = ?",
+            vec![
+                root_cid.clone().into(),
+                space.to_string().into(),
+                "present.v1".into()
+            ],
+        )
+        .await?,
+        1
+    );
+    assert_eq!(
+        count_rows(
+            &node_b.db_url,
+            "SELECT COUNT(*) AS cnt FROM compute_artifact WHERE space_id = ? \
+             AND function_cid = ? AND wasm_bytes = ? AND length(precompiled_bytes) = 0",
+            vec![
+                space.to_string().into(),
+                function_cid.to_string().into(),
+                wasm.clone().into()
+            ],
+        )
+        .await?,
+        1
+    );
+    // The root's own `auth` entry stored it in B's delegation graph, where
+    // it is refused as a parent like on A.
+    assert_eq!(
+        count_delegations(&node_b.db_url, &root_cid.parse::<Cid>()?).await?,
+        1
+    );
+
+    // B forwards a call to A, the primary; A runs it.
+    let (status, body) = invoke_on(&client, &node_b, &owner, &space, &alias, "present.v1").await?;
+    assert_eq!(status, reqwest::StatusCode::MISDIRECTED_REQUEST, "{body}");
+    assert_eq!(body["error"], "compute_forward_required");
+    assert_eq!(body["primary"], node_did_a.as_str());
+    let (status, body) = invoke_on(&client, &node_a, &owner, &space, &alias, "present.v1").await?;
+    assert_eq!(status, reqwest::StatusCode::OK, "{body}");
+    assert_eq!(body["output"]["present"], true);
+
+    // A binding made on A that names B as primary reaches B, but B does not
+    // run it with A's root; A forwards it to B.
+    let other = bind_on(
+        &client,
+        &node_a,
+        &owner,
+        &space,
+        "present.b",
+        &function_cid,
+        &node_did_b,
+    )
+    .await?;
+    let other_alias = other["spaceAlias"].as_str().context("alias")?.to_string();
+    wait_until(Duration::from_secs(20), || async {
+        Ok(stored_binding(&node_b.db_url, &space, "present.b")
+            .await?
+            .is_some())
+    })
+    .await?;
+    let (status, body) =
+        invoke_on(&client, &node_b, &owner, &space, &other_alias, "present.b").await?;
+    assert_eq!(status, reqwest::StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["error"], "compute_binding_root_other_host");
+    let (status, body) =
+        invoke_on(&client, &node_a, &owner, &space, &other_alias, "present.b").await?;
+    assert_eq!(status, reqwest::StatusCode::MISDIRECTED_REQUEST, "{body}");
+    assert_eq!(body["primary"], node_did_b.as_str());
 
     stop_node(node_a).await;
     stop_node(node_b).await;

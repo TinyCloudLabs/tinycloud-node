@@ -90,9 +90,66 @@ any other function or schema is refused.
   response leaves the daily counters unchanged.
 - Compute runs on PostgreSQL or SQLite. A node configured with a MySQL database
   refuses to start with compute enabled.
-- Compute runs in single-host mode. A node with `[replication] enabled = true`
-  refuses to start with compute enabled, and binding roots are stored without a
-  host-log entry, so they stay on the host that registered the binding.
+- Compute and `[replication] enabled = true` run together; see
+  [Compute with replication](#compute-with-replication).
+
+## Compute with replication
+
+With `[replication] enabled = true`, each binding a host admits is written to
+that host's log, and its replication peers pull it like other space data:
+
+- `PUT /<space>/compute/bindings/<binding-id>` appends two host-log entries in
+  the transaction that stores the binding. An `auth` entry carries the
+  binding's `compute-binding-root/v1` root delegation. A `compute` entry
+  carries the binding row: binding id, space alias, function CID, output
+  schema hash, manifest, root CID and token, owner, confirmation, timestamps
+  and artifact size.
+- A peer checks a `compute` entry before storing it. The manifest must match
+  the entry, the root token must hash to the entry's root CID, be signed by
+  the owner, be delegated to the host whose log it came from, and carry a
+  root profile for this space, binding, function and schema. A binding with
+  custom-code confirmation needs an owner-signed root. The root must also
+  pass the same delegation checks as any pulled delegation. An entry that
+  fails is skipped and logged; later entries still apply.
+- A peer that lacks the artifact fetches its WebAssembly bytes from the host
+  that logged the binding (`GET /replication/spaces/<space>/compute/artifacts/<cid>`,
+  peer-authenticated like the other replication routes) and stores them only
+  if they hash to the function CID. If the artifact is gone from that host,
+  the entry is skipped.
+- The peer stores the root in its delegation graph, where its root-profile
+  fact keeps it refused as a parent or proof, as on the host that made it.
+  It then stores the binding under the same space alias, unless that alias
+  is already taken on the peer, in which case it assigns a new one.
+- When two hosts rebind the same binding id, every host keeps the binding
+  with the later `updatedAt`, and the larger root CID if both are equal.
+  Hosts need synchronized clocks for this order to match the order of the
+  binds.
+- A host runs only bindings whose root was delegated to it. On a host that is
+  not the binding's `routing.primary`, a call answers
+  `421 compute_forward_required` with the primary. On the primary, a binding
+  whose root was delegated to another host answers
+  `403 compute_binding_root_other_host`; bind on that host to run it there.
+  So a binding runs on the host it was bound on, and only when that host is
+  its primary.
+
+These parts stay on each host and are not replicated:
+
+- Daily quota counters (`compute_quota_daily`). Only the primary counts calls
+  and only the primary runs them, so each binding's limits stay exact.
+- Precompiled artifact caches. A peer stores the WebAssembly bytes without
+  the origin's precompiled code and compiles its own when it runs the
+  artifact.
+- Node-held signing keys, credential bindings, signing nonces and signing
+  quotas, the signing deletion ledger, and app aliases.
+- Artifacts deployed without a binding, and bindings stored before
+  replication was enabled. Bind again (the same manifest is accepted) to
+  write the binding to the host log.
+- Per-space artifact limits, which the host that admits a deploy enforces.
+
+Every replication peer must run a node version that knows the `compute`
+host-log entry kind: an older peer stops pulling a space's log at the first
+`compute` entry. A peer with compute disabled still stores pulled bindings,
+so they are in place if compute is enabled there later.
 
 ## Host requirements
 

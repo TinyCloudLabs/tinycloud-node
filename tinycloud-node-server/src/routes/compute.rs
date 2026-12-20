@@ -27,13 +27,17 @@ use tinycloud_compute::{
 use tinycloud_core::events::{Delegation, Invocation, TinyCloudDelegation};
 use tinycloud_core::failure_diagnostic::{ErrorCode, Service};
 use tinycloud_core::hash::Hash;
+use tinycloud_core::host_log::{
+    append_host_log_entry, compute_compute_binding_op_hash, ComputeBindingLogPayload,
+    HOST_LOG_KIND_COMPUTE,
+};
 use tinycloud_core::models::{
     compute_artifact, compute_binding, compute_binding_root, delegation, revocation,
 };
 use tinycloud_core::sea_orm::sea_query::OnConflict;
 use tinycloud_core::sea_orm::{
-    ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, DbErr, EntityTrait,
-    QueryFilter, QueryOrder, QuerySelect,
+    ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, DatabaseTransaction, DbErr,
+    EntityTrait, QueryFilter, QueryOrder, QuerySelect,
 };
 use tinycloud_core::space_purge_fence::{FenceError, SpaceOperation};
 use tinycloud_core::sql::delegated_caveats::{
@@ -1244,6 +1248,71 @@ fn enforce_limit_bind_caveats(
     Ok(())
 }
 
+/// Append the host-log `compute` entry for a binding stored in `tx`, so
+/// replication peers receive it with the root and artifact it names.
+async fn log_compute_binding(
+    tinycloud: &TinyCloud,
+    tx: &DatabaseTransaction,
+    space_id: &SpaceId,
+    binding: &compute_binding::Model,
+    artifact: &compute_artifact::Model,
+) -> Result<(), ComputeRouteError> {
+    let root_row = compute_binding_root::Entity::find_by_id(binding.binding_root_cid.clone())
+        .one(tx)
+        .await
+        .map_err(|e| database_failure(Service::Other, &e, false, e.to_string()))?
+        .ok_or_else(|| {
+            ComputeRouteError::json(
+                Status::InternalServerError,
+                "internal_error",
+                "stored binding root was not found after registration",
+            )
+        })?;
+    let binding_root = String::from_utf8(root_row.authorization_bytes).map_err(|_| {
+        ComputeRouteError::json(
+            Status::InternalServerError,
+            "binding_root_corrupt",
+            "stored bindingRoot is invalid UTF-8",
+        )
+    })?;
+    let space = space_id.to_string();
+    let payload = ComputeBindingLogPayload {
+        binding_id: binding.binding_id.clone(),
+        space_alias: binding.space_alias.clone(),
+        function_cid: binding.function_cid.clone(),
+        output_schema_hash_hex: binding.output_schema_hash_hex.clone(),
+        manifest_json: binding.manifest_json.clone(),
+        binding_root_cid: binding.binding_root_cid.clone(),
+        binding_root,
+        owner_did: binding.owner_did.clone(),
+        confirmed_by: binding.confirmed_by.clone(),
+        created_at: binding.created_at.clone(),
+        updated_at: binding.updated_at.clone(),
+        artifact_size_bytes: artifact.size_bytes,
+    };
+    let payload_json = serde_json::to_string(&payload).map_err(|e| {
+        ComputeRouteError::json(Status::InternalServerError, "internal_error", e.to_string())
+    })?;
+    let op_hash = compute_compute_binding_op_hash(
+        &space,
+        &binding.binding_id,
+        &binding.binding_root_cid,
+        &binding.updated_at,
+    );
+    let stamp = tinycloud.hlc().tick(tinycloud_core::hlc::now_ms(), op_hash);
+    append_host_log_entry(
+        tx,
+        tinycloud.host_signer(),
+        &space,
+        HOST_LOG_KIND_COMPUTE,
+        stamp,
+        payload_json,
+    )
+    .await
+    .map_err(|e| database_failure(Service::Other, &e, true, e.to_string()))?;
+    Ok(())
+}
+
 #[put(
     "/<space>/compute/bindings/<binding_id>",
     format = "json",
@@ -1459,14 +1528,11 @@ pub async fn put_binding(
         .map_err(|e| database_failure(Service::Other, &e, false, e.to_string()))?
         .is_none()
     {
-        // A binding root stays on this host: it is stored without a host-log
-        // entry, so no other host receives it.
+        // With replication on, the root gets a host-log `auth` entry like
+        // any delegation. Its profile fact keeps it refused as a parent or
+        // proof on every host that stores it.
         tinycloud
-            .delegate_local_batch_in_transaction_verified(
-                &tx,
-                vec![binding_root.clone()],
-                &preverified,
-            )
+            .delegate_batch_in_transaction_verified(&tx, vec![binding_root.clone()], &preverified)
             .await
             .map_err(|e| {
                 ComputeRouteError::json(Status::Forbidden, "delegation_rejected", e.to_string())
@@ -1545,11 +1611,10 @@ pub async fn put_binding(
         .map_err(|e| database_failure(Service::Other, &e, true, e.to_string()))?;
     // The alias the stored row carries: an upsert keeps the alias of a row
     // written first by a concurrent registration.
-    let space_alias = compute_binding::Entity::find_by_id((space_key, binding_id.to_string()))
+    let stored = compute_binding::Entity::find_by_id((space_key, binding_id.to_string()))
         .one(&tx)
         .await
         .map_err(|e| database_failure(Service::Other, &e, false, e.to_string()))?
-        .map(|row| row.space_alias)
         .ok_or_else(|| {
             ComputeRouteError::json(
                 Status::InternalServerError,
@@ -1557,6 +1622,10 @@ pub async fn put_binding(
                 "stored binding was not found after registration",
             )
         })?;
+    if tinycloud.host_log_enabled() {
+        log_compute_binding(tinycloud, &tx, &space_id, &stored, &artifact_row).await?;
+    }
+    let space_alias = stored.space_alias;
 
     tx.commit()
         .await
@@ -2187,6 +2256,15 @@ pub async fn invoke_binding(
             }),
         });
     }
+    // A binding pulled from a replication peer names that peer's root. This
+    // host runs only bindings whose root it was delegated.
+    if root_delegation.0.delegate != compute.node_did() {
+        return Err(ComputeRouteError::json(
+            Status::Forbidden,
+            "compute_binding_root_other_host",
+            "binding authority root was delegated to another host; bind on this host to run here",
+        ));
+    }
     verified.consume(replay, config).await?;
 
     let node_tier = compute.config().effective_execution_tier();
@@ -2518,6 +2596,253 @@ pub async fn get_binding(
         })?;
     verified.consume(replay, config).await?;
     model_to_summary(row).map(Json)
+}
+
+/// A compute binding a replication peer logged, checked for this host.
+pub(crate) struct ReplicatedBinding {
+    pub function_cid: FunctionCid,
+    pub root: Delegation,
+}
+
+fn is_binding_timestamp(value: &str) -> bool {
+    value.len() == 20 && value.ends_with('Z') && OffsetDateTime::parse(value, &Rfc3339).is_ok()
+}
+
+fn is_space_alias(value: &str) -> bool {
+    value.len() == 35
+        && value.starts_with("ca_")
+        && value[3..]
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// Check the `compute` entry `origin_did` logged for `space`: the manifest
+/// matches the entry, and the binding root is the one the entry names, is
+/// validly signed, carries this binding's profile and was delegated to
+/// `origin_did`, as the origin checked when the binding was made.
+///
+/// `Ok(Err(reason))` is an entry that can never apply here; `Err` is a
+/// storage failure worth retrying.
+pub(crate) async fn check_replicated_binding(
+    tinycloud: &TinyCloud,
+    space: &SpaceId,
+    origin_did: &str,
+    payload: &ComputeBindingLogPayload,
+) -> anyhow::Result<Result<ReplicatedBinding, String>> {
+    let reject = |reason: &str| Ok(Err(reason.to_string()));
+    if !tinycloud_compute::binding::validate_binding_id(&payload.binding_id) {
+        return reject("invalid binding id");
+    }
+    if !is_space_alias(&payload.space_alias) {
+        return reject("invalid space alias");
+    }
+    if !is_binding_timestamp(&payload.created_at) || !is_binding_timestamp(&payload.updated_at) {
+        return reject("invalid binding timestamps");
+    }
+    let Ok(manifest) = serde_json::from_str::<BindingSpec>(&payload.manifest_json) else {
+        return reject("invalid binding manifest");
+    };
+    let schema_hash_hex = manifest.output_schema.hash_hex();
+    if manifest.space != space.to_string()
+        || manifest.binding_id != payload.binding_id
+        || manifest.function_cid.to_string() != payload.function_cid
+        || schema_hash_hex != payload.output_schema_hash_hex
+    {
+        return reject("binding manifest does not match its log entry");
+    }
+    let Ok(root) = Delegation::from_header_ser::<TinyCloudDelegation>(&payload.binding_root) else {
+        return reject("invalid binding root");
+    };
+    if stored_cid(&root) != payload.binding_root_cid || root.0.delegator != payload.owner_did {
+        return reject("binding root does not match its log entry");
+    }
+    if validate_binding_root_profile(
+        &root,
+        origin_did,
+        space,
+        &payload.binding_id,
+        &manifest.function_cid,
+        &schema_hash_hex,
+        tinycloud.delegated_sql_caveats(),
+    )
+    .is_err()
+    {
+        return reject("binding root profile does not match the binding");
+    }
+    if payload.confirmed_by.is_some() && !is_space_owner(space.did().as_str(), &root.0.delegator) {
+        return reject("confirmed binding without an owner-signed root");
+    }
+    if let Err(err) = tinycloud.preverify_delegation(&root).await {
+        return match err.replicated_auth_disposition() {
+            tinycloud_core::ReplicatedAuthDisposition::Unavailable => {
+                Err(anyhow::anyhow!("binding root check failed: {err}"))
+            }
+            _ => reject("binding root signature is invalid"),
+        };
+    }
+    match refuse_binding_root_proofs(
+        tinycloud.connection(),
+        &root.0.parents,
+        tinycloud.encryption(),
+    )
+    .await
+    {
+        Ok(()) => {}
+        Err((status, message)) if status == Status::InternalServerError => {
+            return Err(anyhow::anyhow!("binding root check failed: {message}"));
+        }
+        Err(_) => return reject("binding root cites a compute binding root"),
+    }
+    Ok(Ok(ReplicatedBinding {
+        function_cid: manifest.function_cid,
+        root,
+    }))
+}
+
+/// What storing a replicated compute binding did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReplicatedBindingOutcome {
+    /// The binding and its root are stored.
+    Applied,
+    /// This host holds the same or a later version of the binding.
+    Kept,
+    /// The root is stored here for another binding; nothing was written.
+    RootConflict,
+}
+
+/// Store a checked replicated binding, with its artifact when this host has
+/// none yet. Of two versions of one binding the later `updatedAt` wins, ties
+/// going to the greater root CID, so every host keeps the same one. A binding
+/// already stored here keeps its alias and creation time.
+pub(crate) async fn store_replicated_binding(
+    tinycloud: &TinyCloud,
+    space: &SpaceId,
+    payload: &ComputeBindingLogPayload,
+    wasm_bytes: Option<Vec<u8>>,
+) -> Result<ReplicatedBindingOutcome, DbErr> {
+    let space_key = space.to_string();
+    let writer_lock = tinycloud.sqlite_writer_lock();
+    let _writer_guard = match writer_lock.as_ref() {
+        Some(lock) => Some(lock.lock().await),
+        None => None,
+    };
+    let tx = tinycloud.begin_graph_transaction().await?;
+
+    let existing =
+        compute_binding::Entity::find_by_id((space_key.clone(), payload.binding_id.clone()))
+            .one(&tx)
+            .await?;
+    if let Some(row) = &existing {
+        let stored = (row.updated_at.as_str(), row.binding_root_cid.as_str());
+        let incoming = (
+            payload.updated_at.as_str(),
+            payload.binding_root_cid.as_str(),
+        );
+        if incoming <= stored {
+            return Ok(ReplicatedBindingOutcome::Kept);
+        }
+    }
+
+    match compute_binding_root::Entity::find_by_id(payload.binding_root_cid.clone())
+        .one(&tx)
+        .await?
+    {
+        Some(root) if root.space_id != space_key || root.binding_id != payload.binding_id => {
+            return Ok(ReplicatedBindingOutcome::RootConflict);
+        }
+        Some(_) => {}
+        None => {
+            compute_binding_root::ActiveModel {
+                root_cid: Set(payload.binding_root_cid.clone()),
+                space_id: Set(space_key.clone()),
+                binding_id: Set(payload.binding_id.clone()),
+                owner_did: Set(payload.owner_did.clone()),
+                authorization_bytes: Set(payload.binding_root.clone().into_bytes()),
+                created_at: Set(payload.updated_at.clone()),
+            }
+            .insert(&tx)
+            .await?;
+        }
+    }
+
+    if let Some(wasm_bytes) = wasm_bytes {
+        // The precompiled cache and its MAC are this host's own: they are
+        // left empty and built on first use here.
+        let size_bytes = i64::try_from(wasm_bytes.len()).unwrap_or(i64::MAX);
+        compute_artifact::Entity::insert(compute_artifact::ActiveModel {
+            space_id: Set(space_key.clone()),
+            function_cid: Set(payload.function_cid.clone()),
+            wasm_bytes: Set(wasm_bytes),
+            precompiled_tier: Set(String::new()),
+            precompiled_wasmtime_version: Set(String::new()),
+            precompiled_target_triple: Set(String::new()),
+            precompiled_bytes: Set(Vec::new()),
+            precompiled_mac: Set(Vec::new()),
+            size_bytes: Set(size_bytes),
+            precompiled_size_bytes: Set(0),
+            created_at: Set(payload.updated_at.clone()),
+        })
+        .on_conflict(
+            OnConflict::columns([
+                compute_artifact::Column::SpaceId,
+                compute_artifact::Column::FunctionCid,
+            ])
+            .do_nothing()
+            .to_owned(),
+        )
+        .exec_without_returning(&tx)
+        .await?;
+    }
+
+    let (space_alias, created_at) = match existing {
+        Some(row) => (row.space_alias, row.created_at),
+        None => {
+            let taken = compute_binding::Entity::find()
+                .filter(compute_binding::Column::SpaceAlias.eq(payload.space_alias.as_str()))
+                .one(&tx)
+                .await?
+                .is_some();
+            let alias = if taken {
+                ComputeService::generate_space_alias()
+            } else {
+                payload.space_alias.clone()
+            };
+            (alias, payload.created_at.clone())
+        }
+    };
+    compute_binding::Entity::insert(compute_binding::ActiveModel {
+        space_id: Set(space_key),
+        binding_id: Set(payload.binding_id.clone()),
+        space_alias: Set(space_alias),
+        function_cid: Set(payload.function_cid.clone()),
+        output_schema_hash_hex: Set(payload.output_schema_hash_hex.clone()),
+        manifest_json: Set(payload.manifest_json.clone()),
+        binding_root_cid: Set(payload.binding_root_cid.clone()),
+        owner_did: Set(payload.owner_did.clone()),
+        confirmed_by: Set(payload.confirmed_by.clone()),
+        created_at: Set(created_at),
+        updated_at: Set(payload.updated_at.clone()),
+    })
+    .on_conflict(
+        OnConflict::columns([
+            compute_binding::Column::SpaceId,
+            compute_binding::Column::BindingId,
+        ])
+        .update_columns([
+            compute_binding::Column::FunctionCid,
+            compute_binding::Column::OutputSchemaHashHex,
+            compute_binding::Column::ManifestJson,
+            compute_binding::Column::BindingRootCid,
+            compute_binding::Column::OwnerDid,
+            compute_binding::Column::ConfirmedBy,
+            compute_binding::Column::UpdatedAt,
+        ])
+        .to_owned(),
+    )
+    .exec(&tx)
+    .await?;
+    tx.commit().await?;
+    Ok(ReplicatedBindingOutcome::Applied)
 }
 
 #[cfg(test)]

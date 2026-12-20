@@ -17,6 +17,8 @@ use tinycloud_core::{
         hash_from_blake3_digest, list_host_heads, list_peer_cursors, load_host_head,
         load_host_log_since, oldest_host_log_seq, AuthLogPayload, HostHead, HOST_LOG_KIND_AUTH,
     },
+    models::compute_artifact,
+    sea_orm::EntityTrait,
     storage::Content,
 };
 use tokio_util::compat::FuturesAsyncReadCompatExt;
@@ -287,6 +289,41 @@ pub async fn get_space_blob(
     Ok(BlobResponse(content))
 }
 
+/// The WebAssembly bytes of one compute artifact of `space`, named by its
+/// function CID. A peer pulls it for the compute binding entries of the
+/// space's host log.
+#[rocket::get("/replication/spaces/<space>/compute/artifacts/<cid>")]
+pub async fn get_space_compute_artifact(
+    peer: PeerHostAuth,
+    space: &str,
+    cid: &str,
+    tinycloud: &State<TinyCloud>,
+    replicator: &State<Replicator>,
+) -> Result<(ContentType, Vec<u8>), (Status, &'static str)> {
+    let space = authorize_peer_for_space(&peer, space, replicator).await?;
+    let function_cid: tinycloud_compute::FunctionCid = cid
+        .parse()
+        .map_err(|_| (Status::BadRequest, "Invalid function CID"))?;
+    let artifact =
+        compute_artifact::Entity::find_by_id((space.to_string(), function_cid.to_string()))
+            .one(tinycloud.connection())
+            .await
+            .map_err(|_| {
+                (
+                    Status::InternalServerError,
+                    "Failed reading compute artifact",
+                )
+            })?
+            .ok_or((Status::NotFound, "Compute artifact not found"))?;
+    if artifact.wasm_bytes.len() > MAX_REPLICATED_BLOB_BYTES {
+        return Err((
+            Status::PayloadTooLarge,
+            "Compute artifact exceeds the replication size limit",
+        ));
+    }
+    Ok((ContentType::Binary, artifact.wasm_bytes))
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PeerCursorStatus {
@@ -358,6 +395,7 @@ pub fn routes() -> Vec<Route> {
         get_space_head,
         get_space_log,
         get_space_blob,
+        get_space_compute_artifact,
         admin_replication_status,
         admin_replication_sync,
     ]
