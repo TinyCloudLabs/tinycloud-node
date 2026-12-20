@@ -1919,6 +1919,12 @@ async fn postgres_retention_prune_waits_for_writers_and_rechecks() {
     crate::space_purge_records::operation(&writer)
         .await
         .unwrap();
+    // Poll from a session of its own, one statement at a time. Inside the
+    // writer's transaction PostgreSQL keeps the pg_stat_activity snapshot
+    // taken by the first poll, so a session the pruner's pool opens after
+    // it would never match. The probe shares the application_name but takes
+    // no advisory lock.
+    let probe = pg.connect(1).await;
 
     let conn = pg.conn.clone();
     let (cutoff, now) = (f.cutoff, f.now);
@@ -1929,7 +1935,7 @@ async fn postgres_retention_prune_waits_for_writers_and_rechecks() {
     // until one of them is queued on the purge advisory lock.
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
     loop {
-        let waiting = writer
+        let waiting = probe
             .query_one(Statement::from_string(
                 DbBackend::Postgres,
                 "SELECT 1 FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid \
