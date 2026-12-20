@@ -1161,7 +1161,12 @@ again.
 
 For `m20261220_010000_read_audit_archived_invocation` (one new table,
 `read_audit_archived_invocation`, written only when `retention.read_audit_days`
-runs together with `retention.read_audit_archive.archive_legacy_invocations`):
+runs together with `retention.read_audit_archive.archive_legacy_invocations`),
+the steps below apply when it is the only migration difference. The same
+release also changes the MySQL column types in
+`m20261217_000001_compute_phase2a` and `m20261217_000002_signing_keys`, which
+are modified files and not additions, so the guard refuses a rollback from
+that release to an earlier image. That path is fix-forward.
 
 1. Read-only check; the result must be `0`. The table is empty unless that
    combination has run:
