@@ -7,6 +7,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.26.45](https://github.com/TinyCloudLabs/tinycloud-node/compare/v1.26.44...v1.26.45) - 2026-12-20
+
+### Added
+
+- *(sql-store)* Fenced cutover coordinator, bounded copy-back job, pre-commit growth cap, admin kill switches, and `[sql_store]` runtime wiring (default disabled) ([#892](https://github.com/TinyCloudLabs/tinycloud-node/pull/892))
+- *(sql-store)* Client-side streaming TCE1 encryption and authenticated decryption for `sql/v1/` snapshots and WAL objects with additive manifest columns (`encoding`, `plaintext_sha256`, `plaintext_bytes`) and `docs/feature-flags.json` registration ([#896](https://github.com/TinyCloudLabs/tinycloud-node/pull/896))
+- *(db)* Weekly range-partitioned `read_audit_event` storage with indexed space column and streaming TCE1-encrypted S3 read-audit archiver with per-space and multi-space crypto-shredding, default-off retention switches ([#881](https://github.com/TinyCloudLabs/tinycloud-node/pull/881))
+- *(compute)* Phase 2a HTTP compute routes (`/compute/artifacts`, `/compute/bindings`, `/invoke`), `tinycloud.compute/*` capabilities, Landlock ABI v1-v6 and seccomp-bpf worker isolation, authenticated precompiled artifact cache, per-space caps, and daily quota accounting ([#890](https://github.com/TinyCloudLabs/tinycloud-node/pull/890))
+- *(compute)* Node-custodied signing keys (`tinycloud.signing/*`), host-verified SD-JWT credential binding, opaque space aliases (`tcsa_...`), signed compute receipts, and `GET /info` capability metadata ([#889](https://github.com/TinyCloudLabs/tinycloud-node/pull/889))
+
+### Changed
+
+- *(compute)* Enable hosted Asymmetric Compute (`tinycloud.compute/*` and `tinycloud.signing/*`) on `docker-compose.dstack-postgres.yaml`, update `docs/feature-flags.json`, and handle `EPERM` on Landlock ABI probing while keeping seccomp-bpf isolation active ([#898](https://github.com/TinyCloudLabs/tinycloud-node/pull/898))
+- *(rollout)* Allow `dstack-0.5.15` and `dstack-0.6.6` alongside `dstack-0.5.12` for `at_rest.root_source = "env"`, enable Stage 1 partitioned read-audit routing and Part 2B bounded retention pruners in `docker-compose.dstack-postgres.yaml`, and add Part 2B concurrent PostgreSQL index docs ([#894](https://github.com/TinyCloudLabs/tinycloud-node/pull/894))
+- *(compose)* Pin `dstack-ingress` to the `nginx:1.30.9-trixie` / OpenSSL 3.5 (`X25519MLKEM768`) image digest and refresh the N0 compose template hash ([#897](https://github.com/TinyCloudLabs/tinycloud-node/pull/897))
+
+### Fixed
+
+- *(dstack)* Destructure the `(StaticSecret, RecoveringConnection)` tuple in `unlock_cli_at_rest` and add a CI check for `cargo check -p tinycloud-node --features dstack --all-targets` ([#900](https://github.com/TinyCloudLabs/tinycloud-node/pull/900))
+
+### Other
+
+- *(deps)* Update pinned `wasmtime` dependency in `tinycloud-compute` from 51.0.1 to 51.0.2 ([#895](https://github.com/TinyCloudLabs/tinycloud-node/pull/895))
+
 ## [1.26.44](https://github.com/TinyCloudLabs/tinycloud-node/compare/v1.26.43...v1.26.44) - 2026-12-18
 
 ### Added
