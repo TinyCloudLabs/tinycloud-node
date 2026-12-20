@@ -466,8 +466,18 @@ jobs:
         workspaces: . -> target
         save-if: ${{ github.ref == 'refs/heads/main' }}
 
-    - name: Clippy (DuckDB core and node)
-      run: cargo clippy -p tinycloud-core -p tinycloud-node --all-targets --features duckdb -- -D warnings
+    # The production image builds with `dstack` (docker.yml build-dstack),
+    # which runs only on main and release refs. Checking it here as well
+    # catches a dstack-only compile error on the pull request instead of
+    # after merge, at no extra build: the DuckDB leg already compiles the
+    # node crate.
+    - name: Clippy (DuckDB and dstack core and node)
+      run: cargo clippy -p tinycloud-core -p tinycloud-node --all-targets --features duckdb,tinycloud-node/dstack -- -D warnings
+
+    # The default dstack image enables `dstack` only (duckdb is an opt-in
+    # dispatch input in docker.yml), so check that exact feature set too.
+    - name: Clippy (dstack node, default image features)
+      run: cargo clippy -p tinycloud-node --all-targets --features dstack -- -D warnings
 
   fmt:
     name: fmt (workspace)

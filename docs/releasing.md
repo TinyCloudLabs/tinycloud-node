@@ -901,7 +901,9 @@ Before any CVM mutation the workflow requires:
   is refused by the version guard);
 - the main compose, with its one node digest replaced by 64 zeros, to hash
   to the reviewed N0 template
-  **`4016091b3728820b3b52fadcecd2476d4a235931f4bd0ce4aea3796570b44586`**
+  **`fba1d3dfeaba20b60c69bc303ea29430ea3f9ed4f822121ac756d48a6be4ae83`**
+  (raw `4fe534dc90960c763a66cea1569ef9dd528cde264a4ee23791e817e5be025c9d` normalized). Before the host replication turn-on (`TINYCLOUD_REPLICATION__ENABLED`), the template was
+  `4016091b3728820b3b52fadcecd2476d4a235931f4bd0ce4aea3796570b44586`
   (raw `7ed25ae06d3dfce4bda73a640f128fee06d5d8d764628d07e99f724801beb6fa` normalized). Before the hosted Asymmetric Compute env settings, the template was
   `22f2e0cd7514482f4b0910a0aa920a3ec71d4c8e8b78054e4dd73000b854ab74`
   (raw `7aa7b4eb…` normalized). Before the TC-2518 OpenSSL 3.5 ingress digest pin, the template was
@@ -1213,14 +1215,18 @@ gh workflow run docker.yml -R TinyCloudLabs/tinycloud-node --ref main \
 
 The served/OCI identity remains **1.20.6-dstack / e18578ff9162986ddd813259c60f73866e3e60d1**.
 With the template lock on main this redeploys exactly main's raw compose
-`7ed25ae06d3dfce4bda73a640f128fee06d5d8d764628d07e99f724801beb6fa`
-(main's reviewed N0 compose without the TC-3838 `ssh-gateway` service, with the durable deletion-ledger backup Vector config, Option B Stage 1 partitioned read-audit plus Part 2B bounded retention pruner env settings, the TC-1491 P4.5 `sql_store_plaintext_uploads_enabled` diagnostic, the TC-2518 OpenSSL 3.5 ingress pin, and hosted Asymmetric Compute env settings), whatever digest
+`4fe534dc90960c763a66cea1569ef9dd528cde264a4ee23791e817e5be025c9d`
+(main's reviewed N0 compose without the TC-3838 `ssh-gateway` service, with the durable deletion-ledger backup Vector config, Option B Stage 1 partitioned read-audit plus Part 2B bounded retention pruner env settings, the TC-1491 P4.5 `sql_store_plaintext_uploads_enabled` diagnostic, the TC-2518 OpenSSL 3.5 ingress pin, hosted Asymmetric Compute env settings, and host replication turned on), whatever digest
 main's template currently pins. **Since TC-3554 only 1.26.15 or later boots
 on this compose, and only once the database holds the `root_wrap` blob:**
 1.26.14 needs the sidecar this compose lacks,
 and an older binary does not know `DstackKmsEpoch`; both refuse to start, so
 this command and any rollback below 1.26.15 fail closed rather
-than serve under the moved KMS root. It is not a rollback of a
+than serve under the moved KMS root. Since the host replication turn-on,
+this compose sets both `TINYCLOUD_COMPUTE__ENABLED` and
+`TINYCLOUD_REPLICATION__ENABLED`. A main image built between the compute
+routes (#890) and the change that lets compute run with replication refuses
+to start with both on, so promoting one of those images fails closed. It is not a rollback of a
 later release across a schema migration. Current pre-N0 tag/pinned
 equivalents are separately hash-checked; arbitrary same-image config
 substitutions fail before mutation.
