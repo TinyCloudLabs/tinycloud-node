@@ -13,7 +13,7 @@
     },
     {
       "name": "m20261220_010000_read_audit_archived_invocation",
-      "sha256": "e479b0fdebd959af1f4a96d4333c1ea54660ca645496660a4bbd89f297fab742",
+      "sha256": "0e9d542832fb9836af7f5109c9a1d48c5e7e38b45e48f86a0b9494cae7142226",
       "reason": "Creates one table only this release reads or writes, with no foreign keys; an older node never touches it, and up() is re-runnable (IF NOT EXISTS) after its row is deregistered.",
       "proof_test": "deregistered_table_is_inert_and_up_reregisters_it",
       "requires_no_rows": {
@@ -23,7 +23,7 @@
     },
     {
       "name": "m20261220_020000_compute_mysql_payload_columns",
-      "sha256": "a00673b7d8bcd5568aac7428a497399f2d1ec21e4f663ff4732a7fb1da7a4a03",
+      "sha256": "5395175b1c14234b7175e041cd5b4b55af832702da4b4e1f120a557de4e995a8",
       "reason": "Issues no statement on PostgreSQL or SQLite; on MySQL it only widens compute payload columns, which an older node reads as before. It has no data of its own, so it repeats the same release's read-audit precondition, and up() is re-runnable after its row is deregistered.",
       "proof_test": "is_a_no_op_off_mysql_and_up_reregisters_after_deregistration",
       "requires_no_rows": {

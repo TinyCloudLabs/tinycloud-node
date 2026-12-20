@@ -112,12 +112,16 @@ mod tests {
         let migrations = Migrator::migrations();
         let this_pos = position_of(Migration.name());
         let prev_pos = position_of("m20261214_000000_read_audit_partitioned_archive");
-        let tail_wal = position_of("m20261113_020000_artifact_chunk_wal");
-        let tail_part = position_of("m20261113_030000_artifact_part_lifecycle");
+        let tail = [
+            "m20261113_020000_artifact_chunk_wal",
+            "m20261113_030000_artifact_part_lifecycle",
+            "m20261220_000000_artifact_part_encoding",
+        ];
         assert!(prev_pos < this_pos);
-        assert!(this_pos < tail_wal);
-        assert!(this_pos < tail_part);
-        assert!(this_pos < migrations.len() - 2);
+        for (offset, name) in tail.iter().enumerate() {
+            assert_eq!(position_of(name), migrations.len() - tail.len() + offset);
+        }
+        assert!(this_pos < migrations.len() - tail.len());
     }
 
     #[tokio::test]

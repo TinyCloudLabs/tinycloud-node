@@ -257,6 +257,29 @@ mod tests {
     }
 
     #[test]
+    fn follows_the_shipped_compute_migrations_and_precedes_forward_only_tail() {
+        let migrations = Migrator::migrations();
+        let position_of = |name: &str| {
+            migrations
+                .iter()
+                .position(|m| m.name() == name)
+                .unwrap_or_else(|| panic!("{name} must be registered in Migrator"))
+        };
+        let this_pos = position_of(Migration.name());
+        assert!(position_of("m20261217_000001_compute_phase2a") < this_pos);
+        assert!(position_of("m20261217_000002_signing_keys") < this_pos);
+        let tail = [
+            "m20261113_020000_artifact_chunk_wal",
+            "m20261113_030000_artifact_part_lifecycle",
+            "m20261220_000000_artifact_part_encoding",
+        ];
+        for (offset, name) in tail.iter().enumerate() {
+            assert_eq!(position_of(name), migrations.len() - tail.len() + offset);
+        }
+        assert!(this_pos < migrations.len() - tail.len());
+    }
+
+    #[test]
     fn widen_statement_alters_only_columns_that_differ() {
         let (table, columns) = WIDENED[0];
         assert_eq!(
