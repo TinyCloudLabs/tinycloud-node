@@ -3858,12 +3858,12 @@ async fn run_retention_sweep_with_archive<
             // A node that booted locked (escrow recovery pending) keeps its
             // keyring as the provider. Nothing can be sealed, so nothing is
             // archived, detached or pruned by the archiver until the keys
-            // unlock; the next sweep after recovery resumes on its own.
+            // unlock; the next sweep after recovery resumes on its own. The
+            // pass still counts as failed (`archive_crypto`) so a paused
+            // archive stays visible.
             (Some(_), Some(_), Some(provider)) if provider.object_name_key().is_err() => {
-                ::tracing::info!(
-                    event = "retention_archive_paused_keys_locked",
-                    "retention: read-audit archive paused while at-rest keys are locked"
-                );
+                succeeded = false;
+                emit_retention_archive_failed("archive_crypto");
             }
             (Some(cutoff), Some(store), Some(provider)) => {
                 if conn.get_database_backend() == tinycloud_core::sea_orm::DbBackend::Postgres {
@@ -5908,8 +5908,8 @@ mod retention_archive_sweep_tests {
 
         let locked = tinycloud_core::at_rest::FixedKeyProvider::new([0x52u8; 32]).locked();
         assert!(
-            run_retention_sweep_with_archive(&conn, &cfg, Some(&store), Some(&locked), None).await,
-            "a paused archive is not a failed sweep"
+            !run_retention_sweep_with_archive(&conn, &cfg, Some(&store), Some(&locked), None).await,
+            "a paused archive counts as a failed pass"
         );
         assert_eq!(
             read_audit_event::Entity::find().count(&conn).await.unwrap(),
