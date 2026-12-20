@@ -64,17 +64,20 @@ pub(crate) async fn operation_actors<C: ConnectionTrait>(
     db: &C,
     actors: &[&str],
 ) -> Result<(), DbErr> {
-    operation_actors_locking(db, actors, None).await
+    operation_actors_locking(db, actors, None, &[]).await
 }
 
 /// [`operation_actors`], also taking the exclusive transaction advisory lock
 /// `extra_lock` in the same PostgreSQL statement (TC-3443: a session key's
-/// retire lock). Ignored on SQLite, whose write transaction already holds
-/// the database write lock.
+/// retire lock), and the shared lock of each of `pending_keys`, which orders
+/// storing a delegation with keeping a revocation that waits for it
+/// ([`models::pending_revocation::lock_key`]). Ignored on SQLite, whose write
+/// transaction already holds the database write lock.
 pub(crate) async fn operation_actors_locking<C: ConnectionTrait>(
     db: &C,
     actors: &[&str],
     extra_lock: Option<i64>,
+    pending_keys: &[crate::hash::Hash],
 ) -> Result<(), DbErr> {
     if actors.is_empty() {
         return operation(db).await;
@@ -94,15 +97,32 @@ pub(crate) async fn operation_actors_locking<C: ConnectionTrait>(
             ),
             None => (String::new(), ""),
         };
-        let sql=format!("WITH {OPERATION_GUARD_CTE}{extra_cte}
-            INSERT INTO actor(id) SELECT actors.id FROM purge_guard{extra_join} CROSS JOIN (VALUES {placeholders}) AS actors(id) ON CONFLICT(id) DO NOTHING");
+        let first_pending = actors.len() + usize::from(extra_lock.is_some()) + 1;
+        let (pending_cte, pending_join) = if pending_keys.is_empty() {
+            (String::new(), "")
+        } else {
+            (
+                format!(
+                    ", {}",
+                    models::pending_revocation::shared_guard_cte(first_pending, pending_keys.len())
+                ),
+                " CROSS JOIN pending_revocation_guard",
+            )
+        };
+        let sql=format!("WITH {OPERATION_GUARD_CTE}{extra_cte}{pending_cte}
+            INSERT INTO actor(id) SELECT actors.id FROM purge_guard{extra_join}{pending_join} CROSS JOIN (VALUES {placeholders}) AS actors(id) ON CONFLICT(id) DO NOTHING");
         db.execute(Statement::from_sql_and_values(
             DatabaseBackend::Postgres,
             sql,
             actors
                 .iter()
                 .map(|actor| (*actor).into())
-                .chain(extra_lock.map(Into::into)),
+                .chain(extra_lock.map(Into::into))
+                .chain(
+                    pending_keys
+                        .iter()
+                        .map(|key| models::pending_revocation::lock_key(key).into()),
+                ),
         ))
         .await?;
     } else {

@@ -669,6 +669,7 @@ impl ScopedControl {
 /// Resolve a direct signer or the complete, target-bound control grant.
 /// Proof-bearing authority keeps its resource scopes through authorization;
 /// invalid proofs never fall back to the signer's or grantor's other rights.
+#[cfg(test)]
 pub(crate) async fn control_proof_decision<C: ConnectionTrait>(
     db: &C,
     signer: &str,
@@ -965,7 +966,7 @@ pub(crate) async fn process_with<C: ConnectionTrait>(
     revocation: Revocation,
     signature_verified: bool,
 ) -> Result<Hash, Error> {
-    process_checked(db, revocation, signature_verified, true).await
+    process_checked(db, revocation, signature_verified, true, None).await
 }
 
 /// Register a revocation pulled from a replication peer's log. The caller
@@ -981,14 +982,61 @@ pub(crate) async fn process_replicated<C: ConnectionTrait>(
     if Entity::find_by_id(id).one(db).await?.is_some() {
         return Ok(id);
     }
-    process_checked(db, revocation, true, false).await
+    process_checked(db, revocation, true, false, None).await
 }
 
+/// Register a revocation kept in `pending_revocation` once the delegation it
+/// waited for is stored in this transaction. Its signature was checked when it
+/// was pulled. As [`process_replicated`], except that a control grant it cites
+/// is checked for its validity window at `received_at`, when this host kept
+/// it, and its revoker's actor row is written if missing.
+pub(crate) async fn process_pending<C: ConnectionTrait>(
+    db: &C,
+    revocation: Revocation,
+    received_at: OffsetDateTime,
+) -> Result<Hash, Error> {
+    let id = hash(&revocation.1);
+    if Entity::find_by_id(id).one(db).await?.is_some() {
+        return Ok(id);
+    }
+    process_checked(db, revocation, true, false, Some(received_at)).await
+}
+
+/// What a revocation that does not apply yet waits for: its target, when no
+/// stored delegation is the one it names, or else the control grant it cites
+/// as its single proof, when that is not stored. `None` when neither is
+/// missing.
+pub(crate) async fn awaited_delegation<C: ConnectionTrait>(
+    db: &C,
+    r: &crate::util::RevocationInfo,
+) -> Result<Option<Hash>, DbErr> {
+    let target = Hash::from(r.revoked);
+    if target_for_cid(db, target).await?.is_none() {
+        return Ok(Some(target));
+    }
+    // A control grant is found by its exact id (see
+    // `control_proof_decision_at_with_encryption`).
+    if let [proof] = r.parents.as_slice() {
+        let proof = Hash::from(*proof);
+        if delegation::Entity::find_by_id(proof)
+            .one(db)
+            .await?
+            .is_none()
+        {
+            return Ok(Some(proof));
+        }
+    }
+    Ok(None)
+}
+
+/// `kept_at`: the revocation was kept in `pending_revocation` at that time
+/// (see [`process_pending`]).
 async fn process_checked<C: ConnectionTrait>(
     db: &C,
     revocation: Revocation,
     signature_verified: bool,
     check_time: bool,
+    kept_at: Option<OffsetDateTime>,
 ) -> Result<Hash, Error> {
     let (r, serialization) = (revocation.0, revocation.1);
 
@@ -1000,9 +1048,15 @@ async fn process_checked<C: ConnectionTrait>(
         check_signature(&r.revocation).await?;
     }
     // TC-2871: the shared purge lock comes before the standing reads, so GC
-    // cannot retire the target between the check and the insert.
-    crate::space_purge_records::operation(db).await?;
-    let delegation = check_standing(db, &r, check_time).await?;
+    // cannot retire the target between the check and the insert. A kept
+    // revocation also writes its revoker's actor row in the same statement:
+    // it is applied inside another write, which it must not fail.
+    match kept_at {
+        Some(_) => crate::space_purge_records::operation_actors(db, &[&r.revoker]).await?,
+        None => crate::space_purge_records::operation(db).await?,
+    }
+    let authorized_at = kept_at.unwrap_or_else(OffsetDateTime::now_utc);
+    let delegation = check_standing(db, &r, check_time, authorized_at).await?;
     let hash: Hash = hash(&serialization);
 
     match Entity::insert(ActiveModel::from(Model {
@@ -1038,12 +1092,13 @@ async fn process_checked<C: ConnectionTrait>(
 }
 
 /// The checks of [`process_with`] after the signature: the revocation's time
-/// window now, its target is stored, and the revoker may revoke it. Returns
-/// the stored target.
+/// window now, its target is stored, and the revoker may revoke it, with a
+/// cited control grant valid at `authorized_at`. Returns the stored target.
 async fn check_standing<C: ConnectionTrait>(
     db: &C,
     r: &crate::util::RevocationInfo,
     check_time: bool,
+    authorized_at: OffsetDateTime,
 ) -> Result<delegation::Model, Error> {
     let t = OffsetDateTime::now_utc();
     let in_window = !check_time
@@ -1069,7 +1124,16 @@ async fn check_standing<C: ConnectionTrait>(
     //      the above.
     // The delegatee alone is never authorized: it may hold a key that
     // others share, and revoking would cut them off as well.
-    if !revoker_is_authorized(db, &delegation, &requested, &r.revoker, &r.parents).await? {
+    if !revoker_is_authorized(
+        db,
+        &delegation,
+        &requested,
+        &r.revoker,
+        &r.parents,
+        authorized_at,
+    )
+    .await?
+    {
         return Err(RevocationError::UnauthorizedRevoker(r.revoker.clone()).into());
     }
     Ok(delegation)
@@ -1084,7 +1148,9 @@ pub(crate) async fn precheck<C: ConnectionTrait>(
     db: &C,
     revocation: &Revocation,
 ) -> Result<(), Error> {
-    check_standing(db, &revocation.0, true).await.map(|_| ())
+    check_standing(db, &revocation.0, true, OffsetDateTime::now_utc())
+        .await
+        .map(|_| ())
 }
 
 /// Check a revocation's signature: CPU, or a DID resolution when network
@@ -1127,20 +1193,24 @@ pub(crate) async fn check_signature(revocation: &TinyCloudRevocation) -> Result<
 ///     own space or network without needing to be the original signer.
 ///   * a target-bound revoke control grant from either of the above
 ///
-/// The delegatee is not a revoker (TC-1436).
+/// The delegatee is not a revoker (TC-1436). A control grant is checked for
+/// its validity window at `at`.
 async fn revoker_is_authorized<C: ConnectionTrait>(
     db: &C,
     delegation: &delegation::Model,
     requested: &Hash,
     revoker: &str,
     proofs: &[Cid],
+    at: OffsetDateTime,
 ) -> Result<bool, DbErr> {
-    let principal = match control_proof_decision(
+    let principal = match control_proof_decision_at_with_encryption(
         db,
         revoker,
         proofs,
         ControlAction::Revoke,
         requested,
+        at,
+        None,
     )
     .await?
     {
@@ -1510,9 +1580,16 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        super::revoker_is_authorized(db, &target_row, &target, revoker, &[proof.to_cid(0x55)])
-            .await
-            .unwrap()
+        super::revoker_is_authorized(
+            db,
+            &target_row,
+            &target,
+            revoker,
+            &[proof.to_cid(0x55)],
+            OffsetDateTime::now_utc(),
+        )
+        .await
+        .unwrap()
     }
 
     // Owner O grants session S a delegation P with no revoke ability. S
@@ -1841,9 +1918,16 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        super::revoker_is_authorized(db, &target_row, &target, revoker, &[])
-            .await
-            .unwrap()
+        super::revoker_is_authorized(
+            db,
+            &target_row,
+            &target,
+            revoker,
+            &[],
+            OffsetDateTime::now_utc(),
+        )
+        .await
+        .unwrap()
     }
 
     // TC-3858: session S delegates decrypt on the wallet's network, on one of

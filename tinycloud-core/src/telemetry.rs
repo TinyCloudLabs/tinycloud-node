@@ -1,6 +1,6 @@
 use prometheus::{
-    register_histogram_vec, register_int_counter_vec, register_int_gauge_vec, HistogramVec,
-    IntCounterVec, IntGaugeVec,
+    register_histogram_vec, register_int_counter_vec, register_int_gauge, register_int_gauge_vec,
+    HistogramVec, IntCounterVec, IntGauge, IntGaugeVec,
 };
 use std::{
     sync::{
@@ -278,6 +278,75 @@ pub fn paused_keys_locked(feature: KeysLockedPause) -> bool {
         .with_label_values(&[feature.as_str()])
         .get()
         != 0
+}
+
+/// What happened to a replicated revocation that arrived before the
+/// delegation it waits for (`models::pending_revocation`): the `outcome`
+/// label of `tinycloud_replication_pending_revocations_total`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PendingRevocationOutcome {
+    /// Kept until the delegation is stored.
+    Kept,
+    /// Not kept: the store is at its cap. It is retried as a pending entry.
+    Full,
+    /// Not kept: the delegation it waits for has the most kept already.
+    FullForDelegation,
+    /// Applied when the delegation was stored.
+    Applied,
+    /// Deleted when the delegation was stored: it does not apply to it.
+    Dropped,
+    /// Deleted by the age limit (`replication.pending_revocation_max_age_days`).
+    Expired,
+    /// Deleted because the delegation it waits for was refused for good.
+    TargetRefused,
+}
+
+impl PendingRevocationOutcome {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Kept => "kept",
+            Self::Full => "full",
+            Self::FullForDelegation => "full_for_delegation",
+            Self::Applied => "applied",
+            Self::Dropped => "dropped",
+            Self::Expired => "expired",
+            Self::TargetRefused => "target_refused",
+        }
+    }
+}
+
+static PENDING_REVOCATIONS: LazyLock<IntCounterVec> = LazyLock::new(|| {
+    register_int_counter_vec!(
+        "tinycloud_replication_pending_revocations_total",
+        "Replicated revocations that arrived before their delegation, by outcome.",
+        &["outcome"]
+    )
+    .expect("pending revocation counter should register exactly once")
+});
+
+static PENDING_REVOCATION_ROWS: LazyLock<IntGauge> = LazyLock::new(|| {
+    register_int_gauge!(
+        "tinycloud_replication_pending_revocations",
+        "Replicated revocations kept until their delegation is stored."
+    )
+    .expect("pending revocation gauge should register exactly once")
+});
+
+/// Count `n` replicated revocations with `outcome`. `Applied` and `Dropped`
+/// are counted in the transaction that stores the delegation, so a retried
+/// transaction can count one twice. The one label is never a DID or a space.
+pub fn observe_pending_revocations(outcome: PendingRevocationOutcome, n: u64) {
+    if n > 0 {
+        PENDING_REVOCATIONS
+            .with_label_values(&[outcome.as_str()])
+            .inc_by(n);
+    }
+}
+
+/// Record how many revocations are kept (`tinycloud_replication_pending_revocations`).
+/// Set when one is kept and by each age prune.
+pub fn set_pending_revocations(rows: u64) {
+    PENDING_REVOCATION_ROWS.set(i64::try_from(rows).unwrap_or(i64::MAX));
 }
 
 /// RAII stage timer for spans with many exit points. Defaults to an `Error`

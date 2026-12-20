@@ -133,7 +133,18 @@ pub struct ReplicationConfig {
     /// Scheduled retries of a pulled delegation or revocation whose parent,
     /// target or space has not arrived. After the last one it is dropped.
     /// Retries back off from 2 s to 10 min, so 24 retries span about 2.6 h.
+    /// A validly signed revocation whose target or proof has not arrived is
+    /// not retried here: it is kept (`pending_revocation`) and applied when
+    /// the delegation arrives (see `keep_pending_revocations`).
     pub pending_auth_max_attempts: u32,
+    /// Keep a pulled revocation whose target or proof has not arrived until
+    /// that delegation is stored. When off, such a revocation is retried as
+    /// a pending entry, and the hourly prune deletes every kept revocation
+    /// (the rollback drain in docs/releasing.md).
+    pub keep_pending_revocations: bool,
+    /// Days a revocation stays kept while its delegation has not arrived;
+    /// the hourly prune deletes older ones. `0` is read as `1`.
+    pub pending_revocation_max_age_days: u64,
 }
 
 impl Default for ReplicationConfig {
@@ -145,6 +156,8 @@ impl Default for ReplicationConfig {
             registry_url: None,
             log_retention_days: 0,
             pending_auth_max_attempts: 24,
+            keep_pending_revocations: true,
+            pending_revocation_max_age_days: 30,
         }
     }
 }
