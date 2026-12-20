@@ -65,18 +65,26 @@ pub async fn run(config: &Config, options: &RestoreCheckOptions) -> Result<RunRe
         "[sql_store] spaces is empty: no database is allowlisted for the restore check"
     );
     let conn = crate::connect_database(config).await?;
-    let encryption = crate::unlock_cli_at_rest(config, &conn).await?;
+    let at_rest = crate::unlock_cli_at_rest(config, &conn).await?;
     let store: Arc<dyn SqlObjectStore> = match PurgeSqlObjects::open(&config.storage).await? {
         PurgeSqlObjects::S3(store) => Arc::new(store),
         PurgeSqlObjects::FileSystem(store) => Arc::new(store),
     };
     let sql = &config.storage.sql;
-    let artifacts = SeaOrmDatabaseArtifactRepository::new(conn.clone())
+    let mut artifacts = SeaOrmDatabaseArtifactRepository::new(conn.clone())
         .with_max_read_bytes(sql.max_artifact_read_bytes.as_u64())
         .with_chunk_limits(sql.chunked_artifacts.then_some(ChunkLimits {
             artifact_bytes: sql.chunked_artifact_max_bytes.as_u64(),
             account_bytes: sql.chunked_account_max_bytes.as_u64(),
         }));
+    // Sealed artifacts, single-row or in parts, open with the node's keys
+    // and are read by its mode (TC-887).
+    if let Some(at_rest) = &at_rest {
+        artifacts = artifacts
+            .with_at_rest(at_rest.runtime.clone())
+            .with_parts_resealed(at_rest.runtime.sql_parts_resealed());
+    }
+    let encryption = at_rest.map(|at_rest| at_rest.provider);
     let run_dir = scratch_run_dir(&options.scratch_dir)?;
     let metrics = Arc::new(PrometheusRestoreMetrics::new()?);
     let deps = RestoreDeps {

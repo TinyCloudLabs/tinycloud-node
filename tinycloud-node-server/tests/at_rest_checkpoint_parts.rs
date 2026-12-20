@@ -1,7 +1,8 @@
-//! TC-887: checkpoint parts (TC-2917) are stored in plaintext, so the node
-//! refuses `encrypt` while `storage.sql.chunked_artifacts` is on, or while any
-//! published part exists with it off. Through the real app on PostgreSQL.
-//! One test in its own process, since it sets process environment.
+//! TC-887: checkpoint parts (TC-2917) are sealed with TCE1 when at-rest is
+//! on, so `encrypt` and `strict` boot with `storage.sql.chunked_artifacts` on
+//! and with plaintext parts already published. Through the real app on
+//! PostgreSQL. One test in its own process, since it sets process
+//! environment.
 
 mod common;
 
@@ -50,16 +51,15 @@ async fn boot(dir: &Path, url: &str, mode: &str, chunked: bool) -> anyhow::Resul
     Ok(Client::untracked(tinycloud::app(&figment).await?).await?)
 }
 
-async fn refused(dir: &Path, url: &str, mode: &str, chunked: bool) -> String {
-    match boot(dir, url, mode, chunked).await {
-        Ok(_) => panic!("the node started, but mode {mode} must be refused here"),
-        Err(e) => format!("{e:#}"),
-    }
+async fn encrypting(client: &Client) -> Value {
+    let res = client.get("/at-rest/status").dispatch().await;
+    let status: Value = serde_json::from_str(&res.into_string().await.unwrap()).unwrap();
+    status["encrypting"].clone()
 }
 
 #[tokio::test]
-async fn postgres_encrypt_is_refused_while_checkpoint_parts_are_enabled_or_published() {
-    let test = "postgres_encrypt_is_refused_while_checkpoint_parts_are_enabled_or_published";
+async fn postgres_encrypt_and_strict_boot_with_checkpoint_parts() {
+    let test = "postgres_encrypt_and_strict_boot_with_checkpoint_parts";
     let Some(base) = common::postgres_test_url(test) else {
         return;
     };
@@ -76,26 +76,21 @@ async fn postgres_encrypt_is_refused_while_checkpoint_parts_are_enabled_or_publi
     let url = schema_url(&base, &schema);
     let dir = tempfile::tempdir().unwrap();
 
-    // Neither: no published part and the flag off, so encrypt boots.
+    // No part yet, the flag off.
     let client = boot(dir.path(), &url, "encrypt", false).await.unwrap();
-    let res = client.get("/at-rest/status").dispatch().await;
-    let status: Value = serde_json::from_str(&res.into_string().await.unwrap()).unwrap();
-    assert_eq!(status["encrypting"], true, "{status}");
+    assert_eq!(encrypting(&client).await, true);
     drop(client);
 
-    // The flag on: refused, in both modes that seal.
+    // The flag on, in both modes that seal.
     for mode in ["encrypt", "strict"] {
-        let err = refused(dir.path(), &url, mode, true).await;
-        assert!(
-            err.contains("storage.sql.chunked_artifacts"),
-            "{mode}: {err}"
-        );
+        let client = boot(dir.path(), &url, mode, true).await.unwrap();
+        assert_eq!(encrypting(&client).await, true, "{mode}");
+        drop(client);
     }
 
-    // A published part with the flag off: still refused, since a database
-    // stored in parts keeps writing them. Written through a connection on the
-    // test schema's search path, as the node's own connections are, so the
-    // schema's triggers resolve its tables.
+    // A plaintext part published before at-rest was on. Written through a
+    // connection on the test schema's search path, as the node's own
+    // connections are, so the schema's triggers resolve its tables.
     let probe = Database::connect(url.as_str()).await.unwrap();
     probe
         .execute_unprepared(&format!(
@@ -106,12 +101,18 @@ async fn postgres_encrypt_is_refused_while_checkpoint_parts_are_enabled_or_publi
         .await
         .unwrap();
     drop(probe);
-    for mode in ["encrypt", "strict"] {
-        let err = refused(dir.path(), &url, mode, false).await;
-        assert!(err.contains("checkpoint parts"), "{mode}: {err}");
+    for (mode, chunked) in [
+        ("encrypt", false),
+        ("encrypt", true),
+        ("strict", false),
+        ("strict", true),
+    ] {
+        let client = boot(dir.path(), &url, mode, chunked).await.unwrap();
+        assert_eq!(encrypting(&client).await, true, "{mode} chunked={chunked}");
+        drop(client);
     }
     // Mode off is unaffected.
-    drop(boot(dir.path(), &url, "off", false).await.unwrap());
+    drop(boot(dir.path(), &url, "off", true).await.unwrap());
 
     admin
         .execute_unprepared(&format!("DROP SCHEMA {schema} CASCADE"))

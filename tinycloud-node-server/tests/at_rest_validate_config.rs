@@ -55,8 +55,40 @@ fn validate_config_refuses_what_startup_refuses() {
         assert!(out.contains("seal path"), "{out}");
     }
 
+    // Chunked SQL artifacts seal their parts (TC-887): encrypt validates
+    // with them on exactly as with them off.
+    let encrypt_chunked: Vec<(&str, &str)> = encrypt
+        .iter()
+        .copied()
+        .chain([
+            (
+                "TINYCLOUD_STORAGE__DATABASE",
+                "postgres://unused@127.0.0.1/unused",
+            ),
+            ("TINYCLOUD_STORAGE__SQL__CHUNKED_ARTIFACTS", "true"),
+            (
+                "TINYCLOUD_STORAGE__SQL__CHUNKED_ARTIFACT_MAX_BYTES",
+                "1048576",
+            ),
+            (
+                "TINYCLOUD_STORAGE__SQL__CHUNKED_ACCOUNT_MAX_BYTES",
+                "1048576",
+            ),
+        ])
+        .collect();
+    let (ok, out) = validate(&encrypt_chunked);
+    assert_eq!(
+        ok,
+        tinycloud::at_rest::STORAGE_SEALS_EVERY_WRITE,
+        "encrypt with chunked artifacts: {out}"
+    );
+    assert!(
+        !out.contains(&k),
+        "encrypt with chunked artifacts: the key was printed"
+    );
+
     type Case<'a> = (&'a str, Vec<(&'a str, &'a str)>, &'a str);
-    let refused: [Case; 4] = [
+    let refused: [Case; 3] = [
         (
             "env root with escrow_none",
             vec![("TINYCLOUD_AT_REST__ESCROW_NONE", "true")],
@@ -74,26 +106,6 @@ fn validate_config_refuses_what_startup_refuses() {
                 ("DSTACK_SIMULATOR_ENDPOINT", "/nonexistent/dstack.sock"),
             ],
             "TEE",
-        ),
-        (
-            "encrypt with chunked SQL artifacts, whose parts are plaintext",
-            vec![
-                ("TINYCLOUD_AT_REST__MODE", "encrypt"),
-                (
-                    "TINYCLOUD_STORAGE__DATABASE",
-                    "postgres://unused@127.0.0.1/unused",
-                ),
-                ("TINYCLOUD_STORAGE__SQL__CHUNKED_ARTIFACTS", "true"),
-                (
-                    "TINYCLOUD_STORAGE__SQL__CHUNKED_ARTIFACT_MAX_BYTES",
-                    "1048576",
-                ),
-                (
-                    "TINYCLOUD_STORAGE__SQL__CHUNKED_ACCOUNT_MAX_BYTES",
-                    "1048576",
-                ),
-            ],
-            "storage.sql.chunked_artifacts",
         ),
     ];
     for (case, extra, needle) in refused {

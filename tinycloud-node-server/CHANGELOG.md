@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.26.46](https://github.com/TinyCloudLabs/tinycloud-node/compare/v1.26.45...v1.26.46) - 2026-12-20
+
+### Added
+
+- *(compute)* Compute and host replication run together: bindings replicate through the host log as `compute` entries checked on the replica against the origin's rules, artifacts are fetched from the origin through a peer-authenticated route, binding versions are ordered by HLC stamp (new nullable `compute_binding.stamp_l/stamp_c/stamp_h` columns), and only a binding's primary runs it (`421 compute_forward_required` elsewhere) ([#901](https://github.com/TinyCloudLabs/tinycloud-node/pull/901))
+
+### Changed
+
+- *(compose)* Enable host replication (`TINYCLOUD_REPLICATION__ENABLED`) next to compute in `docker-compose.dstack-postgres.yaml`; peers and registry stay unset. The N0 template hash is refreshed ([#901](https://github.com/TinyCloudLabs/tinycloud-node/pull/901))
+- *(ci)* `clippy (workspace, duckdb)` also checks `tinycloud-node` with the `dstack` feature alone ([#901](https://github.com/TinyCloudLabs/tinycloud-node/pull/901))
+
 ## [1.26.45](https://github.com/TinyCloudLabs/tinycloud-node/compare/v1.26.44...v1.26.45) - 2026-12-20
 
 ### Added

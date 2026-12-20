@@ -120,3 +120,17 @@ pub fn derive_unscoped_archive_key(nk: &ObjectNameKey) -> DataKey {
         .expect("32-byte HKDF output always succeeds");
     DataKey::from_zeroizing(DekId::new(1), okm)
 }
+
+/// The deployment-level key of the SQL part re-seal record
+/// (`BlobIdentity::SqlPartReseal`), derived from `ObjectNameKey` like the
+/// unscoped archive key: one key per deployment, under its own label.
+pub fn derive_sql_part_reseal_key(nk: &ObjectNameKey) -> DataKey {
+    let hk = Hkdf::<Sha256>::new(
+        Some(b"tinycloud/at-rest/v1/sql-part-reseal-dek"),
+        nk.bytes(),
+    );
+    let mut okm = Zeroizing::new([0u8; 32]);
+    hk.expand(b"sql-part-reseal", &mut *okm)
+        .expect("32-byte HKDF output always succeeds");
+    DataKey::from_zeroizing(DekId::new(1), okm)
+}

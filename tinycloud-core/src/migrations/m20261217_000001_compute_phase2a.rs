@@ -199,14 +199,18 @@ mod tests {
             .iter()
             .position(|m| m.name() == "m20261217_000001_compute_phase2a")
             .expect("m20261217_000001 registered");
-        assert!(pos < migrations.len() - 2);
+        assert!(pos < migrations.len() - 3);
         assert_eq!(
-            migrations[migrations.len() - 2].name(),
+            migrations[migrations.len() - 3].name(),
             "m20261113_020000_artifact_chunk_wal"
         );
         assert_eq!(
-            migrations[migrations.len() - 1].name(),
+            migrations[migrations.len() - 2].name(),
             "m20261113_030000_artifact_part_lifecycle"
+        );
+        assert_eq!(
+            migrations[migrations.len() - 1].name(),
+            "m20261220_000000_artifact_part_encoding"
         );
         for backend in [DbBackend::Postgres, DbBackend::Sqlite, DbBackend::MySql] {
             for (table, name) in [

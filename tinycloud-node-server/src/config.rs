@@ -2424,6 +2424,20 @@ pub struct SqlStorageConfig {
     /// cap answers `429 sql_export_busy` with `Retry-After`.
     #[serde(default = "default_sql_max_in_flight_exports_per_space")]
     pub max_in_flight_exports_per_space: usize,
+    /// How fast the at-rest re-seal job (TC-887) copies plaintext chunked
+    /// artifact parts into sealed ones, in plaintext bytes per second, on
+    /// average. Default 4 MiB/s; 0 turns the job off. Otherwise `validate`
+    /// refuses it below 256 KiB/s, so a 1 MiB chunk copies well within its
+    /// part's upload lease.
+    #[serde(default = "default_sql_part_reseal_bytes_per_second")]
+    pub part_reseal_bytes_per_second: ByteUnit,
+}
+
+/// The slowest re-seal pace `validate` accepts.
+pub const MIN_PART_RESEAL_BYTES_PER_SECOND: u64 = 256 * 1024;
+
+fn default_sql_part_reseal_bytes_per_second() -> ByteUnit {
+    ByteUnit::Mebibyte(4)
 }
 
 fn default_sql_chunked_bytes() -> ByteUnit {
@@ -2504,6 +2518,12 @@ impl SqlStorageConfig {
         if !(1..=64).contains(&self.max_in_flight_exports_per_space) {
             return Err("storage.sql.max_in_flight_exports_per_space must be between 1 and 64");
         }
+        let reseal = self.part_reseal_bytes_per_second.as_u64();
+        if reseal != 0 && reseal < MIN_PART_RESEAL_BYTES_PER_SECOND {
+            return Err(
+                "storage.sql.part_reseal_bytes_per_second must be 0 (off) or at least 256 KiB",
+            );
+        }
         let read = self.max_artifact_read_bytes.as_u64();
         let write = self.max_artifact_write_bytes.as_u64();
         if read != 0 && (write == 0 || read < write) {
@@ -2535,6 +2555,7 @@ impl Default for SqlStorageConfig {
             max_artifact_write_bytes: default_sql_max_artifact_write_bytes(),
             max_artifact_read_bytes: default_sql_max_artifact_read_bytes(),
             max_in_flight_exports_per_space: default_sql_max_in_flight_exports_per_space(),
+            part_reseal_bytes_per_second: default_sql_part_reseal_bytes_per_second(),
         }
     }
 }
@@ -3745,6 +3766,37 @@ mod tests {
                 .sql
                 .chunked_artifacts
         );
+    }
+
+    /// TC-887: the re-seal pace is 4 MiB/s by default, 0 turns the job off,
+    /// and a pace below 256 KiB/s is refused at startup.
+    #[test]
+    fn part_reseal_pace_defaults_and_floor() {
+        assert_eq!(
+            Config::default()
+                .storage
+                .sql
+                .part_reseal_bytes_per_second
+                .as_u64(),
+            4 * 1024 * 1024
+        );
+        let parsed: SqlStorageConfig =
+            toml::from_str(r#"part_reseal_bytes_per_second = "1 MiB""#).unwrap();
+        assert_eq!(parsed.part_reseal_bytes_per_second.as_u64(), 1024 * 1024);
+        for (pace, ok) in [
+            (0, true),
+            (MIN_PART_RESEAL_BYTES_PER_SECOND, true),
+            (MIN_PART_RESEAL_BYTES_PER_SECOND - 1, false),
+            (1, false),
+        ] {
+            let mut config = Config::default();
+            config.storage.sql.part_reseal_bytes_per_second = ByteUnit::Byte(pace);
+            assert_eq!(
+                crate::resolve_runtime_config(&config).is_ok(),
+                ok,
+                "pace {pace}"
+            );
+        }
     }
 
     #[test]

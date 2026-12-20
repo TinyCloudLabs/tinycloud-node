@@ -484,7 +484,8 @@ pub async fn erase_owner_encryption_rows<C: TransactionTrait>(
 /// re-verifies emptiness in the terminal transaction.
 ///
 /// `artifact_reap_one` keeps the owner counters exact: deleting a part
-/// subtracts its `size_bytes` from `reserved_bytes` and its own and its
+/// subtracts the bytes it stores (`artifact_part_stored_bytes`, its
+/// `size_bytes` unless sealed) from `reserved_bytes` and its own and its
 /// replacements' `replacement_credit` from `credit_bytes`, the same terms
 /// `artifact_reserve` added. `abort_upload` reaps `uploading` and `sealed`
 /// parts at once; after the drain and fence nothing can resume or publish them.

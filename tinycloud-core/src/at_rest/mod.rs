@@ -20,7 +20,8 @@ pub use envelope::{
     SqlManifestPart, HEADER_LEN, SEGMENT_LEN, TAG_LEN,
 };
 pub use key::{
-    derive_multi_space_archive_key, derive_unscoped_archive_key, DataKey, DekId, ObjectNameKey,
+    derive_multi_space_archive_key, derive_sql_part_reseal_key, derive_unscoped_archive_key,
+    DataKey, DekId, ObjectNameKey,
 };
 pub use names::{
     archive_multi_space_tag, archive_part_tag, archive_unscoped_tag, sealed_object_name, space_tag,
