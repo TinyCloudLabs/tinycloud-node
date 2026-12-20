@@ -320,6 +320,7 @@ mod tests {
             .unwrap();
         Migrator::up(&db, None).await.unwrap();
         assert_put_and_get_round_trip(&db).await;
+        assert_full_size_binding_round_trip(&db).await;
     }
 
     #[test]
@@ -362,28 +363,65 @@ mod tests {
     }
 
     /// Not run in CI (no MySQL service): set `TINYCLOUD_TEST_MYSQL_URL` to a
-    /// disposable server. The table mirrors the migrated MySQL columns.
+    /// disposable server. The table comes from its own migration, since the
+    /// full migrator does not run on MySQL.
     #[tokio::test]
     async fn mysql_put_and_get_canonicalize_space_and_preserve_created_at() {
+        use sea_orm_migration::{MigrationTrait, SchemaManager};
+
         let Some(fixture) = crate::test_support::MySqlTestDatabase::new(
             "mysql_put_and_get_canonicalize_space_and_preserve_created_at",
-            &["CREATE TABLE compute_credential_binding (
-                space VARCHAR(255) NOT NULL, binding_id VARCHAR(255) NOT NULL,
-                owner_did VARCHAR(255) NOT NULL, key_path VARCHAR(255) NOT NULL,
-                credential_kv_path VARCHAR(255) NOT NULL, function_cid VARCHAR(255) NOT NULL,
-                wasm_bytes BLOB NOT NULL, precompiled_bytes BLOB NOT NULL,
-                wasmtime_version VARCHAR(255) NOT NULL, target_triple VARCHAR(255) NOT NULL,
-                execution_tier VARCHAR(255) NOT NULL, artifact_mac BLOB NOT NULL,
-                policy_json VARCHAR(255) NOT NULL, output_schema_json VARCHAR(255) NOT NULL,
-                limits_json VARCHAR(255) NOT NULL, created_at VARCHAR(255) NOT NULL,
-                updated_at VARCHAR(255) NOT NULL, PRIMARY KEY (space, binding_id),
-                INDEX idx_compute_credential_binding_owner_did (owner_did))"],
+            &[],
         )
         .await
         else {
             return;
         };
+        crate::migrations::m20261217_000002_signing_keys::Migration
+            .up(&SchemaManager::new(&fixture.conn))
+            .await
+            .expect("create compute_credential_binding");
         assert_put_and_get_round_trip(&fixture.conn).await;
+        assert_full_size_binding_round_trip(&fixture.conn).await;
+    }
+
+    /// A module at the 4 MiB cap, a larger precompiled artifact and JSON
+    /// documents longer than 255 characters come back unchanged.
+    async fn assert_full_size_binding_round_trip(db: &sea_orm::DatabaseConnection) {
+        let wasm_bytes: Vec<u8> = (0..MAX_WASM_BINDING_BYTES)
+            .map(|i| (i % 251) as u8)
+            .collect();
+        let precompiled_bytes: Vec<u8> = (0..2 * MAX_WASM_BINDING_BYTES)
+            .map(|i| (i % 241) as u8)
+            .collect();
+        let json = |field: &str| format!("{{\"{field}\":\"{}\"}}", "j".repeat(70_000));
+        let record = ComputeBindingRecord {
+            space: "tinycloud:pkh:eip155:1:0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:app"
+                .to_string(),
+            binding_id: "full-size".to_string(),
+            owner_did: "did:pkh:eip155:1:0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string(),
+            key_path: "apps/demo/email".to_string(),
+            credential_kv_path: "credentials/apps/demo/email".to_string(),
+            function_cid: "bafy-full-size".to_string(),
+            wasm_bytes: wasm_bytes.clone(),
+            precompiled_bytes: precompiled_bytes.clone(),
+            wasmtime_version: "51.0.2".to_string(),
+            target_triple: "x86_64-unknown-linux-gnu".to_string(),
+            execution_tier: "cranelift".to_string(),
+            artifact_mac: vec![0xaa; 32],
+            policy_json: json("policy"),
+            output_schema_json: json("schema"),
+            limits_json: json("limits"),
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+        put_binding(db, record.clone()).await.unwrap();
+        let fetched = get_binding(db, &record.space, "full-size").await.unwrap();
+        assert_eq!(fetched.wasm_bytes, wasm_bytes);
+        assert_eq!(fetched.precompiled_bytes, precompiled_bytes);
+        assert_eq!(fetched.policy_json, record.policy_json);
+        assert_eq!(fetched.output_schema_json, record.output_schema_json);
+        assert_eq!(fetched.limits_json, record.limits_json);
     }
 
     async fn assert_put_and_get_round_trip(db: &sea_orm::DatabaseConnection) {

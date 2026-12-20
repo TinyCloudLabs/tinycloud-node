@@ -345,9 +345,9 @@ fn url_with_database(url: &str, database: &str) -> String {
 }
 
 /// A throwaway database on the `TINYCLOUD_TEST_MYSQL_URL` server holding only
-/// the tables a test creates by hand: the full migrator does not run on
-/// MySQL, so these tests exercise the production statements against DDL
-/// that mirrors the migrated MySQL columns. `None` (skip) when the variable
+/// the tables a test creates, by hand or by running a single migration: the
+/// full migrator does not run on MySQL, so these tests exercise the
+/// production statements against those tables. `None` (skip) when the variable
 /// is unset; CI has no MySQL service, so these run only where a developer
 /// points them at a disposable server. The database is dropped with this.
 pub(crate) struct MySqlTestDatabase {
