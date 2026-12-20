@@ -971,6 +971,10 @@ pub(crate) fn map_service_err(err: EncryptionServiceError) -> (Status, String) {
     };
     (status, err.to_string())
 }
+
+#[cfg(feature = "dstack")]
+pub fn _docs() {}
+
 #[cfg(test)]
 mod error_mapping_tests {
     use super::*;
@@ -990,6 +994,3 @@ mod error_mapping_tests {
         );
     }
 }
-
-#[cfg(feature = "dstack")]
-pub fn _docs() {}

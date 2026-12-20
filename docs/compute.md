@@ -81,18 +81,116 @@ any other function or schema is refused.
 ## Routing and quotas
 
 - `routing.mode = "pinned-primary"` is the only mode: the binding names one
-  primary node; other nodes forward the call there.
+  primary node, which must be the node the binding is made on; other nodes
+  answer `421 compute_forward_required` with the primary.
 - The primary counts calls per space, per binding and per caller (DID hashed)
   for each UTC day. All three counters advance atomically in one transaction
   against the configured database (`compute_quota_daily`), or none does, so the
   daily limit is exact across concurrent connections. Counters reset at 00:00 UTC.
+  The counters are this host's own: with replication, the per-space limit
+  counts each host's calls (see
+  [Compute with replication](#compute-with-replication)).
 - A call is counted only once a worker slot is free, so a `503 compute_busy`
   response leaves the daily counters unchanged.
 - Compute runs on PostgreSQL or SQLite. A node configured with a MySQL database
   refuses to start with compute enabled.
-- Compute runs in single-host mode. A node with `[replication] enabled = true`
-  refuses to start with compute enabled, and binding roots are stored without a
-  host-log entry, so they stay on the host that registered the binding.
+- Compute and `[replication] enabled = true` run together; see
+  [Compute with replication](#compute-with-replication).
+
+## Compute with replication
+
+With `[replication] enabled = true`, each binding a host admits is written to
+that host's log, and its replication peers pull it like other space data:
+
+- `PUT /<space>/compute/bindings/<binding-id>` appends two host-log entries in
+  the transaction that stores the binding. An `auth` entry carries the
+  binding's `compute-binding-root/v1` root delegation. A `compute` entry
+  carries the binding row: binding id, space alias, function CID, output
+  schema hash, manifest, root CID and token, owner, confirmation, timestamps
+  and artifact size.
+- `PUT` accepts only a manifest whose `routing.primary` is this node. Any
+  other primary answers `400 binding_primary_not_this_node` with the primary
+  and this node's DID, and nothing is stored: make the binding on its primary.
+- A peer checks a `compute` entry before storing it, with the rules the
+  origin applied when the binding was made:
+  - the manifest matches the entry (space, binding id, function CID, output
+    schema hash) and its `routing.primary` is the host whose log the entry
+    came from;
+  - the root token hashes to the entry's root CID, is validly signed, is
+    delegated to that host, carries the `compute-binding-root/v1` profile for
+    this space, binding, function and schema, and cites no compute binding
+    root as a proof;
+  - the root is inside its `nbf`/`exp` window;
+  - the root's issuer is the space owner, or holds on this host what the root
+    grants (the same check `PUT` applies on the origin); a binding with
+    custom-code confirmation needs an owner-signed root;
+  - neither the root nor a delegation it derives from is revoked on this
+    host.
+
+  The owner stored with the binding is the root's issuer. An entry that
+  fails a check is skipped and logged; later entries still apply.
+- The root is stored in the peer's delegation graph with the same checks as
+  any pulled delegation, where its root-profile fact keeps it refused as a
+  parent or proof, as on the host that made it. If the peer refuses the
+  root, the entry is skipped and no binding is stored. If the root's parents
+  have not arrived yet, the page is retried on the next pull.
+- A peer that lacks the artifact fetches its WebAssembly bytes from the host
+  that logged the binding (`GET /replication/spaces/<space>/compute/artifacts/<cid>`,
+  peer-authenticated like the other replication routes). The route reads the
+  artifact's stored size first and answers `413` above the replication blob
+  limit. The peer stores the bytes only if they hash to the function CID and
+  their length matches the size in the entry. Bytes that do not match fail
+  the pull of that page, which stops at the entry and is retried; nothing
+  from the entry is stored. If the artifact is gone from that host, or the
+  entry's size is above the replication blob limit, the entry is skipped.
+- The binding is stored under the same space alias, unless that alias is
+  already taken on the peer, in which case it assigns a new one. A root CID
+  already stored here for a different binding is left as it is and the entry
+  is skipped.
+- Each binding version carries the hybrid logical clock stamp of the write
+  that made it (`compute_binding.stamp_l`, `stamp_c`, `stamp_h`). When two
+  hosts write the same binding id, every host keeps the version with the
+  greater stamp, ordered by time, then counter, then the write's hash, so
+  equal times resolve the same way everywhere. A rebind on a host is stamped
+  after the version it replaces, whichever host wrote that version. A
+  binding stored before this column existed has no stamp and orders below
+  any stamped version. Like KV entries, a `compute` entry stamped more than
+  10 seconds ahead of the peer's clock is deferred until the peer's clock
+  catches up. `updatedAt` is informational and does not decide the order.
+- A host runs only bindings whose root was delegated to it. On a host that is
+  not the binding's `routing.primary`, a call answers
+  `421 compute_forward_required` with the primary; this is decided from the
+  stored manifest before the caller's grant and the manifest's admission are
+  checked. On the primary, a binding whose root was delegated to another
+  host answers `403 compute_binding_root_other_host`; bind on that host to
+  run it there. Since `PUT` requires the binding's primary to be the node
+  that stores it, a binding runs on the host it was bound on. To move a
+  binding, bind it on the new primary with a manifest naming that host; the
+  newer version replaces the old one on every host, and the old host then
+  answers `421` with the new primary.
+
+These parts stay on each host and are not replicated:
+
+- Daily quota counters (`compute_quota_daily`). Only a binding's primary
+  runs and counts its calls, so the per-binding and per-caller daily limits
+  are exact. The per-space daily limit counts the calls each host runs: when
+  a space's bindings have different primaries, each primary applies the
+  space limit to its own calls. Moving a binding to another primary starts a
+  fresh daily count for it on the new host.
+- Precompiled artifact caches. A peer stores the WebAssembly bytes without
+  the origin's precompiled code and compiles its own when it runs the
+  artifact.
+- Node-held signing keys, credential bindings, signing nonces and signing
+  quotas, the signing deletion ledger, and app aliases.
+- Artifacts deployed without a binding, and bindings stored before
+  replication was enabled. Bind again (the same manifest is accepted) to
+  write the binding to the host log.
+- Per-space artifact limits, which the host that admits a deploy enforces.
+
+Every replication peer must run a node version that knows the `compute`
+host-log entry kind: an older peer stops pulling a space's log at the first
+`compute` entry. A peer with compute disabled still stores pulled bindings,
+so they are in place if compute is enabled there later.
 
 ## Host requirements
 
@@ -158,7 +256,8 @@ credential-binding routes (`tinycloud.signing/*`):
   admits a `BindingSpec` together with a non-transferable
   `compute-binding-root/v1` authority root and optional
   `CustomCodeConfirmation`, assigning an opaque `spaceAlias` (`ca_...`) and
-  `invokePath`.
+  `invokePath`. The manifest's `routing.primary` must be this node
+  (`400 binding_primary_not_this_node` otherwise).
 - `GET /<space>/compute/bindings` and
   `GET /<space>/compute/bindings/<binding-id>` (`tinycloud.compute/list`):
   return registered binding metadata for the space.

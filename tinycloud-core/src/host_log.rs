@@ -75,6 +75,9 @@ pub fn replicated_epoch_hash(
 pub const HOST_LOG_KIND_RECEIPT: &str = "receipt";
 pub const HOST_LOG_KIND_AUTH: &str = "auth";
 pub const HOST_LOG_KIND_HOLD: &str = "hold";
+/// A compute binding registered on the logging host
+/// ([`ComputeBindingLogPayload`]).
+pub const HOST_LOG_KIND_COMPUTE: &str = "compute";
 
 const ENTRY_HASH_DOMAIN: &[u8] = b"tinycloud-host-log-entry-v1";
 const HEAD_SIG_DOMAIN: &[u8] = b"tinycloud-host-head-v1";
@@ -329,6 +332,28 @@ pub struct AuthLogPayload {
     pub cid: String,
 }
 
+/// A compute binding as the logging host stored it. The binding root is
+/// carried as its signed token, so a peer can check it without the auth
+/// entry that also names it; the WebAssembly artifact is named by its CID
+/// and pulled from the logging host.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ComputeBindingLogPayload {
+    pub binding_id: String,
+    pub space_alias: String,
+    pub function_cid: String,
+    pub output_schema_hash_hex: String,
+    pub manifest_json: String,
+    pub binding_root_cid: String,
+    pub binding_root: String,
+    pub owner_did: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirmed_by: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+    pub artifact_size_bytes: i64,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HoldLogPayload {
@@ -414,6 +439,22 @@ pub fn compute_auth_op_hash(space: &str, auth_kind: &str, object_hash: &Hash) ->
     hasher.update(&(auth_kind.len() as u64).to_be_bytes());
     hasher.update(auth_kind.as_bytes());
     hasher.update(object_hash.as_ref());
+    *hasher.finalize().as_bytes()
+}
+
+/// Deterministic tiebreaker hash for a compute binding entry (`stamp.h`).
+pub fn compute_compute_binding_op_hash(
+    space: &str,
+    binding_id: &str,
+    binding_root_cid: &str,
+    updated_at: &str,
+) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"tinycloud-hlc-compute-binding-op-v1");
+    for part in [space, binding_id, binding_root_cid, updated_at] {
+        hasher.update(&(part.len() as u64).to_be_bytes());
+        hasher.update(part.as_bytes());
+    }
     *hasher.finalize().as_bytes()
 }
 

@@ -17,6 +17,8 @@ use tinycloud_core::{
         hash_from_blake3_digest, list_host_heads, list_peer_cursors, load_host_head,
         load_host_log_since, oldest_host_log_seq, AuthLogPayload, HostHead, HOST_LOG_KIND_AUTH,
     },
+    models::compute_artifact,
+    sea_orm::{EntityTrait, QuerySelect},
     storage::Content,
 };
 use tokio_util::compat::FuturesAsyncReadCompatExt;
@@ -287,6 +289,59 @@ pub async fn get_space_blob(
     Ok(BlobResponse(content))
 }
 
+/// The WebAssembly bytes of one compute artifact of `space`, named by its
+/// function CID. A peer pulls it for the compute binding entries of the
+/// space's host log.
+#[rocket::get("/replication/spaces/<space>/compute/artifacts/<cid>")]
+pub async fn get_space_compute_artifact(
+    peer: PeerHostAuth,
+    space: &str,
+    cid: &str,
+    tinycloud: &State<TinyCloud>,
+    replicator: &State<Replicator>,
+) -> Result<(ContentType, Vec<u8>), (Status, &'static str)> {
+    let space = authorize_peer_for_space(&peer, space, replicator).await?;
+    let function_cid: tinycloud_compute::FunctionCid = cid
+        .parse()
+        .map_err(|_| (Status::BadRequest, "Invalid function CID"))?;
+    let key = (space.to_string(), function_cid.to_string());
+    let read_failed = |_| {
+        (
+            Status::InternalServerError,
+            "Failed reading compute artifact",
+        )
+    };
+    // The recorded size is checked before the bytes are read; the
+    // precompiled cache, this host's own, is never read here.
+    let size_bytes = compute_artifact::Entity::find_by_id(key.clone())
+        .select_only()
+        .column(compute_artifact::Column::SizeBytes)
+        .into_tuple::<i64>()
+        .one(tinycloud.connection())
+        .await
+        .map_err(read_failed)?
+        .ok_or((Status::NotFound, "Compute artifact not found"))?;
+    let too_large = (
+        Status::PayloadTooLarge,
+        "Compute artifact exceeds the replication size limit",
+    );
+    if usize::try_from(size_bytes).map_or(true, |size| size > MAX_REPLICATED_BLOB_BYTES) {
+        return Err(too_large);
+    }
+    let wasm_bytes = compute_artifact::Entity::find_by_id(key)
+        .select_only()
+        .column(compute_artifact::Column::WasmBytes)
+        .into_tuple::<Vec<u8>>()
+        .one(tinycloud.connection())
+        .await
+        .map_err(read_failed)?
+        .ok_or((Status::NotFound, "Compute artifact not found"))?;
+    if wasm_bytes.len() > MAX_REPLICATED_BLOB_BYTES {
+        return Err(too_large);
+    }
+    Ok((ContentType::Binary, wasm_bytes))
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PeerCursorStatus {
@@ -358,6 +413,7 @@ pub fn routes() -> Vec<Route> {
         get_space_head,
         get_space_log,
         get_space_blob,
+        get_space_compute_artifact,
         admin_replication_status,
         admin_replication_sync,
     ]

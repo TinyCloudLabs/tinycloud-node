@@ -11,13 +11,18 @@ use tinycloud_core::hlc::{now_ms, HlcStamp, MAX_FUTURE_DRIFT_MS};
 use tinycloud_core::host_log::{
     blake3_bytes, hash_from_blake3_digest, prune_host_log, sign_peer_pull_ucan,
     upsert_peer_cursor_at, verify_log_chain, verify_restarted_log, ApplyOutcome, AuthLogPayload,
-    HostHead, HostLogEntry, HostLogVerifyError, KvReceiptPayload, ReplicatedKvEntry,
-    ReplicatedKvOp, HOST_LOG_KIND_AUTH, HOST_LOG_KIND_HOLD, HOST_LOG_KIND_RECEIPT,
+    ComputeBindingLogPayload, HostHead, HostLogEntry, HostLogVerifyError, KvReceiptPayload,
+    ReplicatedKvEntry, ReplicatedKvOp, HOST_LOG_KIND_AUTH, HOST_LOG_KIND_COMPUTE,
+    HOST_LOG_KIND_HOLD, HOST_LOG_KIND_RECEIPT,
 };
-use tinycloud_core::models::{peer_cursor, peer_pending_auth, space as space_model};
+use tinycloud_core::models::{
+    compute_artifact, delegation as delegation_model, peer_cursor, peer_pending_auth,
+    space as space_model,
+};
 use tinycloud_core::registry_admission::RegistryAdmission;
 use tinycloud_core::sea_orm::{
     sea_query::OnConflict, ActiveValue, ColumnTrait, EntityTrait, QueryFilter, QueryOrder,
+    QuerySelect,
 };
 use tinycloud_core::space_purge_fence::{FenceError, SpaceOperation};
 use tinycloud_core::types::Metadata;
@@ -25,6 +30,9 @@ use tinycloud_core::ReplicatedAuthDisposition;
 use tokio::sync::Mutex;
 
 use crate::config::ReplicationConfig;
+use crate::routes::compute::{
+    check_replicated_binding, store_replicated_binding, ReplicatedBindingOutcome,
+};
 use crate::{BlockStage, TinyCloud};
 
 /// Largest blob a peer serves or pulls through replication.
@@ -767,6 +775,43 @@ impl Replicator {
                             }
                         }
                     }
+                    HOST_LOG_KIND_COMPUTE => {
+                        match self
+                            .apply_compute_entry(space, entry, peer_did, peer_url)
+                            .await
+                        {
+                            Ok(ComputeEntryOutcome::DeferredClockAhead) => {
+                                tracing::info!(
+                                    peer_did,
+                                    host_seq = entry.host_seq,
+                                    entry_stamp_ms = entry.stamp.l,
+                                    max_future_drift_ms = MAX_FUTURE_DRIFT_MS,
+                                    "peer log entry is stamped ahead of this node's clock; \
+                                     replication from this peer waits until the clock catches up"
+                                );
+                                total_deferred += 1;
+                                stop = true;
+                                break;
+                            }
+                            Ok(outcome) => {
+                                advance_to = entry.host_seq;
+                                advance_hash = Some(entry.entry_hash);
+                                advance_stamp = Some(stamp_key(&entry.stamp));
+                                if outcome == ComputeEntryOutcome::Applied {
+                                    total_applied += 1;
+                                } else {
+                                    total_skipped += 1;
+                                }
+                            }
+                            Err(err) => {
+                                failure = Some(err.context(format!(
+                                    "failed applying peer log entry {}",
+                                    entry.host_seq
+                                )));
+                                break;
+                            }
+                        }
+                    }
                     other => {
                         failure = Some(anyhow::anyhow!(
                             "unknown host log entry kind {other} at {}",
@@ -1397,6 +1442,207 @@ impl Replicator {
         }
         Ok(bytes)
     }
+}
+
+/// What applying a peer's `compute` entry did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ComputeEntryOutcome {
+    /// The binding is stored, or this host already holds it or a later
+    /// version.
+    Applied,
+    /// The entry can never apply here; it is logged and passed over.
+    Skipped,
+    /// The entry is stamped further ahead of this node's clock than
+    /// `MAX_FUTURE_DRIFT_MS`; the cursor stops before it.
+    DeferredClockAhead,
+}
+
+impl Replicator {
+    /// Store the compute binding a peer's `compute` entry names, with its
+    /// root and, when this host has none, its artifact. An entry that can
+    /// never apply here is skipped; a download or storage failure, or a root
+    /// whose parents have not arrived, is an error, and the page is pulled
+    /// again on a later pass.
+    async fn apply_compute_entry(
+        &self,
+        space: &SpaceId,
+        entry: &HostLogEntry,
+        peer_did: &str,
+        peer_url: &str,
+    ) -> Result<ComputeEntryOutcome> {
+        let tinycloud = &self.inner.tinycloud;
+        let now = now_ms();
+        if entry.stamp.l > now.saturating_add(MAX_FUTURE_DRIFT_MS) {
+            return Ok(ComputeEntryOutcome::DeferredClockAhead);
+        }
+        let Ok(payload) = serde_json::from_str::<ComputeBindingLogPayload>(&entry.payload_json)
+        else {
+            skip_compute_entry(peer_did, entry.host_seq, "invalid compute payload");
+            return Ok(ComputeEntryOutcome::Skipped);
+        };
+        let binding = match check_replicated_binding(tinycloud, space, peer_did, &payload).await? {
+            Ok(binding) => binding,
+            Err(reason) => {
+                skip_compute_entry(peer_did, entry.host_seq, &reason);
+                return Ok(ComputeEntryOutcome::Skipped);
+            }
+        };
+
+        let present =
+            compute_artifact::Entity::find_by_id((space.to_string(), payload.function_cid.clone()))
+                .select_only()
+                .column(compute_artifact::Column::SpaceId)
+                .into_tuple::<String>()
+                .one(tinycloud.connection())
+                .await?
+                .is_some();
+        let wasm_bytes = if present {
+            None
+        } else {
+            match self
+                .fetch_compute_artifact(
+                    space,
+                    peer_did,
+                    peer_url,
+                    &binding.function_cid,
+                    payload.artifact_size_bytes,
+                )
+                .await?
+            {
+                Some(bytes) => Some(bytes),
+                None => {
+                    skip_compute_entry(peer_did, entry.host_seq, "artifact unavailable from peer");
+                    return Ok(ComputeEntryOutcome::Skipped);
+                }
+            }
+        };
+
+        // The root's own `auth` entry usually stored it already; a root that
+        // was stored on the peer before replication was on arrives here. A
+        // root this host refuses leaves the binding unstored.
+        let root_hash = binding.root.content_hash();
+        if delegation_model::Entity::find_by_id(root_hash)
+            .one(tinycloud.connection())
+            .await?
+            .is_none()
+        {
+            let raw = payload.binding_root.as_bytes();
+            if let Err(err) = tinycloud.apply_replicated_delegation(raw).await {
+                match err.replicated_auth_disposition() {
+                    ReplicatedAuthDisposition::Unavailable => {
+                        bail!("failed storing replicated binding root: {err}");
+                    }
+                    ReplicatedAuthDisposition::Retry => {
+                        bail!("replicated binding root waits for its parents: {err}");
+                    }
+                    ReplicatedAuthDisposition::Skip => {
+                        skip_compute_entry(
+                            peer_did,
+                            entry.host_seq,
+                            "binding root is refused on this host",
+                        );
+                        return Ok(ComputeEntryOutcome::Skipped);
+                    }
+                }
+            }
+        }
+
+        let _operation = self.admit_space(space).await?;
+        let outcome = store_replicated_binding(
+            tinycloud,
+            space,
+            &payload,
+            &binding,
+            entry.stamp,
+            wasm_bytes,
+        )
+        .await?;
+        // Within the drift bound, checked above: a later write here orders
+        // after this one.
+        let _ = tinycloud.hlc().merge(now, entry.stamp.l, entry.stamp.c);
+        match outcome {
+            ReplicatedBindingOutcome::Applied | ReplicatedBindingOutcome::Kept => {
+                Ok(ComputeEntryOutcome::Applied)
+            }
+            ReplicatedBindingOutcome::RootConflict => {
+                skip_compute_entry(
+                    peer_did,
+                    entry.host_seq,
+                    "binding root is stored here for another binding",
+                );
+                Ok(ComputeEntryOutcome::Skipped)
+            }
+        }
+    }
+
+    /// Download the WebAssembly artifact `function_cid` of `space` from the
+    /// peer and check it against its CID. `None` when the peer has no such
+    /// artifact or it is larger than this node pulls.
+    async fn fetch_compute_artifact(
+        &self,
+        space: &SpaceId,
+        peer_did: &str,
+        peer_url: &str,
+        function_cid: &tinycloud_compute::FunctionCid,
+        expected_size: i64,
+    ) -> Result<Option<Vec<u8>>> {
+        let Some(limit) = usize::try_from(expected_size)
+            .ok()
+            .filter(|size| *size <= MAX_REPLICATED_BLOB_BYTES)
+        else {
+            return Ok(None);
+        };
+        let token = sign_peer_pull_ucan(self.inner.tinycloud.host_signer(), peer_did, space, 60)
+            .map_err(|e| anyhow::anyhow!(e))?;
+        let url = format!("{peer_url}/replication/spaces/{space}/compute/artifacts/{function_cid}");
+        let request = self.inner.client.get(&url).bearer_auth(&token).send();
+        let resp = tokio::time::timeout(BLOB_IDLE_TIMEOUT, request)
+            .await
+            .map_err(|_| anyhow::anyhow!("GET {url} timed out waiting for a response"))?
+            .with_context(|| format!("GET {url} failed"))?;
+        if resp.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        if !resp.status().is_success() {
+            bail!("peer compute artifact HTTP {}", resp.status());
+        }
+        if resp.content_length().is_some_and(|len| len != limit as u64) {
+            bail!("replicated compute artifact size mismatch for {function_cid}");
+        }
+        let mut resp = resp;
+        let mut bytes = Vec::new();
+        loop {
+            let chunk = tokio::time::timeout(BLOB_IDLE_TIMEOUT, resp.chunk())
+                .await
+                .map_err(|_| {
+                    anyhow::anyhow!(
+                        "replicated compute artifact download stalled for {function_cid}"
+                    )
+                })?
+                .context("failed streaming replicated compute artifact")?;
+            let Some(chunk) = chunk else {
+                break;
+            };
+            if bytes.len().saturating_add(chunk.len()) > limit {
+                bail!("replicated compute artifact size mismatch for {function_cid}");
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        if bytes.len() != limit || !function_cid.matches(&bytes) {
+            bail!("replicated compute artifact does not match {function_cid}");
+        }
+        Ok(Some(bytes))
+    }
+}
+
+/// Log a `compute` entry that can never apply here; the cursor moves past it.
+fn skip_compute_entry(peer_did: &str, host_seq: i64, reason: &str) {
+    tracing::info!(
+        peer_did,
+        host_seq,
+        reason,
+        "skipping replicated compute binding"
+    );
 }
 
 /// The signed bytes an `auth` entry names, checked against the content hash
