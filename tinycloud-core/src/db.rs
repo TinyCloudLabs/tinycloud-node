@@ -30,7 +30,10 @@ pub use retention_archive::{
     RetentionArchiveError, VerifiedObject, DEFAULT_MAX_PART_ROWS,
     DEFAULT_MAX_PART_UNCOMPRESSED_BYTES,
 };
-pub use retention_prune::{prune_expired_delegations, prune_expired_read_invocations};
+pub use retention_prune::{
+    prune_expired_delegations, prune_expired_read_invocations, prune_expired_read_invocations_with,
+    ReadInvocationPruneScope,
+};
 #[cfg(test)]
 #[path = "db/session_retire_tests.rs"]
 mod session_retire_tests;

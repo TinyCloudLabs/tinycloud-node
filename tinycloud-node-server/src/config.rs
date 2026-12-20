@@ -1654,6 +1654,10 @@ pub struct RetentionConfig {
     /// `prune_invocation_parent_edges` is `true` (default `10`).
     #[serde(default = "default_retention_max_batches_per_sweep")]
     pub max_batches_per_sweep: u32,
+    /// Delete unreferenced read invocations older than this many days. With
+    /// `read_audit_archive.archive_legacy_invocations` on, only invocations
+    /// the archiver has already archived are deleted; the others stay until a
+    /// later sweep archives them.
     #[serde(default)]
     pub read_audit_days: Option<u32>,
     #[serde(default)]
@@ -1763,12 +1767,6 @@ impl RetentionConfig {
         if cfg.archive_legacy_invocations && !cfg.enabled {
             return Err(
                 "retention.read_audit_archive.archive_legacy_invocations requires retention.read_audit_archive.enabled = true"
-                    .into(),
-            );
-        }
-        if cfg.archive_legacy_invocations && self.read_audit_days.is_some() {
-            return Err(
-                "retention.read_audit_archive.archive_legacy_invocations cannot be combined with retention.read_audit_days"
                     .into(),
             );
         }

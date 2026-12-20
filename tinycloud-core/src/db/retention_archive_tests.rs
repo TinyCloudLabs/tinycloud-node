@@ -13,8 +13,8 @@ use crate::encryption::{ColumnEncryption, RowBinding};
 use crate::events::{Invocation, SerializedEvent};
 use crate::models::{
     actor, current_kv, delegation, epoch, invocation, invocation_replay, kv_delete, kv_write,
-    read_audit_archive_manifest, read_audit_event, space, space_purge_job,
-    space_purge_shared_residue,
+    read_audit_archive_manifest, read_audit_archived_invocation, read_audit_event, space,
+    space_purge_job, space_purge_shared_residue,
 };
 use crate::read_audit::ReadAuditPipeline;
 use crate::read_audit_partition::{
@@ -1273,6 +1273,326 @@ async fn legacy_invocation_archive_and_prune_preserves_referenced_rows_and_repla
         crate::test_support::PostgresTestSchema::new("legacy_invocation_archive_pg").await
     {
         assert_legacy_invocation_archive_and_prune(&pg.conn).await;
+    }
+}
+
+async fn archived_markers<C: ConnectionTrait>(conn: &C) -> HashMap<Hash, Option<String>> {
+    read_audit_archived_invocation::Entity::find()
+        .all(conn)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|row| (row.invocation_id, row.archive_id))
+        .collect()
+}
+
+async fn invocation_exists<C: ConnectionTrait>(conn: &C, id: Hash) -> bool {
+    invocation::Entity::find_by_id(id)
+        .one(conn)
+        .await
+        .unwrap()
+        .is_some()
+}
+
+async fn insert_archived_marker<C: ConnectionTrait>(
+    conn: &C,
+    id: Hash,
+    issued_at: OffsetDateTime,
+    archive_id: Option<&str>,
+) {
+    read_audit_archived_invocation::ActiveModel {
+        invocation_id: Set(id),
+        issued_at: Set(issued_at),
+        archive_id: Set(archive_id.map(str::to_owned)),
+        recorded_at: Set(OffsetDateTime::now_utc()),
+    }
+    .insert(conn)
+    .await
+    .unwrap();
+}
+
+/// `retention.read_audit_days` together with legacy archiving: the archiver
+/// (without `drop_after_verify`) lists what it archived, does not archive a
+/// listed row again, and the archived-only prune deletes exactly the expired,
+/// unreferenced, listed rows whose manifest is verified.
+async fn assert_archived_only_read_invocation_prune<C: ConnectionTrait + TransactionTrait>(
+    conn: &C,
+) {
+    let now = OffsetDateTime::now_utc();
+    // retention_days (archive) 50 > read_audit_days (prune) 40.
+    let archive_cutoff = now - Duration::days(50);
+    let prune_cutoff = now - Duration::days(40);
+
+    let (_, invoker, _) = key(0x61);
+    let space_str = format!(
+        "tinycloud:{}:archived-only",
+        invoker.strip_prefix("did:").unwrap()
+    );
+    let space_id: SpaceId = space_str.parse().unwrap();
+    let res = format!("{space_str}/kv");
+    insert_actor(conn, &invoker).await;
+    space::ActiveModel {
+        id: Set(SpaceIdWrap(space_id.clone())),
+    }
+    .insert(conn)
+    .await
+    .unwrap();
+
+    // Past both cutoffs: archived by the first sweep, then pruned.
+    let d60 = now - Duration::days(60);
+    let archived = insert_legacy_invocation(conn, b"ao-archived", &invoker, d60, &res).await;
+    // Past the prune cutoff only: never archived here, so never pruned.
+    let d45 = now - Duration::days(45);
+    let unarchived = insert_legacy_invocation(conn, b"ao-unarchived", &invoker, d45, &res).await;
+    // Recent.
+    let recent =
+        insert_legacy_invocation(conn, b"ao-recent", &invoker, now - Duration::days(5), &res).await;
+    // Old but referenced by a write: excluded from the archive and the prune.
+    let ep_id = crate::hash::hash(b"ao-epoch");
+    epoch::ActiveModel {
+        id: Set(ep_id),
+        space: Set(SpaceIdWrap(space_id.clone())),
+        seq: Set(1),
+    }
+    .insert(conn)
+    .await
+    .unwrap();
+    let written = insert_legacy_invocation(conn, b"ao-written", &invoker, d60, &res).await;
+    event_order::ActiveModel {
+        epoch: Set(ep_id),
+        seq: Set(1),
+        epoch_seq: Set(1),
+        event: Set(written),
+        space: Set(SpaceIdWrap(space_id.clone())),
+    }
+    .insert(conn)
+    .await
+    .unwrap();
+    kv_write::ActiveModel {
+        space: Set(SpaceIdWrap(space_id.clone())),
+        key: Set(Path::try_from("ao-k".to_string()).unwrap()),
+        invocation: Set(written),
+        seq: Set(1),
+        epoch: Set(ep_id),
+        epoch_seq: Set(1),
+        value: Set(crate::hash::hash(b"val")),
+        generation: Set(0),
+        metadata: Set(Metadata(BTreeMap::new())),
+        size: Set(Some(3)),
+        stamp_l: Set(None),
+        stamp_c: Set(None),
+        stamp_h: Set(None),
+        origin_host: Set(None),
+    }
+    .insert(conn)
+    .await
+    .unwrap();
+    // Listed with no archive id (a purged space, nothing to archive): pruned.
+    let purged = insert_legacy_invocation(conn, b"ao-purged", &invoker, d60, &res).await;
+    insert_archived_marker(conn, purged, d60, None).await;
+    // Listed under a manifest that does not exist: kept.
+    let unverified = insert_legacy_invocation(conn, b"ao-unverified", &invoker, d60, &res).await;
+    insert_archived_marker(conn, unverified, d60, Some("no-such-archive")).await;
+    // Listing of an invocation deleted elsewhere: removed by the prune.
+    let gone = crate::hash::hash(b"ao-gone");
+    insert_archived_marker(conn, gone, d60, Some("no-such-archive")).await;
+
+    // Legacy archiving on but nothing archived yet (e.g. the archive step
+    // failed): nothing unarchived is deleted.
+    assert_eq!(
+        prune_expired_read_invocations_with(
+            conn,
+            prune_cutoff,
+            100,
+            5,
+            ReadInvocationPruneScope::ArchivedOnly
+        )
+        .await
+        .unwrap(),
+        1,
+        "only the purged-space row is deletable before the archiver ran"
+    );
+    assert!(!invocation_exists(conn, purged).await);
+    for kept in [archived, unarchived, recent, written, unverified] {
+        assert!(invocation_exists(conn, kept).await, "{kept:?} must be kept");
+    }
+    assert!(!archived_markers(conn).await.contains_key(&gone));
+
+    let store = MemoryArchiveStore::default();
+    let provider = FixedKeyProvider::new([0x61u8; 32]);
+    let opts = BatchArchiveOptions {
+        older_than: archive_cutoff,
+        prefix: "read-audit/v1/".into(),
+        batch_rows: 100,
+        max_batches_per_sweep: 5,
+        drop_after_verify: false,
+        ..Default::default()
+    };
+    let report = archive_and_prune_legacy_read_invocations(conn, &store, &provider, None, &opts)
+        .await
+        .unwrap();
+    assert_eq!(report.rows_archived, 1);
+    assert_eq!(report.rows_deleted, 0);
+    let markers = archived_markers(conn).await;
+    let archive_id = markers
+        .get(&archived)
+        .cloned()
+        .flatten()
+        .expect("archived row listed under its manifest");
+    assert_eq!(
+        read_audit_archive_manifest::Entity::find_by_id(archive_id)
+            .one(conn)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        "verified"
+    );
+    for not_listed in [unarchived, recent, written] {
+        assert!(!markers.contains_key(&not_listed));
+    }
+
+    // A listed row is not archived again.
+    store.reset_counts();
+    let again = archive_and_prune_legacy_read_invocations(conn, &store, &provider, None, &opts)
+        .await
+        .unwrap();
+    assert_eq!(again.rows_archived, 0);
+    assert_eq!(store.put_calls(), 0);
+
+    let deleted = prune_expired_read_invocations_with(
+        conn,
+        prune_cutoff,
+        100,
+        5,
+        ReadInvocationPruneScope::ArchivedOnly,
+    )
+    .await
+    .unwrap();
+    assert_eq!(deleted, 1);
+    assert!(!invocation_exists(conn, archived).await);
+    assert_eq!(
+        invoked_abilities::Entity::find()
+            .filter(invoked_abilities::Column::Invocation.eq(archived))
+            .count(conn)
+            .await
+            .unwrap(),
+        0
+    );
+    for kept in [unarchived, recent, written, unverified] {
+        assert!(invocation_exists(conn, kept).await, "{kept:?} must be kept");
+    }
+    let markers = archived_markers(conn).await;
+    assert!(!markers.contains_key(&archived));
+    assert!(markers.contains_key(&unverified));
+
+    // Bounded: one-row batches still make progress past kept rows.
+    let late = insert_legacy_invocation(conn, b"ao-late", &invoker, d60, &res).await;
+    insert_archived_marker(conn, late, d60, None).await;
+    assert_eq!(
+        prune_expired_read_invocations_with(
+            conn,
+            prune_cutoff,
+            1,
+            5,
+            ReadInvocationPruneScope::ArchivedOnly
+        )
+        .await
+        .unwrap(),
+        1
+    );
+    assert!(!invocation_exists(conn, late).await);
+
+    // Without legacy archiving the prune deletes every unreferenced expired
+    // row, and the listings of the rows it deletes.
+    assert_eq!(
+        prune_expired_read_invocations(conn, prune_cutoff, 100, 5)
+            .await
+            .unwrap(),
+        2
+    );
+    assert!(!invocation_exists(conn, unarchived).await);
+    assert!(!invocation_exists(conn, unverified).await);
+    assert!(invocation_exists(conn, written).await);
+    assert!(invocation_exists(conn, recent).await);
+    assert!(archived_markers(conn).await.is_empty());
+}
+
+#[tokio::test]
+async fn archived_only_read_invocation_prune_deletes_only_archived_rows_sqlite_and_pg() {
+    let sqlite = fresh_sqlite_db().await;
+    assert_archived_only_read_invocation_prune(&sqlite).await;
+
+    if let Some(pg) =
+        crate::test_support::PostgresTestSchema::new("archived_only_read_invocation_prune_pg").await
+    {
+        assert_archived_only_read_invocation_prune(&pg.conn).await;
+    }
+}
+
+/// With `drop_after_verify` the archiver deletes what it archived and the
+/// listings an earlier non-dropping sweep wrote for those rows.
+async fn assert_verified_drop_removes_archived_listing<C: ConnectionTrait + TransactionTrait>(
+    conn: &C,
+) {
+    let now = OffsetDateTime::now_utc();
+    let (_, invoker, _) = key(0x61);
+    let space_str = format!(
+        "tinycloud:{}:archived-drop",
+        invoker.strip_prefix("did:").unwrap()
+    );
+    let space_id: SpaceId = space_str.parse().unwrap();
+    let res = format!("{space_str}/kv");
+    insert_actor(conn, &invoker).await;
+    space::ActiveModel {
+        id: Set(SpaceIdWrap(space_id)),
+    }
+    .insert(conn)
+    .await
+    .unwrap();
+    let old =
+        insert_legacy_invocation(conn, b"drop-old", &invoker, now - Duration::days(45), &res).await;
+
+    let store = MemoryArchiveStore::default();
+    let provider = FixedKeyProvider::new([0x61u8; 32]);
+    let mut opts = BatchArchiveOptions {
+        older_than: now - Duration::days(30),
+        prefix: "read-audit/v1/".into(),
+        batch_rows: 100,
+        max_batches_per_sweep: 5,
+        drop_after_verify: false,
+        ..Default::default()
+    };
+    archive_and_prune_legacy_read_invocations(conn, &store, &provider, None, &opts)
+        .await
+        .unwrap();
+    assert!(archived_markers(conn).await.contains_key(&old));
+
+    opts.drop_after_verify = true;
+    let report = archive_and_prune_legacy_read_invocations(conn, &store, &provider, None, &opts)
+        .await
+        .unwrap();
+    assert_eq!(report.rows_deleted, 1);
+    assert!(!invocation_exists(conn, old).await);
+    assert!(archived_markers(conn).await.is_empty());
+    assert_eq!(
+        archive_manifest_status_counts(conn)
+            .await
+            .unwrap()
+            .get("dropped"),
+        Some(&1)
+    );
+}
+
+#[tokio::test]
+async fn verified_drop_removes_archived_listing_sqlite_and_pg() {
+    let sqlite = fresh_sqlite_db().await;
+    assert_verified_drop_removes_archived_listing(&sqlite).await;
+
+    if let Some(pg) =
+        crate::test_support::PostgresTestSchema::new("verified_drop_archived_listing_pg").await
+    {
+        assert_verified_drop_removes_archived_listing(&pg.conn).await;
     }
 }
 

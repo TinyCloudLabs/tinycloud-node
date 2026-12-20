@@ -3610,12 +3610,15 @@ fn report_storage_headroom(stores: &[(&'static str, PathBuf)]) {
 /// KV tickets older than the configured windows, and optionally unreferenced
 /// legacy read-invocation `parent_delegation` edges, in bounded batches. Errors
 /// are logged (not fatal) — this is a periodic background maintenance pass.
+/// `read_invocation_scope` limits the `read_audit_days` prune: with legacy
+/// read-audit archiving on it deletes only already-archived invocations.
 /// True when every prune succeeded.
 async fn run_retention_sweep<
     C: tinycloud_core::sea_orm::ConnectionTrait + tinycloud_core::sea_orm::TransactionTrait,
 >(
     conn: &C,
     retention: &config::RetentionConfig,
+    read_invocation_scope: tinycloud_core::db::ReadInvocationPruneScope,
 ) -> bool {
     use time::format_description::well_known::Rfc3339;
 
@@ -3718,11 +3721,12 @@ async fn run_retention_sweep<
 
     if let Some(days) = retention.read_audit_days {
         let older_than = now - time::Duration::days(days as i64);
-        match tinycloud_core::db::prune_expired_read_invocations(
+        match tinycloud_core::db::prune_expired_read_invocations_with(
             conn,
             older_than,
             retention.batch_rows,
             retention.max_batches_per_sweep,
+            read_invocation_scope,
         )
         .await
         {
@@ -3986,7 +3990,16 @@ async fn run_retention_sweep_with_archive<
         }
     }
 
-    if !run_retention_sweep(conn, retention).await {
+    // Runs after the archive steps above, so rows they archived in this sweep
+    // are already listed. With legacy archiving on, the `read_audit_days`
+    // prune deletes only archived invocations, also when the archive step
+    // above failed or could not run (unarchived rows wait for a later sweep).
+    let read_invocation_scope = if cfg.archive_legacy_invocations {
+        tinycloud_core::db::ReadInvocationPruneScope::ArchivedOnly
+    } else {
+        tinycloud_core::db::ReadInvocationPruneScope::Unreferenced
+    };
+    if !run_retention_sweep(conn, retention, read_invocation_scope).await {
         succeeded = false;
     }
 
@@ -5476,7 +5489,14 @@ mod retention_sweep_parent_edge_tests {
             max_batches_per_sweep: 2,
             ..Default::default()
         };
-        assert!(run_retention_sweep(&conn, &cfg).await);
+        assert!(
+            run_retention_sweep(
+                &conn,
+                &cfg,
+                tinycloud_core::db::ReadInvocationPruneScope::Unreferenced
+            )
+            .await
+        );
         assert!(invocation::Entity::find_by_id(inv_id)
             .one(&conn)
             .await
@@ -5490,7 +5510,14 @@ mod retention_sweep_parent_edge_tests {
 
         cfg.read_audit_days = Some(30);
         cfg.delegation_expired_days = Some(30);
-        assert!(run_retention_sweep(&conn, &cfg).await);
+        assert!(
+            run_retention_sweep(
+                &conn,
+                &cfg,
+                tinycloud_core::db::ReadInvocationPruneScope::Unreferenced
+            )
+            .await
+        );
         assert!(invocation::Entity::find_by_id(inv_id)
             .one(&conn)
             .await
@@ -5561,7 +5588,14 @@ mod retention_sweep_parent_edge_tests {
             max_batches_per_sweep: 1,
             ..Default::default()
         };
-        assert!(run_retention_sweep(&conn, &cfg).await);
+        assert!(
+            run_retention_sweep(
+                &conn,
+                &cfg,
+                tinycloud_core::db::ReadInvocationPruneScope::Unreferenced
+            )
+            .await
+        );
         assert_eq!(
             parent_delegations::Entity::find()
                 .count(&conn)
@@ -5572,7 +5606,14 @@ mod retention_sweep_parent_edge_tests {
         );
 
         cfg.prune_invocation_parent_edges = true;
-        assert!(run_retention_sweep(&conn, &cfg).await);
+        assert!(
+            run_retention_sweep(
+                &conn,
+                &cfg,
+                tinycloud_core::db::ReadInvocationPruneScope::Unreferenced
+            )
+            .await
+        );
         assert_eq!(
             parent_delegations::Entity::find()
                 .count(&conn)
@@ -5582,7 +5623,14 @@ mod retention_sweep_parent_edge_tests {
             "1 batch of 2 prunes 2 of 3 invocation edges"
         );
 
-        assert!(run_retention_sweep(&conn, &cfg).await);
+        assert!(
+            run_retention_sweep(
+                &conn,
+                &cfg,
+                tinycloud_core::db::ReadInvocationPruneScope::Unreferenced
+            )
+            .await
+        );
         assert_eq!(
             parent_delegations::Entity::find()
                 .count(&conn)
@@ -5592,6 +5640,9 @@ mod retention_sweep_parent_edge_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod retention_read_audit_days_tests;
 
 #[cfg(test)]
 mod retention_archive_sweep_tests {
@@ -5687,16 +5738,17 @@ mod retention_archive_sweep_tests {
             .validate_read_audit_archive(&data)
             .is_err());
 
-        // Contradiction guard: archive_legacy_invocations cannot combine with unarchived read_audit_days.
-        let mut conflict = config::RetentionConfig {
+        // archive_legacy_invocations combines with read_audit_days: the prune
+        // then deletes only archived rows (retention_read_audit_days_tests).
+        let mut combined = config::RetentionConfig {
             read_audit_days: Some(30),
             ..Default::default()
         };
-        conflict.read_audit_archive.enabled = true;
-        conflict.read_audit_archive.retention_days = Some(30);
-        conflict.read_audit_archive.archive_legacy_invocations = true;
-        conflict.read_audit_archive.store = Some(valid_store.clone());
-        assert!(conflict.validate_read_audit_archive(&data).is_err());
+        combined.read_audit_archive.enabled = true;
+        combined.read_audit_archive.retention_days = Some(30);
+        combined.read_audit_archive.archive_legacy_invocations = true;
+        combined.read_audit_archive.store = Some(valid_store.clone());
+        assert!(combined.validate_read_audit_archive(&data).is_ok());
 
         // Invalid prefix / lookahead / max_partitions.
         let mut bad_prefix = config::RetentionConfig::default();
