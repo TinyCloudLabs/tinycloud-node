@@ -1644,6 +1644,15 @@ impl FencedWrite {
             Self::Transaction(transaction) => transaction.commit().await,
         }
     }
+
+    /// Ends the transaction now. Dropping it only queues the rollback, so
+    /// its row locks would outlive the write that failed.
+    async fn rollback(self) -> Result<(), DbErr> {
+        match self {
+            Self::Pool(_) => Ok(()),
+            Self::Transaction(transaction) => transaction.rollback().await,
+        }
+    }
 }
 
 #[async_trait]

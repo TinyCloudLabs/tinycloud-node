@@ -14,6 +14,10 @@ pub const CHUNK_BYTES: usize = 1024 * 1024;
 pub const CHUNK_UPLOAD_CONCURRENCY: usize = 4;
 const CHUNK_LEASE_REFRESH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
 const CONFIGURE_LOCK_TIMEOUT_RETRIES: usize = 5;
+/// Lock waits a failed upload's cleanup retries, sleeping 25 ms doubling to
+/// 800 ms between them (about 7 s in all).
+const UPLOAD_CLEANUP_LOCK_RETRIES: u32 = 12;
+const UPLOAD_CLEANUP_RETRY_BASE: std::time::Duration = std::time::Duration::from_millis(25);
 
 fn is_lock_timeout_db_err(error: &sea_orm::DbErr) -> bool {
     let message = error.to_string();
@@ -1114,151 +1118,164 @@ FROM ready ON CONFLICT DO NOTHING"#
             size as i64
         };
         let scope = self.marked_write_scope(space).await?;
-        // A WAL's manifest records the encoding of the checkpoint part it
-        // applies to. A re-seal can swap that part for its sealed copy at the
-        // same revision while this upload runs; the publish then retries with
-        // the copy's encoding.
-        let mut attempts = 0;
-        let tag = loop {
-            let checkpoint_part = if kind == ArtifactPart::Wal {
-                let previous = current.as_ref().unwrap();
-                let Some(row) = scope
-                    .query_one(statement(
-                        "SELECT d.checkpoint_part_id,p.encoding,d.manifest IS NULL AS untagged FROM database_artifact d JOIN artifact_part p ON (p.service,p.space,p.name,p.part_id)=(d.service,d.space,d.name,d.checkpoint_part_id) WHERE d.service=$1 AND d.space=$2 AND d.name=$3 AND d.revision=$4 AND d.checkpoint_content_hash=$5",
-                        vec![
-                            service.into(),
-                            space.into(),
-                            name.into(),
-                            previous.revision.into(),
-                            checkpoint_hash.clone().into(),
-                        ],
-                    ))
-                    .await?
-                else {
-                    if Self::is_artifact_frozen_on(&scope, service, space, name).await? {
-                        return Err(DatabaseArtifactError::Frozen);
+        // The account and part locks this takes are released before the
+        // upload's cleanup runs, which waits on them only briefly.
+        let published = async {
+            // A WAL's manifest records the encoding of the checkpoint part it
+            // applies to. A re-seal can swap that part for its sealed copy at the
+            // same revision while this upload runs; the publish then retries with
+            // the copy's encoding.
+            let mut attempts = 0;
+            let tag = loop {
+                let checkpoint_part = if kind == ArtifactPart::Wal {
+                    let previous = current.as_ref().unwrap();
+                    let Some(row) = scope
+                        .query_one(statement(
+                            "SELECT d.checkpoint_part_id,p.encoding,d.manifest IS NULL AS untagged FROM database_artifact d JOIN artifact_part p ON (p.service,p.space,p.name,p.part_id)=(d.service,d.space,d.name,d.checkpoint_part_id) WHERE d.service=$1 AND d.space=$2 AND d.name=$3 AND d.revision=$4 AND d.checkpoint_content_hash=$5",
+                            vec![
+                                service.into(),
+                                space.into(),
+                                name.into(),
+                                previous.revision.into(),
+                                checkpoint_hash.clone().into(),
+                            ],
+                        ))
+                        .await?
+                    else {
+                        if Self::is_artifact_frozen_on(&scope, service, space, name).await? {
+                            return Err(DatabaseArtifactError::Frozen);
+                        }
+                        return Err(DatabaseArtifactError::StaleLineage);
+                    };
+                    // `strict` tags a WAL only over a checkpoint it would read:
+                    // sealed, or plaintext on a tagged row before conversion is
+                    // recorded.
+                    let view = self.at_rest_view();
+                    if !view.legacy_readable()
+                        && row.try_get::<Option<i16>>("", "encoding")?.is_none()
+                        && (row.try_get::<bool>("", "untagged")?
+                            || self.strict_reseal_recorded(&view).await?)
+                    {
+                        return Err(DatabaseArtifactError::LegacyPlaintextRefused {
+                            part: "checkpoint",
+                        });
                     }
-                    return Err(DatabaseArtifactError::StaleLineage);
+                    Some((
+                        row.try_get::<String>("", "checkpoint_part_id")?,
+                        row.try_get::<Option<i16>>("", "encoding")?,
+                    ))
+                } else {
+                    None
                 };
-                // `strict` tags a WAL only over a checkpoint it would read:
-                // sealed, or plaintext on a tagged row before conversion is
-                // recorded.
-                let view = self.at_rest_view();
-                if !view.legacy_readable()
-                    && row.try_get::<Option<i16>>("", "encoding")?.is_none()
-                    && (row.try_get::<bool>("", "untagged")?
-                        || self.strict_reseal_recorded(&view).await?)
-                {
-                    return Err(DatabaseArtifactError::LegacyPlaintextRefused {
-                        part: "checkpoint",
-                    });
+                let tag = parts_row_tag(
+                    data_key.as_ref(),
+                    &RowManifest {
+                        key: ArtifactKey {
+                            service,
+                            space,
+                            name,
+                        },
+                        revision,
+                        content_hash: &content_hash,
+                        size_bytes: logical_size as i64,
+                        checkpoint: SqlManifestPart {
+                            content_hash: &checkpoint_hash,
+                            size_bytes: checkpoint_size,
+                            encoding: checkpoint_part.as_ref().map_or(encoding, |(_, e)| *e),
+                        },
+                        delta: (kind == ArtifactPart::Wal).then_some(SqlManifestPart {
+                            content_hash: &cid,
+                            size_bytes: size as i64,
+                            encoding,
+                        }),
+                    },
+                )?;
+                let mut values: Vec<Value> = vec![
+                    service.into(),
+                    space.into(),
+                    name.into(),
+                    part_id.clone().into(),
+                    revision.into(),
+                    cid.clone().into(),
+                    (size as i64).into(),
+                    now.clone().into(),
+                    tag.clone().into(),
+                ];
+                let sql = if let Some((checkpoint_part_id, _)) = checkpoint_part {
+                    let previous = current.as_ref().unwrap();
+                    values.extend([
+                        previous.revision.into(),
+                        checkpoint_hash.clone().into(),
+                        content_hash.clone().into(),
+                        (logical_size as i64).into(),
+                        checkpoint_part_id.into(),
+                    ]);
+                    r#"WITH owner_lock AS MATERIALIZED (SELECT owner FROM artifact_account
+     WHERE owner=(SELECT owner FROM artifact_part WHERE service=$1 AND space=$2 AND name=$3 AND part_id=$4) FOR UPDATE),
+     ready AS (SELECT p.part_id FROM artifact_part p CROSS JOIN owner_lock
+     WHERE service=$1 AND space=$2 AND name=$3 AND part_id=$4 AND state='sealed' FOR UPDATE OF p)
+    UPDATE database_artifact SET delta_part_id=$4,revision=$5,delta_content_hash=$6,
+     delta_size_bytes=$7,updated_at=$8,content_hash=$12,size_bytes=$13,
+     delta_payload=NULL,manifest=$9,layout_generation=layout_generation+1
+    WHERE service=$1 AND space=$2 AND name=$3 AND revision=$10 AND checkpoint_content_hash=$11
+     AND checkpoint_part_id=$14 AND storage_mode='checkpoint-parts-v1'
+     AND NOT frozen
+     AND EXISTS(SELECT 1 FROM ready)"#
+                } else if let Some(previous) = &current {
+                    values.extend([
+                        previous.revision.into(),
+                        previous.checkpoint_content_hash.clone().into(),
+                    ]);
+                    r#"WITH owner_lock AS MATERIALIZED (SELECT owner FROM artifact_account
+     WHERE owner=(SELECT owner FROM artifact_part WHERE service=$1 AND space=$2 AND name=$3 AND part_id=$4) FOR UPDATE),
+     ready AS (SELECT p.part_id FROM artifact_part p CROSS JOIN owner_lock
+     WHERE service=$1 AND space=$2 AND name=$3 AND part_id=$4 AND state='sealed' FOR UPDATE OF p)
+    UPDATE database_artifact SET checkpoint_part_id=$4,delta_part_id=NULL,
+     revision=$5,content_hash=$6,checkpoint_content_hash=$6,size_bytes=$7,
+     checkpoint_size_bytes=$7,payload=''::bytea,delta_payload=NULL,
+     delta_content_hash=NULL,delta_size_bytes=0,storage_mode='checkpoint-parts-v1',
+     payload_encoding=NULL,delta_encoding=NULL,manifest=$9,
+     layout_generation=layout_generation+1,updated_at=$8
+    WHERE service=$1 AND space=$2 AND name=$3 AND revision=$10 AND checkpoint_content_hash=$11
+     AND NOT frozen
+     AND EXISTS(SELECT 1 FROM ready)"#
+                } else {
+                    r#"WITH owner_lock AS MATERIALIZED (SELECT owner FROM artifact_account
+     WHERE owner=(SELECT owner FROM artifact_part WHERE service=$1 AND space=$2 AND name=$3 AND part_id=$4) FOR UPDATE),
+     ready AS (SELECT p.part_id FROM artifact_part p CROSS JOIN owner_lock
+     WHERE service=$1 AND space=$2 AND name=$3 AND part_id=$4 AND state='sealed' FOR UPDATE OF p)
+    INSERT INTO database_artifact(service,space,name,checkpoint_part_id,revision,content_hash,
+     checkpoint_content_hash,size_bytes,checkpoint_size_bytes,payload,backend,storage_mode,
+     created_at,updated_at,delta_size_bytes,layout_generation,manifest)
+    SELECT $1,$2,$3,$4,$5,$6,$6,$7,$7,''::bytea,'storage.database','checkpoint-parts-v1',$8,$8,0,1,$9
+    FROM ready ON CONFLICT DO NOTHING"#
+                };
+                if scope.execute(statement(sql, values)).await?.rows_affected() == 1 {
+                    break tag;
                 }
-                Some((
-                    row.try_get::<String>("", "checkpoint_part_id")?,
-                    row.try_get::<Option<i16>>("", "encoding")?,
-                ))
-            } else {
-                None
+                if Self::is_artifact_frozen_on(&scope, service, space, name).await? {
+                    return Err(DatabaseArtifactError::Frozen);
+                }
+                attempts += 1;
+                if kind != ArtifactPart::Wal || attempts >= 3 {
+                    return Err(DatabaseArtifactError::StaleLineage);
+                }
             };
-            let tag = parts_row_tag(
-                data_key.as_ref(),
-                &RowManifest {
-                    key: ArtifactKey {
-                        service,
-                        space,
-                        name,
-                    },
-                    revision,
-                    content_hash: &content_hash,
-                    size_bytes: logical_size as i64,
-                    checkpoint: SqlManifestPart {
-                        content_hash: &checkpoint_hash,
-                        size_bytes: checkpoint_size,
-                        encoding: checkpoint_part.as_ref().map_or(encoding, |(_, e)| *e),
-                    },
-                    delta: (kind == ArtifactPart::Wal).then_some(SqlManifestPart {
-                        content_hash: &cid,
-                        size_bytes: size as i64,
-                        encoding,
-                    }),
-                },
-            )?;
-            let mut values: Vec<Value> = vec![
-                service.into(),
-                space.into(),
-                name.into(),
-                part_id.clone().into(),
-                revision.into(),
-                cid.clone().into(),
-                (size as i64).into(),
-                now.clone().into(),
-                tag.clone().into(),
-            ];
-            let sql = if let Some((checkpoint_part_id, _)) = checkpoint_part {
-                let previous = current.as_ref().unwrap();
-                values.extend([
-                    previous.revision.into(),
-                    checkpoint_hash.clone().into(),
-                    content_hash.clone().into(),
-                    (logical_size as i64).into(),
-                    checkpoint_part_id.into(),
-                ]);
-                r#"WITH owner_lock AS MATERIALIZED (SELECT owner FROM artifact_account
- WHERE owner=(SELECT owner FROM artifact_part WHERE service=$1 AND space=$2 AND name=$3 AND part_id=$4) FOR UPDATE),
- ready AS (SELECT p.part_id FROM artifact_part p CROSS JOIN owner_lock
- WHERE service=$1 AND space=$2 AND name=$3 AND part_id=$4 AND state='sealed' FOR UPDATE OF p)
-UPDATE database_artifact SET delta_part_id=$4,revision=$5,delta_content_hash=$6,
- delta_size_bytes=$7,updated_at=$8,content_hash=$12,size_bytes=$13,
- delta_payload=NULL,manifest=$9,layout_generation=layout_generation+1
-WHERE service=$1 AND space=$2 AND name=$3 AND revision=$10 AND checkpoint_content_hash=$11
- AND checkpoint_part_id=$14 AND storage_mode='checkpoint-parts-v1'
- AND NOT frozen
- AND EXISTS(SELECT 1 FROM ready)"#
-            } else if let Some(previous) = &current {
-                values.extend([
-                    previous.revision.into(),
-                    previous.checkpoint_content_hash.clone().into(),
-                ]);
-                r#"WITH owner_lock AS MATERIALIZED (SELECT owner FROM artifact_account
- WHERE owner=(SELECT owner FROM artifact_part WHERE service=$1 AND space=$2 AND name=$3 AND part_id=$4) FOR UPDATE),
- ready AS (SELECT p.part_id FROM artifact_part p CROSS JOIN owner_lock
- WHERE service=$1 AND space=$2 AND name=$3 AND part_id=$4 AND state='sealed' FOR UPDATE OF p)
-UPDATE database_artifact SET checkpoint_part_id=$4,delta_part_id=NULL,
- revision=$5,content_hash=$6,checkpoint_content_hash=$6,size_bytes=$7,
- checkpoint_size_bytes=$7,payload=''::bytea,delta_payload=NULL,
- delta_content_hash=NULL,delta_size_bytes=0,storage_mode='checkpoint-parts-v1',
- payload_encoding=NULL,delta_encoding=NULL,manifest=$9,
- layout_generation=layout_generation+1,updated_at=$8
-WHERE service=$1 AND space=$2 AND name=$3 AND revision=$10 AND checkpoint_content_hash=$11
- AND NOT frozen
- AND EXISTS(SELECT 1 FROM ready)"#
-            } else {
-                r#"WITH owner_lock AS MATERIALIZED (SELECT owner FROM artifact_account
- WHERE owner=(SELECT owner FROM artifact_part WHERE service=$1 AND space=$2 AND name=$3 AND part_id=$4) FOR UPDATE),
- ready AS (SELECT p.part_id FROM artifact_part p CROSS JOIN owner_lock
- WHERE service=$1 AND space=$2 AND name=$3 AND part_id=$4 AND state='sealed' FOR UPDATE OF p)
-INSERT INTO database_artifact(service,space,name,checkpoint_part_id,revision,content_hash,
- checkpoint_content_hash,size_bytes,checkpoint_size_bytes,payload,backend,storage_mode,
- created_at,updated_at,delta_size_bytes,layout_generation,manifest)
-SELECT $1,$2,$3,$4,$5,$6,$6,$7,$7,''::bytea,'storage.database','checkpoint-parts-v1',$8,$8,0,1,$9
-FROM ready ON CONFLICT DO NOTHING"#
-            };
-            if scope.execute(statement(sql, values)).await?.rows_affected() == 1 {
-                break tag;
-            }
-            if Self::is_artifact_frozen_on(&scope, service, space, name).await? {
-                return Err(DatabaseArtifactError::Frozen);
-            }
-            attempts += 1;
-            if kind != ArtifactPart::Wal || attempts >= 3 {
-                return Err(DatabaseArtifactError::StaleLineage);
+            // Either publish replaces the stored WAL, so the old WAL's marks go. A checkpoint
+            // truncates the WAL; a chunked WAL part is cumulative and writes no mark of its own,
+            // so shadow reads of a chunked database use the whole-WAL `wal-cum-v1` format
+            // (safe, but uploads the whole WAL each time).
+            drop_wal_marks(&scope, service, space, name).await?;
+            Ok::<_, DatabaseArtifactError>(tag)
+        }
+        .await;
+        let tag = match published {
+            Ok(tag) => tag,
+            Err(error) => {
+                let _ = scope.rollback().await;
+                return Err(error);
             }
         };
-        // Either publish replaces the stored WAL, so the old WAL's marks go. A checkpoint
-        // truncates the WAL; a chunked WAL part is cumulative and writes no mark of its own,
-        // so shadow reads of a chunked database use the whole-WAL `wal-cum-v1` format
-        // (safe, but uploads the whole WAL each time).
-        drop_wal_marks(&scope, service, space, name).await?;
         scope.commit().await?;
         cleanup.armed = false;
         // Reclamation is outside the publish statement. If this pass cannot
@@ -2055,9 +2072,18 @@ WHERE service=$1 AND space=$2 AND name=$3 AND revision=$7 AND layout_generation=
                     generation.into(),
                 ],
             ))
-            .await?
-            .rows_affected();
-        if published != 1 {
+            .await;
+        // As for a write: no lock outlives a swap that did not happen.
+        let published = match published {
+            Ok(result) if result.rows_affected() == 1 => true,
+            Ok(_) => false,
+            Err(error) => {
+                let _ = scope.rollback().await;
+                return Err(error.into());
+            }
+        };
+        if !published {
+            let _ = scope.rollback().await;
             return Ok(None);
         }
         scope.commit().await?;
@@ -2093,20 +2119,38 @@ impl Drop for UploadCleanup {
         runtime.spawn(async move {
             // Publication may have committed despite a lost response: the
             // database checks references before permitting any deletion.
-            for _ in 0..2048 {
-                let Ok(Some(row)) = repo
+            // `artifact_reap_one` waits 50 ms for the owner's account row,
+            // which another write of the same owner can hold. Until it is
+            // freed this part keeps its charge and, for a replacement, blocks
+            // the next one, so a lock wait is retried; the collector takes
+            // the part when its lease ends if the retries run out.
+            let mut lock_waits = 0;
+            let mut steps = 0;
+            while steps < 2048 {
+                let row = match repo
                     .conn
                     .query_one(statement(
                         "SELECT artifact_reap_one($1,$2,$3,$4,true) AS progress",
                         values.clone(),
                     ))
                     .await
-                else {
-                    break;
+                {
+                    Ok(Some(row)) => row,
+                    Err(error)
+                        if is_lock_timeout_db_err(&error)
+                            && lock_waits < UPLOAD_CLEANUP_LOCK_RETRIES =>
+                    {
+                        tokio::time::sleep(UPLOAD_CLEANUP_RETRY_BASE * (1 << lock_waits.min(5)))
+                            .await;
+                        lock_waits += 1;
+                        continue;
+                    }
+                    _ => break,
                 };
                 if row.try_get::<bool>("", "progress").ok() != Some(true) {
                     break;
                 }
+                steps += 1;
             }
         });
     }
@@ -3328,6 +3372,113 @@ mod tests {
         let started = std::time::Instant::now();
         unpaced.take(u64::MAX / 2).await;
         assert!(started.elapsed() < std::time::Duration::from_millis(100));
+    }
+
+    /// A failed upload frees its reservation itself, also while another
+    /// write of the same owner holds the account row for longer than one
+    /// lock wait. Until then its part, a replacement, refuses the next write.
+    #[tokio::test]
+    async fn postgres_failed_upload_cleanup_waits_out_an_account_lock() {
+        use sea_orm::TransactionTrait;
+        let Some(fixture) = crate::test_support::PostgresTestSchema::new(
+            "postgres_failed_upload_cleanup_waits_out_an_account_lock",
+        )
+        .await
+        else {
+            return;
+        };
+        let space = "tinycloud:pkh:eip155:1:0x0000000000000000000000000000000000000001:cleanup";
+        let repo = SeaOrmDatabaseArtifactRepository::new(fixture.conn.clone()).with_chunk_limits(
+            Some(ChunkLimits {
+                artifact_bytes: 1024,
+                account_bytes: 8192,
+            }),
+        );
+        let first = repo
+            .save_snapshot(
+                "sql",
+                space,
+                "main",
+                snapshot(&[1; 128]),
+                ArtifactExpectation::Absent,
+            )
+            .await
+            .unwrap();
+        let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(2));
+        let mut racing = repo.clone();
+        racing.chunk_publish_barrier = Some(barrier.clone());
+        let expected = derived(&first);
+        let upload = tokio::spawn(async move {
+            racing
+                .save_wal_snapshot("sql", space, "main", snapshot(&[2; 64]), expected)
+                .await
+        });
+        let bound = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while stored_bytes(
+            &fixture,
+            "SELECT count(*) FROM artifact_part WHERE state='sealed'",
+        )
+        .await
+            == 0
+        {
+            assert!(
+                tokio::time::Instant::now() < bound,
+                "the WAL part is not sealed"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        // The row moves on under the upload, which then publishes nothing.
+        fixture
+            .conn
+            .execute_unprepared(
+                "ALTER TABLE database_artifact DISABLE TRIGGER artifact_metadata_guard; \
+                 ALTER TABLE database_artifact DISABLE TRIGGER artifact_layout_guard; \
+                 UPDATE database_artifact SET revision=revision+1; \
+                 ALTER TABLE database_artifact ENABLE TRIGGER artifact_layout_guard; \
+                 ALTER TABLE database_artifact ENABLE TRIGGER artifact_metadata_guard;",
+            )
+            .await
+            .unwrap();
+        let holder = fixture.conn.begin().await.unwrap();
+        holder
+            .execute_unprepared("SELECT 1 FROM artifact_account FOR UPDATE")
+            .await
+            .unwrap();
+        barrier.wait().await;
+        let outcome = upload.await.unwrap();
+        assert!(
+            matches!(outcome, Err(DatabaseArtifactError::StaleLineage)),
+            "{outcome:?}"
+        );
+        // Several of the cleanup's 50 ms lock waits pass.
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        holder.commit().await.unwrap();
+        // No collector runs: the cleanup frees the part and its charge.
+        let bound = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let left = stored_bytes(&fixture, "SELECT count(*) FROM artifact_part").await;
+            if left == 1 {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < bound,
+                "{left} parts left; the failed upload still holds its reservation"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert_eq!(
+            stored_bytes(&fixture, "SELECT reserved_bytes FROM artifact_account").await,
+            128
+        );
+        repo.save_snapshot(
+            "sql",
+            space,
+            "main",
+            snapshot(&[3; 128]),
+            ArtifactExpectation::Any,
+        )
+        .await
+        .unwrap();
     }
 
     #[tokio::test]
