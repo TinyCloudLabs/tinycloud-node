@@ -238,6 +238,65 @@ lazy_static! {
         &["engine"]
     )
     .unwrap();
+    /// TC-887: plaintext chunked SQL artifact parts that rows still point
+    /// at, by what the at-rest re-seal job does with them: `tagged` and
+    /// `untagged` (on unfrozen rows with or without a manifest tag; `strict`
+    /// converts only `tagged`), `frozen`, and `failing` (parts whose last
+    /// copy failed, also counted in one of the others).
+    pub static ref SQL_PART_RESEAL_REMAINING: IntGaugeVec = register_int_gauge_vec!(
+        "tinycloud_sql_part_reseal_remaining_parts",
+        "Plaintext chunked SQL artifact parts left for the at-rest re-seal job, by state.",
+        &["state"]
+    )
+    .unwrap();
+    /// TC-887: parts the re-seal job converted, and their plaintext bytes.
+    pub static ref SQL_PART_RESEALED: IntCounterVec = register_int_counter_vec!(
+        "tinycloud_sql_part_resealed_total",
+        "Chunked SQL artifact parts the at-rest re-seal job converted, as parts and plaintext bytes.",
+        &["unit"]
+    )
+    .unwrap();
+    /// TC-887: failed part copies of the re-seal job, by reason class.
+    pub static ref SQL_PART_RESEAL_FAILURES: IntCounterVec = register_int_counter_vec!(
+        "tinycloud_sql_part_reseal_failures_total",
+        "Failed part copies of the at-rest re-seal job, by reason.",
+        &["reason"]
+    )
+    .unwrap();
+}
+
+/// Record one pass of the at-rest re-seal job (TC-887).
+pub fn observe_sql_part_reseal(parts: usize, bytes: u64, failures: &[&'static str]) {
+    if enabled() {
+        SQL_PART_RESEALED
+            .with_label_values(&["parts"])
+            .inc_by(parts as u64);
+        SQL_PART_RESEALED
+            .with_label_values(&["bytes"])
+            .inc_by(bytes);
+        for reason in failures {
+            SQL_PART_RESEAL_FAILURES.with_label_values(&[reason]).inc();
+        }
+    }
+}
+
+/// Set the re-seal job's remaining-part gauges (TC-887).
+pub fn set_sql_part_reseal_remaining(
+    counts: tinycloud_core::database_artifacts::chunks::ResealCounts,
+    failing: usize,
+) {
+    if enabled() {
+        for (state, value) in [
+            ("tagged", counts.tagged),
+            ("untagged", counts.untagged),
+            ("frozen", counts.frozen),
+            ("failing", failing as u64),
+        ] {
+            SQL_PART_RESEAL_REMAINING
+                .with_label_values(&[state])
+                .set(i64::try_from(value).unwrap_or(i64::MAX));
+        }
+    }
 }
 
 pub fn observe_signed_kv_transfer(object_bytes: u64, served_bytes: u64) {

@@ -222,6 +222,19 @@ fn with_identity<T>(i: &serde_json::Value, f: impl FnOnce(&BlobIdentity<'_>) -> 
                 delta: (!i["delta"].is_null()).then(|| part(&i["delta"])),
             }
         }
+        "sql-part-chunk" => BlobIdentity::SqlPartChunk {
+            service: s(i, "service"),
+            space: s(i, "space"),
+            name: s(i, "name"),
+            kind: s(i, "kind"),
+            part_id: s(i, "part_id"),
+            part_size_bytes: i["part_size_bytes"].as_u64().unwrap(),
+            chunk_count: u32::try_from(i["chunk_count"].as_u64().unwrap()).unwrap(),
+            ordinal: u32::try_from(i["ordinal"].as_u64().unwrap()).unwrap(),
+        },
+        "sql-part-reseal" => BlobIdentity::SqlPartReseal {
+            state: s(i, "state"),
+        },
         p => panic!("unknown purpose {p}"),
     };
     f(&id)
@@ -276,7 +289,7 @@ fn s<'a>(v: &'a serde_json::Value, k: &str) -> &'a str {
 #[test]
 fn known_answer_vectors_match_independent_reference() {
     let v = vectors();
-    assert_eq!(v.vectors.len(), 10);
+    assert_eq!(v.vectors.len(), 12);
     for t in &v.vectors {
         let k = DataKey::new(DekId::new(t.dek_id), arr32(&t.dek));
         let pt = vector_plaintext(t);
@@ -748,6 +761,61 @@ fn ciphertext_is_bound_to_its_identity() {
             );
             assert!(is_integrity(stream_open(&k, &b, &ct)));
         }
+    }
+}
+
+/// A part chunk opens only at its own position in its own part: another
+/// ordinal, part, kind, size, chunk count or artifact fails authentication.
+#[test]
+fn a_sql_part_chunk_is_bound_to_its_part_and_position() {
+    let k = key(1, 6);
+    let chunk = |name, kind, part_id, size, count, ordinal| BlobIdentity::SqlPartChunk {
+        service: "sql",
+        space: SPACE,
+        name,
+        kind,
+        part_id,
+        part_size_bytes: size,
+        chunk_count: count,
+        ordinal,
+    };
+    let good = chunk("db", "checkpoint", "p1", 3 << 20, 3, 1);
+    let bad = [
+        chunk("db", "checkpoint", "p1", 3 << 20, 3, 0),
+        chunk("db", "checkpoint", "p1", 3 << 20, 3, 2),
+        chunk("db", "checkpoint", "p2", 3 << 20, 3, 1),
+        chunk("db", "wal", "p1", 3 << 20, 3, 1),
+        chunk("db", "checkpoint", "p1", (3 << 20) - 1, 3, 1),
+        chunk("db", "checkpoint", "p1", 3 << 20, 4, 1),
+        chunk("db2", "checkpoint", "p1", 3 << 20, 3, 1),
+        BlobIdentity::SqlPartChunk {
+            service: "duckdb",
+            space: SPACE,
+            name: "db",
+            kind: "checkpoint",
+            part_id: "p1",
+            part_size_bytes: 3 << 20,
+            chunk_count: 3,
+            ordinal: 1,
+        },
+        BlobIdentity::SqlPartChunk {
+            service: "sql",
+            space: "tinycloud:other:x:default",
+            name: "db",
+            kind: "checkpoint",
+            part_id: "p1",
+            part_size_bytes: 3 << 20,
+            chunk_count: 3,
+            ordinal: 1,
+        },
+    ];
+    let ct = seal(&k, &good, bytes(SEG + 10, 3)).unwrap();
+    assert!(open(&k, &good, ct.clone()).is_ok());
+    for b in bad {
+        assert!(
+            matches!(open(&k, &b, ct.clone()), Err(EnvelopeError::Integrity)),
+            "{good:?} opened as {b:?}"
+        );
     }
 }
 

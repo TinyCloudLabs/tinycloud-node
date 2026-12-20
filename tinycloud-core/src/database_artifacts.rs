@@ -1099,6 +1099,11 @@ pub struct SeaOrmDatabaseArtifactRepository {
     /// The node's at-rest state, read per operation; `None` is mode `off`
     /// with no keys.
     at_rest: Option<Arc<dyn AtRestSource>>,
+    /// Set once the strict-mode re-seal pass finds no plaintext checkpoint
+    /// or WAL part left on any row; `strict` then refuses plaintext parts
+    /// (TC-887).
+    /// Shared by every clone and by repositories given the same flag.
+    parts_resealed: Arc<std::sync::atomic::AtomicBool>,
     /// Test-only rendezvous seam (see [`wait_at_race_barrier`]) that lets two
     /// writers read the same base revision before either commits, so the
     /// full-checkpoint CAS conflict path can be exercised deterministically.
@@ -1124,6 +1129,7 @@ impl SeaOrmDatabaseArtifactRepository {
             chunk_limits: None,
             observed_chunked: Default::default(),
             at_rest: None,
+            parts_resealed: Default::default(),
             #[cfg(test)]
             race_barrier: None,
             #[cfg(test)]
@@ -1492,6 +1498,22 @@ impl SeaOrmDatabaseArtifactRepository {
         self
     }
 
+    /// Share whether `strict`'s re-seal completion record (TC-887) has been
+    /// seen with the node's other repositories, so each refuses plaintext
+    /// parts once one of them has seen or stored it (see
+    /// [`Self::reseal_plaintext_parts`]).
+    pub fn with_parts_resealed(mut self, flag: Arc<std::sync::atomic::AtomicBool>) -> Self {
+        self.parts_resealed = flag;
+        self
+    }
+
+    /// Whether this process has seen or stored `strict`'s re-seal completion
+    /// record (see [`Self::reseal_plaintext_parts`]).
+    pub fn parts_resealed(&self) -> bool {
+        self.parts_resealed
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
     fn at_rest_view(&self) -> AtRestView {
         self.at_rest
             .as_ref()
@@ -1620,6 +1642,15 @@ impl FencedWrite {
         match self {
             Self::Pool(_) => Ok(()),
             Self::Transaction(transaction) => transaction.commit().await,
+        }
+    }
+
+    /// Ends the transaction now. Dropping it only queues the rollback, so
+    /// its row locks would outlive the write that failed.
+    async fn rollback(self) -> Result<(), DbErr> {
+        match self {
+            Self::Pool(_) => Ok(()),
+            Self::Transaction(transaction) => transaction.rollback().await,
         }
     }
 }
@@ -2469,17 +2500,6 @@ impl DatabaseArtifactRepository for SeaOrmDatabaseArtifactRepository {
         self.check_space_read(space).await?;
         // Parts stream in bounded statements: the whole-artifact read cap and
         // the large-transfer permit below are for the single-row layout.
-        // Parts are plaintext (TC-887), so `strict` refuses them like any
-        // legacy part.
-        if meta.storage_mode == "checkpoint-parts-v1" && !self.at_rest_view().legacy_readable() {
-            tracing::info!(
-                role = ArtifactPart::Checkpoint.as_str(),
-                "Plaintext checkpoint parts refused in strict at-rest mode"
-            );
-            return Err(DatabaseArtifactError::LegacyPlaintextRefused {
-                part: ArtifactPart::Checkpoint.as_str(),
-            });
-        }
         if self
             .read_chunk_layout(service, space, name, meta, None, sink)
             .await?
@@ -2545,17 +2565,6 @@ impl DatabaseArtifactRepository for SeaOrmDatabaseArtifactRepository {
         sink: &mut dyn ArtifactSink,
     ) -> Result<(), DatabaseArtifactError> {
         self.check_space_read(space).await?;
-        // Checkpoint parts are plaintext (TC-887): `strict` refuses them as
-        // `read_chunks` does.
-        if meta.storage_mode == "checkpoint-parts-v1" && !self.at_rest_view().legacy_readable() {
-            tracing::info!(
-                role = part.as_str(),
-                "Plaintext checkpoint parts refused in strict at-rest mode"
-            );
-            return Err(DatabaseArtifactError::LegacyPlaintextRefused {
-                part: part.as_str(),
-            });
-        }
         // The chunked layout streams one part on its own: the shadow source
         // reads the checkpoint and the WAL separately, even of a row that has both.
         if self
@@ -2653,13 +2662,8 @@ impl DatabaseArtifactRepository for SeaOrmDatabaseArtifactRepository {
         {
             self.configure_chunked_storage().await?;
         }
-        let data_key = if self.conn.get_database_backend() == DbBackend::Postgres
-            && self.chunked_checkpoints(service, space, name)
-        {
-            None
-        } else {
-            self.write_key(space).await?
-        };
+        // Both layouts seal with the same key: parts chunk by chunk.
+        let data_key = self.write_key(space).await?;
         Ok(CopyBackPrep { data_key })
     }
 
@@ -2706,7 +2710,15 @@ impl DatabaseArtifactRepository for SeaOrmDatabaseArtifactRepository {
             && (self.chunked_checkpoints(service, space, name) || existing_is_chunked)
         {
             return self
-                .write_chunk_snapshot_in_txn(txn, service, space, name, snapshot, min_revision)
+                .write_chunk_snapshot_in_txn(
+                    txn,
+                    service,
+                    space,
+                    name,
+                    snapshot,
+                    min_revision,
+                    prep.data_key.clone(),
+                )
                 .await;
         }
 

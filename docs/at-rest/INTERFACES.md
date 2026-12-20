@@ -228,14 +228,25 @@ Header, 64 bytes, all integers big-endian:
 Context (identity) bytes, every variable field `u32 BE len ‖ bytes`:
 ```
 ctx = lp("tinycloud/at-rest/v1") ‖ lp(purpose) ‖ lp(field_1) ‖ … ‖ lp(field_n)
-purpose ∈ {"kv-block","sql-checkpoint","sql-wal","sql-manifest"}
+purpose ∈ {"kv-block","sql-checkpoint","sql-wal","sql-manifest","sql-part-chunk",
+           "sql-part-reseal"}
 kv-block:       space, content_hash (multihash bytes)
 sql-checkpoint: service, space, name, checkpoint_content_hash, u64 BE checkpoint_size_bytes
 sql-wal:        service, space, name, i64 BE revision, checkpoint_content_hash, delta_content_hash
 sql-manifest:   service, space, name, i64 BE revision, content_hash, i64 BE size_bytes,
                 part(checkpoint), then [0x00] (no delta) or [0x01], part(delta)
 part(p):        p.content_hash, i64 BE p.size_bytes, p.encoding (empty = NULL, else i16 BE)
+sql-part-chunk: service, space, name, kind ("checkpoint" | "wal"), part_id,
+                u64 BE part_size_bytes, u32 BE chunk_count, u32 BE ordinal
+sql-part-reseal: state ("strict-complete")
 ```
+`sql-part-chunk` seals one chunk (at most 1 MiB of plaintext) of a chunked SQL artifact part
+(`artifact_chunk`, §8). The part's id, plaintext size and chunk count and the chunk's ordinal are
+all in the identity, so a chunk moved to another part, row or position, or a part cut short or
+extended by whole chunks, fails as integrity.
+`sql-part-reseal` is a deployment-wide record, not a space's data: it seals an empty plaintext
+under `HKDF-SHA256(ikm = NK, salt = "tinycloud/at-rest/v1/sql-part-reseal-dek",
+info = "sql-part-reseal", L = 32)` with `dek_id = 1` (§8, `artifact_part_strict`).
 Keys and nonces:
 ```
 K_obj  = HKDF-SHA256(ikm = DEK, salt = header.salt, info = SHA-256(ctx), L = 32)
@@ -412,3 +423,19 @@ operation (`with_at_rest`), and the node's repository declares `SealPath::SqlArt
   previous contents, which this build then refuses as integrity. Roll back below this change only
   with no sealed rows; a row an older build overwrote that way needs its encoding columns and
   `manifest` set back to `NULL`.
+- **Chunked parts** (`storage.sql.chunked_artifacts`, `docs/operations/chunked-sql-artifacts.md`):
+  a row whose checkpoint or WAL lives in `artifact_part` / `artifact_chunk` has the same
+  manifest tag, with each part's `encoding` taken from `artifact_part.encoding` (column
+  `artifact_part_encoding`, migration `m20261220_000000_artifact_part_encoding`; `NULL` =
+  plaintext, `1` = TCE1) in place of `payload_encoding` / `delta_encoding`. Every chunk of a
+  sealed part is its own TCE1 envelope with identity `SqlPartChunk` (§4) and stores exactly
+  `ciphertext_len(chunk plaintext)` bytes; the read checks that length, the header's plaintext
+  length and the chunk count before opening, and the part's content hash over the plaintext.
+  Sizes and hashes stay plaintext; the account ledger charges stored bytes
+  (`artifact_part_stored_bytes`). `encrypt` reads plaintext parts and writes sealed ones;
+  a background pass in `encrypt` and `strict` re-seals plaintext parts (same plaintext, same
+  revision, a new part id and manifest tag). `strict` refuses the plaintext parts of a row with
+  no manifest tag, and re-seals only rows whose tag verifies; once no such part is left it
+  stores the `sql-part-reseal` completion record (§4) in `artifact_part_strict` and refuses
+  every plaintext part from then on. Changing a part's `encoding` to `NULL` fails the
+  manifest check.
