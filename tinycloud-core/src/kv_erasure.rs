@@ -1,7 +1,7 @@
 //! Read-only, rollback-only estimates of due delete erasure. No release or fence API.
 use std::collections::HashSet;
 
-use sea_orm::{ConnectionTrait, DbBackend, DbErr, Statement, TransactionTrait};
+use sea_orm::{ConnectionTrait, DbBackend, DbErr, IsolationLevel, Statement, TransactionTrait};
 use tinycloud_auth::resource::SpaceId;
 
 use crate::{hash::Hash, storage::ImmutableReadStore};
@@ -28,6 +28,93 @@ pub struct DryRunCursor {
     space: String,
     delete_invocation: Hash,
     key: String,
+    /// The MySQL page order's last column (see [`claim_sql`]); `None` elsewhere.
+    key_hash: Option<Vec<u8>>,
+}
+
+/// The ordered page of due rows after `cursor`, locked `FOR UPDATE SKIP
+/// LOCKED` where the backend has row locks (SQLite takes its writer claim
+/// with an UPDATE first).
+///
+/// MySQL orders the page by `kv_erasure_due` plus the primary key InnoDB
+/// appends to it, `(due_at, space, delete_invocation, key_hash)`, so the
+/// locking read walks that index and stops at the page: an ORDER BY the
+/// index cannot serve would sort, and InnoDB locks every due row it reads
+/// for the sort. The cursor's `due_at` is the column cast to text and is
+/// cast back for the comparison.
+fn claim_sql(backend: DbBackend, after_cursor: bool) -> String {
+    match backend {
+        DbBackend::Postgres => {
+            let after = if after_cursor {
+                "AND (due_at, space, delete_invocation, key) > ($1::timestamptz, $2, $3, $4) "
+            } else {
+                ""
+            };
+            format!("SELECT space, delete_invocation, key, tier, due_at::text AS cursor_due_at FROM kv_erasure WHERE released_at IS NULL AND due_at <= CURRENT_TIMESTAMP {after}ORDER BY due_at, space, delete_invocation, key LIMIT {PAGE} FOR UPDATE SKIP LOCKED")
+        }
+        DbBackend::MySql => {
+            let after = if after_cursor {
+                "AND due_at >= CAST(? AS DATETIME(6)) AND (due_at, space, delete_invocation, key_hash) > (CAST(? AS DATETIME(6)), ?, ?, ?) "
+            } else {
+                ""
+            };
+            format!("SELECT space, delete_invocation, `key`, key_hash, tier, CAST(due_at AS CHAR) AS cursor_due_at FROM kv_erasure FORCE INDEX (kv_erasure_due) WHERE released_at IS NULL AND due_at <= CURRENT_TIMESTAMP {after}ORDER BY due_at, space, delete_invocation, key_hash LIMIT {PAGE} FOR UPDATE SKIP LOCKED")
+        }
+        DbBackend::Sqlite => {
+            format!("SELECT space, delete_invocation, key, tier, due_at AS cursor_due_at FROM kv_erasure WHERE released_at IS NULL AND due_at <= CURRENT_TIMESTAMP {}ORDER BY due_at, space, delete_invocation, key LIMIT {PAGE}", sqlite_after(after_cursor))
+        }
+    }
+}
+
+fn sqlite_after(after_cursor: bool) -> &'static str {
+    if after_cursor {
+        "AND (due_at, space, delete_invocation, key) > (?, ?, ?, ?) "
+    } else {
+        ""
+    }
+}
+
+/// The cursor's values in the order [`claim_sql`] binds them.
+fn cursor_values(backend: DbBackend, cursor: &DryRunCursor) -> Vec<sea_orm::Value> {
+    let mut values = vec![cursor.due_at.clone().into()];
+    if backend == DbBackend::MySql {
+        values.push(cursor.due_at.clone().into());
+        values.push(cursor.space.clone().into());
+        values.push(cursor.delete_invocation.into());
+        values.push(cursor.key_hash.clone().unwrap_or_default().into());
+    } else {
+        values.push(cursor.space.clone().into());
+        values.push(cursor.delete_invocation.into());
+        values.push(cursor.key.clone().into());
+    }
+    values
+}
+
+/// Writes a due row releases: its key's writes up to the delete, less those
+/// already released. Placeholders are `$n` on PostgreSQL and `?` elsewhere.
+fn writes_sql(backend: DbBackend) -> &'static str {
+    match backend {
+        DbBackend::Postgres => "SELECT w.invocation, w.value, w.generation FROM kv_write w JOIN kv_erasure e ON e.space=w.space AND e.key=w.key WHERE e.space=$1 AND e.delete_invocation=$2 AND e.key=$3 AND NOT EXISTS (SELECT 1 FROM kv_erasure_release r WHERE r.space=w.space AND r.invocation=w.invocation AND r.key=w.key AND r.released_at IS NOT NULL) AND (w.seq,w.epoch,w.epoch_seq) <= (e.delete_seq,e.delete_epoch,e.delete_epoch_seq)",
+        DbBackend::MySql => "SELECT w.invocation, w.value, w.generation FROM kv_write w JOIN kv_erasure e ON e.space=w.space AND e.`key`=w.`key` WHERE e.space=? AND e.delete_invocation=? AND e.`key`=? AND NOT EXISTS (SELECT 1 FROM kv_erasure_release r WHERE r.space=w.space AND r.invocation=w.invocation AND r.`key`=w.`key` AND r.released_at IS NOT NULL) AND (w.seq,w.epoch,w.epoch_seq) <= (e.delete_seq,e.delete_epoch,e.delete_epoch_seq)",
+        DbBackend::Sqlite => "SELECT w.invocation, w.value, w.generation FROM kv_write w JOIN kv_erasure e ON e.space=w.space AND e.key=w.key WHERE e.space=? AND e.delete_invocation=? AND e.key=? AND NOT EXISTS (SELECT 1 FROM kv_erasure_release r WHERE r.space=w.space AND r.invocation=w.invocation AND r.key=w.key AND r.released_at IS NOT NULL) AND (w.seq,w.epoch,w.epoch_seq) <= (e.delete_seq,e.delete_epoch,e.delete_epoch_seq)",
+    }
+}
+
+/// Live current entries still holding a blob.
+fn live_sql(backend: DbBackend) -> &'static str {
+    match backend {
+        DbBackend::Postgres => "SELECT COUNT(*) AS n FROM current_kv WHERE space=$1 AND value=$2 AND generation=$3 AND deleted=false",
+        DbBackend::MySql | DbBackend::Sqlite => "SELECT COUNT(*) AS n FROM current_kv WHERE space=? AND value=? AND generation=? AND deleted=false",
+    }
+}
+
+/// Unreleased writes of a blob, which keep it in history.
+fn history_sql(backend: DbBackend) -> &'static str {
+    match backend {
+        DbBackend::Postgres => "SELECT w.key, w.invocation FROM kv_write w WHERE w.space=$1 AND w.value=$2 AND w.generation=$3 AND NOT EXISTS (SELECT 1 FROM kv_erasure_release r WHERE r.space=w.space AND r.invocation=w.invocation AND r.key=w.key AND r.released_at IS NOT NULL)",
+        DbBackend::MySql => "SELECT w.`key`, w.invocation FROM kv_write w WHERE w.space=? AND w.value=? AND w.generation=? AND NOT EXISTS (SELECT 1 FROM kv_erasure_release r WHERE r.space=w.space AND r.invocation=w.invocation AND r.`key`=w.`key` AND r.released_at IS NOT NULL)",
+        DbBackend::Sqlite => "SELECT w.key, w.invocation FROM kv_write w WHERE w.space=? AND w.value=? AND w.generation=? AND NOT EXISTS (SELECT 1 FROM kv_erasure_release r WHERE r.space=w.space AND r.invocation=w.invocation AND r.key=w.key AND r.released_at IS NOT NULL)",
+    }
 }
 
 /// Count one bounded page of due deletes. Database work is rolled back before
@@ -45,55 +132,32 @@ where
     S: ImmutableReadStore,
 {
     let backend = conn.get_database_backend();
-    if backend == DbBackend::MySql {
-        return Err(DbErr::Custom("kv_erasure dry_run excludes MySQL".into()));
-    }
-    let tx = conn.begin().await?;
+    // InnoDB's REPEATABLE READ would also lock the index gaps the page scan
+    // crosses, holding up delete recording; READ COMMITTED locks the claimed
+    // rows only, as on PostgreSQL.
+    let isolation = (backend == DbBackend::MySql).then_some(IsolationLevel::ReadCommitted);
+    let tx = conn.begin_with_config(isolation, None).await?;
     let estimate = async {
-        let sqlite_after = if cursor.is_some() {
-            "AND (due_at, space, delete_invocation, key) > (?, ?, ?, ?)"
-        } else {
-            ""
-        };
         if backend == DbBackend::Sqlite {
             // Hold the writer claim only while counting this ordered page, never during stat.
-            let update = format!("UPDATE kv_erasure SET attempts=attempts WHERE rowid IN (SELECT rowid FROM kv_erasure WHERE released_at IS NULL AND due_at <= CURRENT_TIMESTAMP {sqlite_after} ORDER BY due_at, space, delete_invocation, key LIMIT {PAGE})");
+            let update = format!("UPDATE kv_erasure SET attempts=attempts WHERE rowid IN (SELECT rowid FROM kv_erasure WHERE released_at IS NULL AND due_at <= CURRENT_TIMESTAMP {}ORDER BY due_at, space, delete_invocation, key LIMIT {PAGE})", sqlite_after(cursor.is_some()));
             if let Some(cursor) = cursor {
                 tx.execute(Statement::from_sql_and_values(
                     backend,
                     update,
-                    [
-                        cursor.due_at.clone().into(),
-                        cursor.space.clone().into(),
-                        cursor.delete_invocation.into(),
-                        cursor.key.clone().into(),
-                    ],
+                    cursor_values(backend, cursor),
                 ))
                 .await?;
             } else {
                 tx.execute(Statement::from_string(backend, update)).await?;
             }
         }
-        let claim = if backend == DbBackend::Postgres {
-            let after = if cursor.is_some() {
-                "AND (due_at, space, delete_invocation, key) > ($1::timestamptz, $2, $3, $4)"
-            } else {
-                ""
-            };
-            format!("SELECT space, delete_invocation, key, tier, due_at::text AS cursor_due_at FROM kv_erasure WHERE released_at IS NULL AND due_at <= CURRENT_TIMESTAMP {after} ORDER BY due_at, space, delete_invocation, key LIMIT {PAGE} FOR UPDATE SKIP LOCKED")
-        } else {
-            format!("SELECT space, delete_invocation, key, tier, due_at AS cursor_due_at FROM kv_erasure WHERE released_at IS NULL AND due_at <= CURRENT_TIMESTAMP {sqlite_after} ORDER BY due_at, space, delete_invocation, key LIMIT {PAGE}")
-        };
+        let claim = claim_sql(backend, cursor.is_some());
         let due = if let Some(cursor) = cursor {
             tx.query_all(Statement::from_sql_and_values(
                 backend,
                 claim,
-                [
-                    cursor.due_at.clone().into(),
-                    cursor.space.clone().into(),
-                    cursor.delete_invocation.into(),
-                    cursor.key.clone().into(),
-                ],
+                cursor_values(backend, cursor),
             ))
             .await?
         } else {
@@ -106,6 +170,11 @@ where
                 space: last.try_get("", "space")?,
                 delete_invocation: last.try_get("", "delete_invocation")?,
                 key: last.try_get("", "key")?,
+                key_hash: if backend == DbBackend::MySql {
+                    Some(last.try_get("", "key_hash")?)
+                } else {
+                    None
+                },
             })
         } else {
             None
@@ -124,11 +193,7 @@ where
                 "unknown" => counts.tier_unknown += 1,
                 _ => return Err(DbErr::Custom("invalid kv erasure tier".into())),
             }
-            let sql = if backend == DbBackend::Postgres {
-                "SELECT w.invocation, w.value, w.generation FROM kv_write w JOIN kv_erasure e ON e.space=w.space AND e.key=w.key WHERE e.space=$1 AND e.delete_invocation=$2 AND e.key=$3 AND NOT EXISTS (SELECT 1 FROM kv_erasure_release r WHERE r.space=w.space AND r.invocation=w.invocation AND r.key=w.key AND r.released_at IS NOT NULL) AND (w.seq,w.epoch,w.epoch_seq) <= (e.delete_seq,e.delete_epoch,e.delete_epoch_seq)"
-            } else {
-                "SELECT w.invocation, w.value, w.generation FROM kv_write w JOIN kv_erasure e ON e.space=w.space AND e.key=w.key WHERE e.space=? AND e.delete_invocation=? AND e.key=? AND NOT EXISTS (SELECT 1 FROM kv_erasure_release r WHERE r.space=w.space AND r.invocation=w.invocation AND r.key=w.key AND r.released_at IS NOT NULL) AND (w.seq,w.epoch,w.epoch_seq) <= (e.delete_seq,e.delete_epoch,e.delete_epoch_seq)"
-            };
+            let sql = writes_sql(backend);
             for write in tx.query_all(Statement::from_sql_and_values(backend, sql, [space.clone().into(), invocation.into(), key.clone().into()])).await? {
                 let written_by: Hash = write.try_get("", "invocation")?;
                 let value: Hash = write.try_get("", "value")?;
@@ -141,22 +206,14 @@ where
         }
         let mut to_stat = Vec::new();
         for (space, value, generation) in blobs {
-            let live_sql = if backend == DbBackend::Postgres {
-                "SELECT COUNT(*) AS n FROM current_kv WHERE space=$1 AND value=$2 AND generation=$3 AND deleted=false"
-            } else {
-                "SELECT COUNT(*) AS n FROM current_kv WHERE space=? AND value=? AND generation=? AND deleted=false"
-            };
+            let live_sql = live_sql(backend);
             let values = [space.clone().into(), value.into(), generation.into()];
             let live = tx.query_one(Statement::from_sql_and_values(backend, live_sql, values)).await?.ok_or_else(|| DbErr::Custom("kv live count missing".into()))?;
             if live.try_get::<i64>("", "n")? > 0 {
                 counts.kept_live += 1;
                 continue;
             }
-            let history_sql = if backend == DbBackend::Postgres {
-                "SELECT w.key, w.invocation FROM kv_write w WHERE w.space=$1 AND w.value=$2 AND w.generation=$3 AND NOT EXISTS (SELECT 1 FROM kv_erasure_release r WHERE r.space=w.space AND r.invocation=w.invocation AND r.key=w.key AND r.released_at IS NOT NULL)"
-            } else {
-                "SELECT w.key, w.invocation FROM kv_write w WHERE w.space=? AND w.value=? AND w.generation=? AND NOT EXISTS (SELECT 1 FROM kv_erasure_release r WHERE r.space=w.space AND r.invocation=w.invocation AND r.key=w.key AND r.released_at IS NOT NULL)"
-            };
+            let history_sql = history_sql(backend);
             let values = [space.clone().into(), value.into(), generation.into()];
             let history = tx.query_all(Statement::from_sql_and_values(backend, history_sql, values)).await?;
             let mut held_by_history = false;
@@ -272,10 +329,11 @@ mod tests {
             .await
             .unwrap();
         }
+        // SQLite also accepts MySQL's backtick quoting of the reserved `key`.
         let query = if backend == DbBackend::Postgres {
             "INSERT INTO kv_write (space,key,invocation,seq,epoch,epoch_seq,value,metadata,generation,size) VALUES ($1,'key',$2,1,$3,1,$4,'{}',0,NULL)"
         } else {
-            "INSERT INTO kv_write (space,key,invocation,seq,epoch,epoch_seq,value,metadata,generation,size) VALUES (?,'key',?,1,?,1,?,'{}',0,NULL)"
+            "INSERT INTO kv_write (space,`key`,invocation,seq,epoch,epoch_seq,value,metadata,generation,size) VALUES (?,'key',?,1,?,1,?,'{}',0,NULL)"
         };
         db.execute(Statement::from_sql_and_values(
             backend,
@@ -289,10 +347,10 @@ mod tests {
         ))
         .await
         .unwrap();
-        let query = if backend == DbBackend::Postgres {
-            "INSERT INTO kv_erasure (space,delete_invocation,key,key_hash,delete_seq,delete_epoch,delete_epoch_seq,tier,tier_source,tier_reason,deadline_at,due_at) VALUES ($1,$2,'key',decode(repeat('00',32),'hex'),2,$3,2,'unknown','none','no_entry',CURRENT_TIMESTAMP + INTERVAL '7 days',CURRENT_TIMESTAMP - INTERVAL '1 day')"
-        } else {
-            "INSERT INTO kv_erasure (space,delete_invocation,key,key_hash,delete_seq,delete_epoch,delete_epoch_seq,tier,tier_source,tier_reason,deadline_at,due_at) VALUES (?,?,'key',zeroblob(32),2,?,2,'unknown','none','no_entry',datetime('now','+7 days'),datetime('now','-1 day'))"
+        let query = match backend {
+            DbBackend::Postgres => "INSERT INTO kv_erasure (space,delete_invocation,key,key_hash,delete_seq,delete_epoch,delete_epoch_seq,tier,tier_source,tier_reason,deadline_at,due_at) VALUES ($1,$2,'key',decode(repeat('00',32),'hex'),2,$3,2,'unknown','none','no_entry',CURRENT_TIMESTAMP + INTERVAL '7 days',CURRENT_TIMESTAMP - INTERVAL '1 day')",
+            DbBackend::MySql => "INSERT INTO kv_erasure (space,delete_invocation,`key`,key_hash,delete_seq,delete_epoch,delete_epoch_seq,tier,tier_source,tier_reason,deadline_at,due_at) VALUES (?,?,'key',UNHEX(REPEAT('00',32)),2,?,2,'unknown','none','no_entry',CURRENT_TIMESTAMP + INTERVAL 7 DAY,CURRENT_TIMESTAMP - INTERVAL 1 DAY)",
+            DbBackend::Sqlite => "INSERT INTO kv_erasure (space,delete_invocation,key,key_hash,delete_seq,delete_epoch,delete_epoch_seq,tier,tier_source,tier_reason,deadline_at,due_at) VALUES (?,?,'key',zeroblob(32),2,?,2,'unknown','none','no_entry',datetime('now','+7 days'),datetime('now','-1 day'))",
         };
         db.execute(Statement::from_sql_and_values(
             backend,
@@ -317,7 +375,7 @@ mod tests {
         let marker_sql = if backend == DbBackend::Postgres {
             "INSERT INTO kv_erasure_release (space,invocation,key_hash,key,released_at) VALUES ($1,$2,$3,'key',NULL)"
         } else {
-            "INSERT INTO kv_erasure_release (space,invocation,key_hash,key,released_at) VALUES (?,?,?,'key',NULL)"
+            "INSERT INTO kv_erasure_release (space,invocation,key_hash,`key`,released_at) VALUES (?,?,?,'key',NULL)"
         };
         db.execute(Statement::from_sql_and_values(
             backend,
@@ -336,7 +394,7 @@ mod tests {
             if backend == DbBackend::Postgres {
                 "UPDATE kv_erasure_release SET released_at=CURRENT_TIMESTAMP WHERE space=$1 AND key='key'"
             } else {
-                "UPDATE kv_erasure_release SET released_at=CURRENT_TIMESTAMP WHERE space=? AND key='key'"
+                "UPDATE kv_erasure_release SET released_at=CURRENT_TIMESTAMP WHERE space=? AND `key`='key'"
             },
             [space.to_string().into()],
         ))
@@ -385,7 +443,7 @@ mod tests {
             let sql = if backend == DbBackend::Postgres {
                 format!("INSERT INTO kv_erasure (space,delete_invocation,key,key_hash,delete_seq,delete_epoch,delete_epoch_seq,tier,tier_source,tier_reason,deadline_at,due_at) VALUES ('space',$1,$2,decode('{key_hash}','hex'),1,$3,1,$4,'none','no_entry',CURRENT_TIMESTAMP, {due})")
             } else {
-                format!("INSERT INTO kv_erasure (space,delete_invocation,key,key_hash,delete_seq,delete_epoch,delete_epoch_seq,tier,tier_source,tier_reason,deadline_at,due_at) VALUES ('space',?,?,X'{key_hash}',1,?,1,?,'none','no_entry',CURRENT_TIMESTAMP, {due})")
+                format!("INSERT INTO kv_erasure (space,delete_invocation,`key`,key_hash,delete_seq,delete_epoch,delete_epoch_seq,tier,tier_source,tier_reason,deadline_at,due_at) VALUES ('space',?,?,X'{key_hash}',1,?,1,?,'none','no_entry',CURRENT_TIMESTAMP, {due})")
             };
             let tier = if i == 64 { "paid" } else { "free" };
             db.execute(Statement::from_sql_and_values(
@@ -409,7 +467,11 @@ mod tests {
         // A claimed row can disappear before the next tick; keyset paging must still advance.
         db.execute(Statement::from_string(
             backend,
-            "DELETE FROM kv_erasure WHERE key='key-063'",
+            if backend == DbBackend::Postgres {
+                "DELETE FROM kv_erasure WHERE key='key-063'"
+            } else {
+                "DELETE FROM kv_erasure WHERE `key`='key-063'"
+            },
         ))
         .await
         .unwrap();
@@ -477,5 +539,125 @@ mod tests {
             return;
         };
         assert_dry_run_counts(&fixture.conn).await;
+    }
+
+    #[test]
+    fn mysql_statements_quote_key_and_page_by_the_due_index() {
+        let first = claim_sql(DbBackend::MySql, false);
+        assert_eq!(
+            first,
+            "SELECT space, delete_invocation, `key`, key_hash, tier, CAST(due_at AS CHAR) AS cursor_due_at \
+             FROM kv_erasure FORCE INDEX (kv_erasure_due) \
+             WHERE released_at IS NULL AND due_at <= CURRENT_TIMESTAMP \
+             ORDER BY due_at, space, delete_invocation, key_hash LIMIT 64 FOR UPDATE SKIP LOCKED"
+        );
+        let next = claim_sql(DbBackend::MySql, true);
+        assert_eq!(
+            next,
+            "SELECT space, delete_invocation, `key`, key_hash, tier, CAST(due_at AS CHAR) AS cursor_due_at \
+             FROM kv_erasure FORCE INDEX (kv_erasure_due) \
+             WHERE released_at IS NULL AND due_at <= CURRENT_TIMESTAMP \
+             AND due_at >= CAST(? AS DATETIME(6)) \
+             AND (due_at, space, delete_invocation, key_hash) > (CAST(? AS DATETIME(6)), ?, ?, ?) \
+             ORDER BY due_at, space, delete_invocation, key_hash LIMIT 64 FOR UPDATE SKIP LOCKED"
+        );
+        let cursor = DryRunCursor {
+            due_at: "2000-01-01 00:00:00".into(),
+            space: "space".into(),
+            delete_invocation: hash(b"delete"),
+            key: "key".into(),
+            key_hash: Some(vec![7; 32]),
+        };
+        let binds = cursor_values(DbBackend::MySql, &cursor);
+        assert_eq!(binds.len(), next.matches('?').count());
+        assert_eq!(binds[0], binds[1]);
+        assert_eq!(binds[4], sea_orm::Value::from(vec![7u8; 32]));
+        for backend in [DbBackend::Postgres, DbBackend::Sqlite] {
+            let sql = claim_sql(backend, true);
+            let placeholders = if backend == DbBackend::Postgres {
+                sql.matches('$').count()
+            } else {
+                sql.matches('?').count()
+            };
+            assert_eq!(cursor_values(backend, &cursor).len(), placeholders, "{sql}");
+            assert!(!sql.contains('`'), "{sql}");
+        }
+
+        for sql in [
+            writes_sql(DbBackend::MySql),
+            live_sql(DbBackend::MySql),
+            history_sql(DbBackend::MySql),
+        ] {
+            assert!(!sql.contains('$'), "{sql}");
+            // Every `key` column is quoted: it is reserved in MySQL.
+            assert_eq!(
+                sql.matches("key").count(),
+                sql.matches("`key`").count(),
+                "{sql}"
+            );
+        }
+        assert_eq!(writes_sql(DbBackend::MySql).matches('?').count(), 3);
+        assert_eq!(live_sql(DbBackend::MySql).matches('?').count(), 3);
+        assert_eq!(history_sql(DbBackend::MySql).matches('?').count(), 3);
+    }
+
+    /// The production `kv_erasure` tables (its MySQL migration) and hand DDL
+    /// mirroring the KV tables dry run reads: the full migrator does not run
+    /// on MySQL.
+    async fn mysql_fixture(test: &str) -> Option<crate::test_support::MySqlTestDatabase> {
+        use sea_orm_migration::{MigrationTrait, SchemaManager};
+
+        let fixture = crate::test_support::MySqlTestDatabase::new(
+            test,
+            &[
+                "CREATE TABLE kv_write (
+                    space VARCHAR(255) NOT NULL, `key` VARCHAR(255) NOT NULL,
+                    invocation VARBINARY(34) NOT NULL, seq BIGINT NOT NULL,
+                    epoch VARBINARY(34) NOT NULL, epoch_seq BIGINT NOT NULL,
+                    value VARBINARY(34) NOT NULL, metadata TEXT NOT NULL,
+                    generation BIGINT NOT NULL DEFAULT 0, size BIGINT NULL,
+                    PRIMARY KEY (space, `key`, invocation), INDEX (space, value))",
+                "CREATE TABLE current_kv (
+                    space VARCHAR(255) NOT NULL, `key` VARCHAR(255) NOT NULL,
+                    value VARBINARY(34) NOT NULL, generation BIGINT NOT NULL DEFAULT 0,
+                    deleted BOOLEAN NOT NULL DEFAULT FALSE, seq BIGINT NOT NULL DEFAULT 0,
+                    PRIMARY KEY (space, `key`), INDEX (space, value))",
+                "CREATE TABLE kv_orphan_candidate (
+                    space VARCHAR(191) NOT NULL, value VARBINARY(34) NOT NULL,
+                    generation BIGINT NOT NULL, created_at DATETIME(6) NOT NULL,
+                    deleting_at DATETIME(6) NULL, deletion_bytes BIGINT NULL,
+                    PRIMARY KEY (space, value))",
+            ],
+        )
+        .await?;
+        crate::migrations::m20261206_000000_kv_erasure_counts::Migration
+            .up(&SchemaManager::new(&fixture.conn))
+            .await
+            .expect("create kv_erasure tables");
+        Some(fixture)
+    }
+
+    /// Not run in CI (no MySQL service): set `TINYCLOUD_TEST_MYSQL_URL` to a
+    /// disposable server.
+    #[tokio::test]
+    async fn mysql_dry_run_counts_stored_bytes_without_releasing() {
+        let Some(fixture) =
+            mysql_fixture("mysql_dry_run_counts_stored_bytes_without_releasing").await
+        else {
+            return;
+        };
+        assert_dry_run_counts(&fixture.conn).await;
+    }
+
+    /// Not run in CI (no MySQL service): set `TINYCLOUD_TEST_MYSQL_URL` to a
+    /// disposable server.
+    #[tokio::test]
+    async fn mysql_dry_run_pages_past_64_due_rows_without_mutating_them() {
+        let Some(fixture) =
+            mysql_fixture("mysql_dry_run_pages_past_64_due_rows_without_mutating_them").await
+        else {
+            return;
+        };
+        assert_dry_run_pages_without_writing(&fixture.conn).await;
     }
 }

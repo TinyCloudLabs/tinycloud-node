@@ -88,8 +88,9 @@ any other function or schema is refused.
   daily limit is exact across concurrent connections. Counters reset at 00:00 UTC.
 - A call is counted only once a worker slot is free, so a `503 compute_busy`
   response leaves the daily counters unchanged.
-- Compute runs on PostgreSQL or SQLite. A node configured with a MySQL database
-  refuses to start with compute enabled.
+- Compute runs on PostgreSQL, SQLite and MySQL. On PostgreSQL and MySQL the
+  counter rows are read `FOR UPDATE` in the admitting transaction; SQLite
+  serializes admissions behind its writer lock.
 - Compute runs in single-host mode. A node with `[replication] enabled = true`
   refuses to start with compute enabled, and binding roots are stored without a
   host-log entry, so they stay on the host that registered the binding.

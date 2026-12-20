@@ -337,11 +337,102 @@ fn url_with_database(url: &str, database: &str) -> String {
     let authority_end = url
         .find("://")
         .and_then(|scheme| url[scheme + 3..].find('/').map(|slash| scheme + 3 + slash))
-        .expect("TINYCLOUD_TEST_POSTGRES_URL names a database");
+        .expect("the test database URL names a database");
     let query = url[authority_end..]
         .find('?')
         .map_or("", |at| &url[authority_end + at..]);
     format!("{}/{database}{query}", &url[..authority_end])
+}
+
+/// A throwaway database on the `TINYCLOUD_TEST_MYSQL_URL` server holding only
+/// the tables a test creates by hand: the full migrator does not run on
+/// MySQL, so these tests exercise the production statements against DDL
+/// that mirrors the migrated MySQL columns. `None` (skip) when the variable
+/// is unset; CI has no MySQL service, so these run only where a developer
+/// points them at a disposable server. The database is dropped with this.
+pub(crate) struct MySqlTestDatabase {
+    pub(crate) conn: sea_orm::DatabaseConnection,
+    admin_url: String,
+    url: String,
+    name: String,
+}
+
+impl MySqlTestDatabase {
+    pub(crate) async fn new(test: &str, ddl: &[&str]) -> Option<Self> {
+        use sea_orm::{ConnectionTrait, Database, DbBackend, Statement};
+
+        let Some(admin_url) = std::env::var("TINYCLOUD_TEST_MYSQL_URL")
+            .ok()
+            .filter(|url| !url.trim().is_empty())
+        else {
+            eprintln!("skipping {test} (TINYCLOUD_TEST_MYSQL_URL unset)");
+            return None;
+        };
+        let name = unique_name("tc_test_my");
+        let admin = Database::connect(sea_orm::ConnectOptions::new(admin_url.clone()))
+            .await
+            .expect("connect to MySQL test server");
+        admin
+            .execute(Statement::from_string(
+                DbBackend::MySql,
+                format!("CREATE DATABASE {name}"),
+            ))
+            .await
+            .expect("create isolated test database");
+        admin.close().await.expect("close admin connection");
+        let mut fixture = Self {
+            conn: Default::default(),
+            url: url_with_database(&admin_url, &name),
+            admin_url,
+            name,
+        };
+        fixture.conn = fixture.connect(4).await;
+        for statement in ddl {
+            fixture
+                .conn
+                .execute(Statement::from_string(DbBackend::MySql, *statement))
+                .await
+                .expect("create test table");
+        }
+        Some(fixture)
+    }
+
+    /// Another pool of `max_connections` on the same isolated database.
+    pub(crate) async fn connect(&self, max_connections: u32) -> sea_orm::DatabaseConnection {
+        let mut options = sea_orm::ConnectOptions::new(self.url.clone());
+        options.max_connections(max_connections).sqlx_logging(false);
+        sea_orm::Database::connect(options)
+            .await
+            .expect("connect to isolated test database")
+    }
+}
+
+impl Drop for MySqlTestDatabase {
+    fn drop(&mut self) {
+        use sea_orm::{ConnectOptions, ConnectionTrait, Database, DbBackend, Statement};
+
+        let (url, name) = (self.admin_url.clone(), self.name.clone());
+        let dropped = std::thread::spawn(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("database drop runtime")
+                .block_on(async move {
+                    Database::connect(ConnectOptions::new(url))
+                        .await?
+                        .execute(Statement::from_string(
+                            DbBackend::MySql,
+                            format!("DROP DATABASE IF EXISTS {name}"),
+                        ))
+                        .await
+                        .map(|_| ())
+                })
+        })
+        .join();
+        if !matches!(dropped, Ok(Ok(()))) {
+            eprintln!("failed to drop isolated test database {}", self.name);
+        }
+    }
 }
 
 /// Typed log events captured from the `tracing` calls a test makes.

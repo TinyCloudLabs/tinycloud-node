@@ -416,9 +416,9 @@ The keepalive options are set by a vendored, patched sqlx-core 0.8.6 (`vendor/sq
 `[global.kv_erasure] mode = "off"` (default) records accepted KV deletes
 on PostgreSQL, SQLite and MySQL without erasing content. Set
 `mode = "dry_run"` or `TINYCLOUD_KV_ERASURE_MODE=dry_run` to emit one
-counts-only line per 60-second pass on PostgreSQL/SQLite; no stored data
-changes. MySQL refuses `dry_run` at startup. `enforce` is not available
-in this binary and is refused at startup on every backend.
+counts-only line per 60-second pass on PostgreSQL, SQLite and MySQL
+(8.0.1 or later, for `SKIP LOCKED`); no stored data changes. `enforce` is
+not available in this binary and is refused at startup on every backend.
 
 Production must keep `mode = "off"` until Naomi approves `dry_run` and Amos
 confirms the data bucket's metadata. A single deleted key can contain

@@ -1,7 +1,7 @@
 //! Persistent storage for admitted Asymmetric Compute credential bindings
 //! (`compute_credential_binding`).
 
-use sea_orm::{ConnectionTrait, DbErr, EntityTrait, Statement, TransactionTrait};
+use sea_orm::{ConnectionTrait, DbBackend, DbErr, EntityTrait, Statement, TransactionTrait};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use time::{format_description::well_known::Rfc3339, OffsetDateTime};
@@ -183,26 +183,7 @@ pub async fn put_binding_in_tx<C: ConnectionTrait>(
 
     conn.execute(Statement::from_sql_and_values(
         backend,
-        "INSERT INTO compute_credential_binding (
-            space, binding_id, owner_did, key_path, credential_kv_path, function_cid, wasm_bytes,
-            precompiled_bytes, wasmtime_version, target_triple, execution_tier, artifact_mac,
-            policy_json, output_schema_json, limits_json, created_at, updated_at
-         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)
-         ON CONFLICT (space, binding_id) DO UPDATE SET
-            owner_did = excluded.owner_did,
-            key_path = excluded.key_path,
-            credential_kv_path = excluded.credential_kv_path,
-            function_cid = excluded.function_cid,
-            wasm_bytes = excluded.wasm_bytes,
-            precompiled_bytes = excluded.precompiled_bytes,
-            wasmtime_version = excluded.wasmtime_version,
-            target_triple = excluded.target_triple,
-            execution_tier = excluded.execution_tier,
-            artifact_mac = excluded.artifact_mac,
-            policy_json = excluded.policy_json,
-            output_schema_json = excluded.output_schema_json,
-            limits_json = excluded.limits_json,
-            updated_at = excluded.updated_at",
+        upsert_binding_sql(backend),
         [
             record.space.clone().into(),
             record.binding_id.clone().into(),
@@ -225,6 +206,61 @@ pub async fn put_binding_in_tx<C: ConnectionTrait>(
     ))
     .await?;
     Ok(record)
+}
+
+/// Columns the upsert writes, in bind order; the first two are the key.
+const BINDING_COLUMNS: [&str; 17] = [
+    "space",
+    "binding_id",
+    "owner_did",
+    "key_path",
+    "credential_kv_path",
+    "function_cid",
+    "wasm_bytes",
+    "precompiled_bytes",
+    "wasmtime_version",
+    "target_triple",
+    "execution_tier",
+    "artifact_mac",
+    "policy_json",
+    "output_schema_json",
+    "limits_json",
+    "created_at",
+    "updated_at",
+];
+
+/// The binding upsert for `backend`: every column but the key and
+/// `created_at` takes the new value when the binding exists. MySQL spells
+/// it `ON DUPLICATE KEY UPDATE col = VALUES(col)` with `?` placeholders.
+fn upsert_binding_sql(backend: DbBackend) -> String {
+    let columns = BINDING_COLUMNS.join(", ");
+    let updated = BINDING_COLUMNS[2..]
+        .iter()
+        .filter(|column| **column != "created_at");
+    if backend == DbBackend::MySql {
+        let placeholders = vec!["?"; BINDING_COLUMNS.len()].join(", ");
+        let set = updated
+            .map(|column| format!("{column} = VALUES({column})"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!(
+            "INSERT INTO compute_credential_binding ({columns}) VALUES ({placeholders}) \
+             ON DUPLICATE KEY UPDATE {set}"
+        )
+    } else {
+        let placeholders = (1..=BINDING_COLUMNS.len())
+            .map(|n| format!("${n}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let set = updated
+            .map(|column| format!("{column} = excluded.{column}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!(
+            "INSERT INTO compute_credential_binding ({columns}) VALUES ({placeholders}) \
+             ON CONFLICT (space, binding_id) DO UPDATE SET {set}"
+        )
+    }
 }
 
 pub async fn put_binding<C: ConnectionTrait + TransactionTrait>(
@@ -283,7 +319,74 @@ mod tests {
             .await
             .unwrap();
         Migrator::up(&db, None).await.unwrap();
+        assert_put_and_get_round_trip(&db).await;
+    }
 
+    #[test]
+    fn upsert_renders_for_every_backend() {
+        let set = "owner_did = VALUES(owner_did), key_path = VALUES(key_path), \
+                   credential_kv_path = VALUES(credential_kv_path), \
+                   function_cid = VALUES(function_cid), wasm_bytes = VALUES(wasm_bytes), \
+                   precompiled_bytes = VALUES(precompiled_bytes), \
+                   wasmtime_version = VALUES(wasmtime_version), \
+                   target_triple = VALUES(target_triple), \
+                   execution_tier = VALUES(execution_tier), \
+                   artifact_mac = VALUES(artifact_mac), policy_json = VALUES(policy_json), \
+                   output_schema_json = VALUES(output_schema_json), \
+                   limits_json = VALUES(limits_json), updated_at = VALUES(updated_at)";
+        let columns = "space, binding_id, owner_did, key_path, credential_kv_path, \
+                       function_cid, wasm_bytes, precompiled_bytes, wasmtime_version, \
+                       target_triple, execution_tier, artifact_mac, policy_json, \
+                       output_schema_json, limits_json, created_at, updated_at";
+        assert_eq!(
+            upsert_binding_sql(DbBackend::MySql),
+            format!(
+                "INSERT INTO compute_credential_binding ({columns}) VALUES ({}) \
+                 ON DUPLICATE KEY UPDATE {set}",
+                ["?"; 17].join(", ")
+            )
+        );
+        for backend in [DbBackend::Postgres, DbBackend::Sqlite] {
+            let sql = upsert_binding_sql(backend);
+            assert!(sql.contains("VALUES ($1, $2, $3,"), "{sql}");
+            assert!(sql.contains("$17)"), "{sql}");
+            assert!(
+                sql.contains(
+                    "ON CONFLICT (space, binding_id) DO UPDATE SET owner_did = excluded.owner_did,"
+                ),
+                "{sql}"
+            );
+            assert!(sql.ends_with("updated_at = excluded.updated_at"), "{sql}");
+            assert!(!sql.contains("created_at = "), "{sql}");
+        }
+    }
+
+    /// Not run in CI (no MySQL service): set `TINYCLOUD_TEST_MYSQL_URL` to a
+    /// disposable server. The table mirrors the migrated MySQL columns.
+    #[tokio::test]
+    async fn mysql_put_and_get_canonicalize_space_and_preserve_created_at() {
+        let Some(fixture) = crate::test_support::MySqlTestDatabase::new(
+            "mysql_put_and_get_canonicalize_space_and_preserve_created_at",
+            &["CREATE TABLE compute_credential_binding (
+                space VARCHAR(255) NOT NULL, binding_id VARCHAR(255) NOT NULL,
+                owner_did VARCHAR(255) NOT NULL, key_path VARCHAR(255) NOT NULL,
+                credential_kv_path VARCHAR(255) NOT NULL, function_cid VARCHAR(255) NOT NULL,
+                wasm_bytes BLOB NOT NULL, precompiled_bytes BLOB NOT NULL,
+                wasmtime_version VARCHAR(255) NOT NULL, target_triple VARCHAR(255) NOT NULL,
+                execution_tier VARCHAR(255) NOT NULL, artifact_mac BLOB NOT NULL,
+                policy_json VARCHAR(255) NOT NULL, output_schema_json VARCHAR(255) NOT NULL,
+                limits_json VARCHAR(255) NOT NULL, created_at VARCHAR(255) NOT NULL,
+                updated_at VARCHAR(255) NOT NULL, PRIMARY KEY (space, binding_id),
+                INDEX idx_compute_credential_binding_owner_did (owner_did))"],
+        )
+        .await
+        else {
+            return;
+        };
+        assert_put_and_get_round_trip(&fixture.conn).await;
+    }
+
+    async fn assert_put_and_get_round_trip(db: &sea_orm::DatabaseConnection) {
         let raw_space = "tinycloud:pkh:eip155:1:0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:app";
         let owner = "did:pkh:eip155:1:0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
         let initial = ComputeBindingRecord {
@@ -305,12 +408,12 @@ mod tests {
             created_at: String::new(),
             updated_at: String::new(),
         };
-        let saved = put_binding(&db, initial).await.unwrap();
+        let saved = put_binding(db, initial).await.unwrap();
         assert_eq!(
             saved.space,
             "tinycloud:pkh:eip155:1:0xaAaAaAaaAaAaAaaAaAAAAAAAAaaaAaAaAaaAaaAa:app"
         );
-        let fetched = get_binding(&db, raw_space, "email-domain").await.unwrap();
+        let fetched = get_binding(db, raw_space, "email-domain").await.unwrap();
         assert_eq!(fetched.function_cid, "bafy1");
         assert_eq!(fetched.credential_kv_path, "credentials/apps/demo/email");
         assert_eq!(fetched.created_at, saved.created_at);
@@ -324,7 +427,7 @@ mod tests {
         );
 
         let updated = put_binding(
-            &db,
+            db,
             ComputeBindingRecord {
                 function_cid: "bafy2".to_string(),
                 ..saved.clone()
