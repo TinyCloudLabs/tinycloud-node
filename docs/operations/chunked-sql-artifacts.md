@@ -76,7 +76,7 @@ a plaintext checkpoint can carry a sealed WAL.
   any row, `strict` reads plaintext parts like `encrypt`; afterwards it refuses
   them (`LegacyPlaintextRefused`), including ones a node in mode `off` writes
   later. The job runs while the keys are unlocked and logs
-  `artifact_part_reseal_completed` when done, or `artifact_part_reseal_failed`
+  `artifact_part_reseal_completed` when done, or `artifact_part_reseal_deferred`
   for a deferred pass.
 - **Rollback:** a build without this change cannot read sealed parts, and the
   migration is forward-only. Roll back below it only with no sealed part

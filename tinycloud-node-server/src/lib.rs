@@ -745,10 +745,11 @@ async fn reseal_artifact_parts(
             Ok(ResealPass::Resealed(_)) => wait = BUSY,
             // Only frozen or skipped rows are left: check again later.
             Ok(ResealPass::Idle) => {}
-            Err(error) => {
-                ::tracing::warn!(
-                    event = "artifact_part_reseal_failed",
-                    error = %error,
+            // Retried on the next tick. An integrity failure is logged
+            // where it is found; the error itself is not logged.
+            Err(_) => {
+                ::tracing::info!(
+                    event = "artifact_part_reseal_deferred",
                     "SQL artifact part re-seal deferred"
                 );
             }
