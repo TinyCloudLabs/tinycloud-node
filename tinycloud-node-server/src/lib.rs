@@ -2267,11 +2267,12 @@ pub(crate) async fn unlock_cli_at_rest(
         #[cfg(feature = "dstack")]
         Keys::DstackKmsEpoch(source) => {
             let db = conn.clone();
-            let secret = dstack_kms::wrapped_node_root(&source.legacy, move || {
-                let db = db.clone();
-                async move { Ok(db) }
-            })
-            .await?;
+            let (secret, _db) =
+                Box::pin(dstack_kms::wrapped_node_root(&source.legacy, move || {
+                    let db = db.clone();
+                    async move { Ok(db) }
+                }))
+                .await?;
             (secret.as_bytes().to_vec(), secret.node_did())
         }
         keys => match Box::pin(resolve_keys(keys, &config.tee)).await? {
