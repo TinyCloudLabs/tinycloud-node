@@ -70,8 +70,12 @@ BEGIN
    END IF;
  END IF;
  credit:=LEAST(replaced,p_size);
+ -- A rewrite that stores no more, or holds no more plaintext, than what it
+ -- replaces is admitted at any usage. The second case lets an account that is
+ -- over its cap only by the sealing overhead of its re-sealed parts keep
+ -- writing; it adds at most the overhead of sealing p_size bytes.
  UPDATE artifact_account SET reserved_bytes=reserved_bytes+stored,credit_bytes=credit_bytes+credit
- WHERE owner=p_owner AND ((existing AND stored<=replaced_stored) OR
+ WHERE owner=p_owner AND ((existing AND (stored<=replaced_stored OR p_size<=replaced)) OR
    legacy_bytes+reserved_bytes-credit_bytes-replaced_stored+stored<=cap);
  IF NOT FOUND THEN RETURN false; END IF;
  INSERT INTO artifact_part(service,space,name,part_id,owner,size_bytes,chunk_count,
@@ -91,8 +95,7 @@ RETURNS boolean LANGUAGE sql AS $$
  SELECT artifact_reserve_part(p_service,p_space,p_name,p_id,p_owner,p_size,p_count,p_revision,p_hash,p_wal,NULL::smallint)
 $$;
 
--- A sealed copy of one published plaintext part, for the strict-mode re-seal
--- pass. Same plaintext size and chunk count; it takes no replacement credit
+-- A sealed copy of one published plaintext part, for the re-seal pass. Same plaintext size and chunk count; it takes no replacement credit
 -- and no account admission, so the stored overlap is charged until the old
 -- part is reclaimed, and a full account can still be converted.
 CREATE OR REPLACE FUNCTION artifact_reserve_reseal(p_service text,p_space text,p_name text,p_id text,p_old text)
@@ -235,7 +238,17 @@ BEGIN
  RETURN true;
 END $$;
 
--- The strict-mode re-seal pass looks for published plaintext parts. Once a
+-- `strict` records here, once, that no plaintext part it reads is left
+-- (TC-887). `tag` is a TCE1 seal of nothing under the deployment's re-seal
+-- key (`BlobIdentity::SqlPartReseal`, docs/at-rest/INTERFACES.md §4); a node
+-- that finds a valid tag refuses every plaintext part from then on, and one
+-- that finds none, or an invalid one, runs the pass again before it does.
+CREATE TABLE IF NOT EXISTS artifact_part_strict(
+ id smallint PRIMARY KEY CHECK(id=1),
+ tag bytea NOT NULL,
+ recorded_at timestamptz NOT NULL DEFAULT statement_timestamp());
+
+-- The re-seal pass looks for published plaintext parts. Once a
 -- node seals its writes, this index holds only parts not yet converted.
 CREATE INDEX IF NOT EXISTS artifact_part_plaintext ON artifact_part(service,space,name)
  WHERE encoding IS NULL AND state='published';

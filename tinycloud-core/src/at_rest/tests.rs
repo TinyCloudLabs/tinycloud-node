@@ -232,6 +232,9 @@ fn with_identity<T>(i: &serde_json::Value, f: impl FnOnce(&BlobIdentity<'_>) -> 
             chunk_count: u32::try_from(i["chunk_count"].as_u64().unwrap()).unwrap(),
             ordinal: u32::try_from(i["ordinal"].as_u64().unwrap()).unwrap(),
         },
+        "sql-part-reseal" => BlobIdentity::SqlPartReseal {
+            state: s(i, "state"),
+        },
         p => panic!("unknown purpose {p}"),
     };
     f(&id)
@@ -286,7 +289,7 @@ fn s<'a>(v: &'a serde_json::Value, k: &str) -> &'a str {
 #[test]
 fn known_answer_vectors_match_independent_reference() {
     let v = vectors();
-    assert_eq!(v.vectors.len(), 11);
+    assert_eq!(v.vectors.len(), 12);
     for t in &v.vectors {
         let k = DataKey::new(DekId::new(t.dek_id), arr32(&t.dek));
         let pt = vector_plaintext(t);

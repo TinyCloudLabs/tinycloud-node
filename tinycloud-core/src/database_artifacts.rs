@@ -1498,16 +1498,17 @@ impl SeaOrmDatabaseArtifactRepository {
         self
     }
 
-    /// Share the re-seal state of `strict` mode (TC-887) with the
-    /// repository that runs [`Self::reseal_plaintext_parts`], so every
-    /// repository of a node refuses plaintext parts once it completes.
+    /// Share whether `strict`'s re-seal completion record (TC-887) has been
+    /// seen with the node's other repositories, so each refuses plaintext
+    /// parts once one of them has seen or stored it (see
+    /// [`Self::reseal_plaintext_parts`]).
     pub fn with_parts_resealed(mut self, flag: Arc<std::sync::atomic::AtomicBool>) -> Self {
         self.parts_resealed = flag;
         self
     }
 
-    /// Whether the re-seal pass has converted every plaintext checkpoint or
-    /// WAL part (see [`Self::reseal_plaintext_parts`]).
+    /// Whether this process has seen or stored `strict`'s re-seal completion
+    /// record (see [`Self::reseal_plaintext_parts`]).
     pub fn parts_resealed(&self) -> bool {
         self.parts_resealed
             .load(std::sync::atomic::Ordering::Acquire)

@@ -3,6 +3,7 @@ use super::*;
 use futures::stream::{FuturesUnordered, StreamExt};
 use rand::RngCore;
 use sea_orm::{ConnectionTrait, DbBackend, Statement, Value};
+use std::collections::HashMap;
 use tinycloud_auth::resource::SpaceId;
 use tokio::io::AsyncReadExt;
 
@@ -197,17 +198,184 @@ impl ChunkOpener {
     }
 }
 
+/// The state of [`SeaOrmDatabaseArtifactRepository::reseal_plaintext_parts`]
+/// across passes: where the walk over plaintext parts is, the pace it copies
+/// at, and the parts that failed and when to try them again.
+pub struct ResealState {
+    /// The last part visited, `(service, space, name, part_id)`; `None` at
+    /// the start of a walk.
+    cursor: Option<[String; 4]>,
+    retries: HashMap<String, ResealRetry>,
+    pacer: Pacer,
+    /// Test hook: signalled before the swap, which then waits to be resumed.
+    #[cfg(test)]
+    before_swap: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
+}
+
+/// A part whose last copy failed.
+struct ResealRetry {
+    failures: u32,
+    retry_at: std::time::Instant,
+    /// The part, or its row, cannot be read as stored (its manifest, size or
+    /// hash does not match): it does not keep `strict` from recording that
+    /// conversion is complete, since reads of it fail either way.
+    unreadable: bool,
+}
+
+/// Most failed parts tracked at once; past it a failing part is tried again
+/// on the next walk.
+const RESEAL_RETRIES_TRACKED: usize = 4096;
+/// The first wait after a failure; it doubles per failure up to
+/// [`RESEAL_RETRY_MAX`].
+const RESEAL_RETRY_BASE: std::time::Duration = std::time::Duration::from_secs(10);
+const RESEAL_RETRY_MAX: std::time::Duration = std::time::Duration::from_secs(3600);
+/// Candidates read per statement, and the most one pass looks at beyond the
+/// parts it copies (parts waiting to be retried are passed over).
+const RESEAL_BATCH: u64 = 64;
+const RESEAL_SCAN_LIMIT: usize = 512;
+/// The `state` a completion record covers (`BlobIdentity::SqlPartReseal`).
+const STRICT_COMPLETE: &str = "strict-complete";
+
+impl ResealState {
+    /// Copies at most `bytes_per_second` of plaintext per second, on average.
+    pub fn new(bytes_per_second: u64) -> Self {
+        Self {
+            cursor: None,
+            retries: HashMap::new(),
+            pacer: Pacer::new(bytes_per_second),
+            #[cfg(test)]
+            before_swap: None,
+        }
+    }
+
+    /// Parts whose last copy failed for a reason other than contention.
+    pub fn failing_parts(&self) -> usize {
+        self.retries.len()
+    }
+
+    fn due(&self, part_id: &str, now: std::time::Instant) -> bool {
+        self.retries
+            .get(part_id)
+            .is_none_or(|retry| retry.retry_at <= now)
+    }
+
+    /// Records a failed copy and returns how many times it has failed.
+    fn failed(&mut self, part_id: &str, unreadable: bool) -> u32 {
+        if !self.retries.contains_key(part_id) && self.retries.len() >= RESEAL_RETRIES_TRACKED {
+            return 1;
+        }
+        let retry = self
+            .retries
+            .entry(part_id.to_owned())
+            .or_insert(ResealRetry {
+                failures: 0,
+                retry_at: std::time::Instant::now(),
+                unreadable,
+            });
+        retry.failures = retry.failures.saturating_add(1);
+        retry.unreadable = unreadable;
+        let wait = RESEAL_RETRY_BASE
+            .saturating_mul(2u32.saturating_pow(retry.failures.saturating_sub(1).min(16)))
+            .min(RESEAL_RETRY_MAX);
+        retry.retry_at = std::time::Instant::now() + wait;
+        retry.failures
+    }
+
+    fn unreadable(&self, part_id: &str) -> bool {
+        self.retries
+            .get(part_id)
+            .is_some_and(|retry| retry.unreadable)
+    }
+}
+
+/// A token bucket over copied plaintext bytes, with room for one chunk.
+struct Pacer {
+    bytes_per_second: u64,
+    available: f64,
+    refilled: std::time::Instant,
+}
+
+impl Pacer {
+    fn new(bytes_per_second: u64) -> Self {
+        Self {
+            bytes_per_second,
+            available: CHUNK_BYTES as f64,
+            refilled: std::time::Instant::now(),
+        }
+    }
+
+    /// Waits until `bytes` more may be copied.
+    async fn take(&mut self, bytes: u64) {
+        if self.bytes_per_second == 0 {
+            return;
+        }
+        let rate = self.bytes_per_second as f64;
+        let now = std::time::Instant::now();
+        self.available = (self.available + now.duration_since(self.refilled).as_secs_f64() * rate)
+            .min((CHUNK_BYTES as f64).max(rate));
+        self.refilled = now;
+        self.available -= bytes as f64;
+        if self.available < 0.0 {
+            tokio::time::sleep(std::time::Duration::from_secs_f64(-self.available / rate)).await;
+        }
+    }
+}
+
 /// What one pass of [`SeaOrmDatabaseArtifactRepository::reseal_plaintext_parts`]
 /// did.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ResealPass {
-    /// No row points at a plaintext part: `strict` now refuses them.
-    Complete,
-    /// This many parts were re-sealed; more may be left.
-    Resealed(usize),
-    /// Nothing was re-sealed: the parts left are on frozen rows, or were
-    /// skipped (a row that moved on, a manifest that does not verify).
-    Idle,
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ResealProgress {
+    /// Parts converted.
+    pub parts: usize,
+    /// Their plaintext bytes.
+    pub bytes: u64,
+    /// One reason class per part that failed (see [`reseal_failure_class`]).
+    pub failures: Vec<&'static str>,
+    /// No part this mode converts is left. In `strict`, the completion
+    /// record is stored and every plaintext part is refused from now on.
+    pub complete: bool,
+}
+
+/// Plaintext parts that rows still point at, by what the re-seal pass does
+/// with them.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ResealCounts {
+    /// On unfrozen rows with a manifest tag: converted in `encrypt` and
+    /// `strict`.
+    pub tagged: u64,
+    /// On unfrozen rows without one (written in mode `off`): converted in
+    /// `encrypt`; refused, and left as they are, in `strict`.
+    pub untagged: u64,
+    /// On frozen rows: converted once the row is unfrozen.
+    pub frozen: u64,
+}
+
+/// A log- and metric-safe class for why a part's copy failed. Carries no
+/// data, space or name.
+pub fn reseal_failure_class(error: &DatabaseArtifactError) -> &'static str {
+    match error {
+        DatabaseArtifactError::ReplacementBusy => "busy",
+        DatabaseArtifactError::ArtifactChanged => "changed",
+        DatabaseArtifactError::HashMismatch { .. } => "hash_mismatch",
+        DatabaseArtifactError::SizeMismatch { .. } => "size_mismatch",
+        DatabaseArtifactError::AtRestIntegrity { .. } => "integrity",
+        DatabaseArtifactError::AtRestUnavailable => "keys_unavailable",
+        DatabaseArtifactError::Db(_) => "database",
+        _ => "other",
+    }
+}
+
+/// The key of `strict`'s completion record: derived from the deployment's
+/// object-name key, so one key per deployment (`docs/at-rest/INTERFACES.md`
+/// §4).
+fn strict_record_key(view: &AtRestView) -> Result<DataKey, DatabaseArtifactError> {
+    let nk = view
+        .provider
+        .as_ref()
+        .ok_or(DatabaseArtifactError::AtRestUnavailable)?
+        .object_name_key()
+        .map_err(|_| DatabaseArtifactError::AtRestUnavailable)?;
+    Ok(at_rest::derive_sql_part_reseal_key(&nk))
 }
 
 /// The manifest tag (`docs/at-rest/INTERFACES.md` §8) a parts row stores:
@@ -956,7 +1124,7 @@ FROM ready ON CONFLICT DO NOTHING"#
                 let previous = current.as_ref().unwrap();
                 let Some(row) = scope
                     .query_one(statement(
-                        "SELECT d.checkpoint_part_id,p.encoding FROM database_artifact d JOIN artifact_part p ON (p.service,p.space,p.name,p.part_id)=(d.service,d.space,d.name,d.checkpoint_part_id) WHERE d.service=$1 AND d.space=$2 AND d.name=$3 AND d.revision=$4 AND d.checkpoint_content_hash=$5",
+                        "SELECT d.checkpoint_part_id,p.encoding,d.manifest IS NULL AS untagged FROM database_artifact d JOIN artifact_part p ON (p.service,p.space,p.name,p.part_id)=(d.service,d.space,d.name,d.checkpoint_part_id) WHERE d.service=$1 AND d.space=$2 AND d.name=$3 AND d.revision=$4 AND d.checkpoint_content_hash=$5",
                         vec![
                             service.into(),
                             space.into(),
@@ -972,6 +1140,19 @@ FROM ready ON CONFLICT DO NOTHING"#
                     }
                     return Err(DatabaseArtifactError::StaleLineage);
                 };
+                // `strict` tags a WAL only over a checkpoint it would read:
+                // sealed, or plaintext on a tagged row before conversion is
+                // recorded.
+                let view = self.at_rest_view();
+                if !view.legacy_readable()
+                    && row.try_get::<Option<i16>>("", "encoding")?.is_none()
+                    && (row.try_get::<bool>("", "untagged")?
+                        || self.strict_reseal_recorded(&view).await?)
+                {
+                    return Err(DatabaseArtifactError::LegacyPlaintextRefused {
+                        part: "checkpoint",
+                    });
+                }
                 Some((
                     row.try_get::<String>("", "checkpoint_part_id")?,
                     row.try_get::<Option<i16>>("", "encoding")?,
@@ -1214,6 +1395,14 @@ FROM ready ON CONFLICT DO NOTHING"#
         manifest
             .verify(tag.as_deref(), view.provider.as_deref())
             .await?;
+        // `strict` refuses the plaintext parts of a row without a manifest
+        // tag, which only mode `off` writes, and once its completion record is
+        // stored, every plaintext part, as it refuses legacy single-row
+        // payloads. Until then it reads the plaintext parts of a tagged row,
+        // which the re-seal pass converts (TC-887).
+        let refuse_plaintext = !view.legacy_readable()
+            && encodings.iter().any(Option::is_none)
+            && (tag.is_none() || self.strict_reseal_recorded(&view).await?);
         let mut reads = Vec::with_capacity(parts.len());
         for ((kind, part, size, cid), encoding) in parts.into_iter().zip(encodings) {
             if only.is_some_and(|only| only != kind) {
@@ -1222,14 +1411,7 @@ FROM ready ON CONFLICT DO NOTHING"#
             let opener = match PayloadEncoding::from_column(encoding)
                 .map_err(|error| envelope_error(kind, error))?
             {
-                // `strict` reads plaintext parts until the re-seal pass has
-                // converted every one it can reach (TC-887).
-                PayloadEncoding::LegacyPlaintext
-                    if !view.legacy_readable()
-                        && self
-                            .parts_resealed
-                            .load(std::sync::atomic::Ordering::Acquire) =>
-                {
+                PayloadEncoding::LegacyPlaintext if refuse_plaintext => {
                     tracing::info!(
                         role = kind.as_str(),
                         "Plaintext checkpoint part refused in strict at-rest mode"
@@ -1319,103 +1501,310 @@ FROM ready ON CONFLICT DO NOTHING"#
         Ok(true)
     }
 
-    /// The re-seal pass of `strict` mode (TC-887): converts up to
-    /// `max_parts` published plaintext checkpoint or WAL parts into sealed
-    /// copies, one part at a time.
+    /// The re-seal pass (TC-887): converts up to `max_parts` published
+    /// plaintext checkpoint or WAL parts into sealed copies, one part at a
+    /// time, at the pace `state` sets.
     ///
     /// A copy holds the same plaintext (its hash is checked against the
     /// part's before it is published) and is swapped in at the same revision
     /// with a new manifest tag; a write that lands first wins and the copy is
-    /// dropped. A row whose manifest does not verify, a frozen row and a part
-    /// that cannot be copied are skipped and retried by the next pass. The
-    /// copy is charged its stored bytes with no quota check, so a full
-    /// account still converts; the overlap ends when the collector frees the
-    /// plaintext part.
+    /// dropped. The copy is charged its stored bytes with no quota check, so
+    /// a full account still converts; the overlap ends when the collector
+    /// frees the plaintext part. A part that fails is tried again after a
+    /// wait that doubles per failure, up to an hour.
     ///
-    /// A frozen row's parts are left alone until it is unfrozen. Once a pass
-    /// finds no plaintext part on any row, frozen or not, `strict` refuses
-    /// plaintext parts on every repository sharing this one's flag.
+    /// What is converted depends on the mode:
+    /// - `encrypt` converts every plaintext part of an unfrozen row, like any
+    ///   write it makes after reading the row.
+    /// - `strict` converts only the plaintext parts of unfrozen rows whose
+    ///   manifest tag verifies: those were written by a node holding the
+    ///   space's key. A row without a tag is not converted (strict refuses
+    ///   it). Once a walk finds no such part left on any row, frozen ones
+    ///   included, the pass stores the completion record
+    ///   (`artifact_part_strict`) and every repository sharing this one's
+    ///   flag, and every node that reads the record, refuses plaintext parts
+    ///   from then on.
+    ///
+    /// A frozen row (SQL store cutover) is converted once it is unfrozen.
     pub async fn reseal_plaintext_parts(
         &self,
+        state: &mut ResealState,
         max_parts: usize,
-    ) -> Result<ResealPass, DatabaseArtifactError> {
+    ) -> Result<ResealProgress, DatabaseArtifactError> {
+        let mut progress = ResealProgress::default();
         if self.conn.get_database_backend() != DbBackend::Postgres {
             self.parts_resealed
                 .store(true, std::sync::atomic::Ordering::Release);
-            return Ok(ResealPass::Complete);
+            progress.complete = true;
+            return Ok(progress);
         }
-        let mut skipped: Vec<String> = Vec::new();
-        let mut last_error = None;
-        let mut resealed = 0usize;
-        for _ in 0..max_parts {
-            let mut sql = String::from(
+        let view = self.at_rest_view();
+        if view.mode == AtRestMode::Off || !view.encrypting {
+            return Err(DatabaseArtifactError::AtRestUnavailable);
+        }
+        let strict = view.mode == AtRestMode::Strict;
+        if strict && self.strict_reseal_recorded(&view).await? {
+            progress.complete = true;
+            return Ok(progress);
+        }
+        let mut scanned = 0usize;
+        while progress.parts + progress.failures.len() < max_parts && scanned < RESEAL_SCAN_LIMIT {
+            let (after, values): (&str, Vec<Value>) = match &state.cursor {
+                None => ("", vec![]),
+                Some([service, space, name, part]) => (
+                    " AND (d.service,d.space,d.name,p.part_id)>($1,$2,$3,$4)",
+                    vec![
+                        service.clone().into(),
+                        space.clone().into(),
+                        name.clone().into(),
+                        part.clone().into(),
+                    ],
+                ),
+            };
+            let sql = format!(
                 "SELECT d.service,d.space,d.name,p.part_id FROM artifact_part p JOIN database_artifact d \
                  ON (d.service,d.space,d.name)=(p.service,p.space,p.name) \
                  AND p.part_id IN (d.checkpoint_part_id,d.delta_part_id) \
-                 WHERE p.encoding IS NULL AND p.state='published' AND NOT d.frozen",
+                 WHERE p.encoding IS NULL AND p.state='published' AND NOT d.frozen{}{after} \
+                 ORDER BY d.service,d.space,d.name,p.part_id LIMIT {RESEAL_BATCH}",
+                if strict { " AND d.manifest IS NOT NULL" } else { "" },
             );
-            if !skipped.is_empty() {
-                let parameters = (1..=skipped.len())
-                    .map(|n| format!("${n}"))
-                    .collect::<Vec<_>>()
-                    .join(",");
-                sql.push_str(&format!(
-                    " AND NOT (p.part_id=ANY(ARRAY[{parameters}]::text[]))"
-                ));
-            }
-            sql.push_str(" ORDER BY d.service,d.space,d.name,p.part_id LIMIT 1");
-            let values = skipped.iter().cloned().map(Into::into).collect();
-            let Some(row) = self.conn.query_one(statement(&sql, values)).await? else {
-                if skipped.is_empty() && !self.plaintext_parts_remain().await? {
-                    self.parts_resealed
-                        .store(true, std::sync::atomic::Ordering::Release);
-                    return Ok(ResealPass::Complete);
-                }
+            let batch = self.conn.query_all(statement(&sql, values)).await?;
+            if batch.is_empty() {
+                // The walk is over: start again on the next pass.
+                state.cursor = None;
+                progress.complete = self.reseal_walk_complete(state, strict, &view).await?;
                 break;
-            };
-            let service: String = row.try_get("", "service")?;
-            let space: String = row.try_get("", "space")?;
-            let name: String = row.try_get("", "name")?;
-            let part_id: String = row.try_get("", "part_id")?;
-            match self.reseal_part(&service, &space, &name, &part_id).await {
-                Ok(true) => resealed += 1,
-                Ok(false) => skipped.push(part_id),
-                Err(error) => {
-                    skipped.push(part_id);
-                    last_error = Some(error);
+            }
+            for row in batch {
+                let key: [String; 4] = [
+                    row.try_get("", "service")?,
+                    row.try_get("", "space")?,
+                    row.try_get("", "name")?,
+                    row.try_get("", "part_id")?,
+                ];
+                scanned += 1;
+                let due = state.due(&key[3], std::time::Instant::now());
+                state.cursor = Some(key.clone());
+                if !due {
+                    if scanned >= RESEAL_SCAN_LIMIT {
+                        break;
+                    }
+                    continue;
+                }
+                let [service, space, name, part_id] = &key;
+                match self
+                    .reseal_part(service, space, name, part_id, strict, state)
+                    .await
+                {
+                    Ok(Some(bytes)) => {
+                        state.retries.remove(part_id);
+                        progress.parts += 1;
+                        progress.bytes += bytes;
+                    }
+                    // The row moved on, or the part was taken first: the next
+                    // walk sees the row as it is then.
+                    Ok(None) => {}
+                    Err(DatabaseArtifactError::AtRestUnavailable) => {
+                        return Err(DatabaseArtifactError::AtRestUnavailable)
+                    }
+                    Err(error) => {
+                        let class = reseal_failure_class(&error);
+                        progress.failures.push(class);
+                        let unreadable = matches!(
+                            error,
+                            DatabaseArtifactError::HashMismatch { .. }
+                                | DatabaseArtifactError::SizeMismatch { .. }
+                                | DatabaseArtifactError::AtRestIntegrity { .. }
+                        );
+                        if matches!(class, "busy" | "changed") {
+                            // Contention: the next walk tries again.
+                        } else {
+                            let failures = state.failed(part_id, unreadable);
+                            if unreadable {
+                                tracing::warn!(
+                                    event = "artifact_part_hash_mismatch",
+                                    stage = "artifact_part_reseal",
+                                    error_class = class,
+                                    failures,
+                                    "Artifact part integrity check failed"
+                                );
+                            } else {
+                                // Named by the log shipper as `sql_artifact_storage_unavailable`.
+                                tracing::warn!(
+                                    service = service.as_str(),
+                                    stage = "artifact_part_reseal",
+                                    error_class = class,
+                                    failures,
+                                    "Database artifact storage unavailable"
+                                );
+                            }
+                        }
+                    }
+                }
+                if progress.parts + progress.failures.len() >= max_parts
+                    || scanned >= RESEAL_SCAN_LIMIT
+                {
+                    break;
                 }
             }
         }
-        match (resealed, last_error) {
-            (0, Some(error)) => Err(error),
-            (0, None) => Ok(ResealPass::Idle),
-            (resealed, _) => Ok(ResealPass::Resealed(resealed)),
-        }
+        Ok(progress)
     }
 
-    /// Whether any row, frozen or not, still points at a plaintext part.
-    async fn plaintext_parts_remain(&self) -> Result<bool, DatabaseArtifactError> {
-        Ok(self
+    /// At the end of a walk: whether no part this mode converts is left,
+    /// apart from parts that cannot be read as stored. In `strict` that is
+    /// recorded (`artifact_part_strict`).
+    async fn reseal_walk_complete(
+        &self,
+        state: &ResealState,
+        strict: bool,
+        view: &AtRestView,
+    ) -> Result<bool, DatabaseArtifactError> {
+        let unreadable = state
+            .retries
+            .values()
+            .filter(|retry| retry.unreadable)
+            .count();
+        let sql = format!(
+            "SELECT p.part_id FROM artifact_part p JOIN database_artifact d \
+             ON (d.service,d.space,d.name)=(p.service,p.space,p.name) \
+             AND p.part_id IN (d.checkpoint_part_id,d.delta_part_id) \
+             WHERE p.encoding IS NULL AND p.state='published'{} LIMIT {}",
+            if strict {
+                " AND d.manifest IS NOT NULL"
+            } else {
+                ""
+            },
+            unreadable + 1,
+        );
+        let left = self.conn.query_all(statement(&sql, vec![])).await?;
+        for row in &left {
+            if !state.unreadable(&row.try_get::<String>("", "part_id")?) {
+                return Ok(false);
+            }
+        }
+        if strict {
+            self.record_strict_reseal(view).await?;
+        }
+        Ok(true)
+    }
+
+    /// Plaintext parts rows still point at (see [`ResealCounts`]).
+    pub async fn reseal_counts(&self) -> Result<ResealCounts, DatabaseArtifactError> {
+        if self.conn.get_database_backend() != DbBackend::Postgres {
+            return Ok(ResealCounts::default());
+        }
+        let row = self
             .conn
             .query_one(statement(
-                "SELECT 1 AS found FROM artifact_part p JOIN database_artifact d \
+                "SELECT count(*) FILTER (WHERE NOT d.frozen AND d.manifest IS NOT NULL) AS tagged,\
+                 count(*) FILTER (WHERE NOT d.frozen AND d.manifest IS NULL) AS untagged,\
+                 count(*) FILTER (WHERE d.frozen) AS frozen \
+                 FROM artifact_part p JOIN database_artifact d \
                  ON (d.service,d.space,d.name)=(p.service,p.space,p.name) \
                  AND p.part_id IN (d.checkpoint_part_id,d.delta_part_id) \
-                 WHERE p.encoding IS NULL AND p.state='published' LIMIT 1",
+                 WHERE p.encoding IS NULL AND p.state='published'",
                 vec![],
             ))
             .await?
-            .is_some())
+            .ok_or(DatabaseArtifactError::ArtifactChanged)?;
+        let count = |column: &str| -> Result<u64, DatabaseArtifactError> {
+            Ok(u64::try_from(row.try_get::<i64>("", column)?).unwrap_or(0))
+        };
+        Ok(ResealCounts {
+            tagged: count("tagged")?,
+            untagged: count("untagged")?,
+            frozen: count("frozen")?,
+        })
     }
 
-    /// Converts one plaintext part; `false` when the row moved on first.
+    /// Whether `strict`'s completion record is stored and valid (or this
+    /// process has seen one). Once seen, it stays seen for the process.
+    pub(super) async fn strict_reseal_recorded(
+        &self,
+        view: &AtRestView,
+    ) -> Result<bool, DatabaseArtifactError> {
+        if self
+            .parts_resealed
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return Ok(true);
+        }
+        if self.conn.get_database_backend() != DbBackend::Postgres {
+            return Ok(false);
+        }
+        let Some(row) = self
+            .conn
+            .query_one(statement(
+                "SELECT tag FROM artifact_part_strict WHERE id=1",
+                vec![],
+            ))
+            .await?
+        else {
+            return Ok(false);
+        };
+        let tag: Vec<u8> = row.try_get("", "tag")?;
+        let key = strict_record_key(view)?;
+        let valid = tokio::task::spawn_blocking(move || {
+            at_rest::open(
+                &key,
+                &BlobIdentity::SqlPartReseal {
+                    state: STRICT_COMPLETE,
+                },
+                tag,
+            )
+            .is_ok_and(|opened| opened.is_empty())
+        })
+        .await
+        .map_err(|error| DatabaseArtifactError::Backend(error.to_string()))?;
+        if !valid {
+            tracing::info!(
+                role = "strict_record",
+                "Stored strict re-seal record does not verify; the re-seal pass runs again"
+            );
+            return Ok(false);
+        }
+        self.parts_resealed
+            .store(true, std::sync::atomic::Ordering::Release);
+        Ok(true)
+    }
+
+    /// Stores `strict`'s completion record, replacing one that does not
+    /// verify, and refuses plaintext parts in this process from now on.
+    async fn record_strict_reseal(&self, view: &AtRestView) -> Result<(), DatabaseArtifactError> {
+        let key = strict_record_key(view)?;
+        let tag = at_rest::seal(
+            &key,
+            &BlobIdentity::SqlPartReseal {
+                state: STRICT_COMPLETE,
+            },
+            Vec::new(),
+        )
+        .map_err(|_| DatabaseArtifactError::PayloadTooLarge(0))?;
+        self.conn
+            .execute(statement(
+                "INSERT INTO artifact_part_strict(id,tag) VALUES(1,$1) \
+                 ON CONFLICT (id) DO UPDATE SET tag=EXCLUDED.tag,recorded_at=statement_timestamp()",
+                vec![tag.into()],
+            ))
+            .await?;
+        self.parts_resealed
+            .store(true, std::sync::atomic::Ordering::Release);
+        Ok(())
+    }
+
+    /// Converts one plaintext part and returns its plaintext size; `None`
+    /// when the row moved on first, or (`strict`) has no manifest tag.
     async fn reseal_part(
         &self,
         service: &str,
         space: &str,
         name: &str,
         old_part: &str,
-    ) -> Result<bool, DatabaseArtifactError> {
+        strict: bool,
+        state: &mut ResealState,
+    ) -> Result<Option<u64>, DatabaseArtifactError> {
         let Some(row) = self
             .conn
             .query_one(statement(
@@ -1431,11 +1820,14 @@ FROM ready ON CONFLICT DO NOTHING"#
             ))
             .await?
         else {
-            return Ok(false);
+            return Ok(None);
         };
         let revision: i64 = row.try_get("", "revision")?;
         let generation: i64 = row.try_get("", "layout_generation")?;
         let tag: Option<Vec<u8>> = row.try_get("", "manifest")?;
+        if strict && tag.is_none() {
+            return Ok(None);
+        }
         let checkpoint_part: String = row.try_get("", "checkpoint_part_id")?;
         let delta_part: Option<String> = row.try_get("", "delta_part_id")?;
         let checkpoint_encoding: Option<i16> = row.try_get("", "checkpoint_encoding")?;
@@ -1448,10 +1840,10 @@ FROM ready ON CONFLICT DO NOTHING"#
         } else if delta_part.as_deref() == Some(old_part) {
             ArtifactPart::Wal
         } else {
-            return Ok(false);
+            return Ok(None);
         };
         let Some(meta) = self.load_meta(service, space, name).await? else {
-            return Ok(false);
+            return Ok(None);
         };
         let (expected_hash, expected_size) = match kind {
             ArtifactPart::Checkpoint => (
@@ -1467,7 +1859,7 @@ FROM ready ON CONFLICT DO NOTHING"#
             || expected_size != size
             || size < 0
         {
-            return Ok(false);
+            return Ok(None);
         }
         let view = self.at_rest_view();
         let key = ArtifactKey {
@@ -1475,8 +1867,12 @@ FROM ready ON CONFLICT DO NOTHING"#
             space,
             name,
         };
-        // The row as stored must verify before it is tagged again: a pass
-        // never turns a changed row into an authenticated one.
+        // The row as stored must verify before it is tagged again, so a pass
+        // never turns a changed row into an authenticated one. In `strict`
+        // the row also carries a tag (checked above): its plaintext parts were
+        // recorded by a node holding the space's key. A row without one was
+        // written in mode `off` and is refused, not converted. `encrypt`
+        // reads such a row and converts it like any write it makes.
         let mut stored = RowManifest::of_meta(key, &meta);
         stored.checkpoint.encoding = checkpoint_encoding;
         if let Some(delta) = stored.delta.as_mut() {
@@ -1532,7 +1928,7 @@ FROM ready ON CONFLICT DO NOTHING"#
             .ok_or(DatabaseArtifactError::ArtifactChanged)?;
         if !reserved.try_get::<bool>("", "admitted")? {
             cleanup.armed = false;
-            return Ok(false);
+            return Ok(None);
         }
         let count = binding.chunk_count as i32;
         let mut hasher = Blake3Hasher::new();
@@ -1573,6 +1969,7 @@ FROM ready ON CONFLICT DO NOTHING"#
                 .ok_or(DatabaseArtifactError::ArtifactChanged)?;
             let plaintext: Vec<u8> = row.try_get("", "payload")?;
             let expected = (size - total).min(CHUNK_BYTES as u64);
+            state.pacer.take(expected).await;
             if plaintext.len() as u64 != expected {
                 return Err(DatabaseArtifactError::SizeMismatch {
                     part: kind.as_str(),
@@ -1604,11 +2001,8 @@ FROM ready ON CONFLICT DO NOTHING"#
                 return Err(DatabaseArtifactError::ArtifactChanged);
             }
         }
+        // The pass logs a mismatch with its failure count.
         if hasher.finalize().to_cid(0x55).to_string() != part_hash {
-            tracing::warn!(
-                event = "artifact_part_hash_mismatch",
-                "Artifact part integrity check failed"
-            );
             return Err(DatabaseArtifactError::HashMismatch {
                 part: kind.as_str(),
             });
@@ -1628,6 +2022,11 @@ FROM ready ON CONFLICT DO NOTHING"#
             .await?;
         if sealed.rows_affected() != 1 {
             return Err(DatabaseArtifactError::ArtifactChanged);
+        }
+        #[cfg(test)]
+        if let Some((reached, resume)) = &state.before_swap {
+            reached.notify_one();
+            resume.notified().await;
         }
         // The same revision and content: the WAL marks stay.
         let scope = self.marked_write_scope(space).await?;
@@ -1659,12 +2058,12 @@ WHERE service=$1 AND space=$2 AND name=$3 AND revision=$7 AND layout_generation=
             .await?
             .rows_affected();
         if published != 1 {
-            return Ok(false);
+            return Ok(None);
         }
         scope.commit().await?;
         cleanup.armed = false;
         self.reap_owner_best_effort(&owner).await;
-        Ok(true)
+        Ok(Some(size))
     }
 }
 
@@ -2191,14 +2590,102 @@ mod tests {
         );
     }
 
-    /// `strict` re-seals the plaintext parts written before it was on, even
-    /// for a full account, keeps reading them until the pass completes and
-    /// refuses plaintext parts afterwards.
+    fn derived(meta: &ArtifactMeta) -> ArtifactExpectation {
+        ArtifactExpectation::Derived {
+            revision: meta.revision,
+            checkpoint_content_hash: meta.checkpoint_content_hash.clone(),
+        }
+    }
+
+    fn freeze(space: &str, frozen: bool) -> String {
+        format!("UPDATE database_artifact SET frozen={frozen} WHERE space='{space}'")
+    }
+
+    async fn read_parts(
+        repo: &SeaOrmDatabaseArtifactRepository,
+        space: &str,
+    ) -> Result<(ArtifactMeta, MemorySink), DatabaseArtifactError> {
+        let mut sink = MemorySink::default();
+        let meta = read_artifact(repo, "sql", space, "main", &mut sink)
+            .await?
+            .expect("the row exists");
+        Ok((meta, sink))
+    }
+
+    /// Runs passes of `max_parts` until one completes; a pass that only met
+    /// contention is run again, as the node's job does. Returns the passes.
+    async fn reseal_until_complete(
+        repo: &SeaOrmDatabaseArtifactRepository,
+        state: &mut ResealState,
+        max_parts: usize,
+    ) -> usize {
+        let mut passes = 0;
+        loop {
+            passes += 1;
+            assert!(passes < 64, "the re-seal pass does not finish");
+            match repo.reseal_plaintext_parts(state, max_parts).await {
+                Ok(progress) if progress.complete => return passes,
+                Ok(progress) => assert!(
+                    progress
+                        .failures
+                        .iter()
+                        .all(|class| matches!(*class, "busy" | "changed")),
+                    "{progress:?}"
+                ),
+                Err(DatabaseArtifactError::ReplacementBusy) => {}
+                Err(error) => panic!("{error:?}"),
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }
+
+    /// Reaps until only `parts` parts are left.
+    async fn reap_down_to(
+        repo: &SeaOrmDatabaseArtifactRepository,
+        fixture: &crate::test_support::PostgresTestSchema,
+        parts: i64,
+    ) {
+        let bound = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            repo.reap_unused_parts_after_lock_timeouts(64)
+                .await
+                .unwrap();
+            let left = stored_bytes(fixture, "SELECT count(*) FROM artifact_part").await;
+            if left == parts {
+                return;
+            }
+            assert!(
+                tokio::time::Instant::now() < bound,
+                "{left} parts left, expected {parts}"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }
+
+    async fn retry_busy<T>(
+        mut write: impl FnMut() -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<T, DatabaseArtifactError>> + Send>,
+        >,
+    ) -> Result<T, DatabaseArtifactError> {
+        for _ in 0..100 {
+            match write().await {
+                Err(DatabaseArtifactError::ReplacementBusy) => {
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+                other => return other,
+            }
+        }
+        Err(DatabaseArtifactError::ReplacementBusy)
+    }
+
+    /// `encrypt` converts every plaintext part of unfrozen rows, tagged or
+    /// not, at the same revision, even for a full account. A frozen row
+    /// waits until it is unfrozen. `encrypt` stores no completion record.
     #[tokio::test]
-    async fn postgres_strict_reseals_plaintext_parts_then_refuses_them() {
+    async fn postgres_encrypt_reseals_plaintext_parts_of_a_full_account() {
         use crate::at_rest::AtRestMode;
         let Some(fixture) = crate::test_support::PostgresTestSchema::new(
-            "postgres_strict_reseals_plaintext_parts_then_refuses_them",
+            "postgres_encrypt_reseals_plaintext_parts_of_a_full_account",
         )
         .await
         else {
@@ -2228,79 +2715,56 @@ mod tests {
             .await
             .unwrap();
         let second = repo
-            .save_wal_snapshot(
-                "sql",
-                space,
-                "main",
-                snapshot(&wal),
-                ArtifactExpectation::Derived {
-                    revision: first.revision,
-                    checkpoint_content_hash: first.checkpoint_content_hash.clone(),
-                },
-            )
+            .save_wal_snapshot("sql", space, "main", snapshot(&wal), derived(&first))
             .await
             .unwrap();
-        source.set(AtRestMode::Strict, true);
-        // Until the pass completes, strict still reads plaintext parts.
-        let mut sink = MemorySink::default();
-        read_artifact(&repo, "sql", space, "main", &mut sink)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(sink.checkpoint, checkpoint);
-        assert!(!repo.parts_resealed());
-        // A frozen row (SQL store cutover) is left alone, and keeps the pass
-        // from completing, until it is unfrozen.
-        let freeze = |frozen: bool| {
-            format!("UPDATE database_artifact SET frozen={frozen} WHERE name='main'")
-        };
+        source.set(AtRestMode::Encrypt, true);
         fixture
             .conn
-            .execute_unprepared(&freeze(true))
+            .execute_unprepared(&freeze(space, true))
+            .await
+            .unwrap();
+        let mut state = ResealState::new(0);
+        assert_eq!(
+            repo.reseal_plaintext_parts(&mut state, 16).await.unwrap(),
+            ResealProgress::default(),
+            "a frozen row is not converted and keeps the pass from completing"
+        );
+        assert_eq!(
+            repo.reseal_counts().await.unwrap(),
+            ResealCounts {
+                frozen: 2,
+                ..Default::default()
+            }
+        );
+        fixture
+            .conn
+            .execute_unprepared(&freeze(space, false))
             .await
             .unwrap();
         assert_eq!(
-            repo.reseal_plaintext_parts(16).await.unwrap(),
-            ResealPass::Idle
-        );
-        assert!(!repo.parts_resealed());
-        assert!(parts_by_hash(&fixture)
-            .await
-            .iter()
-            .all(|(_, encoding, _)| encoding.is_none()));
-        fixture
-            .conn
-            .execute_unprepared(&freeze(false))
-            .await
-            .unwrap();
-        let mut passes = 0;
-        loop {
-            // The previous pass's best-effort reclamation may still hold the
-            // owner's lock; a busy pass is retried, as the node's job does.
-            match repo.reseal_plaintext_parts(1).await {
-                Ok(ResealPass::Complete) => break,
-                Ok(_) | Err(DatabaseArtifactError::ReplacementBusy) => {}
-                Err(error) => panic!("{error:?}"),
+            repo.reseal_counts().await.unwrap(),
+            ResealCounts {
+                untagged: 2,
+                ..Default::default()
             }
-            passes += 1;
-            assert!(passes < 32, "the re-seal pass does not finish");
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
+        );
+        let passes = reseal_until_complete(&repo, &mut state, 1).await;
         assert!(passes >= 2, "one part per pass");
-        assert!(flag.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(repo.reseal_counts().await.unwrap(), ResealCounts::default());
+        assert!(!flag.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(
+            stored_bytes(&fixture, "SELECT count(*) FROM artifact_part_strict").await,
+            0
+        );
         // The same revision and content, now sealed.
-        let mut sink = MemorySink::default();
-        let meta = read_artifact(&repo, "sql", space, "main", &mut sink)
-            .await
-            .unwrap()
-            .unwrap();
+        let (meta, sink) = read_parts(&repo, space).await.unwrap();
         assert_eq!(meta.revision, second.revision);
         assert_eq!(meta.content_hash, second.content_hash);
         assert_eq!(sink.checkpoint, checkpoint);
         assert_eq!(sink.wal.as_ref(), Some(&wal));
-        repo.reap_unused_parts(64).await.unwrap();
+        reap_down_to(&repo, &fixture, 2).await;
         let parts = parts_by_hash(&fixture).await;
-        assert_eq!(parts.len(), 2);
         assert!(parts
             .iter()
             .all(|(_, encoding, balanced)| *encoding == Some(SEALED_PART) && *balanced));
@@ -2318,45 +2782,552 @@ mod tests {
             (sealed, 0),
             "the plaintext parts' charge is released once they are reaped"
         );
-        // The account is over its cap now that its parts are sealed; a
-        // shrinking write still lands.
-        let next = repo
-            .save_wal_snapshot(
+        // The account is over its cap now that its parts are sealed; a write
+        // of the same size still lands, a larger one does not.
+        let same = pattern(wal.len(), 8);
+        let next = retry_busy(|| {
+            let (repo, same, meta) = (repo.clone(), same.clone(), meta.clone());
+            Box::pin(async move {
+                repo.save_wal_snapshot("sql", space, "main", snapshot(&same), derived(&meta))
+                    .await
+            })
+        })
+        .await
+        .unwrap();
+        assert!(next.revision > meta.revision);
+        let grown = pattern(wal.len() + 1, 9);
+        let refused = retry_busy(|| {
+            let (repo, grown, next) = (repo.clone(), grown.clone(), next.clone());
+            Box::pin(async move {
+                repo.save_wal_snapshot("sql", space, "main", snapshot(&grown), derived(&next))
+                    .await
+            })
+        })
+        .await;
+        assert!(
+            matches!(refused, Err(DatabaseArtifactError::StorageLimit)),
+            "{refused:?}"
+        );
+    }
+
+    /// `strict` converts only the plaintext parts of rows whose manifest tag
+    /// verifies, and refuses the plaintext parts of a row without one from
+    /// the start (such a row is what mode `off`, or a part inserted without
+    /// the space's key, leaves). Once a walk finds no tagged plaintext part
+    /// left it stores its completion record: from then on this process, and
+    /// any process that starts later, refuses every plaintext part. A record
+    /// that does not verify is not accepted; the pass stores it again.
+    #[tokio::test]
+    async fn postgres_strict_converts_tagged_rows_and_records_completion() {
+        use crate::at_rest::AtRestMode;
+        let Some(fixture) = crate::test_support::PostgresTestSchema::new(
+            "postgres_strict_converts_tagged_rows_and_records_completion",
+        )
+        .await
+        else {
+            return;
+        };
+        let space = |name: &str| {
+            format!("tinycloud:pkh:eip155:1:0x0000000000000000000000000000000000000001:{name}")
+        };
+        let (tagged, untagged, wal_over_plain, late) = (
+            space("tagged"),
+            space("untagged"),
+            space("wal_over_plain"),
+            space("late"),
+        );
+        let source = sealed_source(AtRestMode::Off, false);
+        let limits = Some(ChunkLimits {
+            artifact_bytes: 8 * CHUNK_BYTES as u64,
+            account_bytes: 64 * CHUNK_BYTES as u64,
+        });
+        let repository = |flag: Arc<std::sync::atomic::AtomicBool>| {
+            SeaOrmDatabaseArtifactRepository::new(fixture.conn.clone())
+                .with_at_rest(source.clone())
+                .with_parts_resealed(flag)
+                .with_chunk_limits(limits)
+        };
+        let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let repo = repository(flag.clone());
+        let checkpoint = pattern(CHUNK_BYTES + 17, 6);
+        let wal = pattern(127, 7);
+        let save = |space: String, payload: Vec<u8>, after: Option<ArtifactMeta>| {
+            let repo = repo.clone();
+            async move {
+                match after {
+                    None => {
+                        repo.save_snapshot(
+                            "sql",
+                            &space,
+                            "main",
+                            snapshot(&payload),
+                            ArtifactExpectation::Absent,
+                        )
+                        .await
+                    }
+                    Some(meta) => {
+                        repo.save_wal_snapshot(
+                            "sql",
+                            &space,
+                            "main",
+                            snapshot(&payload),
+                            derived(&meta),
+                        )
+                        .await
+                    }
+                }
+                .unwrap()
+            }
+        };
+        // Mode off writes untagged rows of plaintext parts.
+        let tagged_first = save(tagged.clone(), checkpoint.clone(), None).await;
+        let untagged_meta = save(untagged.clone(), checkpoint.clone(), None).await;
+        // `encrypt` tags a row over its plaintext checkpoint.
+        source.set(AtRestMode::Encrypt, true);
+        let tagged_meta = save(tagged.clone(), wal.clone(), Some(tagged_first)).await;
+        let wal_first = save(wal_over_plain.clone(), checkpoint.clone(), None).await;
+        // A plaintext WAL over a sealed checkpoint leaves the row untagged.
+        source.set(AtRestMode::Off, false);
+        save(wal_over_plain.clone(), wal.clone(), Some(wal_first)).await;
+        source.set(AtRestMode::Strict, true);
+        let refused = |part: &'static str| {
+            move |result: Result<(ArtifactMeta, MemorySink), DatabaseArtifactError>| {
+                matches!(
+                    result,
+                    Err(DatabaseArtifactError::LegacyPlaintextRefused { part: found }) if found == part
+                )
+            }
+        };
+        // Before completion the tagged row reads; untagged rows never do.
+        let (_, sink) = read_parts(&repo, &tagged).await.unwrap();
+        assert_eq!(sink.checkpoint, checkpoint);
+        assert_eq!(sink.wal.as_ref(), Some(&wal));
+        assert!(refused("checkpoint")(read_parts(&repo, &untagged).await));
+        assert!(refused("wal")(read_parts(&repo, &wal_over_plain).await));
+        // Nor does strict tag a WAL over an untagged plaintext checkpoint.
+        assert!(matches!(
+            repo.save_wal_snapshot(
                 "sql",
-                space,
+                &untagged,
                 "main",
-                snapshot(&wal[..64]),
-                ArtifactExpectation::Derived {
-                    revision: meta.revision,
-                    checkpoint_content_hash: meta.checkpoint_content_hash.clone(),
-                },
+                snapshot(&wal),
+                derived(&untagged_meta)
+            )
+            .await,
+            Err(DatabaseArtifactError::LegacyPlaintextRefused { part: "checkpoint" })
+        ));
+        assert_eq!(
+            repo.reseal_counts().await.unwrap(),
+            ResealCounts {
+                tagged: 1,
+                untagged: 2,
+                frozen: 0
+            }
+        );
+        // A frozen tagged row keeps the pass from completing.
+        fixture
+            .conn
+            .execute_unprepared(&freeze(&tagged, true))
+            .await
+            .unwrap();
+        let mut state = ResealState::new(0);
+        assert_eq!(
+            repo.reseal_plaintext_parts(&mut state, 16).await.unwrap(),
+            ResealProgress::default()
+        );
+        assert!(!flag.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(
+            stored_bytes(&fixture, "SELECT count(*) FROM artifact_part_strict").await,
+            0
+        );
+        fixture
+            .conn
+            .execute_unprepared(&freeze(&tagged, false))
+            .await
+            .unwrap();
+        reseal_until_complete(&repo, &mut state, 1).await;
+        assert!(flag.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(
+            stored_bytes(&fixture, "SELECT count(*) FROM artifact_part_strict").await,
+            1
+        );
+        // The untagged rows' parts are left as they are, and refused.
+        assert_eq!(
+            repo.reseal_counts().await.unwrap(),
+            ResealCounts {
+                tagged: 0,
+                untagged: 2,
+                frozen: 0
+            }
+        );
+        assert!(refused("checkpoint")(read_parts(&repo, &untagged).await));
+        assert!(refused("wal")(read_parts(&repo, &wal_over_plain).await));
+        let (meta, sink) = read_parts(&repo, &tagged).await.unwrap();
+        assert_eq!(meta.revision, tagged_meta.revision);
+        assert_eq!(sink.checkpoint, checkpoint);
+        assert_eq!(sink.wal.as_ref(), Some(&wal));
+
+        // A tagged row with a plaintext part written after completion.
+        source.set(AtRestMode::Off, false);
+        let late_first = save(late.clone(), checkpoint.clone(), None).await;
+        source.set(AtRestMode::Encrypt, true);
+        save(late.clone(), wal.clone(), Some(late_first)).await;
+        source.set(AtRestMode::Strict, true);
+        // A restarted process reads the record and refuses it.
+        let restarted_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let restarted = repository(restarted_flag.clone());
+        assert!(refused("checkpoint")(read_parts(&restarted, &late).await));
+        assert!(restarted_flag.load(std::sync::atomic::Ordering::SeqCst));
+        // Its pass does not start converting again.
+        assert_eq!(
+            restarted
+                .reseal_plaintext_parts(&mut ResealState::new(0), 16)
+                .await
+                .unwrap(),
+            ResealProgress {
+                complete: true,
+                ..Default::default()
+            }
+        );
+        assert_eq!(repo.reseal_counts().await.unwrap().tagged, 1);
+
+        // A changed record is not accepted, so the pass runs again and
+        // stores a valid one.
+        fixture
+            .conn
+            .execute_unprepared(
+                "UPDATE artifact_part_strict SET \
+                 tag=set_byte(tag,octet_length(tag)-1,get_byte(tag,octet_length(tag)-1) # 1)",
             )
             .await
             .unwrap();
-        assert!(next.revision > meta.revision);
-        // A plaintext part written after the pass, e.g. by a node in mode
-        // off, is refused.
-        let late = "tinycloud:pkh:eip155:1:0x0000000000000000000000000000000000000002:late";
-        source.set(AtRestMode::Off, false);
+        let changed = repository(Arc::new(std::sync::atomic::AtomicBool::new(false)));
+        assert!(!changed
+            .strict_reseal_recorded(&changed.at_rest_view())
+            .await
+            .unwrap());
+        reseal_until_complete(&changed, &mut ResealState::new(0), 16).await;
+        assert_eq!(repo.reseal_counts().await.unwrap().tagged, 0);
+        let checked = repository(Arc::new(std::sync::atomic::AtomicBool::new(false)));
+        assert!(checked
+            .strict_reseal_recorded(&checked.at_rest_view())
+            .await
+            .unwrap());
+        assert!(refused("checkpoint")(read_parts(&checked, &untagged).await));
+        let (_, sink) = read_parts(&checked, &late).await.unwrap();
+        assert_eq!(sink.checkpoint, checkpoint);
+    }
+
+    /// A write that lands while a re-seal copy waits to be swapped in wins:
+    /// the swap finds the row moved on, and the copy is dropped with its
+    /// charge.
+    #[tokio::test]
+    async fn postgres_reseal_yields_to_a_racing_write() {
+        use crate::at_rest::AtRestMode;
+        let Some(fixture) = crate::test_support::PostgresTestSchema::new(
+            "postgres_reseal_yields_to_a_racing_write",
+        )
+        .await
+        else {
+            return;
+        };
+        let space = "tinycloud:pkh:eip155:1:0x0000000000000000000000000000000000000001:race";
+        let source = sealed_source(AtRestMode::Off, false);
+        let repo = SeaOrmDatabaseArtifactRepository::new(fixture.conn.clone())
+            .with_at_rest(source.clone())
+            .with_chunk_limits(Some(ChunkLimits {
+                artifact_bytes: 8 * CHUNK_BYTES as u64,
+                account_bytes: 64 * CHUNK_BYTES as u64,
+            }));
+        let first = repo
+            .save_snapshot(
+                "sql",
+                space,
+                "main",
+                snapshot(&pattern(CHUNK_BYTES + 17, 12)),
+                ArtifactExpectation::Absent,
+            )
+            .await
+            .unwrap();
+        source.set(AtRestMode::Encrypt, true);
+        let reached = Arc::new(tokio::sync::Notify::new());
+        let resume = Arc::new(tokio::sync::Notify::new());
+        let mut state = ResealState::new(0);
+        state.before_swap = Some((reached.clone(), resume.clone()));
+        let pass = tokio::spawn({
+            let repo = repo.clone();
+            async move { repo.reseal_plaintext_parts(&mut state, 1).await }
+        });
+        reached.notified().await;
+        let replacement = pattern(CHUNK_BYTES + 3, 13);
+        let written = retry_busy(|| {
+            let (repo, replacement, first) = (repo.clone(), replacement.clone(), first.clone());
+            Box::pin(async move {
+                repo.save_snapshot(
+                    "sql",
+                    space,
+                    "main",
+                    snapshot(&replacement),
+                    derived(&first),
+                )
+                .await
+            })
+        })
+        .await
+        .unwrap();
+        resume.notify_one();
+        let progress = pass.await.unwrap().unwrap();
+        assert_eq!(progress.parts, 0, "{progress:?}");
+        assert!(progress.failures.is_empty(), "{progress:?}");
+        let (meta, sink) = read_parts(&repo, space).await.unwrap();
+        assert_eq!(meta.revision, written.revision);
+        assert_eq!(sink.checkpoint, replacement);
+        reap_down_to(&repo, &fixture, 1).await;
+        let parts = parts_by_hash(&fixture).await;
+        assert_eq!(parts[0].1, Some(SEALED_PART));
+        let sealed = stored_bytes(
+            &fixture,
+            &format!(
+                "artifact_part_stored_bytes({},1::smallint)",
+                replacement.len()
+            ),
+        )
+        .await;
+        assert_eq!(ledger(&fixture).await, (sealed, 0));
+    }
+
+    /// A re-seal copy left behind by a process that stopped mid-copy keeps
+    /// its charge until its lease runs out; the collector then frees it and
+    /// a later pass converts the part.
+    #[tokio::test]
+    async fn postgres_reseal_copy_left_mid_copy_is_reaped_after_its_lease() {
+        use crate::at_rest::AtRestMode;
+        let Some(fixture) = crate::test_support::PostgresTestSchema::new(
+            "postgres_reseal_copy_left_mid_copy_is_reaped_after_its_lease",
+        )
+        .await
+        else {
+            return;
+        };
+        let space = "tinycloud:pkh:eip155:1:0x0000000000000000000000000000000000000001:crash";
+        let copy = "0000000000000000000000000000c0de";
+        let source = sealed_source(AtRestMode::Off, false);
+        let repo = SeaOrmDatabaseArtifactRepository::new(fixture.conn.clone())
+            .with_at_rest(source.clone())
+            .with_chunk_limits(Some(ChunkLimits {
+                artifact_bytes: 8 * CHUNK_BYTES as u64,
+                account_bytes: 64 * CHUNK_BYTES as u64,
+            }));
+        let checkpoint = pattern(2 * CHUNK_BYTES + 5, 10);
         repo.save_snapshot(
             "sql",
-            late,
+            space,
             "main",
-            snapshot(&[9; 64]),
+            snapshot(&checkpoint),
             ArtifactExpectation::Absent,
         )
         .await
         .unwrap();
-        source.set(AtRestMode::Strict, true);
-        assert!(matches!(
-            read_artifact(&repo, "sql", late, "main", &mut MemorySink::default()).await,
-            Err(DatabaseArtifactError::LegacyPlaintextRefused { part: "checkpoint" })
-        ));
-        // Sealed rows still read.
-        read_artifact(&repo, "sql", space, "main", &mut MemorySink::default())
+        source.set(AtRestMode::Encrypt, true);
+        // The copy is reserved and its first chunk written; then the process
+        // stops.
+        let admitted: bool = fixture
+            .conn
+            .query_one(statement(
+                "SELECT artifact_reserve_reseal('sql',$1,'main',$2,\
+                 (SELECT checkpoint_part_id FROM database_artifact WHERE space=$1)) AS admitted",
+                vec![space.into(), copy.into()],
+            ))
             .await
             .unwrap()
+            .unwrap()
+            .try_get("", "admitted")
             .unwrap();
+        assert!(admitted);
+        fixture
+            .conn
+            .execute(statement(
+                INSERT_CHUNK,
+                vec![
+                    "sql".into(),
+                    space.into(),
+                    "main".into(),
+                    copy.into(),
+                    0i32.into(),
+                    vec![1u8; 64].into(),
+                ],
+            ))
+            .await
+            .unwrap();
+        let sealed = stored_bytes(
+            &fixture,
+            &format!(
+                "artifact_part_stored_bytes({},1::smallint)",
+                checkpoint.len()
+            ),
+        )
+        .await;
+        assert_eq!(
+            ledger(&fixture).await,
+            (checkpoint.len() as i64 + sealed, 0)
+        );
+        // While its lease holds, the collector leaves it.
+        repo.reap_unused_parts_after_lock_timeouts(64)
+            .await
+            .unwrap();
+        assert_eq!(
+            stored_bytes(&fixture, "SELECT count(*) FROM artifact_part").await,
+            2
+        );
+        fixture
+            .conn
+            .execute(statement(
+                "UPDATE artifact_part SET lease_until=clock_timestamp()-interval '1 second' \
+                 WHERE part_id=$1",
+                vec![copy.into()],
+            ))
+            .await
+            .unwrap();
+        reap_down_to(&repo, &fixture, 1).await;
+        assert_eq!(ledger(&fixture).await, (checkpoint.len() as i64, 0));
+        reseal_until_complete(&repo, &mut ResealState::new(0), 16).await;
+        reap_down_to(&repo, &fixture, 1).await;
+        let parts = parts_by_hash(&fixture).await;
+        assert_eq!(parts[0].1, Some(SEALED_PART));
+        assert!(parts[0].2);
+        assert_eq!(ledger(&fixture).await, (sealed, 0));
+        let (_, sink) = read_parts(&repo, space).await.unwrap();
+        assert_eq!(sink.checkpoint, checkpoint);
+    }
+
+    /// A part whose stored bytes do not match its hash fails its copy: the
+    /// pass reports it, waits before trying it again, and does not count it
+    /// as left to convert. The failed copy is dropped.
+    #[tokio::test]
+    async fn postgres_reseal_backs_off_a_part_that_fails_its_hash() {
+        use crate::at_rest::AtRestMode;
+        let Some(fixture) = crate::test_support::PostgresTestSchema::new(
+            "postgres_reseal_backs_off_a_part_that_fails_its_hash",
+        )
+        .await
+        else {
+            return;
+        };
+        let space = "tinycloud:pkh:eip155:1:0x0000000000000000000000000000000000000001:mismatch";
+        let source = sealed_source(AtRestMode::Off, false);
+        let repo = SeaOrmDatabaseArtifactRepository::new(fixture.conn.clone())
+            .with_at_rest(source.clone())
+            .with_chunk_limits(Some(ChunkLimits {
+                artifact_bytes: 8 * CHUNK_BYTES as u64,
+                account_bytes: 64 * CHUNK_BYTES as u64,
+            }));
+        repo.save_snapshot(
+            "sql",
+            space,
+            "main",
+            snapshot(&pattern(CHUNK_BYTES + 17, 11)),
+            ArtifactExpectation::Absent,
+        )
+        .await
+        .unwrap();
+        // Simulate storage corruption under the fixture's administrative role.
+        fixture
+            .conn
+            .execute_unprepared(
+                "ALTER TABLE artifact_chunk DISABLE TRIGGER artifact_chunk_guard; \
+                 UPDATE artifact_chunk SET payload=set_byte(payload,0,get_byte(payload,0) # 1) \
+                 WHERE ordinal=0; \
+                 ALTER TABLE artifact_chunk ENABLE TRIGGER artifact_chunk_guard;",
+            )
+            .await
+            .unwrap();
+        source.set(AtRestMode::Encrypt, true);
+        let mut state = ResealState::new(0);
+        let progress = repo.reseal_plaintext_parts(&mut state, 16).await.unwrap();
+        assert_eq!(progress.parts, 0);
+        assert_eq!(progress.failures, vec!["hash_mismatch"]);
+        assert_eq!(state.failing_parts(), 1);
+        // Not tried again yet; nothing else is left to convert.
+        assert_eq!(
+            repo.reseal_plaintext_parts(&mut state, 16).await.unwrap(),
+            ResealProgress {
+                complete: true,
+                ..Default::default()
+            }
+        );
+        assert_eq!(state.failing_parts(), 1);
+        assert_eq!(repo.reseal_counts().await.unwrap().untagged, 1);
+        reap_down_to(&repo, &fixture, 1).await;
+        assert_eq!(ledger(&fixture).await, ((CHUNK_BYTES + 17) as i64, 0));
+    }
+
+    /// A rewrite no larger than what it replaces is admitted when sealing
+    /// it puts a full account over its cap; a larger one is not.
+    #[tokio::test]
+    async fn postgres_encrypt_admits_a_same_size_rewrite_at_cap() {
+        use crate::at_rest::AtRestMode;
+        let Some(fixture) = crate::test_support::PostgresTestSchema::new(
+            "postgres_encrypt_admits_a_same_size_rewrite_at_cap",
+        )
+        .await
+        else {
+            return;
+        };
+        let space = "tinycloud:pkh:eip155:1:0x0000000000000000000000000000000000000001:cap";
+        let size = CHUNK_BYTES + 17;
+        let source = sealed_source(AtRestMode::Off, false);
+        let repo = SeaOrmDatabaseArtifactRepository::new(fixture.conn.clone())
+            .with_at_rest(source.clone())
+            .with_chunk_limits(Some(ChunkLimits {
+                artifact_bytes: 8 * CHUNK_BYTES as u64,
+                account_bytes: size as u64,
+            }));
+        let first = repo
+            .save_snapshot(
+                "sql",
+                space,
+                "main",
+                snapshot(&pattern(size, 14)),
+                ArtifactExpectation::Absent,
+            )
+            .await
+            .unwrap();
+        source.set(AtRestMode::Encrypt, true);
+        let same = pattern(size, 15);
+        let second = repo
+            .save_snapshot("sql", space, "main", snapshot(&same), derived(&first))
+            .await
+            .unwrap();
+        let (_, sink) = read_parts(&repo, space).await.unwrap();
+        assert_eq!(sink.checkpoint, same);
+        let grown = pattern(size + 1, 16);
+        let refused = retry_busy(|| {
+            let (repo, grown, second) = (repo.clone(), grown.clone(), second.clone());
+            Box::pin(async move {
+                repo.save_snapshot("sql", space, "main", snapshot(&grown), derived(&second))
+                    .await
+            })
+        })
+        .await;
+        assert!(
+            matches!(refused, Err(DatabaseArtifactError::StorageLimit)),
+            "{refused:?}"
+        );
+    }
+
+    /// The pacer lets one chunk through at once and then holds the rate.
+    #[tokio::test]
+    async fn reseal_pacer_holds_its_rate() {
+        let mut pacer = Pacer::new(4 * CHUNK_BYTES as u64);
+        let started = std::time::Instant::now();
+        pacer.take(CHUNK_BYTES as u64).await;
+        assert!(started.elapsed() < std::time::Duration::from_millis(200));
+        pacer.take(2 * CHUNK_BYTES as u64).await;
+        assert!(started.elapsed() >= std::time::Duration::from_millis(400));
+        let mut unpaced = Pacer::new(0);
+        let started = std::time::Instant::now();
+        unpaced.take(u64::MAX / 2).await;
+        assert!(started.elapsed() < std::time::Duration::from_millis(100));
     }
 
     #[tokio::test]

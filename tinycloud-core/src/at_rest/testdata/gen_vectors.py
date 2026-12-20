@@ -54,6 +54,8 @@ def context(ident: dict) -> bytes:
         c += lp(struct.pack(">Q", ident["part_size_bytes"]))
         c += lp(struct.pack(">I", ident["chunk_count"]))
         c += lp(struct.pack(">I", ident["ordinal"]))
+    elif p == "sql-part-reseal":
+        c += lp(ident["state"].encode())
     else:
         raise ValueError(p)
     return c
@@ -122,6 +124,7 @@ MANIFEST_NO_DELTA = {"purpose": "sql-manifest", "service": "sqlite", "space": SP
 PART_CHUNK = {"purpose": "sql-part-chunk", "service": "duckdb", "space": SPACE, "name": "notes",
               "kind": "wal", "part_id": "00112233445566778899aabbccddeeff",
               "part_size_bytes": 1048586, "chunk_count": 2, "ordinal": 1}
+PART_RESEAL = {"purpose": "sql-part-reseal", "state": "strict-complete"}
 
 CASES = [
     ("kv-empty", 1, KV, {"hex": ""}),
@@ -135,6 +138,7 @@ CASES = [
     ("sql-manifest-with-delta", 3, MANIFEST, {"hex": ""}),
     ("sql-manifest-no-delta", 3, MANIFEST_NO_DELTA, {"hex": ""}),
     ("sql-part-chunk-last", 5, PART_CHUNK, {"hex": b"last chunk".hex()}),
+    ("sql-part-reseal-strict-complete", 1, PART_RESEAL, {"hex": ""}),
 ]
 MAX_PLAIN = (1 << 32) * SEG  # 2^48: the largest plaintext TCE1 can hold
 U64_MAX = (1 << 64) - 1

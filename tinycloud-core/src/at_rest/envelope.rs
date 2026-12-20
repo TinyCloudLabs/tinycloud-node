@@ -138,6 +138,14 @@ pub enum BlobIdentity<'a> {
         chunk_count: u32,
         ordinal: u32,
     },
+    /// A deployment-wide record of the SQL part re-seal (`checkpoint-parts-v1`
+    /// parts): sealed over an empty plaintext under the key of
+    /// [`derive_sql_part_reseal_key`](super::derive_sql_part_reseal_key), so
+    /// a key-bound tag over `state` (`docs/at-rest/INTERFACES.md` §8).
+    SqlPartReseal {
+        /// `strict-complete`: `strict` refuses every plaintext part.
+        state: &'a str,
+    },
 }
 
 /// One stored part of a SQL artifact as its manifest records it.
@@ -292,6 +300,10 @@ impl BlobIdentity<'_> {
                 push_lp(&mut c, &part_size_bytes.to_be_bytes());
                 push_lp(&mut c, &chunk_count.to_be_bytes());
                 push_lp(&mut c, &ordinal.to_be_bytes());
+            }
+            Self::SqlPartReseal { state } => {
+                push_lp(&mut c, b"sql-part-reseal");
+                push_lp(&mut c, state.as_bytes());
             }
         }
         c
