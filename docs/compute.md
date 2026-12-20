@@ -92,8 +92,13 @@ any other function or schema is refused.
   [Compute with replication](#compute-with-replication)).
 - A call is counted only once a worker slot is free, so a `503 compute_busy`
   response leaves the daily counters unchanged.
-- Compute runs on PostgreSQL or SQLite. A node configured with a MySQL database
-  refuses to start with compute enabled.
+- Compute runs on PostgreSQL and SQLite. On PostgreSQL the counter rows are
+  read `FOR UPDATE` in the admitting transaction; SQLite serializes admissions
+  behind its writer lock. On MySQL compute is no longer refused at startup, and
+  the quota (also `FOR UPDATE`), signing-quota and binding statements have MySQL
+  forms tested against MySQL 8.4. The node's schema migrations do not yet
+  complete on MySQL (`m20230510_101010_init_tables` fails with error 1074), so
+  a MySQL node cannot run compute end to end yet.
 - Compute and `[replication] enabled = true` run together; see
   [Compute with replication](#compute-with-replication).
 

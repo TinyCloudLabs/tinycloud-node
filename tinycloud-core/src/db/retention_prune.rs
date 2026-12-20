@@ -1,4 +1,6 @@
 //! Bounded read-audit invocation and expired/revoked leaf delegation pruners.
+//! With legacy read-audit archiving on, the invocation pruner deletes only
+//! rows the archiver has already archived ([`ReadInvocationPruneScope`]).
 //! The delegation pruner also deletes the `event_order` history entries of
 //! the delegations and revocations it deletes.
 
@@ -6,7 +8,7 @@ use crate::hash::Hash;
 use crate::models::{
     abilities, delegation, delegation_cid_alias, delegation_mode, invocation, owner_share_policy,
     policy_delegation, policy_edge, policy_v3_registration, policy_v3_root, policy_v3_session,
-    revocation, space_purge_shared_residue,
+    read_audit_archived_invocation as archived_invocation, revocation, space_purge_shared_residue,
 };
 use crate::relationships::{invoked_abilities, parent_delegations};
 use sea_orm::{
@@ -19,6 +21,48 @@ use time::OffsetDateTime;
 use tinycloud_auth::ipld_core::cid::Cid;
 
 pub(super) const DELETE_CHUNK_SIZE: usize = 200;
+
+/// Part 2B: an `invocation` row a read-audit prune or the legacy archiver may
+/// touch has no reference from a write, a delete, the current KV state, the
+/// ordering history, an erasure, or purge shared residue.
+pub(super) const INVOCATION_EXCLUSION_SQL: &str = "\
+    NOT EXISTS (SELECT 1 FROM kv_write w WHERE w.invocation = invocation.id) \
+    AND NOT EXISTS (SELECT 1 FROM kv_delete d WHERE d.invocation_id = invocation.id) \
+    AND NOT EXISTS (SELECT 1 FROM kv_delete d2 WHERE d2.deleted_invocation_id = invocation.id) \
+    AND NOT EXISTS (SELECT 1 FROM current_kv ck WHERE ck.invocation = invocation.id) \
+    AND NOT EXISTS (SELECT 1 FROM event_order e WHERE e.event = invocation.id) \
+    AND NOT EXISTS (SELECT 1 FROM kv_erasure ke WHERE ke.delete_invocation = invocation.id) \
+    AND NOT EXISTS (SELECT 1 FROM kv_erasure_release kr WHERE kr.invocation = invocation.id) \
+    AND NOT EXISTS (SELECT 1 FROM space_purge_shared_residue r \
+                    WHERE r.record_kind = 'invocation' AND r.record_id = invocation.id)";
+
+/// The `invocation` row is listed in `read_audit_archived_invocation` with a
+/// verified (or since dropped) manifest, or with no manifest because the
+/// archiver found a space it names purged and had nothing to archive.
+const ARCHIVED_INVOCATION_SQL: &str = "\
+    EXISTS (SELECT 1 FROM read_audit_archived_invocation a \
+            WHERE a.invocation_id = invocation.id \
+            AND (a.archive_id IS NULL OR EXISTS (\
+                SELECT 1 FROM read_audit_archive_manifest m \
+                WHERE m.archive_id = a.archive_id AND m.status IN ('verified', 'dropped'))))";
+
+/// Which expired read invocations the `retention.read_audit_days` prune may
+/// delete.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ReadInvocationPruneScope {
+    /// Every unreferenced read invocation past the cutoff
+    /// (`retention.read_audit_days` without legacy archiving).
+    #[default]
+    Unreferenced,
+    /// Only unreferenced read invocations past the cutoff that the legacy
+    /// archiver has already archived (`read_audit_archived_invocation` row
+    /// whose manifest is verified or dropped, or a purged-space row with
+    /// nothing to archive). Used whenever
+    /// `retention.read_audit_archive.archive_legacy_invocations` is on, even
+    /// in a sweep whose archive step failed or did not run: a row not yet in
+    /// the archive stays until a later sweep archives it.
+    ArchivedOnly,
+}
 
 /// Bounded deletion of unreferenced `invocation` rows older than `older_than`
 /// under [`crate::space_purge_records::operation`].
@@ -35,9 +79,48 @@ pub async fn prune_expired_read_invocations<C: ConnectionTrait + TransactionTrai
     batch_rows: u64,
     max_batches: u32,
 ) -> Result<u64, DbErr> {
+    prune_expired_read_invocations_with(
+        conn,
+        older_than,
+        batch_rows,
+        max_batches,
+        ReadInvocationPruneScope::Unreferenced,
+    )
+    .await
+}
+
+/// [`prune_expired_read_invocations`] limited to `scope`. With
+/// [`ReadInvocationPruneScope::ArchivedOnly`] the candidates are read from
+/// `read_audit_archived_invocation` by its `issued_at` index (so unarchived
+/// rows are never scanned) and every predicate is re-checked on the
+/// `invocation` row under the purge operation lock. Either scope also deletes
+/// the `read_audit_archived_invocation` rows of the invocations it deletes.
+pub async fn prune_expired_read_invocations_with<C: ConnectionTrait + TransactionTrait>(
+    conn: &C,
+    older_than: OffsetDateTime,
+    batch_rows: u64,
+    max_batches: u32,
+    scope: ReadInvocationPruneScope,
+) -> Result<u64, DbErr> {
     if batch_rows == 0 || max_batches == 0 {
         return Ok(0);
     }
+    match scope {
+        ReadInvocationPruneScope::Unreferenced => {
+            prune_unreferenced_read_invocations(conn, older_than, batch_rows, max_batches).await
+        }
+        ReadInvocationPruneScope::ArchivedOnly => {
+            prune_archived_read_invocations(conn, older_than, batch_rows, max_batches).await
+        }
+    }
+}
+
+async fn prune_unreferenced_read_invocations<C: ConnectionTrait + TransactionTrait>(
+    conn: &C,
+    older_than: OffsetDateTime,
+    batch_rows: u64,
+    max_batches: u32,
+) -> Result<u64, DbErr> {
     let mut deleted = 0u64;
     for _ in 0..max_batches {
         let tx = conn.begin().await?;
@@ -46,17 +129,7 @@ pub async fn prune_expired_read_invocations<C: ConnectionTrait + TransactionTrai
             .select_only()
             .column(invocation::Column::Id)
             .filter(invocation::Column::IssuedAt.lt(older_than))
-            .filter(Expr::cust(
-                "NOT EXISTS (SELECT 1 FROM kv_write w WHERE w.invocation = invocation.id) \
-                 AND NOT EXISTS (SELECT 1 FROM kv_delete d WHERE d.invocation_id = invocation.id) \
-                 AND NOT EXISTS (SELECT 1 FROM kv_delete d2 WHERE d2.deleted_invocation_id = invocation.id) \
-                 AND NOT EXISTS (SELECT 1 FROM current_kv ck WHERE ck.invocation = invocation.id) \
-                 AND NOT EXISTS (SELECT 1 FROM event_order e WHERE e.event = invocation.id) \
-                 AND NOT EXISTS (SELECT 1 FROM kv_erasure ke WHERE ke.delete_invocation = invocation.id) \
-                 AND NOT EXISTS (SELECT 1 FROM kv_erasure_release kr WHERE kr.invocation = invocation.id) \
-                 AND NOT EXISTS (SELECT 1 FROM space_purge_shared_residue r \
-                                 WHERE r.record_kind = 'invocation' AND r.record_id = invocation.id)",
-            ))
+            .filter(Expr::cust(INVOCATION_EXCLUSION_SQL))
             .order_by_asc(invocation::Column::IssuedAt)
             .order_by_asc(invocation::Column::Id)
             .limit(batch_rows)
@@ -71,19 +144,8 @@ pub async fn prune_expired_read_invocations<C: ConnectionTrait + TransactionTrai
         let fetched = ids.len() as u64;
         let mut batch_deleted = 0u64;
         for chunk in ids.chunks(DELETE_CHUNK_SIZE) {
-            invoked_abilities::Entity::delete_many()
-                .filter(invoked_abilities::Column::Invocation.is_in(chunk.iter().copied()))
-                .exec(&tx)
-                .await?;
-            parent_delegations::Entity::delete_many()
-                .filter(parent_delegations::Column::Child.is_in(chunk.iter().copied()))
-                .exec(&tx)
-                .await?;
-            batch_deleted += invocation::Entity::delete_many()
-                .filter(invocation::Column::Id.is_in(chunk.iter().copied()))
-                .exec(&tx)
-                .await?
-                .rows_affected;
+            batch_deleted += delete_read_invocations(&tx, chunk).await?;
+            delete_archived_markers(&tx, chunk).await?;
         }
         tx.commit().await?;
         deleted += batch_deleted;
@@ -92,6 +154,122 @@ pub async fn prune_expired_read_invocations<C: ConnectionTrait + TransactionTrai
         }
     }
     Ok(deleted)
+}
+
+async fn prune_archived_read_invocations<C: ConnectionTrait + TransactionTrait>(
+    conn: &C,
+    older_than: OffsetDateTime,
+    batch_rows: u64,
+    max_batches: u32,
+) -> Result<u64, DbErr> {
+    let mut deleted = 0u64;
+    let mut cursor: Option<(OffsetDateTime, Hash)> = None;
+    for _ in 0..max_batches {
+        let tx = conn.begin().await?;
+        crate::space_purge_records::operation(&tx).await?;
+        let mut query = archived_invocation::Entity::find()
+            .select_only()
+            .column(archived_invocation::Column::IssuedAt)
+            .column(archived_invocation::Column::InvocationId)
+            .filter(archived_invocation::Column::IssuedAt.lt(older_than));
+        if let Some((last_ts, last_id)) = cursor {
+            query = query.filter(
+                Condition::any()
+                    .add(archived_invocation::Column::IssuedAt.gt(last_ts))
+                    .add(
+                        Condition::all()
+                            .add(archived_invocation::Column::IssuedAt.eq(last_ts))
+                            .add(archived_invocation::Column::InvocationId.gt(last_id)),
+                    ),
+            );
+        }
+        let candidates: Vec<(OffsetDateTime, Hash)> = query
+            .order_by_asc(archived_invocation::Column::IssuedAt)
+            .order_by_asc(archived_invocation::Column::InvocationId)
+            .limit(batch_rows)
+            .into_tuple()
+            .all(&tx)
+            .await?;
+        let Some(last) = candidates.last().copied() else {
+            tx.commit().await?;
+            break;
+        };
+        let fetched = candidates.len() as u64;
+        cursor = Some(last);
+        let candidate_ids: Vec<Hash> = candidates.into_iter().map(|(_, id)| id).collect();
+        let mut batch_deleted = 0u64;
+        for chunk in candidate_ids.chunks(DELETE_CHUNK_SIZE) {
+            let present: HashSet<Hash> = invocation::Entity::find()
+                .select_only()
+                .column(invocation::Column::Id)
+                .filter(invocation::Column::Id.is_in(chunk.iter().copied()))
+                .into_tuple::<Hash>()
+                .all(&tx)
+                .await?
+                .into_iter()
+                .collect();
+            let safe_ids: Vec<Hash> = invocation::Entity::find()
+                .select_only()
+                .column(invocation::Column::Id)
+                .filter(invocation::Column::Id.is_in(chunk.iter().copied()))
+                .filter(invocation::Column::IssuedAt.lt(older_than))
+                .filter(Expr::cust(INVOCATION_EXCLUSION_SQL))
+                .filter(Expr::cust(ARCHIVED_INVOCATION_SQL))
+                .into_tuple::<Hash>()
+                .all(&tx)
+                .await?;
+            // Markers of invocations already deleted by another path go too.
+            let mut markers: Vec<Hash> = chunk
+                .iter()
+                .copied()
+                .filter(|id| !present.contains(id))
+                .collect();
+            if !safe_ids.is_empty() {
+                batch_deleted += delete_read_invocations(&tx, &safe_ids).await?;
+                markers.extend(safe_ids);
+            }
+            delete_archived_markers(&tx, &markers).await?;
+        }
+        tx.commit().await?;
+        deleted += batch_deleted;
+        if fetched < batch_rows {
+            break;
+        }
+    }
+    Ok(deleted)
+}
+
+/// Delete `ids` from `invocation` and its FK children; returns the
+/// `invocation` rows deleted.
+async fn delete_read_invocations<C: ConnectionTrait>(tx: &C, ids: &[Hash]) -> Result<u64, DbErr> {
+    invoked_abilities::Entity::delete_many()
+        .filter(invoked_abilities::Column::Invocation.is_in(ids.iter().copied()))
+        .exec(tx)
+        .await?;
+    parent_delegations::Entity::delete_many()
+        .filter(parent_delegations::Column::Child.is_in(ids.iter().copied()))
+        .exec(tx)
+        .await?;
+    Ok(invocation::Entity::delete_many()
+        .filter(invocation::Column::Id.is_in(ids.iter().copied()))
+        .exec(tx)
+        .await?
+        .rows_affected)
+}
+
+/// Delete the `read_audit_archived_invocation` rows of `ids`.
+pub(super) async fn delete_archived_markers<C: ConnectionTrait>(
+    tx: &C,
+    ids: &[Hash],
+) -> Result<(), DbErr> {
+    if ids.is_empty() {
+        return Ok(());
+    }
+    archived_invocation::Entity::delete_many()
+        .filter(archived_invocation::Column::InvocationId.is_in(ids.iter().copied()))
+        .exec(tx)
+        .await?;
+    Ok(())
 }
 
 /// Discovery pages read per batch (outside the purge lock).

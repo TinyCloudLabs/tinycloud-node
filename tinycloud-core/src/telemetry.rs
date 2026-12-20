@@ -1,4 +1,7 @@
-use prometheus::{register_histogram_vec, register_int_counter_vec, HistogramVec, IntCounterVec};
+use prometheus::{
+    register_histogram_vec, register_int_counter_vec, register_int_gauge_vec, HistogramVec,
+    IntCounterVec, IntGaugeVec,
+};
 use std::{
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -225,6 +228,58 @@ pub fn observe_db_connection_event(event: DbConnectionEvent) {
     }
 }
 
+/// A sealing feature that waits while the at-rest keyring is locked (an
+/// escrow node before recovery); the `feature` label of
+/// `tinycloud_paused_keys_locked`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum KeysLockedPause {
+    /// `[sql_store]` shadow uploads.
+    SqlStoreShadow,
+    /// The read-audit archive step of the retention sweep.
+    ReadAuditArchive,
+}
+
+impl KeysLockedPause {
+    pub const ALL: [Self; 2] = [Self::SqlStoreShadow, Self::ReadAuditArchive];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::SqlStoreShadow => "sql_store_shadow",
+            Self::ReadAuditArchive => "read_audit_archive",
+        }
+    }
+}
+
+static PAUSED_KEYS_LOCKED: LazyLock<IntGaugeVec> = LazyLock::new(|| {
+    let gauge = register_int_gauge_vec!(
+        "tinycloud_paused_keys_locked",
+        "1 while a feature is paused because the at-rest keys are locked, by feature, else 0.",
+        &["feature"]
+    )
+    .expect("paused-keys-locked gauge should register exactly once");
+    for feature in KeysLockedPause::ALL {
+        gauge.with_label_values(&[feature.as_str()]).set(0);
+    }
+    gauge
+});
+
+/// Record whether `feature` is paused on locked at-rest keys. Set on every
+/// change, whether or not telemetry is served, so the gauge is current when
+/// the metrics endpoint is read.
+pub fn set_paused_keys_locked(feature: KeysLockedPause, paused: bool) {
+    PAUSED_KEYS_LOCKED
+        .with_label_values(&[feature.as_str()])
+        .set(i64::from(paused));
+}
+
+/// The current value of `tinycloud_paused_keys_locked` for `feature`.
+pub fn paused_keys_locked(feature: KeysLockedPause) -> bool {
+    PAUSED_KEYS_LOCKED
+        .with_label_values(&[feature.as_str()])
+        .get()
+        != 0
+}
+
 /// RAII stage timer for spans with many exit points. Defaults to an `Error`
 /// outcome so that any early `?`/`return` inside the guarded region is
 /// recorded as a failure; call [`StageTimer::observe_ok`] at the success
@@ -297,5 +352,39 @@ mod tests {
         assert_eq!(labels.len(), InvocationStage::ALL.len());
         let unique: std::collections::HashSet<&&str> = labels.iter().collect();
         assert_eq!(unique.len(), labels.len(), "stage labels must be unique");
+    }
+
+    /// Every feature has a `0` series once the gauge is touched, so a scrape
+    /// shows the pause as a value rather than as a missing series, and each
+    /// feature's series moves on its own. No other core test sets these.
+    #[test]
+    fn paused_keys_locked_gauge_reports_each_feature() {
+        set_paused_keys_locked(KeysLockedPause::ReadAuditArchive, true);
+        assert!(paused_keys_locked(KeysLockedPause::ReadAuditArchive));
+        assert!(!paused_keys_locked(KeysLockedPause::SqlStoreShadow));
+        let family = prometheus::gather()
+            .into_iter()
+            .find(|family| family.get_name() == "tinycloud_paused_keys_locked")
+            .expect("gauge is registered");
+        let mut series: Vec<(String, i64)> = family
+            .get_metric()
+            .iter()
+            .map(|metric| {
+                (
+                    metric.get_label()[0].get_value().to_owned(),
+                    metric.get_gauge().get_value() as i64,
+                )
+            })
+            .collect();
+        series.sort();
+        assert_eq!(
+            series,
+            [
+                ("read_audit_archive".to_owned(), 1),
+                ("sql_store_shadow".to_owned(), 0)
+            ]
+        );
+        set_paused_keys_locked(KeysLockedPause::ReadAuditArchive, false);
+        assert!(!paused_keys_locked(KeysLockedPause::ReadAuditArchive));
     }
 }

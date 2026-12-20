@@ -364,6 +364,7 @@ fn parse_copy_back_target(target: Option<&str>) -> Result<CopyBackTarget, (Statu
 fn cutover_error_status(err: &CutoverError) -> Status {
     match err {
         CutoverError::CutoversPaused
+        | CutoverError::KeysLocked
         | CutoverError::Sql(SqlError::Unavailable | SqlError::Busy(_))
         | CutoverError::Store(_) => Status::ServiceUnavailable,
         CutoverError::SpaceDeleted => Status::Gone,
@@ -391,6 +392,7 @@ fn cutover_error_status(err: &CutoverError) -> Status {
 fn cutover_error_public_message(err: &CutoverError) -> &'static str {
     match err {
         CutoverError::CutoversPaused => "cutovers are paused",
+        CutoverError::KeysLocked => "at-rest keys are locked",
         CutoverError::AlreadyInFlight => "cutover or copy-back already in flight",
         CutoverError::StoreNotConditionalPut => "object store conditional put required",
         CutoverError::ActiveNodesLackFreeze => "active cluster nodes do not all support freeze",

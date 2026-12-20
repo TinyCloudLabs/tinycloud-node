@@ -1959,3 +1959,150 @@ async fn cutover_preflight_checks_plaintext_size_not_ciphertext_overhead() {
     coord.cutover(&rig.space, DB).await.unwrap();
     let _ = scheduler.drain(Duration::from_secs(1)).await;
 }
+
+/// A provider that starts locked, like an escrow node waiting for recovery,
+/// and unlocks in place when the holders' shares arrive.
+struct UnlockableKeys {
+    inner: crate::at_rest::FixedKeyProvider,
+    locked: AtomicBool,
+}
+
+#[async_trait]
+impl crate::at_rest::DataKeyProvider for UnlockableKeys {
+    async fn current_key(
+        &self,
+        space: &str,
+    ) -> Result<crate::at_rest::DataKey, crate::at_rest::DataKeyError> {
+        if self.locked.load(AtomicOrdering::Acquire) {
+            return Err(crate::at_rest::DataKeyError::Locked);
+        }
+        self.inner.current_key(space).await
+    }
+
+    async fn key(
+        &self,
+        space: &str,
+        dek_id: crate::at_rest::DekId,
+    ) -> Result<crate::at_rest::DataKey, crate::at_rest::DataKeyError> {
+        if self.locked.load(AtomicOrdering::Acquire) {
+            return Err(crate::at_rest::DataKeyError::Locked);
+        }
+        self.inner.key(space, dek_id).await
+    }
+
+    fn object_name_key(
+        &self,
+    ) -> Result<crate::at_rest::ObjectNameKey, crate::at_rest::DataKeyError> {
+        if self.locked.load(AtomicOrdering::Acquire) {
+            return Err(crate::at_rest::DataKeyError::Locked);
+        }
+        self.inner.object_name_key()
+    }
+}
+
+/// A node that boots with its at-rest keyring locked keeps serving SQL: shadow
+/// uploads, cutovers and copy-backs wait, nothing is uploaded unencrypted, and
+/// everything resumes once the keyring unlocks without a restart.
+#[tokio::test]
+async fn locked_keys_pause_shadow_uploads_and_cutovers_until_unlock() {
+    let rig = Rig::sqlite("locked-keys-pause").await;
+    rig.set_shadow_mode().await;
+    let keys = Arc::new(UnlockableKeys {
+        inner: crate::at_rest::FixedKeyProvider::new([0x5a; 32]),
+        locked: AtomicBool::new(true),
+    });
+    let provider: Arc<dyn crate::at_rest::DataKeyProvider> = keys.clone();
+    let service = rig.service(0);
+    let pg = PgArtifactSource::new(rig.repo.clone());
+    let local = LocalFileSource::new(service.clone(), rig.gate.clone());
+    let source = Arc::new(RoutedSource::new(pg, local));
+    let scheduler = spawn_with_mode_gate(
+        crate::sql::store::shadow::scheduler::ShadowDeps {
+            control: rig.control.clone(),
+            manifest: Arc::new(DbSqlManifest::new(rig.control.clone())),
+            store: rig.store.clone(),
+            source,
+            disk: rig.disk.clone(),
+            board: rig.board.clone(),
+            metrics: Arc::new(NoopMetrics),
+            encryption: Some(provider.clone()),
+        },
+        SchedulerConfig {
+            policy: Policy {
+                interval: Duration::ZERO,
+                backoff_base: Duration::from_millis(10),
+                backoff_max: Duration::from_millis(50),
+            },
+            tick: Duration::from_millis(5),
+            scan_every: Duration::from_millis(20),
+            ..Default::default()
+        },
+        rig.gate.clone(),
+    );
+
+    // Writes succeed while the keys are locked.
+    exec_sql(&service, &rig.space, "CREATE TABLE items (v TEXT NOT NULL)")
+        .await
+        .unwrap();
+    exec_sql(&service, &rig.space, "INSERT INTO items (v) VALUES ('one')")
+        .await
+        .unwrap();
+    let rev = rig
+        .repo
+        .load_meta("sql", &rig.space.to_string(), DB)
+        .await
+        .unwrap()
+        .unwrap()
+        .revision;
+
+    // Many scheduler ticks pass; nothing is uploaded, sealed or plaintext.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let (s, db_ref) = rig.db_ref();
+    let manifest = DbSqlManifest::new(rig.control.clone());
+    assert!(manifest
+        .list_objects(&db_ref, None)
+        .await
+        .unwrap()
+        .is_empty());
+    assert!(!scheduler.is_database_clean(&s, DB).await.unwrap_or(false));
+
+    let coord = CutoverCoordinator::new(
+        CutoverDeps {
+            control: rig.control.clone(),
+            store: rig.store.clone(),
+            sql_service: service.clone(),
+            disk: rig.disk.clone(),
+            node_id: NODE_A.to_string(),
+            scheduler: Some(scheduler.clean_probe()),
+            allowlist: SpaceAllowlist::new([rig.space.to_string()]),
+            restore_metrics: default_restore_metrics(),
+            encryption: Some(provider.clone()),
+        },
+        CutoverConfig::default(),
+    );
+    assert!(coord.keys_locked());
+    let err = coord.cutover(&rig.space, DB).await.unwrap_err();
+    assert!(matches!(err, CutoverError::KeysLocked), "{err:?}");
+    let err = coord
+        .copy_back(&rig.space, DB, CopyBackTarget::Shadow)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, CutoverError::KeysLocked), "{err:?}");
+    // The paused state is derived from the keys; the operator kill switch
+    // is untouched.
+    assert!(!coord.cutovers_paused());
+
+    // Escrow recovery unlocks the keyring in place: uploads and cutovers
+    // resume without a restart, and every object is sealed.
+    keys.locked.store(false, AtomicOrdering::Release);
+    rig.wait_for_clean(&scheduler, rev).await;
+    assert!(!coord.keys_locked());
+    let report = coord.cutover(&rig.space, DB).await.unwrap();
+    assert!(report.seed_seq > rev as u64);
+    let objects = manifest.list_objects(&db_ref, None).await.unwrap();
+    assert!(!objects.is_empty());
+    for rec in &objects {
+        assert_eq!(rec.encoding, crate::at_rest::PayloadEncoding::Tce1);
+    }
+    let _ = scheduler.drain(Duration::from_secs(1)).await;
+}

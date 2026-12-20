@@ -3464,15 +3464,24 @@ mod tests {
                 attempt_id VARCHAR(32) NOT NULL, generation BIGINT NOT NULL,
                 created_at DATETIME(6) NOT NULL, retry_after DATETIME(6) NULL,
                 PRIMARY KEY (space, value, attempt_id))",
-            "CREATE TABLE kv_write (space VARCHAR(191), value VARBINARY(34),
+            "CREATE TABLE kv_write (space VARCHAR(191), `key` VARCHAR(255),
+                invocation VARBINARY(34), value VARBINARY(34),
                 generation BIGINT NOT NULL DEFAULT 0, seq BIGINT NOT NULL, INDEX (space, value))",
             "CREATE TABLE current_kv (space VARCHAR(191), value VARBINARY(34),
-                generation BIGINT NOT NULL DEFAULT 0, seq BIGINT NOT NULL, INDEX (space, value))",
+                generation BIGINT NOT NULL DEFAULT 0, deleted BOOLEAN NOT NULL DEFAULT FALSE,
+                seq BIGINT NOT NULL, INDEX (space, value))",
         ] {
             db.execute(Statement::from_string(DbBackend::MySql, ddl))
                 .await
                 .unwrap();
         }
+        // The reference check excludes KV rows released by erasure.
+        sea_orm_migration::MigrationTrait::up(
+            &crate::migrations::m20261206_000000_kv_erasure_counts::Migration,
+            &sea_orm_migration::SchemaManager::new(&db),
+        )
+        .await
+        .unwrap();
         let inner = Arc::new(MemoryStore::default());
         let store = InterruptedDelete::new(inner.clone());
         let space = space();

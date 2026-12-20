@@ -341,6 +341,8 @@ struct Scheduler {
     breaker: Breaker,
     spend: Spend,
     last_scan: Option<Instant>,
+    /// Uploads are paused because the at-rest keyring is locked.
+    keys_locked: bool,
 }
 
 impl Scheduler {
@@ -379,8 +381,41 @@ impl Scheduler {
                 bytes: HashMap::new(),
             },
             last_scan: None,
+            keys_locked: false,
             config,
         }
+    }
+
+    /// Whether uploads must wait for the at-rest keyring. A node that booted
+    /// locked (escrow recovery pending) keeps its provider; sealing would
+    /// fail, so no upload starts until the keys unlock. Logged once per
+    /// change and reported as `tinycloud_paused_keys_locked{feature=
+    /// "sql_store_shadow"}`.
+    fn uploads_wait_for_keys(&mut self) -> bool {
+        let locked = self
+            .deps
+            .encryption
+            .as_ref()
+            .is_some_and(|provider| provider.object_name_key().is_err());
+        if locked != self.keys_locked {
+            self.keys_locked = locked;
+            crate::telemetry::set_paused_keys_locked(
+                crate::telemetry::KeysLockedPause::SqlStoreShadow,
+                locked,
+            );
+            if locked {
+                tracing::info!(
+                    event = "sql_store_shadow_paused_keys_locked",
+                    "sql_store shadow uploads paused: at-rest keys are locked"
+                );
+            } else {
+                tracing::info!(
+                    event = "sql_store_shadow_resumed_keys_unlocked",
+                    "sql_store shadow uploads resumed: at-rest keys are unlocked"
+                );
+            }
+        }
+        locked
     }
 
     async fn run(
@@ -715,9 +750,10 @@ impl Scheduler {
         self.roll_day(now);
         let open = self.breaker.is_open(now);
         self.deps.metrics.breaker_open(open);
+        let keys_locked = self.uploads_wait_for_keys();
         let keys: Vec<DbKey> = self.machines.keys().cloned().collect();
         for key in keys {
-            let permit = !open && self.jobs.len() < self.config.max_jobs.max(1);
+            let permit = !open && !keys_locked && self.jobs.len() < self.config.max_jobs.max(1);
             self.feed(&key, Event::Tick { permit }, now);
         }
         let dirty = self

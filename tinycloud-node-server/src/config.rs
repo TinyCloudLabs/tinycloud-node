@@ -182,6 +182,50 @@ impl std::fmt::Debug for PurgeLedgerKeys {
 }
 
 impl Config {
+    /// Resolve and validate `[database.tls]`. Call after `storage.resolve()`.
+    ///
+    /// `share_email.postgres_tls` is a deprecated alias, read whether or not
+    /// share email is enabled. When `database.tls` is left at its default
+    /// and the alias is set, the alias is copied into `database.tls`. When
+    /// both are set and differ, `database.tls` wins, except that the node
+    /// refuses to start when the alias asks for `verify-full` and
+    /// `database.tls` does not: dropping an enforcement the operator
+    /// configured is never a silent precedence rule. Each case logs a
+    /// warning.
+    ///
+    /// On a node whose database is not PostgreSQL a non-default policy is
+    /// ignored and logged.
+    pub fn resolve_database_tls(&mut self) -> Result<(), &'static str> {
+        let legacy = DatabaseTlsConfig::from(&self.share_email.postgres_tls);
+        let default = DatabaseTlsConfig::default();
+        if legacy != default {
+            if self.database.tls == default {
+                ::tracing::info!(
+                    "share_email.postgres_tls is deprecated; its value now configures database.tls (TINYCLOUD_DATABASE__TLS__*), which should be set instead"
+                );
+                self.database.tls = legacy;
+            } else if self.database.tls == legacy {
+                ::tracing::info!(
+                    "share_email.postgres_tls is deprecated and repeats database.tls; remove it"
+                );
+            } else if legacy.enforces_verify_full() && !self.database.tls.enforces_verify_full() {
+                return Err("share_email.postgres_tls (deprecated) sets sslmode = \"verify-full\" but database.tls does not; set database.tls.sslmode = \"verify-full\" or remove the deprecated setting");
+            } else {
+                ::tracing::info!(
+                    "share_email.postgres_tls is deprecated and differs from database.tls; database.tls is used"
+                );
+            }
+        }
+        let database = self.storage.database();
+        if !is_postgres_database(database) {
+            if self.database.tls != default {
+                ::tracing::info!("database.tls is ignored: the node database is not PostgreSQL");
+            }
+            return Ok(());
+        }
+        self.database.tls.validate_for_postgres(database)
+    }
+
     /// Space lifecycle is on when `host_id` and `purge_ledger_keys` are both
     /// set, and off when both are absent. Call after `storage.resolve()`.
     /// Messages never carry the key value.
@@ -268,14 +312,14 @@ impl Config {
     }
 
     /// Fail closed unless at-rest encryption is configured before `[sql_store]` uploads run,
-    /// or `sql_store.allow_plaintext` is explicitly opted in for local/dev testing.
+    /// or the operator has chosen plaintext uploads with `sql_store.allow_plaintext = true`.
     pub fn validate_sql_store_encryption(&self) -> Result<(), String> {
         if self.sql_store.enabled
             && !self.sql_store.allow_plaintext
             && !crate::at_rest::enabled(&self.at_rest)
         {
             return Err(
-                "sql_store.enabled = true requires at_rest encryption to be enabled and unlocked (or set sql_store.allow_plaintext = true for unencrypted tests)"
+                "sql_store.enabled = true requires at_rest encryption to be enabled and unlocked (or set sql_store.allow_plaintext = true to upload SQL objects unencrypted)"
                     .into(),
             );
         }
@@ -651,18 +695,16 @@ fn default_share_readiness_max_age() -> u64 {
     300
 }
 
-/// PostgreSQL TLS settings used by the enabled share-email runtime.  The
-/// default is intentionally disabled so existing SQLite development nodes do
-/// not change behavior; a PostgreSQL-backed enabled deployment must set the
-/// exact `verify-full` mode.
+/// Deprecated alias of `[database.tls]` ([`DatabaseTlsConfig`]), kept so an
+/// existing `TINYCLOUD_SHARE_EMAIL__POSTGRES_TLS__*` setting keeps its effect.
+/// [`Config::resolve_database_tls`] copies it into `database.tls` when that is
+/// left at its default, whether or not share email is enabled. Share email
+/// itself places no requirement on the node's database connection.
 #[derive(Serialize, Deserialize, Debug, Clone, Hash, PartialEq, Eq)]
 pub struct ShareEmailPostgresTlsConfig {
     #[serde(default = "default_share_postgres_sslmode")]
     pub sslmode: String,
-    /// Optional private CA bundle. When set it must resolve to an existing
-    /// file and the connection pins to it. When unset (TC-363) `verify-full`
-    /// is satisfied by sqlx's default public root set, which is what a managed
-    /// provider with a publicly chained certificate needs.
+    /// Deprecated alias of `database.tls.root_cert_path`.
     #[serde(default)]
     pub root_cert_path: Option<String>,
 }
@@ -1009,64 +1051,6 @@ impl ShareEmailConfig {
         }
         Ok(())
     }
-
-    /// Validate settings that depend on the resolved node database.  This is
-    /// called before any connection is opened, so an enabled PostgreSQL
-    /// deployment cannot accidentally start with an unauthenticated TLS mode
-    /// or a CA bundle path that does not resolve.
-    pub fn validate_for_database(&self, database: &str) -> Result<(), &'static str> {
-        self.validate()?;
-        self.validate_database_tls(database)
-    }
-
-    /// Validates settings that depend on the resolved node database for the
-    /// v2/database (policy-sharing) startup path, without requiring the
-    /// legacy v1 `authority_material_path`. See [`Self::validate_v2`].
-    pub fn validate_for_v2_database(&self, database: &str) -> Result<(), &'static str> {
-        self.validate_v2()?;
-        self.validate_database_tls(database)
-    }
-
-    /// TC-363: `verify-full` is still mandatory — nothing here accepts
-    /// `require`, `prefer` or a missing `sslmode`, so the server certificate
-    /// is always chain- *and* hostname-verified.
-    ///
-    /// What changed is the *source of the trust roots*. The validator used to
-    /// also require an explicit `root_cert_path` pointing at an existing file,
-    /// which made a managed provider whose certificate chains to a public CA
-    /// impossible to configure at all: there is no private bundle to point at.
-    /// With no path configured the connection verifies against sqlx's default
-    /// roots (the compiled-in webpki/Mozilla CA set), which is a strictly
-    /// larger, publicly audited trust anchor set — not a weaker check. An
-    /// explicitly configured bundle is still honoured, and still has to exist,
-    /// so private-CA deployments keep pinning to exactly one root.
-    fn validate_database_tls(&self, database: &str) -> Result<(), &'static str> {
-        if !self.enabled {
-            return Ok(());
-        }
-        if is_postgres_database(database) {
-            if self.postgres_tls.sslmode != "verify-full"
-                || !database_has_query(database, "sslmode", "verify-full")
-                || database_has_forbidden_query(database)
-            {
-                return Err("share email PostgreSQL requires sslmode=verify-full");
-            }
-            if let Some(root_cert) = self.postgres_tls.root_cert_path.as_deref() {
-                if root_cert.trim().is_empty()
-                    || !fs::metadata(root_cert)
-                        .map(|metadata| metadata.is_file())
-                        .unwrap_or(false)
-                {
-                    return Err("share email PostgreSQL CA bundle is missing");
-                }
-            }
-        } else if self.postgres_tls.sslmode != "disabled"
-            || self.postgres_tls.root_cert_path.is_some()
-        {
-            return Err("share email PostgreSQL TLS settings require a PostgreSQL database");
-        }
-        Ok(())
-    }
 }
 
 #[derive(Deserialize, Debug, Clone)]
@@ -1382,42 +1366,6 @@ fn is_supported_sql_store_database(database: &str) -> bool {
     )
 }
 
-fn database_has_query(database: &str, expected_key: &str, expected_value: &str) -> bool {
-    let Some((_, query)) = database.split_once('?') else {
-        return false;
-    };
-    let mut found = None;
-    for pair in query.split('&') {
-        let Some((key, value)) = pair.split_once('=') else {
-            continue;
-        };
-        if key == expected_key {
-            if found.is_some() {
-                return false;
-            }
-            found = Some(value);
-        }
-    }
-    found == Some(expected_value)
-}
-
-fn database_has_forbidden_query(database: &str) -> bool {
-    const FORBIDDEN: [&str; 6] = [
-        "sslrootcert",
-        "sslcert",
-        "sslkey",
-        "sslpassword",
-        "sslcrl",
-        "hostaddr",
-    ];
-    database.split_once('?').is_some_and(|(_, query)| {
-        query.split('&').any(|pair| {
-            pair.split_once('=')
-                .is_some_and(|(key, _)| FORBIDDEN.contains(&key))
-        })
-    })
-}
-
 #[derive(Serialize, Deserialize, Debug, Clone, Hash, PartialEq, Eq)]
 pub struct PublicSpacesConfig {
     #[serde(default = "default_rate_limit_per_minute")]
@@ -1706,6 +1654,10 @@ pub struct RetentionConfig {
     /// `prune_invocation_parent_edges` is `true` (default `10`).
     #[serde(default = "default_retention_max_batches_per_sweep")]
     pub max_batches_per_sweep: u32,
+    /// Delete unreferenced read invocations older than this many days. With
+    /// `read_audit_archive.archive_legacy_invocations` on, only invocations
+    /// the archiver has already archived are deleted; the others stay until a
+    /// later sweep archives them.
     #[serde(default)]
     pub read_audit_days: Option<u32>,
     #[serde(default)]
@@ -1815,12 +1767,6 @@ impl RetentionConfig {
         if cfg.archive_legacy_invocations && !cfg.enabled {
             return Err(
                 "retention.read_audit_archive.archive_legacy_invocations requires retention.read_audit_archive.enabled = true"
-                    .into(),
-            );
-        }
-        if cfg.archive_legacy_invocations && self.read_audit_days.is_some() {
-            return Err(
-                "retention.read_audit_archive.archive_legacy_invocations cannot be combined with retention.read_audit_days"
                     .into(),
             );
         }
@@ -2012,7 +1958,9 @@ pub struct SqlStoreConfig {
     /// Disk bytes the local upload spool may hold. Captures are shed before the spool would exceed this.
     #[serde(default = "default_sql_store_spool_cap")]
     pub spool_cap: ByteUnit,
-    /// Allow plaintext SQL store uploads when `at_rest` keys are absent (off by default, fail closed).
+    /// Operator choice: upload SQL objects unencrypted while `at_rest` is disabled.
+    /// Off by default (fail closed). It never downgrades a node whose `at_rest`
+    /// is configured: a locked keyring pauses uploads instead.
     #[serde(default)]
     pub allow_plaintext: bool,
 }
@@ -2986,6 +2934,174 @@ pub struct DatabaseConfig {
     /// pool. PostgreSQL only; SQLite audit batches share the writer lock.
     #[serde(default = "default_database_read_audit_connections")]
     pub read_audit_connections: u32,
+    /// The node-side TLS policy for the PostgreSQL connections (`[database.tls]`,
+    /// env `TINYCLOUD_DATABASE__TLS__SSLMODE` and
+    /// `TINYCLOUD_DATABASE__TLS__ROOT_CERT_PATH`). Applies to the main and the
+    /// read-audit pools. See [`DatabaseTlsConfig`].
+    #[serde(default)]
+    pub tls: DatabaseTlsConfig,
+}
+
+/// `[database.tls]`: the node-side TLS policy for its PostgreSQL connections.
+///
+/// `sslmode` is `"disabled"` (the default: no node-side policy, the database
+/// URL decides) or `"verify-full"` (the node refuses to start unless a
+/// connection that leaves the host verifies the server certificate's chain
+/// and host name). No other value is accepted, so a weaker mode such as
+/// `require` or `verify-ca` cannot be configured in the belief that it is
+/// enforced.
+///
+/// Under `verify-full`, a URL whose target leaves the host must carry exactly
+/// one `sslmode=verify-full`, and the pools also set that mode on the driver.
+/// Client certificates (`sslcert`, `sslkey`) are allowed; `sslrootcert` (use
+/// `root_cert_path`), `sslpassword`, `sslcrl` and `hostaddr` are refused. A
+/// unix socket, `localhost` or loopback address target is exempt from the
+/// mode requirement, since it never leaves the host. The target is the one the
+/// driver resolves from the URL (sqlx's `PgConnectOptions`).
+///
+/// `root_cert_path` optionally names a private CA bundle; when set it must be
+/// an existing file, and both pools trust it in addition to sqlx's default
+/// public root set. Unset, `verify-full` verifies against that default set
+/// (TC-363), which is what a managed provider with a publicly chained
+/// certificate needs.
+///
+/// On a node whose database is not PostgreSQL the block is ignored with a
+/// startup warning. `share_email.postgres_tls` is a deprecated alias,
+/// resolved by [`Config::resolve_database_tls`].
+#[derive(Serialize, Deserialize, Debug, Clone, Hash, PartialEq, Eq)]
+pub struct DatabaseTlsConfig {
+    #[serde(default = "default_database_tls_sslmode")]
+    pub sslmode: String,
+    #[serde(default)]
+    pub root_cert_path: Option<String>,
+}
+
+const DATABASE_TLS_DISABLED: &str = "disabled";
+const DATABASE_TLS_VERIFY_FULL: &str = "verify-full";
+
+fn default_database_tls_sslmode() -> String {
+    DATABASE_TLS_DISABLED.to_owned()
+}
+
+impl Default for DatabaseTlsConfig {
+    fn default() -> Self {
+        Self {
+            sslmode: default_database_tls_sslmode(),
+            root_cert_path: None,
+        }
+    }
+}
+
+impl From<&ShareEmailPostgresTlsConfig> for DatabaseTlsConfig {
+    fn from(legacy: &ShareEmailPostgresTlsConfig) -> Self {
+        Self {
+            sslmode: legacy.sslmode.clone(),
+            root_cert_path: legacy.root_cert_path.clone(),
+        }
+    }
+}
+
+/// URL parameters refused under `verify-full`: a second trust root next to
+/// `root_cert_path` (sqlx reads all three spellings), settings the driver does
+/// not support, and `hostaddr`, which replaces the host the certificate is
+/// checked against.
+const DATABASE_TLS_FORBIDDEN_QUERY: [&str; 7] = [
+    "sslrootcert",
+    "ssl-root-cert",
+    "ssl-ca",
+    "sslpassword",
+    "sslcrl",
+    "sslcrldir",
+    "hostaddr",
+];
+
+impl DatabaseTlsConfig {
+    /// Whether the node enforces `verify-full`.
+    pub fn enforces_verify_full(&self) -> bool {
+        self.sslmode == DATABASE_TLS_VERIFY_FULL
+    }
+
+    /// Validate the policy against the node's PostgreSQL URL. Called before
+    /// any connection is opened.
+    pub fn validate_for_postgres(&self, database: &str) -> Result<(), &'static str> {
+        use tinycloud_core::sea_orm::sqlx::postgres::{PgConnectOptions, PgSslMode};
+
+        if self.sslmode != DATABASE_TLS_DISABLED && self.sslmode != DATABASE_TLS_VERIFY_FULL {
+            return Err("database.tls.sslmode must be \"disabled\" or \"verify-full\"");
+        }
+        if let Some(root_cert) = self.root_cert_path.as_deref() {
+            if root_cert.trim().is_empty()
+                || !fs::metadata(root_cert)
+                    .map(|metadata| metadata.is_file())
+                    .unwrap_or(false)
+            {
+                return Err("database.tls.root_cert_path must name an existing file");
+            }
+        }
+        if !self.enforces_verify_full() {
+            return Ok(());
+        }
+        // The keys as the driver reads them (percent-decoded), checked before
+        // the driver parses the URL.
+        let url: sqlx_core::Url = database
+            .parse()
+            .map_err(|_| "database URL is not a valid PostgreSQL URL")?;
+        let mut sslmode_count = 0usize;
+        for (key, _) in url.query_pairs() {
+            if DATABASE_TLS_FORBIDDEN_QUERY.contains(&key.as_ref()) {
+                return Err("database.tls.sslmode = \"verify-full\" refuses sslrootcert, ssl-root-cert, ssl-ca, sslpassword, sslcrl, sslcrldir and hostaddr in the database URL; set database.tls.root_cert_path for a private CA");
+            }
+            if key == "sslmode" || key == "ssl-mode" {
+                sslmode_count += 1;
+            }
+        }
+        let options: PgConnectOptions = database
+            .parse()
+            .map_err(|_| "database URL is not a valid PostgreSQL URL")?;
+        if is_local_postgres_target(&options) {
+            return Ok(());
+        }
+        if sslmode_count != 1 || !matches!(options.get_ssl_mode(), PgSslMode::VerifyFull) {
+            return Err("database.tls.sslmode = \"verify-full\" requires the database URL to carry exactly one sslmode=verify-full");
+        }
+        Ok(())
+    }
+
+    /// Apply the policy to the driver options a pool connects with: under
+    /// `verify-full`, a connection that leaves the host is set to
+    /// `verify-full` explicitly, whatever the URL parsed to.
+    pub fn apply_to_postgres(
+        &self,
+        options: tinycloud_core::sea_orm::sqlx::postgres::PgConnectOptions,
+    ) -> tinycloud_core::sea_orm::sqlx::postgres::PgConnectOptions {
+        if self.enforces_verify_full() && !is_local_postgres_target(&options) {
+            options.ssl_mode(tinycloud_core::sea_orm::sqlx::postgres::PgSslMode::VerifyFull)
+        } else {
+            options
+        }
+    }
+}
+
+/// Whether the driver connects without leaving the host: a unix socket (the
+/// options' socket, or a host that is a path, as the driver treats it), the
+/// name `localhost`, or a loopback address.
+fn is_local_postgres_target(
+    options: &tinycloud_core::sea_orm::sqlx::postgres::PgConnectOptions,
+) -> bool {
+    let host = options.get_host();
+    if options.get_socket().is_some() || host.starts_with('/') {
+        return true;
+    }
+    let host = host.strip_suffix('.').unwrap_or(host);
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    let bare = host
+        .strip_prefix('[')
+        .and_then(|host| host.strip_suffix(']'))
+        .unwrap_or(host);
+    bare.parse::<std::net::IpAddr>()
+        .is_ok_and(|address| address.to_canonical().is_loopback())
 }
 
 fn default_database_max_connections() -> u32 {
@@ -3071,6 +3187,7 @@ impl Default for DatabaseConfig {
             retry_window_ms: default_database_retry_window_ms(),
             read_audit_wait_ms: default_database_read_audit_wait_ms(),
             read_audit_connections: default_database_read_audit_connections(),
+            tls: DatabaseTlsConfig::default(),
         }
     }
 }
@@ -3623,6 +3740,32 @@ mod tests {
                 "write {write:?} read {read:?}"
             );
         }
+    }
+
+    /// Chunked artifacts on a non-PostgreSQL database are switched off with a
+    /// warning; the node still starts and stores SQL artifacts whole.
+    #[test]
+    fn chunked_artifacts_on_non_postgres_are_ignored_not_refused() {
+        for database in [None, Some("mysql://test@localhost/test")] {
+            let mut config = Config::default();
+            config.storage.database = database.map(str::to_string);
+            config.storage.sql.chunked_artifacts = true;
+            let resolved = crate::resolve_runtime_config(&config)
+                .unwrap_or_else(|e| panic!("{database:?}: {e:#}"));
+            assert!(!resolved.storage.sql.chunked_artifacts, "{database:?}");
+        }
+        let mut postgres = Config::default();
+        postgres.storage.database = Some("postgres://test@localhost/test".into());
+        postgres.storage.sql.chunked_artifacts = true;
+        postgres.storage.sql.chunked_artifact_max_bytes = ByteUnit::Byte(320 << 20);
+        postgres.storage.sql.chunked_account_max_bytes = ByteUnit::Byte(4 << 30);
+        assert!(
+            crate::resolve_runtime_config(&postgres)
+                .unwrap()
+                .storage
+                .sql
+                .chunked_artifacts
+        );
     }
 
     /// TC-887: the re-seal pace is 4 MiB/s by default, 0 turns the job off,
@@ -4905,172 +5048,368 @@ encryption_key = "{key}"
         }
     }
 
-    #[tokio::test]
-    async fn postgres_requires_verify_full_in_both_the_config_and_the_url() {
-        let config = enabled_config();
-        assert!(config
-            .validate_for_database("postgres://user:password@db.example/share")
-            .is_err());
-
-        let mut config = enabled_config();
-        config.postgres_tls.sslmode = "require".into();
-        config.postgres_tls.root_cert_path = Some("/tmp/does-not-exist.pem".into());
-        assert!(config
-            .validate_for_database("postgres://user:password@db.example/share?sslmode=verify-full")
-            .is_err());
+    /// `[database.tls]` with the given mode and root.
+    fn database_tls(sslmode: &str, root: Option<&str>) -> DatabaseTlsConfig {
+        DatabaseTlsConfig {
+            sslmode: sslmode.into(),
+            root_cert_path: root.map(str::to_owned),
+        }
     }
 
-    /// TC-363: `verify-full` may be satisfied by the default public root set.
-    /// The validator used to demand a private CA bundle file as well, which a
-    /// managed provider whose certificate chains to a public CA can never
-    /// supply — there is no such file to point at. Full verification is still
-    /// required; only the source of the trust roots may now be the default one.
-    #[tokio::test]
-    async fn verify_full_is_accepted_against_the_default_trust_roots() {
-        let mut config = enabled_config();
-        let _trust_bundle = install_bundle(&mut config);
-        config.postgres_tls.sslmode = "verify-full".into();
-        config.postgres_tls.root_cert_path = None;
+    /// A node configuration on `database` with `share_email`.
+    fn node_on(database: &str, share_email: ShareEmailConfig) -> Config {
+        let mut config = Config {
+            share_email,
+            ..Config::default()
+        };
+        config.storage.database = Some(database.into());
+        config
+    }
 
+    /// Enabled share email on the v2 path, with its trust bundle installed.
+    fn share_email_v2() -> (ShareEmailConfig, NamedTempFile) {
+        let mut config = enabled_config();
+        config.authority_material_path = None;
+        let bundle = install_bundle(&mut config);
+        (config, bundle)
+    }
+
+    fn resolve(config: &Config) -> Result<Config, String> {
+        crate::resolve_runtime_config(config).map_err(|error| format!("{error:#}"))
+    }
+
+    /// The warnings `run` logs, as text.
+    fn notices_of<T>(run: impl FnOnce() -> T) -> (T, String) {
+        #[derive(Clone, Default)]
+        struct Capture(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Capture {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Capture {
+            type Writer = Capture;
+            fn make_writer(&'a self) -> Capture {
+                self.clone()
+            }
+        }
+        let capture = Capture::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(::tracing::Level::INFO)
+            .without_time()
+            .with_ansi(false)
+            .with_writer(capture.clone())
+            .finish();
+        let value = ::tracing::subscriber::with_default(subscriber, run);
+        let text = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+        (value, text)
+    }
+
+    const REMOTE_VERIFY_FULL: &str =
+        "postgresql://user:password@db.example/share?sslmode=verify-full";
+
+    #[test]
+    fn database_tls_defaults_to_no_policy_and_parses_from_config() {
         assert_eq!(
-            config.validate_for_database(
-                "postgresql://user:password@db.example/share?sslmode=verify-full"
-            ),
-            Ok(()),
-            "verify-full with no private bundle must be accepted"
+            DatabaseConfig::default().tls,
+            database_tls("disabled", None)
         );
-    }
-
-    /// The relaxation above must not become a way in for a weaker mode. Each
-    /// of these is still a startup refusal.
-    #[tokio::test]
-    async fn weaker_tls_modes_are_still_rejected_without_a_ca_bundle() {
-        let mut config = enabled_config();
-        let _trust_bundle = install_bundle(&mut config);
-        config.postgres_tls.root_cert_path = None;
-
-        // `require` encrypts but verifies neither chain nor hostname.
-        config.postgres_tls.sslmode = "require".into();
-        assert!(config
-            .validate_for_database("postgresql://user:password@db.example/share?sslmode=require")
-            .is_err());
-        // ...including when only the URL is downgraded.
-        config.postgres_tls.sslmode = "verify-full".into();
-        assert!(config
-            .validate_for_database("postgresql://user:password@db.example/share?sslmode=require")
-            .is_err());
-        // ...or only the config.
-        config.postgres_tls.sslmode = "require".into();
-        assert!(config
-            .validate_for_database(
-                "postgresql://user:password@db.example/share?sslmode=verify-full"
-            )
-            .is_err());
-
-        // `verify-ca` skips the hostname check.
-        config.postgres_tls.sslmode = "verify-ca".into();
-        assert!(config
-            .validate_for_database("postgresql://user:password@db.example/share?sslmode=verify-ca")
-            .is_err());
-
-        // No TLS at all, expressed either way.
-        config.postgres_tls.sslmode = "disable".into();
-        assert!(config
-            .validate_for_database("postgresql://user:password@db.example/share?sslmode=disable")
-            .is_err());
-        config.postgres_tls.sslmode = "disabled".into();
-        assert!(config
-            .validate_for_database("postgresql://user:password@db.example/share")
-            .is_err());
-        config.postgres_tls.sslmode = "verify-full".into();
-        assert!(
-            config
-                .validate_for_database("postgresql://user:password@db.example/share")
-                .is_err(),
-            "a URL with no sslmode must not inherit verify-full from the config"
-        );
-    }
-
-    /// An explicitly configured private CA bundle is still honoured — and
-    /// still has to exist.
-    #[tokio::test]
-    async fn an_explicit_ca_bundle_is_still_honoured() {
-        let file = tempfile::NamedTempFile::new().expect("temporary CA bundle");
-        let mut config = enabled_config();
-        let _trust_bundle = install_bundle(&mut config);
-        config.postgres_tls.sslmode = "verify-full".into();
-        config.postgres_tls.root_cert_path = Some(file.path().display().to_string());
-
+        let parsed: DatabaseConfig = serde_json::from_value(serde_json::json!({
+            "tls": {"sslmode": "verify-full", "root_cert_path": "/run/tinycloud/postgres-ca.pem"}
+        }))
+        .unwrap();
         assert_eq!(
-            config.validate_for_database(
-                "postgresql://user:password@db.example/share?sslmode=verify-full"
-            ),
-            Ok(())
+            parsed.tls,
+            database_tls("verify-full", Some("/run/tinycloud/postgres-ca.pem"))
         );
+        let mode_only: DatabaseConfig =
+            serde_json::from_value(serde_json::json!({"tls": {"sslmode": "verify-full"}})).unwrap();
+        assert_eq!(mode_only.tls, database_tls("verify-full", None));
+        // No policy: the URL decides, whatever it says.
+        for url in [
+            "postgresql://user:password@db.example/share",
+            "postgresql://user:password@db.example/share?sslmode=disable",
+            "postgresql://user:password@db.example/share?sslrootcert=/tmp/ca.pem&hostaddr=10.0.0.1",
+        ] {
+            assert_eq!(
+                DatabaseTlsConfig::default().validate_for_postgres(url),
+                Ok(()),
+                "{url}"
+            );
+        }
+    }
 
-        config.postgres_tls.root_cert_path = Some("/tmp/tinycloud-no-such-ca-bundle.pem".into());
+    /// TC-363 still holds: `verify-full` with no private bundle verifies
+    /// against the default public roots, and only exactly one
+    /// `sslmode=verify-full` in a URL that leaves the host satisfies it.
+    #[test]
+    fn verify_full_requires_exactly_one_url_sslmode_verify_full_for_a_remote_host() {
+        let tls = database_tls("verify-full", None);
+        for url in [
+            REMOTE_VERIFY_FULL,
+            "postgres://user:password@db.example:6543/share?sslmode=verify-full",
+            "postgres://user:password@db.example/share?application_name=node&sslmode=verify-full",
+            // The driver reads the mode case-insensitively and in either spelling.
+            "postgres://user:password@db.example/share?sslmode=VERIFY-FULL",
+            "postgres://user:password@db.example/share?ssl-mode=verify-full",
+            "postgres://user:password@10.0.0.5/share?sslmode=verify-full",
+            "postgres://user:password@[2001:db8::1]/share?sslmode=verify-full",
+        ] {
+            assert_eq!(tls.validate_for_postgres(url), Ok(()), "{url}");
+        }
+        for url in [
+            "postgresql://user:password@db.example/share",
+            "postgresql://user:password@db.example/share?sslmode=require",
+            "postgresql://user:password@db.example/share?sslmode=verify-ca",
+            "postgresql://user:password@db.example/share?sslmode=prefer",
+            "postgresql://user:password@db.example/share?sslmode=disable",
+            "postgresql://user:password@db.example/share?sslmode=verify-full&sslmode=require",
+            "postgresql://user:password@db.example/share?sslmode=verify-full&sslmode=verify-full",
+            "postgresql://user:password@db.example/share?sslmode=verify-full&ssl-mode=disable",
+            // A percent-encoded key is the key the driver reads.
+            "postgresql://user:password@db.example/share?sslmode=verify-full&ssl%6Dode=disable",
+            // A `host` parameter replaces the URL host.
+            "postgresql://user:password@localhost/share?host=db.example",
+            "postgresql://user:password@localhost.example/share",
+            "postgresql://user:password@127.0.0.1.example/share",
+        ] {
+            assert!(tls.validate_for_postgres(url).is_err(), "{url}");
+        }
         assert_eq!(
-            config.validate_for_database(
-                "postgresql://user:password@db.example/share?sslmode=verify-full"
-            ),
-            Err("share email PostgreSQL CA bundle is missing"),
-            "a configured bundle that does not resolve must still be fatal"
+            tls.validate_for_postgres("postgresql://user:password@db.example/share"),
+            Err("database.tls.sslmode = \"verify-full\" requires the database URL to carry exactly one sslmode=verify-full")
         );
-
-        config.postgres_tls.root_cert_path = Some("   ".into());
-        assert!(config
-            .validate_for_database(
-                "postgresql://user:password@db.example/share?sslmode=verify-full"
-            )
-            .is_err());
     }
 
-    #[tokio::test]
-    async fn postgres_tls_validation_accepts_only_the_configured_ca_bundle() {
-        let file = tempfile::NamedTempFile::new().expect("temporary CA bundle");
-        let mut config = enabled_config();
-        let _trust_bundle = install_bundle(&mut config);
-        config.postgres_tls.sslmode = "verify-full".into();
-        config.postgres_tls.root_cert_path = Some(file.path().display().to_string());
-
-        assert!(config
-            .validate_for_database(
-                "postgresql://user:password@db.example/share?sslmode=verify-full"
-            )
-            .is_ok());
-        assert!(config
-            .validate_for_database(
-                "postgresql://user:password@db.example/share?sslmode=verify-full&sslmode=require"
-            )
-            .is_err());
-        assert!(config
-            .validate_for_database(
-                "postgresql://user:password@db.example/share?sslmode=verify-full&sslrootcert=/tmp/other.pem"
-            )
-            .is_err());
+    #[test]
+    fn verify_full_refuses_a_url_trust_root_and_unsupported_tls_parameters() {
+        let tls = database_tls("verify-full", None);
+        for parameter in [
+            "sslrootcert=/tmp/other.pem",
+            "ssl-root-cert=/tmp/other.pem",
+            "ssl-ca=/tmp/other.pem",
+            "sslpassword=secret",
+            "sslcrl=/tmp/crl.pem",
+            "sslcrldir=/tmp/crl",
+            "hostaddr=10.0.0.1",
+            "ssl%72ootcert=/tmp/other.pem",
+        ] {
+            for host in ["db.example", "localhost"] {
+                let url = format!(
+                    "postgresql://user:password@{host}/share?sslmode=verify-full&{parameter}"
+                );
+                assert!(tls.validate_for_postgres(&url).is_err(), "{url}");
+            }
+        }
     }
 
-    #[tokio::test]
-    async fn sqlite_fixture_does_not_accept_postgres_tls_overrides() {
-        let mut config = enabled_config();
-        config.postgres_tls.sslmode = "verify-full".into();
-        assert!(config
-            .validate_for_database("sqlite:/tmp/tinycloud-share-email.db")
-            .is_err());
+    /// Client-certificate authentication (mTLS) is allowed under
+    /// `verify-full`.
+    #[test]
+    fn verify_full_accepts_a_client_certificate_url() {
+        let tls = database_tls("verify-full", None);
+        for url in [
+            "postgresql://node@db.example/share?sslmode=verify-full&sslcert=/run/tinycloud/client.pem&sslkey=/run/tinycloud/client.key",
+            "postgresql://node@db.example/share?ssl-cert=/run/tinycloud/client.pem&ssl-key=/run/tinycloud/client.key&sslmode=verify-full",
+        ] {
+            assert_eq!(tls.validate_for_postgres(url), Ok(()), "{url}");
+        }
+        let config = Config {
+            database: DatabaseConfig {
+                tls: tls.clone(),
+                ..DatabaseConfig::default()
+            },
+            ..node_on(
+                "postgresql://node@db.example/share?sslmode=verify-full&sslcert=/run/tinycloud/client.pem&sslkey=/run/tinycloud/client.key",
+                ShareEmailConfig::default(),
+            )
+        };
+        assert_eq!(
+            resolve(&config).map(|resolved| resolved.database.tls),
+            Ok(tls)
+        );
+    }
+
+    /// A connection that never leaves the host needs no TLS under
+    /// `verify-full`: loopback names and addresses and unix sockets, in each
+    /// form the driver reads.
+    #[test]
+    fn verify_full_exempts_loopback_and_unix_socket_targets() {
+        let tls = database_tls("verify-full", None);
+        for url in [
+            "postgres://user:password@localhost/share",
+            "postgres://user:password@LOCALHOST:5433/share",
+            "postgres://user:password@localhost./share",
+            "postgres://user:password@127.0.0.1/share",
+            "postgres://user:password@127.4.5.6:6000/share?sslmode=disable",
+            "postgres://user:password@[::1]/share",
+            "postgres://user:password@[::ffff:127.0.0.1]/share",
+            "postgres://user:password@%2Fvar%2Frun%2Fpostgresql/share",
+            "postgres://user:password@%2Ftmp:5433/share?sslmode=disable",
+            "postgres:///share?host=/var/run/postgresql",
+            "postgres://user:password@db.example/share?host=/var/run/postgresql",
+            "postgres://user:password@db.example/share?host=localhost",
+        ] {
+            assert_eq!(tls.validate_for_postgres(url), Ok(()), "{url}");
+            let config = Config {
+                database: DatabaseConfig {
+                    tls: tls.clone(),
+                    ..DatabaseConfig::default()
+                },
+                ..node_on(url, ShareEmailConfig::default())
+            };
+            assert!(resolve(&config).is_ok(), "{url}");
+        }
+    }
+
+    /// Only `disabled` and `verify-full` exist, so a weaker mode is never
+    /// configured in the belief that it is enforced.
+    #[test]
+    fn database_tls_refuses_every_other_sslmode() {
+        for sslmode in [
+            "require",
+            "verify-ca",
+            "prefer",
+            "allow",
+            "disable",
+            "Verify-Full",
+            "verify_full",
+            "",
+        ] {
+            let tls = database_tls(sslmode, None);
+            for url in [REMOTE_VERIFY_FULL, "postgres://user@localhost/share"] {
+                assert_eq!(
+                    tls.validate_for_postgres(url),
+                    Err("database.tls.sslmode must be \"disabled\" or \"verify-full\""),
+                    "{sslmode} {url}"
+                );
+            }
+            let config = Config {
+                database: DatabaseConfig {
+                    tls,
+                    ..DatabaseConfig::default()
+                },
+                ..node_on(REMOTE_VERIFY_FULL, ShareEmailConfig::default())
+            };
+            assert!(resolve(&config)
+                .unwrap_err()
+                .contains("database.tls.sslmode must be"));
+        }
+    }
+
+    #[test]
+    fn database_tls_root_cert_path_must_be_an_existing_file() {
+        let file = NamedTempFile::new().expect("temporary CA bundle");
+        let path = file.path().display().to_string();
+        let directory = tempfile::tempdir().unwrap();
+        for sslmode in ["verify-full", "disabled"] {
+            assert_eq!(
+                database_tls(sslmode, Some(&path)).validate_for_postgres(REMOTE_VERIFY_FULL),
+                Ok(())
+            );
+            for missing in [
+                "/tmp/tinycloud-no-such-ca-bundle.pem",
+                "   ",
+                "",
+                &directory.path().display().to_string(),
+            ] {
+                assert_eq!(
+                    database_tls(sslmode, Some(missing)).validate_for_postgres(REMOTE_VERIFY_FULL),
+                    Err("database.tls.root_cert_path must name an existing file"),
+                    "{sslmode} {missing:?}"
+                );
+            }
+        }
+    }
+
+    /// The enforced policy reaches the driver: a remote target is set to
+    /// `verify-full` whatever the URL parsed to; a local one, or no policy,
+    /// leaves the parsed options as they were.
+    #[test]
+    fn verify_full_policy_is_set_on_the_driver_options_for_remote_targets() {
+        use tinycloud_core::sea_orm::sqlx::postgres::{PgConnectOptions, PgSslMode};
+        let enforce = database_tls("verify-full", None);
+        let options: PgConnectOptions = "postgres://user@db.example/share?sslmode=require"
+            .parse()
+            .unwrap();
+        assert!(matches!(
+            enforce.apply_to_postgres(options.clone()).get_ssl_mode(),
+            PgSslMode::VerifyFull
+        ));
+        assert!(matches!(
+            DatabaseTlsConfig::default()
+                .apply_to_postgres(options)
+                .get_ssl_mode(),
+            PgSslMode::Require
+        ));
+        for url in [
+            "postgres://user@127.0.0.1/share?sslmode=disable",
+            "postgres://user@localhost/share?sslmode=disable",
+            "postgres://user@%2Ftmp/share?sslmode=disable",
+        ] {
+            let options: PgConnectOptions = url.parse().unwrap();
+            assert!(
+                matches!(
+                    enforce.apply_to_postgres(options).get_ssl_mode(),
+                    PgSslMode::Disable
+                ),
+                "{url}"
+            );
+        }
+    }
+
+    /// Share email places no requirement on the node's database connection:
+    /// enabled on PostgreSQL with no TLS policy at all, it resolves, and the
+    /// policy stays off.
+    #[cfg(not(feature = "mounted-fixture"))]
+    #[test]
+    fn share_email_on_postgres_without_a_tls_policy_resolves() {
+        let (share_email, _bundle) = share_email_v2();
+        for url in [
+            "postgresql://user:password@db.example/share",
+            "postgresql://user:password@db.example/share?sslmode=require",
+            REMOTE_VERIFY_FULL,
+        ] {
+            let resolved = resolve(&node_on(url, share_email.clone())).unwrap();
+            assert!(resolved.share_email.enabled);
+            assert_eq!(resolved.database.tls, DatabaseTlsConfig::default(), "{url}");
+        }
+        // The share email validation itself still runs.
+        let mut incomplete = share_email.clone();
+        incomplete.issuer_vct = "opencredentials.email/test".into();
+        assert!(resolve(&node_on(REMOTE_VERIFY_FULL, incomplete)).is_err());
+    }
+
+    /// With share email enabled the database policy is enforced exactly as
+    /// without it.
+    #[cfg(not(feature = "mounted-fixture"))]
+    #[test]
+    fn database_tls_is_enforced_the_same_with_share_email_enabled() {
+        let (share_email, _bundle) = share_email_v2();
+        for enabled in [true, false] {
+            let mut share_email = share_email.clone();
+            share_email.enabled = enabled;
+            let mut config = node_on("postgresql://user:password@db.example/share", share_email);
+            config.database.tls = database_tls("verify-full", None);
+            assert!(resolve(&config)
+                .unwrap_err()
+                .contains("requires the database URL to carry exactly one sslmode=verify-full"));
+            config.storage.database = Some(REMOTE_VERIFY_FULL.into());
+            assert!(resolve(&config).is_ok(), "{enabled}");
+        }
     }
 
     #[cfg(not(feature = "mounted-fixture"))]
-    #[tokio::test]
-    async fn v2_database_validation_succeeds_without_legacy_authority_material() {
-        let mut config = enabled_config();
-        config.authority_material_path = None;
-        let _trust_bundle = install_bundle(&mut config);
-
+    #[test]
+    fn v2_validation_succeeds_without_legacy_authority_material() {
+        let (config, _trust_bundle) = share_email_v2();
         assert!(
-            config
-                .validate_for_v2_database("sqlite:/tmp/tinycloud-share-v2.db")
-                .is_ok(),
-            "v2/database validation must not require the legacy authority_material_path"
+            config.validate_v2().is_ok(),
+            "v2 validation must not require the legacy authority_material_path"
         );
         assert!(
             config.validate().is_err(),
@@ -5078,16 +5417,272 @@ encryption_key = "{key}"
         );
     }
 
+    /// On a node whose database is not PostgreSQL a `[database.tls]` block,
+    /// even an invalid one, is ignored and logged.
+    #[test]
+    fn a_non_postgres_node_ignores_database_tls_with_a_warning() {
+        for database in ["sqlite::memory:", "mysql://user@db.example/tinycloud"] {
+            for tls in [
+                database_tls("verify-full", None),
+                database_tls("verify-full", Some("/tmp/tinycloud-no-such-ca-bundle.pem")),
+                database_tls("require", None),
+            ] {
+                let mut config = node_on(database, ShareEmailConfig::default());
+                config.database.tls = tls;
+                let (resolved, warnings) = notices_of(|| resolve(&config));
+                assert!(resolved.is_ok(), "{database}: {resolved:?}");
+                assert!(
+                    warnings
+                        .contains("database.tls is ignored: the node database is not PostgreSQL"),
+                    "{warnings}"
+                );
+            }
+            let (resolved, warnings) =
+                notices_of(|| resolve(&node_on(database, ShareEmailConfig::default())));
+            assert!(resolved.is_ok());
+            assert!(!warnings.contains("database.tls"), "{warnings}");
+        }
+    }
+
+    /// Share email enabled on SQLite with the deprecated `postgres_tls` set
+    /// used to be refused; it now resolves, the setting ignored with a
+    /// warning, and the node's database works.
     #[cfg(not(feature = "mounted-fixture"))]
     #[tokio::test]
-    async fn v2_preflight_rejects_postgres_without_verify_full() {
-        let mut config = enabled_config();
-        config.authority_material_path = None;
-        let _trust_bundle = install_bundle(&mut config);
-        assert_eq!(
-            config.validate_for_v2_database("postgresql://user:password@db.example/share"),
-            Err("share email PostgreSQL requires sslmode=verify-full")
+    async fn share_email_on_sqlite_with_postgres_tls_set_resolves_and_connects() {
+        use tinycloud_core::sea_orm::{ConnectionTrait as _, DbBackend, Statement};
+        let (mut share_email, _bundle) = share_email_v2();
+        share_email.postgres_tls.sslmode = "verify-full".into();
+        let config = node_on("sqlite::memory:", share_email);
+        let (resolved, warnings) = notices_of(|| resolve(&config));
+        let resolved = resolved.unwrap();
+        assert!(resolved.share_email.enabled);
+        assert!(
+            warnings.contains("share_email.postgres_tls is deprecated"),
+            "{warnings}"
         );
+        assert!(warnings.contains("database.tls is ignored"), "{warnings}");
+        let connection = crate::connect_database(&resolved).await.unwrap();
+        let row = connection
+            .query_one(Statement::from_string(DbBackend::Sqlite, "SELECT 1 AS one"))
+            .await
+            .unwrap()
+            .expect("one row");
+        assert_eq!(row.try_get::<i32>("", "one").unwrap(), 1);
+    }
+
+    /// `share_email.postgres_tls` is a deprecated alias: with `database.tls`
+    /// at its default it is copied there, whether or not share email is
+    /// enabled, with a deprecation notice.
+    #[cfg(not(feature = "mounted-fixture"))]
+    #[test]
+    fn the_deprecated_share_email_alias_configures_database_tls() {
+        let root = NamedTempFile::new().expect("temporary CA bundle");
+        let root = root.path().display().to_string();
+        let (enabled, _bundle) = share_email_v2();
+        for share_email in [enabled, ShareEmailConfig::default()] {
+            for legacy in [
+                database_tls("verify-full", None),
+                database_tls("verify-full", Some(&root)),
+                database_tls("disabled", Some(&root)),
+            ] {
+                let mut share_email = share_email.clone();
+                share_email.postgres_tls = ShareEmailPostgresTlsConfig {
+                    sslmode: legacy.sslmode.clone(),
+                    root_cert_path: legacy.root_cert_path.clone(),
+                };
+                let config = node_on(REMOTE_VERIFY_FULL, share_email);
+                let (resolved, warnings) = notices_of(|| resolve(&config));
+                assert_eq!(resolved.unwrap().database.tls, legacy);
+                assert!(
+                    warnings.contains("share_email.postgres_tls is deprecated"),
+                    "{warnings}"
+                );
+            }
+        }
+        // The alias is validated as database.tls is.
+        let mut config = node_on(
+            "postgresql://user:password@db.example/share",
+            ShareEmailConfig::default(),
+        );
+        config.share_email.postgres_tls.sslmode = "verify-full".into();
+        assert!(resolve(&config)
+            .unwrap_err()
+            .contains("requires the database URL to carry exactly one sslmode=verify-full"));
+        config.share_email.postgres_tls.sslmode = "require".into();
+        config.storage.database = Some(REMOTE_VERIFY_FULL.into());
+        assert!(resolve(&config)
+            .unwrap_err()
+            .contains("database.tls.sslmode must be"));
+        // Nothing set: no warning.
+        let (resolved, warnings) =
+            notices_of(|| resolve(&node_on(REMOTE_VERIFY_FULL, ShareEmailConfig::default())));
+        assert_eq!(resolved.unwrap().database.tls, DatabaseTlsConfig::default());
+        assert!(!warnings.contains("postgres_tls"), "{warnings}");
+    }
+
+    /// Both set: equal is a deprecation notice; different, `database.tls`
+    /// wins with a notice, unless the alias asks for `verify-full` and
+    /// `database.tls` does not, which is refused.
+    #[test]
+    fn database_tls_wins_over_a_differing_alias_unless_it_drops_verify_full() {
+        let first = NamedTempFile::new().unwrap();
+        let first = first.path().display().to_string();
+        let second = NamedTempFile::new().unwrap();
+        let second = second.path().display().to_string();
+        let with = |database: DatabaseTlsConfig, legacy: DatabaseTlsConfig| {
+            let mut config = node_on(REMOTE_VERIFY_FULL, ShareEmailConfig::default());
+            config.database.tls = database;
+            config.share_email.postgres_tls = ShareEmailPostgresTlsConfig {
+                sslmode: legacy.sslmode,
+                root_cert_path: legacy.root_cert_path,
+            };
+            notices_of(|| resolve(&config))
+        };
+        let (resolved, warnings) = with(
+            database_tls("verify-full", Some(&first)),
+            database_tls("verify-full", Some(&first)),
+        );
+        assert_eq!(
+            resolved.unwrap().database.tls,
+            database_tls("verify-full", Some(&first))
+        );
+        assert!(warnings.contains("repeats database.tls"), "{warnings}");
+        for (database, legacy) in [
+            (
+                database_tls("verify-full", Some(&first)),
+                database_tls("verify-full", Some(&second)),
+            ),
+            (
+                database_tls("verify-full", None),
+                database_tls("verify-full", Some(&second)),
+            ),
+            (
+                database_tls("verify-full", Some(&first)),
+                database_tls("disabled", Some(&second)),
+            ),
+            (
+                database_tls("disabled", Some(&first)),
+                database_tls("disabled", Some(&second)),
+            ),
+        ] {
+            let (resolved, warnings) = with(database.clone(), legacy);
+            assert_eq!(resolved.unwrap().database.tls, database);
+            assert!(warnings.contains("database.tls is used"), "{warnings}");
+        }
+        let (resolved, _) = with(
+            database_tls("disabled", Some(&first)),
+            database_tls("verify-full", None),
+        );
+        assert!(resolved
+            .unwrap_err()
+            .contains("share_email.postgres_tls (deprecated) sets sslmode = \"verify-full\" but database.tls does not"));
+    }
+
+    /// Against the PostgreSQL test server: share email enabled with no TLS
+    /// policy, and a `verify-full` policy on a loopback or socket URL with no
+    /// `sslmode`, each resolve, and the main and read-audit pools connect.
+    #[cfg(not(feature = "mounted-fixture"))]
+    #[tokio::test]
+    async fn postgres_pools_connect_under_the_database_tls_policy() {
+        use tinycloud_core::sea_orm::{ConnectionTrait as _, DbBackend, Statement};
+        const TEST: &str = "postgres_pools_connect_under_the_database_tls_policy";
+        let Some(url) = crate::test_support::postgres_test_url(TEST) else {
+            return;
+        };
+        let (share_email, _bundle) = share_email_v2();
+        let options: tinycloud_core::sea_orm::sqlx::postgres::PgConnectOptions =
+            url.parse().unwrap();
+        let mut policies = vec![DatabaseTlsConfig::default()];
+        if is_local_postgres_target(&options) {
+            policies.push(database_tls("verify-full", None));
+        }
+        for tls in policies {
+            let mut config = node_on(&url, share_email.clone());
+            config.database.tls = tls.clone();
+            config.database.read_audit_connections = 1;
+            let resolved = resolve(&config).unwrap();
+            assert_eq!(resolved.database.tls, tls);
+            let main = crate::connect_database(&resolved).await.unwrap();
+            let audit = crate::connect_read_audit_pool(&resolved)
+                .await
+                .unwrap()
+                .expect("a PostgreSQL read-audit pool");
+            for pool in [&main, &audit] {
+                let row = pool
+                    .query_one(Statement::from_string(
+                        DbBackend::Postgres,
+                        "SELECT 1 AS one",
+                    ))
+                    .await
+                    .unwrap()
+                    .expect("one row");
+                assert_eq!(row.try_get::<i32>("", "one").unwrap(), 1, "{tls:?}");
+            }
+        }
+    }
+
+    /// Against a TLS PostgreSQL server that requires a client certificate
+    /// (`TINYCLOUD_TEST_POSTGRES_TLS_URL`, a `verify-full` URL with
+    /// `sslcert`/`sslkey`, and `TINYCLOUD_TEST_POSTGRES_TLS_ROOT_CERT`, the
+    /// private CA that signed the server certificate): under the
+    /// `verify-full` policy with that `root_cert_path`, set directly or
+    /// through the deprecated alias, both pools connect over TLS with the
+    /// client certificate; without the private root the server certificate
+    /// does not verify. Skipped when either is unset.
+    #[cfg(not(feature = "mounted-fixture"))]
+    #[tokio::test]
+    async fn postgres_pools_connect_with_a_client_certificate_and_a_private_root() {
+        use tinycloud_core::sea_orm::{ConnectionTrait as _, DbBackend, Statement};
+        let (Ok(url), Ok(root)) = (
+            std::env::var("TINYCLOUD_TEST_POSTGRES_TLS_URL"),
+            std::env::var("TINYCLOUD_TEST_POSTGRES_TLS_ROOT_CERT"),
+        ) else {
+            eprintln!("skipping: TINYCLOUD_TEST_POSTGRES_TLS_URL or _ROOT_CERT is unset");
+            return;
+        };
+        let (share_email, _bundle) = share_email_v2();
+        let direct = {
+            let mut config = node_on(&url, share_email.clone());
+            config.database.tls = database_tls("verify-full", Some(&root));
+            config
+        };
+        let alias = {
+            let mut config = node_on(&url, share_email.clone());
+            config.share_email.postgres_tls.sslmode = "verify-full".into();
+            config.share_email.postgres_tls.root_cert_path = Some(root.clone());
+            config
+        };
+        for mut config in [direct, alias] {
+            config.database.read_audit_connections = 1;
+            let resolved = resolve(&config).unwrap();
+            assert_eq!(
+                resolved.database.tls,
+                database_tls("verify-full", Some(&root))
+            );
+            let main = crate::connect_database(&resolved).await.unwrap();
+            let audit = crate::connect_read_audit_pool(&resolved)
+                .await
+                .unwrap()
+                .expect("a PostgreSQL read-audit pool");
+            for pool in [&main, &audit] {
+                let row = pool
+                    .query_one(Statement::from_string(
+                        DbBackend::Postgres,
+                        "SELECT ssl, client_dn IS NOT NULL AND client_dn <> '' AS client_cert \
+                         FROM pg_stat_ssl WHERE pid = pg_backend_pid()",
+                    ))
+                    .await
+                    .unwrap()
+                    .expect("this connection's TLS row");
+                assert!(row.try_get::<bool>("", "ssl").unwrap());
+                assert!(row.try_get::<bool>("", "client_cert").unwrap());
+            }
+        }
+        let mut no_root = node_on(&url, share_email);
+        no_root.database.tls = database_tls("verify-full", None);
+        let resolved = resolve(&no_root).unwrap();
+        assert!(crate::connect_database(&resolved).await.is_err());
     }
 
     #[test]
@@ -5207,17 +5802,11 @@ encryption_key = "{key}"
     }
 
     #[test]
-    fn mysql_accepts_delete_recording_but_refuses_the_count_worker_at_boot() {
+    fn mysql_accepts_delete_recording_and_the_count_worker_at_boot() {
         let mut config = Config::default();
         config.storage.database = Some("mysql://localhost/unused".into());
         assert!(crate::resolve_runtime_config(&config).is_ok());
         config.kv_erasure.mode = KvErasureMode::DryRun;
-        let error = crate::resolve_runtime_config(&config).unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .contains("kv_erasure dry_run excludes MySQL"),
-            "{error}"
-        );
+        crate::resolve_runtime_config(&config).unwrap();
     }
 }

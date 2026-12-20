@@ -81,6 +81,14 @@ cors = true
     # read_audit_wait_ms = 20000
     # read_audit_connections = 4             # PostgreSQL reserved pool and workers; 0 = shared pool
 
+[global.database.tls]
+    ## PostgreSQL TLS policy for the main and read-audit pools; see README
+    ## "PostgreSQL TLS". Ignored (logged at startup) on a non-PostgreSQL database.
+    ## Env: TINYCLOUD_DATABASE__TLS__SSLMODE, TINYCLOUD_DATABASE__TLS__ROOT_CERT_PATH
+    ## Replaces the deprecated [global.share_email.postgres_tls].
+    # sslmode = "disabled"        # disabled (the URL decides) | verify-full (enforced)
+    # root_cert_path = "/run/tinycloud/postgres-ca.pem"   # private CA; must exist
+
 [global.invocation]
     ## /invoke deadline (TC-1274): before any write, the request is stopped and
     ## answered 503 request_timeout. Keep it below the ingress timeout (60 s). 0 = off.

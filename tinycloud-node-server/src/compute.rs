@@ -46,7 +46,9 @@ use tinycloud_core::events::Delegation;
 use tinycloud_core::models::{
     compute_artifact, compute_binding_root, compute_quota_daily, delegation,
 };
-use tinycloud_core::sea_orm::sea_query::{Expr, OnConflict, Query};
+use tinycloud_core::sea_orm::sea_query::{
+    Alias, Expr, InsertStatement, OnConflict, Query, SelectStatement,
+};
 use tinycloud_core::sea_orm::{
     ColumnTrait, ConnectionTrait, DbBackend, DbErr, EntityTrait, Order, QueryFilter, QuerySelect,
     TransactionTrait,
@@ -598,7 +600,8 @@ impl ComputeService {
 
     /// Applies pinned-primary routing and atomic daily quota accounting in the
     /// configured database (`compute_quota_daily`). The accounting
-    /// transaction locks `space_id` live against a purge first.
+    /// transaction locks `space_id` live against a purge first; the counter
+    /// step is [`consume_daily_calls`].
     #[allow(clippy::too_many_arguments)]
     pub async fn admit_call(
         &self,
@@ -650,85 +653,11 @@ impl ComputeService {
                     FenceError::Database(error) => AdmitCallError::Database(error.to_string()),
                 })?;
         }
-        let backend = tx.get_database_backend();
-
-        for (key, _) in &keys {
-            let insert = Query::insert()
-                .into_table(compute_quota_daily::Entity)
-                .columns([
-                    compute_quota_daily::Column::QuotaKey,
-                    compute_quota_daily::Column::UtcDay,
-                    compute_quota_daily::Column::SpaceId,
-                    compute_quota_daily::Column::Used,
-                ])
-                .values_panic([
-                    key.as_str().into(),
-                    sql_day.into(),
-                    space.into(),
-                    0i64.into(),
-                ])
-                .on_conflict(
-                    OnConflict::columns([
-                        compute_quota_daily::Column::QuotaKey,
-                        compute_quota_daily::Column::UtcDay,
-                    ])
-                    .do_nothing()
-                    .to_owned(),
-                )
-                .to_owned();
-            tx.execute(backend.build(&insert))
-                .await
-                .map_err(|e| e.to_string())?;
-        }
-
-        let key_strs: Vec<String> = keys.iter().map(|(k, _)| k.as_str().to_owned()).collect();
-        let mut select = Query::select();
-        select
-            .column(compute_quota_daily::Column::QuotaKey)
-            .column(compute_quota_daily::Column::Used)
-            .from(compute_quota_daily::Entity)
-            .and_where(compute_quota_daily::Column::UtcDay.eq(sql_day))
-            .and_where(compute_quota_daily::Column::QuotaKey.is_in(key_strs))
-            .order_by(compute_quota_daily::Column::QuotaKey, Order::Asc);
-        if backend == DbBackend::Postgres {
-            select.lock_exclusive();
-        }
-        let rows = tx
-            .query_all(backend.build(&select))
+        if let Some((key, limit)) = consume_daily_calls(&tx, space, sql_day, &keys)
             .await
-            .map_err(|e| e.to_string())?;
-        let mut counts = BTreeMap::new();
-        for row in rows {
-            let k: String = row.try_get("", "quota_key").map_err(|e| e.to_string())?;
-            let used: i64 = row.try_get("", "used").map_err(|e| e.to_string())?;
-            counts.insert(k, u64::try_from(used).unwrap_or(u64::MAX));
-        }
-
-        for (key, limit) in &keys {
-            if let DailyCallLimit::Limited(limit) = *limit {
-                let used = counts.get(key.as_str()).copied().unwrap_or(0);
-                if used >= limit {
-                    return Ok(GateDecision::QuotaExhausted {
-                        key: key.clone(),
-                        limit,
-                    });
-                }
-            }
-        }
-
-        for (key, _) in &keys {
-            let update = Query::update()
-                .table(compute_quota_daily::Entity)
-                .value(
-                    compute_quota_daily::Column::Used,
-                    Expr::col(compute_quota_daily::Column::Used).add(1),
-                )
-                .and_where(compute_quota_daily::Column::QuotaKey.eq(key.as_str()))
-                .and_where(compute_quota_daily::Column::UtcDay.eq(sql_day))
-                .to_owned();
-            tx.execute(backend.build(&update))
-                .await
-                .map_err(|e| e.to_string())?;
+            .map_err(|e| e.to_string())?
+        {
+            return Ok(GateDecision::QuotaExhausted { key, limit });
         }
         tx.commit().await.map_err(|e| e.to_string())?;
         Ok(GateDecision::Execute { day })
@@ -804,6 +733,122 @@ impl ComputeService {
         )
         .map_err(|e| format!("receipt signature verification failed: {e}"))
     }
+}
+
+/// Counts one call against every `(key, limit)` for `sql_day`, inside the
+/// caller's transaction, or returns the first key at its limit and counts
+/// nothing. `keys` must be sorted so concurrent admissions lock rows in one
+/// order.
+///
+/// Every counter row is created first (if missing), then read with a
+/// locking read. On PostgreSQL and MySQL that is `SELECT ... FOR UPDATE`:
+/// concurrent admissions wait on the same rows, and an InnoDB locking read
+/// sees the latest committed count rather than the transaction's snapshot.
+/// SQLite has no row locks; its callers hold the writer lock for the
+/// transaction instead.
+pub(crate) async fn consume_daily_calls<C: ConnectionTrait>(
+    tx: &C,
+    space: &str,
+    sql_day: i64,
+    keys: &[(QuotaKey, DailyCallLimit)],
+) -> Result<Option<(QuotaKey, u64)>, DbErr> {
+    let backend = tx.get_database_backend();
+    for (key, _) in keys {
+        tx.execute(backend.build(&ensure_quota_row(key, sql_day, space)))
+            .await?;
+    }
+    let key_strs: Vec<String> = keys.iter().map(|(k, _)| k.as_str().to_owned()).collect();
+    let rows = tx
+        .query_all(backend.build(&lock_quota_rows(backend, sql_day, key_strs)))
+        .await?;
+    let mut counts = BTreeMap::new();
+    for row in rows {
+        let k: String = row.try_get("", "quota_key")?;
+        let used: i64 = row.try_get("", "used")?;
+        counts.insert(k, u64::try_from(used).unwrap_or(u64::MAX));
+    }
+
+    for (key, limit) in keys {
+        if let DailyCallLimit::Limited(limit) = *limit {
+            let used = counts.get(key.as_str()).copied().unwrap_or(0);
+            if used >= limit {
+                return Ok(Some((key.clone(), limit)));
+            }
+        }
+    }
+
+    for (key, _) in keys {
+        let update = Query::update()
+            .table(compute_quota_daily::Entity)
+            .value(
+                compute_quota_daily::Column::Used,
+                Expr::col(compute_quota_daily::Column::Used).add(1),
+            )
+            .and_where(compute_quota_daily::Column::QuotaKey.eq(key.as_str()))
+            .and_where(compute_quota_daily::Column::UtcDay.eq(sql_day))
+            .to_owned();
+        tx.execute(backend.build(&update)).await?;
+    }
+    Ok(None)
+}
+
+/// Inserts a zero counter for `key` on `sql_day` unless one exists. MySQL has
+/// no `DO NOTHING`; `do_nothing_on` renders it as a no-op
+/// `ON DUPLICATE KEY UPDATE` on the primary key.
+fn ensure_quota_row(key: &QuotaKey, sql_day: i64, space: &str) -> InsertStatement {
+    Query::insert()
+        .into_table(compute_quota_daily::Entity)
+        .columns([
+            compute_quota_daily::Column::QuotaKey,
+            compute_quota_daily::Column::UtcDay,
+            compute_quota_daily::Column::SpaceId,
+            compute_quota_daily::Column::Used,
+        ])
+        .values_panic([
+            key.as_str().into(),
+            sql_day.into(),
+            space.into(),
+            0i64.into(),
+        ])
+        .on_conflict(
+            OnConflict::columns([
+                compute_quota_daily::Column::QuotaKey,
+                compute_quota_daily::Column::UtcDay,
+            ])
+            .do_nothing_on([
+                compute_quota_daily::Column::QuotaKey,
+                compute_quota_daily::Column::UtcDay,
+            ])
+            .to_owned(),
+        )
+        .to_owned()
+}
+
+/// Reads the counters of `keys` on `sql_day`, locking them `FOR UPDATE`
+/// where the backend has row locks.
+///
+/// On MySQL the read is pinned to the primary key: point lookups on it lock
+/// only the counter rows, where a scan of the `utc_day` index would also
+/// lock that day's other counters and the gaps between them.
+fn lock_quota_rows(backend: DbBackend, sql_day: i64, keys: Vec<String>) -> SelectStatement {
+    use tinycloud_core::sea_orm::sea_query::extension::mysql::{
+        IndexHintScope, MySqlSelectStatementExt as _,
+    };
+    let mut select = Query::select();
+    select
+        .column(compute_quota_daily::Column::QuotaKey)
+        .column(compute_quota_daily::Column::Used)
+        .from(compute_quota_daily::Entity)
+        .and_where(compute_quota_daily::Column::UtcDay.eq(sql_day))
+        .and_where(compute_quota_daily::Column::QuotaKey.is_in(keys))
+        .order_by(compute_quota_daily::Column::QuotaKey, Order::Asc);
+    if backend == DbBackend::MySql {
+        select.force_index(Alias::new("PRIMARY"), IndexHintScope::All);
+    }
+    if matches!(backend, DbBackend::Postgres | DbBackend::MySql) {
+        select.lock_exclusive();
+    }
+    select
 }
 
 /// Pinned issuer verifier backed by the node's validated [`IssuerSet`].
@@ -1177,18 +1222,20 @@ mod tests {
         );
     }
 
+    /// Compute on MySQL starts: admission locks its counters `FOR UPDATE`
+    /// (see `mysql_concurrent_admissions_admit_exactly_the_limit`).
     #[test]
-    fn startup_refuses_compute_on_mysql() {
+    fn startup_accepts_compute_on_mysql() {
         let dir = tempfile::tempdir().unwrap();
         let mut config = crate::config::Config::default();
         config.compute.signing_deletion_ledger_path =
             Some(dir.path().join("signing-deletions.jsonl"));
         config.storage.database = Some("mysql://localhost/unused".into());
-        assert!(crate::resolve_runtime_config(&config).is_ok());
         config.compute.enabled = true;
-        config.compute.profile = NodeProfile::Local;
-        let error = crate::resolve_runtime_config(&config).unwrap_err();
-        assert_eq!(error.to_string(), "compute requires PostgreSQL or SQLite");
+        for profile in [NodeProfile::Local, NodeProfile::Hosted] {
+            config.compute.profile = profile;
+            crate::resolve_runtime_config(&config).unwrap();
+        }
     }
 
     /// Compute and replication run together: a node with both on passes the
@@ -1792,5 +1839,262 @@ mod tests {
         )
         .await
         .is_err());
+    }
+
+    #[test]
+    fn quota_statements_render_for_every_backend() {
+        let key = QuotaKey::space("tinycloud:key:z:compute");
+        let keys = vec!["a".to_owned(), "b".to_owned()];
+        let insert = |backend: DbBackend| {
+            backend
+                .build(&ensure_quota_row(&key, 7, "tinycloud:key:z:compute"))
+                .sql
+        };
+        let select = |backend: DbBackend| {
+            backend
+                .build(&lock_quota_rows(backend, 7, keys.clone()))
+                .sql
+        };
+
+        // MySQL has no `ON CONFLICT ... DO NOTHING`, and sea-query's bare
+        // `do_nothing()` renders the invalid `ON DUPLICATE KEY IGNORE`.
+        let mysql = insert(DbBackend::MySql);
+        assert_eq!(
+            mysql,
+            "INSERT INTO `compute_quota_daily` (`quota_key`, `utc_day`, `space_id`, `used`) \
+             VALUES (?, ?, ?, ?) \
+             ON DUPLICATE KEY UPDATE `quota_key` = `quota_key`, `utc_day` = `utc_day`"
+        );
+        assert!(!mysql.contains("IGNORE"), "{mysql}");
+        for backend in [DbBackend::Postgres, DbBackend::Sqlite] {
+            let sql = insert(backend);
+            assert!(
+                sql.ends_with(r#"ON CONFLICT ("quota_key", "utc_day") DO NOTHING"#),
+                "{backend:?}: {sql}"
+            );
+        }
+
+        assert_eq!(
+            select(DbBackend::MySql),
+            "SELECT `quota_key`, `used` FROM `compute_quota_daily` FORCE INDEX (`PRIMARY`) \
+             WHERE `compute_quota_daily`.`utc_day` = ? AND `compute_quota_daily`.`quota_key` IN (?, ?) \
+             ORDER BY `quota_key` ASC FOR UPDATE"
+        );
+        assert_eq!(
+            select(DbBackend::Postgres),
+            r#"SELECT "quota_key", "used" FROM "compute_quota_daily" WHERE "compute_quota_daily"."utc_day" = $1 AND "compute_quota_daily"."quota_key" IN ($2, $3) ORDER BY "quota_key" ASC FOR UPDATE"#
+        );
+        // SQLite has no row locks: admission holds the writer lock instead.
+        let sqlite = select(DbBackend::Sqlite);
+        assert!(!sqlite.contains("FOR UPDATE"), "{sqlite}");
+        assert!(!sqlite.contains("INDEX"), "{sqlite}");
+    }
+
+    const QUOTA_SPACE: &str = "tinycloud:key:z6MkquotaTest:compute";
+    const QUOTA_LIMIT: u64 = 5;
+
+    fn quota_keys(caller: usize) -> Vec<(QuotaKey, DailyCallLimit)> {
+        let mut keys = vec![
+            (
+                QuotaKey::space(QUOTA_SPACE),
+                DailyCallLimit::Limited(QUOTA_LIMIT),
+            ),
+            (
+                QuotaKey::binding(QUOTA_SPACE, "count.v1"),
+                DailyCallLimit::Unlimited,
+            ),
+            (
+                QuotaKey::principal(QUOTA_SPACE, "count.v1", &format!("did:key:caller{caller}")),
+                DailyCallLimit::Unlimited,
+            ),
+        ];
+        keys.sort_by(|(a, _), (b, _)| a.as_str().cmp(b.as_str()));
+        keys
+    }
+
+    /// Many admissions race for a space limit of [`QUOTA_LIMIT`]: exactly
+    /// that many are counted, each counter moved once per admitted call, and
+    /// a refused call counted nothing. `writer_lock` stands in for SQLite's
+    /// writer lock, as `admit_call` takes it.
+    async fn assert_concurrent_admissions_are_exact(
+        db: tinycloud_core::sea_orm::DatabaseConnection,
+        writer_lock: Option<Arc<tokio::sync::Mutex<()>>>,
+    ) {
+        const CALLS: usize = 32;
+        const DAY: i64 = 20_000;
+        let mut tasks = Vec::new();
+        for caller in 0..CALLS {
+            let db = db.clone();
+            let writer_lock = writer_lock.clone();
+            tasks.push(tokio::spawn(async move {
+                let keys = quota_keys(caller);
+                let _guard = match &writer_lock {
+                    Some(lock) => Some(lock.lock().await),
+                    None => None,
+                };
+                let tx = db.begin().await.unwrap();
+                let outcome = consume_daily_calls(&tx, QUOTA_SPACE, DAY, &keys)
+                    .await
+                    .unwrap();
+                if outcome.is_none() {
+                    tx.commit().await.unwrap();
+                } else {
+                    tx.rollback().await.unwrap();
+                }
+                outcome
+            }));
+        }
+        let mut admitted = 0;
+        for task in tasks {
+            match task.await.unwrap() {
+                None => admitted += 1,
+                Some((key, limit)) => {
+                    assert_eq!(key, QuotaKey::space(QUOTA_SPACE));
+                    assert_eq!(limit, QUOTA_LIMIT);
+                }
+            }
+        }
+        assert_eq!(admitted, QUOTA_LIMIT as usize);
+
+        let used = |rows: &[compute_quota_daily::Model], prefix: &str| -> i64 {
+            rows.iter()
+                .filter(|row| row.quota_key.starts_with(prefix))
+                .map(|row| {
+                    assert_eq!(row.utc_day, DAY);
+                    assert_eq!(row.space_id, QUOTA_SPACE);
+                    row.used
+                })
+                .sum()
+        };
+        let rows = compute_quota_daily::Entity::find().all(&db).await.unwrap();
+        let limit = QUOTA_LIMIT as i64;
+        assert_eq!(used(&rows, "space:"), limit);
+        assert_eq!(used(&rows, "binding:"), limit);
+        assert_eq!(used(&rows, "principal:"), limit);
+        // A refused call rolled back: its new principal row is gone.
+        assert_eq!(rows.len(), 2 + QUOTA_LIMIT as usize);
+
+        // The next day starts from zero.
+        let tx = db.begin().await.unwrap();
+        assert_eq!(
+            consume_daily_calls(&tx, QUOTA_SPACE, DAY + 1, &quota_keys(0))
+                .await
+                .unwrap(),
+            None
+        );
+        tx.commit().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn sqlite_concurrent_admissions_admit_exactly_the_limit() {
+        use tinycloud_core::sea_orm::{ConnectOptions, Database};
+        use tinycloud_core::sea_orm_migration::MigratorTrait as _;
+        let dir = tempfile::tempdir().unwrap();
+        let mut options = ConnectOptions::new(format!(
+            "sqlite://{}?mode=rwc",
+            dir.path().join("q.db").display()
+        ));
+        options.max_connections(4).sqlx_logging(false);
+        let db = Database::connect(options).await.unwrap();
+        tinycloud_core::migrations::Migrator::up(&db, None)
+            .await
+            .unwrap();
+        assert_concurrent_admissions_are_exact(db, Some(Arc::new(tokio::sync::Mutex::new(()))))
+            .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn postgres_concurrent_admissions_admit_exactly_the_limit() {
+        use tinycloud_core::sea_orm::{ConnectOptions, Database, Statement};
+        use tinycloud_core::sea_orm_migration::MigratorTrait as _;
+        let Some(url) = crate::test_support::postgres_test_url(
+            "postgres_concurrent_admissions_admit_exactly_the_limit",
+        ) else {
+            return;
+        };
+        let schema = format!(
+            "tc_compute_quota_{}_{}",
+            std::process::id(),
+            OffsetDateTime::now_utc().unix_timestamp_nanos()
+        );
+        let admin = Database::connect(url.as_str()).await.unwrap();
+        admin
+            .execute(Statement::from_string(
+                DbBackend::Postgres,
+                format!("CREATE SCHEMA {schema}"),
+            ))
+            .await
+            .unwrap();
+        let mut options = ConnectOptions::new(url.clone());
+        options
+            .max_connections(8)
+            .sqlx_logging(false)
+            .set_schema_search_path(schema.clone());
+        let db = Database::connect(options).await.unwrap();
+        tinycloud_core::migrations::Migrator::up(&db, None)
+            .await
+            .unwrap();
+        assert_concurrent_admissions_are_exact(db.clone(), None).await;
+        db.close().await.unwrap();
+        admin
+            .execute(Statement::from_string(
+                DbBackend::Postgres,
+                format!("DROP SCHEMA {schema} CASCADE"),
+            ))
+            .await
+            .unwrap();
+        admin.close().await.unwrap();
+    }
+
+    /// Not run in CI (no MySQL service): set `TINYCLOUD_TEST_MYSQL_URL` to a
+    /// MySQL 8 database the test may create a throwaway database next to.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn mysql_concurrent_admissions_admit_exactly_the_limit() {
+        use tinycloud_core::sea_orm::{ConnectOptions, Database, Statement};
+        let Ok(url) = std::env::var("TINYCLOUD_TEST_MYSQL_URL") else {
+            eprintln!("skipping MySQL compute quota (TINYCLOUD_TEST_MYSQL_URL unset)");
+            return;
+        };
+        let (prefix, _) = url.rsplit_once('/').expect("MySQL URL needs a database");
+        let name = format!(
+            "tc_compute_quota_{}_{}",
+            std::process::id(),
+            OffsetDateTime::now_utc().unix_timestamp_nanos()
+        );
+        let admin = Database::connect(url.as_str()).await.unwrap();
+        admin
+            .execute(Statement::from_string(
+                DbBackend::MySql,
+                format!("CREATE DATABASE {name}"),
+            ))
+            .await
+            .unwrap();
+        let mut options = ConnectOptions::new(format!("{prefix}/{name}"));
+        options.max_connections(8).sqlx_logging(false);
+        let db = Database::connect(options).await.unwrap();
+        // The full migrator does not run on MySQL; this is the table and
+        // indexes `m20261217_000001_compute_phase2a` creates there.
+        for ddl in [
+            "CREATE TABLE compute_quota_daily (
+                quota_key VARCHAR(255) NOT NULL, utc_day BIGINT NOT NULL,
+                space_id VARCHAR(255) NOT NULL, used BIGINT NOT NULL,
+                PRIMARY KEY (quota_key, utc_day))",
+            "CREATE INDEX idx_compute_quota_daily_space ON compute_quota_daily (space_id)",
+            "CREATE INDEX idx_compute_quota_daily_day ON compute_quota_daily (utc_day)",
+        ] {
+            db.execute(Statement::from_string(DbBackend::MySql, ddl))
+                .await
+                .unwrap();
+        }
+        assert_concurrent_admissions_are_exact(db.clone(), None).await;
+        db.close().await.unwrap();
+        admin
+            .execute(Statement::from_string(
+                DbBackend::MySql,
+                format!("DROP DATABASE {name}"),
+            ))
+            .await
+            .unwrap();
+        admin.close().await.unwrap();
     }
 }

@@ -135,6 +135,10 @@ pub struct BootRecoveryReport {
 pub enum CutoverError {
     #[error("cutovers are paused")]
     CutoversPaused,
+    /// The node's at-rest keyring is locked (escrow recovery pending), so
+    /// objects cannot be sealed or opened. Retry after it unlocks.
+    #[error("at-rest keys are locked")]
+    KeysLocked,
     #[error("a cutover or copy-back is already in flight for this database")]
     AlreadyInFlight,
     #[error("object store does not enforce conditional creates")]
@@ -275,6 +279,15 @@ impl CutoverCoordinator {
         self.cutovers_paused.load(Ordering::Acquire)
     }
 
+    /// Whether the at-rest keyring is configured but locked. Cutovers and
+    /// copy-backs wait for it; they resume on their own once it unlocks.
+    pub fn keys_locked(&self) -> bool {
+        self.deps
+            .encryption
+            .as_ref()
+            .is_some_and(|provider| provider.object_name_key().is_err())
+    }
+
     /// Kill switch (`design §11`): stop starting new cutovers (`true`) or allow
     /// them (`false`).
     pub fn set_cutovers_paused(&self, paused: bool) {
@@ -382,6 +395,9 @@ impl CutoverCoordinator {
     ) -> Result<CutoverReport, CutoverError> {
         if self.cutovers_paused() {
             return Err(CutoverError::CutoversPaused);
+        }
+        if self.keys_locked() {
+            return Err(CutoverError::KeysLocked);
         }
         let space_str = space.to_string();
         let key = (space_str.clone(), db_name.to_string());
@@ -1225,6 +1241,9 @@ impl CutoverCoordinator {
         db_name: &str,
         target: CopyBackTarget,
     ) -> Result<CopyBackReport, CutoverError> {
+        if self.keys_locked() {
+            return Err(CutoverError::KeysLocked);
+        }
         let space_str = space.to_string();
         let key = (space_str.clone(), db_name.to_string());
         let _flight = self.acquire_flight(key.clone())?;

@@ -33,11 +33,6 @@ on:
         required: false
         type: boolean
         default: false
-      include_duckdb:
-        description: 'Build images with DuckDB support enabled'
-        required: false
-        type: boolean
-        default: false
       include_tc_bench_v1:
         description: 'Build images with the tc-bench-v1 endpoints enabled'
         required: false
@@ -203,7 +198,6 @@ jobs:
           APPROVED_ROLLBACK_PRIVACY_MODE: ${{ vars.TC959_ROLLBACK_PRIVACY_MODE }}
           ROLLBACK_VERSION: ${{ inputs.rollback_image_version }}
           ROLLBACK_REVISION: ${{ inputs.rollback_image_revision }}
-          INCLUDE_DUCKDB: ${{ inputs.include_duckdb }}
           INCLUDE_TC_BENCH_V1: ${{ inputs.include_tc_bench_v1 }}
           RELEASE_TAG: ${{ github.event.release.tag_name }}
         run: |
@@ -317,7 +311,7 @@ jobs:
           if [ -n "${INPUT_DEPLOY_DIGEST}" ]; then
             if [ "${EVENT_NAME}" != "workflow_dispatch" ] || [ "${GITHUB_REF}" != "refs/heads/main" ] \
               || [ "${INPUT_DEPLOY_PHALA}" != "true" ] || [ -z "${INPUT_IMAGE_VERSION}" ] \
-              || [ "${INCLUDE_DUCKDB}" = "true" ] || [ "${INCLUDE_TC_BENCH_V1}" = "true" ] \
+              || [ "${INCLUDE_TC_BENCH_V1}" = "true" ] \
               || ! [[ "${INPUT_DEPLOY_DIGEST}" =~ ^sha256:[0-9a-f]{64}$ ]]; then
               echo "::error::Digest promotion requires workflow_dispatch on main, deploy_phala=true, truthful image_version, default dstack features and a sha256 digest."
               exit 1
@@ -365,12 +359,9 @@ jobs:
       - name: Resolve optional build features
         id: build_features
         run: |
-          FEATURES=""
+          # DuckDB ships in every image; there is no build without it.
+          FEATURES="duckdb"
           IMAGE_SUFFIX=""
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${{ inputs.include_duckdb }}" = "true" ]; then
-            FEATURES="duckdb"
-            IMAGE_SUFFIX="-duckdb"
-          fi
           if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${{ inputs.include_tc_bench_v1 }}" = "true" ]; then
             FEATURES="${FEATURES:+$FEATURES }tc-bench-v1"
             IMAGE_SUFFIX="${IMAGE_SUFFIX}-tc-bench-v1"
@@ -554,14 +545,10 @@ jobs:
       - name: Resolve optional build features
         id: build_features
         run: |
-          FEATURES="dstack"
+          # DuckDB ships in every image; there is no build without it.
+          FEATURES="dstack duckdb"
           IMAGE_SUFFIX=""
           SHA_PREFIX="dstack-"
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${{ inputs.include_duckdb }}" = "true" ]; then
-            FEATURES="dstack duckdb"
-            IMAGE_SUFFIX="-duckdb"
-            SHA_PREFIX="dstack-duckdb-"
-          fi
           if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${{ inputs.include_tc_bench_v1 }}" = "true" ]; then
             FEATURES="$FEATURES tc-bench-v1"
             IMAGE_SUFFIX="${IMAGE_SUFFIX}-tc-bench-v1"
@@ -915,7 +902,6 @@ jobs:
           INPUT_DEPLOY_DIGEST: ${{ inputs.deploy_image_digest }}
           BUILD_DIGEST: ${{ needs.build-dstack.outputs.digest }}
           DEPLOY_VERSION: ${{ needs.version-guard.outputs.image_version }}
-          INCLUDE_DUCKDB: ${{ inputs.include_duckdb }}
           INCLUDE_TC_BENCH_V1: ${{ inputs.include_tc_bench_v1 }}
           ROLLBACK_VERSION: ${{ inputs.rollback_image_version }}
           ROLLBACK_REVISION: ${{ inputs.rollback_image_revision }}
@@ -934,7 +920,6 @@ jobs:
           REVISION="$(docker image inspect "${RESOLVED_IMAGE}" --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}')"
           VERSION="$(docker image inspect "${RESOLVED_IMAGE}" --format '{{ index .Config.Labels "org.opencontainers.image.version" }}')"
           EXPECTED="${DEPLOY_VERSION}-dstack"
-          if [ "${INCLUDE_DUCKDB}" = "true" ]; then EXPECTED="${EXPECTED}-duckdb"; fi
           if [ "${INCLUDE_TC_BENCH_V1}" = "true" ]; then EXPECTED="${EXPECTED}-tc-bench-v1"; fi
           EXPECTED_REVISION="$(git rev-parse HEAD)"
           if [ -n "${ROLLBACK_VERSION}" ]; then

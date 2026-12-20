@@ -367,7 +367,7 @@ class RecoveryTests(unittest.TestCase):
                         "INPUT_IMAGE_VERSION": inputs["image_version"], "INPUT_DEPLOY_DIGEST": inputs["deploy_image_digest"],
                         "ROLLBACK_VERSION": inputs.get("rollback_image_version", ""), "ROLLBACK_REVISION": inputs.get("rollback_image_revision", ""),
                         "ROLLBACK_PRE_N0": inputs["rollback_pre_n0"], "ROLLBACK_PRIVACY_MODE": inputs["rollback_privacy_mode"],
-                        "APPROVED_ROLLBACK_PRIVACY_MODE": approved_privacy, "INCLUDE_DUCKDB": "false", "INCLUDE_TC_BENCH_V1": "false",
+                        "APPROVED_ROLLBACK_PRIVACY_MODE": approved_privacy, "INCLUDE_TC_BENCH_V1": "false",
                         "DEPLOY_VERSION": inputs["image_version"], "OCI_LABEL": oci_label or inputs["image_version"] + "-dstack",
                         "OCI_REVISION": oci_revision or inputs.get("rollback_image_revision") or "f" * 40,
                         # Production maps both from PROD_TINYCLOUD_ADMIN_SECRET: one shared value.
@@ -837,7 +837,7 @@ class RecoveryTests(unittest.TestCase):
             self.assertEqual(result["events"], [])
 
     def test_wrong_oci_labels_refuse_before_compose_or_cvm_mutation(self):
-        for label, revision in (("1.20.6-dstack-duckdb", None), (None, "f" * 40)):
+        for label, revision in (("1.20.6", None), (None, "f" * 40)):
             result = self.run_deploy(N0, oci_label=label, oci_revision=revision)
             self.assertFalse(result["success"])
             self.assertNotIn("cvm-deploy", result["events"])

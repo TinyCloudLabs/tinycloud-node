@@ -1161,6 +1161,45 @@ you abandon the rollback and the newer node restarts, its migration is
 re-runnable: it finds the columns, does nothing to them and records the row
 again.
 
+For `m20261220_010000_read_audit_archived_invocation` (one new table,
+`read_audit_archived_invocation`, written only when `retention.read_audit_days`
+runs together with `retention.read_audit_archive.archive_legacy_invocations`)
+and `m20261220_020000_compute_mysql_payload_columns` (same release; it widens
+compute payload columns on MySQL only and changes nothing on PostgreSQL, so it
+has no data precondition of its own and its allowlist entry repeats the
+read-audit one):
+
+1. Read-only check; the result must be `0`. The table is empty unless that
+   combination has run:
+
+   ```sql
+   SELECT count(*) FROM read_audit_archived_invocation
+   WHERE invocation_id IS NOT NULL;
+   ```
+
+   If it is not `0`, first unset `retention.read_audit_days` or
+   `archive_legacy_invocations` on the newer node (the previous release
+   refuses that combination at startup), then remove the listings with
+   `DELETE FROM read_audit_archived_invocation;`. A listing only records that
+   an invocation is already in the archive; without it the invocation is
+   archived again by a later pass, and nothing is pruned on its account.
+
+2. Remove both migrations' rows in one statement. The table stays in place,
+   has no foreign keys, and the older node never reads it:
+
+   ```sql
+   DELETE FROM seaql_migrations
+   WHERE version IN ('m20261220_010000_read_audit_archived_invocation',
+                     'm20261220_020000_compute_mysql_payload_columns');
+   ```
+
+3. Dispatch the rollback below. `Verify rollback database compatibility`
+   repeats the checks read-only for both migrations. Going forward again, the
+   read-audit migration finds the table (`IF NOT EXISTS`) and the compute one
+   finds nothing to change; both change nothing and record their rows again.
+
+The same timing applies: run the `DELETE` immediately before the dispatch.
+
 A migration joins the list by a reviewed change to
 `ops/rollback/additive-migrations.json`. Editing a listed migration file
 changes its hash and fails the guard's test until the entry is reviewed again.
@@ -1188,7 +1227,6 @@ gh workflow run docker.yml -R TinyCloudLabs/tinycloud-node --ref main \
   -f rollback_image_revision=50b0986a969af818a658ec92461cce7007e3b0a1 \
   -f sql_identity_fence=false \
   -f named_keys_v1=true \
-  -f include_duckdb=false \
   -f allow_non_descendant=false \
   -f rollback_pre_n0=false \
   -f rollback_privacy_mode=unselected
@@ -1249,6 +1287,9 @@ This is a compose rollback, not merely a node digest selection. The source
 raw SHA256 **`df239749ca0a9c09893a855ae2a8abb94090b8556515ad002105c58ac91f4c91`**.
 Its provenance was reconstructed from the frozen public template with only
 the immutable node pin; the private saved file's contents were not read.
+Its comment about opt-in `-duckdb` images predates DuckDB in every image; it
+is part of the pinned bytes, so it is left as captured (the same holds for
+`pre-n0-stop-local-logs.yaml`).
 The node/ingress images, app env, storage and ingress topology stay fixed.
 Other paths, symlinks, source drift and edited variants fail before mutation.
 

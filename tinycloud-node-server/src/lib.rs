@@ -458,11 +458,7 @@ pub async fn connect_database(tinycloud_config: &Config) -> Result<RecoveringCon
     if database.starts_with("postgres://") || database.starts_with("postgresql://") {
         return postgres_pool(
             connect_opts,
-            tinycloud_config
-                .share_email
-                .postgres_tls
-                .root_cert_path
-                .as_deref(),
+            tinycloud_config.database.tls.root_cert_path.as_deref(),
             &tinycloud_config.database,
         )
         .await;
@@ -509,11 +505,7 @@ pub async fn connect_read_audit_pool(
     Ok(Some(
         postgres_pool_with_recovery_named(
             connect_opts,
-            tinycloud_config
-                .share_email
-                .postgres_tls
-                .root_cert_path
-                .as_deref(),
+            tinycloud_config.database.tls.root_cert_path.as_deref(),
             &tinycloud_config.database,
             PoolRecovery::new(),
             "audit",
@@ -613,6 +605,7 @@ async fn postgres_pool_with_recovery_named(
     if let Some(root_cert_path) = root_cert_path {
         options = options.ssl_root_cert(root_cert_path);
     }
+    options = database.tls.apply_to_postgres(options);
     // Registered per connect target before the pool opens its first
     // connection; the vendored sqlx-core applies it in `connect_tcp`.
     let keepalive = database.tcp_keepalive();
@@ -1014,11 +1007,18 @@ pub fn resolve_runtime_config(tinycloud_config: &Config) -> Result<Config> {
     tracing::RequestIdOrigins::new(&resolved.log.request_id_first_party_origins)
         .map_err(anyhow::Error::msg)?;
     resolved.storage.resolve();
-    if resolved.storage.sql.chunked_artifacts {
-        anyhow::ensure!(
-            resolved.storage.database().starts_with("postgres"),
-            "chunked artifacts require PostgreSQL"
+    // Chunked artifacts are stored in PostgreSQL tables only. On any other
+    // database the flag has nothing to act on, so it is switched off with a
+    // notice instead of stopping the node.
+    if resolved.storage.sql.chunked_artifacts
+        && !resolved.storage.database().starts_with("postgres")
+    {
+        ::tracing::info!(
+            "storage.sql.chunked_artifacts = true is ignored: chunked artifacts need a PostgreSQL database; SQL artifacts are stored whole"
         );
+        resolved.storage.sql.chunked_artifacts = false;
+    }
+    if resolved.storage.sql.chunked_artifacts {
         let artifact_cap = resolved.storage.sql.chunked_artifact_max_bytes.as_u64();
         let account_cap = resolved.storage.sql.chunked_account_max_bytes.as_u64();
         anyhow::ensure!(
@@ -1037,17 +1037,6 @@ pub fn resolve_runtime_config(tinycloud_config: &Config) -> Result<Config> {
             "storage.duckdb.min_free_bytes must be at least storage.sql.chunked_artifact_max_bytes when chunked artifacts are enabled"
         );
     }
-    anyhow::ensure!(
-        resolved.kv_erasure.mode != config::KvErasureMode::DryRun
-            || !resolved.storage.database().starts_with("mysql"),
-        "kv_erasure dry_run excludes MySQL"
-    );
-    // Compute quota admission relies on PostgreSQL row locks or the SQLite
-    // writer lock to keep daily call counts exact under concurrency.
-    anyhow::ensure!(
-        !resolved.compute.enabled || !resolved.storage.database().starts_with("mysql"),
-        "compute requires PostgreSQL or SQLite"
-    );
     resolved
         .storage
         .validate_purge_ledger()
@@ -1068,13 +1057,16 @@ pub fn resolve_runtime_config(tinycloud_config: &Config) -> Result<Config> {
         .sql_store
         .validate_for_database(resolved.storage.database())
         .map_err(anyhow::Error::msg)?;
+    resolved
+        .resolve_database_tls()
+        .map_err(anyhow::Error::msg)?;
     resolved.share_email = resolved
         .share_email
         .resolve_trust_bundle()
         .map_err(|error| anyhow::anyhow!(error))?;
     resolved
         .share_email
-        .validate_for_v2_database(resolved.storage.database())
+        .validate_v2()
         .map_err(|error| anyhow::anyhow!(error))?;
     resolved.share_email.credential_issuer_set()?;
     resolved
@@ -2266,6 +2258,33 @@ fn unlocked_at_rest_provider(
     Ok(provider)
 }
 
+/// The at-rest provider a sealing feature runs with at boot. A node whose
+/// keyring booted locked (an escrow node waiting for its holders) still
+/// starts: the feature gets the keyring and pauses while the keys are locked,
+/// then resumes on its own once recovery unlocks them. Nothing falls back to
+/// plaintext. A node without at_rest is refused here; the callers decide
+/// whether a plaintext opt-in applies.
+fn boot_at_rest_provider(
+    feature: &str,
+    cfg: &config::Config,
+    at_rest_runtime: &at_rest::AtRestRuntime,
+) -> anyhow::Result<Arc<dyn tinycloud_core::at_rest::DataKeyProvider>> {
+    if !at_rest::enabled(&cfg.at_rest) {
+        anyhow::bail!("{feature} requires at_rest encryption to be enabled");
+    }
+    let provider = at_rest_runtime.provider().ok_or_else(|| {
+        anyhow::anyhow!("{feature} requires an initialized at_rest DataKeyProvider")
+    })?;
+    if provider.object_name_key().is_err() {
+        ::tracing::info!(
+            event = "at_rest_feature_paused_keys_locked",
+            feature,
+            "at-rest keys are locked: {feature} is paused until escrow recovery unlocks them"
+        );
+    }
+    Ok(provider)
+}
+
 fn validate_read_audit_archive_boot(
     cfg: &config::Config,
     at_rest_runtime: &at_rest::AtRestRuntime,
@@ -2273,7 +2292,7 @@ fn validate_read_audit_archive_boot(
     if !cfg.retention.read_audit_archive.enabled {
         return Ok(None);
     }
-    unlocked_at_rest_provider(
+    boot_at_rest_provider(
         "retention.read_audit_archive.enabled = true",
         cfg,
         at_rest_runtime,
@@ -2288,7 +2307,7 @@ fn validate_sql_store_boot(
     if !cfg.sql_store.enabled {
         return Ok(None);
     }
-    match unlocked_at_rest_provider("sql_store.enabled = true", cfg, at_rest_runtime) {
+    match boot_at_rest_provider("sql_store.enabled = true", cfg, at_rest_runtime) {
         Ok(provider) => Ok(Some(provider)),
         Err(err) if cfg.sql_store.allow_plaintext && !at_rest::enabled(&cfg.at_rest) => {
             ::tracing::warn!(
@@ -3700,12 +3719,15 @@ fn report_storage_headroom(stores: &[(&'static str, PathBuf)]) {
 /// KV tickets older than the configured windows, and optionally unreferenced
 /// legacy read-invocation `parent_delegation` edges, in bounded batches. Errors
 /// are logged (not fatal) — this is a periodic background maintenance pass.
+/// `read_invocation_scope` limits the `read_audit_days` prune: with legacy
+/// read-audit archiving on it deletes only already-archived invocations.
 /// True when every prune succeeded.
 async fn run_retention_sweep<
     C: tinycloud_core::sea_orm::ConnectionTrait + tinycloud_core::sea_orm::TransactionTrait,
 >(
     conn: &C,
     retention: &config::RetentionConfig,
+    read_invocation_scope: tinycloud_core::db::ReadInvocationPruneScope,
 ) -> bool {
     use time::format_description::well_known::Rfc3339;
 
@@ -3808,11 +3830,12 @@ async fn run_retention_sweep<
 
     if let Some(days) = retention.read_audit_days {
         let older_than = now - time::Duration::days(days as i64);
-        match tinycloud_core::db::prune_expired_read_invocations(
+        match tinycloud_core::db::prune_expired_read_invocations_with(
             conn,
             older_than,
             retention.batch_rows,
             retention.max_batches_per_sweep,
+            read_invocation_scope,
         )
         .await
         {
@@ -3945,7 +3968,26 @@ async fn run_retention_sweep_with_archive<
 
     if cfg.enabled {
         match (older_than, archive_store, archive_provider) {
+            // A node that booted locked (escrow recovery pending) keeps its
+            // keyring as the provider. Nothing can be sealed, so nothing is
+            // archived, detached or pruned by the archiver until the keys
+            // unlock; the next sweep after recovery resumes on its own. The
+            // pass still counts as failed (`archive_crypto`) and sets
+            // `tinycloud_paused_keys_locked{feature="read_audit_archive"}`, so
+            // a paused archive stays visible.
+            (Some(_), Some(_), Some(provider)) if provider.object_name_key().is_err() => {
+                succeeded = false;
+                emit_retention_archive_failed("archive_crypto");
+                tinycloud_core::telemetry::set_paused_keys_locked(
+                    tinycloud_core::telemetry::KeysLockedPause::ReadAuditArchive,
+                    true,
+                );
+            }
             (Some(cutoff), Some(store), Some(provider)) => {
+                tinycloud_core::telemetry::set_paused_keys_locked(
+                    tinycloud_core::telemetry::KeysLockedPause::ReadAuditArchive,
+                    false,
+                );
                 if conn.get_database_backend() == tinycloud_core::sea_orm::DbBackend::Postgres {
                     let opts = tinycloud_core::db::PartitionArchiveOptions {
                         older_than: cutoff,
@@ -4066,7 +4108,16 @@ async fn run_retention_sweep_with_archive<
         }
     }
 
-    if !run_retention_sweep(conn, retention).await {
+    // Runs after the archive steps above, so rows they archived in this sweep
+    // are already listed. With legacy archiving on, the `read_audit_days`
+    // prune deletes only archived invocations, also when the archive step
+    // above failed or could not run (unarchived rows wait for a later sweep).
+    let read_invocation_scope = if cfg.archive_legacy_invocations {
+        tinycloud_core::db::ReadInvocationPruneScope::ArchivedOnly
+    } else {
+        tinycloud_core::db::ReadInvocationPruneScope::Unreferenced
+    };
+    if !run_retention_sweep(conn, retention, read_invocation_scope).await {
         succeeded = false;
     }
 
@@ -5556,7 +5607,14 @@ mod retention_sweep_parent_edge_tests {
             max_batches_per_sweep: 2,
             ..Default::default()
         };
-        assert!(run_retention_sweep(&conn, &cfg).await);
+        assert!(
+            run_retention_sweep(
+                &conn,
+                &cfg,
+                tinycloud_core::db::ReadInvocationPruneScope::Unreferenced
+            )
+            .await
+        );
         assert!(invocation::Entity::find_by_id(inv_id)
             .one(&conn)
             .await
@@ -5570,7 +5628,14 @@ mod retention_sweep_parent_edge_tests {
 
         cfg.read_audit_days = Some(30);
         cfg.delegation_expired_days = Some(30);
-        assert!(run_retention_sweep(&conn, &cfg).await);
+        assert!(
+            run_retention_sweep(
+                &conn,
+                &cfg,
+                tinycloud_core::db::ReadInvocationPruneScope::Unreferenced
+            )
+            .await
+        );
         assert!(invocation::Entity::find_by_id(inv_id)
             .one(&conn)
             .await
@@ -5641,7 +5706,14 @@ mod retention_sweep_parent_edge_tests {
             max_batches_per_sweep: 1,
             ..Default::default()
         };
-        assert!(run_retention_sweep(&conn, &cfg).await);
+        assert!(
+            run_retention_sweep(
+                &conn,
+                &cfg,
+                tinycloud_core::db::ReadInvocationPruneScope::Unreferenced
+            )
+            .await
+        );
         assert_eq!(
             parent_delegations::Entity::find()
                 .count(&conn)
@@ -5652,7 +5724,14 @@ mod retention_sweep_parent_edge_tests {
         );
 
         cfg.prune_invocation_parent_edges = true;
-        assert!(run_retention_sweep(&conn, &cfg).await);
+        assert!(
+            run_retention_sweep(
+                &conn,
+                &cfg,
+                tinycloud_core::db::ReadInvocationPruneScope::Unreferenced
+            )
+            .await
+        );
         assert_eq!(
             parent_delegations::Entity::find()
                 .count(&conn)
@@ -5662,7 +5741,14 @@ mod retention_sweep_parent_edge_tests {
             "1 batch of 2 prunes 2 of 3 invocation edges"
         );
 
-        assert!(run_retention_sweep(&conn, &cfg).await);
+        assert!(
+            run_retention_sweep(
+                &conn,
+                &cfg,
+                tinycloud_core::db::ReadInvocationPruneScope::Unreferenced
+            )
+            .await
+        );
         assert_eq!(
             parent_delegations::Entity::find()
                 .count(&conn)
@@ -5672,6 +5758,9 @@ mod retention_sweep_parent_edge_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod retention_read_audit_days_tests;
 
 #[cfg(test)]
 mod retention_archive_sweep_tests {
@@ -5767,16 +5856,17 @@ mod retention_archive_sweep_tests {
             .validate_read_audit_archive(&data)
             .is_err());
 
-        // Contradiction guard: archive_legacy_invocations cannot combine with unarchived read_audit_days.
-        let mut conflict = config::RetentionConfig {
+        // archive_legacy_invocations combines with read_audit_days: the prune
+        // then deletes only archived rows (retention_read_audit_days_tests).
+        let mut combined = config::RetentionConfig {
             read_audit_days: Some(30),
             ..Default::default()
         };
-        conflict.read_audit_archive.enabled = true;
-        conflict.read_audit_archive.retention_days = Some(30);
-        conflict.read_audit_archive.archive_legacy_invocations = true;
-        conflict.read_audit_archive.store = Some(valid_store.clone());
-        assert!(conflict.validate_read_audit_archive(&data).is_err());
+        combined.read_audit_archive.enabled = true;
+        combined.read_audit_archive.retention_days = Some(30);
+        combined.read_audit_archive.archive_legacy_invocations = true;
+        combined.read_audit_archive.store = Some(valid_store.clone());
+        assert!(combined.validate_read_audit_archive(&data).is_ok());
 
         // Invalid prefix / lookahead / max_partitions.
         let mut bad_prefix = config::RetentionConfig::default();
@@ -5922,6 +6012,94 @@ mod retention_archive_sweep_tests {
         assert_eq!(
             read_audit_event::Entity::find().count(&conn).await.unwrap(),
             1
+        );
+        assert_eq!(invocation::Entity::find().count(&conn).await.unwrap(), 0);
+        assert_eq!(
+            tinycloud_core::db::archive_manifest_status_counts(&conn)
+                .await
+                .unwrap()
+                .get("dropped"),
+            Some(&2)
+        );
+    }
+
+    /// A node whose keyring booted locked starts with the archive paused:
+    /// no bundle is written and no row is dropped while the keys are locked,
+    /// and the first sweep after unlock archives and drops as configured.
+    #[tokio::test]
+    async fn run_retention_sweep_with_archive_pauses_while_keys_are_locked() {
+        let conn = Database::connect("sqlite::memory:").await.unwrap();
+        Migrator::up(&conn, None).await.unwrap();
+        let actor_id = "did:key:sweep-archive-locked".to_string();
+        actor::ActiveModel {
+            id: Set(actor_id.clone()),
+        }
+        .insert(&conn)
+        .await
+        .unwrap();
+        let old = time::OffsetDateTime::now_utc() - time::Duration::days(45);
+        read_audit_event::ActiveModel {
+            issued_at: Set(old),
+            id: Set(hash(b"locked-old-event")),
+            invoker: Set(actor_id.clone()),
+            space: Set(None),
+            abilities: Set(serde_json::json!([])),
+            serialization: Set(b"old-event".to_vec()),
+            serialization_format: Set(0),
+        }
+        .insert(&conn)
+        .await
+        .unwrap();
+        invocation::ActiveModel {
+            id: Set(hash(b"locked-old-legacy-inv")),
+            invoker: Set(actor_id),
+            issued_at: Set(old),
+            facts: Set(None),
+            serialization: Set(b"old-inv".to_vec()),
+            serialization_format: Set(0),
+        }
+        .insert(&conn)
+        .await
+        .unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = FsReadAuditArchiveStore::new(dir.path().to_path_buf()).unwrap();
+        let mut cfg = config::RetentionConfig {
+            enabled: true,
+            batch_rows: 100,
+            max_batches_per_sweep: 5,
+            ..Default::default()
+        };
+        cfg.read_audit_archive.enabled = true;
+        cfg.read_audit_archive.storage_mode = tinycloud_core::ReadAuditStorageMode::Partitioned;
+        cfg.read_audit_archive.retention_days = Some(30);
+        cfg.read_audit_archive.archive_legacy_invocations = true;
+        cfg.read_audit_archive.drop_after_verify = true;
+
+        let locked = tinycloud_core::at_rest::FixedKeyProvider::new([0x52u8; 32]).locked();
+        assert!(
+            !run_retention_sweep_with_archive(&conn, &cfg, Some(&store), Some(&locked), None).await,
+            "a paused archive counts as a failed pass"
+        );
+        assert_eq!(
+            read_audit_event::Entity::find().count(&conn).await.unwrap(),
+            1
+        );
+        assert_eq!(invocation::Entity::find().count(&conn).await.unwrap(), 1);
+        assert!(tinycloud_core::db::archive_manifest_status_counts(&conn)
+            .await
+            .unwrap()
+            .is_empty());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+
+        let unlocked = tinycloud_core::at_rest::FixedKeyProvider::new([0x52u8; 32]);
+        assert!(
+            run_retention_sweep_with_archive(&conn, &cfg, Some(&store), Some(&unlocked), None)
+                .await
+        );
+        assert_eq!(
+            read_audit_event::Entity::find().count(&conn).await.unwrap(),
+            0
         );
         assert_eq!(invocation::Entity::find().count(&conn).await.unwrap(), 0);
         assert_eq!(
@@ -6218,7 +6396,10 @@ mod retention_archive_sweep_tests {
             .unwrap()
             .is_some());
 
-        // Boot 2 against same DB with wrong node_root = [0x22; 32] leaves keyring Locked -> fail closed!
+        // Boot 2 against same DB with wrong node_root = [0x22; 32] leaves the
+        // keyring Locked, as on an escrow node waiting for recovery. The node
+        // still boots: the archive gets the locked keyring (never plaintext)
+        // and pauses until the keys unlock.
         let locked_runtime = at_rest::AtRestRuntime::new(&cfg.at_rest);
         locked_runtime.declare_seal_path(at_rest::SealPath::Blocks);
         locked_runtime.declare_seal_path(at_rest::SealPath::SqlArtifacts);
@@ -6236,7 +6417,10 @@ mod retention_archive_sweep_tests {
         )
         .await
         .unwrap();
-        assert!(validate_read_audit_archive_boot(&cfg, &locked_runtime).is_err());
+        let paused = validate_read_audit_archive_boot(&cfg, &locked_runtime)
+            .unwrap()
+            .expect("archive keeps the locked keyring");
+        assert!(paused.object_name_key().is_err());
     }
 
     #[tokio::test]
@@ -6497,7 +6681,7 @@ mod validate_sql_store_encryption_tests {
         .unwrap();
         assert!(validate_sql_store_boot(&cfg, &runtime).unwrap().is_some());
 
-        // Locked keyring fails closed even if `at_rest` is enabled.
+        // Locked keyring: `at_rest` is enabled but the keys cannot be opened.
         cfg.at_rest.mode = tinycloud_core::at_rest::AtRestMode::Encrypt;
         cfg.at_rest.root_source = config::AtRestRootSource::Escrow;
         cfg.at_rest.escrow_none = true;
@@ -6533,11 +6717,20 @@ mod validate_sql_store_encryption_tests {
         )
         .await
         .unwrap();
-        assert!(validate_sql_store_boot(&cfg, &wrong_node).is_err());
+        // A locked keyring (escrow recovery pending) no longer stops the
+        // node: the SQL store gets the locked keyring and its uploads and
+        // cutovers pause until recovery unlocks it.
+        let paused = validate_sql_store_boot(&cfg, &wrong_node)
+            .unwrap()
+            .expect("sql_store keeps the locked keyring");
+        assert!(paused.object_name_key().is_err());
 
-        // `allow_plaintext = true` must never downgrade a configured, locked `at_rest` node.
+        // `allow_plaintext = true` must never downgrade a configured, locked
+        // `at_rest` node to plaintext uploads.
         cfg.sql_store.allow_plaintext = true;
-        assert!(validate_sql_store_boot(&cfg, &wrong_node).is_err());
+        assert!(validate_sql_store_boot(&cfg, &wrong_node)
+            .unwrap()
+            .is_some_and(|provider| provider.object_name_key().is_err()));
     }
 }
 

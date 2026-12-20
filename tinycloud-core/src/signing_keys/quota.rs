@@ -1,6 +1,6 @@
 //! Bounded, persistent quota tracking for signing capabilities and compute bindings.
 //!
-//! Stores counters in `signing_quota` across SQLite and PostgreSQL so restarts
+//! Stores counters in `signing_quota` on SQLite, PostgreSQL and MySQL so restarts
 //! and fresh sub-delegations against an already-used ancestor grant never reset
 //! accumulated usage.
 
@@ -129,30 +129,21 @@ pub async fn consume_all<C: ConnectionTrait + TransactionTrait>(
     let now_str = format_rfc3339(now_unix);
 
     let backend = conn.get_database_backend();
-    let tx = begin_write_transaction(conn, None).await?;
+    let mysql = backend == DbBackend::MySql;
+    // InnoDB's default REPEATABLE READ would make the expired-row DELETE
+    // below take gap locks on the owner's index range, so two first uses by
+    // one owner could deadlock on their inserts. READ COMMITTED locks only
+    // the rows it deletes, as PostgreSQL does.
+    let isolation = mysql.then_some(sea_orm::IsolationLevel::ReadCommitted);
+    let tx = begin_write_transaction(conn, isolation).await?;
     let mut cleaned_expired = false;
 
     for (quota_key, max_invocations, expires_at) in normalized {
         let max_i64 = i64::try_from(max_invocations).unwrap_or(i64::MAX);
-        // Optimistic atomic increment against an existing row.
-        let updated = tx
-            .execute(Statement::from_sql_and_values(
-                backend,
-                "UPDATE signing_quota
-                 SET used_count = used_count + 1,
-                     updated_at = $1,
-                     expires_at = CASE WHEN expires_at < $2 THEN $2 ELSE expires_at END
-                 WHERE quota_key = $3 AND used_count < $4",
-                [
-                    now_str.clone().into(),
-                    expires_at.clone().into(),
-                    quota_key.clone().into(),
-                    max_i64.into(),
-                ],
-            ))
-            .await?
-            .rows_affected();
-        if updated == 1 {
+        // Atomic increment against an existing row below its ceiling. The
+        // UPDATE locks the row and reads its latest committed count on every
+        // backend, so two callers never both take the last invocation.
+        if increment_below_ceiling(&tx, &quota_key, max_i64, &expires_at, &now_str).await? {
             continue;
         }
 
@@ -165,19 +156,29 @@ pub async fn consume_all<C: ConnectionTrait + TransactionTrait>(
         }
 
         if !cleaned_expired {
+            let sql = if mysql {
+                "DELETE FROM signing_quota WHERE owner_did = ? AND expires_at <= ?"
+            } else {
+                "DELETE FROM signing_quota WHERE owner_did = $1 AND expires_at <= $2"
+            };
             tx.execute(Statement::from_sql_and_values(
                 backend,
-                "DELETE FROM signing_quota WHERE owner_did = $1 AND expires_at <= $2",
+                sql,
                 [owner.clone().into(), now_str.clone().into()],
             ))
             .await?;
             cleaned_expired = true;
         }
 
+        let sql = if mysql {
+            "SELECT count(*) AS n FROM signing_quota WHERE owner_did = ?"
+        } else {
+            "SELECT count(*) AS n FROM signing_quota WHERE owner_did = $1"
+        };
         let count_row = tx
             .query_one(Statement::from_sql_and_values(
                 backend,
-                "SELECT count(*) AS n FROM signing_quota WHERE owner_did = $1",
+                sql,
                 [owner.clone().into()],
             ))
             .await?
@@ -186,6 +187,31 @@ pub async fn consume_all<C: ConnectionTrait + TransactionTrait>(
             usize::try_from(count_row.try_get::<i64>("", "n")?).unwrap_or(usize::MAX);
         if current_rows >= MAX_QUOTA_ROWS_PER_OWNER {
             return Err(SigningQuotaError::RegistryFull);
+        }
+
+        if mysql {
+            // MySQL's upsert has no WHERE, and with the client's found-rows
+            // flag its affected-row count cannot tell an insert from an
+            // unchanged row. Create the row at zero (a concurrent creator's
+            // row is kept and locked), then take one invocation with the same
+            // conditional UPDATE. A refusal rolls the zero row back.
+            tx.execute(Statement::from_sql_and_values(
+                backend,
+                "INSERT INTO signing_quota (quota_key, owner_did, used_count, expires_at, updated_at)
+                 VALUES (?, ?, 0, ?, ?)
+                 ON DUPLICATE KEY UPDATE quota_key = quota_key",
+                [
+                    quota_key.clone().into(),
+                    owner.clone().into(),
+                    expires_at.clone().into(),
+                    now_str.clone().into(),
+                ],
+            ))
+            .await?;
+            if !increment_below_ceiling(&tx, &quota_key, max_i64, &expires_at, &now_str).await? {
+                return Err(SigningQuotaError::Exceeded);
+            }
+            continue;
         }
 
         let inserted = tx
@@ -215,6 +241,46 @@ pub async fn consume_all<C: ConnectionTrait + TransactionTrait>(
 
     tx.commit().await?;
     Ok(())
+}
+
+/// Adds one use to `quota_key` if it is below `max`, extending its expiry to
+/// `expires_at` when later. Returns whether the row was incremented.
+async fn increment_below_ceiling<C: ConnectionTrait>(
+    tx: &C,
+    quota_key: &str,
+    max: i64,
+    expires_at: &str,
+    now: &str,
+) -> Result<bool, DbErr> {
+    let backend = tx.get_database_backend();
+    let statement = if backend == DbBackend::MySql {
+        Statement::from_sql_and_values(
+            backend,
+            "UPDATE signing_quota
+             SET used_count = used_count + 1,
+                 updated_at = ?,
+                 expires_at = CASE WHEN expires_at < ? THEN ? ELSE expires_at END
+             WHERE quota_key = ? AND used_count < ?",
+            [
+                now.into(),
+                expires_at.into(),
+                expires_at.into(),
+                quota_key.into(),
+                max.into(),
+            ],
+        )
+    } else {
+        Statement::from_sql_and_values(
+            backend,
+            "UPDATE signing_quota
+             SET used_count = used_count + 1,
+                 updated_at = $1,
+                 expires_at = CASE WHEN expires_at < $2 THEN $2 ELSE expires_at END
+             WHERE quota_key = $3 AND used_count < $4",
+            [now.into(), expires_at.into(), quota_key.into(), max.into()],
+        )
+    };
+    Ok(tx.execute(statement).await?.rows_affected() == 1)
 }
 
 #[cfg(test)]
@@ -284,5 +350,117 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    const ROOT_LIMIT: u64 = 3;
+
+    /// Many first uses race for one root grant (no row yet) and each charges
+    /// a sub-grant of its own: exactly `ROOT_LIMIT` succeed, the rest are
+    /// refused as exhausted rather than failing, and refused calls leave no
+    /// sub-grant row behind.
+    async fn assert_concurrent_first_uses_are_exact(db: sea_orm::DatabaseConnection) {
+        let store = SigningQuotaStore::new(RecoveringConnection::from(db.clone()));
+        let owner = "did:pkh:eip155:1:0x1111111111111111111111111111111111111111";
+        let mut tasks = Vec::new();
+        for i in 0..24 {
+            let store = store.clone();
+            tasks.push(tokio::spawn(async move {
+                let charges = [
+                    QuotaCharge {
+                        quota_key: format!("grant:sub_{i:02}"),
+                        max_invocations: 2,
+                        expires_at_unix: Some(2_000_000_000),
+                    },
+                    QuotaCharge {
+                        quota_key: "grant:root".to_string(),
+                        max_invocations: ROOT_LIMIT,
+                        expires_at_unix: Some(2_000_000_000),
+                    },
+                ];
+                store.consume_all(owner, &charges, 1_900_000_000).await
+            }));
+        }
+        let mut admitted = 0;
+        for task in tasks {
+            match task.await.unwrap() {
+                Ok(()) => admitted += 1,
+                Err(SigningQuotaError::Exceeded) => {}
+                Err(other) => panic!("unexpected quota failure: {other}"),
+            }
+        }
+        assert_eq!(admitted, ROOT_LIMIT);
+
+        let rows = signing_quota::Entity::find().all(&db).await.unwrap();
+        let root = rows
+            .iter()
+            .find(|row| row.quota_key == "grant:root")
+            .unwrap();
+        assert_eq!(root.used_count, ROOT_LIMIT as i64);
+        let subs: Vec<_> = rows
+            .iter()
+            .filter(|row| row.quota_key.starts_with("grant:sub_"))
+            .collect();
+        assert_eq!(subs.len() as u64, ROOT_LIMIT);
+        assert!(subs.iter().all(|row| row.used_count == 1));
+
+        // The root is spent for later callers too.
+        let err = store
+            .consume_all(
+                owner,
+                &[QuotaCharge {
+                    quota_key: "grant:root".to_string(),
+                    max_invocations: ROOT_LIMIT,
+                    expires_at_unix: Some(2_000_000_000),
+                }],
+                1_900_000_001,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, SigningQuotaError::Exceeded), "{err}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn sqlite_concurrent_first_uses_admit_exactly_the_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("sqlite:{}?mode=rwc", dir.path().join("quota.db").display());
+        let mut options = ConnectOptions::new(url);
+        options.max_connections(4).sqlx_logging(false);
+        let db = Database::connect(options).await.unwrap();
+        Migrator::up(&db, None).await.unwrap();
+        assert_concurrent_first_uses_are_exact(db).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn postgres_concurrent_first_uses_admit_exactly_the_limit() {
+        let Some(fixture) = crate::test_support::PostgresTestSchema::new(
+            "postgres_concurrent_first_uses_admit_exactly_the_limit",
+        )
+        .await
+        else {
+            return;
+        };
+        assert_concurrent_first_uses_are_exact(fixture.connect(8).await).await;
+    }
+
+    /// Not run in CI (no MySQL service): set `TINYCLOUD_TEST_MYSQL_URL` to a
+    /// disposable server. The table mirrors the migrated MySQL columns.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn mysql_concurrent_first_uses_admit_exactly_the_limit() {
+        let Some(fixture) = crate::test_support::MySqlTestDatabase::new(
+            "mysql_concurrent_first_uses_admit_exactly_the_limit",
+            &["CREATE TABLE signing_quota (
+                    quota_key VARCHAR(255) NOT NULL PRIMARY KEY,
+                    owner_did VARCHAR(255) NOT NULL,
+                    used_count BIGINT NOT NULL,
+                    expires_at VARCHAR(255) NOT NULL,
+                    updated_at VARCHAR(255) NOT NULL,
+                    INDEX idx_signing_quota_owner_did (owner_did),
+                    INDEX idx_signing_quota_expires_at (expires_at))"],
+        )
+        .await
+        else {
+            return;
+        };
+        assert_concurrent_first_uses_are_exact(fixture.connect(8).await).await;
     }
 }

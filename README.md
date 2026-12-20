@@ -377,6 +377,25 @@ These bound how long one PostgreSQL round trip can block a request (TC-1054). Ea
 | database.idle_in_transaction_timeout_ms | `300000` | PostgreSQL `idle_in_transaction_session_timeout`, set once on each new PostgreSQL connection (env `TINYCLOUD_DATABASE__IDLE_IN_TRANSACTION_TIMEOUT_MS`): the server ends a session left idle inside a transaction this long, so a stalled or leaked transaction cannot keep holding its locks and pooled connection; the pool replaces the session. It must exceed the 240 s a protected legacy meeting write holds its transaction across its upload; the node refuses to start with a non-zero value of 240 s or less, or more than 2147483647. `0` disables it. Not set when `statement_timeout_mode` is `local`: behind a transaction-pooling proxy a session setting would reach the proxy's other clients. SQLite is unaffected; the operator tool `tinycloud-sql-identity` opens its own pool without it. |
 | database.retry_window_ms | `10000` | The time budget of one database operation's single retry. An operation (`/delegate`, the `/invoke` authorization step, a KV read, a read-audit batch, the metadata read that starts a SQL hydration) whose connection is lost is run once more only when nothing can have committed, and only if the first run leaves room in this budget for a short backoff and a second run; the second run is stopped when the budget ends. Statements, `BEGIN` and `COMMIT` are not retried on their own. A request timeout, pool timeout or statement timeout pauses all retries for 30 seconds. The budget does not bound the request or the per-database lock hold. |
 
+#### PostgreSQL TLS
+
+`[global.database.tls]` sets a node-side TLS policy for the PostgreSQL connections (the main pool and the reserved read-audit pool). It is independent of every other feature.
+
+| Option | Default | Description |
+|:-------|:--------|:------------|
+| database.tls.sslmode | `"disabled"` | `"disabled"`: no node-side policy; the database URL's own `sslmode` decides. `"verify-full"`: the node refuses to start unless the URL carries exactly one `sslmode=verify-full` (the server certificate's chain and host name are verified), and both pools set that mode on the driver. Any other value (`require`, `verify-ca`, `prefer`, …) is refused, so a weaker mode is never configured in the belief that it is enforced. Env `TINYCLOUD_DATABASE__TLS__SSLMODE`. |
+| database.tls.root_cert_path | unset | A private CA bundle, trusted by both pools in addition to the default public root set. When set it must be an existing file. Unset, `verify-full` verifies against the default public roots, which a managed provider with a publicly chained certificate needs. Env `TINYCLOUD_DATABASE__TLS__ROOT_CERT_PATH`. |
+
+Under `verify-full`:
+
+- Client-certificate authentication is allowed: `sslcert` and `sslkey` in the URL.
+- `sslrootcert` (and its `ssl-root-cert`/`ssl-ca` spellings; set `root_cert_path` instead), `sslpassword`, `sslcrl`, `sslcrldir` and `hostaddr` in the URL are refused.
+- A URL whose target never leaves the host needs no `sslmode`: a unix socket (a path host, a percent-encoded path host such as `%2Fvar%2Frun%2Fpostgresql`, or a `host=/path` parameter), `localhost`, or a loopback address (`127.0.0.0/8`, `::1`). The target is the one the driver resolves from the URL.
+
+On a node whose database is not PostgreSQL the block is ignored, and a notice is logged at startup.
+
+`share_email.postgres_tls` (`TINYCLOUD_SHARE_EMAIL__POSTGRES_TLS__SSLMODE`, `…__ROOT_CERT_PATH`) is a deprecated alias of `database.tls`. When `database.tls` is left at its default and the alias is set, the alias's value is used, whether or not share email is enabled, and a deprecation notice is logged. When both are set and differ, `database.tls` is used and a notice is logged, except that the node refuses to start when the alias sets `verify-full` and `database.tls` does not. Share email itself places no requirement on the node's database connection.
+
 Schema migrations always run with no statement timeout. On PostgreSQL they wait at most 30 s for any lock (`lock_timeout`), so a session holding a conflicting table lock makes the node fail to start with an error naming the lock wait instead of hanging; the migrations roll back together and the next start applies them (TC-1176). Customer SQL (`tinycloud.sql/*`) runs in the node's local SQLite engine, never on PostgreSQL, so `statement_timeout` does not limit it.
 
 A database failure gets one of two responses, which clients must tell apart by the body's leading code:
@@ -395,11 +414,14 @@ The keepalive options are set by a vendored, patched sqlx-core 0.8.6 (`vendor/sq
 #### KV delete erasure counts (TC-2471)
 
 `[global.kv_erasure] mode = "off"` (default) records accepted KV deletes
-on PostgreSQL, SQLite and MySQL without erasing content. Set
-`mode = "dry_run"` or `TINYCLOUD_KV_ERASURE_MODE=dry_run` to emit one
-counts-only line per 60-second pass on PostgreSQL/SQLite; no stored data
-changes. MySQL refuses `dry_run` at startup. `enforce` is not available
-in this binary and is refused at startup on every backend.
+without erasing content. Set `mode = "dry_run"` or
+`TINYCLOUD_KV_ERASURE_MODE=dry_run` to emit one counts-only line per
+60-second pass; no stored data changes. Both modes run on PostgreSQL and
+SQLite. On MySQL (8.0.1 or later, for `SKIP LOCKED`) both modes are
+accepted at startup and the count statements are tested against MySQL 8.4,
+but the node's schema migrations do not yet complete on MySQL, so a MySQL
+node cannot run them end to end yet. `enforce` is not available in this
+binary and is refused at startup on every backend.
 
 Production must keep `mode = "off"` until Naomi approves `dry_run` and Amos
 confirms the data bucket's metadata. A single deleted key can contain

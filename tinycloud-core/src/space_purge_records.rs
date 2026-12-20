@@ -1228,6 +1228,13 @@ async fn remove_records(
             .filter(models::invocation_replay::Column::ContentHash.is_in(page.iter().copied()))
             .exec(tx)
             .await?;
+        models::read_audit_archived_invocation::Entity::delete_many()
+            .filter(
+                models::read_audit_archived_invocation::Column::InvocationId
+                    .is_in(page.iter().copied()),
+            )
+            .exec(tx)
+            .await?;
         residue::Entity::delete_many()
             .filter(residue::Column::RecordId.is_in(page.iter().copied()))
             .exec(tx)

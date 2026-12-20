@@ -256,6 +256,34 @@ write's claim is kept until that copy is on disk. Leave a margin above that.
   the DuckDB cache: spill directories and staging or renamed-aside files. The
   cache files themselves stay, because a legacy database reopens them.
 
+**Where DuckDB's working files live in the dstack image.** The runtime image
+sets no working directory and ships `tinycloud.toml` with `datadir = "./data"`,
+so the content folder is `/data` and the DuckDB cache is `/data/duckdb`. Each
+file-backed database keeps its main file (`<space>/<name>.duckdb`), `.wal` and
+spill directory (`.tmp`) there, and a save's snapshot copies sit beside them. `TMPDIR` is `/data` too.
+`docker-compose.dstack-postgres.yaml` mounts a volume only at `/data/sql`
+(`sql-data`), so all of these are on the container's writable layer, which
+has no size limit of its own. What bounds them is what is described above:
+the compose sets `storage.sql.chunked_artifacts`, so the 2 GiB free-space
+floor (measured with `statvfs` on the filesystem behind `/data/duckdb`, which
+is the one backing the writable layer) and the 1 GiB spill limit per
+connection apply; a database's artifact is at most
+`storage.sql.chunked_artifact_max_bytes` (320 MiB there); and each connection
+has `storage.duckdb.max_memory_per_connection` (128 MB by default). The cache
+does not outlive the container: a database is reloaded from its saved
+artifact on first use. With chunked artifacts on, new databases start
+file-backed; a legacy database without a cache file starts in memory until it
+passes `storage.duckdb.memory_threshold` (10 MiB), and DuckDB's default spill
+location for an in-memory database is `.tmp` in the working directory (`/`),
+under the same per-connection spill limit.
+
+A follow-up compose change, not made here because it changes the attested
+compose hash: mount a dedicated named volume at `/data/duckdb` (owned by
+`1000:1000`, as `/data/sql` is) so DuckDB's files leave the writable layer,
+and set `TINYCLOUD_STORAGE__DUCKDB__MIN_FREE_BYTES` and
+`TINYCLOUD_STORAGE__DUCKDB__MAX_TEMP_DIRECTORY_SIZE` explicitly so the
+compose hash attests the limits rather than their defaults.
+
 Artifact, account and single-statement capacity refusals return 507. Existing
 per-space growth refusals retain 402. A concurrent replacement or contended
 reservation returns a retryable 503 without checkpoint back-off; staged

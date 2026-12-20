@@ -14,7 +14,9 @@
 //! HMAC tags and slot `(space_tag, dek_id)` pairs so purging any referenced space
 //! cryptographically shreds every single-space and multi-space bundle referencing it.
 
-use super::retention_prune::DELETE_CHUNK_SIZE;
+use super::retention_prune::{
+    delete_archived_markers, DELETE_CHUNK_SIZE, INVOCATION_EXCLUSION_SQL,
+};
 use crate::at_rest::{
     archive_multi_space_tag, archive_part_tag, archive_unscoped_tag,
     derive_multi_space_archive_key, derive_unscoped_archive_key, space_tag, BlobIdentity, DataKey,
@@ -22,7 +24,9 @@ use crate::at_rest::{
     ObjectNameKey, HEADER_LEN,
 };
 use crate::hash::Hash;
-use crate::models::{invocation, read_audit_archive_manifest, read_audit_event};
+use crate::models::{
+    invocation, read_audit_archive_manifest, read_audit_archived_invocation, read_audit_event,
+};
 use crate::read_audit_partition::{
     detach_partition_concurrently, drop_detached_partition, is_valid_partition_name,
     list_detached_weekly_partitions, list_expired_closed_partitions, pg_quote_ident,
@@ -61,16 +65,19 @@ pub const DEFAULT_MAX_PART_ROWS: u64 = 25_000;
 /// Default maximum uncompressed JSONL bytes per S3 part bundle (`32 MiB`).
 pub const DEFAULT_MAX_PART_UNCOMPRESSED_BYTES: u64 = 32 * 1024 * 1024;
 
-const INVOCATION_EXCLUSION_SQL: &str = "\
-    NOT EXISTS (SELECT 1 FROM kv_write w WHERE w.invocation = invocation.id) \
-    AND NOT EXISTS (SELECT 1 FROM kv_delete d WHERE d.invocation_id = invocation.id) \
-    AND NOT EXISTS (SELECT 1 FROM kv_delete d2 WHERE d2.deleted_invocation_id = invocation.id) \
-    AND NOT EXISTS (SELECT 1 FROM current_kv ck WHERE ck.invocation = invocation.id) \
-    AND NOT EXISTS (SELECT 1 FROM event_order e WHERE e.event = invocation.id) \
-    AND NOT EXISTS (SELECT 1 FROM kv_erasure ke WHERE ke.delete_invocation = invocation.id) \
-    AND NOT EXISTS (SELECT 1 FROM kv_erasure_release kr WHERE kr.invocation = invocation.id) \
-    AND NOT EXISTS (SELECT 1 FROM space_purge_shared_residue r \
-                    WHERE r.record_kind = 'invocation' AND r.record_id = invocation.id)";
+/// The `invocation` row has no current listing in
+/// `read_audit_archived_invocation`: it is not listed, or its listing names a
+/// manifest that is no longer `verified` or `dropped` (or no longer exists).
+/// The latter is archived again and its listing replaced, so it does not stay
+/// behind both the archiver and the read-audit prune. The inner condition is
+/// the prune's `ARCHIVED_INVOCATION_SQL` (`retention_prune.rs`).
+const NOT_ARCHIVED_INVOCATION_SQL: &str = "\
+    NOT EXISTS (SELECT 1 FROM read_audit_archived_invocation a \
+                WHERE a.invocation_id = invocation.id \
+                AND (a.archive_id IS NULL OR EXISTS (\
+                    SELECT 1 FROM read_audit_archive_manifest m \
+                    WHERE m.archive_id = a.archive_id \
+                    AND m.status IN ('verified', 'dropped'))))";
 
 /// Verified metadata returned by [`ReadAuditArchiveStore::verify_object`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -567,6 +574,9 @@ struct PartStreamWriter {
     line_buf: Vec<u8>,
     window_start: Option<OffsetDateTime>,
     window_end: Option<OffsetDateTime>,
+    /// `(id, issued_at)` of the rows written, for the legacy archive ledger
+    /// (filled by [`upload_scoped_batch`] only).
+    row_keys: Vec<(Hash, OffsetDateTime)>,
 }
 
 impl PartStreamWriter {
@@ -588,6 +598,7 @@ impl PartStreamWriter {
             line_buf: Vec::with_capacity(1024),
             window_start: None,
             window_end: None,
+            row_keys: Vec::new(),
         })
     }
 
@@ -1872,12 +1883,19 @@ struct BatchUploadCtx<'a> {
     window_end: OffsetDateTime,
     max_part_rows: u64,
     max_part_uncompressed_bytes: u64,
+    /// List every archived (and purged-space) invocation in
+    /// `read_audit_archived_invocation` as soon as its part is verified.
+    record_archived: bool,
 }
+
+/// One row for [`upload_scoped_batch`]: its id, the archived record, its UTC
+/// timestamp, and the space it names when the source table stores one.
+type BatchRow = (Hash, ArchivedReadAuditRow, OffsetDateTime, Option<String>);
 
 async fn upload_scoped_batch<C: ConnectionTrait>(
     conn: &C,
     ctx: &BatchUploadCtx<'_>,
-    rows: Vec<(ArchivedReadAuditRow, OffsetDateTime, Option<String>)>,
+    rows: Vec<BatchRow>,
 ) -> Result<(Vec<String>, u64, u64, u64), RetentionArchiveError> {
     let target = PartUploadTarget {
         source_kind: ctx.source_kind,
@@ -1892,8 +1910,9 @@ async fn upload_scoped_batch<C: ConnectionTrait>(
     let mut rows_archived = 0u64;
     let mut rows_skipped_purged = 0u64;
     let mut compressed_bytes = 0u64;
+    let mut purged_keys = Vec::new();
 
-    for (archived, utc_ts, hint_space) in rows {
+    for (id, archived, utc_ts, hint_space) in rows {
         let spaces = match hint_space {
             Some(s) => vec![s],
             None => extract_spaces_from_abilities(&archived.abilities),
@@ -1907,6 +1926,9 @@ async fn upload_scoped_batch<C: ConnectionTrait>(
         let scope = match scope_cache.get(&spaces).expect("populated") {
             ScopeResolution::Purged => {
                 rows_skipped_purged += 1;
+                if ctx.record_archived {
+                    purged_keys.push((id, utc_ts));
+                }
                 continue;
             }
             ScopeResolution::Sealed(s) => s.clone(),
@@ -1916,9 +1938,7 @@ async fn upload_scoped_batch<C: ConnectionTrait>(
             && active_spools.len() >= MAX_OPEN_SCOPE_WRITERS
         {
             if let Some((evict_tag, evict_writer)) = active_spools.pop_first() {
-                let res = evict_writer
-                    .finish_and_upload(conn, ctx.store, ctx.nk, target)
-                    .await?;
+                let res = finish_batch_part(conn, ctx, target, evict_writer).await?;
                 rows_archived += res.row_count;
                 compressed_bytes += res.encrypted_bytes;
                 archive_ids.push(res.archive_id);
@@ -1938,10 +1958,13 @@ async fn upload_scoped_batch<C: ConnectionTrait>(
             }
         };
         w.write_row(&archived, utc_ts)?;
+        if ctx.record_archived {
+            w.row_keys.push((id, utc_ts));
+        }
         if w.row_count >= ctx.max_part_rows
             || w.uncompressed_bytes >= ctx.max_part_uncompressed_bytes
         {
-            let res = w.finish_and_upload(conn, ctx.store, ctx.nk, target).await?;
+            let res = finish_batch_part(conn, ctx, target, w).await?;
             rows_archived += res.row_count;
             compressed_bytes += res.encrypted_bytes;
             archive_ids.push(res.archive_id);
@@ -1953,10 +1976,13 @@ async fn upload_scoped_batch<C: ConnectionTrait>(
     }
 
     for (_tag, w) in active_spools {
-        let res = w.finish_and_upload(conn, ctx.store, ctx.nk, target).await?;
+        let res = finish_batch_part(conn, ctx, target, w).await?;
         rows_archived += res.row_count;
         compressed_bytes += res.encrypted_bytes;
         archive_ids.push(res.archive_id);
+    }
+    if ctx.record_archived {
+        record_archived_invocations(conn, None, &purged_keys).await?;
     }
 
     Ok((
@@ -1965,6 +1991,60 @@ async fn upload_scoped_batch<C: ConnectionTrait>(
         rows_skipped_purged,
         compressed_bytes,
     ))
+}
+
+/// Upload and verify one batch part, then (when `ctx.record_archived`) list
+/// its rows in `read_audit_archived_invocation` under the verified manifest.
+async fn finish_batch_part<C: ConnectionTrait>(
+    conn: &C,
+    ctx: &BatchUploadCtx<'_>,
+    target: PartUploadTarget<'_>,
+    mut writer: PartStreamWriter,
+) -> Result<UploadedPartResult, RetentionArchiveError> {
+    let row_keys = std::mem::take(&mut writer.row_keys);
+    let res = writer
+        .finish_and_upload(conn, ctx.store, ctx.nk, target)
+        .await?;
+    if ctx.record_archived {
+        record_archived_invocations(conn, Some(&res.archive_id), &row_keys).await?;
+    }
+    Ok(res)
+}
+
+/// Insert `read_audit_archived_invocation` rows for `keys`. An invocation
+/// already listed is listed again under `archive_id`: the archiver selects
+/// only rows without a current listing (`NOT_ARCHIVED_INVOCATION_SQL`), so
+/// the entry replaced is one whose manifest left `verified`/`dropped`.
+async fn record_archived_invocations<C: ConnectionTrait>(
+    conn: &C,
+    archive_id: Option<&str>,
+    keys: &[(Hash, OffsetDateTime)],
+) -> Result<(), DbErr> {
+    let recorded_at = OffsetDateTime::now_utc();
+    for chunk in keys.chunks(DELETE_CHUNK_SIZE) {
+        let insert = read_audit_archived_invocation::Entity::insert_many(chunk.iter().map(
+            |(id, issued_at)| read_audit_archived_invocation::ActiveModel {
+                invocation_id: Set(*id),
+                issued_at: Set(issued_at.to_offset(UtcOffset::UTC)),
+                archive_id: Set(archive_id.map(str::to_owned)),
+                recorded_at: Set(recorded_at),
+            },
+        ))
+        .on_conflict(
+            OnConflict::column(read_audit_archived_invocation::Column::InvocationId)
+                .update_columns([
+                    read_audit_archived_invocation::Column::IssuedAt,
+                    read_audit_archived_invocation::Column::ArchiveId,
+                    read_audit_archived_invocation::Column::RecordedAt,
+                ])
+                .to_owned(),
+        );
+        match insert.exec(conn).await {
+            Ok(_) | Err(DbErr::RecordNotInserted) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
 }
 
 /// Non-PostgreSQL fallback (SQLite / MySQL): archive `read_audit_event` rows older
@@ -2035,6 +2115,7 @@ pub async fn archive_and_prune_read_audit_event_batches<C: ConnectionTrait + Tra
             let utc = row.issued_at.to_offset(UtcOffset::UTC);
             let hint_space = row.space.clone();
             archived_rows.push((
+                row.id,
                 ArchivedReadAuditRow {
                     source_table: "read_audit_event".to_owned(),
                     id_hex: hex::encode(row.id.as_ref()),
@@ -2065,6 +2146,7 @@ pub async fn archive_and_prune_read_audit_event_batches<C: ConnectionTrait + Tra
                     window_end,
                     max_part_rows,
                     max_part_uncompressed_bytes,
+                    record_archived: false,
                 },
                 archived_rows,
             )
@@ -2114,6 +2196,15 @@ pub async fn archive_and_prune_read_audit_event_batches<C: ConnectionTrait + Tra
 /// read invocations older than `older_than` (preserving all writes, deletes,
 /// ordering, erasures, shared residue, and `invocation_replay`), encrypt with `TCE1`,
 /// verify on S3, and delete only verified rows when `drop_after_verify` is true.
+///
+/// When `drop_after_verify` is false the archived rows stay, and each one is
+/// listed in `read_audit_archived_invocation` once its part is verified (rows
+/// of a purged space, which have nothing to archive, with no archive id).
+/// Listed rows are not selected again, so successive sweeps work through the
+/// backlog, and the `retention.read_audit_days` prune
+/// ([`super::ReadInvocationPruneScope::ArchivedOnly`]) deletes only listed
+/// rows. With `drop_after_verify` nothing is listed (the rows are deleted in
+/// the same sweep) and the listing of every row deleted is removed.
 pub async fn archive_and_prune_legacy_read_invocations<C: ConnectionTrait + TransactionTrait>(
     conn: &C,
     store: &dyn ReadAuditArchiveStore,
@@ -2140,6 +2231,10 @@ pub async fn archive_and_prune_legacy_read_invocations<C: ConnectionTrait + Tran
                     .ne(invocation::SERIALIZATION_FORMAT_REPLICATED),
             )
             .filter(Expr::cust(INVOCATION_EXCLUSION_SQL));
+        if !opts.drop_after_verify {
+            // Already archived and listed: kept for the read-audit prune.
+            query = query.filter(Expr::cust(NOT_ARCHIVED_INVOCATION_SQL));
+        }
         if let Some((last_ts, last_id)) = cursor {
             query = query.filter(
                 Condition::any()
@@ -2201,6 +2296,7 @@ pub async fn archive_and_prune_legacy_read_invocations<C: ConnectionTrait + Tran
             let mut abilities = abilities_by_inv.remove(&row.id).unwrap_or_default();
             abilities.sort();
             archived_rows.push((
+                row.id,
                 ArchivedReadAuditRow {
                     source_table: "invocation".to_owned(),
                     id_hex: hex::encode(row.id.as_ref()),
@@ -2231,6 +2327,7 @@ pub async fn archive_and_prune_legacy_read_invocations<C: ConnectionTrait + Tran
                     window_end,
                     max_part_rows,
                     max_part_uncompressed_bytes,
+                    record_archived: !opts.drop_after_verify,
                 },
                 archived_rows,
             )
@@ -2279,6 +2376,8 @@ pub async fn archive_and_prune_legacy_read_invocations<C: ConnectionTrait + Tran
                     .exec(&tx)
                     .await?
                     .rows_affected;
+                // Listed by an earlier sweep without `drop_after_verify`.
+                delete_archived_markers(&tx, &safe_ids).await?;
             }
             mark_manifests_dropped_by_ids(&tx, &archive_ids, OffsetDateTime::now_utc()).await?;
             tx.commit().await?;
