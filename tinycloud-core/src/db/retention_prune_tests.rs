@@ -2622,3 +2622,414 @@ async fn retention_prune_deletes_transacted_history_entries_sqlite_and_pg() {
         assert_transacted_history_pruned(pg.conn.clone()).await;
     }
 }
+
+async fn assert_split_discover_page_behavior<C: ConnectionTrait + TransactionTrait>(conn: &C) {
+    let (_, owner_did, _) = key(0xa1);
+    let (_, holder_did, _) = key(0xa2);
+    insert_actor(conn, &owner_did).await;
+    insert_actor(conn, &holder_did).await;
+    let space = insert_space(conn, &owner_did, "split-discover").await;
+    let kv = format!("{}/kv/doc", space.0);
+    let now = OffsetDateTime::now_utc();
+    let cutoff = now - Duration::days(30);
+    let expired = cutoff - Duration::days(1);
+    let future = now + Duration::days(30);
+
+    // 1. Expired only.
+    let d_expired = crate::hash::hash(b"split-d-expired");
+    insert_delegation_row(
+        conn,
+        d_expired,
+        &owner_did,
+        &holder_did,
+        Some(expired),
+        "tinycloud.kv/get",
+        &kv,
+    )
+    .await;
+
+    // 2. Non-expired, directly revoked before cutoff.
+    let d_direct_rev = crate::hash::hash(b"split-d-direct-rev");
+    insert_delegation_row(
+        conn,
+        d_direct_rev,
+        &owner_did,
+        &holder_did,
+        Some(future),
+        "tinycloud.kv/get",
+        &kv,
+    )
+    .await;
+    revocation::ActiveModel {
+        id: Set(crate::hash::hash(b"split-r-direct")),
+        revoker: Set(owner_did.clone()),
+        revoked: Set(d_direct_rev),
+        serialization: Set(b"r-direct".to_vec()),
+        revoked_at: Set(Some(expired)),
+    }
+    .insert(conn)
+    .await
+    .unwrap();
+
+    // 3. Non-expired, revoked via canonical hash (a1.id = d, r.revoked = a1.canonical).
+    let d_canon_rev = crate::hash::hash(b"split-d-canon-rev");
+    let stored_canon = crate::hash::hash(b"split-stored-canon");
+    insert_delegation_row(
+        conn,
+        stored_canon,
+        &owner_did,
+        &holder_did,
+        Some(future),
+        "tinycloud.kv/get",
+        &kv,
+    )
+    .await;
+    insert_delegation_row(
+        conn,
+        d_canon_rev,
+        &owner_did,
+        &holder_did,
+        Some(future),
+        "tinycloud.kv/get",
+        &kv,
+    )
+    .await;
+    delegation_cid_alias::ActiveModel {
+        id: Set(d_canon_rev),
+        canonical: Set(stored_canon),
+        encrypted: Set(false),
+    }
+    .insert(conn)
+    .await
+    .unwrap();
+    revocation::ActiveModel {
+        id: Set(crate::hash::hash(b"split-r-canon")),
+        revoker: Set(owner_did.clone()),
+        revoked: Set(stored_canon),
+        serialization: Set(b"r-canon".to_vec()),
+        revoked_at: Set(Some(expired)),
+    }
+    .insert(conn)
+    .await
+    .unwrap();
+
+    // 4. Non-expired, sibling alias revoked (a1.id = d, a2.id = r.revoked, shared canonical).
+    let d_sibling_target = crate::hash::hash(b"split-d-sibling-target");
+    let d_sibling_revoked = crate::hash::hash(b"split-d-sibling-revoked");
+    let shared_canon = crate::hash::hash(b"split-shared-canon");
+    for id in [d_sibling_target, d_sibling_revoked] {
+        insert_delegation_row(
+            conn,
+            id,
+            &owner_did,
+            &holder_did,
+            Some(future),
+            "tinycloud.kv/get",
+            &kv,
+        )
+        .await;
+        delegation_cid_alias::ActiveModel {
+            id: Set(id),
+            canonical: Set(shared_canon),
+            encrypted: Set(false),
+        }
+        .insert(conn)
+        .await
+        .unwrap();
+    }
+    revocation::ActiveModel {
+        id: Set(crate::hash::hash(b"split-r-sibling")),
+        revoker: Set(owner_did.clone()),
+        revoked: Set(d_sibling_revoked),
+        serialization: Set(b"r-sibling".to_vec()),
+        revoked_at: Set(Some(expired)),
+    }
+    .insert(conn)
+    .await
+    .unwrap();
+
+    // 5. Non-expired, reverse canonical alias revoked (a3.canonical = d, a3.id = r.revoked).
+    let d_rev_canon_target = crate::hash::hash(b"split-d-rev-canon-target");
+    let d_rev_canon_alias = crate::hash::hash(b"split-d-rev-canon-alias");
+    for id in [d_rev_canon_target, d_rev_canon_alias] {
+        insert_delegation_row(
+            conn,
+            id,
+            &owner_did,
+            &holder_did,
+            Some(future),
+            "tinycloud.kv/get",
+            &kv,
+        )
+        .await;
+    }
+    delegation_cid_alias::ActiveModel {
+        id: Set(d_rev_canon_alias),
+        canonical: Set(d_rev_canon_target),
+        encrypted: Set(false),
+    }
+    .insert(conn)
+    .await
+    .unwrap();
+    revocation::ActiveModel {
+        id: Set(crate::hash::hash(b"split-r-rev-canon")),
+        revoker: Set(owner_did.clone()),
+        revoked: Set(d_rev_canon_alias),
+        serialization: Set(b"r-rev-canon".to_vec()),
+        revoked_at: Set(Some(expired)),
+    }
+    .insert(conn)
+    .await
+    .unwrap();
+
+    // 6. Both expired AND revoked (must be deduplicated).
+    let d_both = crate::hash::hash(b"split-d-both");
+    insert_delegation_row(
+        conn,
+        d_both,
+        &owner_did,
+        &holder_did,
+        Some(expired),
+        "tinycloud.kv/get",
+        &kv,
+    )
+    .await;
+    revocation::ActiveModel {
+        id: Set(crate::hash::hash(b"split-r-both")),
+        revoker: Set(owner_did.clone()),
+        revoked: Set(d_both),
+        serialization: Set(b"r-both".to_vec()),
+        revoked_at: Set(Some(expired)),
+    }
+    .insert(conn)
+    .await
+    .unwrap();
+
+    // Excluded rows: recent revocation, NULL revoked_at, active unrevoked,
+    // parent delegation, and shared purge residue.
+    let d_recent_rev = crate::hash::hash(b"split-d-recent-rev");
+    insert_delegation_row(
+        conn,
+        d_recent_rev,
+        &owner_did,
+        &holder_did,
+        Some(future),
+        "tinycloud.kv/get",
+        &kv,
+    )
+    .await;
+    revocation::ActiveModel {
+        id: Set(crate::hash::hash(b"split-r-recent")),
+        revoker: Set(owner_did.clone()),
+        revoked: Set(d_recent_rev),
+        serialization: Set(b"r-recent".to_vec()),
+        revoked_at: Set(Some(now)),
+    }
+    .insert(conn)
+    .await
+    .unwrap();
+
+    let d_null_rev = crate::hash::hash(b"split-d-null-rev");
+    insert_delegation_row(
+        conn,
+        d_null_rev,
+        &owner_did,
+        &holder_did,
+        Some(future),
+        "tinycloud.kv/get",
+        &kv,
+    )
+    .await;
+    revocation::ActiveModel {
+        id: Set(crate::hash::hash(b"split-r-null")),
+        revoker: Set(owner_did.clone()),
+        revoked: Set(d_null_rev),
+        serialization: Set(b"r-null".to_vec()),
+        revoked_at: Set(None),
+    }
+    .insert(conn)
+    .await
+    .unwrap();
+
+    let d_active = crate::hash::hash(b"split-d-active");
+    insert_delegation_row(
+        conn,
+        d_active,
+        &owner_did,
+        &holder_did,
+        Some(future),
+        "tinycloud.kv/get",
+        &kv,
+    )
+    .await;
+
+    let d_parent = crate::hash::hash(b"split-d-parent");
+    insert_delegation_row(
+        conn,
+        d_parent,
+        &owner_did,
+        &holder_did,
+        Some(expired),
+        "tinycloud.kv/get",
+        &kv,
+    )
+    .await;
+    parent_delegations::ActiveModel {
+        parent: Set(d_parent),
+        child: Set(d_active),
+    }
+    .insert(conn)
+    .await
+    .unwrap();
+
+    let d_residue = crate::hash::hash(b"split-d-residue");
+    insert_delegation_row(
+        conn,
+        d_residue,
+        &owner_did,
+        &holder_did,
+        Some(future),
+        "tinycloud.kv/get",
+        &kv,
+    )
+    .await;
+    revocation::ActiveModel {
+        id: Set(crate::hash::hash(b"split-r-residue")),
+        revoker: Set(owner_did.clone()),
+        revoked: Set(d_residue),
+        serialization: Set(b"r-residue".to_vec()),
+        revoked_at: Set(Some(expired)),
+    }
+    .insert(conn)
+    .await
+    .unwrap();
+    space_purge_shared_residue::ActiveModel {
+        purge_id: Set("split-purge".to_string()),
+        record_kind: Set("delegation".to_string()),
+        record_id: Set(d_residue),
+    }
+    .insert(conn)
+    .await
+    .unwrap();
+
+    let mut expected = vec![
+        d_expired,
+        d_direct_rev,
+        stored_canon,
+        d_canon_rev,
+        d_sibling_target,
+        d_sibling_revoked,
+        d_rev_canon_target,
+        d_rev_canon_alias,
+        d_both,
+    ];
+    expected.sort_by_cached_key(|h| Vec::<u8>::from(*h));
+
+    let candidates = super::retention_prune::load_revoked_delegation_candidates(conn, cutoff)
+        .await
+        .unwrap();
+    assert!(candidates.contains(&d_direct_rev));
+    assert!(candidates.contains(&d_canon_rev));
+    assert!(candidates.contains(&d_sibling_target));
+    assert!(candidates.contains(&d_sibling_revoked));
+    assert!(candidates.contains(&d_rev_canon_target));
+    assert!(candidates.contains(&d_rev_canon_alias));
+    assert!(candidates.contains(&d_both));
+    assert!(!candidates.contains(&d_recent_rev));
+    assert!(!candidates.contains(&d_null_rev));
+    assert!(!candidates.contains(&d_active));
+
+    // Full page matches expected set in exact ascending serialized byte order.
+    let full = super::retention_prune::discover_page_split(conn, None, cutoff, 100, &candidates)
+        .await
+        .unwrap();
+    assert_eq!(full, expected);
+
+    // Paginated walk with page_rows = 2 matches `expected` across every cursor
+    // boundary, including upper-bound displacement when expired + revoked mix.
+    let mut collected = Vec::new();
+    let mut after_id = None;
+    loop {
+        let page =
+            super::retention_prune::discover_page_split(conn, after_id, cutoff, 2, &candidates)
+                .await
+                .unwrap();
+        if page.is_empty() {
+            break;
+        }
+        assert!(page.len() <= 2);
+        after_id = page.last().copied();
+        collected.extend(page);
+    }
+    assert_eq!(collected, expected);
+}
+
+#[tokio::test]
+async fn retention_prune_discover_page_split_matches_predicates_sqlite_and_pg() {
+    let sqlite = fresh_sqlite_db().await;
+    assert_split_discover_page_behavior(&sqlite).await;
+    if let Some(pg) =
+        crate::test_support::PostgresTestSchema::new("retention_prune_discover_page_split").await
+    {
+        assert_split_discover_page_behavior(&pg.conn).await;
+
+        // Verify Branch A's generated Postgres SQL has no `revocation` scan or SubPlan.
+        let branch_a_sql = super::retention_prune::discover_page_branch_a_query(
+            None,
+            OffsetDateTime::now_utc() - Duration::days(30),
+            1000,
+        )
+        .build(DbBackend::Postgres);
+        let explain_sql = format!("EXPLAIN {}", branch_a_sql.sql);
+        let plan_lines: Vec<String> = pg
+            .conn
+            .query_all(Statement::from_sql_and_values(
+                DbBackend::Postgres,
+                explain_sql,
+                branch_a_sql.values.map(|v| v.0).unwrap_or_default(),
+            ))
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|row| row.try_get::<String>("", "QUERY PLAN").unwrap())
+            .collect();
+        let plan = plan_lines.join("\n");
+        let plan_lower = plan.to_ascii_lowercase();
+        assert!(
+            !plan_lower.contains("scan on revocation")
+                && !plan_lower.contains("revocation_pkey")
+                && !plan_lower.contains("idx_revocation"),
+            "Branch A EXPLAIN must not scan revocation table:\n{plan}"
+        );
+        assert!(
+            !plan.contains("SubPlan"),
+            "Branch A EXPLAIN must not contain a correlated SubPlan:\n{plan}"
+        );
+
+        // Verify Q1's keyset window scan SQL executes cleanly with EXPLAIN on Postgres.
+        let zero_hash = crate::hash::hash(b"explain-cursor");
+        let q1_plan_lines: Vec<String> = pg
+            .conn
+            .query_all(Statement::from_sql_and_values(
+                DbBackend::Postgres,
+                "EXPLAIN SELECT parent, child FROM parent_delegation \
+                 WHERE (parent, child) > ($1, $2) \
+                 ORDER BY parent ASC, child ASC \
+                 LIMIT $3",
+                [zero_hash.into(), zero_hash.into(), 1000i64.into()],
+            ))
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|row| row.try_get::<String>("", "QUERY PLAN").unwrap())
+            .collect();
+        let q1_plan = q1_plan_lines.join("\n");
+        let q1_lower = q1_plan.to_ascii_lowercase();
+        assert!(
+            !q1_lower.contains("scan on event_order")
+                && !q1_lower.contains("scan on delegation")
+                && !q1_plan.contains("SubPlan"),
+            "Q1 window scan EXPLAIN must not join reference tables:\n{q1_plan}"
+        );
+    }
+}

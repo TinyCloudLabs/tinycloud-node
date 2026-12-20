@@ -2900,14 +2900,16 @@ fn build_rocket(inputs: RocketBuildInputs<'_>) -> Rocket<Build> {
                         .map(|store| store as &dyn tinycloud_core::db::ReadAuditArchiveStore);
                     let provider_ref = archive_provider.as_deref();
                     let fence_ref = archive_purge_fence.as_deref();
+                    let mut parent_edge_cursor = None;
                     node_health::track(
                         node_health::Job::Retention,
-                        run_retention_sweep_with_archive(
+                        run_retention_sweep_with_archive_and_cursor(
                             &retention_conn,
                             &retention_config,
                             store_ref,
                             provider_ref,
                             fence_ref,
+                            &mut parent_edge_cursor,
                         ),
                     )
                     .await;
@@ -2920,12 +2922,13 @@ fn build_rocket(inputs: RocketBuildInputs<'_>) -> Rocket<Build> {
                             _ = interval.tick() => {
                                 node_health::track(
                                     node_health::Job::Retention,
-                                    run_retention_sweep_with_archive(
+                                    run_retention_sweep_with_archive_and_cursor(
                                         &retention_conn,
                                         &retention_config,
                                         store_ref,
                                         provider_ref,
                                         fence_ref,
+                                        &mut parent_edge_cursor,
                                     ),
                                 )
                                 .await;
@@ -3722,12 +3725,31 @@ fn report_storage_headroom(stores: &[(&'static str, PathBuf)]) {
 /// `read_invocation_scope` limits the `read_audit_days` prune: with legacy
 /// read-audit archiving on it deletes only already-archived invocations.
 /// True when every prune succeeded.
+#[cfg(test)]
 async fn run_retention_sweep<
     C: tinycloud_core::sea_orm::ConnectionTrait + tinycloud_core::sea_orm::TransactionTrait,
 >(
     conn: &C,
     retention: &config::RetentionConfig,
     read_invocation_scope: tinycloud_core::db::ReadInvocationPruneScope,
+) -> bool {
+    let mut parent_edge_cursor = None;
+    run_retention_sweep_with_cursor(
+        conn,
+        retention,
+        read_invocation_scope,
+        &mut parent_edge_cursor,
+    )
+    .await
+}
+
+async fn run_retention_sweep_with_cursor<
+    C: tinycloud_core::sea_orm::ConnectionTrait + tinycloud_core::sea_orm::TransactionTrait,
+>(
+    conn: &C,
+    retention: &config::RetentionConfig,
+    read_invocation_scope: tinycloud_core::db::ReadInvocationPruneScope,
+    parent_edge_cursor: &mut Option<(tinycloud_core::hash::Hash, tinycloud_core::hash::Hash)>,
 ) -> bool {
     use time::format_description::well_known::Rfc3339;
 
@@ -3806,10 +3828,11 @@ async fn run_retention_sweep<
     }
 
     if retention.prune_invocation_parent_edges {
-        match tinycloud_core::db::prune_invocation_parent_delegations(
+        match tinycloud_core::db::prune_invocation_parent_delegations_with_cursor(
             conn,
             retention.batch_rows,
             retention.max_batches_per_sweep,
+            parent_edge_cursor,
         )
         .await
         {
@@ -3923,6 +3946,7 @@ fn emit_retention_archive_failed(error_class: &'static str) {
     );
 }
 
+#[cfg(test)]
 async fn run_retention_sweep_with_archive<
     C: tinycloud_core::sea_orm::ConnectionTrait + tinycloud_core::sea_orm::TransactionTrait,
 >(
@@ -3931,6 +3955,28 @@ async fn run_retention_sweep_with_archive<
     archive_store: Option<&dyn tinycloud_core::db::ReadAuditArchiveStore>,
     archive_provider: Option<&dyn tinycloud_core::at_rest::DataKeyProvider>,
     purge_fence: Option<&tinycloud_core::space_purge_fence::SpacePurgeFence>,
+) -> bool {
+    let mut parent_edge_cursor = None;
+    run_retention_sweep_with_archive_and_cursor(
+        conn,
+        retention,
+        archive_store,
+        archive_provider,
+        purge_fence,
+        &mut parent_edge_cursor,
+    )
+    .await
+}
+
+async fn run_retention_sweep_with_archive_and_cursor<
+    C: tinycloud_core::sea_orm::ConnectionTrait + tinycloud_core::sea_orm::TransactionTrait,
+>(
+    conn: &C,
+    retention: &config::RetentionConfig,
+    archive_store: Option<&dyn tinycloud_core::db::ReadAuditArchiveStore>,
+    archive_provider: Option<&dyn tinycloud_core::at_rest::DataKeyProvider>,
+    purge_fence: Option<&tinycloud_core::space_purge_fence::SpacePurgeFence>,
+    parent_edge_cursor: &mut Option<(tinycloud_core::hash::Hash, tinycloud_core::hash::Hash)>,
 ) -> bool {
     let mut succeeded = true;
     let now = time::OffsetDateTime::now_utc();
@@ -4117,7 +4163,9 @@ async fn run_retention_sweep_with_archive<
     } else {
         tinycloud_core::db::ReadInvocationPruneScope::Unreferenced
     };
-    if !run_retention_sweep(conn, retention, read_invocation_scope).await {
+    if !run_retention_sweep_with_cursor(conn, retention, read_invocation_scope, parent_edge_cursor)
+        .await
+    {
         succeeded = false;
     }
 

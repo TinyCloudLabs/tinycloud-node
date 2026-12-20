@@ -2584,17 +2584,166 @@ pub async fn prune_expired_signed_kv_tickets<C: ConnectionTrait>(
     Ok(deleted)
 }
 
-const UNREFERENCED_PARENT_DELEGATION_FILTER: &str = "\
-NOT EXISTS (SELECT 1 FROM delegation d WHERE d.id = parent_delegation.child) \
-AND NOT EXISTS (SELECT 1 FROM revocation r WHERE r.id = parent_delegation.child) \
-AND NOT EXISTS (SELECT 1 FROM kv_write w WHERE w.invocation = parent_delegation.child) \
-AND NOT EXISTS (SELECT 1 FROM kv_delete kd WHERE kd.invocation_id = parent_delegation.child) \
-AND NOT EXISTS (SELECT 1 FROM kv_delete kd2 WHERE kd2.deleted_invocation_id = parent_delegation.child) \
-AND NOT EXISTS (SELECT 1 FROM current_kv ck WHERE ck.invocation = parent_delegation.child) \
-AND NOT EXISTS (SELECT 1 FROM event_order e WHERE e.event = parent_delegation.child) \
-AND NOT EXISTS (SELECT 1 FROM kv_erasure ke WHERE ke.delete_invocation = parent_delegation.child) \
-AND NOT EXISTS (SELECT 1 FROM kv_erasure_release kr WHERE kr.invocation = parent_delegation.child) \
-AND NOT EXISTS (SELECT 1 FROM space_purge_shared_residue sr WHERE sr.record_kind = 'invocation' AND sr.record_id = parent_delegation.child)";
+/// Maximum number of raw `parent_delegation` rows scanned per batch in
+/// [`prune_invocation_parent_delegations_with_cursor`]. Bounds query work even
+/// when very few (or zero) unreferenced edges remain.
+const PARENT_DELEGATION_SCAN_WINDOW: u64 = 1000;
+/// Minimum raw `parent_delegation` rows scanned per batch so small
+/// `batch_rows` values still make steady progress across sparse windows.
+const PARENT_DELEGATION_MIN_SCAN_WINDOW: u64 = 500;
+
+async fn remove_referenced_by<C, E, Col>(
+    conn: &C,
+    remaining: &mut HashSet<Hash>,
+    column: Col,
+    extra: Option<Condition>,
+) -> Result<(), DbErr>
+where
+    C: ConnectionTrait,
+    E: EntityTrait,
+    Col: ColumnTrait + Copy,
+{
+    if remaining.is_empty() {
+        return Ok(());
+    }
+    let probe: Vec<Hash> = remaining.iter().copied().collect();
+    for chunk in probe.chunks(retention_prune::DELETE_CHUNK_SIZE) {
+        let mut query = E::find()
+            .select_only()
+            .column(column)
+            .distinct()
+            .filter(column.is_in(chunk.iter().copied()));
+        if let Some(ref cond) = extra {
+            query = query.filter(cond.clone());
+        }
+        for found in query.into_tuple::<Hash>().all(conn).await? {
+            remaining.remove(&found);
+        }
+        if remaining.is_empty() {
+            break;
+        }
+    }
+    Ok(())
+}
+
+async fn remove_raw_referenced<C: ConnectionTrait>(
+    conn: &C,
+    remaining: &mut HashSet<Hash>,
+    table: &str,
+    column: &str,
+) -> Result<(), DbErr> {
+    if remaining.is_empty() {
+        return Ok(());
+    }
+    let backend = conn.get_database_backend();
+    let probe: Vec<Hash> = remaining.iter().copied().collect();
+    for chunk in probe.chunks(retention_prune::DELETE_CHUNK_SIZE) {
+        let placeholders = (1..=chunk.len())
+            .map(|i| match backend {
+                DbBackend::Postgres => format!("${i}"),
+                _ => "?".to_string(),
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        let values: Vec<sea_orm::Value> = chunk.iter().copied().map(Into::into).collect();
+        let sql =
+            format!("SELECT DISTINCT {column} FROM {table} WHERE {column} IN ({placeholders})");
+        for row in conn
+            .query_all(Statement::from_sql_and_values(backend, sql, values))
+            .await?
+        {
+            let found: Hash = row.try_get("", column)?;
+            remaining.remove(&found);
+        }
+        if remaining.is_empty() {
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// Filter `children` down to hashes referenced by none of the 10 protected
+/// tables/columns. Probes run in selectivity/index order and stop as soon as
+/// `remaining` is empty so unindexed tables are skipped whenever indexed
+/// checks eliminate the window.
+async fn filter_unreferenced_parent_children<C: ConnectionTrait>(
+    conn: &C,
+    children: &[Hash],
+) -> Result<HashSet<Hash>, DbErr> {
+    let mut remaining: HashSet<Hash> = children.iter().copied().collect();
+    if remaining.is_empty() {
+        return Ok(remaining);
+    }
+    // 1. event_order (indexed on event)
+    remove_referenced_by::<_, event_order::Entity, _>(
+        conn,
+        &mut remaining,
+        event_order::Column::Event,
+        None,
+    )
+    .await?;
+    // 2. delegation (PK)
+    remove_referenced_by::<_, delegation::Entity, _>(
+        conn,
+        &mut remaining,
+        delegation::Column::Id,
+        None,
+    )
+    .await?;
+    // 3. revocation (PK)
+    remove_referenced_by::<_, revocation::Entity, _>(
+        conn,
+        &mut remaining,
+        revocation::Column::Id,
+        None,
+    )
+    .await?;
+    // 4. kv_write (indexed on invocation)
+    remove_referenced_by::<_, kv_write::Entity, _>(
+        conn,
+        &mut remaining,
+        kv_write::Column::Invocation,
+        None,
+    )
+    .await?;
+    // 5. kv_delete.invocation_id (PK leading column)
+    remove_referenced_by::<_, kv_delete::Entity, _>(
+        conn,
+        &mut remaining,
+        kv_delete::Column::InvocationId,
+        None,
+    )
+    .await?;
+    // 6. space_purge_shared_residue (record_kind = 'invocation')
+    remove_referenced_by::<_, space_purge_shared_residue::Entity, _>(
+        conn,
+        &mut remaining,
+        space_purge_shared_residue::Column::RecordId,
+        Some(Condition::all().add(space_purge_shared_residue::Column::RecordKind.eq("invocation"))),
+    )
+    .await?;
+    // 7. current_kv (unindexed)
+    remove_referenced_by::<_, current_kv::Entity, _>(
+        conn,
+        &mut remaining,
+        current_kv::Column::Invocation,
+        None,
+    )
+    .await?;
+    // 8. kv_delete.deleted_invocation_id (unindexed)
+    remove_referenced_by::<_, kv_delete::Entity, _>(
+        conn,
+        &mut remaining,
+        kv_delete::Column::DeletedInvocationId,
+        None,
+    )
+    .await?;
+    // 9. kv_erasure (unindexed)
+    remove_raw_referenced(conn, &mut remaining, "kv_erasure", "delete_invocation").await?;
+    // 10. kv_erasure_release (unindexed)
+    remove_raw_referenced(conn, &mut remaining, "kv_erasure_release", "invocation").await?;
+    Ok(remaining)
+}
 
 /// Delete `parent_delegation` edges whose `child` is not referenced by any
 /// delegation, revocation, KV write/delete (`invocation_id` or
@@ -2613,76 +2762,155 @@ pub async fn prune_invocation_parent_delegations<C: ConnectionTrait + Transactio
     batch_rows: u64,
     max_batches: u32,
 ) -> Result<u64, DbErr> {
+    let mut cursor = None;
+    prune_invocation_parent_delegations_with_cursor(conn, batch_rows, max_batches, &mut cursor)
+        .await
+}
+
+/// Cursor-resuming variant of [`prune_invocation_parent_delegations`].
+///
+/// Each batch scans a bounded keyset window of raw `(parent, child)` pairs
+/// ordered by `(parent ASC, child ASC)` outside any transaction, filters the
+/// window's distinct `child` hashes in selectivity/index order, and opens a
+/// purge-guarded transaction only when at least one candidate survives.
+/// Candidates are re-verified inside that transaction before point deletion
+/// on `(parent, child)`.
+///
+/// `cursor` advances across batches and wraps back to `None` when EOF is
+/// reached, keeping runtime bounded by the scan window even when no
+/// unreferenced edges remain.
+pub async fn prune_invocation_parent_delegations_with_cursor<
+    C: ConnectionTrait + TransactionTrait,
+>(
+    conn: &C,
+    batch_rows: u64,
+    max_batches: u32,
+    cursor: &mut Option<(Hash, Hash)>,
+) -> Result<u64, DbErr> {
     if batch_rows == 0 || max_batches == 0 {
         return Ok(0);
     }
     let backend = conn.get_database_backend();
+    let scan_limit = batch_rows.clamp(
+        PARENT_DELEGATION_MIN_SCAN_WINDOW,
+        PARENT_DELEGATION_SCAN_WINDOW,
+    );
     let mut deleted = 0u64;
     for _ in 0..max_batches {
-        let tx = conn.begin().await?;
-        crate::space_purge_records::operation(&tx).await?;
-        let batch_deleted = if backend == DbBackend::Postgres {
-            let limit = i64::try_from(batch_rows).unwrap_or(i64::MAX);
-            tx.execute(Statement::from_sql_and_values(
-                DbBackend::Postgres,
-                format!(
-                    "WITH doomed AS (
-                        SELECT parent, child
-                        FROM parent_delegation
-                        WHERE {UNREFERENCED_PARENT_DELEGATION_FILTER}
-                        LIMIT $1
-                    )
-                    DELETE FROM parent_delegation p
-                    USING doomed
-                    WHERE p.parent = doomed.parent AND p.child = doomed.child"
-                ),
-                [limit.into()],
-            ))
-            .await?
-            .rows_affected()
-        } else {
-            let pairs: Vec<(Hash, Hash)> = parent_delegations::Entity::find()
-                .select_only()
-                .columns([
+        // Scan outside any transaction/lock using the (parent, child) PK order.
+        let window: Vec<(Hash, Hash)> = match (backend, *cursor) {
+            (DbBackend::Postgres, Some((last_parent, last_child))) => {
+                let limit = i64::try_from(scan_limit).unwrap_or(i64::MAX);
+                conn.query_all(Statement::from_sql_and_values(
+                    DbBackend::Postgres,
+                    "SELECT parent, child FROM parent_delegation \
+                     WHERE (parent, child) > ($1, $2) \
+                     ORDER BY parent ASC, child ASC \
+                     LIMIT $3",
+                    [last_parent.into(), last_child.into(), limit.into()],
+                ))
+                .await?
+                .into_iter()
+                .map(|row| Ok((row.try_get("", "parent")?, row.try_get("", "child")?)))
+                .collect::<Result<Vec<(Hash, Hash)>, DbErr>>()?
+            }
+            _ => {
+                let mut query = parent_delegations::Entity::find().select_only().columns([
                     parent_delegations::Column::Parent,
                     parent_delegations::Column::Child,
-                ])
-                .filter(Expr::cust(UNREFERENCED_PARENT_DELEGATION_FILTER))
-                .limit(batch_rows)
-                .into_tuple::<(Hash, Hash)>()
-                .all(&tx)
-                .await?;
-            if pairs.is_empty() {
-                tx.commit().await?;
-                break;
-            }
-            let fetched = pairs.len() as u64;
-            let mut batch_count = 0u64;
-            for chunk in pairs.chunks(400) {
-                let mut condition = Condition::any();
-                for (parent, child) in chunk {
-                    condition = condition.add(
-                        Condition::all()
-                            .add(parent_delegations::Column::Parent.eq(*parent))
-                            .add(parent_delegations::Column::Child.eq(*child)),
+                ]);
+                if let Some((last_parent, last_child)) = *cursor {
+                    query = query.filter(
+                        Condition::any()
+                            .add(parent_delegations::Column::Parent.gt(last_parent))
+                            .add(
+                                Condition::all()
+                                    .add(parent_delegations::Column::Parent.eq(last_parent))
+                                    .add(parent_delegations::Column::Child.gt(last_child)),
+                            ),
                     );
                 }
-                batch_count += parent_delegations::Entity::delete_many()
-                    .filter(condition)
-                    .exec(&tx)
+                query
+                    .order_by_asc(parent_delegations::Column::Parent)
+                    .order_by_asc(parent_delegations::Column::Child)
+                    .limit(scan_limit)
+                    .into_tuple::<(Hash, Hash)>()
+                    .all(conn)
                     .await?
-                    .rows_affected;
             }
-            tx.commit().await?;
-            deleted += batch_count;
-            if fetched < batch_rows {
+        };
+
+        let Some(&window_last) = window.last() else {
+            *cursor = None;
+            break;
+        };
+        let reached_eof = (window.len() as u64) < scan_limit;
+
+        let distinct_children: Vec<Hash> = window
+            .iter()
+            .map(|(_, child)| *child)
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
+        let unreferenced = filter_unreferenced_parent_children(conn, &distinct_children).await?;
+        let mut candidates: Vec<(Hash, Hash)> = window
+            .into_iter()
+            .filter(|(_, child)| unreferenced.contains(child))
+            .collect();
+
+        if candidates.is_empty() {
+            *cursor = if reached_eof { None } else { Some(window_last) };
+            if reached_eof {
                 break;
             }
             continue;
+        }
+
+        let truncated = (candidates.len() as u64) > batch_rows;
+        if truncated {
+            candidates.truncate(batch_rows as usize);
+        }
+        let next_cursor = if truncated {
+            Some(*candidates.last().unwrap())
+        } else if reached_eof {
+            None
+        } else {
+            Some(window_last)
         };
+
+        let tx = conn.begin().await?;
+        crate::space_purge_records::operation(&tx).await?;
+        let cand_children: Vec<Hash> = candidates
+            .iter()
+            .map(|(_, child)| *child)
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
+        let verified = filter_unreferenced_parent_children(&tx, &cand_children).await?;
+        let to_delete: Vec<(Hash, Hash)> = candidates
+            .into_iter()
+            .filter(|(_, child)| verified.contains(child))
+            .collect();
+        let mut batch_deleted = 0u64;
+        for chunk in to_delete.chunks(retention_prune::DELETE_CHUNK_SIZE) {
+            let mut condition = Condition::any();
+            for (parent, child) in chunk {
+                condition = condition.add(
+                    Condition::all()
+                        .add(parent_delegations::Column::Parent.eq(*parent))
+                        .add(parent_delegations::Column::Child.eq(*child)),
+                );
+            }
+            batch_deleted += parent_delegations::Entity::delete_many()
+                .filter(condition)
+                .exec(&tx)
+                .await?
+                .rows_affected;
+        }
         tx.commit().await?;
         deleted += batch_deleted;
-        if batch_deleted < batch_rows {
+        *cursor = next_cursor;
+        if !truncated && reached_eof {
             break;
         }
     }
@@ -19129,6 +19357,260 @@ mod test {
         .await
         {
             assert_prune_invocation_parent_delegations_behavior(&pg.conn).await;
+        }
+    }
+
+    async fn assert_prune_invocation_parent_delegations_cursor_behavior<
+        C: ConnectionTrait + TransactionTrait,
+    >(
+        conn: &C,
+    ) {
+        let actor_id = "did:key:parent-prune-cursor-test".to_string();
+        actor::Entity::insert(actor::ActiveModel {
+            id: Set(actor_id.clone()),
+        })
+        .on_conflict(
+            sea_orm::sea_query::OnConflict::column(actor::Column::Id)
+                .do_nothing()
+                .to_owned(),
+        )
+        .exec(conn)
+        .await
+        .unwrap();
+
+        let sp = test_space_id("prune-parents-cursor");
+        space::ActiveModel {
+            id: Set(SpaceIdWrap(sp.clone())),
+        }
+        .insert(conn)
+        .await
+        .unwrap();
+        let epoch_id = crate::hash::hash(b"prune-parents-cursor-epoch");
+        epoch::ActiveModel {
+            seq: Set(1),
+            id: Set(epoch_id),
+            space: Set(SpaceIdWrap(sp.clone())),
+        }
+        .insert(conn)
+        .await
+        .unwrap();
+
+        // Create two parent delegations and 1,050 protected edges spanning
+        // more than one PARENT_DELEGATION_SCAN_WINDOW (1,000), plus 3
+        // unreferenced edges and one duplicate child across both parents.
+        let p1 = crate::hash::hash(b"prune-cursor-parent-1");
+        let p2 = crate::hash::hash(b"prune-cursor-parent-2");
+        for id in [p1, p2] {
+            delegation::ActiveModel {
+                id: Set(id),
+                delegator: Set(actor_id.clone()),
+                delegatee: Set(actor_id.clone()),
+                expiry: Set(None),
+                issued_at: Set(None),
+                not_before: Set(None),
+                facts: Set(None),
+                serialization: Set(id.as_ref().to_vec()),
+                serialization_format: Set(0),
+                first_seen_at: Default::default(),
+            }
+            .insert(conn)
+            .await
+            .unwrap();
+        }
+
+        let protected_count = 1050usize;
+        let mut protected_invs = Vec::with_capacity(protected_count);
+        for i in 0..protected_count {
+            let label = format!("prune-cursor-prot-{i}");
+            let inv_id = crate::hash::hash(label.as_bytes());
+            insert_test_invocation(conn, inv_id, &actor_id, i as u8).await;
+            protected_invs.push((inv_id, i as i64 + 1));
+        }
+        for chunk in protected_invs.chunks(200) {
+            let events = chunk
+                .iter()
+                .map(
+                    |(inv_id, seq)| crate::relationships::event_order::ActiveModel {
+                        seq: Set(*seq),
+                        epoch: Set(epoch_id),
+                        epoch_seq: Set(*seq),
+                        event: Set(*inv_id),
+                        space: Set(SpaceIdWrap(sp.clone())),
+                    },
+                )
+                .collect::<Vec<_>>();
+            crate::relationships::event_order::Entity::insert_many(events)
+                .exec(conn)
+                .await
+                .unwrap();
+            let edges = chunk
+                .iter()
+                .map(|(inv_id, _)| parent_delegations::ActiveModel {
+                    parent: Set(p1),
+                    child: Set(*inv_id),
+                })
+                .collect::<Vec<_>>();
+            parent_delegations::Entity::insert_many(edges)
+                .exec(conn)
+                .await
+                .unwrap();
+        }
+
+        // Duplicate unreferenced child referenced by both p1 and p2.
+        let shared_child = crate::hash::hash(b"prune-cursor-shared-unreferenced");
+        insert_test_invocation(conn, shared_child, &actor_id, 1).await;
+        parent_delegations::ActiveModel {
+            parent: Set(p1),
+            child: Set(shared_child),
+        }
+        .insert(conn)
+        .await
+        .unwrap();
+        parent_delegations::ActiveModel {
+            parent: Set(p2),
+            child: Set(shared_child),
+        }
+        .insert(conn)
+        .await
+        .unwrap();
+
+        let extra_child = crate::hash::hash(b"prune-cursor-extra-unreferenced");
+        insert_test_invocation(conn, extra_child, &actor_id, 2).await;
+        parent_delegations::ActiveModel {
+            parent: Set(p2),
+            child: Set(extra_child),
+        }
+        .insert(conn)
+        .await
+        .unwrap();
+
+        // First call with batch_rows=1000, max_batches=1 scans 1,000 rows and
+        // advances cursor past window 1 without wrapping to None.
+        let mut cursor = None;
+        let first_deleted =
+            prune_invocation_parent_delegations_with_cursor(conn, 1000, 1, &mut cursor)
+                .await
+                .unwrap();
+        assert!(
+            cursor.is_some(),
+            "cursor must remain set after a full 1000-row window"
+        );
+
+        // Second call resumes from cursor and reaches EOF, wrapping cursor back to None.
+        let second_deleted =
+            prune_invocation_parent_delegations_with_cursor(conn, 1000, 1, &mut cursor)
+                .await
+                .unwrap();
+        assert_eq!(cursor, None, "cursor must wrap to None at EOF");
+        assert_eq!(
+            first_deleted + second_deleted,
+            3,
+            "all 3 unreferenced edges (including duplicate child across two parents) must be deleted"
+        );
+        assert_eq!(
+            parent_delegations::Entity::find()
+                .count(conn)
+                .await
+                .unwrap(),
+            protected_count as u64,
+            "all protected edges must remain intact"
+        );
+
+        // Empty-candidate sweep across multiple windows advances and wraps cleanly.
+        let deleted_window_1 =
+            prune_invocation_parent_delegations_with_cursor(conn, 1000, 1, &mut cursor)
+                .await
+                .unwrap();
+        assert_eq!(deleted_window_1, 0);
+        assert!(cursor.is_some());
+        let deleted_window_2 =
+            prune_invocation_parent_delegations_with_cursor(conn, 1000, 1, &mut cursor)
+                .await
+                .unwrap();
+        assert_eq!(deleted_window_2, 0);
+        assert_eq!(cursor, None);
+    }
+
+    async fn assert_prune_invocation_parent_delegations_truncation<
+        C: ConnectionTrait + TransactionTrait,
+    >(
+        conn: &C,
+    ) {
+        let actor_id = "did:key:parent-prune-trunc-test".to_string();
+        actor::Entity::insert(actor::ActiveModel {
+            id: Set(actor_id.clone()),
+        })
+        .on_conflict(
+            sea_orm::sea_query::OnConflict::column(actor::Column::Id)
+                .do_nothing()
+                .to_owned(),
+        )
+        .exec(conn)
+        .await
+        .unwrap();
+        let p = crate::hash::hash(b"prune-trunc-parent");
+        delegation::ActiveModel {
+            id: Set(p),
+            delegator: Set(actor_id.clone()),
+            delegatee: Set(actor_id.clone()),
+            expiry: Set(None),
+            issued_at: Set(None),
+            not_before: Set(None),
+            facts: Set(None),
+            serialization: Set(p.as_ref().to_vec()),
+            serialization_format: Set(0),
+            first_seen_at: Default::default(),
+        }
+        .insert(conn)
+        .await
+        .unwrap();
+
+        for i in 0..4u8 {
+            let child = crate::hash::hash(&[b"prune-cursor-trunc-".as_slice(), &[i]].concat());
+            insert_test_invocation(conn, child, &actor_id, 200 + i).await;
+            parent_delegations::ActiveModel {
+                parent: Set(p),
+                child: Set(child),
+            }
+            .insert(conn)
+            .await
+            .unwrap();
+        }
+        let mut trunc_cursor = None;
+        let del1 = prune_invocation_parent_delegations_with_cursor(conn, 2, 1, &mut trunc_cursor)
+            .await
+            .unwrap();
+        assert_eq!(del1, 2);
+        assert!(
+            trunc_cursor.is_some(),
+            "cursor must point to last deleted candidate when truncated within a window"
+        );
+        let del2 = prune_invocation_parent_delegations_with_cursor(conn, 2, 1, &mut trunc_cursor)
+            .await
+            .unwrap();
+        assert_eq!(del2, 2);
+        assert_eq!(trunc_cursor, None);
+    }
+
+    #[tokio::test]
+    async fn retention_prune_invocation_parent_delegations_cursor_multi_window_sqlite_and_pg() {
+        let sqlite = fresh_retention_db().await;
+        assert_prune_invocation_parent_delegations_cursor_behavior(&sqlite).await;
+        let sqlite_trunc = fresh_retention_db().await;
+        assert_prune_invocation_parent_delegations_truncation(&sqlite_trunc).await;
+        if let Some(pg) = crate::test_support::PostgresTestSchema::new(
+            "retention_prune_invocation_parent_delegations_cursor",
+        )
+        .await
+        {
+            assert_prune_invocation_parent_delegations_cursor_behavior(&pg.conn).await;
+        }
+        if let Some(pg_trunc) = crate::test_support::PostgresTestSchema::new(
+            "retention_prune_invocation_parent_delegations_trunc",
+        )
+        .await
+        {
+            assert_prune_invocation_parent_delegations_truncation(&pg_trunc.conn).await;
         }
     }
 
