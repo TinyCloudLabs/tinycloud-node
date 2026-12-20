@@ -10,6 +10,16 @@
         "table": "encryption_network",
         "column": "sealed_kem_seed"
       }
+    },
+    {
+      "name": "m20261220_010000_read_audit_archived_invocation",
+      "sha256": "e479b0fdebd959af1f4a96d4333c1ea54660ca645496660a4bbd89f297fab742",
+      "reason": "Creates one table only this release reads or writes, with no foreign keys; an older node never touches it, and up() is re-runnable (IF NOT EXISTS) after its row is deregistered.",
+      "proof_test": "deregistered_table_is_inert_and_up_reregisters_it",
+      "requires_no_rows": {
+        "table": "read_audit_archived_invocation",
+        "column": "invocation_id"
+      }
     }
   ]
 }

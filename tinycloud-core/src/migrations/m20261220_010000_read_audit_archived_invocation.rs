@@ -146,6 +146,61 @@ mod tests {
         assert_eq!(columns(&conn).await.len(), 4);
     }
 
+    async fn count(conn: &sea_orm::DatabaseConnection, sql: String) -> i64 {
+        conn.query_one(Statement::from_string(DbBackend::Sqlite, sql))
+            .await
+            .unwrap()
+            .unwrap()
+            .try_get::<i64>("", "n")
+            .unwrap()
+    }
+
+    /// Rollback proof for `ops/rollback/additive-migrations.json`: with the
+    /// table empty (the allowlist precondition) and its `seaql_migrations`
+    /// row removed, the schema is what the previous image expects plus one
+    /// table it never reads, with no foreign key in either direction.
+    /// Upgrading again re-registers the migration and leaves the table as is.
+    #[tokio::test]
+    async fn deregistered_table_is_inert_and_up_reregisters_it() {
+        let conn = sqlite().await;
+        Migrator::up(&conn, None).await.unwrap();
+        let registered = format!(
+            "SELECT count(*) AS n FROM seaql_migrations WHERE version = '{}'",
+            Migration.name()
+        );
+        assert_eq!(count(&conn, registered.clone()).await, 1);
+        let foreign_keys = "SELECT count(*) AS n FROM sqlite_master m, \
+             pragma_foreign_key_list(m.name) f WHERE m.type = 'table' \
+             AND (m.name = 'read_audit_archived_invocation' \
+             OR f.\"table\" = 'read_audit_archived_invocation')";
+        assert_eq!(count(&conn, foreign_keys.to_string()).await, 0);
+
+        // The operator's rollback step: deregister, leaving the table.
+        conn.execute(Statement::from_string(
+            DbBackend::Sqlite,
+            format!(
+                "DELETE FROM seaql_migrations WHERE version = '{}'",
+                Migration.name()
+            ),
+        ))
+        .await
+        .unwrap();
+        assert_eq!(count(&conn, registered.clone()).await, 0);
+        assert_eq!(columns(&conn).await.len(), 4);
+
+        // Upgrading again finds the table, changes nothing, re-registers.
+        Migrator::up(&conn, None).await.unwrap();
+        assert_eq!(count(&conn, registered).await, 1);
+        assert_eq!(
+            columns(&conn).await,
+            ["invocation_id", "issued_at", "archive_id", "recorded_at"]
+        );
+        assert!(SchemaManager::new(&conn)
+            .has_index("read_audit_archived_invocation", ISSUED_AT_INDEX)
+            .await
+            .unwrap());
+    }
+
     #[test]
     fn every_backend_creates_the_table_if_absent() {
         for backend in [DbBackend::Postgres, DbBackend::Sqlite, DbBackend::MySql] {

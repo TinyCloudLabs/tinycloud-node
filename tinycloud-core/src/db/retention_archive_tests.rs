@@ -1390,7 +1390,8 @@ async fn assert_archived_only_read_invocation_prune<C: ConnectionTrait + Transac
     // Listed with no archive id (a purged space, nothing to archive): pruned.
     let purged = insert_legacy_invocation(conn, b"ao-purged", &invoker, d60, &res).await;
     insert_archived_marker(conn, purged, d60, None).await;
-    // Listed under a manifest that does not exist: kept.
+    // Listed under a manifest that does not exist: kept by the prune until
+    // the archiver archives it again under a verified manifest.
     let unverified = insert_legacy_invocation(conn, b"ao-unverified", &invoker, d60, &res).await;
     insert_archived_marker(conn, unverified, d60, Some("no-such-archive")).await;
     // Listing of an invocation deleted elsewhere: removed by the prune.
@@ -1431,23 +1432,25 @@ async fn assert_archived_only_read_invocation_prune<C: ConnectionTrait + Transac
     let report = archive_and_prune_legacy_read_invocations(conn, &store, &provider, None, &opts)
         .await
         .unwrap();
-    assert_eq!(report.rows_archived, 1);
+    assert_eq!(report.rows_archived, 2);
     assert_eq!(report.rows_deleted, 0);
     let markers = archived_markers(conn).await;
-    let archive_id = markers
-        .get(&archived)
-        .cloned()
-        .flatten()
-        .expect("archived row listed under its manifest");
-    assert_eq!(
-        read_audit_archive_manifest::Entity::find_by_id(archive_id)
-            .one(conn)
-            .await
-            .unwrap()
-            .unwrap()
-            .status,
-        "verified"
-    );
+    for listed in [archived, unverified] {
+        let archive_id = markers
+            .get(&listed)
+            .cloned()
+            .flatten()
+            .expect("archived row listed under its manifest");
+        assert_eq!(
+            read_audit_archive_manifest::Entity::find_by_id(archive_id)
+                .one(conn)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            "verified"
+        );
+    }
     for not_listed in [unarchived, recent, written] {
         assert!(!markers.contains_key(&not_listed));
     }
@@ -1469,22 +1472,22 @@ async fn assert_archived_only_read_invocation_prune<C: ConnectionTrait + Transac
     )
     .await
     .unwrap();
-    assert_eq!(deleted, 1);
-    assert!(!invocation_exists(conn, archived).await);
-    assert_eq!(
-        invoked_abilities::Entity::find()
-            .filter(invoked_abilities::Column::Invocation.eq(archived))
-            .count(conn)
-            .await
-            .unwrap(),
-        0
-    );
-    for kept in [unarchived, recent, written, unverified] {
+    assert_eq!(deleted, 2);
+    for gone in [archived, unverified] {
+        assert!(!invocation_exists(conn, gone).await);
+        assert_eq!(
+            invoked_abilities::Entity::find()
+                .filter(invoked_abilities::Column::Invocation.eq(gone))
+                .count(conn)
+                .await
+                .unwrap(),
+            0
+        );
+    }
+    for kept in [unarchived, recent, written] {
         assert!(invocation_exists(conn, kept).await, "{kept:?} must be kept");
     }
-    let markers = archived_markers(conn).await;
-    assert!(!markers.contains_key(&archived));
-    assert!(markers.contains_key(&unverified));
+    assert!(archived_markers(conn).await.is_empty());
 
     // Bounded: one-row batches still make progress past kept rows.
     let late = insert_legacy_invocation(conn, b"ao-late", &invoker, d60, &res).await;
@@ -1509,10 +1512,9 @@ async fn assert_archived_only_read_invocation_prune<C: ConnectionTrait + Transac
         prune_expired_read_invocations(conn, prune_cutoff, 100, 5)
             .await
             .unwrap(),
-        2
+        1
     );
     assert!(!invocation_exists(conn, unarchived).await);
-    assert!(!invocation_exists(conn, unverified).await);
     assert!(invocation_exists(conn, written).await);
     assert!(invocation_exists(conn, recent).await);
     assert!(archived_markers(conn).await.is_empty());
@@ -1527,6 +1529,116 @@ async fn archived_only_read_invocation_prune_deletes_only_archived_rows_sqlite_a
         crate::test_support::PostgresTestSchema::new("archived_only_read_invocation_prune_pg").await
     {
         assert_archived_only_read_invocation_prune(&pg.conn).await;
+    }
+}
+
+/// A listing whose manifest leaves `verified`/`dropped` is not left behind
+/// both passes: the prune keeps the row, the next archive pass archives it
+/// again under a new verified manifest and replaces the listing, and the
+/// prune then deletes it.
+async fn assert_listing_of_unverified_manifest_is_archived_again<
+    C: ConnectionTrait + TransactionTrait,
+>(
+    conn: &C,
+) {
+    let now = OffsetDateTime::now_utc();
+    let (_, invoker, _) = key(0x61);
+    let space_str = format!(
+        "tinycloud:{}:archived-again",
+        invoker.strip_prefix("did:").unwrap()
+    );
+    let space_id: SpaceId = space_str.parse().unwrap();
+    let res = format!("{space_str}/kv");
+    insert_actor(conn, &invoker).await;
+    space::ActiveModel {
+        id: Set(SpaceIdWrap(space_id)),
+    }
+    .insert(conn)
+    .await
+    .unwrap();
+    let old =
+        insert_legacy_invocation(conn, b"again-old", &invoker, now - Duration::days(60), &res)
+            .await;
+    let prune_cutoff = now - Duration::days(40);
+    let prune = || {
+        prune_expired_read_invocations_with(
+            conn,
+            prune_cutoff,
+            100,
+            5,
+            ReadInvocationPruneScope::ArchivedOnly,
+        )
+    };
+
+    let store = MemoryArchiveStore::default();
+    let provider = FixedKeyProvider::new([0x61u8; 32]);
+    let opts = BatchArchiveOptions {
+        older_than: now - Duration::days(50),
+        prefix: "read-audit/v1/".into(),
+        batch_rows: 100,
+        max_batches_per_sweep: 5,
+        drop_after_verify: false,
+        ..Default::default()
+    };
+    let first = archive_and_prune_legacy_read_invocations(conn, &store, &provider, None, &opts)
+        .await
+        .unwrap();
+    assert_eq!(first.rows_archived, 1);
+    let first_id = archived_markers(conn).await[&old]
+        .clone()
+        .expect("listed under its manifest");
+
+    // The manifest leaves `verified`.
+    read_audit_archive_manifest::Entity::update_many()
+        .col_expr(
+            read_audit_archive_manifest::Column::Status,
+            Expr::value("superseded"),
+        )
+        .filter(read_audit_archive_manifest::Column::ArchiveId.eq(first_id.clone()))
+        .exec(conn)
+        .await
+        .unwrap();
+    assert_eq!(prune().await.unwrap(), 0);
+    assert!(invocation_exists(conn, old).await);
+
+    let second = archive_and_prune_legacy_read_invocations(conn, &store, &provider, None, &opts)
+        .await
+        .unwrap();
+    assert_eq!(second.rows_archived, 1, "the row is archived again");
+    let second_id = archived_markers(conn).await[&old]
+        .clone()
+        .expect("listed under the new manifest");
+    assert_ne!(second_id, first_id);
+    assert_eq!(
+        read_audit_archive_manifest::Entity::find_by_id(second_id)
+            .one(conn)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        "verified"
+    );
+
+    // Listed under a verified manifest again: not archived a third time.
+    let third = archive_and_prune_legacy_read_invocations(conn, &store, &provider, None, &opts)
+        .await
+        .unwrap();
+    assert_eq!(third.rows_archived, 0);
+
+    assert_eq!(prune().await.unwrap(), 1);
+    assert!(!invocation_exists(conn, old).await);
+    assert!(archived_markers(conn).await.is_empty());
+}
+
+#[tokio::test]
+async fn listing_of_unverified_manifest_is_archived_again_sqlite_and_pg() {
+    let sqlite = fresh_sqlite_db().await;
+    assert_listing_of_unverified_manifest_is_archived_again(&sqlite).await;
+
+    if let Some(pg) =
+        crate::test_support::PostgresTestSchema::new("archived_again_listing_pg").await
+    {
+        assert_listing_of_unverified_manifest_is_archived_again(&pg.conn).await;
     }
 }
 

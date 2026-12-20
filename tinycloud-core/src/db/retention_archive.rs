@@ -65,10 +65,19 @@ pub const DEFAULT_MAX_PART_ROWS: u64 = 25_000;
 /// Default maximum uncompressed JSONL bytes per S3 part bundle (`32 MiB`).
 pub const DEFAULT_MAX_PART_UNCOMPRESSED_BYTES: u64 = 32 * 1024 * 1024;
 
-/// The `invocation` row is not yet listed in `read_audit_archived_invocation`.
-const NOT_ARCHIVED_INVOCATION_SQL: &str =
-    "NOT EXISTS (SELECT 1 FROM read_audit_archived_invocation a \
-     WHERE a.invocation_id = invocation.id)";
+/// The `invocation` row has no current listing in
+/// `read_audit_archived_invocation`: it is not listed, or its listing names a
+/// manifest that is no longer `verified` or `dropped` (or no longer exists).
+/// The latter is archived again and its listing replaced, so it does not stay
+/// behind both the archiver and the read-audit prune. The inner condition is
+/// the prune's `ARCHIVED_INVOCATION_SQL` (`retention_prune.rs`).
+const NOT_ARCHIVED_INVOCATION_SQL: &str = "\
+    NOT EXISTS (SELECT 1 FROM read_audit_archived_invocation a \
+                WHERE a.invocation_id = invocation.id \
+                AND (a.archive_id IS NULL OR EXISTS (\
+                    SELECT 1 FROM read_audit_archive_manifest m \
+                    WHERE m.archive_id = a.archive_id \
+                    AND m.status IN ('verified', 'dropped'))))";
 
 /// Verified metadata returned by [`ReadAuditArchiveStore::verify_object`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2002,8 +2011,10 @@ async fn finish_batch_part<C: ConnectionTrait>(
     Ok(res)
 }
 
-/// Insert `read_audit_archived_invocation` rows for `keys`; an invocation
-/// already listed keeps its first entry.
+/// Insert `read_audit_archived_invocation` rows for `keys`. An invocation
+/// already listed is listed again under `archive_id`: the archiver selects
+/// only rows without a current listing (`NOT_ARCHIVED_INVOCATION_SQL`), so
+/// the entry replaced is one whose manifest left `verified`/`dropped`.
 async fn record_archived_invocations<C: ConnectionTrait>(
     conn: &C,
     archive_id: Option<&str>,
@@ -2021,7 +2032,11 @@ async fn record_archived_invocations<C: ConnectionTrait>(
         ))
         .on_conflict(
             OnConflict::column(read_audit_archived_invocation::Column::InvocationId)
-                .do_nothing()
+                .update_columns([
+                    read_audit_archived_invocation::Column::IssuedAt,
+                    read_audit_archived_invocation::Column::ArchiveId,
+                    read_audit_archived_invocation::Column::RecordedAt,
+                ])
                 .to_owned(),
         );
         match insert.exec(conn).await {

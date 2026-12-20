@@ -1159,6 +1159,39 @@ you abandon the rollback and the newer node restarts, its migration is
 re-runnable: it finds the columns, does nothing to them and records the row
 again.
 
+For `m20261220_010000_read_audit_archived_invocation` (one new table,
+`read_audit_archived_invocation`, written only when `retention.read_audit_days`
+runs together with `retention.read_audit_archive.archive_legacy_invocations`):
+
+1. Read-only check; the result must be `0`. The table is empty unless that
+   combination has run:
+
+   ```sql
+   SELECT count(*) FROM read_audit_archived_invocation
+   WHERE invocation_id IS NOT NULL;
+   ```
+
+   If it is not `0`, first unset `retention.read_audit_days` or
+   `archive_legacy_invocations` on the newer node (the previous release
+   refuses that combination at startup), then remove the listings with
+   `DELETE FROM read_audit_archived_invocation;`. A listing only records that
+   an invocation is already in the archive; without it the invocation is
+   archived again by a later pass, and nothing is pruned on its account.
+
+2. Remove the migration's row. The table stays in place, has no foreign keys,
+   and the older node never reads it:
+
+   ```sql
+   DELETE FROM seaql_migrations
+   WHERE version = 'm20261220_010000_read_audit_archived_invocation';
+   ```
+
+3. Dispatch the rollback below. `Verify rollback database compatibility`
+   repeats both checks read-only. Going forward again, the migration finds the
+   table (`IF NOT EXISTS`), changes nothing and records its row again.
+
+The same timing applies: run the `DELETE` immediately before the dispatch.
+
 A migration joins the list by a reviewed change to
 `ops/rollback/additive-migrations.json`. Editing a listed migration file
 changes its hash and fails the guard's test until the entry is reviewed again.
@@ -1242,6 +1275,9 @@ This is a compose rollback, not merely a node digest selection. The source
 raw SHA256 **`df239749ca0a9c09893a855ae2a8abb94090b8556515ad002105c58ac91f4c91`**.
 Its provenance was reconstructed from the frozen public template with only
 the immutable node pin; the private saved file's contents were not read.
+Its comment about opt-in `-duckdb` images predates DuckDB in every image; it
+is part of the pinned bytes, so it is left as captured (the same holds for
+`pre-n0-stop-local-logs.yaml`).
 The node/ingress images, app env, storage and ingress topology stay fixed.
 Other paths, symlinks, source drift and edited variants fail before mutation.
 
