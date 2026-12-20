@@ -471,6 +471,11 @@ jobs:
     - name: Clippy (DuckDB and dstack core and node)
       run: cargo clippy -p tinycloud-core -p tinycloud-node --all-targets --features duckdb,tinycloud-node/dstack -- -D warnings
 
+    # The default dstack image enables `dstack` only (duckdb is an opt-in
+    # dispatch input in docker.yml), so check that exact feature set too.
+    - name: Clippy (dstack node, default image features)
+      run: cargo clippy -p tinycloud-node --all-targets --features dstack -- -D warnings
+
   fmt:
     name: fmt (workspace)
     runs-on: ubuntu-latest
