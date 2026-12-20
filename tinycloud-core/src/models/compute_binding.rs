@@ -16,6 +16,11 @@ pub struct Model {
     pub confirmed_by: Option<String>,
     pub created_at: String,
     pub updated_at: String,
+    /// HLC stamp of the last write; `None` on rows written before
+    /// `m20261220_000000_compute_binding_stamp`.
+    pub stamp_l: Option<i64>,
+    pub stamp_c: Option<i32>,
+    pub stamp_h: Option<Vec<u8>>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

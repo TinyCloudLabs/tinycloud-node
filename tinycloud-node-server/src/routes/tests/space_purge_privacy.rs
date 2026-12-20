@@ -693,6 +693,9 @@ async fn compute_routes_refuse_a_purging_or_purged_space() -> Result<()> {
         confirmed_by: Set(Some(owner.clone())),
         created_at: Set("2026-01-01T00:00:00Z".into()),
         updated_at: Set("2026-01-01T00:00:00Z".into()),
+        stamp_l: Set(None),
+        stamp_c: Set(None),
+        stamp_h: Set(None),
     }
     .insert(&db)
     .await?;
