@@ -1186,7 +1186,6 @@ gh workflow run docker.yml -R TinyCloudLabs/tinycloud-node --ref main \
   -f rollback_image_revision=50b0986a969af818a658ec92461cce7007e3b0a1 \
   -f sql_identity_fence=false \
   -f named_keys_v1=true \
-  -f include_duckdb=false \
   -f allow_non_descendant=false \
   -f rollback_pre_n0=false \
   -f rollback_privacy_mode=unselected
