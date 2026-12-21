@@ -66,6 +66,9 @@ fn sealed_value(name: &str) -> String {
         "S3_ENDPOINT" => "https://s3.invalid".into(),
         "TINYCLOUD_QUOTA_URL" => "https://quota.invalid".into(),
         "TINYCLOUD_ADMIN_SECRET" => "test-admin-secret-not-used-anywhere".into(),
+        "TINYCLOUD_AT_REST_ROOT_KEY" => base64::encode("test-root-key-not-used-anywhere!"),
+        "READ_AUDIT_ARCHIVE_AWS_KEY" => "test-archive-key-not-used-anywhere".into(),
+        "READ_AUDIT_ARCHIVE_AWS_SECRET" => "test-archive-secret-not-used-anywhere".into(),
         other => panic!("no test value for the compose interpolation ${{{other}}}"),
     }
 }

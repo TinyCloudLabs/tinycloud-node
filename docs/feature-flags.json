@@ -21,10 +21,10 @@
     {
       "name": "sql_store.enabled",
       "surface": "[sql_store].enabled",
-      "prodState": "off",
+      "prodState": "allow-listed",
       "owner": "Clarissa",
       "targetFlipDate": "2027-01-07",
-      "reason": "Staged TC-1491 S3 SQLite master rollout gated on live S3 conditional PUT probe and CVM disk headroom verification."
+      "reason": "TC-1491 P4.6 S3 SQLite pilot: enabled for one internal test space in sql_store.spaces with sql_store.cutovers_paused = true, so its databases get shadow copies and keep their current store. More spaces and cutovers follow the live S3 conditional PUT probe and CVM disk headroom check."
     },
     {
       "name": "sql_store.allow_plaintext",
@@ -33,6 +33,22 @@
       "owner": "Clarissa",
       "targetFlipDate": "2027-01-07",
       "reason": "Operator choice to run the SQL store before at_rest encryption is available: with at_rest disabled, sql/v1 objects upload unencrypted. It has no effect on a node with at_rest configured. Production keeps false so sql/v1 objects are TCE1-encrypted; flip once at_rest is on in production."
+    },
+    {
+      "name": "retention.read_audit_archive.*",
+      "surface": "[retention.read_audit_archive] enabled, archive_legacy_invocations, drop_after_verify",
+      "prodState": "stage2_dry_run",
+      "owner": "Amos",
+      "targetFlipDate": "2027-01-07",
+      "reason": "Staged Option B read-audit rollout: Stage 2 archives rows older than 30 days, legacy read invocations included, and verifies each bundle with drop_after_verify = false. drop_after_verify turns on in Stage 3, after the Stage 2 bundles are reviewed."
+    },
+    {
+      "name": "at_rest.mode",
+      "surface": "[at_rest].mode (root_source = env)",
+      "prodState": "off",
+      "owner": "Amos",
+      "targetFlipDate": "2027-01-07",
+      "reason": "Staged at-rest rollout with the root key from the sealed environment (root_source = env). Mode off seals read-audit archive bundles and sql/v1 store objects; KV blocks and PostgreSQL artifacts keep their current format. The mode is reviewed with the Stage 2 archive results."
     }
   ]
 }

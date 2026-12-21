@@ -1002,8 +1002,9 @@ jobs:
           # and hosted Asymmetric Compute env settings
           # and the host replication turn-on next to them, with registry peer discovery
           # and the retention sweep summary event in the Vector config
-          # (raw 75e9cda0… / ace8f379…; prior 640e2e8c… / 3d55fe69… was before the retention sweep summary; 4fe534dc… / fba1d3df… was before registry peer discovery; 7ed25ae0… / 4016091b… before the replication turn-on; 22f2e0cd… before hosted Asymmetric Compute env settings; 3fc1fa20… before the ingress pin)
-          n0_template_hash = 'ace8f379763353f321095d6c703d528a92df23a9a963563d5096b2b6b6331b67'
+          # and the TC-887 env at-rest root, the Option B Stage 2 read-audit archive (archive only) and the TC-1491 P4.6 SQL store pilot settings
+          # (raw 9db2afe8… / 6048ae81…; prior 75e9cda0… / ace8f379… was before the at-rest root, archive and SQL store settings; 640e2e8c… / 3d55fe69… was before the retention sweep summary; 4fe534dc… / fba1d3df… was before registry peer discovery; 7ed25ae0… / 4016091b… before the replication turn-on; 22f2e0cd… before hosted Asymmetric Compute env settings; 3fc1fa20… before the ingress pin)
+          n0_template_hash = '6048ae81c8c140461611847b2bc57e7f9012d011f3e3aa4ea660617382c9a0a8'
           node_pin = re.compile(rb'(?m)^    image: ghcr\.io/tinycloudlabs/tinycloud-node@sha256:([0-9a-f]{64})$')
           def n0_template(raw):
               pins = list(node_pin.finditer(raw))
@@ -1260,6 +1261,58 @@ jobs:
             ${compute_args[@]+"${compute_args[@]}"} \
             "${IMAGE}" --validate-config
 
+          # TC-887 / TC-1491: a second offline pass for the at-rest, retention
+          # and SQL store settings. An env at-rest root is checked against the
+          # measured compose through the dstack socket, which this offline run
+          # does not have, so this pass uses Static keys and leaves the pass
+          # above unchanged. The settings are read from the compose being
+          # deployed; each ${NAME:?...} reference gets the synthetic value below,
+          # never a sealed one, and any other `$` stops the preflight. A compose
+          # with none of these settings (the pre-N0 rollback) skips the pass.
+          raw_store_env="$(
+            SYNTHETIC_ROOT_KEY="$(printf 'preflight-synthetic-key-not-real' | base64 -w0)" \
+            python3 - <<'PY'
+          import os
+          import re
+          from pathlib import Path
+          synthetic = {
+              "TINYCLOUD_AT_REST_ROOT_KEY": os.environ["SYNTHETIC_ROOT_KEY"],
+              "READ_AUDIT_ARCHIVE_AWS_KEY": "preflight-synthetic-access-key-id",
+              "READ_AUDIT_ARCHIVE_AWS_SECRET": "preflight-synthetic-secret-access-key",
+          }
+          name = r"TINYCLOUD_(?:(?:AT_REST|RETENTION|SQL_STORE)__[A-Z0-9_]+|AT_REST_ROOT_KEY)"
+          for line in Path("docker-compose.dstack-postgres.yaml").read_text().splitlines():
+              m = re.match(rf"^      ({name}):\s*(.+?)\s*$", line)
+              if not m:
+                  continue
+              key, val = m.group(1), m.group(2)
+              if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+                  val = val[1:-1]
+              reference = re.fullmatch(r"\$\{([A-Z0-9_]+):\?[^${}]*\}", val)
+              if reference and reference[1] in synthetic:
+                  val = synthetic[reference[1]]
+              if "$" in val:
+                  raise SystemExit(f"::error::Runtime preflight has no synthetic value for the reference in {key}")
+              print("-e")
+              print(f"{key}={val}")
+          PY
+          )"
+          if [ -z "${raw_store_env}" ]; then
+            echo "Compose has no at-rest, retention or SQL store settings; storage settings pass skipped."
+            exit 0
+          fi
+          mapfile -t store_args <<< "${raw_store_env}"
+          test "$(( ${#store_args[@]} % 2 ))" -eq 0
+          docker run --rm --network none --read-only --cap-drop ALL \
+            --security-opt no-new-privileges \
+            -e TINYCLOUD_STORAGE__DATABASE \
+            -e TINYCLOUD_KEYS__TYPE=Static \
+            -e TINYCLOUD_STORAGE_BLOCKS_TYPE=S3 \
+            -e TINYCLOUD_STORAGE_BLOCKS_BUCKET=preflight-blocks-bucket \
+            -e TINYCLOUD_STORAGE_BLOCKS_ENDPOINT=https://s3.us-west-1.amazonaws.com \
+            "${store_args[@]}" \
+            "${IMAGE}" --validate-config
+
       # TC-959: only env_keys/encrypted_env may change here. Never copy the
       # precedent's raw-response logs or its unguarded compose_hash retry.
       # https://docs.phala.com/phala-cloud/references/cloud-js-sdk/update-cvm-envs
@@ -1407,6 +1460,9 @@ jobs:
           PHALA_ENV_DSTACK_GATEWAY_DOMAIN: ${{ secrets.PROD_TINYCLOUD_DSTACK_GATEWAY_DOMAIN }}
           PHALA_ENV_CERTBOT_EMAIL: ${{ secrets.PROD_TINYCLOUD_CERTBOT_EMAIL }}
           PHALA_ENV_BETTERSTACK_SOURCE_TOKEN: ${{ secrets.PROD_TINYCLOUD_BETTERSTACK_SOURCE_TOKEN }}
+          PHALA_ENV_TINYCLOUD_AT_REST_ROOT_KEY: ${{ secrets.PROD_TINYCLOUD_AT_REST_ROOT_KEY }}
+          PHALA_ENV_READ_AUDIT_ARCHIVE_AWS_KEY: ${{ secrets.PROD_TINYCLOUD_READ_AUDIT_ARCHIVE_AWS_ACCESS_KEY_ID }}
+          PHALA_ENV_READ_AUDIT_ARCHIVE_AWS_SECRET: ${{ secrets.PROD_TINYCLOUD_READ_AUDIT_ARCHIVE_AWS_SECRET_ACCESS_KEY }}
           PHALA_ENV_SQL_IDENTITY_FENCE: ${{ inputs.sql_identity_fence }}
           PHALA_ENV_NAMED_KEYS_V1: ${{ inputs.named_keys_v1 }}
           EXPECTED: ${{ steps.pin.outputs.version }}
@@ -1435,6 +1491,9 @@ jobs:
             PHALA_ENV_DSTACK_GATEWAY_DOMAIN
             PHALA_ENV_CERTBOT_EMAIL
             PHALA_ENV_BETTERSTACK_SOURCE_TOKEN
+            PHALA_ENV_TINYCLOUD_AT_REST_ROOT_KEY
+            PHALA_ENV_READ_AUDIT_ARCHIVE_AWS_KEY
+            PHALA_ENV_READ_AUDIT_ARCHIVE_AWS_SECRET
             PHALA_ENV_SQL_IDENTITY_FENCE
             PHALA_ENV_NAMED_KEYS_V1
           )
@@ -1513,6 +1572,9 @@ jobs:
             printf 'DSTACK_GATEWAY_DOMAIN=%s\n' "$PHALA_ENV_DSTACK_GATEWAY_DOMAIN"
             printf 'CERTBOT_EMAIL=%s\n' "$PHALA_ENV_CERTBOT_EMAIL"
             printf 'BETTERSTACK_SOURCE_TOKEN=%s\n' "$PHALA_ENV_BETTERSTACK_SOURCE_TOKEN"
+            printf 'TINYCLOUD_AT_REST_ROOT_KEY=%s\n' "$PHALA_ENV_TINYCLOUD_AT_REST_ROOT_KEY"
+            printf 'READ_AUDIT_ARCHIVE_AWS_KEY=%s\n' "$PHALA_ENV_READ_AUDIT_ARCHIVE_AWS_KEY"
+            printf 'READ_AUDIT_ARCHIVE_AWS_SECRET=%s\n' "$PHALA_ENV_READ_AUDIT_ARCHIVE_AWS_SECRET"
             printf 'SQL_IDENTITY_FENCE=%s\n' "$PHALA_ENV_SQL_IDENTITY_FENCE"
             printf 'NAMED_KEYS_V1=%s\n' "$PHALA_ENV_NAMED_KEYS_V1"
             # TC-1482: optional. Unset keeps the node starting with
