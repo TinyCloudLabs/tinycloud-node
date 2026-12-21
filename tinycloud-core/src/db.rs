@@ -4524,30 +4524,33 @@ where
         peer_did: &str,
     ) -> Result<bool, DbErr> {
         let now = OffsetDateTime::now_utc();
+        // Only this space's `tinycloud.space/host` grants to `peer_did`, in
+        // one joined query; the exact resource is checked below.
         let candidates = delegation::Entity::find()
+            .find_also_related(abilities::Entity)
             .filter(delegation::Column::Delegatee.eq(peer_did))
+            .filter(abilities::Column::Ability.eq("tinycloud.space/host"))
+            .filter(abilities::Column::Resource.starts_with(format!("{space}/space")))
             .all(&self.conn)
             .await?;
-        for del in candidates {
+        let mut checked = HashSet::new();
+        for (del, ability) in candidates {
+            let Some(ability) = ability else {
+                continue;
+            };
             if del.not_before.is_some_and(|nb| now < nb) || del.expiry.is_some_and(|exp| exp <= now)
             {
                 continue;
             }
-            let abilities = abilities::Entity::find()
-                .filter(abilities::Column::Delegation.eq(del.id))
-                .all(&self.conn)
-                .await?;
-            let grants_host = abilities.iter().any(|ab| {
-                ab.ability.as_ref().as_ref() == "tinycloud.space/host"
-                    && matches!(
-                        &ab.resource,
-                        Resource::TinyCloud(r)
-                            if r.space() == space
-                                && r.service().as_str() == "space"
-                                && r.path().is_none()
-                    )
-            });
-            if !grants_host {
+            let grants_host = ability.ability.as_ref().as_ref() == "tinycloud.space/host"
+                && matches!(
+                    &ability.resource,
+                    Resource::TinyCloud(r)
+                        if r.space() == space
+                            && r.service().as_str() == "space"
+                            && r.path().is_none()
+                );
+            if !grants_host || !checked.insert(del.id) {
                 continue;
             }
             let revoked = revocation::chain_revoked(&self.conn, &del.id, &del.id)

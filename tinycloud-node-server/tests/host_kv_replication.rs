@@ -2257,9 +2257,11 @@ async fn count_rows(
 
 /// Compute and replication run together. A binding made on A reaches B
 /// through A's host log: B stores the binding with A's alias, its root, and
-/// the artifact (without A's precompiled cache). A call to B is forwarded to
-/// A, the binding's primary, and A runs it. A refuses a binding that names B
-/// as primary; made again on B, the binding moves to B on both hosts.
+/// the artifact (without A's precompiled cache). Both hosts hold the space,
+/// so each runs calls itself, signs its own receipt and counts the calls in
+/// its own daily counters. Once the owner revokes a host's delegation on the
+/// primary, that host sends callers to the primary. A refuses a binding that names B as
+/// primary; made again on B, the binding moves to B on both hosts.
 #[tokio::test]
 async fn compute_binding_made_on_one_host_reaches_its_peer() -> Result<()> {
     let secret_a = [0xE1u8; 32];
@@ -2279,15 +2281,29 @@ async fn compute_binding_made_on_one_host_reaches_its_peer() -> Result<()> {
     )
     .parse()?;
     let space_res = format!("{space}/space");
+    let mut host_cids = Vec::new();
     for node in [&node_a, &node_b] {
-        let (host_tok, _) = sign_delegation(
+        let (host_tok, host_cid) = sign_delegation(
             &owner,
             &node.node_did,
             &[(&space_res, "tinycloud.space/host")],
             &[],
         )?;
         post_delegation(&client, node, &host_tok).await?;
+        host_cids.push(host_cid);
     }
+    let space_calls = |db_url: String| {
+        let key = format!("space:{space}");
+        async move {
+            count_rows(
+                &db_url,
+                "SELECT COALESCE(MAX(used), 0) AS cnt FROM compute_quota_daily \
+                 WHERE quota_key = ?",
+                vec![key.into()],
+            )
+            .await
+        }
+    };
 
     let wasm = present_guest();
     let function_cid = tinycloud_compute::FunctionCid::of(&wasm);
@@ -2379,17 +2395,23 @@ async fn compute_binding_made_on_one_host_reaches_its_peer() -> Result<()> {
         1
     );
 
-    // B forwards a call to A, the primary; A runs it.
+    // B holds the space, so it runs the call itself and signs the receipt;
+    // A, the primary, runs its own. Each host counts only its own calls.
     let (status, body) = invoke_on(&client, &node_b, &owner, &space, &alias, "present.v1").await?;
-    assert_eq!(status, reqwest::StatusCode::MISDIRECTED_REQUEST, "{body}");
-    assert_eq!(body["error"], "compute_forward_required");
-    assert_eq!(body["primary"], node_did_a.as_str());
+    assert_eq!(status, reqwest::StatusCode::OK, "{body}");
+    assert_eq!(body["output"]["present"], true);
+    assert_eq!(body["receipt"]["nodeDid"], node_did_b.as_str());
     let (status, body) = invoke_on(&client, &node_a, &owner, &space, &alias, "present.v1").await?;
     assert_eq!(status, reqwest::StatusCode::OK, "{body}");
     assert_eq!(body["output"]["present"], true);
+    assert_eq!(body["receipt"]["nodeDid"], node_did_a.as_str());
+    let (status, _) = invoke_on(&client, &node_b, &owner, &space, &alias, "present.v1").await?;
+    assert_eq!(status, reqwest::StatusCode::OK);
+    assert_eq!(space_calls(node_a.db_url.clone()).await?, 1);
+    assert_eq!(space_calls(node_b.db_url.clone()).await?, 2);
 
-    // A host refuses a binding whose primary is another host: the primary
-    // runs every call, and the root is delegated to the host that stores it.
+    // A host refuses a binding whose primary is another host: the root is
+    // delegated to the host that stores the binding.
     let (status, body) = bind_request(
         &client,
         &node_a,
@@ -2440,12 +2462,40 @@ async fn compute_binding_made_on_one_host_reaches_its_peer() -> Result<()> {
         .context("B holds the binding")?;
     assert_eq!(on_a.stamp, on_b.stamp);
     assert!(on_a.stamp.is_some());
-    let (status, body) = invoke_on(&client, &node_a, &owner, &space, &alias, "present.v1").await?;
-    assert_eq!(status, reqwest::StatusCode::MISDIRECTED_REQUEST, "{body}");
-    assert_eq!(body["primary"], node_did_b.as_str());
     let (status, body) = invoke_on(&client, &node_b, &owner, &space, &alias, "present.v1").await?;
     assert_eq!(status, reqwest::StatusCode::OK, "{body}");
     assert_eq!(body["output"]["present"], true);
+    assert_eq!(body["receipt"]["nodeDid"], node_did_b.as_str());
+    let (status, body) = invoke_on(&client, &node_a, &owner, &space, &alias, "present.v1").await?;
+    assert_eq!(status, reqwest::StatusCode::OK, "{body}");
+    assert_eq!(body["receipt"]["nodeDid"], node_did_a.as_str());
+
+    // The owner revokes A's host delegation on B, the primary. A pulls the
+    // revocation from B's log, no longer holds the space, and sends callers
+    // to B.
+    let rev_token = sign_revocation(&owner, &node_did_b, &host_cids[0])?;
+    let resp = client
+        .post(format!("{}/revoke", node_b.base_url))
+        .header("Authorization", rev_token)
+        .send()
+        .await?;
+    anyhow::ensure!(
+        resp.status().is_success(),
+        "revoke failed: {}",
+        resp.status()
+    );
+    wait_until(Duration::from_secs(20), || async {
+        let (status, _) = invoke_on(&client, &node_a, &owner, &space, &alias, "present.v1").await?;
+        Ok(status == reqwest::StatusCode::MISDIRECTED_REQUEST)
+    })
+    .await?;
+    let counted_on_a = space_calls(node_a.db_url.clone()).await?;
+    let (status, body) = invoke_on(&client, &node_a, &owner, &space, &alias, "present.v1").await?;
+    assert_eq!(status, reqwest::StatusCode::MISDIRECTED_REQUEST, "{body}");
+    assert_eq!(body["error"], "compute_forward_required");
+    assert_eq!(body["primary"], node_did_b.as_str());
+    // A forwarded call is not counted.
+    assert_eq!(space_calls(node_a.db_url.clone()).await?, counted_on_a);
 
     stop_node(node_a).await;
     stop_node(node_b).await;

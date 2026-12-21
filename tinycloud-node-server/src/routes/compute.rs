@@ -62,6 +62,7 @@ use crate::config::Config;
 use crate::invocation_replay::{InvocationReplayCache, InvocationReplayError};
 use crate::policy_v3::PolicyV3Runtime;
 use crate::quota::QuotaCache;
+use crate::replicator::Replicator;
 use crate::TinyCloud;
 use tokio::sync::OwnedSemaphorePermit;
 
@@ -2071,6 +2072,7 @@ pub async fn invoke_binding(
     config: &State<Config>,
     quota_cache: &State<QuotaCache>,
     compute: &State<ComputeService>,
+    replicator: &State<Replicator>,
 ) -> Result<Json<InvokeBindingResponse>, ComputeRouteError> {
     let (binding_row, space_id, verified) = if space_or_alias.starts_with("ca_") {
         let (admitted, policy_session) = verify_compute_invocation(
@@ -2138,12 +2140,30 @@ pub async fn invoke_binding(
             e.to_string(),
         )
     })?;
-    // Where the call runs is decided first: a host that is not the binding's
-    // primary sends the caller on before it checks the binding's authority
-    // or admits its manifest.
-    if let RouteDecision::Forward { primary } = compute.route_decision(&manifest.routing) {
-        return Err(forward_required(&primary));
-    }
+    // Where the call runs is decided first: the primary and any other host
+    // that holds the binding's space run it; any other host sends the caller
+    // on to the primary before it checks the binding's authority or admits
+    // its manifest. A host holds the space while it has an active
+    // `tinycloud.space/host` delegation for it and, with a node registry
+    // configured, while the owner's registry record lists it.
+    let holds_space = match compute.route_decision(&manifest.routing) {
+        RouteDecision::ExecuteLocally => false,
+        RouteDecision::ExecuteAsHolder { .. } | RouteDecision::Forward { .. } => {
+            tinycloud
+                .has_active_host_delegation(&space_id, compute.node_did())
+                .await
+                .map_err(db_internal_error)?
+                && replicator
+                    .registry_lists_this_node(&space_id)
+                    .await
+                    .unwrap_or(true)
+        }
+    };
+    let holder_of = match compute.route_call(&manifest.routing, holds_space) {
+        RouteDecision::ExecuteLocally => None,
+        RouteDecision::ExecuteAsHolder { primary } => Some(primary),
+        RouteDecision::Forward { primary } => return Err(forward_required(&primary)),
+    };
 
     let execute_caveats = extract_execute_caveats(&verified.matched_capabilities)?;
     // Held through execution, so the space is not purged while the function
@@ -2177,8 +2197,10 @@ pub async fn invoke_binding(
                 "stored bindingRoot failed to decode",
             )
         })?;
-    // This host runs only bindings whose root it was delegated.
-    if root_delegation.0.delegate != compute.node_did() {
+    // The root is delegated to the binding's primary, the host that admitted
+    // it: this host when it is the primary. A holder of the space runs the
+    // binding under the primary's root.
+    if root_delegation.0.delegate != manifest.routing.primary().as_str() {
         return Err(ComputeRouteError::json(
             Status::Forbidden,
             "compute_binding_root_other_host",
@@ -2258,22 +2280,28 @@ pub async fn invoke_binding(
             },
             did_principal_matches,
         )
-        .map_err(|err| match err {
-            BindingError::PresentationUnavailable => ComputeRouteError::json(
+        .map_err(|err| match (err, &holder_of) {
+            // Credential presentations are configured per host: a holder
+            // without them sends the caller on to the primary.
+            (BindingError::PresentationUnavailable, Some(primary)) => forward_required(primary),
+            (err @ BindingError::PresentationUnavailable, None) => ComputeRouteError::json(
                 Status::Forbidden,
                 "presentation_unavailable",
                 err.to_string(),
             ),
-            BindingError::CustomCodeNeedsConfirmation {
-                function_cid,
-                output_schema_hash_hex,
-                reason,
-            } => ComputeRouteError::custom_confirmation(
+            (
+                BindingError::CustomCodeNeedsConfirmation {
+                    function_cid,
+                    output_schema_hash_hex,
+                    reason,
+                },
+                _,
+            ) => ComputeRouteError::custom_confirmation(
                 &function_cid,
                 &output_schema_hash_hex,
                 reason,
             ),
-            other => ComputeRouteError::json(
+            (other, _) => ComputeRouteError::json(
                 Status::BadRequest,
                 "binding_admission_failed",
                 other.to_string(),
@@ -2341,6 +2369,7 @@ pub async fn invoke_binding(
             &principal,
             tier_limits.daily_calls,
             principal_daily,
+            holder_of.is_some(),
             sys_now,
         )
         .await
@@ -3421,6 +3450,7 @@ mod tests {
                 OWNER,
                 DailyCallLimit::Unlimited,
                 DailyCallLimit::Unlimited,
+                false,
                 SystemTime::now(),
             )
         };

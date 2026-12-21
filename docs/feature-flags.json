@@ -16,7 +16,7 @@
       "prodState": "on",
       "owner": "Sam",
       "targetFlipDate": "2026-12-20",
-      "reason": "Host replication runs alongside Asymmetric Compute on the hosted TEE node compose; no peers or registry are configured yet, so the node writes its host log for peers added later."
+      "reason": "Host replication runs alongside Asymmetric Compute on the hosted TEE node compose; the node finds the other hosts of a space through the node registry (registry.tinycloud.xyz) and keeps its host log forever."
     },
     {
       "name": "sql_store.enabled",

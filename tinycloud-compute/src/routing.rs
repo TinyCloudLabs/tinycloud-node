@@ -1,10 +1,12 @@
 //! `pinned-primary` routing.
 //!
-//! Each binding names exactly one host DID that executes it. Every other node
-//! that receives an invocation forwards it to that primary without touching
-//! its own counters, so the binding's daily quota lives in one database and is
-//! enforced exactly. The routing mode is a tagged enum with a single variant:
-//! a manifest that names any other mode fails to deserialize.
+//! Each binding names one primary host DID: the host it was bound on. The
+//! primary runs its calls, and so does any other host that holds the
+//! binding's space. A host that neither is the primary nor holds the space
+//! forwards the call to the primary without touching its own counters. Each
+//! host that runs a call counts it in its own daily counters. The routing
+//! mode is a tagged enum with a single variant: a manifest that names any
+//! other mode fails to deserialize.
 
 use std::fmt;
 use std::str::FromStr;
@@ -95,6 +97,9 @@ pub enum ComputeRouting {
 pub enum RouteDecision {
     /// This node is the primary.
     ExecuteLocally,
+    /// This node is not the primary but holds the binding's space, so it runs
+    /// the call and counts it in its own daily counters.
+    ExecuteAsHolder { primary: NodeDid },
     /// Forward the call, unchanged, to the primary.
     Forward { primary: NodeDid },
 }
@@ -107,7 +112,20 @@ impl ComputeRouting {
         }
     }
 
-    /// The route from `local`'s point of view.
+    /// The route of a call to `local`, which holds the binding's space when
+    /// `holds_space` is true: the primary runs it, a host that holds the
+    /// space runs it too, and any other host forwards it to the primary.
+    pub fn route_call(&self, local: &NodeDid, holds_space: bool) -> RouteDecision {
+        match self.route(local) {
+            RouteDecision::Forward { primary } if holds_space => {
+                RouteDecision::ExecuteAsHolder { primary }
+            }
+            decision => decision,
+        }
+    }
+
+    /// Whether `local` is the primary: [`RouteDecision::ExecuteLocally`] or
+    /// [`RouteDecision::Forward`], never [`RouteDecision::ExecuteAsHolder`].
     pub fn route(&self, local: &NodeDid) -> RouteDecision {
         let primary = self.primary();
         if primary == local {
@@ -125,15 +143,15 @@ impl ComputeRouting {
 pub enum GateDecision {
     /// Counted against every quota; run the call here.
     Execute { day: UtcDay },
-    /// Not the primary; nothing was counted.
+    /// Neither the primary nor a holder of the space; nothing was counted.
     Forward { primary: NodeDid },
     /// A quota for today is used up; nothing was counted.
     QuotaExhausted { key: QuotaKey, limit: u64 },
 }
 
-/// Routing first, then quota: a node that is not the binding's primary never
-/// counts the call, and the primary counts the space, binding and caller
-/// quotas in one atomic step.
+/// Routing first, then quota: a node that forwards the call never counts it,
+/// and a node that runs it (the primary, or a holder of the space) counts the
+/// space, binding and caller quotas in its own ledger in one atomic step.
 pub struct InvocationGate<L> {
     local: NodeDid,
     ledger: L,
@@ -154,15 +172,19 @@ impl<L: QuotaLedger> InvocationGate<L> {
     /// space's tier limit; the binding's own limit comes from its admitted
     /// limits; `principal_daily_calls` caps a single caller (pass
     /// [`DailyCallLimit::Unlimited`] when the capability sets no cap).
+    /// `holds_space` says whether this node holds the binding's space.
     pub fn admit_call(
         &self,
         binding: &AdmittedBinding,
         principal: &str,
         space_daily_calls: DailyCallLimit,
         principal_daily_calls: DailyCallLimit,
+        holds_space: bool,
         now: SystemTime,
     ) -> Result<GateDecision, QuotaError> {
-        if let RouteDecision::Forward { primary } = binding.routing().route(&self.local) {
+        if let RouteDecision::Forward { primary } =
+            binding.routing().route_call(&self.local, holds_space)
+        {
             return Ok(GateDecision::Forward { primary });
         }
         let day = UtcDay::from_system_time(now);
@@ -253,7 +275,56 @@ mod tests {
         let b: NodeDid = "did:web:node-b.example".parse().unwrap();
         let r = ComputeRouting::PinnedPrimary { primary: a.clone() };
         assert_eq!(r.route(&a), RouteDecision::ExecuteLocally);
-        assert_eq!(r.route(&b), RouteDecision::Forward { primary: a });
+        assert_eq!(r.route(&b), RouteDecision::Forward { primary: a.clone() });
+        assert_eq!(r.route_call(&a, false), RouteDecision::ExecuteLocally);
+        assert_eq!(r.route_call(&a, true), RouteDecision::ExecuteLocally);
+        assert_eq!(
+            r.route_call(&b, true),
+            RouteDecision::ExecuteAsHolder { primary: a.clone() }
+        );
+        assert_eq!(
+            r.route_call(&b, false),
+            RouteDecision::Forward { primary: a }
+        );
+    }
+
+    #[test]
+    fn a_holder_of_the_space_runs_calls_and_counts_them_itself() {
+        let a: NodeDid = "did:web:node-a.example".parse().unwrap();
+        let b: NodeDid = "did:web:node-b.example".parse().unwrap();
+        let binding = admitted_free_binding(&a, 2);
+        let gate_a = InvocationGate::new(a, MemoryQuotaLedger::default());
+        let gate_b = InvocationGate::new(b, MemoryQuotaLedger::default());
+        let now = UNIX_EPOCH + Duration::from_secs(20_000 * 86_400 + 5);
+        let day = UtcDay::from_system_time(now);
+        let space_limit = DailyCallLimit::Limited(1_000);
+        let bkey = QuotaKey::binding(binding.space(), binding.binding_id());
+        let call = |gate: &InvocationGate<MemoryQuotaLedger>| {
+            gate.admit_call(
+                &binding,
+                "did:key:caller",
+                space_limit,
+                DailyCallLimit::Unlimited,
+                true,
+                now,
+            )
+            .unwrap()
+        };
+
+        // Each host applies the binding's limit to the calls it runs.
+        for _ in 0..2 {
+            assert_eq!(call(&gate_b), GateDecision::Execute { day });
+            assert_eq!(call(&gate_a), GateDecision::Execute { day });
+        }
+        assert_eq!(
+            call(&gate_b),
+            GateDecision::QuotaExhausted {
+                key: bkey.clone(),
+                limit: 2
+            }
+        );
+        assert_eq!(gate_a.ledger().used(day, &bkey).unwrap(), 2);
+        assert_eq!(gate_b.ledger().used(day, &bkey).unwrap(), 2);
     }
 
     #[test]
@@ -275,6 +346,7 @@ mod tests {
                         "did:key:caller",
                         space_limit,
                         DailyCallLimit::Unlimited,
+                        false,
                         now
                     )
                     .unwrap(),
@@ -292,6 +364,7 @@ mod tests {
                         "did:key:caller",
                         space_limit,
                         DailyCallLimit::Unlimited,
+                        false,
                         now
                     )
                     .unwrap(),
@@ -305,6 +378,7 @@ mod tests {
                     "did:key:caller",
                     space_limit,
                     DailyCallLimit::Unlimited,
+                    false,
                     now
                 )
                 .unwrap(),
@@ -331,6 +405,7 @@ mod tests {
                     "did:key:caller",
                     space_limit,
                     DailyCallLimit::Unlimited,
+                    false,
                     tomorrow
                 )
                 .unwrap(),
@@ -347,17 +422,17 @@ mod tests {
         let one = DailyCallLimit::Limited(1);
         let space = DailyCallLimit::Limited(1_000);
         assert!(matches!(
-            gate.admit_call(&binding, "did:key:alice", space, one, now)
+            gate.admit_call(&binding, "did:key:alice", space, one, false, now)
                 .unwrap(),
             GateDecision::Execute { .. }
         ));
         assert!(matches!(
-            gate.admit_call(&binding, "did:key:alice", space, one, now)
+            gate.admit_call(&binding, "did:key:alice", space, one, false, now)
                 .unwrap(),
             GateDecision::QuotaExhausted { limit: 1, .. }
         ));
         assert!(matches!(
-            gate.admit_call(&binding, "did:key:bob", space, one, now)
+            gate.admit_call(&binding, "did:key:bob", space, one, false, now)
                 .unwrap(),
             GateDecision::Execute { .. }
         ));

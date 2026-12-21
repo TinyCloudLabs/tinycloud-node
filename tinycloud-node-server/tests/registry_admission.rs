@@ -713,3 +713,45 @@ async fn mixed_grant_decrypts_only_on_encryption_destination_without_data_replic
     assert_eq!(encryption.count("kv_write").await?, 0);
     Ok(())
 }
+
+async fn registry_lists(node: &Node, space: &SpaceId) -> Option<bool> {
+    node.client
+        .rocket()
+        .state::<tinycloud::replicator::Replicator>()
+        .unwrap()
+        .registry_lists_this_node(space)
+        .await
+}
+
+/// A node counts as one of a space's registry hosts only while the owner's
+/// current record lists it for that space. Without a registry there is no
+/// answer, and a missing record lists no node.
+#[tokio::test]
+async fn registry_lists_a_node_only_while_the_record_names_it_for_the_space() -> Result<()> {
+    let registry = Registry::new().await?;
+    let wallet = Wallet::new()?;
+    let listed = Node::new(Some(&registry), 71).await?;
+    let dropped = Node::new(Some(&registry), 72).await?;
+    let unconfigured = Node::new(None, 73).await?;
+    assert_eq!(registry_lists(&unconfigured, &wallet.space).await, None);
+
+    // `dropped` is still a registered node of the owner, but no longer a
+    // host of the space.
+    wallet.publish(
+        &registry,
+        &[&listed, &dropped],
+        Some((&listed, "read-write")),
+        None,
+        1,
+    )?;
+    assert_eq!(registry_lists(&listed, &wallet.space).await, Some(true));
+    assert_eq!(registry_lists(&dropped, &wallet.space).await, Some(false));
+
+    registry.set(
+        axum::http::StatusCode::NOT_FOUND,
+        "{\"error\":\"location record not found\"}".into(),
+    );
+    let fresh = Node::new(Some(&registry), 74).await?;
+    assert_eq!(registry_lists(&fresh, &wallet.space).await, Some(false));
+    Ok(())
+}

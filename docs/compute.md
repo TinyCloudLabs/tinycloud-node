@@ -81,13 +81,15 @@ any other function or schema is refused.
 ## Routing and quotas
 
 - `routing.mode = "pinned-primary"` is the only mode: the binding names one
-  primary node, which must be the node the binding is made on; other nodes
-  answer `421 compute_forward_required` with the primary.
-- The primary counts calls per space, per binding and per caller (DID hashed)
-  for each UTC day. All three counters advance atomically in one transaction
+  primary node, which must be the node the binding is made on. The primary
+  runs calls, and so does any other node that holds the space (an active
+  `tinycloud.space/host` delegation to it); other nodes answer
+  `421 compute_forward_required` with the primary.
+- The node that runs a call counts it per space, per binding and per caller
+  (DID hashed) for each UTC day. All three counters advance atomically in one transaction
   against the configured database (`compute_quota_daily`), or none does, so the
   daily limit is exact across concurrent connections. Counters reset at 00:00 UTC.
-  The counters are this host's own: with replication, the per-space limit
+  The counters are this host's own: with replication, every daily limit
   counts each host's calls (see
   [Compute with replication](#compute-with-replication)).
 - A call is counted only once a worker slot is free, so a `503 compute_busy`
@@ -162,26 +164,35 @@ that host's log, and its replication peers pull it like other space data:
   any stamped version. Like KV entries, a `compute` entry stamped more than
   10 seconds ahead of the peer's clock is deferred until the peer's clock
   catches up. `updatedAt` is informational and does not decide the order.
-- A host runs only bindings whose root was delegated to it. On a host that is
-  not the binding's `routing.primary`, a call answers
-  `421 compute_forward_required` with the primary; this is decided from the
-  stored manifest before the caller's grant and the manifest's admission are
-  checked. On the primary, a binding whose root was delegated to another
-  host answers `403 compute_binding_root_other_host`; bind on that host to
-  run it there. Since `PUT` requires the binding's primary to be the node
-  that stores it, a binding runs on the host it was bound on. To move a
-  binding, bind it on the new primary with a manifest naming that host; the
-  newer version replaces the old one on every host, and the old host then
-  answers `421` with the new primary.
+- A binding runs on its `routing.primary` and on every other host that holds
+  the space: one with an active `tinycloud.space/host` delegation to its DID
+  for the binding's space and, when a node registry is configured
+  (`[replication] registry_url` or `[spaces] registry_v2`), listed for the
+  space in the owner's current registry record. The registry answer is
+  cached per space for 60 seconds, so a change to the owner's record applies
+  within that window; a revocation of the host delegation applies once the
+  host has it, either posted to it or pulled from a peer. A holder runs the call under the binding's root,
+  which is delegated to the primary, with the same checks the primary
+  applies (validity window, revocation, the issuer still holding what the
+  root grants, the manifest's admission), and signs the receipt with its own
+  node key; the receipt's `nodeDid` names the host that ran the call. A host
+  that neither is the primary nor holds the space answers
+  `421 compute_forward_required` with the primary, as does a holder that
+  cannot admit the manifest because a presentation it needs is not available
+  there. Where a call runs is decided after the caller's invocation is
+  verified and before the binding's root and the manifest's admission are
+  checked. A binding whose root was delegated to a
+  host other than its primary answers `403 compute_binding_root_other_host`.
+  To move a binding, bind it on the new primary with a manifest naming that
+  host; the newer version replaces the old one on every host, which then run
+  it under the new root.
 
 These parts stay on each host and are not replicated:
 
-- Daily quota counters (`compute_quota_daily`). Only a binding's primary
-  runs and counts its calls, so the per-binding and per-caller daily limits
-  are exact. The per-space daily limit counts the calls each host runs: when
-  a space's bindings have different primaries, each primary applies the
-  space limit to its own calls. Moving a binding to another primary starts a
-  fresh daily count for it on the new host.
+- Daily quota counters (`compute_quota_daily`). Each host keeps its own
+  daily counters: it counts the calls it runs and applies the per-space,
+  per-binding and per-caller daily limits to them. Moving a binding to
+  another primary does not reset any host's count.
 - Precompiled artifact caches. A peer stores the WebAssembly bytes without
   the origin's precompiled code and compiles its own when it runs the
   artifact.
@@ -268,7 +279,8 @@ credential-binding routes (`tinycloud.signing/*`):
   return registered binding metadata for the space.
 - `POST /<space_or_alias>/compute/bindings/<binding-id>/invoke`
   (`tinycloud.compute/execute`): validates caller authority and the stored
-  root, enforces daily quotas under `pinned-primary` routing, runs the module
+  root, enforces this host's daily quotas under `pinned-primary` routing
+  (on the primary or a host that holds the space), runs the module
   with read-only KV and SQL host calls (`tinycloud_compute_v1::host_call` and
   `tinycloud_compute_v1::host_read_response`), clamps output to the binding's
   output schema, and returns a node-signed `ComputeReceipt/v1` carrying the
