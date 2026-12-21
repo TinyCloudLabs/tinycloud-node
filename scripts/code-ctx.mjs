@@ -8,6 +8,8 @@ import { availableParallelism, homedir, hostname } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { createInterface } from 'node:readline';
 import { pathToFileURL } from 'node:url';
+import { setFlagsFromString } from 'node:v8';
+import { runInNewContext } from 'node:vm';
 import { Worker, isMainThread, parentPort, workerData } from 'node:worker_threads';
 
 export { main, exitAfterFlush };
@@ -760,14 +762,38 @@ function looksBinary(buf) {
 const packSym = (s) => (s.r ? [s.k, s.n, s.q, s.d, s.s, s.l, s.e, s.sig, s.r] : [s.k, s.n, s.q, s.d, s.s, s.l, s.e, s.sig]);
 const unpackSym = (t) => ({ k: t[0], n: t[1], q: t[2], d: t[3], s: t[4], l: t[5], e: t[6], sig: t[7], r: t[8] });
 
+// Syntax trees live in native memory that V8 does not account for, so callers that parse many
+// files ask for a collection themselves. Counts source characters parsed since the last one.
+let parsedChars = 0;
+let collect = null;
+/** Turn on tree release; for the MCP server. One-shot CLI calls just exit. */
+function enableTreeRelease() {
+  if (collect) return;
+  setFlagsFromString('--expose-gc');
+  collect = runInNewContext('gc');
+}
+/** Files parsed at once: smaller in the server, where it bounds peak memory. */
+const parseBatch = () => (collect ? 16 : 64);
+async function releaseTrees(threshold = 2 * 1024 * 1024) {
+  if (!collect || parsedChars < threshold) return false;
+  parsedChars = 0;
+  // Native finalizers run on the next loop turn; the second pass frees what they released.
+  collect();
+  await new Promise((r) => setImmediate(r));
+  collect();
+  return true;
+}
+
 function parseSource(src, lang) {
   const { napi, langIds } = loadAstGrep();
+  parsedChars += src.length;
   return napi.parse(langIds[lang], src).root();
 }
 
 /** Parse on the libuv thread pool (parallel across concurrent calls). */
 async function parseSourceAsync(src, lang) {
   const { napi, langIds } = loadAstGrep();
+  parsedChars += src.length;
   return (await napi.parseAsync(langIds[lang], src)).root();
 }
 
@@ -1339,8 +1365,9 @@ async function collectRefs(ctx, symbol, { file, kind = 'all' } = {}) {
     if (word.test(src) && word.test(stripNonCode(src, f.g))) candidates.push({ rel, f, src });
   }
   // Text prefilter, then AST verification; parsing runs in parallel on the thread pool.
-  for (let i = 0; i < candidates.length; i += 64) {
-    const batch = candidates.slice(i, i + 64);
+  const size = parseBatch();
+  for (let i = 0; i < candidates.length; i += size) {
+    const batch = candidates.slice(i, i + size);
     const roots = await Promise.all(batch.map((c) => parseSourceAsync(c.src, c.f.g)));
     batch.forEach(({ rel, f, src }, j) => {
       const lines = src.split('\n');
@@ -1351,6 +1378,7 @@ async function collectRefs(ctx, symbol, { file, kind = 'all' } = {}) {
         refs.push({ rel, line, cls, encl: enclosingLabel(f, line), test: fileIsTestAt(f, line), text: trimLine(lines[line] || '') });
       }
     });
+    await releaseTrees();
   }
   refs.sort((a, b) => a.rel.localeCompare(b.rel) || a.line - b.line);
   return refs;
@@ -1670,6 +1698,7 @@ function createMcpHandler({ memo = new Map() } = {}) {
 }
 
 function serveMcp({ input = process.stdin, output = process.stdout } = {}) {
+  enableTreeRelease();
   const handle = createMcpHandler();
   const send = (obj) => output.write(`${JSON.stringify(obj)}\n`);
   const rl = createInterface({ input, crlfDelay: Infinity });
@@ -1694,7 +1723,8 @@ function serveMcp({ input = process.stdin, output = process.stdout } = {}) {
     }
   };
   rl.on('line', (line) => {
-    if (line.trim()) chain = chain.then(() => processLine(line));
+    // Memory is released after the reply is written, so it does not add to the response time.
+    if (line.trim()) chain = chain.then(() => processLine(line)).then(() => releaseTrees());
   });
   let terminated = false;
   const stop = () => { terminated = true; rl.close(); };
