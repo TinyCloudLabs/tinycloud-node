@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.26.48](https://github.com/TinyCloudLabs/tinycloud-node/compare/v1.26.47...v1.26.48) - 2026-12-21
+
+### Fixed
+
+- *(retention)* The background retention pruners scan large PostgreSQL tables in bounded windows: the parent-edge prune walks `(parent, child)` pairs in keyset windows and keeps its cursor across ticks, and expired and revoked delegation discovery run as two separate indexed queries. No migration; rolling back is a binary rollback ([#911](https://github.com/TinyCloudLabs/tinycloud-node/pull/911))
+
 ## [1.26.47](https://github.com/TinyCloudLabs/tinycloud-node/compare/v1.26.46...v1.26.47) - 2026-12-20
 
 ### Added
