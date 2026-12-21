@@ -2259,8 +2259,8 @@ async fn count_rows(
 /// through A's host log: B stores the binding with A's alias, its root, and
 /// the artifact (without A's precompiled cache). Both hosts hold the space,
 /// so each runs calls itself, signs its own receipt and counts the calls in
-/// its own daily counters. A host that no longer holds the space sends the
-/// caller to the binding's primary. A refuses a binding that names B as
+/// its own daily counters. Once the owner revokes a host's delegation on the
+/// primary, that host sends callers to the primary. A refuses a binding that names B as
 /// primary; made again on B, the binding moves to B on both hosts.
 #[tokio::test]
 async fn compute_binding_made_on_one_host_reaches_its_peer() -> Result<()> {
@@ -2470,11 +2470,12 @@ async fn compute_binding_made_on_one_host_reaches_its_peer() -> Result<()> {
     assert_eq!(status, reqwest::StatusCode::OK, "{body}");
     assert_eq!(body["receipt"]["nodeDid"], node_did_a.as_str());
 
-    // Once the owner revokes A's host delegation, A no longer holds the
-    // space and sends callers to B, the primary.
-    let rev_token = sign_revocation(&owner, &node_did_a, &host_cids[0])?;
+    // The owner revokes A's host delegation on B, the primary. A pulls the
+    // revocation from B's log, no longer holds the space, and sends callers
+    // to B.
+    let rev_token = sign_revocation(&owner, &node_did_b, &host_cids[0])?;
     let resp = client
-        .post(format!("{}/revoke", node_a.base_url))
+        .post(format!("{}/revoke", node_b.base_url))
         .header("Authorization", rev_token)
         .send()
         .await?;
@@ -2483,11 +2484,18 @@ async fn compute_binding_made_on_one_host_reaches_its_peer() -> Result<()> {
         "revoke failed: {}",
         resp.status()
     );
+    wait_until(Duration::from_secs(20), || async {
+        let (status, _) = invoke_on(&client, &node_a, &owner, &space, &alias, "present.v1").await?;
+        Ok(status == reqwest::StatusCode::MISDIRECTED_REQUEST)
+    })
+    .await?;
+    let counted_on_a = space_calls(node_a.db_url.clone()).await?;
     let (status, body) = invoke_on(&client, &node_a, &owner, &space, &alias, "present.v1").await?;
     assert_eq!(status, reqwest::StatusCode::MISDIRECTED_REQUEST, "{body}");
     assert_eq!(body["error"], "compute_forward_required");
     assert_eq!(body["primary"], node_did_b.as_str());
-    assert_eq!(space_calls(node_a.db_url.clone()).await?, 2);
+    // A forwarded call is not counted.
+    assert_eq!(space_calls(node_a.db_url.clone()).await?, counted_on_a);
 
     stop_node(node_a).await;
     stop_node(node_b).await;

@@ -62,6 +62,7 @@ use crate::config::Config;
 use crate::invocation_replay::{InvocationReplayCache, InvocationReplayError};
 use crate::policy_v3::PolicyV3Runtime;
 use crate::quota::QuotaCache;
+use crate::replicator::Replicator;
 use crate::TinyCloud;
 use tokio::sync::OwnedSemaphorePermit;
 
@@ -2071,6 +2072,7 @@ pub async fn invoke_binding(
     config: &State<Config>,
     quota_cache: &State<QuotaCache>,
     compute: &State<ComputeService>,
+    replicator: &State<Replicator>,
 ) -> Result<Json<InvokeBindingResponse>, ComputeRouteError> {
     let (binding_row, space_id, verified) = if space_or_alias.starts_with("ca_") {
         let (admitted, policy_session) = verify_compute_invocation(
@@ -2141,13 +2143,21 @@ pub async fn invoke_binding(
     // Where the call runs is decided first: the primary and any other host
     // that holds the binding's space run it; any other host sends the caller
     // on to the primary before it checks the binding's authority or admits
-    // its manifest.
+    // its manifest. A host holds the space while it has an active
+    // `tinycloud.space/host` delegation for it and, with a node registry
+    // configured, while the owner's registry record lists it.
     let holds_space = match compute.route_decision(&manifest.routing) {
         RouteDecision::ExecuteLocally => false,
-        RouteDecision::ExecuteAsHolder { .. } | RouteDecision::Forward { .. } => tinycloud
-            .has_active_host_delegation(&space_id, compute.node_did())
-            .await
-            .map_err(db_internal_error)?,
+        RouteDecision::ExecuteAsHolder { .. } | RouteDecision::Forward { .. } => {
+            tinycloud
+                .has_active_host_delegation(&space_id, compute.node_did())
+                .await
+                .map_err(db_internal_error)?
+                && replicator
+                    .registry_lists_this_node(&space_id)
+                    .await
+                    .unwrap_or(true)
+        }
     };
     let holder_of = match compute.route_call(&manifest.routing, holds_space) {
         RouteDecision::ExecuteLocally => None,

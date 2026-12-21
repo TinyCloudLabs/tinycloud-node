@@ -323,6 +323,22 @@ impl Replicator {
         Some(peers)
     }
 
+    /// Whether the node registry's record for `space` lists this node as
+    /// one of its hosts; `None` when no registry is configured. The answer
+    /// comes from the peer cache, so a change to the owner's record is seen
+    /// within [`PEER_CACHE_TTL`]. A lookup that cannot be answered counts as
+    /// not listed.
+    pub async fn registry_lists_this_node(&self, space: &SpaceId) -> Option<bool> {
+        self.inner.registry.as_ref()?;
+        let self_did = self.inner.tinycloud.host_signer().host_did();
+        let peers = self.registry_peers(space, None).await.unwrap_or_default();
+        Some(
+            peers
+                .iter()
+                .any(|(did, _)| did_principal_matches(did, self_did)),
+        )
+    }
+
     /// Check whether `peer_did` holds a host delegation for `space`, is a
     /// static peer for it, or is registered for it in Registry v2.
     pub async fn is_authorized_peer_for_space(

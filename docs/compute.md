@@ -166,7 +166,12 @@ that host's log, and its replication peers pull it like other space data:
   catches up. `updatedAt` is informational and does not decide the order.
 - A binding runs on its `routing.primary` and on every other host that holds
   the space: one with an active `tinycloud.space/host` delegation to its DID
-  for the binding's space. A holder runs the call under the binding's root,
+  for the binding's space and, when a node registry is configured
+  (`[replication] registry_url` or `[spaces] registry_v2`), listed for the
+  space in the owner's current registry record. The registry answer is
+  cached per space for 60 seconds, so a change to the owner's record applies
+  within that window; a revocation of the host delegation applies once the
+  host has it, either posted to it or pulled from a peer. A holder runs the call under the binding's root,
   which is delegated to the primary, with the same checks the primary
   applies (validity window, revocation, the issuer still holding what the
   root grants, the manifest's admission), and signs the receipt with its own
@@ -184,11 +189,10 @@ that host's log, and its replication peers pull it like other space data:
 
 These parts stay on each host and are not replicated:
 
-- Daily quota counters (`compute_quota_daily`). Each host counts the calls
-  it runs and applies the per-space, per-binding and per-caller daily limits
-  to them, so a space held by two hosts can run up to twice each limit in a
-  day, one limit's worth on each host. Moving a binding to another primary
-  does not reset any host's count.
+- Daily quota counters (`compute_quota_daily`). Each host keeps its own
+  daily counters: it counts the calls it runs and applies the per-space,
+  per-binding and per-caller daily limits to them. Moving a binding to
+  another primary does not reset any host's count.
 - Precompiled artifact caches. A peer stores the WebAssembly bytes without
   the origin's precompiled code and compiles its own when it runs the
   artifact.
