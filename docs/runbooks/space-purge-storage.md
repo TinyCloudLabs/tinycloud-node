@@ -8,7 +8,12 @@ Purge acceptance and completion records go to `[storage.purge_ledger]`. They nev
 
 - **S3 block storage** has no default ledger. Set `TINYCLOUD_STORAGE__PURGE_LEDGER__TYPE=S3` and `TINYCLOUD_STORAGE__PURGE_LEDGER__BUCKET`. Optionally set `__ENDPOINT`, `__REGION`, `__ACCESS_KEY_ID` and `__SECRET_ACCESS_KEY`. Credentials come as a pair or not at all. Without them the node uses its default AWS credential chain.
 - **Local block storage** defaults to `<datadir>/purge-ledger`. An explicit `Local` path must not be the block directory, inside it, or contain it.
-- Startup and `--validate-config` refuse a ledger that shares the block bucket (same name and endpoint) or overlaps the block directory.
+- Startup and `--validate-config` refuse a ledger that shares the block bucket or overlaps the block directory.
+- S3 stores are compared by bucket name only: whitespace around the name is ignored, and the endpoint and region are not compared. Give each of these stores a bucket name of its own, also across providers:
+  - block storage (`storage.blocks`)
+  - the purge ledger (`storage.purge_ledger`)
+  - the deletion ledger backup (`encryption_network.deletion_ledger_backup`)
+  - the read-audit archive (`retention.read_audit_archive.store`). The archive bucket is compared with the block bucket whenever a store is set, and with the purge ledger and backup buckets while `retention.read_audit_archive.enabled = true`.
 
 The ledger bucket:
 

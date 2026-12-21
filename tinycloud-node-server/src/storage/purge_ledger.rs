@@ -104,20 +104,27 @@ pub enum DataStoreLocation<'a> {
     },
 }
 
+/// Whether two S3 stores are configured with the same bucket name. Every
+/// store-separation check uses this comparison: whitespace around a name is
+/// ignored and the endpoint is not compared, so each store needs a bucket
+/// name of its own, also across providers.
+pub(crate) fn same_s3_bucket(left: &str, right: &str) -> bool {
+    left.trim() == right.trim()
+}
+
 impl PurgeLedgerConfig {
     /// Refuse a ledger that shares storage with the data it records: the same
-    /// bucket on the same endpoint, or a directory inside, equal to, or
-    /// containing the block directory. Paths are compared as configured;
-    /// relative paths are resolved against the working directory.
+    /// bucket name, whatever the endpoints ([`same_s3_bucket`]), or a
+    /// directory inside, equal to, or containing the block directory. Paths
+    /// are compared as configured; relative paths are resolved against the
+    /// working directory.
     pub fn validate_separate_from(&self, data: &DataStoreLocation<'_>) -> Result<(), String> {
         match (self, data) {
             (Self::S3(ledger), _) if ledger.access_key_id.is_some() != ledger.secret_access_key.is_some() => {
                 Err("storage.purge_ledger: set both access_key_id and secret_access_key, or neither".into())
             }
-            (Self::S3(ledger), DataStoreLocation::S3 { bucket, endpoint })
-                if ledger.bucket == *bucket
-                    && ledger.endpoint.as_ref().map(ToString::to_string)
-                        == endpoint.map(ToString::to_string) =>
+            (Self::S3(ledger), DataStoreLocation::S3 { bucket, .. })
+                if same_s3_bucket(&ledger.bucket, bucket) =>
             {
                 Err("storage.purge_ledger.bucket must not be the block storage bucket".into())
             }
@@ -200,8 +207,8 @@ mod tests {
         assert!(s3("node-purge-ledger", Some("http://127.0.0.1:9000"))
             .validate_separate_from(&data)
             .is_ok());
-        // Same name on another endpoint is another bucket.
-        assert!(s3("node-data", None).validate_separate_from(&data).is_ok());
+        // The name decides, whatever the endpoint.
+        assert!(s3("node-data", None).validate_separate_from(&data).is_err());
         let aws = DataStoreLocation::S3 {
             bucket: "node-data",
             endpoint: None,
@@ -222,6 +229,65 @@ mod tests {
             path: "/srv/tinycloud/data/purge-ledger".into(),
         };
         assert!(ledger.validate_separate_from(&data).is_ok());
+    }
+
+    /// The endpoint forms a node can be configured with.
+    const ENDPOINTS: [Option<&str>; 4] = [
+        None,
+        Some("https://s3.amazonaws.com"),
+        Some("https://s3.us-west-1.amazonaws.com"),
+        Some("http://127.0.0.1:9000"),
+    ];
+
+    fn check(ledger: (&str, Option<&str>), blocks: (&str, Option<&str>)) -> Result<(), String> {
+        let endpoint: Option<Uri> = blocks.1.map(|e| e.parse().unwrap());
+        s3(ledger.0, ledger.1).validate_separate_from(&DataStoreLocation::S3 {
+            bucket: blocks.0,
+            endpoint: endpoint.as_ref(),
+        })
+    }
+
+    #[test]
+    fn ledger_bucket_name_is_compared_with_and_without_an_endpoint() {
+        let explicit = Some("https://s3.us-west-1.amazonaws.com");
+        for (ledger, blocks) in [(None, explicit), (explicit, None)] {
+            assert_eq!(
+                check(("node-data", ledger), ("node-data", blocks)).unwrap_err(),
+                "storage.purge_ledger.bucket must not be the block storage bucket",
+                "{ledger:?} {blocks:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn ledger_bucket_name_is_compared_across_regional_and_default_endpoints() {
+        let default = Some("https://s3.amazonaws.com");
+        let regional = Some("https://s3.us-west-1.amazonaws.com");
+        for (ledger, blocks) in [(default, regional), (regional, default)] {
+            assert!(
+                check(("node-data", ledger), ("node-data", blocks)).is_err(),
+                "{ledger:?} {blocks:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn ledger_bucket_name_is_compared_without_surrounding_whitespace() {
+        assert!(check((" node-data\n", None), ("node-data", None)).is_err());
+        assert!(check(("node-data", None), ("\tnode-data ", None)).is_err());
+    }
+
+    #[test]
+    fn ledger_accepts_a_different_bucket_name_on_every_endpoint_form() {
+        for ledger in ENDPOINTS {
+            for blocks in ENDPOINTS {
+                assert_eq!(
+                    check(("node-purge-ledger", ledger), ("node-data", blocks)),
+                    Ok(()),
+                    "{ledger:?} {blocks:?}"
+                );
+            }
+        }
     }
 
     #[test]
