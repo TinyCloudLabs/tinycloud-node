@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.26.49](https://github.com/TinyCloudLabs/tinycloud-node/compare/v1.26.48...v1.26.49) - 2026-12-21
+
+### Added
+
+- *(compute)* Any host holding a space runs its compute calls: a non-primary node with an active `tinycloud.space/host` delegation for the space (and, with a node registry configured, listed in the owner's registry record) runs the call under the binding's root and signs the receipt with its own key; daily limits are counted per host. Host replication finds the other hosts of a space through the node registry. Production compose sets `TINYCLOUD_REPLICATION__REGISTRY_URL` and `TINYCLOUD_REPLICATION__LOG_RETENTION_DAYS: "0"`; the N0 template pin moves to `3d55fe69…` (raw `640e2e8c…`) ([#913](https://github.com/TinyCloudLabs/tinycloud-node/pull/913))
+
 ## [1.26.48](https://github.com/TinyCloudLabs/tinycloud-node/compare/v1.26.47...v1.26.48) - 2026-12-21
 
 ### Fixed
