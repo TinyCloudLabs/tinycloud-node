@@ -248,6 +248,8 @@ mod tests {
             "TINYCLOUD_REPLICATION_ENABLED",
             "TINYCLOUD_REPLICATION__ENABLED",
             "TINYCLOUD_COMPUTE__ENABLED",
+            "TINYCLOUD_REPLICATION__REGISTRY_URL",
+            "TINYCLOUD_REPLICATION__LOG_RETENTION_DAYS",
         ];
         let _unset: Vec<_> = keys.iter().map(|k| EnvVarGuard::unset(k)).collect();
         let extract = || {
@@ -258,15 +260,25 @@ mod tests {
         let defaults = extract();
         assert!(!defaults.replication.enabled);
         assert!(!defaults.compute.enabled);
+        assert!(defaults.replication.registry_url.is_none());
+        assert_eq!(defaults.replication.log_retention_days, 0);
 
-        // The production compose sets both keys and no peer source.
+        // The production compose turns both on and finds peers through the
+        // node registry, keeping every host log entry.
         let _r = EnvVarGuard::set(keys[1], "true");
         let _c = EnvVarGuard::set(keys[2], "true");
+        let _u = EnvVarGuard::set(keys[3], "https://registry.tinycloud.xyz");
+        let _d = EnvVarGuard::set(keys[4], "0");
         let cfg = extract();
         assert!(cfg.replication.enabled);
         assert!(cfg.compute.enabled);
         assert!(cfg.replication.peers.is_empty());
-        assert!(cfg.replication.registry_url.is_none());
+        assert_eq!(
+            cfg.replication.registry_url.as_deref(),
+            Some("https://registry.tinycloud.xyz")
+        );
+        assert_eq!(cfg.replication.log_retention_days, 0);
+        assert!(cfg.replication.has_peer_source(false));
     }
 
     #[test]

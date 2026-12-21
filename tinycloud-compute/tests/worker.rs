@@ -117,6 +117,7 @@ fn admitted_binding_runs_in_a_worker_and_the_answer_is_clamped() {
                 "did:key:z6MkCaller",
                 DailyCallLimit::Limited(1_000),
                 DailyCallLimit::Unlimited,
+                false,
                 SystemTime::now(),
             )
             .unwrap();

@@ -175,9 +175,12 @@ services:
       TINYCLOUD_COMPUTE__NETWORK_ISOLATION: best-effort
       TINYCLOUD_COMPUTE__SIGNING_DELETION_LEDGER_PATH: /var/lib/tinycloud/ledger/signing-deletions.jsonl
       TINYCLOUD_COMPUTE__WITNESS_AUDIENCES: '["https://witness.credentials.org"]'
-      # Host replication (syncing) runs alongside compute. With no peers or
-      # registry set, the node keeps its host log for peers added later.
+      # Host replication (syncing) runs alongside compute. The node finds the
+      # other servers that hold a space through the node registry and keeps
+      # every host log entry for peers to pull (0 = keep forever).
       TINYCLOUD_REPLICATION__ENABLED: "true"
+      TINYCLOUD_REPLICATION__REGISTRY_URL: https://registry.tinycloud.xyz
+      TINYCLOUD_REPLICATION__LOG_RETENTION_DAYS: "0"
       # TC-2518: give existing networks their ML-KEM-768 half after start-up
       # (batched, resumable, never replaces a half).
       TINYCLOUD_ENCRYPTION_NETWORK__NETWORK_KEM_BACKFILL: "true"

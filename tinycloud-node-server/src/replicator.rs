@@ -1,4 +1,5 @@
 use anyhow::{bail, Context, Result};
+use futures::stream::{self, StreamExt};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
@@ -19,7 +20,7 @@ use tinycloud_core::models::{
     compute_artifact, delegation as delegation_model, peer_cursor, peer_pending_auth,
     space as space_model,
 };
-use tinycloud_core::registry_admission::RegistryAdmission;
+use tinycloud_core::registry_admission::{RegistryAdmission, RegistryError};
 use tinycloud_core::sea_orm::{
     sea_query::OnConflict, ActiveValue, ColumnTrait, EntityTrait, QueryFilter, QueryOrder,
     QuerySelect,
@@ -40,10 +41,13 @@ pub const MAX_REPLICATED_BLOB_BYTES: usize = 64 * 1024 * 1024;
 
 /// How long a Registry v2 peer list for a space is reused.
 const PEER_CACHE_TTL: Duration = Duration::from_secs(60);
-/// How long a failed Registry v2 lookup is remembered as "no peers".
+/// How long a Registry v2 lookup that could not be answered is remembered
+/// as "no peers".
 const PEER_CACHE_ERROR_TTL: Duration = Duration::from_secs(10);
 /// Cached spaces kept at most; expired entries are dropped first.
 const PEER_CACHE_MAX_SPACES: usize = 10_000;
+/// Registry lookups a sync pass has in flight at once.
+const PEER_LOOKUP_CONCURRENCY: usize = 8;
 /// Registry lookups one requesting host may cause per window (cache misses).
 const ISSUER_LOOKUPS_PER_WINDOW: u32 = 10;
 /// Registry lookups all requesting hosts together may cause per window.
@@ -296,7 +300,10 @@ impl Replicator {
         }
         let (peers, ttl) = match reg.space_peers(space).await {
             Ok(peers) => (peers, PEER_CACHE_TTL),
-            Err(_) => (Vec::new(), PEER_CACHE_ERROR_TTL),
+            // The owner has no record: the space has no other hosts, which
+            // is as settled an answer as a record that lists none.
+            Err(RegistryError::Denied) => (Vec::new(), PEER_CACHE_TTL),
+            Err(RegistryError::Unavailable) => (Vec::new(), PEER_CACHE_ERROR_TTL),
         };
         let mut cache = self.inner.peer_cache.lock().await;
         if cache.len() >= PEER_CACHE_MAX_SPACES {
@@ -512,9 +519,16 @@ impl Replicator {
 
     pub async fn sync_all_once(&self) -> Result<Vec<SyncSpaceReport>> {
         let spaces = self.candidate_spaces().await?;
+        // Peers are looked up a few spaces at a time, in space order, so a
+        // pass over many spaces is not one registry round trip per space.
+        let mut lookups = stream::iter(spaces)
+            .map(|space| async move {
+                let peers = self.discover_peers(&space).await;
+                (space, peers)
+            })
+            .buffered(PEER_LOOKUP_CONCURRENCY);
         let mut reports = Vec::new();
-        for space in spaces {
-            let peers = self.discover_peers(&space).await;
+        while let Some((space, peers)) = lookups.next().await {
             if peers.is_empty() {
                 continue;
             }

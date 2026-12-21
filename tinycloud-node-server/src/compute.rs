@@ -593,13 +593,22 @@ impl ComputeService {
         }
     }
 
-    /// Evaluates pinned-primary routing without touching database quota state.
+    /// Evaluates pinned-primary routing without touching database quota state:
+    /// whether this node is the binding's primary.
     pub fn route_decision(&self, routing: &ComputeRouting) -> RouteDecision {
         routing.route(&self.local_did)
     }
 
+    /// Where a call to a binding runs, given whether this node holds the
+    /// binding's space (see [`ComputeRouting::route_call`]).
+    pub fn route_call(&self, routing: &ComputeRouting, holds_space: bool) -> RouteDecision {
+        routing.route_call(&self.local_did, holds_space)
+    }
+
     /// Applies pinned-primary routing and atomic daily quota accounting in the
-    /// configured database (`compute_quota_daily`). The accounting
+    /// configured database (`compute_quota_daily`). `holds_space` says
+    /// whether this node holds the binding's space; the primary and a holder
+    /// count the call in this node's own counters. The accounting
     /// transaction locks `space_id` live against a purge first; the counter
     /// step is [`consume_daily_calls`].
     #[allow(clippy::too_many_arguments)]
@@ -611,9 +620,12 @@ impl ComputeService {
         principal: &str,
         space_daily_calls: DailyCallLimit,
         principal_daily_calls: DailyCallLimit,
+        holds_space: bool,
         now: SystemTime,
     ) -> Result<GateDecision, AdmitCallError> {
-        if let RouteDecision::Forward { primary } = binding.routing().route(&self.local_did) {
+        if let RouteDecision::Forward { primary } =
+            binding.routing().route_call(&self.local_did, holds_space)
+        {
             return Ok(GateDecision::Forward { primary });
         }
         let day = UtcDay::from_system_time(now);
