@@ -2830,6 +2830,14 @@ pub async fn prune_invocation_parent_delegations<C: ConnectionTrait + Transactio
 /// `cursor` advances across batches and wraps back to `None` when EOF is
 /// reached, keeping runtime bounded by the scan window even when no
 /// unreferenced edges remain.
+///
+/// Purge-guarded transactions are paced like the delegation pruner's
+/// ([`retention_prune::PrunePacing::default`]): they start a short pause
+/// apart, the sweep ends once its wall-time budget is spent, and on
+/// PostgreSQL each one sets a `lock_timeout` before the purge guard. A
+/// transaction that reaches it (SQLSTATE `55P03`) is rolled back and the
+/// sweep ends. The rows deleted so far are returned, and `cursor` stays
+/// before any window not yet deleted, so the next sweep resumes there.
 pub async fn prune_invocation_parent_delegations_with_cursor<
     C: ConnectionTrait + TransactionTrait,
 >(
@@ -2838,16 +2846,38 @@ pub async fn prune_invocation_parent_delegations_with_cursor<
     max_batches: u32,
     cursor: &mut Option<(Hash, Hash)>,
 ) -> Result<u64, DbErr> {
+    prune_invocation_parent_delegations_paced(
+        conn,
+        batch_rows,
+        max_batches,
+        cursor,
+        retention_prune::PrunePacing::default(),
+    )
+    .await
+}
+
+/// [`prune_invocation_parent_delegations_with_cursor`] with explicit `pacing`.
+async fn prune_invocation_parent_delegations_paced<C: ConnectionTrait + TransactionTrait>(
+    conn: &C,
+    batch_rows: u64,
+    max_batches: u32,
+    cursor: &mut Option<(Hash, Hash)>,
+    pacing: retention_prune::PrunePacing,
+) -> Result<u64, DbErr> {
     if batch_rows == 0 || max_batches == 0 {
         return Ok(0);
     }
+    let mut pacer = retention_prune::SweepPacer::new(pacing);
     let backend = conn.get_database_backend();
     let scan_limit = batch_rows.clamp(
         PARENT_DELEGATION_MIN_SCAN_WINDOW,
         PARENT_DELEGATION_SCAN_WINDOW,
     );
     let mut deleted = 0u64;
-    for _ in 0..max_batches {
+    for index in 0..max_batches {
+        if index > 0 && pacer.budget_spent() {
+            break;
+        }
         // Scan outside any transaction/lock using the (parent, child) PK order.
         let window: Vec<(Hash, Hash)> = match (backend, *cursor) {
             (DbBackend::Postgres, Some((last_parent, last_child))) => {
@@ -2929,36 +2959,21 @@ pub async fn prune_invocation_parent_delegations_with_cursor<
             Some(window_last)
         };
 
-        let tx = conn.begin().await?;
-        crate::space_purge_records::operation(&tx).await?;
-        let cand_children: Vec<Hash> = candidates
-            .iter()
-            .map(|(_, child)| *child)
-            .collect::<HashSet<_>>()
-            .into_iter()
-            .collect();
-        let verified = filter_unreferenced_parent_children(&tx, &cand_children).await?;
-        let to_delete: Vec<(Hash, Hash)> = candidates
-            .into_iter()
-            .filter(|(_, child)| verified.contains(child))
-            .collect();
-        let mut batch_deleted = 0u64;
-        for chunk in to_delete.chunks(retention_prune::DELETE_CHUNK_SIZE) {
-            let mut condition = Condition::any();
-            for (parent, child) in chunk {
-                condition = condition.add(
-                    Condition::all()
-                        .add(parent_delegations::Column::Parent.eq(*parent))
-                        .add(parent_delegations::Column::Child.eq(*child)),
-                );
-            }
-            batch_deleted += parent_delegations::Entity::delete_many()
-                .filter(condition)
-                .exec(&tx)
-                .await?
-                .rows_affected;
+        if !pacer.admit_transaction().await {
+            break;
         }
-        tx.commit().await?;
+        let tx = conn.begin().await?;
+        let batch_deleted = match delete_unreferenced_parent_edges(&tx, candidates).await {
+            Ok(batch_deleted) => {
+                tx.commit().await?;
+                batch_deleted
+            }
+            Err(error) if retention_prune::is_lock_not_available(&error) => {
+                tx.rollback().await?;
+                break;
+            }
+            Err(error) => return Err(error),
+        };
         deleted += batch_deleted;
         *cursor = next_cursor;
         if !truncated && reached_eof {
@@ -2966,6 +2981,44 @@ pub async fn prune_invocation_parent_delegations_with_cursor<
         }
     }
     Ok(deleted)
+}
+
+/// Inside the purge-guarded transaction `tx`: re-verify `candidates` and
+/// delete the edges that are still unreferenced. Returns the rows deleted.
+async fn delete_unreferenced_parent_edges<C: ConnectionTrait>(
+    tx: &C,
+    candidates: Vec<(Hash, Hash)>,
+) -> Result<u64, DbErr> {
+    retention_prune::set_prune_lock_timeout(tx).await?;
+    crate::space_purge_records::operation(tx).await?;
+    let cand_children: Vec<Hash> = candidates
+        .iter()
+        .map(|(_, child)| *child)
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+    let verified = filter_unreferenced_parent_children(tx, &cand_children).await?;
+    let to_delete: Vec<(Hash, Hash)> = candidates
+        .into_iter()
+        .filter(|(_, child)| verified.contains(child))
+        .collect();
+    let mut batch_deleted = 0u64;
+    for chunk in to_delete.chunks(retention_prune::DELETE_CHUNK_SIZE) {
+        let mut condition = Condition::any();
+        for (parent, child) in chunk {
+            condition = condition.add(
+                Condition::all()
+                    .add(parent_delegations::Column::Parent.eq(*parent))
+                    .add(parent_delegations::Column::Child.eq(*child)),
+            );
+        }
+        batch_deleted += parent_delegations::Entity::delete_many()
+            .filter(condition)
+            .exec(tx)
+            .await?
+            .rows_affected;
+    }
+    Ok(batch_deleted)
 }
 
 impl<C, B, K> SpaceDatabase<C, B, K>
@@ -19774,6 +19827,184 @@ mod test {
         {
             assert_prune_invocation_parent_delegations_truncation(&pg_trunc.conn).await;
         }
+    }
+
+    /// Four unreferenced `parent_delegation` edges under one parent.
+    async fn seed_paced_parent_edges<C: ConnectionTrait>(conn: &C, tag: &[u8]) -> Hash {
+        let actor_id = "did:key:parent-prune-pacing-test".to_string();
+        actor::Entity::insert(actor::ActiveModel {
+            id: Set(actor_id.clone()),
+        })
+        .on_conflict(
+            sea_orm::sea_query::OnConflict::column(actor::Column::Id)
+                .do_nothing()
+                .to_owned(),
+        )
+        .exec(conn)
+        .await
+        .unwrap();
+        let parent = crate::hash::hash(&[b"prune-pacing-parent-".as_slice(), tag].concat());
+        delegation::ActiveModel {
+            id: Set(parent),
+            delegator: Set(actor_id.clone()),
+            delegatee: Set(actor_id.clone()),
+            expiry: Set(None),
+            issued_at: Set(None),
+            not_before: Set(None),
+            facts: Set(None),
+            serialization: Set(parent.as_ref().to_vec()),
+            serialization_format: Set(0),
+            first_seen_at: Default::default(),
+        }
+        .insert(conn)
+        .await
+        .unwrap();
+        for i in 0..4u8 {
+            let child = crate::hash::hash(&[b"prune-pacing-child-".as_slice(), tag, &[i]].concat());
+            insert_test_invocation(conn, child, &actor_id, 100 + i).await;
+            parent_delegations::ActiveModel {
+                parent: Set(parent),
+                child: Set(child),
+            }
+            .insert(conn)
+            .await
+            .unwrap();
+        }
+        parent
+    }
+
+    async fn parent_edge_count<C: ConnectionTrait>(conn: &C, parent: Hash) -> u64 {
+        parent_delegations::Entity::find()
+            .filter(parent_delegations::Column::Parent.eq(parent))
+            .count(conn)
+            .await
+            .unwrap()
+    }
+
+    /// A spent wall-time budget ends the sweep after its first purge-guarded
+    /// transaction with `Ok`; the cursor stays before the rest, which the
+    /// next sweep deletes.
+    async fn assert_parent_edge_prune_budget_returns_partial<
+        C: ConnectionTrait + TransactionTrait,
+    >(
+        conn: &C,
+    ) {
+        let parent = seed_paced_parent_edges(conn, b"budget").await;
+        let spent = retention_prune::PrunePacing {
+            pause: std::time::Duration::ZERO,
+            budget: std::time::Duration::ZERO,
+        };
+        let mut cursor = None;
+        let first = prune_invocation_parent_delegations_paced(conn, 2, 5, &mut cursor, spent)
+            .await
+            .unwrap();
+        assert_eq!(first, 2);
+        assert!(
+            cursor.is_some(),
+            "the cursor stays before the remaining edges"
+        );
+        assert_eq!(parent_edge_count(conn, parent).await, 2);
+
+        let unbounded = retention_prune::PrunePacing {
+            pause: std::time::Duration::ZERO,
+            budget: std::time::Duration::MAX,
+        };
+        let second = prune_invocation_parent_delegations_paced(conn, 2, 5, &mut cursor, unbounded)
+            .await
+            .unwrap();
+        assert_eq!(second, 2);
+        assert_eq!(cursor, None);
+        assert_eq!(parent_edge_count(conn, parent).await, 0);
+    }
+
+    #[tokio::test]
+    async fn retention_parent_edge_prune_budget_returns_partial_ok_sqlite_and_pg() {
+        let sqlite = fresh_retention_db().await;
+        assert_parent_edge_prune_budget_returns_partial(&sqlite).await;
+        if let Some(pg) = crate::test_support::PostgresTestDatabase::migrated_through(
+            "retention_parent_edge_prune_budget",
+            None,
+        )
+        .await
+        {
+            assert_parent_edge_prune_budget_returns_partial(&pg.conn).await;
+        }
+    }
+
+    /// Purge-guarded transactions of one sweep start the configured pause
+    /// apart.
+    #[tokio::test]
+    async fn retention_parent_edge_prune_pauses_between_transactions_sqlite() {
+        let conn = fresh_retention_db().await;
+        let parent = seed_paced_parent_edges(&conn, b"pause").await;
+        let pacing = retention_prune::PrunePacing {
+            pause: std::time::Duration::from_millis(200),
+            budget: std::time::Duration::MAX,
+        };
+        let mut cursor = None;
+        let started = std::time::Instant::now();
+        let deleted = prune_invocation_parent_delegations_paced(&conn, 2, 5, &mut cursor, pacing)
+            .await
+            .unwrap();
+        assert_eq!(deleted, 4);
+        assert!(
+            started.elapsed() >= std::time::Duration::from_millis(200),
+            "the second transaction waits for the pause"
+        );
+        assert_eq!(parent_edge_count(&conn, parent).await, 0);
+    }
+
+    /// On PostgreSQL the purge-guarded transaction waits at most its
+    /// `lock_timeout` for the shared purge guard. While another session holds
+    /// the exclusive lock the sweep rolls back and returns `Ok(0)` with the
+    /// cursor unchanged; once the lock is released the next sweep deletes.
+    #[tokio::test]
+    async fn postgres_retention_parent_edge_prune_yields_on_lock_timeout() {
+        let Some(pg) = crate::test_support::PostgresTestDatabase::migrated_through(
+            "postgres_retention_parent_edge_prune_lock_timeout",
+            None,
+        )
+        .await
+        else {
+            return;
+        };
+        let parent = seed_paced_parent_edges(&pg.conn, b"lock-timeout").await;
+
+        let holder_pool = pg.connect(1).await;
+        let holder = holder_pool.begin().await.unwrap();
+        holder
+            .execute_unprepared("SELECT pg_advisory_xact_lock(1413698384, 2871)")
+            .await
+            .unwrap();
+
+        let mut cursor = None;
+        let started = std::time::Instant::now();
+        let deleted = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            prune_invocation_parent_delegations_with_cursor(&pg.conn, 1000, 5, &mut cursor),
+        )
+        .await
+        .expect("the sweep returns instead of waiting for the lock")
+        .expect("a lock timeout ends the sweep with Ok");
+        let waited = started.elapsed();
+        assert_eq!(deleted, 0);
+        assert_eq!(
+            cursor, None,
+            "the cursor does not move past undeleted edges"
+        );
+        assert!(
+            waited < std::time::Duration::from_secs(3),
+            "the sweep returned after {waited:?}"
+        );
+        assert_eq!(parent_edge_count(&pg.conn, parent).await, 4);
+
+        holder.commit().await.unwrap();
+        let deleted =
+            prune_invocation_parent_delegations_with_cursor(&pg.conn, 1000, 5, &mut cursor)
+                .await
+                .unwrap();
+        assert_eq!(deleted, 4);
+        assert_eq!(parent_edge_count(&pg.conn, parent).await, 0);
     }
 
     // ---------------------------------------------------------------------
