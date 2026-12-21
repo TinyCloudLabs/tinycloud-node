@@ -700,9 +700,22 @@ async fn compute_routes_refuse_a_purging_or_purged_space() -> Result<()> {
     .insert(&db)
     .await?;
 
+    // `invoke_binding` needs the replicator, as the node always manages it.
+    let replicator = crate::replicator::Replicator::new(
+        rocket
+            .state::<TinyCloud>()
+            .expect("privacy world manages TinyCloud")
+            .clone(),
+        rocket
+            .state::<BlockStage>()
+            .expect("privacy world manages the staging store")
+            .clone(),
+        crate::config::ReplicationConfig::default(),
+    )?;
     let rocket = rocket
         .mount("/", crate::routes::compute::compute_routes())
-        .manage(compute);
+        .manage(compute)
+        .manage(replicator);
     let client = Client::tracked(rocket).await?;
     let binding_resource = format!("{space}/compute/bindings/{binding_id}");
     let auth = |resource: &str, ability: &str| {
