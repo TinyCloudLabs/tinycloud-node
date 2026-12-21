@@ -940,14 +940,65 @@ async fn evaluate_families<C: ConnectionTrait>(
     Ok(approved)
 }
 
-/// One page of candidate ids after `after_id`. The SQL filters are a cheap
-/// prefilter; [`evaluate_families`] decides.
-async fn discover_page<C: ConnectionTrait>(
+/// Load and expand all `delegation` candidate IDs revoked strictly before
+/// `expired_before`, sorted ascending by serialized `bytea` bytes so slicing
+/// matches PostgreSQL `ORDER BY id ASC` / `id > $cursor` order for every
+/// multihash prefix.
+pub(super) async fn load_revoked_delegation_candidates<C: ConnectionTrait>(
     conn: &C,
-    after_id: Option<Hash>,
     expired_before: OffsetDateTime,
-    page_rows: u64,
 ) -> Result<Vec<Hash>, DbErr> {
+    let revoked_targets: HashSet<Hash> = revocation::Entity::find()
+        .select_only()
+        .column(revocation::Column::Revoked)
+        .distinct()
+        .filter(revocation::Column::RevokedAt.lt(expired_before))
+        .into_tuple::<Hash>()
+        .all(conn)
+        .await?
+        .into_iter()
+        .collect();
+    if revoked_targets.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let targets_vec: Vec<Hash> = revoked_targets.iter().copied().collect();
+    let mut all_canonicals = revoked_targets.clone();
+    for chunk in targets_vec.chunks(DELETE_CHUNK_SIZE) {
+        all_canonicals.extend(
+            delegation_cid_alias::Entity::find()
+                .select_only()
+                .column(delegation_cid_alias::Column::Canonical)
+                .distinct()
+                .filter(delegation_cid_alias::Column::Id.is_in(chunk.iter().copied()))
+                .into_tuple::<Hash>()
+                .all(conn)
+                .await?,
+        );
+    }
+
+    let canonicals_vec: Vec<Hash> = all_canonicals.iter().copied().collect();
+    let mut candidates = all_canonicals;
+    for chunk in canonicals_vec.chunks(DELETE_CHUNK_SIZE) {
+        candidates.extend(
+            delegation_cid_alias::Entity::find()
+                .select_only()
+                .column(delegation_cid_alias::Column::Id)
+                .distinct()
+                .filter(delegation_cid_alias::Column::Canonical.is_in(chunk.iter().copied()))
+                .into_tuple::<Hash>()
+                .all(conn)
+                .await?,
+        );
+    }
+
+    let mut ordered: Vec<Hash> = candidates.into_iter().collect();
+    ordered.sort_by_cached_key(|h| Vec::<u8>::from(*h));
+    ordered.dedup();
+    Ok(ordered)
+}
+
+fn discover_page_base_query(after_id: Option<Hash>) -> sea_orm::Select<delegation::Entity> {
     let mut query = delegation::Entity::find()
         .select_only()
         .column(delegation::Column::Id)
@@ -959,41 +1010,101 @@ async fn discover_page<C: ConnectionTrait>(
                    AND r.record_kind IN ('delegation', 'revocation') \
              )",
         ));
-    if conn.get_database_backend() == DbBackend::Postgres {
-        query = query.filter(
-            Condition::any()
-                .add(delegation::Column::Expiry.lt(expired_before))
-                .add(Expr::exists(
-                    sea_orm::sea_query::Query::select()
-                        .expr(Expr::val(1))
-                        .from(revocation::Entity)
-                        .and_where(revocation::Column::RevokedAt.lt(expired_before))
-                        .and_where(Expr::cust(
-                            "(revocation.revoked = delegation.id \
-                              OR EXISTS ( \
-                                  SELECT 1 FROM delegation_cid_alias a1 \
-                                  WHERE a1.id = delegation.id \
-                                    AND (revocation.revoked = a1.canonical \
-                                         OR EXISTS ( \
-                                             SELECT 1 FROM delegation_cid_alias a2 \
-                                             WHERE a2.canonical = a1.canonical \
-                                               AND revocation.revoked = a2.id \
-                                         )) \
-                              ) \
-                              OR EXISTS ( \
-                                  SELECT 1 FROM delegation_cid_alias a3 \
-                                  WHERE a3.canonical = delegation.id \
-                                    AND revocation.revoked = a3.id \
-                              ))",
-                        ))
-                        .to_owned(),
-                )),
-        );
-    }
     if let Some(cursor) = after_id {
         query = query.filter(delegation::Column::Id.gt(cursor));
     }
     query
+}
+
+pub(super) fn discover_page_branch_a_query(
+    after_id: Option<Hash>,
+    expired_before: OffsetDateTime,
+    page_rows: u64,
+) -> sea_orm::Select<delegation::Entity> {
+    discover_page_base_query(after_id)
+        .filter(delegation::Column::Expiry.lt(expired_before))
+        .order_by_asc(delegation::Column::Id)
+        .limit(page_rows)
+}
+
+/// Split discovery used on PostgreSQL: runs the expired-delegation branch
+/// without any correlated `revocation` subquery, probes pre-expanded
+/// `revoked_candidates` by PK in chunks of [`DELETE_CHUNK_SIZE`], and merges
+/// the top `page_rows` IDs strictly greater than `after_id` in ascending
+/// serialized byte order.
+pub(super) async fn discover_page_split<C: ConnectionTrait>(
+    conn: &C,
+    after_id: Option<Hash>,
+    expired_before: OffsetDateTime,
+    page_rows: u64,
+    revoked_candidates: &[Hash],
+) -> Result<Vec<Hash>, DbErr> {
+    let mut branch_a: Vec<Hash> = discover_page_branch_a_query(after_id, expired_before, page_rows)
+        .into_tuple::<Hash>()
+        .all(conn)
+        .await?;
+
+    let tail = match after_id {
+        Some(cursor) => {
+            let cursor_bytes = Vec::<u8>::from(cursor);
+            let start = revoked_candidates.partition_point(|h| Vec::<u8>::from(*h) <= cursor_bytes);
+            &revoked_candidates[start..]
+        }
+        None => revoked_candidates,
+    };
+    let bounded = if branch_a.len() == page_rows as usize {
+        if let Some(last) = branch_a.last() {
+            let max_bytes = Vec::<u8>::from(*last);
+            let end = tail.partition_point(|h| Vec::<u8>::from(*h) <= max_bytes);
+            &tail[..end]
+        } else {
+            tail
+        }
+    } else {
+        tail
+    };
+
+    let mut branch_b = Vec::new();
+    for chunk in bounded.chunks(DELETE_CHUNK_SIZE) {
+        let rows = discover_page_base_query(None)
+            .filter(delegation::Column::Id.is_in(chunk.iter().copied()))
+            .order_by_asc(delegation::Column::Id)
+            .into_tuple::<Hash>()
+            .all(conn)
+            .await?;
+        branch_b.extend(rows);
+        if branch_b.len() >= page_rows as usize {
+            break;
+        }
+    }
+
+    branch_a.extend(branch_b);
+    branch_a.sort_by_cached_key(|h| Vec::<u8>::from(*h));
+    branch_a.dedup();
+    branch_a.truncate(page_rows as usize);
+    Ok(branch_a)
+}
+
+/// One page of candidate ids after `after_id`. The SQL filters are a cheap
+/// prefilter; [`evaluate_families`] decides.
+async fn discover_page<C: ConnectionTrait>(
+    conn: &C,
+    after_id: Option<Hash>,
+    expired_before: OffsetDateTime,
+    page_rows: u64,
+    revoked_candidates: &[Hash],
+) -> Result<Vec<Hash>, DbErr> {
+    if conn.get_database_backend() == DbBackend::Postgres {
+        return discover_page_split(
+            conn,
+            after_id,
+            expired_before,
+            page_rows,
+            revoked_candidates,
+        )
+        .await;
+    }
+    discover_page_base_query(after_id)
         .order_by_asc(delegation::Column::Id)
         .limit(page_rows)
         .into_tuple::<Hash>()
@@ -1006,6 +1117,7 @@ async fn discover_page<C: ConnectionTrait>(
 /// approved families totalling at most `batch_rows` stored rows (a single
 /// family larger than `batch_rows` is returned on its own). A family that
 /// does not fit leaves the cursor before it for the next batch.
+#[cfg(test)]
 pub(super) async fn select_batch<C: ConnectionTrait>(
     conn: &C,
     cursor: &mut DiscoveryCursor,
@@ -1014,6 +1126,32 @@ pub(super) async fn select_batch<C: ConnectionTrait>(
     page_rows: u64,
     max_pages: u32,
 ) -> Result<SelectedBatch, DbErr> {
+    let revoked_candidates = if conn.get_database_backend() == DbBackend::Postgres {
+        load_revoked_delegation_candidates(conn, expired_before).await?
+    } else {
+        Vec::new()
+    };
+    select_batch_with_revoked(
+        conn,
+        cursor,
+        expired_before,
+        batch_rows,
+        page_rows,
+        max_pages,
+        &revoked_candidates,
+    )
+    .await
+}
+
+async fn select_batch_with_revoked<C: ConnectionTrait>(
+    conn: &C,
+    cursor: &mut DiscoveryCursor,
+    expired_before: OffsetDateTime,
+    batch_rows: u64,
+    page_rows: u64,
+    max_pages: u32,
+    revoked_candidates: &[Hash],
+) -> Result<SelectedBatch, DbErr> {
     let mut batch = SelectedBatch::default();
     let mut rows = 0u64;
     let mut admitted = HashSet::new();
@@ -1021,7 +1159,14 @@ pub(super) async fn select_batch<C: ConnectionTrait>(
         if cursor.exhausted {
             break;
         }
-        let page = discover_page(conn, cursor.after_id, expired_before, page_rows).await?;
+        let page = discover_page(
+            conn,
+            cursor.after_id,
+            expired_before,
+            page_rows,
+            revoked_candidates,
+        )
+        .await?;
         batch.scanned += page.len() as u64;
         if (page.len() as u64) < page_rows {
             cursor.exhausted = true;
@@ -1217,7 +1362,7 @@ async fn prune_family_group<C: ConnectionTrait + TransactionTrait>(
 /// Bounded deletion of expired or revoked leaf `delegation` rows past grace.
 ///
 /// Each batch has two phases:
-/// - Discovery ([`select_batch`]), outside any transaction: at most
+/// - Discovery ([`select_batch_with_revoked`]), outside any transaction: at most
 ///   `4 * clamp(batch_rows, 100, 1000)` ids are read from a cursor that
 ///   advances across the sweep, grouped into `delegation_cid_alias` families
 ///   (every stored encoding sharing a canonical hash) and pre-checked.
@@ -1267,16 +1412,22 @@ pub async fn prune_expired_delegations<C: ConnectionTrait + TransactionTrait>(
     }
     let tombstone_floor = now - max_expiry_skew;
     let page_rows = discovery_page_rows(batch_rows);
+    let revoked_candidates = if conn.get_database_backend() == DbBackend::Postgres {
+        load_revoked_delegation_candidates(conn, expired_before).await?
+    } else {
+        Vec::new()
+    };
     let mut cursor = DiscoveryCursor::default();
     let mut deleted = 0u64;
     for _ in 0..max_batches {
-        let batch = select_batch(
+        let batch = select_batch_with_revoked(
             conn,
             &mut cursor,
             expired_before,
             batch_rows,
             page_rows,
             DISCOVERY_PAGES_PER_BATCH,
+            &revoked_candidates,
         )
         .await?;
         if batch.families.is_empty() {
