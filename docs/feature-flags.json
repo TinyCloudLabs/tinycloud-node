@@ -32,14 +32,14 @@
       "prodState": "off",
       "owner": "Clarissa",
       "targetFlipDate": "2027-01-07",
-      "reason": "Operator choice to run the SQL store before at_rest encryption is available: with at_rest disabled, sql/v1 objects upload unencrypted. It has no effect on a node with at_rest configured. Production keeps false so sql/v1 objects are TCE1-encrypted; flip once at_rest is on in production."
+      "reason": "Opt-in local dev and test override for running the SQL store when at_rest is disabled: sql/v1 objects then upload unencrypted. It has no effect on a node with at_rest configured. Production keeps false so sql/v1 objects are TCE1-encrypted. targetFlipDate 2027-01-07 is a review and retirement check date, not a date to turn it on."
     },
     {
       "name": "retention.read_audit_archive.*",
       "surface": "[retention.read_audit_archive] enabled, archive_legacy_invocations, drop_after_verify",
       "prodState": "stage2_dry_run",
-      "owner": "Amos",
-      "targetFlipDate": "2027-01-07",
+      "owner": "Clarissa",
+      "targetFlipDate": "2026-12-28",
       "reason": "Staged Option B read-audit rollout: Stage 2 archives rows older than 30 days, legacy read invocations included, and verifies each bundle with drop_after_verify = false. drop_after_verify turns on in Stage 3, after the Stage 2 bundles are reviewed."
     },
     {

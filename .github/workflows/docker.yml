@@ -1003,8 +1003,8 @@ jobs:
           # and the host replication turn-on next to them, with registry peer discovery
           # and the retention sweep summary event in the Vector config
           # and the TC-887 env at-rest root, the Option B Stage 2 read-audit archive (archive only) and the TC-1491 P4.6 SQL store pilot settings
-          # (raw 9db2afe8… / 6048ae81…; prior 75e9cda0… / ace8f379… was before the at-rest root, archive and SQL store settings; 640e2e8c… / 3d55fe69… was before the retention sweep summary; 4fe534dc… / fba1d3df… was before registry peer discovery; 7ed25ae0… / 4016091b… before the replication turn-on; 22f2e0cd… before hosted Asymmetric Compute env settings; 3fc1fa20… before the ingress pin)
-          n0_template_hash = '6048ae81c8c140461611847b2bc57e7f9012d011f3e3aa4ea660617382c9a0a8'
+          # (raw f2760a6c… / 3eec6211…; prior 75e9cda0… / ace8f379… was before the at-rest root, archive and SQL store settings; 640e2e8c… / 3d55fe69… was before the retention sweep summary; 4fe534dc… / fba1d3df… was before registry peer discovery; 7ed25ae0… / 4016091b… before the replication turn-on; 22f2e0cd… before hosted Asymmetric Compute env settings; 3fc1fa20… before the ingress pin)
+          n0_template_hash = '3eec6211ec15c0986864563b3a2ed86bdf945128a548e9247a9ea82bd68c0c7c'
           node_pin = re.compile(rb'(?m)^    image: ghcr\.io/tinycloudlabs/tinycloud-node@sha256:([0-9a-f]{64})$')
           def n0_template(raw):
               pins = list(node_pin.finditer(raw))
@@ -1269,6 +1269,8 @@ jobs:
           # deployed; each ${NAME:?...} reference gets the synthetic value below,
           # never a sealed one, and any other `$` stops the preflight. A compose
           # with none of these settings (the pre-N0 rollback) skips the pass.
+          # With an env root the node reads its measured compose at boot as
+          # newlines and printable ASCII only, so the file is held to that here.
           raw_store_env="$(
             SYNTHETIC_ROOT_KEY="$(printf 'preflight-synthetic-key-not-real' | base64 -w0)" \
             python3 - <<'PY'
@@ -1281,7 +1283,8 @@ jobs:
               "READ_AUDIT_ARCHIVE_AWS_SECRET": "preflight-synthetic-secret-access-key",
           }
           name = r"TINYCLOUD_(?:(?:AT_REST|RETENTION|SQL_STORE)__[A-Z0-9_]+|AT_REST_ROOT_KEY)"
-          for line in Path("docker-compose.dstack-postgres.yaml").read_text().splitlines():
+          compose = Path("docker-compose.dstack-postgres.yaml").read_bytes()
+          for line in compose.decode().splitlines():
               m = re.match(rf"^      ({name}):\s*(.+?)\s*$", line)
               if not m:
                   continue
@@ -1293,6 +1296,11 @@ jobs:
                   val = synthetic[reference[1]]
               if "$" in val:
                   raise SystemExit(f"::error::Runtime preflight has no synthetic value for the reference in {key}")
+              if key == "TINYCLOUD_AT_REST__ROOT_SOURCE" and val == "env":
+                  other = re.search(rb"[^\n\x20-\x7e]", compose)
+                  if other:
+                      number = compose.count(b"\n", 0, other.start()) + 1
+                      raise SystemExit(f"::error::docker-compose.dstack-postgres.yaml line {number}: {key}=env needs printable ASCII and newlines only")
               print("-e")
               print(f"{key}={val}")
           PY
@@ -1305,7 +1313,7 @@ jobs:
           test "$(( ${#store_args[@]} % 2 ))" -eq 0
           docker run --rm --network none --read-only --cap-drop ALL \
             --security-opt no-new-privileges \
-            -e TINYCLOUD_STORAGE__DATABASE \
+            -e 'TINYCLOUD_STORAGE__DATABASE=postgres://preflight@db.invalid/preflight?sslmode=verify-full' \
             -e TINYCLOUD_KEYS__TYPE=Static \
             -e TINYCLOUD_STORAGE_BLOCKS_TYPE=S3 \
             -e TINYCLOUD_STORAGE_BLOCKS_BUCKET=preflight-blocks-bucket \

@@ -969,6 +969,42 @@ class RecoveryTests(unittest.TestCase):
                 self.assertFalse([event for event in events if event.startswith("storage-preflight=")])
                 self.assertIn("::error::Runtime preflight has no synthetic value for the reference in TINYCLOUD_AT_REST__MODE", logs)
 
+    def test_storage_preflight_holds_a_compose_with_an_env_root_to_printable_ascii(self):
+        self.assertFalse(re.findall(rb"[^\n\x20-\x7e]", CURRENT), "The deployed compose is newlines and printable ASCII")
+        source = b'      TINYCLOUD_AT_REST__ROOT_SOURCE: "env"\n'
+        self.assertEqual(CURRENT.count(source), 1)
+        last = CURRENT.count(b"\n") + 1
+        for changed, line in ((CURRENT.replace(source, b"      # sealed \xe2\x80\x94 key\n" + source), CURRENT[:CURRENT.index(source)].count(b"\n") + 1),
+                              (b"# caf\xc3\xa9\n" + CURRENT, 1), (CURRENT + b"#\ttab\n", last), (CURRENT + b"# end\r\n", last)):
+            with self.subTest(line=line):
+                code, events, logs = self.run_preflight(changed, "false")
+                self.assertNotEqual(code, 0)
+                self.assertFalse([event for event in events if event.startswith("storage-preflight=")])
+                self.assertIn(f"::error::docker-compose.dstack-postgres.yaml line {line}: TINYCLOUD_AT_REST__ROOT_SOURCE=env needs printable ASCII", logs)
+        # The rule belongs to the env root: without it, comments are not restricted.
+        without = b"# caf\xc3\xa9\n" + re.sub(rb"(?m)^      TINYCLOUD_AT_REST_[A-Z_]+: .*\n", b"", CURRENT)
+        self.assertNotIn(b"ROOT_SOURCE:", without)
+        code, events, logs = self.run_preflight(without, "false")
+        self.assertEqual(code, 0, logs)
+        self.assertEqual(len([event for event in events if event.startswith("storage-preflight=")]), 1)
+
+    def test_storage_preflight_forwards_no_value_of_the_job_environment(self):
+        step = SOURCE.split("- name: Preflight sealed runtime configuration\n", 1)[1].split("        run: |\n", 1)[0]
+        names = re.findall(r"(?m)^          ([A-Z0-9_]+): ", step)
+        self.assertIn("TINYCLOUD_STORAGE__DATABASE", names)
+        real_run = subprocess.run
+        def run(*args, **kwargs):
+            job = {name: "job-value-of-" + name for name in names if name != "TINYCLOUD_ENCRYPTION_NETWORK__NAMED_KEYS_V1"}
+            return real_run(*args, **{**kwargs, "env": {**kwargs["env"], **job}})
+        with mock.patch.object(subprocess, "run", run):
+            code, events, logs = self.run_preflight(CURRENT, "false")
+        self.assertEqual(code, 0, logs)
+        passed = json.loads(next(event for event in events if event.startswith("storage-preflight=")).split("=", 1)[1])
+        self.assertEqual(passed["TINYCLOUD_STORAGE__DATABASE"], "postgres://preflight@db.invalid/preflight?sslmode=verify-full")
+        self.assertFalse([name for name, value in passed.items() if "job-value-of-" in value])
+        storage_pass = shell_for_step("Preflight sealed runtime configuration").rsplit("docker run", 1)[1]
+        self.assertFalse(re.findall(r"-e '?[A-Z0-9_]+'?(?![A-Z0-9_=])", storage_pass), "Every -e of this pass carries its own value")
+
     def test_at_rest_and_archive_secrets_are_required_single_line_and_sealed_once(self):
         names = ("TINYCLOUD_AT_REST_ROOT_KEY", "READ_AUDIT_ARCHIVE_AWS_KEY", "READ_AUDIT_ARCHIVE_AWS_SECRET")
         sealed = self.run_deploy()
