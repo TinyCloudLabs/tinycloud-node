@@ -3033,3 +3033,282 @@ async fn retention_prune_discover_page_split_matches_predicates_sqlite_and_pg() 
         );
     }
 }
+
+fn unpaced() -> super::retention_prune::PrunePacing {
+    super::retention_prune::PrunePacing {
+        pause: std::time::Duration::ZERO,
+        budget: std::time::Duration::MAX,
+    }
+}
+
+/// `count` expired single-member families.
+async fn seed_expired_families<C: ConnectionTrait>(
+    conn: &C,
+    f: &PruneFixture,
+    tag: &[u8],
+    count: u32,
+) -> Vec<Hash> {
+    let mut ids = Vec::with_capacity(count as usize);
+    for i in 0..count {
+        let mut label = b"paced-family-".to_vec();
+        label.extend_from_slice(tag);
+        label.extend_from_slice(&i.to_be_bytes());
+        ids.push(f.delegation(conn, &label, f.old).await);
+    }
+    ids
+}
+
+async fn remaining<C: ConnectionTrait>(conn: &C, ids: &[Hash]) -> usize {
+    let mut left = 0;
+    for id in ids {
+        if exists(conn, *id).await {
+            left += 1;
+        }
+    }
+    left
+}
+
+#[test]
+fn retention_prune_pacing_constants() {
+    assert_eq!(super::retention_prune::FAMILIES_PER_LOCK, 25);
+    let pacing = super::retention_prune::PrunePacing::default();
+    assert_eq!(pacing.pause, std::time::Duration::from_millis(50));
+    assert_eq!(pacing.budget, std::time::Duration::from_secs(60));
+    assert_eq!(
+        super::retention_prune::PRUNE_LOCK_TIMEOUT_SQL,
+        "SET LOCAL lock_timeout = '2s'"
+    );
+}
+
+/// The pacer admits the first transaction at once, waits the pause before
+/// each later one, and refuses one once the budget is spent.
+#[tokio::test(start_paused = true)]
+async fn retention_prune_pacer_pauses_and_stops_on_budget() {
+    let mut pacer = super::retention_prune::SweepPacer::new(super::retention_prune::PrunePacing {
+        pause: std::time::Duration::from_millis(50),
+        budget: std::time::Duration::from_millis(120),
+    });
+    let started = tokio::time::Instant::now();
+    assert!(pacer.admit_transaction().await);
+    assert_eq!(started.elapsed(), std::time::Duration::ZERO);
+    assert!(pacer.admit_transaction().await);
+    assert_eq!(started.elapsed(), std::time::Duration::from_millis(50));
+    assert!(pacer.admit_transaction().await);
+    assert!(pacer.admit_transaction().await);
+    assert_eq!(started.elapsed(), std::time::Duration::from_millis(150));
+    assert!(pacer.budget_spent());
+    assert!(!pacer.admit_transaction().await);
+    assert_eq!(started.elapsed(), std::time::Duration::from_millis(150));
+}
+
+/// A zero budget still lets the first transaction of a sweep run.
+#[tokio::test(start_paused = true)]
+async fn retention_prune_pacer_always_admits_first_transaction() {
+    let mut pacer = super::retention_prune::SweepPacer::new(super::retention_prune::PrunePacing {
+        pause: std::time::Duration::from_millis(50),
+        budget: std::time::Duration::ZERO,
+    });
+    assert!(pacer.budget_spent());
+    assert!(pacer.admit_transaction().await);
+    assert!(!pacer.admit_transaction().await);
+}
+
+/// A sweep deletes in lock transactions of at most `FAMILIES_PER_LOCK`
+/// families.
+async fn assert_sweep_groups_by_families_per_lock<C: ConnectionTrait + TransactionTrait>(conn: &C) {
+    let f = prune_fixture(conn, 0x91).await;
+    let count = super::retention_prune::FAMILIES_PER_LOCK as u32 + 5;
+    let ids = seed_expired_families(conn, &f, b"groups", count).await;
+    let mut cursor = super::retention_prune::DiscoveryCursor::default();
+    let batch = super::retention_prune::select_batch(conn, &mut cursor, f.cutoff, 1000, 1000, 1)
+        .await
+        .unwrap();
+    assert_eq!(batch.families.len(), count as usize);
+    let mut pacer = super::retention_prune::SweepPacer::new(unpaced());
+    let outcome = super::retention_prune::prune_families_paced(
+        conn,
+        &batch.families,
+        f.cutoff,
+        f.now - Duration::seconds(60),
+        super::retention_prune::FAMILIES_PER_LOCK,
+        &mut pacer,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        outcome,
+        super::retention_prune::GroupsOutcome {
+            deleted: u64::from(count),
+            transactions: 2,
+            stopped: false,
+        }
+    );
+    assert_eq!(remaining(conn, &ids).await, 0);
+}
+
+#[tokio::test]
+async fn retention_prune_sweep_groups_by_families_per_lock_sqlite_and_pg() {
+    let sqlite = fresh_sqlite_db().await;
+    assert_sweep_groups_by_families_per_lock(&sqlite).await;
+    if let Some(pg) = crate::test_support::PostgresTestDatabase::migrated_through(
+        "retention_prune_sweep_groups_by_families_per_lock",
+        None,
+    )
+    .await
+    {
+        assert_sweep_groups_by_families_per_lock(&pg.conn).await;
+    }
+}
+
+/// A spent wall-time budget ends the sweep after its first lock transaction
+/// with `Ok` and the rows deleted so far; the next sweep deletes the rest.
+async fn assert_sweep_budget_returns_partial<C: ConnectionTrait + TransactionTrait>(conn: &C) {
+    let f = prune_fixture(conn, 0x93).await;
+    let per_lock = super::retention_prune::FAMILIES_PER_LOCK as u32;
+    let ids = seed_expired_families(conn, &f, b"budget", per_lock + 5).await;
+    let skew = Duration::seconds(60);
+    let spent = super::retention_prune::PrunePacing {
+        pause: std::time::Duration::ZERO,
+        budget: std::time::Duration::ZERO,
+    };
+    let first = super::retention_prune::prune_expired_delegations_paced(
+        conn, f.cutoff, f.now, skew, 1000, 5, spent,
+    )
+    .await
+    .unwrap();
+    assert_eq!(first, u64::from(per_lock));
+    assert_eq!(remaining(conn, &ids).await, 5);
+
+    let second = super::retention_prune::prune_expired_delegations_paced(
+        conn,
+        f.cutoff,
+        f.now,
+        skew,
+        1000,
+        5,
+        unpaced(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(second, 5);
+    assert_eq!(remaining(conn, &ids).await, 0);
+}
+
+#[tokio::test]
+async fn retention_prune_sweep_budget_returns_partial_ok_sqlite_and_pg() {
+    let sqlite = fresh_sqlite_db().await;
+    assert_sweep_budget_returns_partial(&sqlite).await;
+    if let Some(pg) = crate::test_support::PostgresTestDatabase::migrated_through(
+        "retention_prune_sweep_budget_returns_partial",
+        None,
+    )
+    .await
+    {
+        assert_sweep_budget_returns_partial(&pg.conn).await;
+    }
+}
+
+/// The budget is also checked between discovery batches.
+#[tokio::test]
+async fn retention_prune_sweep_budget_checked_between_batches_sqlite() {
+    let conn = fresh_sqlite_db().await;
+    let f = prune_fixture(&conn, 0x95).await;
+    let ids = seed_expired_families(&conn, &f, b"batches", 6).await;
+    let spent = super::retention_prune::PrunePacing {
+        pause: std::time::Duration::ZERO,
+        budget: std::time::Duration::ZERO,
+    };
+    let deleted = super::retention_prune::prune_expired_delegations_paced(
+        &conn,
+        f.cutoff,
+        f.now,
+        Duration::seconds(60),
+        2,
+        5,
+        spent,
+    )
+    .await
+    .unwrap();
+    assert_eq!(deleted, 2);
+    assert_eq!(remaining(&conn, &ids).await, 4);
+}
+
+/// Lock transactions of one sweep start the configured pause apart.
+#[tokio::test]
+async fn retention_prune_sweep_pauses_between_lock_groups_sqlite() {
+    let conn = fresh_sqlite_db().await;
+    let f = prune_fixture(&conn, 0x97).await;
+    let per_lock = super::retention_prune::FAMILIES_PER_LOCK as u32;
+    let ids = seed_expired_families(&conn, &f, b"pause", per_lock + 1).await;
+    let pacing = super::retention_prune::PrunePacing {
+        pause: std::time::Duration::from_millis(200),
+        budget: std::time::Duration::MAX,
+    };
+    let started = std::time::Instant::now();
+    let deleted = super::retention_prune::prune_expired_delegations_paced(
+        &conn,
+        f.cutoff,
+        f.now,
+        Duration::seconds(60),
+        1000,
+        5,
+        pacing,
+    )
+    .await
+    .unwrap();
+    assert_eq!(deleted, u64::from(per_lock + 1));
+    assert!(
+        started.elapsed() >= std::time::Duration::from_millis(200),
+        "the second lock transaction waits for the pause"
+    );
+    assert_eq!(remaining(&conn, &ids).await, 0);
+}
+
+/// On PostgreSQL a lock transaction waits at most its `lock_timeout` for the
+/// exclusive purge lock. While another session holds the shared lock the
+/// sweep rolls back and returns `Ok(0)`; once it is released the next sweep
+/// deletes.
+#[tokio::test]
+async fn postgres_retention_prune_yields_on_lock_timeout() {
+    let Some(pg) = crate::test_support::PostgresTestDatabase::migrated_through(
+        "postgres_retention_prune_lock_timeout",
+        None,
+    )
+    .await
+    else {
+        return;
+    };
+    let f = prune_fixture(&pg.conn, 0x99).await;
+    let ids = seed_expired_families(&pg.conn, &f, b"lock-timeout", 3).await;
+
+    let holder_pool = pg.connect(1).await;
+    let holder = holder_pool.begin().await.unwrap();
+    holder
+        .execute_unprepared("SELECT pg_advisory_xact_lock_shared(1413698384, 2871)")
+        .await
+        .unwrap();
+
+    let started = std::time::Instant::now();
+    let deleted = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        prune_expired_delegations(&pg.conn, f.cutoff, f.now, Duration::seconds(60), 100, 5),
+    )
+    .await
+    .expect("the sweep returns instead of waiting for the lock")
+    .expect("a lock timeout ends the sweep with Ok");
+    let waited = started.elapsed();
+    assert_eq!(deleted, 0);
+    assert!(
+        waited < std::time::Duration::from_secs(3),
+        "the sweep returned after {waited:?}"
+    );
+    assert_eq!(remaining(&pg.conn, &ids).await, 3);
+
+    holder.commit().await.unwrap();
+    let deleted =
+        prune_expired_delegations(&pg.conn, f.cutoff, f.now, Duration::seconds(60), 100, 5)
+            .await
+            .unwrap();
+    assert_eq!(deleted, 3);
+    assert_eq!(remaining(&pg.conn, &ids).await, 0);
+}

@@ -2914,9 +2914,7 @@ fn build_rocket(inputs: RocketBuildInputs<'_>) -> Rocket<Build> {
                         ),
                     )
                     .await;
-                    let period = std::time::Duration::from_secs(300);
-                    let mut interval =
-                        tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+                    let mut interval = retention_interval(RETENTION_SWEEP_PERIOD);
                     tokio::pin!(shutdown);
                     loop {
                         tokio::select! {
@@ -3967,6 +3965,19 @@ async fn run_retention_sweep_with_archive<
         &mut parent_edge_cursor,
     )
     .await
+}
+
+/// Time between the starts of two retention sweeps.
+const RETENTION_SWEEP_PERIOD: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// The retention task timer: first tick one `period` from now, then every
+/// `period`. A tick missed while a sweep runs fires once when the sweep ends,
+/// and the following tick is a full `period` after it
+/// ([`tokio::time::MissedTickBehavior::Delay`]).
+fn retention_interval(period: std::time::Duration) -> tokio::time::Interval {
+    let mut interval = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    interval
 }
 
 async fn run_retention_sweep_with_archive_and_cursor<
@@ -6786,3 +6797,50 @@ mod validate_sql_store_encryption_tests {
 pub mod space_lifecycle;
 pub mod space_purge_executor;
 pub mod space_purge_owner_erasure;
+
+#[cfg(test)]
+mod retention_timer_tests {
+    use super::{retention_interval, RETENTION_SWEEP_PERIOD};
+    use std::time::Duration;
+    use tokio::time::{Instant, MissedTickBehavior};
+
+    #[tokio::test(start_paused = true)]
+    async fn retention_interval_delays_missed_ticks() {
+        let interval = retention_interval(RETENTION_SWEEP_PERIOD);
+        assert_eq!(interval.missed_tick_behavior(), MissedTickBehavior::Delay);
+        assert_eq!(interval.period(), Duration::from_secs(300));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn retention_interval_first_tick_is_one_period_out() {
+        let period = RETENTION_SWEEP_PERIOD;
+        let started = Instant::now();
+        let mut interval = retention_interval(period);
+        interval.tick().await;
+        assert_eq!(started.elapsed(), period);
+    }
+
+    /// After a sweep that outlasts several periods, the missed tick fires
+    /// once and the next one is a full period later: no back-to-back burst.
+    #[tokio::test(start_paused = true)]
+    async fn retention_interval_waits_full_period_after_long_sweep() {
+        let period = RETENTION_SWEEP_PERIOD;
+        let mut interval = retention_interval(period);
+        interval.tick().await;
+
+        // A sweep spanning five periods.
+        tokio::time::sleep(period * 5).await;
+
+        let sweep_end = Instant::now();
+        interval.tick().await;
+        assert_eq!(
+            sweep_end.elapsed(),
+            Duration::ZERO,
+            "the missed tick fires once"
+        );
+        let next = tokio::time::timeout(period - Duration::from_secs(1), interval.tick()).await;
+        assert!(next.is_err(), "no further tick before a full period");
+        interval.tick().await;
+        assert_eq!(sweep_end.elapsed(), period);
+    }
+}

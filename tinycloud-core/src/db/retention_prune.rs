@@ -12,6 +12,7 @@ use crate::models::{
 };
 use crate::relationships::{invoked_abilities, parent_delegations};
 use sea_orm::{
+    error::{RuntimeErr, SqlxError},
     sea_query::{Condition, Expr},
     ColumnTrait, ConnectionTrait, DbBackend, DbErr, EntityTrait, QueryFilter, QueryOrder,
     QuerySelect, QueryTrait, Statement, TransactionTrait,
@@ -281,7 +282,92 @@ const POLICY_CID_CODECS: [u64; 2] = [0x55, 0x71];
 /// Whole families deleted per exclusive purge-lock transaction. Each group
 /// takes the lock, reloads and re-checks its own families, and commits, so
 /// one lock hold covers a bounded amount of work at any `batch_rows`.
-pub(super) const FAMILIES_PER_LOCK: usize = 250;
+pub(super) const FAMILIES_PER_LOCK: usize = 25;
+
+/// Pause between two purge-lock transactions of one sweep, so shared-lock
+/// holders are admitted between groups.
+pub(super) const INTER_GROUP_PAUSE: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// Soft wall-time budget of one sweep. Checked between batches and between
+/// lock transactions; the remaining work is left for the next sweep.
+pub(super) const SWEEP_WALL_TIME_BUDGET: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// PostgreSQL lock wait cap of a prune transaction, set before its purge lock.
+pub(super) const PRUNE_LOCK_TIMEOUT_SQL: &str = "SET LOCAL lock_timeout = '2s'";
+
+/// Pacing of one prune sweep: the pause between lock transactions and the
+/// soft wall-time budget.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct PrunePacing {
+    pub(super) pause: std::time::Duration,
+    pub(super) budget: std::time::Duration,
+}
+
+impl Default for PrunePacing {
+    fn default() -> Self {
+        Self {
+            pause: INTER_GROUP_PAUSE,
+            budget: SWEEP_WALL_TIME_BUDGET,
+        }
+    }
+}
+
+/// Tracks one sweep against its [`PrunePacing`].
+pub(super) struct SweepPacer {
+    pacing: PrunePacing,
+    started: tokio::time::Instant,
+    transactions: usize,
+}
+
+impl SweepPacer {
+    pub(super) fn new(pacing: PrunePacing) -> Self {
+        Self {
+            pacing,
+            started: tokio::time::Instant::now(),
+            transactions: 0,
+        }
+    }
+
+    /// Whether the sweep has used its wall-time budget.
+    pub(super) fn budget_spent(&self) -> bool {
+        self.started.elapsed() >= self.pacing.budget
+    }
+
+    /// Called before each lock transaction. The first transaction of a sweep
+    /// always starts; a later one first checks the budget (returning `false`
+    /// once it is spent) and then waits for the pause.
+    pub(super) async fn admit_transaction(&mut self) -> bool {
+        if self.transactions > 0 {
+            if self.budget_spent() {
+                return false;
+            }
+            if !self.pacing.pause.is_zero() {
+                tokio::time::sleep(self.pacing.pause).await;
+            }
+        }
+        self.transactions += 1;
+        true
+    }
+}
+
+/// Bounds the purge-lock wait of the transaction `tx` (PostgreSQL only).
+pub(super) async fn set_prune_lock_timeout<C: ConnectionTrait>(tx: &C) -> Result<(), DbErr> {
+    if tx.get_database_backend() == DbBackend::Postgres {
+        tx.execute_unprepared(PRUNE_LOCK_TIMEOUT_SQL).await?;
+    }
+    Ok(())
+}
+
+/// SQLSTATE `55P03` (`lock_not_available`), raised when `lock_timeout` elapses.
+pub(super) fn is_lock_not_available(error: &DbErr) -> bool {
+    let (DbErr::Conn(RuntimeErr::SqlxError(SqlxError::Database(database)))
+    | DbErr::Exec(RuntimeErr::SqlxError(SqlxError::Database(database)))
+    | DbErr::Query(RuntimeErr::SqlxError(SqlxError::Database(database)))) = error
+    else {
+        return false;
+    };
+    database.code().as_deref() == Some("55P03")
+}
 
 fn discovery_page_rows(batch_rows: u64) -> u64 {
     batch_rows.clamp(100, 1000)
@@ -1224,6 +1310,7 @@ async fn select_batch_with_revoked<C: ConnectionTrait>(
 /// whole families, each under the exclusive purge lock. Each family is
 /// reloaded and every guard re-checked inside its transaction; a family that
 /// no longer passes is left whole.
+#[cfg(test)]
 pub(super) async fn prune_families<C: ConnectionTrait + TransactionTrait>(
     conn: &C,
     families: &[ApprovedFamily],
@@ -1243,6 +1330,7 @@ pub(super) async fn prune_families<C: ConnectionTrait + TransactionTrait>(
 
 /// [`prune_families`] with `families_per_lock` whole families per lock
 /// transaction. Returns the rows deleted and the transactions committed.
+#[cfg(test)]
 pub(super) async fn prune_families_in_groups<C: ConnectionTrait + TransactionTrait>(
     conn: &C,
     families: &[ApprovedFamily],
@@ -1250,31 +1338,103 @@ pub(super) async fn prune_families_in_groups<C: ConnectionTrait + TransactionTra
     tombstone_floor: OffsetDateTime,
     families_per_lock: usize,
 ) -> Result<(u64, usize), DbErr> {
-    let mut deleted = 0u64;
-    let mut transactions = 0usize;
-    for group in families.chunks(families_per_lock.max(1)) {
-        deleted += prune_family_group(conn, group, expired_before, tombstone_floor).await?;
-        transactions += 1;
-    }
-    Ok((deleted, transactions))
+    let mut pacer = SweepPacer::new(PrunePacing {
+        pause: std::time::Duration::ZERO,
+        budget: std::time::Duration::MAX,
+    });
+    let groups = prune_families_paced(
+        conn,
+        families,
+        expired_before,
+        tombstone_floor,
+        families_per_lock,
+        &mut pacer,
+    )
+    .await?;
+    Ok((groups.deleted, groups.transactions))
 }
 
+/// What [`prune_families_paced`] did.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(super) struct GroupsOutcome {
+    /// `delegation` rows deleted.
+    pub(super) deleted: u64,
+    /// Lock transactions committed.
+    pub(super) transactions: usize,
+    /// The sweep ended early: its budget was spent, or a purge-lock wait
+    /// reached `lock_timeout`.
+    pub(super) stopped: bool,
+}
+
+/// [`prune_families_in_groups`] under `pacer`: pauses between lock
+/// transactions, stops once the sweep budget is spent, and stops when a lock
+/// transaction yields on `lock_timeout`.
+pub(super) async fn prune_families_paced<C: ConnectionTrait + TransactionTrait>(
+    conn: &C,
+    families: &[ApprovedFamily],
+    expired_before: OffsetDateTime,
+    tombstone_floor: OffsetDateTime,
+    families_per_lock: usize,
+    pacer: &mut SweepPacer,
+) -> Result<GroupsOutcome, DbErr> {
+    let mut outcome = GroupsOutcome::default();
+    for group in families.chunks(families_per_lock.max(1)) {
+        if !pacer.admit_transaction().await {
+            outcome.stopped = true;
+            break;
+        }
+        match prune_family_group(conn, group, expired_before, tombstone_floor).await? {
+            Some(deleted) => {
+                outcome.deleted += deleted;
+                outcome.transactions += 1;
+            }
+            None => {
+                outcome.stopped = true;
+                break;
+            }
+        }
+    }
+    Ok(outcome)
+}
+
+/// Deletes one group in its own lock transaction. Returns `None` when the
+/// transaction yielded on `lock_timeout` (SQLSTATE `55P03`) and was rolled
+/// back with nothing deleted.
 async fn prune_family_group<C: ConnectionTrait + TransactionTrait>(
     conn: &C,
     families: &[ApprovedFamily],
     expired_before: OffsetDateTime,
     tombstone_floor: OffsetDateTime,
-) -> Result<u64, DbErr> {
+) -> Result<Option<u64>, DbErr> {
     if families.is_empty() {
-        return Ok(0);
+        return Ok(Some(0));
     }
     let tx = conn.begin().await?;
-    crate::space_purge_records::lock(&tx).await?;
+    match prune_family_group_in(&tx, families, expired_before, tombstone_floor).await {
+        Ok(deleted) => {
+            tx.commit().await?;
+            Ok(Some(deleted))
+        }
+        Err(error) if is_lock_not_available(&error) => {
+            tx.rollback().await?;
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+async fn prune_family_group_in(
+    tx: &sea_orm::DatabaseTransaction,
+    families: &[ApprovedFamily],
+    expired_before: OffsetDateTime,
+    tombstone_floor: OffsetDateTime,
+) -> Result<u64, DbErr> {
+    set_prune_lock_timeout(tx).await?;
+    crate::space_purge_records::lock(tx).await?;
     let seeds: Vec<Hash> = families.iter().flat_map(|f| f.member_ids()).collect();
-    let reloaded = load_families(&tx, &seeds).await?;
-    let approved = evaluate_families(&tx, reloaded, expired_before).await?;
+    let reloaded = load_families(tx, &seeds).await?;
+    let approved = evaluate_families(tx, reloaded, expired_before).await?;
     if approved.is_empty() {
-        tx.commit().await?;
         return Ok(0);
     }
 
@@ -1296,7 +1456,7 @@ async fn prune_family_group<C: ConnectionTrait + TransactionTrait>(
         })
         .collect();
     for chunk in tombstones.chunks(DELETE_CHUNK_SIZE) {
-        crate::space_purge_records::insert_tombstones_with_expiry(&tx, chunk.to_vec()).await?;
+        crate::space_purge_records::insert_tombstones_with_expiry(tx, chunk.to_vec()).await?;
     }
 
     let member_ids: Vec<Hash> = approved.iter().flat_map(|f| f.member_ids()).collect();
@@ -1306,44 +1466,44 @@ async fn prune_family_group<C: ConnectionTrait + TransactionTrait>(
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
-    delete_renewal_rows_for_keys(&tx, &family_hashes).await?;
+    delete_renewal_rows_for_keys(tx, &family_hashes).await?;
 
     for chunk in member_ids.chunks(DELETE_CHUNK_SIZE) {
         abilities::Entity::delete_many()
             .filter(abilities::Column::Delegation.is_in(chunk.iter().copied()))
-            .exec(&tx)
+            .exec(tx)
             .await?;
         parent_delegations::Entity::delete_many()
             .filter(parent_delegations::Column::Child.is_in(chunk.iter().copied()))
-            .exec(&tx)
+            .exec(tx)
             .await?;
         delegation_mode::Entity::delete_many()
             .filter(delegation_mode::Column::DelegationId.is_in(chunk.iter().copied()))
-            .exec(&tx)
+            .exec(tx)
             .await?;
     }
     for chunk in family_hashes.chunks(DELETE_CHUNK_SIZE) {
-        delete_history_entries(&tx, chunk).await?;
+        delete_history_entries(tx, chunk).await?;
         delegation_cid_alias::Entity::delete_many()
             .filter(delegation_cid_alias::Column::Id.is_in(chunk.iter().copied()))
-            .exec(&tx)
+            .exec(tx)
             .await?;
         let rev_ids: Vec<Hash> = revocation::Entity::find()
             .select_only()
             .column(revocation::Column::Id)
             .filter(revocation::Column::Revoked.is_in(chunk.iter().copied()))
             .into_tuple::<Hash>()
-            .all(&tx)
+            .all(tx)
             .await?;
         for rev_chunk in rev_ids.chunks(DELETE_CHUNK_SIZE) {
-            delete_history_entries(&tx, rev_chunk).await?;
+            delete_history_entries(tx, rev_chunk).await?;
             parent_delegations::Entity::delete_many()
                 .filter(parent_delegations::Column::Child.is_in(rev_chunk.iter().copied()))
-                .exec(&tx)
+                .exec(tx)
                 .await?;
             revocation::Entity::delete_many()
                 .filter(revocation::Column::Id.is_in(rev_chunk.iter().copied()))
-                .exec(&tx)
+                .exec(tx)
                 .await?;
         }
     }
@@ -1351,11 +1511,10 @@ async fn prune_family_group<C: ConnectionTrait + TransactionTrait>(
     for chunk in member_ids.chunks(DELETE_CHUNK_SIZE) {
         deleted += delegation::Entity::delete_many()
             .filter(delegation::Column::Id.is_in(chunk.iter().copied()))
-            .exec(&tx)
+            .exec(tx)
             .await?
             .rows_affected;
     }
-    tx.commit().await?;
     Ok(deleted)
 }
 
@@ -1366,10 +1525,18 @@ async fn prune_family_group<C: ConnectionTrait + TransactionTrait>(
 ///   `4 * clamp(batch_rows, 100, 1000)` ids are read from a cursor that
 ///   advances across the sweep, grouped into `delegation_cid_alias` families
 ///   (every stored encoding sharing a canonical hash) and pre-checked.
-/// - Deletion ([`prune_families`]): short transactions of at most
+/// - Deletion ([`prune_families_paced`]): short transactions of at most
 ///   [`FAMILIES_PER_LOCK`] whole families, each under the exclusive
 ///   [`crate::space_purge_records::lock`], reload each family, re-check every
 ///   guard and delete whole families only.
+///
+/// Pacing ([`PrunePacing::default`]): lock transactions are
+/// [`INTER_GROUP_PAUSE`] apart, and the sweep ends once it has run for
+/// [`SWEEP_WALL_TIME_BUDGET`] (checked between batches and between lock
+/// transactions). On PostgreSQL each lock transaction first sets
+/// [`PRUNE_LOCK_TIMEOUT_SQL`]; a transaction that reaches it (SQLSTATE
+/// `55P03`) is rolled back and the sweep ends. Either way the rows deleted so
+/// far are returned and the rest is left for the next sweep.
 ///
 /// A family is pruned only when every member passes all guards:
 /// 1. Leaf-only: no family hash is a `parent_delegation.parent`.
@@ -1407,9 +1574,32 @@ pub async fn prune_expired_delegations<C: ConnectionTrait + TransactionTrait>(
     batch_rows: u64,
     max_batches: u32,
 ) -> Result<u64, DbErr> {
+    prune_expired_delegations_paced(
+        conn,
+        expired_before,
+        now,
+        max_expiry_skew,
+        batch_rows,
+        max_batches,
+        PrunePacing::default(),
+    )
+    .await
+}
+
+/// [`prune_expired_delegations`] with explicit `pacing`.
+pub(super) async fn prune_expired_delegations_paced<C: ConnectionTrait + TransactionTrait>(
+    conn: &C,
+    expired_before: OffsetDateTime,
+    now: OffsetDateTime,
+    max_expiry_skew: time::Duration,
+    batch_rows: u64,
+    max_batches: u32,
+    pacing: PrunePacing,
+) -> Result<u64, DbErr> {
     if batch_rows == 0 || max_batches == 0 {
         return Ok(0);
     }
+    let mut pacer = SweepPacer::new(pacing);
     let tombstone_floor = now - max_expiry_skew;
     let page_rows = discovery_page_rows(batch_rows);
     let revoked_candidates = if conn.get_database_backend() == DbBackend::Postgres {
@@ -1419,7 +1609,10 @@ pub async fn prune_expired_delegations<C: ConnectionTrait + TransactionTrait>(
     };
     let mut cursor = DiscoveryCursor::default();
     let mut deleted = 0u64;
-    for _ in 0..max_batches {
+    for index in 0..max_batches {
+        if index > 0 && pacer.budget_spent() {
+            break;
+        }
         let batch = select_batch_with_revoked(
             conn,
             &mut cursor,
@@ -1436,7 +1629,19 @@ pub async fn prune_expired_delegations<C: ConnectionTrait + TransactionTrait>(
             }
             continue;
         }
-        deleted += prune_families(conn, &batch.families, expired_before, tombstone_floor).await?;
+        let groups = prune_families_paced(
+            conn,
+            &batch.families,
+            expired_before,
+            tombstone_floor,
+            FAMILIES_PER_LOCK,
+            &mut pacer,
+        )
+        .await?;
+        deleted += groups.deleted;
+        if groups.stopped {
+            break;
+        }
     }
     Ok(deleted)
 }
