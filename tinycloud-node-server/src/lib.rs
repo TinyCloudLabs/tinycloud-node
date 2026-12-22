@@ -4103,7 +4103,7 @@ fn emit_retention_archive_failed(error_class: &'static str) {
         target: RETENTION_ARCHIVE_LOG_TARGET,
         event = RETENTION_ARCHIVE_FAILED_EVENT,
         error_class = error_class,
-        RETENTION_ARCHIVE_FAILED_MESSAGE
+        "{RETENTION_ARCHIVE_FAILED_MESSAGE}"
     );
 }
 
@@ -6837,6 +6837,78 @@ mod retention_archive_sweep_tests {
         assert!(windows[0].end <= cutoff);
         assert_eq!(windows[1].name, "read_audit_event_w2026w50");
         assert!(windows[1].end > cutoff);
+    }
+
+    #[test]
+    fn retention_archive_failed_event_carries_the_message_field_the_shipper_matches() {
+        use std::collections::BTreeSet;
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Clone, Default)]
+        struct JsonCapture(Arc<Mutex<Vec<u8>>>);
+
+        impl std::io::Write for JsonCapture {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for JsonCapture {
+            type Writer = JsonCapture;
+            fn make_writer(&'a self) -> Self::Writer {
+                self.clone()
+            }
+        }
+
+        let captured = JsonCapture::default();
+        let subscriber = tracing_subscriber::fmt()
+            .json()
+            .with_writer(captured.clone())
+            .with_max_level(::tracing::Level::WARN)
+            .finish();
+        let guard = ::tracing::subscriber::set_default(subscriber);
+        ::tracing::callsite::rebuild_interest_cache();
+        emit_retention_archive_failed("archive_store");
+        drop(guard);
+
+        let raw = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+        let events: Vec<serde_json::Value> = raw
+            .lines()
+            .filter_map(|line| serde_json::from_str(line).ok())
+            .filter(|ev: &serde_json::Value| ev["target"] == RETENTION_ARCHIVE_LOG_TARGET)
+            .collect();
+        assert_eq!(events.len(), 1, "expected one archive event in {raw}");
+        let event = &events[0];
+        assert_eq!(event["level"], "WARN");
+        let fields = event["fields"].as_object().unwrap();
+        assert_eq!(fields["message"], RETENTION_ARCHIVE_FAILED_MESSAGE);
+        assert_eq!(fields["event"], RETENTION_ARCHIVE_FAILED_EVENT);
+        assert_eq!(fields["error_class"], "archive_store");
+
+        // sanitize.vrl keeps the event only when `fields` holds exactly these keys.
+        let keys: BTreeSet<&str> = fields.keys().map(String::as_str).collect();
+        assert_eq!(keys, BTreeSet::from(["error_class", "event", "message"]));
+        let vrl = include_str!("../../log-shipper/sanitize.vrl");
+        let vrl_match = vrl
+            .lines()
+            .find(|line| line.contains("msg == __RETENTION_ARCHIVE_FAILED_MESSAGE__"))
+            .expect("sanitize.vrl matches the archive-failed message");
+        assert!(vrl_match.contains(&format!("length(f) == {}", keys.len())));
+        assert!(vrl_match.contains("ra_event == __RETENTION_ARCHIVE_FAILED_EVENT__"));
+        assert!(vrl.contains("ra_event = string(f.event)"));
+        assert!(vrl.contains("ra_class = string(f.error_class)"));
+
+        // diagnostics.json maps the same message to the event code.
+        let diagnostics: serde_json::Value =
+            serde_json::from_str(include_str!("../../log-shipper/diagnostics.json")).unwrap();
+        assert_eq!(
+            diagnostics["exact"][RETENTION_ARCHIVE_FAILED_MESSAGE],
+            RETENTION_ARCHIVE_FAILED_EVENT
+        );
     }
 }
 
