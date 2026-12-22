@@ -20,6 +20,7 @@
     "retention: dead-letter hook delivery prune failed": "retention_dead_letter_prune_failed",
     "retention: signed KV ticket prune failed": "retention_signed_ticket_prune_failed",
     "retention: read-audit archive failed": "retention_archive_failed",
+    "retention sweep summary": "retention_sweep_summary",
     "failed to load tunnel state; tunnel not started": "tunnel_state_load_failed",
     "invalid loopback API address; tunnel not started": "tunnel_address_invalid",
     "failed to load link state; LAN listener not started": "link_state_load_failed",

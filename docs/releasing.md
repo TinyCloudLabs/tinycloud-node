@@ -910,7 +910,9 @@ Before any CVM mutation the workflow requires:
   is refused by the version guard);
 - the main compose, with its one node digest replaced by 64 zeros, to hash
   to the reviewed N0 template
-  **`3d55fe69776bd4f9f569130a54922ae3a08bb64a066e5c65428a05f4f423b4cd`**
+  **`ace8f379763353f321095d6c703d528a92df23a9a963563d5096b2b6b6331b67`**
+  (raw `75e9cda06c582d5171d1bc324d475d166d5a83e5b3e57318c62ab9b73280010e` normalized). Before the `retention_sweep_summary` event in the Vector config, the template was
+  `3d55fe69776bd4f9f569130a54922ae3a08bb64a066e5c65428a05f4f423b4cd`
   (raw `640e2e8c1a1700ca33c412be0335d5ce77e149192786bf21a2374902a0081f4a` normalized). Before replication peer discovery through the node registry (`TINYCLOUD_REPLICATION__REGISTRY_URL`, `TINYCLOUD_REPLICATION__LOG_RETENTION_DAYS`), the template was
   `fba1d3dfeaba20b60c69bc303ea29430ea3f9ed4f822121ac756d48a6be4ae83`
   (raw `4fe534dc90960c763a66cea1569ef9dd528cde264a4ee23791e817e5be025c9d` normalized). Before the host replication turn-on (`TINYCLOUD_REPLICATION__ENABLED`), the template was
@@ -1304,8 +1306,8 @@ gh workflow run docker.yml -R TinyCloudLabs/tinycloud-node --ref main \
 
 The served/OCI identity remains **1.20.6-dstack / e18578ff9162986ddd813259c60f73866e3e60d1**.
 With the template lock on main this redeploys exactly main's raw compose
-`640e2e8c1a1700ca33c412be0335d5ce77e149192786bf21a2374902a0081f4a`
-(main's reviewed N0 compose without the TC-3838 `ssh-gateway` service, with the durable deletion-ledger backup Vector config, Option B Stage 1 partitioned read-audit plus Part 2B bounded retention pruner env settings, the TC-1491 P4.5 `sql_store_plaintext_uploads_enabled` diagnostic, the TC-2518 OpenSSL 3.5 ingress pin, hosted Asymmetric Compute env settings, and host replication turned on with registry peer discovery), whatever digest
+`75e9cda06c582d5171d1bc324d475d166d5a83e5b3e57318c62ab9b73280010e`
+(main's reviewed N0 compose without the TC-3838 `ssh-gateway` service, with the durable deletion-ledger backup Vector config, Option B Stage 1 partitioned read-audit plus Part 2B bounded retention pruner env settings, the TC-1491 P4.5 `sql_store_plaintext_uploads_enabled` diagnostic, the TC-2518 OpenSSL 3.5 ingress pin, hosted Asymmetric Compute env settings, host replication turned on with registry peer discovery, and the `retention_sweep_summary` event in the Vector config), whatever digest
 main's template currently pins. **Since TC-3554 only 1.26.15 or later boots
 on this compose, and only once the database holds the `root_wrap` blob:**
 1.26.14 needs the sidecar this compose lacks,

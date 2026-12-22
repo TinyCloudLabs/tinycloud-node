@@ -224,6 +224,29 @@ if label == "tinycloud-node" {
       retention_archive = {"event": __RETENTION_ARCHIVE_FAILED_EVENT__, "svc": "api", "level": "warn", "error_class": ra_class}
     }
   }
+  # The retention sweep's one summary line per sweep (target `tinycloud::retention_sweep`): info, or warn when a step
+  # failed. Exactly the message, the constant `event`, the declared counters (each a bounded non-negative integer) and
+  # one declared outcome per step. The message is never copied. Anything else leaves retention_sweep null: the info
+  # line is then dropped below, and the warn line falls back to its named count.
+  retention_sweep = null
+  if target == __RETENTION_SWEEP_LOG_TARGET__ && includes(["info", "warn"], level) && msg == __RETENTION_SWEEP_SUMMARY_MESSAGE__ && (string(f.event) ?? "") == __RETENTION_SWEEP_SUMMARY_EVENT__ && length(f) == length(__RETENTION_SWEEP_COUNTERS__) + length(__RETENTION_SWEEP_OUTCOME_FIELDS__) + 2 {
+    rs_values = {}
+    for_each(__RETENTION_SWEEP_COUNTERS__) -> |_index, field| {
+      value = int(get(f, [field]) ?? null) ?? -1
+      if value >= 0 && value <= 9007199254740991 {
+        rs_values = set!(rs_values, [field], value)
+      }
+    }
+    for_each(__RETENTION_SWEEP_OUTCOME_FIELDS__) -> |_index, field| {
+      value = string(get(f, [field]) ?? null) ?? ""
+      if includes(__RETENTION_SWEEP_OUTCOMES__, value) {
+        rs_values = set!(rs_values, [field], value)
+      }
+    }
+    if length(rs_values) == length(__RETENTION_SWEEP_COUNTERS__) + length(__RETENTION_SWEEP_OUTCOME_FIELDS__) {
+      retention_sweep = merge(rs_values, {"event": __RETENTION_SWEEP_SUMMARY_EVENT__, "svc": "api", "level": level})
+    }
+  }
   if target == "tinycloud::request" && level == "info" && msg == "request" {
     method = string!(f.method)
     if includes(["TRACE", "CONNECT"], method) { method = "<other>" }
@@ -319,6 +342,8 @@ if label == "tinycloud-node" {
     out = ledger_backup
   } else if is_object(retention_archive) {
     out = retention_archive
+  } else if is_object(retention_sweep) {
+    out = retention_sweep
   } else {
     if !includes(["warn", "error"], level) { abort }
     code = "unclassified"

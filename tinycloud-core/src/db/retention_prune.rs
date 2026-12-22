@@ -288,8 +288,9 @@ pub(super) const FAMILIES_PER_LOCK: usize = 25;
 /// holders are admitted between groups.
 pub(super) const INTER_GROUP_PAUSE: std::time::Duration = std::time::Duration::from_millis(50);
 
-/// Soft wall-time budget of one sweep. Checked between batches and between
-/// lock transactions; the remaining work is left for the next sweep.
+/// Soft wall-time budget of one sweep. Checked between batches, between
+/// discovery pages (before each page's read, family load and pre-check) and
+/// between lock transactions; the remaining work is left for the next sweep.
 pub(super) const SWEEP_WALL_TIME_BUDGET: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// PostgreSQL lock wait cap of a prune transaction, set before its purge lock.
@@ -416,6 +417,28 @@ pub(super) struct DiscoveryCursor {
 pub(super) struct SelectedBatch {
     pub(super) families: Vec<ApprovedFamily>,
     pub(super) scanned: u64,
+    /// Discovery ended early because the sweep budget was spent. The cursor
+    /// stays before the first id not yet admitted.
+    pub(super) stopped: bool,
+}
+
+/// Budget gate for the discovery of one batch. With `pacer` set, a page
+/// stops before its read, its family load and its pre-check once the sweep
+/// budget is spent; the first page is exempt when `first_page_exempt` is
+/// set, so every sweep makes progress.
+#[derive(Clone, Copy)]
+struct DiscoveryBudget<'a> {
+    pacer: Option<&'a SweepPacer>,
+    first_page_exempt: bool,
+}
+
+impl DiscoveryBudget<'_> {
+    fn spent(&self, page: u32) -> bool {
+        if self.first_page_exempt && page == 0 {
+            return false;
+        }
+        self.pacer.is_some_and(SweepPacer::budget_spent)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -1225,10 +1248,50 @@ pub(super) async fn select_batch<C: ConnectionTrait>(
         page_rows,
         max_pages,
         &revoked_candidates,
+        DiscoveryBudget {
+            pacer: None,
+            first_page_exempt: false,
+        },
     )
     .await
 }
 
+/// [`select_batch`] stopping once `pacer`'s budget is spent. The first page
+/// runs regardless when `first_page_exempt` is set.
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn select_batch_budgeted<C: ConnectionTrait>(
+    conn: &C,
+    cursor: &mut DiscoveryCursor,
+    expired_before: OffsetDateTime,
+    batch_rows: u64,
+    page_rows: u64,
+    max_pages: u32,
+    pacer: &SweepPacer,
+    first_page_exempt: bool,
+) -> Result<SelectedBatch, DbErr> {
+    let revoked_candidates = if conn.get_database_backend() == DbBackend::Postgres {
+        load_revoked_delegation_candidates(conn, expired_before).await?
+    } else {
+        Vec::new()
+    };
+    select_batch_with_revoked(
+        conn,
+        cursor,
+        expired_before,
+        batch_rows,
+        page_rows,
+        max_pages,
+        &revoked_candidates,
+        DiscoveryBudget {
+            pacer: Some(pacer),
+            first_page_exempt,
+        },
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn select_batch_with_revoked<C: ConnectionTrait>(
     conn: &C,
     cursor: &mut DiscoveryCursor,
@@ -1237,12 +1300,17 @@ async fn select_batch_with_revoked<C: ConnectionTrait>(
     page_rows: u64,
     max_pages: u32,
     revoked_candidates: &[Hash],
+    budget: DiscoveryBudget<'_>,
 ) -> Result<SelectedBatch, DbErr> {
     let mut batch = SelectedBatch::default();
     let mut rows = 0u64;
     let mut admitted = HashSet::new();
-    for _ in 0..max_pages {
+    for page_index in 0..max_pages {
         if cursor.exhausted {
+            break;
+        }
+        if budget.spent(page_index) {
+            batch.stopped = true;
             break;
         }
         let page = discover_page(
@@ -1260,7 +1328,19 @@ async fn select_batch_with_revoked<C: ConnectionTrait>(
         if page.is_empty() {
             break;
         }
+        // The cursor moves past an id of this page only once it is evaluated,
+        // so a page dropped here is read again by a later batch or sweep.
+        if budget.spent(page_index) {
+            cursor.exhausted = false;
+            batch.stopped = true;
+            break;
+        }
         let families = load_families(conn, &page).await?;
+        if budget.spent(page_index) {
+            cursor.exhausted = false;
+            batch.stopped = true;
+            break;
+        }
         let mut approved: Vec<Option<ApprovedFamily>> =
             evaluate_families(conn, families, expired_before)
                 .await?
@@ -1532,8 +1612,9 @@ async fn prune_family_group_in(
 ///
 /// Pacing ([`PrunePacing::default`]): lock transactions are
 /// [`INTER_GROUP_PAUSE`] apart, and the sweep ends once it has run for
-/// [`SWEEP_WALL_TIME_BUDGET`] (checked between batches and between lock
-/// transactions). On PostgreSQL each lock transaction first sets
+/// [`SWEEP_WALL_TIME_BUDGET`] (checked between batches, before each
+/// discovery page's read, family load and pre-check after the sweep's first
+/// page, and between lock transactions). On PostgreSQL each lock transaction first sets
 /// [`PRUNE_LOCK_TIMEOUT_SQL`]; a transaction that reaches it (SQLSTATE
 /// `55P03`) is rolled back and the sweep ends. Either way the rows deleted so
 /// far are returned and the rest is left for the next sweep.
@@ -1613,6 +1694,8 @@ pub(super) async fn prune_expired_delegations_paced<C: ConnectionTrait + Transac
         if index > 0 && pacer.budget_spent() {
             break;
         }
+        // The first page of a sweep always runs, so every sweep makes
+        // progress; later pages stop once the budget is spent.
         let batch = select_batch_with_revoked(
             conn,
             &mut cursor,
@@ -1621,10 +1704,14 @@ pub(super) async fn prune_expired_delegations_paced<C: ConnectionTrait + Transac
             page_rows,
             DISCOVERY_PAGES_PER_BATCH,
             &revoked_candidates,
+            DiscoveryBudget {
+                pacer: Some(&pacer),
+                first_page_exempt: index == 0,
+            },
         )
         .await?;
         if batch.families.is_empty() {
-            if cursor.exhausted {
+            if cursor.exhausted || batch.stopped {
                 break;
             }
             continue;
@@ -1639,7 +1726,7 @@ pub(super) async fn prune_expired_delegations_paced<C: ConnectionTrait + Transac
         )
         .await?;
         deleted += groups.deleted;
-        if groups.stopped {
+        if groups.stopped || batch.stopped {
             break;
         }
     }
