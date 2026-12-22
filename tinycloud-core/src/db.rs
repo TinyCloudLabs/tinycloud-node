@@ -21873,12 +21873,21 @@ mod replicated_auth_tests {
         assert!(is_compute_root_refusal(db.delegate(parsed(&child)).await));
         assert!(!stored(&conn, &child).await);
 
-        // An ordinary parent is still accepted.
-        let grant = signed_delegation_with_facts(&owner, &session_did, &resource, &[], None);
+        // An ordinary parent is still accepted. Both are signed from one
+        // `now`, so the child never expires after its parent when a second
+        // passes between the two signings.
+        let now = OffsetDateTime::now_utc().unix_timestamp();
+        let grant = signed_delegation(&owner, &session_did, &resource, &[], now - 60, now + 600);
         assert!(db.delegate(parsed(&grant)).await.is_ok());
         let grant_cid = crate::hash::hash(&grant).to_cid(0x55);
-        let child =
-            signed_delegation_with_facts(&session, &other_did, &resource, &[grant_cid], None);
+        let child = signed_delegation(
+            &session,
+            &other_did,
+            &resource,
+            &[grant_cid],
+            now - 60,
+            now + 600,
+        );
         assert!(db.delegate(parsed(&child)).await.is_ok());
         let grant_row = delegation::Entity::find_by_id(crate::hash::hash(&grant))
             .one(&conn)
