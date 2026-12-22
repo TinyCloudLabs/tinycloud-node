@@ -788,7 +788,16 @@ its branch policy before any workflow that names it runs.
      `git log main --format='%H %T' | grep "$(git rev-parse <old>^{tree})"`.
 
 3. **Verify.** The workflow itself polls `node.tinycloud.xyz/version` and the
-   Policy/v3 routes. Then check by hand:
+   Policy/v3 routes. A CVM can need longer to start than the 300 s ready wait
+   of `phala deploy --wait`. When that wait ends first, the deploy step keeps
+   polling the node's own `/healthz` (2xx) and `/version` (`.version` equal to
+   the version being deployed) every 10 s for up to
+   `NODE_READY_EXTRA_WAIT_SECONDS` (a `deploy-phala` job setting, 600 s), then
+   continues into the quota restore and the compose capture as usual
+   (`scripts/ci/wait-node-version.sh`, tested by
+   `scripts/ci/test-wait-node-version.sh`). If the node does not answer healthy
+   at that version in time, or the deploy fails in any other way, the step
+   fails as before. Then check by hand:
 
    - `/info` reports the new version and the expected feature set:
 
