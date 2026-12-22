@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.26.50](https://github.com/TinyCloudLabs/tinycloud-node/compare/v1.26.49...v1.26.50) - 2026-12-22
+
+### Fixed
+
+- *(retention)* The retention sweep paces delegation pruning: 25 families per purge-lock transaction (was 250), a 50 ms pause between lock transactions, a 60 s soft budget per sweep and, on PostgreSQL, a 2 s lock timeout per lock transaction; a sweep that hits the budget or the lock timeout returns what it deleted and the next sweep continues. A tick missed while a sweep runs fires once when it ends instead of in a burst ([#918](https://github.com/TinyCloudLabs/tinycloud-node/pull/918))
+
+### Changed
+
+- *(storage)* The store-separation checks at startup and in `--validate-config` compare S3 buckets by name across endpoint forms, and also compare the read-audit archive bucket with the purge ledger and deletion ledger backup buckets while the archive is enabled ([#916](https://github.com/TinyCloudLabs/tinycloud-node/pull/916))
+
 ## [1.26.49](https://github.com/TinyCloudLabs/tinycloud-node/compare/v1.26.48...v1.26.49) - 2026-12-21
 
 ### Added
