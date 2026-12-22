@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.26.51](https://github.com/TinyCloudLabs/tinycloud-node/compare/v1.26.50...v1.26.51) - 2026-12-22
+
+### Changed
+
+- *(retention)* The retention sweep checks its wall-time budget between discovery pages and before each step of the expired-delegation prune, and before each reference-probe chunk of the invocation parent-edge prune; the first page or window of a sweep always runs, so every sweep makes progress. The first sweep starts 150 s after startup (`RETENTION_START_DELAY`), away from the renewal scheduler. Each sweep logs one `retention_sweep_summary` line with its elapsed time and, per step, its duration, rows deleted and outcome; the log shipper forwards it. The production compose pins the updated log-shipper config ([#922](https://github.com/TinyCloudLabs/tinycloud-node/pull/922))
+- *(ci)* When the 300 s ready wait of `phala deploy --wait` ends before the CVM reports ready, the production deploy keeps polling the node's `/healthz` and `/version` for up to 600 s and continues once the node answers healthy at the deployed version ([#921](https://github.com/TinyCloudLabs/tinycloud-node/pull/921))
+
 ## [1.26.50](https://github.com/TinyCloudLabs/tinycloud-node/compare/v1.26.49...v1.26.50) - 2026-12-22
 
 ### Fixed
