@@ -21,7 +21,7 @@ With INFO logging enabled, Rocket emits one `tinycloud::request` completion even
 | `pool_wait_ms` | Nonnegative numeric elapsed time inside actual pooled-connection acquisition |
 | `query_time_ms` | Nonnegative numeric driver execution elapsed time; not database CPU time |
 | `query_count` | Nonnegative integer execution-attempt count, including failed attempts and awaited transaction controls |
-| `lock_wait_ms` | Nonnegative numeric milliseconds awaiting per-space sequence, per-key KV object, and shared/exclusive chain guards; excludes holding time, bounded at 24 hours |
+| `lock_wait_ms` | Nonnegative numeric milliseconds awaiting per-space sequence, per-key KV object, and shared/exclusive chain guards, or the first artifact inventory scan (SQL/DuckDB); excludes holding time, bounded at 24 hours |
 | `sql_queue_ms` | Nonnegative numeric milliseconds a request waited in a SQL database's queue: the per-database operation lock plus its joined hydration; separate from `lock_wait_ms`; status below 400 only; bounded at 24 hours |
 | `slowest_stmt_ms` | Optional numeric milliseconds of the request's slowest single SQL statement, including transaction controls; bounded at 24 hours, absent when no statement ran |
 | `slowest_stmt_op` | Optional closed operation label (`select`, `insert`, `update`, `delete`, `begin`, `commit`, `rollback`, `lock`, `other`); absent when no statement ran |
@@ -40,8 +40,8 @@ A request answered with a 5xx carries `error_code` on its `node_request` event, 
 
 | Code | Origin |
 | --- | --- |
-| `db_error` | A database error other than a timeout (lost connection, refused or failed statement, serialization failure, an SQL commit failure) |
-| `db_timeout` | The pool gave no connection in time or was closed, or the server cancelled the statement at its timeout |
+| `db_error` | A database error other than a timeout (lost connection, refused or failed statement, serialization failure, an SQL commit failure), or the last artifact inventory scan that succeeded is over 15 minutes old |
+| `db_timeout` | The pool gave no connection in time or was closed, or the server cancelled the statement at its timeout, or no artifact inventory scan has succeeded since startup |
 | `db_busy` | The SQL/DuckDB database stayed busy past a wait bound (`sql_busy`) |
 | `req_timeout` | The `/invoke` deadline was reached before any write began |
 | `read_audit` | A read's audit record was not confirmed |

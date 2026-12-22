@@ -1287,13 +1287,19 @@ where
         self.writer_lock.clone()
     }
 
+    /// Start the artifact inventory scans behind [`Self::effective_database_fence`],
+    /// so that the first request finds an answer. Does not wait for a scan.
+    pub fn start_artifact_inventory(&self) {
+        self.database_fence_cache.start(&self.candidate_conn);
+    }
+
     /// Check the configured, metadata, and unmigrated-artifact SQL/DuckDB fences.
     pub async fn effective_database_fence(
         &self,
         configured: bool,
     ) -> Result<bool, crate::database_migration::MigrationError> {
         self.database_fence_cache
-            .check(&self.conn, configured)
+            .check(&self.candidate_conn, configured)
             .await
     }
 }

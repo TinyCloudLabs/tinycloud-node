@@ -2989,6 +2989,49 @@ mod tests {
         assert_eq!(DataPlaneError::from(error), DataPlaneError::Storage);
     }
 
+    /// Without a successful artifact inventory scan a named SQL read is
+    /// unavailable, and works again after one.
+    #[tokio::test]
+    async fn named_sql_store_is_unavailable_without_an_artifact_inventory() {
+        use tinycloud_core::{
+            database_artifacts::SeaOrmDatabaseArtifactRepository,
+            sea_orm::{ConnectionTrait, Database},
+            sea_orm_migration::MigratorTrait,
+        };
+        let conn = Database::connect("sqlite::memory:").await.unwrap();
+        tinycloud_core::migrations::Migrator::up(&conn, None)
+            .await
+            .unwrap();
+        conn.execute_unprepared("ALTER TABLE database_legacy_artifact RENAME TO moved")
+            .await
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let store = SqlNamedStore {
+            service: Arc::new(SqlService::new(
+                dir.path().display().to_string(),
+                0,
+                Arc::new(SeaOrmDatabaseArtifactRepository::new(conn.clone())),
+            )),
+            space_name: "test".into(),
+            conn: conn.clone().into(),
+            write_fence: false,
+            fence_cache: Arc::new(Default::default()),
+            registry: None,
+        };
+        assert_eq!(store.check_fence().await, Err(PortError::Unavailable));
+
+        conn.execute_unprepared("ALTER TABLE moved RENAME TO database_legacy_artifact")
+            .await
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(60), async {
+            while store.check_fence().await.is_err() {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .expect("a later scan succeeds");
+    }
+
     /// TC-2481: with registry admission configured, a holder's named SQL read
     /// is refused for a space this node is not listed for, before the SQL
     /// service is reached (the same read without a registry reaches it).
