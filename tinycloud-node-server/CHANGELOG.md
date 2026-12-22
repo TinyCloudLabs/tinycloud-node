@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.26.52](https://github.com/TinyCloudLabs/tinycloud-node/compare/v1.26.51...v1.26.52) - 2026-12-22
+
+### Changed
+
+- *(database)* SQL and DuckDB requests no longer run the inventory scan of artifacts from before the identity migration. One background task per process runs it at boot, without delaying readiness, and again when the last answer is 30 s old; requests use the last answer meanwhile. If scans keep failing, a clear answer is used for up to 15 minutes from the start of its scan. With no usable answer, SQL and DuckDB requests get `503` `unavailable_retryable` with `Retry-After: 1`; a request waits up to 2 s for the first scan. Each scan logs one `artifact_inventory_scan` line with its duration, row count and outcome ([#927](https://github.com/TinyCloudLabs/tinycloud-node/pull/927))
+
+### Fixed
+
+- *(retention)* The read-audit archive failure warning carries its `message` field, so the log shipper forwards it as `retention_archive_failed` with its `error_class` ([#923](https://github.com/TinyCloudLabs/tinycloud-node/pull/923))
+
 ## [1.26.51](https://github.com/TinyCloudLabs/tinycloud-node/compare/v1.26.50...v1.26.51) - 2026-12-22
 
 ### Changed
