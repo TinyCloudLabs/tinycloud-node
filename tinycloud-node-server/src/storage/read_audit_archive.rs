@@ -1,11 +1,15 @@
 //! S3 and local-filesystem stores for verified Option B read-audit archives.
 //!
 //! Mirrors the separation and safety conventions of [`super::purge_ledger`]:
-//! the archive bucket or directory must stay separate from block storage,
+//! the archive bucket or directory must stay separate from block storage, its
+//! bucket also from the purge ledger and deletion ledger backup buckets,
 //! credentials are redacted in `Debug`, and every upload verifies exact size
 //! and SHA-256 integrity before Postgres partition/row deletion is permitted.
 
-use super::purge_ledger::DataStoreLocation;
+use super::{
+    deletion_ledger_backup::DeletionLedgerBackupConfig,
+    purge_ledger::{same_s3_bucket, DataStoreLocation, PurgeLedgerConfig},
+};
 use aws_sdk_s3::{
     config::{Credentials, Region},
     error::ProvideErrorMetadata,
@@ -79,10 +83,8 @@ impl ReadAuditArchiveStoreConfig {
             {
                 Err("retention.read_audit_archive.store: set both access_key_id and secret_access_key, or neither".into())
             }
-            (Self::S3(archive), DataStoreLocation::S3 { bucket, endpoint })
-                if archive.bucket == *bucket
-                    && archive.endpoint.as_ref().map(ToString::to_string)
-                        == endpoint.map(ToString::to_string) =>
+            (Self::S3(archive), DataStoreLocation::S3 { bucket, .. })
+                if same_s3_bucket(&archive.bucket, bucket) =>
             {
                 Err("retention.read_audit_archive.store.bucket must not be the block storage bucket".into())
             }
@@ -102,6 +104,30 @@ impl ReadAuditArchiveStoreConfig {
             }
             _ => Ok(()),
         }
+    }
+
+    /// Refuse an archive bucket that is also the purge ledger bucket or the
+    /// deletion ledger backup bucket. Only S3 stores are compared. The backup
+    /// checks its own bucket against the purge ledger.
+    pub fn validate_separate_from_ledgers(
+        &self,
+        purge_ledger: Option<&PurgeLedgerConfig>,
+        backup: Option<&DeletionLedgerBackupConfig>,
+    ) -> Result<(), String> {
+        let Self::S3(archive) = self else {
+            return Ok(());
+        };
+        if let Some(PurgeLedgerConfig::S3(ledger)) = purge_ledger {
+            if same_s3_bucket(&archive.bucket, &ledger.bucket) {
+                return Err("retention.read_audit_archive.store.bucket must not be the purge ledger bucket (storage.purge_ledger.bucket)".into());
+            }
+        }
+        if let Some(DeletionLedgerBackupConfig::S3(backup)) = backup {
+            if same_s3_bucket(&archive.bucket, &backup.bucket) {
+                return Err("retention.read_audit_archive.store.bucket must not be the deletion ledger backup bucket (encryption_network.deletion_ledger_backup.bucket)".into());
+            }
+        }
+        Ok(())
     }
 
     pub async fn open(&self) -> Result<ReadAuditArchiveStoreHandle, ArchiveStoreError> {
@@ -903,6 +929,70 @@ mod tests {
             path: "/srv/tinycloud/read-audit-archive".into(),
         };
         assert!(ok_fs.validate_separate_from(&fs_data).is_ok());
+    }
+
+    fn check_s3(archive: (&str, Option<&str>), blocks: (&str, Option<&str>)) -> Result<(), String> {
+        let endpoint: Option<Uri> = blocks.1.map(|e| e.parse().unwrap());
+        ReadAuditArchiveStoreConfig::S3(S3ReadAuditArchiveConfig {
+            bucket: archive.0.into(),
+            endpoint: archive.1.map(|e| e.parse().unwrap()),
+            region: None,
+            access_key_id: None,
+            secret_access_key: None,
+        })
+        .validate_separate_from(&DataStoreLocation::S3 {
+            bucket: blocks.0,
+            endpoint: endpoint.as_ref(),
+        })
+    }
+
+    #[test]
+    fn archive_bucket_name_is_compared_with_and_without_an_endpoint() {
+        let explicit = Some("https://s3.us-west-1.amazonaws.com");
+        for (archive, blocks) in [(None, explicit), (explicit, None)] {
+            assert_eq!(
+                check_s3(("node-data", archive), ("node-data", blocks)).unwrap_err(),
+                "retention.read_audit_archive.store.bucket must not be the block storage bucket",
+                "{archive:?} {blocks:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn archive_bucket_name_is_compared_across_regional_and_default_endpoints() {
+        let default = Some("https://s3.amazonaws.com");
+        let regional = Some("https://s3.us-west-1.amazonaws.com");
+        for (archive, blocks) in [(default, regional), (regional, default)] {
+            assert!(
+                check_s3(("node-data", archive), ("node-data", blocks)).is_err(),
+                "{archive:?} {blocks:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn archive_bucket_name_is_compared_without_surrounding_whitespace() {
+        assert!(check_s3((" node-data\n", None), ("node-data", None)).is_err());
+        assert!(check_s3(("node-data", None), ("\tnode-data ", None)).is_err());
+    }
+
+    #[test]
+    fn archive_accepts_a_different_bucket_name_on_every_endpoint_form() {
+        let endpoints = [
+            None,
+            Some("https://s3.amazonaws.com"),
+            Some("https://s3.us-west-1.amazonaws.com"),
+            Some("http://127.0.0.1:9000"),
+        ];
+        for archive in endpoints {
+            for blocks in endpoints {
+                assert_eq!(
+                    check_s3(("node-read-audit", archive), ("node-data", blocks)),
+                    Ok(()),
+                    "{archive:?} {blocks:?}"
+                );
+            }
+        }
     }
 
     #[derive(Clone, Default)]

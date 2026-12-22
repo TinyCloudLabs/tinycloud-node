@@ -313,6 +313,8 @@ impl Config {
     }
 
     /// Validate Option B read-audit archive configuration against block storage and at-rest encryption.
+    /// While the archive is enabled, its S3 bucket must also differ from the purge ledger bucket and
+    /// the deletion ledger backup bucket.
     pub fn validate_retention_read_audit_archive(&self) -> Result<(), String> {
         if self.retention.read_audit_archive.enabled && !crate::at_rest::enabled(&self.at_rest) {
             return Err(
@@ -321,7 +323,15 @@ impl Config {
             );
         }
         self.retention
-            .validate_read_audit_archive(&self.storage.data_store_location())
+            .validate_read_audit_archive(&self.storage.data_store_location())?;
+        let archive = &self.retention.read_audit_archive;
+        match &archive.store {
+            Some(store) if archive.enabled => store.validate_separate_from_ledgers(
+                self.storage.purge_ledger.as_ref(),
+                self.encryption_network.deletion_ledger_backup.as_ref(),
+            ),
+            _ => Ok(()),
+        }
     }
 
     /// Fail closed unless at-rest encryption is configured before `[sql_store]` uploads run,
@@ -4100,6 +4110,157 @@ encryption_key = "{key}"
                 encryption_key: Some(key),
             });
         assert!(local_cfg.validate_deletion_ledger_backup().is_err());
+    }
+
+    /// An S3 store as `(bucket, endpoint)`.
+    type BucketForm = (&'static str, Option<&'static str>);
+
+    /// A node with S3 blocks and the given S3 stores.
+    fn node_with_s3_stores(
+        archive: Option<BucketForm>,
+        purge_ledger: Option<BucketForm>,
+        backup: Option<BucketForm>,
+    ) -> Config {
+        use crate::storage::{
+            deletion_ledger_backup::{
+                BackupEncryptionKey, DeletionLedgerBackupConfig, S3DeletionLedgerBackupConfig,
+            },
+            purge_ledger::S3PurgeLedgerConfig,
+            read_audit_archive::{ReadAuditArchiveStoreConfig, S3ReadAuditArchiveConfig},
+        };
+        let uri = |endpoint: Option<&str>| endpoint.map(|e| e.parse().unwrap());
+
+        let mut config = Config::default();
+        config.storage.blocks = BlockConfig::A(S3BlockConfig {
+            bucket: "node-data".into(),
+            endpoint: None,
+        });
+        config.at_rest.mode = tinycloud_core::at_rest::AtRestMode::Encrypt;
+        if let Some((bucket, endpoint)) = archive {
+            config.retention.read_audit_archive.enabled = true;
+            config.retention.read_audit_archive.retention_days = Some(30);
+            config.retention.read_audit_archive.store =
+                Some(ReadAuditArchiveStoreConfig::S3(S3ReadAuditArchiveConfig {
+                    bucket: bucket.into(),
+                    endpoint: uri(endpoint),
+                    region: None,
+                    access_key_id: None,
+                    secret_access_key: None,
+                }));
+        }
+        config.storage.purge_ledger = purge_ledger.map(|(bucket, endpoint)| {
+            PurgeLedgerConfig::S3(S3PurgeLedgerConfig {
+                bucket: bucket.into(),
+                endpoint: uri(endpoint),
+                region: None,
+                access_key_id: None,
+                secret_access_key: None,
+            })
+        });
+        if let Some((bucket, endpoint)) = backup {
+            config.encryption_network.deletion_ledger_path =
+                Some("/var/lib/tinycloud/ledger/deletions.jsonl".into());
+            config.encryption_network.deletion_ledger_backup = Some(
+                DeletionLedgerBackupConfig::S3(S3DeletionLedgerBackupConfig {
+                    bucket: bucket.into(),
+                    endpoint: uri(endpoint),
+                    region: None,
+                    access_key_id: None,
+                    secret_access_key: None,
+                    prefix: None,
+                    encryption_key: Some(BackupEncryptionKey::new(
+                        "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20",
+                    )),
+                }),
+            );
+        }
+        config
+    }
+
+    /// The checks `--validate-config` and startup run, as one error text.
+    fn resolve_error(config: &Config) -> Option<String> {
+        crate::resolve_runtime_config(config)
+            .err()
+            .map(|error| format!("{error:#}"))
+    }
+
+    const EQUAL_BUCKET_FORMS: [(BucketForm, BucketForm); 5] = [
+        (("shared", None), ("shared", None)),
+        (("shared", None), ("shared", Some("http://127.0.0.1:9000"))),
+        (("shared", Some("http://127.0.0.1:9000")), ("shared", None)),
+        (
+            ("shared", Some("https://s3.amazonaws.com")),
+            ("shared", Some("https://s3.us-west-1.amazonaws.com")),
+        ),
+        ((" shared", None), ("shared ", None)),
+    ];
+
+    #[test]
+    fn archive_and_purge_ledger_need_different_buckets() {
+        for (archive, ledger) in EQUAL_BUCKET_FORMS {
+            assert_eq!(
+                resolve_error(&node_with_s3_stores(Some(archive), Some(ledger), None)).as_deref(),
+                Some("retention.read_audit_archive.store.bucket must not be the purge ledger bucket (storage.purge_ledger.bucket)"),
+                "{archive:?} {ledger:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn archive_and_deletion_ledger_backup_need_different_buckets() {
+        for (archive, backup) in EQUAL_BUCKET_FORMS {
+            assert_eq!(
+                resolve_error(&node_with_s3_stores(Some(archive), None, Some(backup))).as_deref(),
+                Some("retention.read_audit_archive.store.bucket must not be the deletion ledger backup bucket (encryption_network.deletion_ledger_backup.bucket)"),
+                "{archive:?} {backup:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn deletion_ledger_backup_and_purge_ledger_need_different_buckets() {
+        for (backup, ledger) in EQUAL_BUCKET_FORMS {
+            assert_eq!(
+                resolve_error(&node_with_s3_stores(None, Some(ledger), Some(backup))).as_deref(),
+                Some("encryption_network.deletion_ledger_backup.bucket must not be the purge ledger bucket"),
+                "{backup:?} {ledger:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn stores_with_their_own_buckets_resolve_together_in_pairs_and_alone() {
+        let archive = Some(("node-read-audit", None));
+        let ledger = Some((
+            "node-purge-ledger",
+            Some("https://s3.us-west-1.amazonaws.com"),
+        ));
+        let backup = Some(("node-ledger-backups", Some("http://127.0.0.1:9000")));
+        for (archive, ledger, backup) in [
+            (archive, ledger, backup),
+            (archive, ledger, None),
+            (archive, None, backup),
+            (None, ledger, backup),
+            (archive, None, None),
+            (None, ledger, None),
+            (None, None, backup),
+        ] {
+            assert_eq!(
+                resolve_error(&node_with_s3_stores(archive, ledger, backup)),
+                None,
+                "{archive:?} {ledger:?} {backup:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_disabled_archive_is_not_compared_with_the_ledger_buckets() {
+        let shared = Some(("shared", None));
+        for (ledger, backup) in [(shared, None), (None, shared)] {
+            let mut config = node_with_s3_stores(shared, ledger, backup);
+            config.retention.read_audit_archive.enabled = false;
+            assert_eq!(resolve_error(&config), None, "{ledger:?} {backup:?}");
+        }
     }
 
     #[test]

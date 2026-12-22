@@ -182,7 +182,7 @@ Option B keeps **all** read-audit logs (both owner self-reads and delegated read
 
 ### S3 Bucket, IAM Setup, and 365-Day Lifecycle Expiration
 
-Create a dedicated S3 archive bucket separate from the block storage bucket (`storage.blocks`), with versioning and server-side encryption enabled. Configure an S3 lifecycle rule to expire archived objects and noncurrent versions after **365 days** (`Expiration = 365 days`, `NoncurrentVersionExpiration = 365 days`, applied across the archive bucket / prefix). Grant the node archive credential only:
+Create a dedicated S3 archive bucket separate from the block storage bucket (`storage.blocks`), the purge ledger bucket (`storage.purge_ledger`) and the deletion ledger backup bucket (`encryption_network.deletion_ledger_backup`), with versioning and server-side encryption enabled. Configure an S3 lifecycle rule to expire archived objects and noncurrent versions after **365 days** (`Expiration = 365 days`, `NoncurrentVersionExpiration = 365 days`, applied across the archive bucket / prefix). Grant the node archive credential only:
 
 ```json
 {
@@ -234,7 +234,7 @@ Example S3 Lifecycle Configuration (365-day expiration including noncurrent vers
 | `TINYCLOUD_RETENTION__READ_AUDIT_ARCHIVE__MAX_PART_UNCOMPRESSED_BYTES` | `33554432` | Maximum uncompressed JSONL bytes (`32 MiB`) per `.jsonl.gz.tce1` part bundle (`>= 1`). |
 | `TINYCLOUD_RETENTION__READ_AUDIT_ARCHIVE__PREFIX` | `read-audit/v1/` | S3 key prefix for `.jsonl.gz.tce1` part bundles, `.manifest.json` sidecars, and `.index.json` partition indexes. |
 | `TINYCLOUD_RETENTION__READ_AUDIT_ARCHIVE__STORE__TYPE` | unset (`None`) | Archive store backend (`S3` or `Local`). |
-| `TINYCLOUD_RETENTION__READ_AUDIT_ARCHIVE__STORE__BUCKET` | unset | Dedicated S3 bucket name (must differ from `storage.blocks`). |
+| `TINYCLOUD_RETENTION__READ_AUDIT_ARCHIVE__STORE__BUCKET` | unset | Dedicated S3 bucket name. It must differ from the `storage.blocks`, `storage.purge_ledger` and `encryption_network.deletion_ledger_backup` bucket names, also when the endpoints differ. |
 | `TINYCLOUD_RETENTION__READ_AUDIT_ARCHIVE__STORE__REGION` | unset | Optional AWS/S3 region override. |
 | `TINYCLOUD_RETENTION__READ_AUDIT_ARCHIVE__STORE__ENDPOINT` | unset | Optional S3-compatible endpoint URL. |
 | `TINYCLOUD_RETENTION__READ_AUDIT_ARCHIVE__STORE__ACCESS_KEY_ID` | unset | Optional dedicated archive access key ID (must pair with secret key). |

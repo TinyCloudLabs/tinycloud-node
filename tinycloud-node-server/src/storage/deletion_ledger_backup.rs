@@ -37,7 +37,7 @@ use tinycloud_core::encryption_network::deletion_ledger::{
 };
 use zeroize::{Zeroize, Zeroizing};
 
-use super::purge_ledger::DataStoreLocation;
+use super::purge_ledger::{same_s3_bucket, DataStoreLocation};
 
 pub const DEFAULT_PREFIX: &str = "_deletion-ledger-backup/";
 pub const MANIFEST_VERSION: u32 = 1;
@@ -425,19 +425,6 @@ fn validate_key(prefix: &str, key: &str) -> Result<(), BackupError> {
     Ok(())
 }
 
-fn normalized_endpoint(endpoint: Option<&Uri>) -> Option<String> {
-    endpoint.map(|uri| uri.to_string().trim_end_matches('/').to_owned())
-}
-
-fn same_s3_bucket(
-    backup: &S3DeletionLedgerBackupConfig,
-    bucket: &str,
-    endpoint: Option<&Uri>,
-) -> bool {
-    backup.bucket.trim() == bucket.trim()
-        && normalized_endpoint(backup.endpoint.as_ref()) == normalized_endpoint(endpoint)
-}
-
 fn check_non_overlapping_dir(
     backup: &Path,
     other: &Path,
@@ -506,6 +493,7 @@ impl DeletionLedgerBackupConfig {
 
     /// Refuses storage overlapping the block store, the purge ledger store, or
     /// the live `deletion_ledger_path`.
+    /// S3 stores are compared by bucket name, whatever the endpoints.
     pub fn validate_separate_from(
         &self,
         data: &DataStoreLocation<'_>,
@@ -514,8 +502,8 @@ impl DeletionLedgerBackupConfig {
     ) -> Result<(), String> {
         self.validate_syntax()?;
         match (self, data) {
-            (Self::S3(backup), DataStoreLocation::S3 { bucket, endpoint })
-                if same_s3_bucket(backup, bucket, *endpoint) =>
+            (Self::S3(backup), DataStoreLocation::S3 { bucket, .. })
+                if same_s3_bucket(&backup.bucket, bucket) =>
             {
                 return Err(
                     "encryption_network.deletion_ledger_backup.bucket must not be the block storage bucket"
@@ -533,8 +521,8 @@ impl DeletionLedgerBackupConfig {
         }
         if let Some(purge) = purge_ledger {
             match (self, purge) {
-                (Self::S3(backup), DataStoreLocation::S3 { bucket, endpoint })
-                    if same_s3_bucket(backup, bucket, *endpoint) =>
+                (Self::S3(backup), DataStoreLocation::S3 { bucket, .. })
+                    if same_s3_bucket(&backup.bucket, bucket) =>
                 {
                     return Err(
                         "encryption_network.deletion_ledger_backup.bucket must not be the purge ledger bucket"
@@ -1767,6 +1755,96 @@ mod tests {
                 None,
             )
             .is_err());
+    }
+
+    /// Checks a backup bucket against the block store, then against the purge
+    /// ledger beside an unrelated block store.
+    fn check_s3(
+        backup: (&str, Option<&str>),
+        other: (&str, Option<&str>),
+    ) -> [Result<(), String>; 2] {
+        let cfg = DeletionLedgerBackupConfig::S3(S3DeletionLedgerBackupConfig {
+            bucket: backup.0.into(),
+            endpoint: backup.1.map(|e| e.parse().unwrap()),
+            region: None,
+            access_key_id: None,
+            secret_access_key: None,
+            prefix: None,
+            encryption_key: Some(test_key()),
+        });
+        let endpoint: Option<Uri> = other.1.map(|e| e.parse().unwrap());
+        let other = DataStoreLocation::S3 {
+            bucket: other.0,
+            endpoint: endpoint.as_ref(),
+        };
+        let unrelated = DataStoreLocation::S3 {
+            bucket: "unrelated-blocks",
+            endpoint: None,
+        };
+        [
+            cfg.validate_separate_from(&other, None, None),
+            cfg.validate_separate_from(&unrelated, None, Some(&other)),
+        ]
+    }
+
+    #[test]
+    fn backup_bucket_name_is_compared_with_and_without_an_endpoint() {
+        let explicit = Some("https://s3.us-west-1.amazonaws.com");
+        for (backup, other) in [(None, explicit), (explicit, None)] {
+            let [blocks, purge] = check_s3(("node-data", backup), ("node-data", other));
+            assert_eq!(
+                blocks.unwrap_err(),
+                "encryption_network.deletion_ledger_backup.bucket must not be the block storage bucket",
+                "{backup:?} {other:?}"
+            );
+            assert_eq!(
+                purge.unwrap_err(),
+                "encryption_network.deletion_ledger_backup.bucket must not be the purge ledger bucket",
+                "{backup:?} {other:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn backup_bucket_name_is_compared_across_regional_and_default_endpoints() {
+        let default = Some("https://s3.amazonaws.com");
+        let regional = Some("https://s3.us-west-1.amazonaws.com");
+        for (backup, other) in [(default, regional), (regional, default)] {
+            for checked in check_s3(("node-data", backup), ("node-data", other)) {
+                assert!(checked.is_err(), "{backup:?} {other:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn backup_bucket_name_is_compared_without_surrounding_whitespace() {
+        let explicit = Some("http://127.0.0.1:9000");
+        for (backup, other) in [(" node-data\n", "node-data"), ("node-data", "\tnode-data ")] {
+            for endpoint in [None, explicit] {
+                for checked in check_s3((backup, None), (other, endpoint)) {
+                    assert!(checked.is_err(), "{backup:?} {other:?} {endpoint:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn backup_accepts_a_different_bucket_name_on_every_endpoint_form() {
+        let endpoints = [
+            None,
+            Some("https://s3.amazonaws.com"),
+            Some("https://s3.us-west-1.amazonaws.com"),
+            Some("http://127.0.0.1:9000"),
+        ];
+        for backup in endpoints {
+            for other in endpoints {
+                assert_eq!(
+                    check_s3(("node-ledger-backups", backup), ("node-data", other)),
+                    [Ok(()), Ok(())],
+                    "{backup:?} {other:?}"
+                );
+            }
+        }
     }
 
     #[tokio::test]

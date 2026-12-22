@@ -326,6 +326,116 @@ fn ledger_keys_env_takes_the_json_form_only() {
     assert!(String::from_utf8_lossy(&half.stderr).contains("together, or neither"));
 }
 
+#[test]
+fn validate_config_needs_a_bucket_of_its_own_for_every_s3_store() {
+    let secret = base64::encode_config([0x42; 32], base64::URL_SAFE_NO_PAD);
+    let key = base64::encode_config(
+        (0..32u8).map(|b| b * 5 + 3).collect::<Vec<_>>(),
+        base64::STANDARD,
+    );
+    // Blocks and the backup name their endpoints; the other stores use the
+    // default one.
+    let check = |archive: &str, ledger: &str, backup: &str| {
+        let output = run_tinycloud(
+            &["--validate-config"],
+            &[
+                ("TINYCLOUD_KEYS__TYPE", "static"),
+                ("TINYCLOUD_KEYS__SECRET", &secret),
+                ("TINYCLOUD_STORAGE__BLOCKS__TYPE", "S3"),
+                ("TINYCLOUD_STORAGE__BLOCKS__BUCKET", "node-data"),
+                (
+                    "TINYCLOUD_STORAGE__BLOCKS__ENDPOINT",
+                    "https://s3.us-west-1.amazonaws.com",
+                ),
+                ("TINYCLOUD_STORAGE__PURGE_LEDGER__TYPE", "S3"),
+                ("TINYCLOUD_STORAGE__PURGE_LEDGER__BUCKET", ledger),
+                ("TINYCLOUD_AT_REST__ROOT_SOURCE", "env"),
+                ("TINYCLOUD_AT_REST_ROOT_KEY", &key),
+                ("TINYCLOUD_RETENTION__READ_AUDIT_ARCHIVE__ENABLED", "true"),
+                (
+                    "TINYCLOUD_RETENTION__READ_AUDIT_ARCHIVE__RETENTION_DAYS",
+                    "30",
+                ),
+                ("TINYCLOUD_RETENTION__READ_AUDIT_ARCHIVE__STORE__TYPE", "S3"),
+                (
+                    "TINYCLOUD_RETENTION__READ_AUDIT_ARCHIVE__STORE__BUCKET",
+                    archive,
+                ),
+                (
+                    "TINYCLOUD_ENCRYPTION_NETWORK__DELETION_LEDGER_PATH",
+                    "/var/lib/tinycloud/ledger/deletions.jsonl",
+                ),
+                (
+                    "TINYCLOUD_ENCRYPTION_NETWORK__DELETION_LEDGER_BACKUP__TYPE",
+                    "S3",
+                ),
+                (
+                    "TINYCLOUD_ENCRYPTION_NETWORK__DELETION_LEDGER_BACKUP__BUCKET",
+                    backup,
+                ),
+                (
+                    "TINYCLOUD_ENCRYPTION_NETWORK__DELETION_LEDGER_BACKUP__ENDPOINT",
+                    "http://127.0.0.1:9000",
+                ),
+                (
+                    "TINYCLOUD_ENCRYPTION_NETWORK__DELETION_LEDGER_BACKUP__ENCRYPTION_KEY",
+                    &key,
+                ),
+            ],
+        );
+        (
+            output.status.code(),
+            String::from_utf8_lossy(&output.stderr).into_owned(),
+        )
+    };
+
+    let (code, stderr) = check("node-read-audit", "node-purge-ledger", "node-backups");
+    assert_eq!(code, Some(0), "{stderr}");
+    for (archive, ledger, backup, message) in [
+        (
+            "node-read-audit",
+            "node-data",
+            "node-backups",
+            "storage.purge_ledger.bucket must not be the block storage bucket",
+        ),
+        (
+            "node-data",
+            "node-purge-ledger",
+            "node-backups",
+            "retention.read_audit_archive.store.bucket must not be the block storage bucket",
+        ),
+        (
+            "node-read-audit",
+            "node-purge-ledger",
+            "node-data",
+            "encryption_network.deletion_ledger_backup.bucket must not be the block storage bucket",
+        ),
+        (
+            "shared",
+            "shared",
+            "node-backups",
+            "retention.read_audit_archive.store.bucket must not be the purge ledger bucket",
+        ),
+        (
+            "shared",
+            "node-purge-ledger",
+            "shared",
+            "retention.read_audit_archive.store.bucket must not be the deletion ledger backup bucket",
+        ),
+        (
+            "node-read-audit",
+            "shared",
+            "shared",
+            "encryption_network.deletion_ledger_backup.bucket must not be the purge ledger bucket",
+        ),
+    ] {
+        let (code, stderr) = check(archive, ledger, backup);
+        assert_eq!(code, Some(1), "{message}: {stderr}");
+        assert_eq!(stderr.matches("must not be the").count(), 1, "{stderr}");
+        assert!(stderr.contains(message), "{stderr}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn lifecycle_on_accepts_a_purge_that_the_spawned_worker_completes() {
     let Some((url, db)) = scoped_postgres("lifecycle_on_accepts_a_purge").await else {
