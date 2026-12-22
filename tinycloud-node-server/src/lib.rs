@@ -1550,6 +1550,12 @@ async fn app_with_control_inner(
             })
             .transpose()?,
     );
+    // SQL and DuckDB requests need a first artifact inventory. Nothing else
+    // does, so startup and readiness do not wait for it. A configured write
+    // fence answers without one.
+    if !tinycloud_config.database.write_fence {
+        tinycloud.start_artifact_inventory();
+    }
     // TC-2871: with lifecycle on, every space data path consults the fence,
     // and the fence refuses all space traffic until reconciliation succeeds.
     let tinycloud = match &lifecycle {

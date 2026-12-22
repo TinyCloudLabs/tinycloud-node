@@ -4,11 +4,14 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::Path,
-    time::{Duration, Instant},
+    sync::Arc,
+    time::Duration,
 };
 
+use futures::FutureExt;
+use rand::Rng;
 use sea_orm::{
-    sea_query::{Expr, Query},
+    sea_query::{Expr, Query, SimpleExpr},
     ActiveModelTrait,
     ActiveValue::Set,
     ColumnTrait, ConnectionTrait, DatabaseConnection, DbErr, EntityTrait, IdenStatic, Iterable,
@@ -17,11 +20,14 @@ use sea_orm::{
 use sea_orm_migration::SchemaManager;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use sqlx_core::request_telemetry::LockTimer;
+use tokio::{sync::watch, task::AbortHandle, time::Instant};
 
 use crate::{
     at_rest::DataKeyProvider,
     database_artifacts::{open_row, DatabaseArtifactError},
     database_identity::{legacy_duckdb_name, legacy_sql_name, logical_name},
+    db_pool::{transient_error_class, CLIENT_STATEMENT_TIMEOUT},
     models::{
         abilities, database_alias, database_artifact, database_identity_fence,
         database_legacy_artifact,
@@ -34,6 +40,13 @@ use crate::{
 pub enum MigrationError {
     #[error(transparent)]
     Database(#[from] DbErr),
+    /// [`EffectiveFenceCache`] has no successful scan yet. Retryable.
+    #[error("SQL is temporarily unavailable, retry")]
+    InventoryPending,
+    /// The last successful scan of [`EffectiveFenceCache`] is too old to use.
+    /// Retryable.
+    #[error("SQL is temporarily unavailable, retry")]
+    InventoryExpired,
     #[error("invalid service, space, path or physical name")]
     InvalidIdentity,
     #[error("legacy artifact is not quarantined or does not exist")]
@@ -213,8 +226,7 @@ fn artifact_identity_query() -> sea_orm::Select<database_artifact::Entity> {
         .column(database_artifact::Column::Name)
 }
 
-/// SQL/DuckDB artifacts with no registered legacy row. Digest names are still in the result;
-/// `has_unmigrated_artifacts` excludes them with the exact `is_digest_name` rule.
+/// SQL/DuckDB artifacts with no registered legacy row, digest names included.
 fn unregistered_artifact_query() -> sea_orm::Select<database_artifact::Entity> {
     use database_artifact::{Column as Artifact, Entity as ArtifactTable};
     use database_legacy_artifact::{Column as Legacy, Entity as LegacyTable};
@@ -239,6 +251,30 @@ fn unregistered_artifact_query() -> sea_orm::Select<database_artifact::Entity> {
         )
         .not(),
     )
+}
+
+/// [`is_digest_name`] as a database predicate, so the database leaves out the digest names
+/// instead of returning them all. It may only ever match names that `is_digest_name` accepts:
+/// a match hides the row from the scan. A row it does not match still goes through
+/// `is_digest_name`, so missing one only costs a returned row.
+///
+/// `None` where string comparison cannot be made exact.
+fn digest_name_filter(backend: sea_orm::DatabaseBackend) -> Option<SimpleExpr> {
+    match backend {
+        // `ltrim` strips every leading character of the set, so nothing is left only if all 64
+        // are lowercase hex. This is about three times cheaper than the regular expression.
+        sea_orm::DatabaseBackend::Postgres => Some(Expr::cust(
+            r#"("database_artifact"."name" COLLATE "C" = 'v2n' OR (octet_length("database_artifact"."name") = 67 AND left("database_artifact"."name", 3) COLLATE "C" = 'v2d' AND ltrim(substr("database_artifact"."name", 4), '0123456789abcdef') COLLATE "C" = ''))"#,
+        )),
+        // GLOB is always case-sensitive and compares code points. Like `substr`, it stops at an
+        // embedded NUL, but here all 67 characters must match first, and the byte length rules
+        // out anything after them.
+        sea_orm::DatabaseBackend::Sqlite => Some(Expr::cust(format!(
+            r#"("database_artifact"."name" COLLATE BINARY = 'v2n' OR (length(CAST("database_artifact"."name" AS BLOB)) = 67 AND "database_artifact"."name" GLOB 'v2d{}'))"#,
+            "[0-9a-f]".repeat(64)
+        ))),
+        sea_orm::DatabaseBackend::MySql => None,
+    }
 }
 
 fn artifact_name_query(
@@ -451,21 +487,38 @@ pub async fn require_fence<C: ConnectionTrait>(conn: &C) -> Result<(), Migration
 pub async fn has_unmigrated_artifacts<C: ConnectionTrait>(
     conn: &C,
 ) -> Result<bool, MigrationError> {
-    if conn.get_database_backend() == sea_orm::DatabaseBackend::MySql {
-        // MySQL's usual collations compare strings case- and accent-insensitively, so a
-        // database-side match could hide an artifact the exact comparison below would flag.
-        return has_unmigrated_artifacts_exact(conn).await;
-    }
-    // PostgreSQL (deterministic collations) and SQLite (BINARY) compare these keys byte for
-    // byte, so one anti-join replaces transferring both tables on every check.
-    let unregistered: Vec<(String, String, String)> =
-        unregistered_artifact_query().into_tuple().all(conn).await?;
-    Ok(unregistered.iter().any(|row| !is_digest_name(&row.2)))
+    Ok(scan_unmigrated_artifacts(conn).await?.unmigrated)
 }
 
-async fn has_unmigrated_artifacts_exact<C: ConnectionTrait>(
+struct ArtifactScan {
+    unmigrated: bool,
+    /// Rows the database returned.
+    rows: usize,
+}
+
+async fn scan_unmigrated_artifacts<C: ConnectionTrait>(conn: &C) -> Result<ArtifactScan, DbErr> {
+    let Some(digest_name) = digest_name_filter(conn.get_database_backend()) else {
+        // MySQL's usual collations compare strings case- and accent-insensitively, so a
+        // database-side match could hide an artifact the exact comparison below would flag.
+        return scan_unmigrated_artifacts_exact(conn).await;
+    };
+    // PostgreSQL (deterministic collations) and SQLite (BINARY) compare these keys byte for
+    // byte, so one anti-join replaces transferring both tables. There is no `LIMIT`: it would
+    // make the answer rest on the database predicate alone instead of on `is_digest_name`.
+    let unregistered: Vec<(String, String, String)> = unregistered_artifact_query()
+        .filter(digest_name.not())
+        .into_tuple()
+        .all(conn)
+        .await?;
+    Ok(ArtifactScan {
+        unmigrated: unregistered.iter().any(|row| !is_digest_name(&row.2)),
+        rows: unregistered.len(),
+    })
+}
+
+async fn scan_unmigrated_artifacts_exact<C: ConnectionTrait>(
     conn: &C,
-) -> Result<bool, MigrationError> {
+) -> Result<ArtifactScan, DbErr> {
     let registered: BTreeSet<(String, String, String)> = database_legacy_artifact::Entity::find()
         .select_only()
         .column(database_legacy_artifact::Column::Service)
@@ -478,18 +531,36 @@ async fn has_unmigrated_artifacts_exact<C: ConnectionTrait>(
         .collect();
     let rows: Vec<(String, String, String)> =
         artifact_identity_query().into_tuple().all(conn).await?;
-    Ok(rows
-        .into_iter()
-        .any(|row| !is_digest_name(&row.2) && !registered.contains(&row)))
+    Ok(ArtifactScan {
+        unmigrated: rows
+            .iter()
+            .any(|row| !is_digest_name(&row.2) && !registered.contains(row)),
+        rows: registered.len() + rows.len(),
+    })
 }
 
-/// How long `EffectiveFenceCache` reuses a legacy-artifact scan (TC-1274).
+/// The age up to which `EffectiveFenceCache` normally uses a legacy-artifact
+/// scan (TC-1274).
 ///
 /// This was 1 s, so while the durable fence was off every SQL/DuckDB request
 /// more than 1 s after the last one re-ran `has_unmigrated_artifacts`, an
 /// anti-join over every artifact row (~12% of the database's query CPU).
 ///
-/// Why 60 s of staleness is safe:
+/// A background task scans again at half this age, so while scans succeed no
+/// request meets an older answer. When they fail or are slow, the last scan
+/// decides, by its result and its age (`Inventory::verdict`):
+/// - `false` ("no unregistered legacy artifact") is used until it is
+///   `LEGACY_SCAN_MAX_AGE` (15 min) old. Then requests get a retryable 503
+///   until a scan succeeds.
+/// - `true` is used until a later scan succeeds and returns `false`. It never
+///   expires and never gives way to an older `false`.
+/// - With no successful scan since the start, requests wait briefly for the
+///   running one, then get a retryable 503.
+///
+/// Ages count from the start of the last successful scan. A failed, timed-out
+/// or cancelled scan changes neither the answer nor its age.
+///
+/// Why this staleness is safe:
 /// - **What the boolean gates.** `true` (a SQL/DuckDB artifact with a
 ///   non-digest name and no `database_legacy_artifact` row) makes every
 ///   SQL/DuckDB `/invoke`, and the share-email SQL store, answer 503 before
@@ -503,65 +574,293 @@ async fn has_unmigrated_artifacts_exact<C: ConnectionTrait>(
 ///   cache. `fence on` takes effect at once, and `apply`, `set_alias` and
 ///   `clear_alias` all require that row, so every migration step runs behind a
 ///   live fence. `set_fence(false)` runs its own uncached scan.
-/// - **Stale `false` (the unsafe direction) needs a writer this binary does
-///   not have.** Artifact names come from `logical_name` (an N2 digest) or
-///   from an alias, which `resolve` returns only when its legacy row is
-///   registered; the legacy selector exists for N3's inventory only. So the
-///   answer turns from `false` to `true` only if an older release or a restore
-///   writes an unregistered legacy artifact. For up to 60 s requests for that
-///   path then resolve to its digest name (an empty database) instead of
-///   503. That is the 1 s window made longer, and it overwrites nothing. A
-///   digest artifact created in the window makes the later `apply` fail with
-///   `Collision` for the operator to resolve.
+/// - **What turns `false` into `true`.** Artifact names come from
+///   `logical_name` (an N2 digest) or from an alias, which `resolve` returns
+///   only when its legacy row is registered; the legacy selector exists for
+///   N3's inventory only. So only a row this binary does not write, from an
+///   older release or a restore, changes the answer. The next successful scan
+///   reports it.
 /// - **Stale `true` is fail-closed.** After the last legacy artifact is
-///   registered, requests keep getting a retryable 503 for at most 60 s, and
-///   only while the durable fence is off.
+///   registered, requests keep getting a 503 until the next successful scan,
+///   and only while the durable fence is off.
 /// - **Restarts and instances.** The cache lives in the process
-///   (`SpaceDatabase`) and starts empty, so a restarted node scans on its
-///   first request. A migration run or the `tinycloud-sql-identity` CLI is
-///   another process and does not invalidate it; nothing above needs that.
-///   Nodes sharing one database each hold their own entry, each at most 60 s
-///   stale. Entries are aged from the start of their scan.
+///   (`SpaceDatabase`) and starts empty; the node starts the first scan at
+///   boot, before it serves requests, and does not wait for it. A migration
+///   run or the `tinycloud-sql-identity` CLI is another process and does not
+///   invalidate it; nothing above needs that. Nodes sharing one database each
+///   hold their own entry, with the same bounds.
 pub const LEGACY_SCAN_TTL: Duration = Duration::from_secs(60);
+
+/// The oldest `false` a request may still use while scans fail or are slow.
+const LEGACY_SCAN_MAX_AGE: Duration = Duration::from_secs(15 * 60);
+
+/// The longest a request waits for the first successful scan.
+const LEGACY_SCAN_FIRST_WAIT: Duration = Duration::from_secs(2);
+
+/// Age at which the background task replaces an answer. The other half of the
+/// TTL leaves room for one scan that runs into the 20 s client statement limit
+/// and a retry after it.
+const LEGACY_SCAN_REFRESH_AGE: Duration = Duration::from_secs(LEGACY_SCAN_TTL.as_secs() / 2);
+
+/// Bound on one scan, including its wait for a pool connection. Above the 20 s
+/// client statement limit, so a slow scan is not cut short by this one.
+const LEGACY_SCAN_LIMIT: Duration = Duration::from_secs(30);
+
+/// Pause after a failed scan before jitter, doubled per consecutive failure up
+/// to `LEGACY_SCAN_BACKOFF_MAX`. Also the least pause after a successful scan.
+const LEGACY_SCAN_BACKOFF: Duration = Duration::from_secs(1);
+const LEGACY_SCAN_BACKOFF_MAX: Duration = Duration::from_secs(60);
+
+/// Every failed scan from this age of the last successful one on also logs
+/// `artifact_inventory_stale`.
+const LEGACY_SCAN_STALE_AGE: Duration = Duration::from_secs(5 * 60);
+
+/// The result of one successful scan.
+#[derive(Clone, Copy, Debug)]
+struct InventoryAnswer {
+    /// The scan's start; the answer's age counts from here.
+    started: Instant,
+    unmigrated: bool,
+}
+
+#[derive(Debug, Default)]
+struct Inventory {
+    /// The last successful scan.
+    answer: Option<InventoryAnswer>,
+    /// Consecutive failed scans since then.
+    failures: u32,
+    /// The background task is pausing after a failed scan.
+    backing_off: bool,
+    /// When the first scan of this process started.
+    first_scan: Option<Instant>,
+    /// The channel that announces each finished scan (closed once the
+    /// background task is gone), and the handle that stops the task.
+    refresher: Option<(watch::Receiver<()>, AbortHandle)>,
+    /// Requests that waited for the scan now running, and since when.
+    waiters: usize,
+    waiting_since: Option<Instant>,
+}
+
+impl Inventory {
+    /// What a request gets from the last scans: whether it is fenced, or a
+    /// retryable error. `None` means it waits for the running scan. This is the
+    /// only place that decides how a missing or old answer is treated.
+    fn verdict(&self) -> Option<Result<bool, MigrationError>> {
+        match self.answer {
+            Some(answer) if answer.unmigrated => Some(Ok(true)),
+            Some(answer) if answer.started.elapsed() <= LEGACY_SCAN_MAX_AGE => Some(Ok(false)),
+            Some(_) => Some(Err(MigrationError::InventoryExpired)),
+            None if self.backing_off => Some(Err(MigrationError::InventoryPending)),
+            None => None,
+        }
+    }
+
+    /// Age of the last successful scan, or of the first scan while none has
+    /// succeeded.
+    fn age(&self) -> Duration {
+        self.answer
+            .map(|answer| answer.started)
+            .or(self.first_scan)
+            .map_or(Duration::ZERO, |since| since.elapsed())
+    }
+}
 
 /// Caches only the expensive legacy-artifact inventory. The durable metadata
 /// fence is read on every check, so turning it on takes effect even while an
 /// earlier "unfenced" inventory result is cached.
-#[derive(Debug)]
+///
+/// The scans run in one background task per cache, which [`Self::start`] or the
+/// first request starts and which runs until the cache is dropped. So at most
+/// one scan runs at a time, on one pool connection, and a dropped request
+/// neither cancels a scan nor strands the other requests waiting for it. The
+/// state lock is never held across an await.
+#[derive(Debug, Default)]
 pub struct EffectiveFenceCache {
-    legacy: tokio::sync::Mutex<Option<(Instant, bool)>>,
-    ttl: Duration,
+    inventory: Arc<parking_lot::Mutex<Inventory>>,
 }
 
-impl Default for EffectiveFenceCache {
-    fn default() -> Self {
-        Self {
-            legacy: tokio::sync::Mutex::new(None),
-            ttl: LEGACY_SCAN_TTL,
+impl Drop for EffectiveFenceCache {
+    /// The task only reads, so it can stop at any point.
+    fn drop(&mut self) {
+        if let Some((_, task)) = &self.inventory.lock().refresher {
+            task.abort();
         }
     }
 }
 
 impl EffectiveFenceCache {
-    /// Check the durable fence on every call and refresh the legacy scan after its TTL.
-    pub async fn check<C: ConnectionTrait>(
-        &self,
-        conn: &C,
-        configured: bool,
-    ) -> Result<bool, MigrationError> {
+    /// Start scanning in the background, unless that already runs. Returns
+    /// without waiting for a scan.
+    pub fn start<C>(&self, conn: &C)
+    where
+        C: ConnectionTrait + Clone + Send + 'static,
+    {
+        self.ensure_refresher(&mut self.inventory.lock(), conn);
+    }
+
+    /// Check the configured and the durable fence on every call, then the
+    /// cached inventory (`Inventory::verdict`).
+    pub async fn check<C>(&self, conn: &C, configured: bool) -> Result<bool, MigrationError>
+    where
+        C: ConnectionTrait + Clone + Send + 'static,
+    {
         if configured || metadata_fenced(conn).await? {
             return Ok(true);
         }
-        let mut cached = self.legacy.lock().await;
-        if let Some((checked_at, fenced)) = *cached {
-            if checked_at.elapsed() < self.ttl {
-                return Ok(fenced);
+        let mut scanned = {
+            let mut inventory = self.inventory.lock();
+            self.ensure_refresher(&mut inventory, conn);
+            if let Some(verdict) = inventory.verdict() {
+                return verdict;
+            }
+            inventory.waiters += 1;
+            inventory.waiting_since.get_or_insert_with(Instant::now);
+            let (scanned, _) = inventory.refresher.as_ref().expect("started above");
+            let mut scanned = scanned.clone();
+            // Scans are announced under this lock, so the next change is the
+            // scan that runs now.
+            scanned.mark_unchanged();
+            scanned
+        };
+        let _wait = LockTimer::new();
+        let first_scan = async {
+            // An error means the task is gone; the next request starts another.
+            while scanned.changed().await.is_ok() {
+                if let Some(verdict) = self.inventory.lock().verdict() {
+                    return verdict;
+                }
+            }
+            Err(MigrationError::InventoryPending)
+        };
+        tokio::time::timeout(LEGACY_SCAN_FIRST_WAIT, first_scan)
+            .await
+            .unwrap_or(Err(MigrationError::InventoryPending))
+    }
+
+    /// Start the background task if there is none, or if it is gone (its
+    /// runtime has shut down).
+    fn ensure_refresher<C>(&self, inventory: &mut Inventory, conn: &C)
+    where
+        C: ConnectionTrait + Clone + Send + 'static,
+    {
+        let running = inventory
+            .refresher
+            .as_ref()
+            .is_some_and(|(scanned, _)| scanned.has_changed().is_ok());
+        if running {
+            return;
+        }
+        let (announce, scanned) = watch::channel(());
+        let task = tokio::spawn(refresh_inventory(
+            Arc::clone(&self.inventory),
+            announce,
+            conn.clone(),
+        ));
+        inventory.refresher = Some((scanned, task.abort_handle()));
+        inventory.backing_off = false;
+    }
+}
+
+/// The background task of [`EffectiveFenceCache`]: scan, record, pause.
+async fn refresh_inventory<C: ConnectionTrait>(
+    inventory: Arc<parking_lot::Mutex<Inventory>>,
+    announce: watch::Sender<()>,
+    conn: C,
+) {
+    loop {
+        let started = Instant::now();
+        inventory.lock().first_scan.get_or_insert(started);
+        // The timeout drops the scan, so its connection must not be reused.
+        let scan = sqlx_core::pool::close_on_cancel(
+            std::panic::AssertUnwindSafe(scan_unmigrated_artifacts(&conn)).catch_unwind(),
+        );
+        let result = match tokio::time::timeout(LEGACY_SCAN_LIMIT, scan).await {
+            Ok(Ok(result)) => result,
+            Ok(Err(_)) => Err(DbErr::Custom("artifact inventory scan panicked".into())),
+            Err(_) => Err(DbErr::Custom(CLIENT_STATEMENT_TIMEOUT.into())),
+        };
+        let next = {
+            let mut inventory = inventory.lock();
+            record_scan(&mut inventory, started, result);
+            announce.send_replace(());
+            if inventory.failures == 0 {
+                (started + LEGACY_SCAN_REFRESH_AGE).max(Instant::now() + LEGACY_SCAN_BACKOFF)
+            } else {
+                Instant::now() + scan_backoff(inventory.failures)
+            }
+        };
+        tokio::time::sleep_until(next).await;
+        inventory.lock().backing_off = false;
+    }
+}
+
+/// The pause after the `failures`th consecutive failure: between half and all
+/// of the doubled, capped base.
+fn scan_backoff(failures: u32) -> Duration {
+    let base = LEGACY_SCAN_BACKOFF
+        .saturating_mul(2u32.saturating_pow(failures.saturating_sub(1)))
+        .min(LEGACY_SCAN_BACKOFF_MAX);
+    base.mul_f64(rand::thread_rng().gen_range(0.5..=1.0))
+}
+
+/// Record and log one finished scan. Only a successful one changes the answer.
+/// The log lines carry counts, durations and fixed words only.
+fn record_scan(inventory: &mut Inventory, started: Instant, result: Result<ArtifactScan, DbErr>) {
+    let duration_ms = started.elapsed().as_millis() as u64;
+    let waiters = std::mem::take(&mut inventory.waiters) as u64;
+    let longest_wait_ms = inventory.waiting_since.take().map_or(0, |since| {
+        since.elapsed().min(LEGACY_SCAN_FIRST_WAIT).as_millis() as u64
+    });
+    match result {
+        Ok(scan) => {
+            inventory.answer = Some(InventoryAnswer {
+                started,
+                unmigrated: scan.unmigrated,
+            });
+            let failures = std::mem::take(&mut inventory.failures) as u64;
+            tracing::info!(
+                event = "artifact_inventory_scan",
+                outcome = if scan.unmigrated {
+                    "unregistered"
+                } else {
+                    "clear"
+                },
+                duration_ms,
+                rows = scan.rows as u64,
+                waiters,
+                longest_wait_ms,
+                failures,
+                "artifact inventory scanned"
+            );
+        }
+        Err(error) => {
+            inventory.failures = inventory.failures.saturating_add(1);
+            inventory.backing_off = true;
+            let error_class = transient_error_class(&error).unwrap_or("other");
+            let failures = inventory.failures as u64;
+            let age = inventory.age();
+            let age_ms = age.as_millis() as u64;
+            tracing::info!(
+                event = "artifact_inventory_scan",
+                outcome = "failed",
+                error_class,
+                duration_ms,
+                waiters,
+                longest_wait_ms,
+                failures,
+                age_ms,
+                "artifact inventory scan failed"
+            );
+            if age >= LEGACY_SCAN_STALE_AGE {
+                tracing::info!(
+                    event = "artifact_inventory_stale",
+                    error_class,
+                    failures,
+                    age_ms,
+                    "artifact inventory is stale"
+                );
             }
         }
-        let scan_started = Instant::now();
-        let fenced = has_unmigrated_artifacts(conn).await?;
-        *cached = Some((scan_started, fenced));
-        Ok(fenced)
     }
 }
 
@@ -1938,9 +2237,34 @@ mod tests {
         conn.close().await.unwrap();
     }
 
-    /// The scan is reused for `LEGACY_SCAN_TTL`, measured on the monotonic
-    /// clock from the start of the scan, and re-run after it. The entry's
-    /// timestamp is moved instead of sleeping the TTL.
+    /// Let `by` pass on the tokio clock without sleeping. The clock runs normally again
+    /// afterwards, so that real database calls do not race paused timers.
+    async fn pass_time(by: Duration) {
+        tokio::time::pause();
+        tokio::time::advance(by).await;
+        tokio::time::resume();
+    }
+
+    /// Let the answer reach the refresh age, and wait for the background task to replace it.
+    async fn next_scan(cache: &EffectiveFenceCache) {
+        let last = cache.inventory.lock().answer.unwrap().started;
+        pass_time(LEGACY_SCAN_REFRESH_AGE).await;
+        wait_for(cache, |inventory| inventory.answer.unwrap().started != last).await;
+    }
+
+    /// Wait, in real time, for the background task's next database call.
+    async fn wait_for(cache: &EffectiveFenceCache, reached: impl Fn(&Inventory) -> bool) {
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while !reached(&cache.inventory.lock()) {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .expect("the background task scans again");
+    }
+
+    /// The scan is reused until its refresh age, measured on the monotonic clock from the
+    /// start of the scan, and then re-run in the background, within `LEGACY_SCAN_TTL`.
     #[tokio::test]
     async fn effective_fence_reuses_a_legacy_scan_for_the_ttl_and_rescans_after_it() {
         use sea_orm::Database;
@@ -1949,7 +2273,6 @@ mod tests {
         let conn = Database::connect("sqlite::memory:").await.unwrap();
         crate::migrations::Migrator::up(&conn, None).await.unwrap();
         let cache = EffectiveFenceCache::default();
-        let aged = |age: Duration| Instant::now().checked_sub(age).expect("monotonic clock");
 
         assert!(!cache.check(&conn, false).await.unwrap());
         artifact("sql", "test-space", "threads")
@@ -1957,25 +2280,26 @@ mod tests {
             .await
             .unwrap();
 
-        cache.legacy.lock().await.as_mut().unwrap().0 =
-            aged(LEGACY_SCAN_TTL - Duration::from_secs(5));
+        const EARLY: Duration = Duration::from_secs(5);
+        pass_time(LEGACY_SCAN_REFRESH_AGE - EARLY).await;
         assert!(
             !cache.check(&conn, false).await.unwrap(),
-            "a scan younger than the TTL is reused"
+            "a scan younger than the refresh age is reused"
         );
 
-        cache.legacy.lock().await.as_mut().unwrap().0 =
-            aged(LEGACY_SCAN_TTL + Duration::from_secs(1));
+        let first_scan = cache.inventory.lock().answer.unwrap().started;
+        next_scan(&cache).await;
         assert!(
             cache.check(&conn, false).await.unwrap(),
-            "a scan older than the TTL is re-run and sees the new artifact"
+            "a scan past the refresh age is re-run and sees the new artifact"
         );
-        let (checked_at, fenced) = cache.legacy.lock().await.unwrap();
-        assert!(fenced);
+        let answer = cache.inventory.lock().answer.unwrap();
+        assert!(answer.unmigrated);
         assert!(
-            checked_at.elapsed() < Duration::from_secs(5),
+            answer.started.elapsed() < Duration::from_secs(5),
             "the re-run is timestamped now"
         );
+        assert!(answer.started - first_scan < LEGACY_SCAN_TTL);
     }
 
     #[tokio::test]
@@ -1991,10 +2315,7 @@ mod tests {
         .await
         .unwrap();
         crate::migrations::Migrator::up(&conn, None).await.unwrap();
-        let cache = EffectiveFenceCache {
-            legacy: tokio::sync::Mutex::new(None),
-            ttl: Duration::from_secs(60),
-        };
+        let cache = EffectiveFenceCache::default();
         assert!(!cache.check(&conn, false).await.unwrap());
         database_artifact::ActiveModel {
             service: Set("sql".into()),
@@ -2022,7 +2343,7 @@ mod tests {
         .await
         .unwrap();
         assert!(!cache.check(&conn, false).await.unwrap(), "scan is cached");
-        cache.legacy.lock().await.as_mut().unwrap().0 = Instant::now() - Duration::from_secs(61);
+        next_scan(&cache).await;
         assert!(
             cache.check(&conn, false).await.unwrap(),
             "unmigrated artifact fences"
@@ -2035,7 +2356,7 @@ mod tests {
         .insert(&conn)
         .await
         .unwrap();
-        cache.legacy.lock().await.as_mut().unwrap().0 = Instant::now() - Duration::from_secs(61);
+        next_scan(&cache).await;
         assert!(
             !cache.check(&conn, false).await.unwrap(),
             "migration clears auto fence"
@@ -2051,6 +2372,710 @@ mod tests {
             cache.check(&conn, true).await.unwrap(),
             "configured fence is immediate"
         );
+    }
+
+    /// A connection whose fence row is absent and whose inventory scan is scripted. It does no
+    /// I/O, so tests can run on the paused clock.
+    #[derive(Clone, Debug)]
+    struct ScriptedScans(Arc<Script>);
+
+    #[derive(Debug)]
+    struct Script {
+        behavior: parking_lot::Mutex<Behavior>,
+        /// Start time of every scan.
+        starts: parking_lot::Mutex<Vec<Instant>>,
+        running: std::sync::atomic::AtomicUsize,
+        most_running: std::sync::atomic::AtomicUsize,
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum Behavior {
+        Succeed(Duration),
+        Fail(Duration),
+        Hang,
+        Panic,
+    }
+
+    impl ScriptedScans {
+        fn new(behavior: Behavior) -> Self {
+            Self(Arc::new(Script {
+                behavior: parking_lot::Mutex::new(behavior),
+                starts: Default::default(),
+                running: Default::default(),
+                most_running: Default::default(),
+            }))
+        }
+
+        fn set(&self, behavior: Behavior) {
+            *self.0.behavior.lock() = behavior;
+        }
+
+        fn scans(&self) -> usize {
+            self.0.starts.lock().len()
+        }
+
+        fn most_running(&self) -> usize {
+            self.0
+                .most_running
+                .load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        /// Seconds between the starts of consecutive scans.
+        fn gaps(&self) -> Vec<u64> {
+            let starts = self.0.starts.lock();
+            starts
+                .windows(2)
+                .map(|pair| (pair[1] - pair[0]).as_secs())
+                .collect()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ConnectionTrait for ScriptedScans {
+        fn get_database_backend(&self) -> sea_orm::DatabaseBackend {
+            sea_orm::DatabaseBackend::Sqlite
+        }
+
+        async fn execute(&self, _: sea_orm::Statement) -> Result<sea_orm::ExecResult, DbErr> {
+            unreachable!("the fence check only reads")
+        }
+
+        async fn execute_unprepared(&self, _: &str) -> Result<sea_orm::ExecResult, DbErr> {
+            unreachable!("the fence check only reads")
+        }
+
+        async fn query_one(
+            &self,
+            _: sea_orm::Statement,
+        ) -> Result<Option<sea_orm::QueryResult>, DbErr> {
+            Ok(None)
+        }
+
+        async fn query_all(
+            &self,
+            _: sea_orm::Statement,
+        ) -> Result<Vec<sea_orm::QueryResult>, DbErr> {
+            use std::sync::atomic::Ordering::SeqCst;
+
+            struct Running<'a>(&'a Script);
+            impl Drop for Running<'_> {
+                fn drop(&mut self) {
+                    self.0.running.fetch_sub(1, SeqCst);
+                }
+            }
+
+            self.0.starts.lock().push(Instant::now());
+            let running = self.0.running.fetch_add(1, SeqCst) + 1;
+            self.0.most_running.fetch_max(running, SeqCst);
+            let _running = Running(&self.0);
+            let behavior = *self.0.behavior.lock();
+            match behavior {
+                Behavior::Succeed(after) => {
+                    tokio::time::sleep(after).await;
+                    Ok(vec![])
+                }
+                Behavior::Fail(after) => {
+                    tokio::time::sleep(after).await;
+                    Err(DbErr::Custom("scripted failure".into()))
+                }
+                Behavior::Hang => std::future::pending().await,
+                Behavior::Panic => panic!("scripted panic"),
+            }
+        }
+    }
+
+    const fn secs(secs: u64) -> Duration {
+        Duration::from_secs(secs)
+    }
+
+    /// One request per second from each of two spaces, for five minutes of scans that each take
+    /// 20 s, the client statement limit. None waits once the first answer exists.
+    #[tokio::test(start_paused = true)]
+    async fn requests_do_not_wait_for_a_slow_scan_once_an_answer_exists() {
+        let conn = ScriptedScans::new(Behavior::Succeed(secs(20)));
+        let cache = EffectiveFenceCache::default();
+        while cache.check(&conn, false).await.is_err() {
+            tokio::time::sleep(secs(1)).await;
+        }
+
+        for second in 0..300 {
+            let asked = Instant::now();
+            let (first_space, second_space) =
+                tokio::join!(cache.check(&conn, false), cache.check(&conn, false));
+            assert!(!first_space.unwrap() && !second_space.unwrap());
+            assert_eq!(
+                asked.elapsed(),
+                Duration::ZERO,
+                "a request {second} s after the first answer waited for a scan"
+            );
+            tokio::time::sleep(secs(1)).await;
+        }
+        assert!(conn.scans() >= 10, "{} scans", conn.scans());
+        assert_eq!(conn.most_running(), 1);
+        // Each scan starts at the refresh age, so it finishes before the last answer is 60 s old.
+        assert!(conn.gaps().iter().all(|gap| *gap == 30));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn concurrent_first_requests_share_one_scan() {
+        let conn = ScriptedScans::new(Behavior::Succeed(secs(1)));
+        let cache = EffectiveFenceCache::default();
+        let began = Instant::now();
+        let answers = futures::future::join_all((0..500).map(|_| cache.check(&conn, false))).await;
+        assert!(answers.into_iter().all(|answer| !answer.unwrap()));
+        assert_eq!((began.elapsed(), conn.scans()), (secs(1), 1));
+    }
+
+    /// Without a successful scan a request waits at most 2 s and then gets a retryable error,
+    /// never a guess. The scan goes on, and later requests use its result.
+    #[tokio::test(start_paused = true)]
+    async fn a_request_waits_at_most_two_seconds_for_the_first_scan() {
+        let conn = ScriptedScans::new(Behavior::Succeed(secs(20)));
+        let cache = EffectiveFenceCache::default();
+        let began = Instant::now();
+        for asked_at in [0, 5, 17] {
+            tokio::time::sleep_until(began + secs(asked_at)).await;
+            let answer = cache.check(&conn, false).await;
+            assert!(matches!(answer, Err(MigrationError::InventoryPending)));
+            assert_eq!(began.elapsed(), secs(asked_at + 2));
+        }
+        // 1.5 s before the scan ends: this request still gets its result.
+        tokio::time::sleep(Duration::from_millis(500) - Duration::from_millis(1)).await;
+        assert!(!cache.check(&conn, false).await.unwrap());
+        assert_eq!((began.elapsed(), conn.scans()), (secs(20), 1));
+    }
+
+    /// `start` scans before any request and does not wait for the scan.
+    #[tokio::test(start_paused = true)]
+    async fn start_scans_ahead_of_the_first_request() {
+        let conn = ScriptedScans::new(Behavior::Succeed(secs(5)));
+        let cache = EffectiveFenceCache::default();
+        let began = Instant::now();
+        cache.start(&conn);
+        cache.start(&conn);
+        assert_eq!(began.elapsed(), Duration::ZERO);
+        tokio::time::sleep(secs(5)).await;
+        assert!(!cache.check(&conn, false).await.unwrap());
+        assert_eq!((began.elapsed(), conn.scans()), (secs(5), 1));
+
+        // It keeps the answer fresh without any request.
+        tokio::time::sleep(secs(3600)).await;
+        assert!(!cache.check(&conn, false).await.unwrap());
+        assert_eq!(began.elapsed(), secs(3605));
+        assert!(cache.inventory.lock().age() < LEGACY_SCAN_TTL);
+    }
+
+    /// Dropping the request that started the scan, or any other waiter, neither cancels nor
+    /// restarts it.
+    #[tokio::test(start_paused = true)]
+    async fn a_dropped_request_leaves_the_scan_to_the_others() {
+        let conn = ScriptedScans::new(Behavior::Succeed(Duration::from_millis(1500)));
+        let cache = EffectiveFenceCache::default();
+        let (dropped, kept) = tokio::join!(
+            tokio::time::timeout(secs(1), cache.check(&conn, false)),
+            cache.check(&conn, false),
+        );
+        assert!(dropped.is_err());
+        assert!(!kept.unwrap());
+        assert_eq!(conn.scans(), 1);
+
+        // With every waiter gone the scan still completes and serves the next request.
+        let conn = ScriptedScans::new(Behavior::Succeed(Duration::from_millis(1500)));
+        let cache = EffectiveFenceCache::default();
+        tokio::time::timeout(secs(1), cache.check(&conn, false))
+            .await
+            .unwrap_err();
+        tokio::time::sleep(secs(1)).await;
+        let asked = Instant::now();
+        assert!(!cache.check(&conn, false).await.unwrap());
+        assert_eq!((asked.elapsed(), conn.scans()), (Duration::ZERO, 1));
+    }
+
+    /// Requests get a failed first scan's error at once, and only the background task retries.
+    #[tokio::test(start_paused = true)]
+    async fn failed_first_scans_are_shared_and_backed_off() {
+        let conn = ScriptedScans::new(Behavior::Fail(secs(1)));
+        let cache = EffectiveFenceCache::default();
+        let began = Instant::now();
+        let answers = futures::future::join_all((0..50).map(|_| cache.check(&conn, false))).await;
+        for answer in answers {
+            assert!(matches!(answer, Err(MigrationError::InventoryPending)));
+        }
+        assert_eq!((began.elapsed(), conn.scans()), (secs(1), 1));
+        cache.check(&conn, false).await.unwrap_err();
+        assert_eq!((began.elapsed(), conn.scans()), (secs(1), 1));
+
+        while conn.scans() < 12 {
+            cache.check(&conn, false).await.unwrap_err();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let starts = conn.0.starts.lock().clone();
+        for (pair, base) in starts
+            .windows(2)
+            .zip([1, 2, 4, 8, 16, 32, 60, 60, 60, 60, 60])
+        {
+            let pause = pair[1] - pair[0] - secs(1);
+            // Timers have millisecond resolution.
+            assert!(
+                pause >= secs(base) / 2 && pause <= secs(base) + Duration::from_millis(2),
+                "{pause:?} for {base} s"
+            );
+        }
+        assert_eq!(conn.most_running(), 1);
+
+        conn.set(Behavior::Succeed(secs(1)));
+        tokio::time::sleep(LEGACY_SCAN_BACKOFF_MAX + secs(3)).await;
+        assert!(!cache.check(&conn, false).await.unwrap());
+        assert_eq!(cache.inventory.lock().failures, 0);
+    }
+
+    #[test]
+    fn the_scan_backoff_has_jitter_and_a_cap() {
+        for (failures, base) in [(1, 1), (2, 2), (6, 32), (7, 60), (40, 60), (u32::MAX, 60)] {
+            let pauses: BTreeSet<Duration> = (0..200).map(|_| scan_backoff(failures)).collect();
+            assert!(*pauses.first().unwrap() >= secs(base) / 2);
+            assert!(*pauses.last().unwrap() <= secs(base));
+            assert!(pauses.len() > 100, "{failures} failures");
+        }
+    }
+
+    /// While scans fail, hang or panic, the last `false` is used until 15 minutes after its
+    /// scan STARTED, without waiting, and refused from then on. A failed scan does not renew it.
+    #[tokio::test(start_paused = true)]
+    async fn a_false_answer_is_used_for_fifteen_minutes_from_its_scan_start() {
+        for broken in [
+            Behavior::Fail(secs(0)),
+            Behavior::Fail(secs(20)),
+            Behavior::Hang,
+            Behavior::Panic,
+        ] {
+            let conn = ScriptedScans::new(Behavior::Succeed(secs(1)));
+            let cache = EffectiveFenceCache::default();
+            assert!(!cache.check(&conn, false).await.unwrap());
+            let scanned = conn.0.starts.lock()[0];
+            conn.set(broken);
+            while scanned.elapsed() < secs(1200) {
+                let asked = Instant::now();
+                let answer = cache.check(&conn, false).await;
+                assert_eq!(asked.elapsed(), Duration::ZERO, "{broken:?} waited");
+                if asked - scanned <= LEGACY_SCAN_MAX_AGE {
+                    assert!(!answer.unwrap(), "{broken:?} at {:?}", asked - scanned);
+                } else {
+                    assert!(
+                        matches!(answer, Err(MigrationError::InventoryExpired)),
+                        "{broken:?} at {:?}",
+                        asked - scanned
+                    );
+                }
+                assert_eq!(cache.inventory.lock().answer.unwrap().started, scanned);
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+            assert!(conn.scans() > 10, "{broken:?} keeps being retried");
+            assert_eq!(conn.most_running(), 1);
+
+            conn.set(Behavior::Succeed(secs(1)));
+            tokio::time::sleep(LEGACY_SCAN_LIMIT + LEGACY_SCAN_BACKOFF_MAX + secs(2)).await;
+            assert!(!cache.check(&conn, false).await.unwrap(), "{broken:?}");
+        }
+    }
+
+    /// The answer changes at exactly 15 minutes.
+    #[tokio::test(start_paused = true)]
+    async fn the_verdict_follows_the_last_successful_scan() {
+        let aged = |unmigrated, age: Duration| Inventory {
+            answer: Some(InventoryAnswer {
+                started: Instant::now() - age,
+                unmigrated,
+            }),
+            ..Default::default()
+        };
+        tokio::time::advance(secs(1_000_000)).await;
+        let ms = Duration::from_millis(1);
+        for age in [secs(0), secs(60), secs(61), LEGACY_SCAN_MAX_AGE] {
+            assert!(matches!(aged(false, age).verdict(), Some(Ok(false))));
+        }
+        for age in [LEGACY_SCAN_MAX_AGE + ms, secs(100_000)] {
+            assert!(matches!(
+                aged(false, age).verdict(),
+                Some(Err(MigrationError::InventoryExpired))
+            ));
+        }
+        for age in [secs(0), secs(61), LEGACY_SCAN_MAX_AGE + ms, secs(100_000)] {
+            assert!(matches!(aged(true, age).verdict(), Some(Ok(true))));
+        }
+        assert!(Inventory::default().verdict().is_none());
+        let failed = Inventory {
+            backing_off: true,
+            ..Default::default()
+        };
+        assert!(matches!(
+            failed.verdict(),
+            Some(Err(MigrationError::InventoryPending))
+        ));
+    }
+
+    /// A refresh that fails at the 20 s client statement limit leaves time for a retry before
+    /// the answer is 60 s old.
+    #[tokio::test(start_paused = true)]
+    async fn one_timed_out_refresh_is_retried_within_the_ttl() {
+        let conn = ScriptedScans::new(Behavior::Succeed(secs(1)));
+        let cache = EffectiveFenceCache::default();
+        cache.check(&conn, false).await.unwrap();
+        conn.set(Behavior::Fail(secs(20)));
+        for _ in 0..120 {
+            if conn.scans() == 2 {
+                conn.set(Behavior::Succeed(secs(5)));
+            }
+            assert!(!cache.check(&conn, false).await.unwrap());
+            assert!(cache.inventory.lock().age() < LEGACY_SCAN_TTL);
+            tokio::time::sleep(secs(1)).await;
+        }
+        assert!(conn.scans() >= 4);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dropping_the_cache_stops_its_background_task() {
+        let conn = ScriptedScans::new(Behavior::Succeed(secs(1)));
+        // While it pauses, and in the middle of a scan.
+        for wait in [Duration::from_millis(4500), Duration::from_millis(29_500)] {
+            let cache = EffectiveFenceCache::default();
+            cache.check(&conn, false).await.unwrap();
+            tokio::time::sleep(wait).await;
+            let scans = conn.scans();
+            drop(cache);
+            tokio::time::sleep(secs(120)).await;
+            assert_eq!(conn.scans(), scans);
+            assert_eq!(Arc::strong_count(&conn.0), 1, "its connection is released");
+        }
+        assert_eq!(conn.0.running.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(conn.scans(), 3, "the second cache was stopped mid-scan");
+    }
+
+    /// A background task that is gone, as after its runtime shut down, strands nobody: its
+    /// waiters fail, and the next request starts another.
+    #[tokio::test(start_paused = true)]
+    async fn a_lost_background_task_is_replaced() {
+        let conn = ScriptedScans::new(Behavior::Hang);
+        let cache = EffectiveFenceCache::default();
+        let began = Instant::now();
+        let (waiter, ()) = tokio::join!(cache.check(&conn, false), async {
+            tokio::time::sleep(secs(1)).await;
+            cache.inventory.lock().refresher.as_ref().unwrap().1.abort();
+        });
+        assert!(matches!(waiter, Err(MigrationError::InventoryPending)));
+        assert_eq!(began.elapsed(), secs(1));
+
+        conn.set(Behavior::Succeed(secs(1)));
+        assert!(!cache.check(&conn, false).await.unwrap());
+        assert_eq!(conn.most_running(), 1);
+    }
+
+    /// With real rows: `true` holds while scans fail, whatever its age, and neither gives way to
+    /// the `false` before it nor expires. The live fence row wins over a cached `false`.
+    #[tokio::test]
+    async fn a_true_answer_holds_until_a_scan_returns_false() {
+        use sea_orm::Database;
+        use sea_orm_migration::MigratorTrait;
+
+        let conn = Database::connect("sqlite::memory:").await.unwrap();
+        crate::migrations::Migrator::up(&conn, None).await.unwrap();
+        let cache = EffectiveFenceCache::default();
+        assert!(!cache.check(&conn, false).await.unwrap());
+
+        // A cached `false`: the durable and the configured fence still win at once.
+        set_fence(&conn, true).await.unwrap();
+        assert!(cache.check(&conn, false).await.unwrap());
+        set_fence(&conn, false).await.unwrap();
+        assert!(!cache.check(&conn, false).await.unwrap());
+        assert!(cache.check(&conn, true).await.unwrap());
+
+        artifact("sql", "test-space", "threads")
+            .insert(&conn)
+            .await
+            .unwrap();
+        next_scan(&cache).await;
+        assert!(cache.check(&conn, false).await.unwrap());
+
+        // Registering the artifact is not enough while scans fail: the scan reads a table that
+        // the fence row does not need.
+        legacy("sql", "test-space", "threads")
+            .insert(&conn)
+            .await
+            .unwrap();
+        conn.execute_unprepared("ALTER TABLE database_artifact RENAME TO moved")
+            .await
+            .unwrap();
+        for failures in 1..=4 {
+            // Past the pause after any failure, and four times this is past 15 minutes.
+            pass_time(secs(300)).await;
+            wait_for(&cache, |inventory| inventory.failures >= failures).await;
+            assert!(cache.check(&conn, false).await.unwrap());
+        }
+        assert!(cache.inventory.lock().age() > LEGACY_SCAN_MAX_AGE);
+
+        conn.execute_unprepared("ALTER TABLE moved RENAME TO database_artifact")
+            .await
+            .unwrap();
+        pass_time(LEGACY_SCAN_BACKOFF_MAX).await;
+        wait_for(&cache, |inventory| inventory.failures == 0).await;
+        assert!(!cache.check(&conn, false).await.unwrap());
+    }
+
+    /// Turning the durable fence on takes effect at once, also while scans fail and requests
+    /// run on an old `false`.
+    #[tokio::test]
+    async fn the_durable_fence_wins_over_an_old_false_answer() {
+        use sea_orm::Database;
+        use sea_orm_migration::MigratorTrait;
+
+        let conn = Database::connect("sqlite::memory:").await.unwrap();
+        crate::migrations::Migrator::up(&conn, None).await.unwrap();
+        let cache = EffectiveFenceCache::default();
+        assert!(!cache.check(&conn, false).await.unwrap());
+        conn.execute_unprepared("ALTER TABLE database_artifact RENAME TO moved")
+            .await
+            .unwrap();
+        pass_time(LEGACY_SCAN_STALE_AGE).await;
+        wait_for(&cache, |inventory| inventory.failures > 0).await;
+        assert!(cache.inventory.lock().age() > LEGACY_SCAN_TTL);
+        assert!(!cache.check(&conn, false).await.unwrap());
+        set_fence(&conn, true).await.unwrap();
+        assert!(cache.check(&conn, false).await.unwrap());
+    }
+
+    /// An error reading the live fence row refuses the request even with a cached `false`.
+    #[tokio::test]
+    async fn a_fence_row_read_error_is_not_covered_by_a_cached_answer() {
+        use sea_orm::Database;
+        use sea_orm_migration::MigratorTrait;
+
+        let conn = Database::connect("sqlite::memory:").await.unwrap();
+        crate::migrations::Migrator::up(&conn, None).await.unwrap();
+        let cache = EffectiveFenceCache::default();
+        assert!(!cache.check(&conn, false).await.unwrap());
+        conn.execute_unprepared("DROP TABLE database_identity_fence")
+            .await
+            .unwrap();
+        assert!(matches!(
+            cache.check(&conn, false).await,
+            Err(MigrationError::Database(_))
+        ));
+    }
+
+    /// One line per scan, and one more per failed scan once the last answer is 5 minutes old,
+    /// with counts, durations and fixed words only.
+    #[tokio::test(start_paused = true)]
+    async fn each_scan_logs_counts_and_durations() {
+        use tracing_subscriber::layer::SubscriberExt;
+
+        #[derive(Clone, Default)]
+        struct Lines(Arc<parking_lot::Mutex<Vec<String>>>);
+        struct Line(String);
+        impl tracing::field::Visit for Line {
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                self.0.push_str(&format!("{}={value:?} ", field.name()));
+            }
+        }
+        impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Lines {
+            fn on_event(
+                &self,
+                event: &tracing::Event<'_>,
+                _: tracing_subscriber::layer::Context<'_, S>,
+            ) {
+                let mut line = Line(format!("{} ", event.metadata().level()));
+                event.record(&mut line);
+                if line.0.contains("artifact_inventory_") {
+                    self.0.lock().push(line.0.trim_end().to_owned());
+                }
+            }
+        }
+
+        // While only one subscriber is alive, `tracing` asks whichever thread first reaches a
+        // log line whether it is wanted, which can be another test's. A second one avoids that.
+        let _second = tracing::Dispatch::new(tracing_subscriber::registry());
+        let lines = Lines::default();
+        let _guard =
+            tracing::subscriber::set_default(tracing_subscriber::registry().with(lines.clone()));
+        let conn = ScriptedScans::new(Behavior::Succeed(Duration::from_millis(1500)));
+        let cache = EffectiveFenceCache::default();
+        let (first, second) = tokio::join!(cache.check(&conn, false), async {
+            tokio::time::sleep(secs(1)).await;
+            cache.check(&conn, false).await
+        });
+        assert!(!first.unwrap() && !second.unwrap());
+        conn.set(Behavior::Fail(secs(2)));
+        tokio::time::sleep(secs(31)).await;
+        assert_eq!(
+            *lines.0.lock(),
+            [
+                "INFO message=artifact inventory scanned event=\"artifact_inventory_scan\" \
+                 outcome=\"clear\" duration_ms=1500 rows=0 waiters=2 longest_wait_ms=1500 \
+                 failures=0",
+                "INFO message=artifact inventory scan failed event=\"artifact_inventory_scan\" \
+                 outcome=\"failed\" error_class=\"other\" duration_ms=2000 waiters=0 \
+                 longest_wait_ms=0 failures=1 age_ms=32000",
+            ]
+        );
+
+        let stale = |line: &String| line.contains("artifact_inventory_stale");
+        while cache.inventory.lock().age() < LEGACY_SCAN_STALE_AGE {
+            assert!(!lines.0.lock().iter().any(stale));
+            tokio::time::sleep(secs(1)).await;
+        }
+        tokio::time::sleep(LEGACY_SCAN_BACKOFF_MAX + secs(3)).await;
+        let line = lines.0.lock().iter().find(|line| stale(line)).cloned();
+        let line = line.expect("logged at the first failure after five minutes");
+        assert!(
+            line.starts_with(
+                "INFO message=artifact inventory is stale event=\"artifact_inventory_stale\" \
+                 error_class=\"other\" failures="
+            ),
+            "{line}"
+        );
+    }
+
+    /// Names around the digest spellings: every length near 67, and at every position of a
+    /// digest a character that is not lowercase hex.
+    fn digest_name_candidates(with_nul: bool) -> BTreeSet<String> {
+        let digest = format!("v2d{}", "0123456789abcdef".repeat(4));
+        let mut names: BTreeSet<String> = [
+            "v2n",
+            "v2N",
+            "V2n",
+            "V2N",
+            "v2n ",
+            " v2n",
+            "v2n\n",
+            "v2nn",
+            "v2",
+            "v2d",
+            "v2d ",
+            "x",
+            "%",
+            "_",
+            "threads",
+            "v2d%",
+            "caf\u{e9}",
+        ]
+        .map(String::from)
+        .into();
+        for seed in 0..32u64 {
+            names.insert(logical_name(Some(&format!("web/{seed}"))));
+        }
+        for fill in [
+            "0", "9", "a", "f", "g", "A", "F", " ", "\u{e9}", "\u{ff10}", "\u{661}",
+        ] {
+            for len in [0, 1, 21, 22, 31, 32, 62, 63, 64, 65, 66, 128] {
+                names.insert(format!("v2d{}", fill.repeat(len)));
+            }
+        }
+        // 67 bytes in fewer characters, and 67 characters in more bytes.
+        names.insert(format!("v2d{}\u{e9}", "a".repeat(62)));
+        names.insert(format!("v2d{}\u{e9}", "a".repeat(63)));
+        for prefix in ["V2d", "v2D", "v2e", "v2n", "v3d", " v2", "2vd", "d2v"] {
+            names.insert(format!("{prefix}{}", &digest[3..]));
+        }
+        for wrapped in [" ", "\n", "\t", "\r\n", "0", "a"] {
+            names.insert(format!("{digest}{wrapped}"));
+            names.insert(format!("{wrapped}{digest}"));
+            names.insert(format!("{}{wrapped}", &digest[..66]));
+        }
+        let mut others = vec![
+            '/', ':', '@', '`', 'g', 'z', 'A', 'F', 'G', 'O', 'l', ' ', '\n', '.', '-', '[', ']',
+            '^', '*', '?', '\\', '\'', '\u{e9}', '\u{ff11}', '\u{ff41}', '\u{430}',
+        ];
+        if with_nul {
+            others.push('\0');
+            names.insert("v2n\0".into());
+            names.insert(format!("{digest}\0"));
+            names.insert(format!("{digest}\0threads"));
+            for digits in [0, 1, 10, 63] {
+                names.insert(format!(
+                    "{}\0{}",
+                    &digest[..3 + digits],
+                    "x".repeat(63 - digits)
+                ));
+            }
+        }
+        for at in 0..digest.len() {
+            for other in &others {
+                names.insert(format!("{}{other}{}", &digest[..at], &digest[at + 1..]));
+            }
+        }
+        names
+    }
+
+    /// The database predicate must match exactly the names `is_digest_name` accepts. A name it
+    /// matched beyond those would be an artifact the scan never sees.
+    async fn assert_digest_filter_is_exact(conn: &DatabaseConnection) {
+        let backend = conn.get_database_backend();
+        let candidates = digest_name_candidates(backend == sea_orm::DatabaseBackend::Sqlite);
+        let keys: Vec<ArtifactKey> = candidates
+            .iter()
+            .map(|name| key("sql", "test-space", name))
+            .collect();
+        insert_scan_artifacts(conn, &keys).await;
+        let filter = || digest_name_filter(backend).unwrap();
+        let names = |condition: SimpleExpr| async move {
+            artifact_identity_query()
+                .filter(condition)
+                .into_tuple::<ArtifactKey>()
+                .all(conn)
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|row| row.2)
+                .collect::<BTreeSet<_>>()
+        };
+        let (digests, others): (BTreeSet<_>, BTreeSet<_>) = candidates
+            .into_iter()
+            .partition(|name| is_digest_name(name));
+        assert!(digests.len() > 32 && others.len() > 1500);
+        let left_out = names(filter()).await;
+        assert_eq!(
+            left_out.difference(&digests).collect::<Vec<_>>(),
+            Vec::<&String>::new(),
+            "names hidden from the scan"
+        );
+        assert_eq!(left_out, digests);
+        assert_eq!(names(filter().not()).await, others);
+
+        // The scan itself returns the others only, and nothing once they are registered.
+        let scan = scan_unmigrated_artifacts(conn).await.unwrap();
+        assert_eq!((scan.unmigrated, scan.rows), (true, others.len()));
+        let others: Vec<ArtifactKey> = others
+            .iter()
+            .map(|name| key("sql", "test-space", name))
+            .collect();
+        let (last, rest) = others.split_last().unwrap();
+        insert_scan_legacy(conn, rest).await;
+        let scan = scan_unmigrated_artifacts(conn).await.unwrap();
+        assert_eq!((scan.unmigrated, scan.rows), (true, 1));
+        insert_scan_legacy(conn, std::slice::from_ref(last)).await;
+        let scan = scan_unmigrated_artifacts(conn).await.unwrap();
+        assert_eq!((scan.unmigrated, scan.rows), (false, 0));
+    }
+
+    #[tokio::test]
+    async fn digest_filter_matches_exactly_the_digest_names() {
+        use sea_orm::Database;
+        use sea_orm_migration::MigratorTrait;
+
+        let conn = Database::connect("sqlite::memory:").await.unwrap();
+        crate::migrations::Migrator::up(&conn, None).await.unwrap();
+        assert_digest_filter_is_exact(&conn).await;
+    }
+
+    #[tokio::test]
+    async fn postgres_digest_filter_matches_exactly_the_digest_names() {
+        let Some((_guard, conn)) =
+            migrated_postgres_schema("postgres_digest_filter_matches_exactly_the_digest_names")
+                .await
+        else {
+            return;
+        };
+        assert_digest_filter_is_exact(&conn).await;
+        conn.close().await.unwrap();
     }
 
     #[test]

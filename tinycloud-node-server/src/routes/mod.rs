@@ -446,6 +446,14 @@ fn identity_resolution_error(error: database_migration::MigrationError) -> (Stat
             note_error_code(ErrorCode::for_db(db));
             Status::ServiceUnavailable
         }
+        // The request has written no data, so a fresh one is safe. The code
+        // `cutover_fence` is only for a fence that is on.
+        database_migration::MigrationError::InventoryPending => {
+            return inventory_unavailable(ErrorCode::DbTimeout, &error);
+        }
+        database_migration::MigrationError::InventoryExpired => {
+            return inventory_unavailable(ErrorCode::DbError, &error);
+        }
         database_migration::MigrationError::MissingLegacyArtifact => {
             note_error_code(ErrorCode::StorageIo);
             Status::ServiceUnavailable
@@ -453,6 +461,18 @@ fn identity_resolution_error(error: database_migration::MigrationError) -> (Stat
         _ => Status::InternalServerError,
     };
     (status, error.to_string())
+}
+
+/// The artifact inventory has no answer yet, or only one that is too old.
+fn inventory_unavailable(
+    code: ErrorCode,
+    error: &database_migration::MigrationError,
+) -> (Status, String) {
+    note_error_code(code);
+    (
+        Status::ServiceUnavailable,
+        format!("{UNAVAILABLE_RETRYABLE}: {error}"),
+    )
 }
 
 #[derive(Serialize)]
@@ -5063,6 +5083,7 @@ fn authorization_failure(
 
 #[cfg(test)]
 mod tests {
+    mod artifact_inventory;
     mod delegation_issued_query;
     mod encryption_keys;
     mod encryption_network_create;
