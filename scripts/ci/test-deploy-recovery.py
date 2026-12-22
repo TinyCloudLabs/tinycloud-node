@@ -21,6 +21,10 @@ PHALA_OS_IMAGE_HASH = re.search(r"^  PHALA_OS_IMAGE_HASH: (\S+)$", SOURCE, re.MU
 PHALA_OS_SWITCH_FROM = re.search(r"^  PHALA_OS_SWITCH_FROM: (\S+)$", SOURCE, re.MULTILINE)[1]
 PHALA_OS_SWITCH_FROM_HASH = re.search(r"^  PHALA_OS_SWITCH_FROM_HASH: (\S+)$", SOURCE, re.MULTILINE)[1]
 PHALA_PRELAUNCH_SHA256 = re.search(r"^  PHALA_PRELAUNCH_SHA256: (\S+)$", SOURCE, re.MULTILINE)[1]
+# The deploy-phala job-level setting the deploy step's extra node wait reads.
+NODE_READY_EXTRA_WAIT_SECONDS = re.search(r'^      NODE_READY_EXTRA_WAIT_SECONDS: "(\d+)"$', SOURCE, re.MULTILINE)[1]
+# What phala 1.1.19 prints when its 300 s ready wait in `phala deploy --wait` ends first.
+PHALA_READY_TIMEOUT = "Wait failed: Timeout waiting for CVM to be ready (300s)"
 DIGEST = "sha256:4bdae4fc232d886bb56bfbce4ec62ed4b8fb4e1369a01f6afb73d06dd68c188f"
 REVISION = "e18578ff9162986ddd813259c60f73866e3e60d1"
 # The real PROD_TINYCLOUD_QUOTA_URL shape: billing's bare HTTPS origin, not a /api/quota path.
@@ -184,11 +188,16 @@ elif name=='phala':
     event('cvm-deploy')
     if os.environ['FAIL_AT']=='deploy':
         print(os.environ['PHALA_ENV_BETTERSTACK_SOURCE_TOKEN'],file=sys.stderr); sys.exit(1)
+    if os.environ['FAIL_AT'] in ('slow-ready','slow-ready-stale'):
+        # The update was accepted; only the CLI's ready wait ended first. Its output is never logged.
+        print(os.environ['PHALA_ENV_BETTERSTACK_SOURCE_TOKEN']); print(os.environ['TEST_READY_TIMEOUT'],file=sys.stderr); sys.exit(1)
 elif name=='curl':
     url=next(value for value in args if value.startswith('https://'))
-    if url.endswith('/version'):
+    if url=='https://node.tinycloud.xyz/healthz':
+        assert '--max-time' in args; event('node-healthz')
+    elif url.endswith('/version'):
         event('ingress-health' if 'tee.node.' in url else 'version-health')
-        print(json.dumps({'version':'not-ready' if os.environ['FAIL_AT']=='health' else os.environ['OCI_LABEL'].split('-dstack')[0]}))
+        print(json.dumps({'version':'not-ready' if os.environ['FAIL_AT'] in ('health','slow-ready-stale') else os.environ['OCI_LABEL'].split('-dstack')[0]}))
     else:
         assert url.startswith('https://tee.node.tinycloud.xyz/policy/v3/')
         if '-o' in args: Path(args[args.index('-o')+1]).write_text('{}')
@@ -335,6 +344,7 @@ class RecoveryTests(unittest.TestCase):
             (root / "scripts/ci").mkdir(parents=True)
             (root / "scripts/ci/reconcile-quota.py").write_bytes((ROOT / "scripts/ci/reconcile-quota.py").read_bytes())
             (root / "scripts/ci/rollback-migration-guard.py").write_bytes((ROOT / "scripts/ci/rollback-migration-guard.py").read_bytes())
+            (root / "scripts/ci/wait-node-version.sh").write_bytes((ROOT / "scripts/ci/wait-node-version.sh").read_bytes())
             (root / "ops/rollback").mkdir(parents=True)
             for filename, content in (("pre-n0-compose.yaml", PRE_N0), ("pre-n0-stop-local-logs.yaml", STOP_LOGS),
                                       ("additive-migrations.json", (guard_fixture or {}).get("allowlist", (ROOT / "ops/rollback/additive-migrations.json").read_bytes()))):
@@ -374,7 +384,8 @@ class RecoveryTests(unittest.TestCase):
                         "QUOTA_ADMIN_SECRET": canary, "QUOTA_BILLING_ADMIN_SECRET": canary,
                         # Production maps both from PROD_TINYCLOUD_QUOTA_URL: billing's base URL.
                         "QUOTA_BILLING_URL": BILLING_URL, "PHALA_ENV_TINYCLOUD_QUOTA_URL": BILLING_URL, "TEST_RELEASES": json.dumps(releases),
-                        "TEST_GUARD_MESSAGE": GUARD_MESSAGE,
+                        "TEST_GUARD_MESSAGE": GUARD_MESSAGE, "TEST_READY_TIMEOUT": PHALA_READY_TIMEOUT,
+                        "NODE_READY_EXTRA_WAIT_SECONDS": NODE_READY_EXTRA_WAIT_SECONDS,
                         "TEST_ORDER": json.dumps(order or ORDER),
                         "TEST_MIGRATION_DIFF": str(migration_diff).lower(), "TEST_DB": json.dumps((guard_fixture or {}).get("db", {})),
                         "TEST_DB_FAIL": str((guard_fixture or {}).get("db_fail", False)).lower(),
@@ -939,6 +950,45 @@ class RecoveryTests(unittest.TestCase):
                                          fail_at=failure, approved_privacy="keep-json-file")
                 self.assertFalse(result["success"])
                 self.assertIn("OVERRIDES UNVERIFIED", result["summary"])
+
+    def test_slow_cvm_ready_wait_continues_once_the_node_serves_the_version(self):
+        # phala's 300 s ready wait can end while the CVM is still starting. The step then polls the
+        # node's own /healthz and /version and continues into sync, health and quota as usual.
+        for changes in ({}, {"rollback_pre_n0": "true", "rollback_privacy_mode": "keep-json-file"}):
+            with self.subTest(rollback=bool(changes)):
+                result = self.run_deploy(N0, changes, fail_at="slow-ready", approved_privacy=changes.get("rollback_privacy_mode", ""))
+                self.assertTrue(result["success"], result["logs"])
+                events = result["events"]
+                self.assertEqual(events.count("cvm-deploy"), 1, "The deploy is never repeated")
+                self.assertEqual(events.count("node-healthz"), 1)
+                self.assertLess(events.index("cvm-deploy"), events.index("node-healthz"))
+                self.assertLess(events.index("node-healthz"), events.index("whitelist-sync"))
+                self.assertLess(events.index("whitelist-sync"), events.index("quota-inventory"))
+                self.assertEqual(events.count("quota-put"), 2)
+                self.assertIn("ready wait ended before the CVM reported ready", result["logs"])
+                self.assertNotIn(PHALA_READY_TIMEOUT, result["logs"], "CLI output is never forwarded")
+                self.assertNotIn("OVERRIDES UNVERIFIED", result["summary"])
+
+    def test_slow_cvm_ready_wait_fails_closed_on_another_version(self):
+        result = self.run_deploy(N0, fail_at="slow-ready-stale")
+        self.assertFalse(result["success"])
+        events = result["events"]
+        polls = int(NODE_READY_EXTRA_WAIT_SECONDS) // 10 + 1
+        self.assertEqual(events.count("node-healthz"), polls, "The wait is bounded by the job setting")
+        self.assertNotIn("whitelist-sync", events)
+        self.assertNotIn("quota-put", events)
+        self.assertIn("did not answer healthy at version 1.20.6", result["logs"])
+        self.assertIn("OVERRIDES UNVERIFIED", result["summary"])
+
+    def test_other_deploy_failures_and_a_ready_deploy_never_wait_for_the_node(self):
+        failed = self.run_deploy(N0, fail_at="deploy")
+        self.assertFalse(failed["success"])
+        self.assertNotIn("node-healthz", failed["events"])
+        self.assertIn("::error::Phala deployment failed; inspect the private control plane", failed["logs"])
+        ready = self.run_deploy(N0)
+        self.assertTrue(ready["success"])
+        self.assertNotIn("node-healthz", ready["events"])
+        self.assertNotIn("ready wait ended", ready["logs"])
 
     def test_billing_authority_after_restart_is_read_only_and_cold_cache_safe(self):
         result = self.run_deploy(authority="billing")
