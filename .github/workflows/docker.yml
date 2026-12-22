@@ -995,8 +995,9 @@ jobs:
           # TC-2518: OpenSSL 3.5 / X25519MLKEM768 dstack-ingress digest pin
           # and hosted Asymmetric Compute env settings
           # and the host replication turn-on next to them, with registry peer discovery
-          # (raw 640e2e8c… / 3d55fe69…; prior 4fe534dc… / fba1d3df… was before registry peer discovery; 7ed25ae0… / 4016091b… before the replication turn-on; 22f2e0cd… before hosted Asymmetric Compute env settings; 3fc1fa20… before the ingress pin)
-          n0_template_hash = '3d55fe69776bd4f9f569130a54922ae3a08bb64a066e5c65428a05f4f423b4cd'
+          # and the retention sweep summary event in the Vector config
+          # (raw 75e9cda0… / ace8f379…; prior 640e2e8c… / 3d55fe69… was before the retention sweep summary; 4fe534dc… / fba1d3df… was before registry peer discovery; 7ed25ae0… / 4016091b… before the replication turn-on; 22f2e0cd… before hosted Asymmetric Compute env settings; 3fc1fa20… before the ingress pin)
+          n0_template_hash = 'ace8f379763353f321095d6c703d528a92df23a9a963563d5096b2b6b6331b67'
           node_pin = re.compile(rb'(?m)^    image: ghcr\.io/tinycloudlabs/tinycloud-node@sha256:([0-9a-f]{64})$')
           def n0_template(raw):
               pins = list(node_pin.finditer(raw))

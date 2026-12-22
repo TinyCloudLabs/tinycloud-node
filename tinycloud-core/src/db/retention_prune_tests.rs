@@ -3312,3 +3312,80 @@ async fn postgres_retention_prune_yields_on_lock_timeout() {
     assert_eq!(deleted, 3);
     assert_eq!(remaining(&pg.conn, &ids).await, 0);
 }
+
+/// With the sweep budget spent, discovery reads no page unless the first
+/// page is exempt; an exempt first page is read, loaded and pre-checked
+/// whole, and the cursor stays before every id not yet admitted, so a later
+/// discovery admits each family exactly once.
+async fn assert_discovery_stops_between_pages_on_budget<C: ConnectionTrait + TransactionTrait>(
+    conn: &C,
+) {
+    let f = prune_fixture(conn, 0x9b).await;
+    let ids = seed_expired_families(conn, &f, b"pages", 6).await;
+    let spent = super::retention_prune::SweepPacer::new(super::retention_prune::PrunePacing {
+        pause: std::time::Duration::ZERO,
+        budget: std::time::Duration::ZERO,
+    });
+
+    let mut cursor = super::retention_prune::DiscoveryCursor::default();
+    let none = super::retention_prune::select_batch_budgeted(
+        conn,
+        &mut cursor,
+        f.cutoff,
+        100,
+        2,
+        4,
+        &spent,
+        false,
+    )
+    .await
+    .unwrap();
+    assert!(none.stopped);
+    assert_eq!(none.scanned, 0);
+    assert!(none.families.is_empty());
+
+    let first = super::retention_prune::select_batch_budgeted(
+        conn,
+        &mut cursor,
+        f.cutoff,
+        100,
+        2,
+        4,
+        &spent,
+        true,
+    )
+    .await
+    .unwrap();
+    assert!(first.stopped, "the second page stops on the spent budget");
+    assert_eq!(first.scanned, 2, "only the exempt first page is read");
+    let mut selected: Vec<Hash> = first
+        .families
+        .iter()
+        .flat_map(|family| family.member_ids())
+        .collect();
+    assert_eq!(selected.len(), 2);
+
+    let rest = super::retention_prune::select_batch(conn, &mut cursor, f.cutoff, 100, 100, 4)
+        .await
+        .unwrap();
+    assert!(!rest.stopped);
+    selected.extend(rest.families.iter().flat_map(|family| family.member_ids()));
+    selected.sort();
+    let mut expected = ids.clone();
+    expected.sort();
+    assert_eq!(selected, expected, "every family is admitted exactly once");
+}
+
+#[tokio::test]
+async fn retention_prune_discovery_stops_between_pages_on_budget_sqlite_and_pg() {
+    let sqlite = fresh_sqlite_db().await;
+    assert_discovery_stops_between_pages_on_budget(&sqlite).await;
+    if let Some(pg) = crate::test_support::PostgresTestDatabase::migrated_through(
+        "retention_prune_discovery_stops_between_pages",
+        None,
+    )
+    .await
+    {
+        assert_discovery_stops_between_pages_on_budget(&pg.conn).await;
+    }
+}

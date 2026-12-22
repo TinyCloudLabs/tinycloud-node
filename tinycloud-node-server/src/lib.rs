@@ -2902,6 +2902,10 @@ fn build_rocket(inputs: RocketBuildInputs<'_>) -> Rocket<Build> {
                     let provider_ref = archive_provider.as_deref();
                     let fence_ref = archive_purge_fence.as_deref();
                     let mut parent_edge_cursor = None;
+                    tokio::pin!(shutdown);
+                    if !retention_start_delay(RETENTION_START_DELAY, &mut shutdown).await {
+                        return;
+                    }
                     node_health::track(
                         node_health::Job::Retention,
                         run_retention_sweep_with_archive_and_cursor(
@@ -2915,7 +2919,6 @@ fn build_rocket(inputs: RocketBuildInputs<'_>) -> Rocket<Build> {
                     )
                     .await;
                     let mut interval = retention_interval(RETENTION_SWEEP_PERIOD);
-                    tokio::pin!(shutdown);
                     loop {
                         tokio::select! {
                             _ = interval.tick() => {
@@ -3752,6 +3755,8 @@ async fn run_retention_sweep_with_cursor<
 ) -> bool {
     use time::format_description::well_known::Rfc3339;
 
+    let sweep_started = tokio::time::Instant::now();
+    let mut summary = RetentionSweepSummary::default();
     let mut succeeded = true;
     let now = time::OffsetDateTime::now_utc();
     let cutoff = |days: u32| {
@@ -3761,13 +3766,15 @@ async fn run_retention_sweep_with_cursor<
     };
 
     let delivered_before = cutoff(retention.hook_delivered_days);
-    match tinycloud_core::db::prune_delivered_hook_deliveries(
+    let started = tokio::time::Instant::now();
+    let result = tinycloud_core::db::prune_delivered_hook_deliveries(
         conn,
         &delivered_before,
         retention.batch_rows,
     )
-    .await
-    {
+    .await;
+    summary.hook_delivered = RetentionStepSummary::finished(started, &result);
+    match result {
         Ok(deleted) if deleted > 0 => {
             ::tracing::info!(deleted, "retention: pruned delivered hook deliveries")
         }
@@ -3783,13 +3790,15 @@ async fn run_retention_sweep_with_cursor<
     }
 
     let dead_letter_before = cutoff(retention.hook_dead_letter_days);
-    match tinycloud_core::db::prune_dead_letter_hook_deliveries(
+    let started = tokio::time::Instant::now();
+    let result = tinycloud_core::db::prune_dead_letter_hook_deliveries(
         conn,
         &dead_letter_before,
         retention.batch_rows,
     )
-    .await
-    {
+    .await;
+    summary.hook_dead_letter = RetentionStepSummary::finished(started, &result);
+    match result {
         Ok(deleted) if deleted > 0 => {
             ::tracing::info!(deleted, "retention: pruned dead-letter hook deliveries")
         }
@@ -3805,13 +3814,15 @@ async fn run_retention_sweep_with_cursor<
     }
 
     let expired_before = cutoff(retention.ticket_expired_days);
-    match tinycloud_core::db::prune_expired_signed_kv_tickets(
+    let started = tokio::time::Instant::now();
+    let result = tinycloud_core::db::prune_expired_signed_kv_tickets(
         conn,
         &expired_before,
         retention.batch_rows,
     )
-    .await
-    {
+    .await;
+    summary.signed_ticket = RetentionStepSummary::finished(started, &result);
+    match result {
         Ok(deleted) if deleted > 0 => {
             ::tracing::info!(deleted, "retention: pruned expired signed KV tickets")
         }
@@ -3827,14 +3838,16 @@ async fn run_retention_sweep_with_cursor<
     }
 
     if retention.prune_invocation_parent_edges {
-        match tinycloud_core::db::prune_invocation_parent_delegations_with_cursor(
+        let started = tokio::time::Instant::now();
+        let result = tinycloud_core::db::prune_invocation_parent_delegations_with_cursor(
             conn,
             retention.batch_rows,
             retention.max_batches_per_sweep,
             parent_edge_cursor,
         )
-        .await
-        {
+        .await;
+        summary.parent_edge = RetentionStepSummary::finished(started, &result);
+        match result {
             Ok(deleted) if deleted > 0 => {
                 ::tracing::info!(deleted, "retention: pruned invocation parent delegations")
             }
@@ -3852,15 +3865,17 @@ async fn run_retention_sweep_with_cursor<
 
     if let Some(days) = retention.read_audit_days {
         let older_than = now - time::Duration::days(days as i64);
-        match tinycloud_core::db::prune_expired_read_invocations_with(
+        let started = tokio::time::Instant::now();
+        let result = tinycloud_core::db::prune_expired_read_invocations_with(
             conn,
             older_than,
             retention.batch_rows,
             retention.max_batches_per_sweep,
             read_invocation_scope,
         )
-        .await
-        {
+        .await;
+        summary.read_invocation = RetentionStepSummary::finished(started, &result);
+        match result {
             Ok(deleted) if deleted > 0 => {
                 ::tracing::info!(deleted, "retention: pruned expired read invocations")
             }
@@ -3879,7 +3894,8 @@ async fn run_retention_sweep_with_cursor<
     if let Some(days) = retention.delegation_expired_days {
         const EXPIRY_SKEW: time::Duration = time::Duration::seconds(60);
         let expired_before = now - time::Duration::days(days as i64);
-        match tinycloud_core::db::prune_expired_delegations(
+        let started = tokio::time::Instant::now();
+        let result = tinycloud_core::db::prune_expired_delegations(
             conn,
             expired_before,
             now,
@@ -3887,8 +3903,9 @@ async fn run_retention_sweep_with_cursor<
             retention.batch_rows,
             retention.max_batches_per_sweep,
         )
-        .await
-        {
+        .await;
+        summary.delegation = RetentionStepSummary::finished(started, &result);
+        match result {
             Ok(deleted) if deleted > 0 => {
                 ::tracing::info!(deleted, "retention: pruned expired or revoked delegations")
             }
@@ -3903,7 +3920,152 @@ async fn run_retention_sweep_with_cursor<
             }
         }
     }
+    summary.elapsed_ms = elapsed_ms(sweep_started.elapsed());
+    emit_retention_sweep_summary(&summary);
     succeeded
+}
+
+pub const RETENTION_SWEEP_LOG_TARGET: &str = "tinycloud::retention_sweep";
+pub const RETENTION_SWEEP_SUMMARY_EVENT: &str = "retention_sweep_summary";
+pub const RETENTION_SWEEP_SUMMARY_MESSAGE: &str = "retention sweep summary";
+
+/// Largest integer the log schema admits (`Number.MAX_SAFE_INTEGER`).
+const LOG_SAFE_INTEGER_MAX: u64 = 9_007_199_254_740_991;
+
+fn elapsed_ms(elapsed: std::time::Duration) -> u64 {
+    u64::try_from(elapsed.as_millis())
+        .unwrap_or(u64::MAX)
+        .min(LOG_SAFE_INTEGER_MAX)
+}
+
+/// How one step of a retention sweep ended.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum RetentionStepOutcome {
+    Ok,
+    Failed,
+    /// Not configured on this node.
+    #[default]
+    Skipped,
+}
+
+impl RetentionStepOutcome {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Ok => "ok",
+            Self::Failed => "failed",
+            Self::Skipped => "skipped",
+        }
+    }
+}
+
+/// One step of a retention sweep: its outcome, wall time and rows deleted.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct RetentionStepSummary {
+    outcome: RetentionStepOutcome,
+    elapsed_ms: u64,
+    deleted: u64,
+}
+
+impl RetentionStepSummary {
+    fn finished<E>(started: tokio::time::Instant, result: &Result<u64, E>) -> Self {
+        let (outcome, deleted) = match result {
+            Ok(deleted) => (
+                RetentionStepOutcome::Ok,
+                (*deleted).min(LOG_SAFE_INTEGER_MAX),
+            ),
+            Err(_) => (RetentionStepOutcome::Failed, 0),
+        };
+        Self {
+            outcome,
+            elapsed_ms: elapsed_ms(started.elapsed()),
+            deleted,
+        }
+    }
+}
+
+/// The steps of one retention sweep, in the order they run, and the sweep's
+/// wall time. Aggregate counts, durations and fixed outcomes only.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct RetentionSweepSummary {
+    elapsed_ms: u64,
+    hook_delivered: RetentionStepSummary,
+    hook_dead_letter: RetentionStepSummary,
+    signed_ticket: RetentionStepSummary,
+    parent_edge: RetentionStepSummary,
+    read_invocation: RetentionStepSummary,
+    delegation: RetentionStepSummary,
+}
+
+impl RetentionSweepSummary {
+    fn any_failed(&self) -> bool {
+        [
+            self.hook_delivered,
+            self.hook_dead_letter,
+            self.signed_ticket,
+            self.parent_edge,
+            self.read_invocation,
+            self.delegation,
+        ]
+        .iter()
+        .any(|step| step.outcome == RetentionStepOutcome::Failed)
+    }
+}
+
+/// One line per sweep on [`RETENTION_SWEEP_LOG_TARGET`]: info, or warn when a
+/// step failed. Its fields are listed in log-shipper/retention-sweep.mjs.
+fn emit_retention_sweep_summary(summary: &RetentionSweepSummary) {
+    let s = summary;
+    if s.any_failed() {
+        ::tracing::warn!(
+            target: RETENTION_SWEEP_LOG_TARGET,
+            event = RETENTION_SWEEP_SUMMARY_EVENT,
+            elapsed_ms = s.elapsed_ms,
+            hook_delivered_ms = s.hook_delivered.elapsed_ms,
+            hook_delivered_deleted = s.hook_delivered.deleted,
+            hook_delivered_outcome = s.hook_delivered.outcome.as_str(),
+            hook_dead_letter_ms = s.hook_dead_letter.elapsed_ms,
+            hook_dead_letter_deleted = s.hook_dead_letter.deleted,
+            hook_dead_letter_outcome = s.hook_dead_letter.outcome.as_str(),
+            signed_ticket_ms = s.signed_ticket.elapsed_ms,
+            signed_ticket_deleted = s.signed_ticket.deleted,
+            signed_ticket_outcome = s.signed_ticket.outcome.as_str(),
+            parent_edge_ms = s.parent_edge.elapsed_ms,
+            parent_edge_deleted = s.parent_edge.deleted,
+            parent_edge_outcome = s.parent_edge.outcome.as_str(),
+            read_invocation_ms = s.read_invocation.elapsed_ms,
+            read_invocation_deleted = s.read_invocation.deleted,
+            read_invocation_outcome = s.read_invocation.outcome.as_str(),
+            delegation_ms = s.delegation.elapsed_ms,
+            delegation_deleted = s.delegation.deleted,
+            delegation_outcome = s.delegation.outcome.as_str(),
+            "{RETENTION_SWEEP_SUMMARY_MESSAGE}"
+        );
+    } else {
+        ::tracing::info!(
+            target: RETENTION_SWEEP_LOG_TARGET,
+            event = RETENTION_SWEEP_SUMMARY_EVENT,
+            elapsed_ms = s.elapsed_ms,
+            hook_delivered_ms = s.hook_delivered.elapsed_ms,
+            hook_delivered_deleted = s.hook_delivered.deleted,
+            hook_delivered_outcome = s.hook_delivered.outcome.as_str(),
+            hook_dead_letter_ms = s.hook_dead_letter.elapsed_ms,
+            hook_dead_letter_deleted = s.hook_dead_letter.deleted,
+            hook_dead_letter_outcome = s.hook_dead_letter.outcome.as_str(),
+            signed_ticket_ms = s.signed_ticket.elapsed_ms,
+            signed_ticket_deleted = s.signed_ticket.deleted,
+            signed_ticket_outcome = s.signed_ticket.outcome.as_str(),
+            parent_edge_ms = s.parent_edge.elapsed_ms,
+            parent_edge_deleted = s.parent_edge.deleted,
+            parent_edge_outcome = s.parent_edge.outcome.as_str(),
+            read_invocation_ms = s.read_invocation.elapsed_ms,
+            read_invocation_deleted = s.read_invocation.deleted,
+            read_invocation_outcome = s.read_invocation.outcome.as_str(),
+            delegation_ms = s.delegation.elapsed_ms,
+            delegation_deleted = s.delegation.deleted,
+            delegation_outcome = s.delegation.outcome.as_str(),
+            "{RETENTION_SWEEP_SUMMARY_MESSAGE}"
+        );
+    }
 }
 
 pub const RETENTION_ARCHIVE_LOG_TARGET: &str = "tinycloud::retention_archive";
@@ -3969,6 +4131,23 @@ async fn run_retention_sweep_with_archive<
 
 /// Time between the starts of two retention sweeps.
 const RETENTION_SWEEP_PERIOD: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// Delay before the first retention sweep after liftoff. The renewal
+/// scheduler ticks at liftoff and then on its own 300 s period, so this
+/// offsets the two periodic jobs by half a period.
+const RETENTION_START_DELAY: std::time::Duration = std::time::Duration::from_secs(150);
+
+/// Waits `delay`, or until `shutdown` resolves. Returns whether the delay
+/// elapsed (`false` on shutdown).
+async fn retention_start_delay<F: std::future::Future + Unpin>(
+    delay: std::time::Duration,
+    shutdown: &mut F,
+) -> bool {
+    tokio::select! {
+        _ = tokio::time::sleep(delay) => true,
+        _ = shutdown => false,
+    }
+}
 
 /// The retention task timer: first tick one `period` from now, then every
 /// `period`. A tick missed while a sweep runs fires once when the sweep ends,
@@ -6842,5 +7021,181 @@ mod retention_timer_tests {
         assert!(next.is_err(), "no further tick before a full period");
         interval.tick().await;
         assert_eq!(sweep_end.elapsed(), period);
+    }
+}
+
+#[cfg(test)]
+mod retention_sweep_summary_tests {
+    use super::*;
+    use serde_json::Value;
+    use std::sync::{Arc, Mutex};
+    use tinycloud_core::{
+        migrations::Migrator,
+        sea_orm::{Database, DatabaseConnection},
+        sea_orm_migration::MigratorTrait,
+    };
+
+    #[derive(Clone, Default)]
+    struct Captured(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Captured {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Captured {
+        type Writer = Captured;
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    /// A field list the shipper declares in log-shipper/retention-sweep.mjs,
+    /// as the one-line JSON array it is written as.
+    fn shipped(name: &str) -> Vec<String> {
+        let prefix = format!("export const {name} = Object.freeze(");
+        let line = include_str!("../../log-shipper/retention-sweep.mjs")
+            .lines()
+            .find_map(|line| line.strip_prefix(prefix.as_str())?.strip_suffix(");"))
+            .unwrap_or_else(|| panic!("retention-sweep.mjs declares {name} on one line"));
+        serde_json::from_str(line).unwrap()
+    }
+
+    /// Runs one sweep with default retention settings and returns its result
+    /// and the summary lines it logged.
+    async fn sweep_summaries(conn: &DatabaseConnection) -> (bool, Vec<Value>) {
+        let captured = Captured::default();
+        let subscriber = tracing_subscriber::fmt()
+            .json()
+            .with_max_level(::tracing::Level::INFO)
+            .with_writer(captured.clone())
+            .finish();
+        let guard = ::tracing::subscriber::set_default(subscriber);
+        let succeeded = run_retention_sweep(
+            conn,
+            &config::RetentionConfig::default(),
+            tinycloud_core::db::ReadInvocationPruneScope::Unreferenced,
+        )
+        .await;
+        drop(guard);
+        let output = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+        let summaries = output
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .filter(|event| event["target"] == RETENTION_SWEEP_LOG_TARGET)
+            .collect();
+        (succeeded, summaries)
+    }
+
+    /// The line carries exactly the message, the event and the fields the
+    /// shipper admits: every counter an integer, every outcome from its set.
+    fn assert_shipped_shape(summary: &Value) {
+        let fields = summary["fields"].as_object().unwrap();
+        assert_eq!(fields["message"], RETENTION_SWEEP_SUMMARY_MESSAGE);
+        assert_eq!(fields["event"], RETENTION_SWEEP_SUMMARY_EVENT);
+        let counters = shipped("RETENTION_SWEEP_COUNTERS");
+        let outcome_fields = shipped("RETENTION_SWEEP_OUTCOME_FIELDS");
+        let outcomes = shipped("RETENTION_SWEEP_OUTCOMES");
+        let mut expected: Vec<String> = ["message", "event"]
+            .into_iter()
+            .map(String::from)
+            .chain(counters.iter().cloned())
+            .chain(outcome_fields.iter().cloned())
+            .collect();
+        expected.sort_unstable();
+        let mut keys: Vec<String> = fields.keys().cloned().collect();
+        keys.sort_unstable();
+        assert_eq!(keys, expected);
+        for counter in &counters {
+            let value = fields[counter.as_str()].as_u64();
+            assert!(
+                value.is_some_and(|value| value <= LOG_SAFE_INTEGER_MAX),
+                "{counter} is a bounded non-negative integer"
+            );
+        }
+        for field in &outcome_fields {
+            let value = fields[field.as_str()].as_str().unwrap();
+            assert!(outcomes.iter().any(|outcome| outcome == value), "{field}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_sweep_logs_one_info_summary_with_each_step_outcome() {
+        let conn = Database::connect("sqlite::memory:").await.unwrap();
+        Migrator::up(&conn, None).await.unwrap();
+        let (succeeded, summaries) = sweep_summaries(&conn).await;
+        assert!(succeeded);
+        assert_eq!(summaries.len(), 1, "one summary line per sweep");
+        let summary = &summaries[0];
+        assert_eq!(summary["level"], "INFO");
+        assert_shipped_shape(summary);
+        let fields = &summary["fields"];
+        for step in ["hook_delivered", "hook_dead_letter", "signed_ticket"] {
+            assert_eq!(fields[format!("{step}_outcome")], "ok", "{step}");
+            assert_eq!(fields[format!("{step}_deleted")], 0, "{step}");
+        }
+        // Off by default: never run, reported as skipped with zero counts.
+        for step in ["parent_edge", "read_invocation", "delegation"] {
+            assert_eq!(fields[format!("{step}_outcome")], "skipped", "{step}");
+            assert_eq!(fields[format!("{step}_ms")], 0, "{step}");
+            assert_eq!(fields[format!("{step}_deleted")], 0, "{step}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_sweep_with_a_failed_step_logs_the_summary_at_warn() {
+        // No tables: each enabled step fails.
+        let conn = Database::connect("sqlite::memory:").await.unwrap();
+        let (succeeded, summaries) = sweep_summaries(&conn).await;
+        assert!(!succeeded);
+        assert_eq!(summaries.len(), 1, "one summary line per sweep");
+        let summary = &summaries[0];
+        assert_eq!(summary["level"], "WARN");
+        assert_shipped_shape(summary);
+        let fields = &summary["fields"];
+        for step in ["hook_delivered", "hook_dead_letter", "signed_ticket"] {
+            assert_eq!(fields[format!("{step}_outcome")], "failed", "{step}");
+            assert_eq!(fields[format!("{step}_deleted")], 0, "{step}");
+        }
+        for step in ["parent_edge", "read_invocation", "delegation"] {
+            assert_eq!(fields[format!("{step}_outcome")], "skipped", "{step}");
+        }
+    }
+
+    #[test]
+    fn step_summary_clamps_counts_to_the_log_schema() {
+        let started = tokio::time::Instant::now();
+        let ok = RetentionStepSummary::finished(started, &Ok::<u64, ()>(u64::MAX));
+        assert_eq!(ok.outcome, RetentionStepOutcome::Ok);
+        assert_eq!(ok.deleted, LOG_SAFE_INTEGER_MAX);
+        let failed = RetentionStepSummary::finished(started, &Err::<u64, ()>(()));
+        assert_eq!(failed.outcome, RetentionStepOutcome::Failed);
+        assert_eq!(failed.deleted, 0);
+        assert_eq!(
+            elapsed_ms(std::time::Duration::from_secs(u64::MAX)),
+            LOG_SAFE_INTEGER_MAX
+        );
+        assert_eq!(RetentionStepSummary::default().outcome.as_str(), "skipped");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_first_sweep_waits_half_a_period_unless_shut_down() {
+        assert_eq!(RETENTION_START_DELAY, std::time::Duration::from_secs(150));
+        assert_eq!(RETENTION_START_DELAY * 2, RETENTION_SWEEP_PERIOD);
+
+        let started = tokio::time::Instant::now();
+        let mut running = std::future::pending::<()>();
+        assert!(retention_start_delay(RETENTION_START_DELAY, &mut running).await);
+        assert_eq!(started.elapsed(), RETENTION_START_DELAY);
+
+        let started = tokio::time::Instant::now();
+        let mut shut_down = std::future::ready(());
+        assert!(!retention_start_delay(RETENTION_START_DELAY, &mut shut_down).await);
+        assert_eq!(started.elapsed(), std::time::Duration::ZERO);
     }
 }

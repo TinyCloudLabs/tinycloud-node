@@ -2643,22 +2643,34 @@ const PARENT_DELEGATION_SCAN_WINDOW: u64 = 1000;
 /// `batch_rows` values still make steady progress across sparse windows.
 const PARENT_DELEGATION_MIN_SCAN_WINDOW: u64 = 500;
 
+/// Whether `budget` (when set) has spent its sweep's wall-time budget.
+fn probe_budget_spent(budget: Option<&retention_prune::SweepPacer>) -> bool {
+    budget.is_some_and(retention_prune::SweepPacer::budget_spent)
+}
+
+/// Removes from `remaining` every hash found in `column` of `E`, one chunk of
+/// [`retention_prune::DELETE_CHUNK_SIZE`] at a time. Returns `false`, with
+/// `remaining` partly filtered, when `budget` is spent before a chunk.
 async fn remove_referenced_by<C, E, Col>(
     conn: &C,
     remaining: &mut HashSet<Hash>,
     column: Col,
     extra: Option<Condition>,
-) -> Result<(), DbErr>
+    budget: Option<&retention_prune::SweepPacer>,
+) -> Result<bool, DbErr>
 where
     C: ConnectionTrait,
     E: EntityTrait,
     Col: ColumnTrait + Copy,
 {
     if remaining.is_empty() {
-        return Ok(());
+        return Ok(true);
     }
     let probe: Vec<Hash> = remaining.iter().copied().collect();
     for chunk in probe.chunks(retention_prune::DELETE_CHUNK_SIZE) {
+        if probe_budget_spent(budget) {
+            return Ok(false);
+        }
         let mut query = E::find()
             .select_only()
             .column(column)
@@ -2674,21 +2686,26 @@ where
             break;
         }
     }
-    Ok(())
+    Ok(true)
 }
 
+/// [`remove_referenced_by`] for a table without an entity.
 async fn remove_raw_referenced<C: ConnectionTrait>(
     conn: &C,
     remaining: &mut HashSet<Hash>,
     table: &str,
     column: &str,
-) -> Result<(), DbErr> {
+    budget: Option<&retention_prune::SweepPacer>,
+) -> Result<bool, DbErr> {
     if remaining.is_empty() {
-        return Ok(());
+        return Ok(true);
     }
     let backend = conn.get_database_backend();
     let probe: Vec<Hash> = remaining.iter().copied().collect();
     for chunk in probe.chunks(retention_prune::DELETE_CHUNK_SIZE) {
+        if probe_budget_spent(budget) {
+            return Ok(false);
+        }
         let placeholders = (1..=chunk.len())
             .map(|i| match backend {
                 DbBackend::Postgres => format!("${i}"),
@@ -2710,7 +2727,7 @@ async fn remove_raw_referenced<C: ConnectionTrait>(
             break;
         }
     }
-    Ok(())
+    Ok(true)
 }
 
 /// Filter `children` down to hashes referenced by none of the 10 protected
@@ -2721,79 +2738,143 @@ async fn filter_unreferenced_parent_children<C: ConnectionTrait>(
     conn: &C,
     children: &[Hash],
 ) -> Result<HashSet<Hash>, DbErr> {
+    let unreferenced = filter_unreferenced_parent_children_within(conn, children, None).await?;
+    Ok(unreferenced.unwrap_or_default())
+}
+
+/// [`filter_unreferenced_parent_children`] that also checks `budget` (when
+/// set) before every probe chunk. Returns `None` once the budget is spent: the
+/// window is then not fully filtered and none of it may be deleted.
+async fn filter_unreferenced_parent_children_within<C: ConnectionTrait>(
+    conn: &C,
+    children: &[Hash],
+    budget: Option<&retention_prune::SweepPacer>,
+) -> Result<Option<HashSet<Hash>>, DbErr> {
     let mut remaining: HashSet<Hash> = children.iter().copied().collect();
     if remaining.is_empty() {
-        return Ok(remaining);
+        return Ok(Some(remaining));
     }
     // 1. event_order (indexed on event)
-    remove_referenced_by::<_, event_order::Entity, _>(
+    if !remove_referenced_by::<_, event_order::Entity, _>(
         conn,
         &mut remaining,
         event_order::Column::Event,
         None,
+        budget,
     )
-    .await?;
+    .await?
+    {
+        return Ok(None);
+    }
     // 2. delegation (PK)
-    remove_referenced_by::<_, delegation::Entity, _>(
+    if !remove_referenced_by::<_, delegation::Entity, _>(
         conn,
         &mut remaining,
         delegation::Column::Id,
         None,
+        budget,
     )
-    .await?;
+    .await?
+    {
+        return Ok(None);
+    }
     // 3. revocation (PK)
-    remove_referenced_by::<_, revocation::Entity, _>(
+    if !remove_referenced_by::<_, revocation::Entity, _>(
         conn,
         &mut remaining,
         revocation::Column::Id,
         None,
+        budget,
     )
-    .await?;
+    .await?
+    {
+        return Ok(None);
+    }
     // 4. kv_write (indexed on invocation)
-    remove_referenced_by::<_, kv_write::Entity, _>(
+    if !remove_referenced_by::<_, kv_write::Entity, _>(
         conn,
         &mut remaining,
         kv_write::Column::Invocation,
         None,
+        budget,
     )
-    .await?;
+    .await?
+    {
+        return Ok(None);
+    }
     // 5. kv_delete.invocation_id (PK leading column)
-    remove_referenced_by::<_, kv_delete::Entity, _>(
+    if !remove_referenced_by::<_, kv_delete::Entity, _>(
         conn,
         &mut remaining,
         kv_delete::Column::InvocationId,
         None,
+        budget,
     )
-    .await?;
+    .await?
+    {
+        return Ok(None);
+    }
     // 6. space_purge_shared_residue (record_kind = 'invocation')
-    remove_referenced_by::<_, space_purge_shared_residue::Entity, _>(
+    if !remove_referenced_by::<_, space_purge_shared_residue::Entity, _>(
         conn,
         &mut remaining,
         space_purge_shared_residue::Column::RecordId,
         Some(Condition::all().add(space_purge_shared_residue::Column::RecordKind.eq("invocation"))),
+        budget,
     )
-    .await?;
+    .await?
+    {
+        return Ok(None);
+    }
     // 7. current_kv (unindexed)
-    remove_referenced_by::<_, current_kv::Entity, _>(
+    if !remove_referenced_by::<_, current_kv::Entity, _>(
         conn,
         &mut remaining,
         current_kv::Column::Invocation,
         None,
+        budget,
     )
-    .await?;
+    .await?
+    {
+        return Ok(None);
+    }
     // 8. kv_delete.deleted_invocation_id (unindexed)
-    remove_referenced_by::<_, kv_delete::Entity, _>(
+    if !remove_referenced_by::<_, kv_delete::Entity, _>(
         conn,
         &mut remaining,
         kv_delete::Column::DeletedInvocationId,
         None,
+        budget,
     )
-    .await?;
+    .await?
+    {
+        return Ok(None);
+    }
     // 9. kv_erasure (unindexed)
-    remove_raw_referenced(conn, &mut remaining, "kv_erasure", "delete_invocation").await?;
+    if !remove_raw_referenced(
+        conn,
+        &mut remaining,
+        "kv_erasure",
+        "delete_invocation",
+        budget,
+    )
+    .await?
+    {
+        return Ok(None);
+    }
     // 10. kv_erasure_release (unindexed)
-    remove_raw_referenced(conn, &mut remaining, "kv_erasure_release", "invocation").await?;
-    Ok(remaining)
+    if !remove_raw_referenced(
+        conn,
+        &mut remaining,
+        "kv_erasure_release",
+        "invocation",
+        budget,
+    )
+    .await?
+    {
+        return Ok(None);
+    }
+    Ok(Some(remaining))
 }
 
 /// Delete `parent_delegation` edges whose `child` is not referenced by any
@@ -2834,9 +2915,10 @@ pub async fn prune_invocation_parent_delegations<C: ConnectionTrait + Transactio
 /// Purge-guarded transactions are paced like the delegation pruner's
 /// ([`retention_prune::PrunePacing::default`]): they start a short pause
 /// apart, the sweep ends once its wall-time budget is spent, and on
-/// PostgreSQL each one sets a `lock_timeout` before the purge guard. A
-/// transaction that reaches it (SQLSTATE `55P03`) is rolled back and the
-/// sweep ends. The rows deleted so far are returned, and `cursor` stays
+/// PostgreSQL each one sets a `lock_timeout` before the purge guard. After
+/// the first window, the budget is also checked between the reference
+/// probes' chunks. A transaction that reaches the lock timeout (SQLSTATE
+/// `55P03`) is rolled back and the sweep ends. The rows deleted so far are returned, and `cursor` stays
 /// before any window not yet deleted, so the next sweep resumes there.
 pub async fn prune_invocation_parent_delegations_with_cursor<
     C: ConnectionTrait + TransactionTrait,
@@ -2933,7 +3015,16 @@ async fn prune_invocation_parent_delegations_paced<C: ConnectionTrait + Transact
             .collect::<HashSet<_>>()
             .into_iter()
             .collect();
-        let unreferenced = filter_unreferenced_parent_children(conn, &distinct_children).await?;
+        // The first window of a sweep is always filtered whole, so the
+        // cursor (kept across sweeps) always moves; a later window stops
+        // between probe chunks once the budget is spent, leaving the cursor
+        // before it for the next sweep.
+        let budget = (index > 0).then_some(&pacer);
+        let Some(unreferenced) =
+            filter_unreferenced_parent_children_within(conn, &distinct_children, budget).await?
+        else {
+            break;
+        };
         let mut candidates: Vec<(Hash, Hash)> = window
             .into_iter()
             .filter(|(_, child)| unreferenced.contains(child))
@@ -19952,6 +20043,60 @@ mod test {
             "the second transaction waits for the pause"
         );
         assert_eq!(parent_edge_count(&conn, parent).await, 0);
+    }
+
+    /// The reference probes check a set budget before every chunk: once it
+    /// is spent they return `None` (the window is not fully filtered and
+    /// nothing of it may be deleted); with budget left they filter exactly
+    /// like the unbudgeted probes.
+    async fn assert_parent_edge_probes_stop_on_budget<C: ConnectionTrait>(conn: &C) {
+        let parent = seed_paced_parent_edges(conn, b"probe-budget").await;
+        let children: Vec<Hash> = parent_delegations::Entity::find()
+            .select_only()
+            .column(parent_delegations::Column::Child)
+            .filter(parent_delegations::Column::Parent.eq(parent))
+            .into_tuple::<Hash>()
+            .all(conn)
+            .await
+            .unwrap();
+        assert_eq!(children.len(), 4);
+
+        let spent = retention_prune::SweepPacer::new(retention_prune::PrunePacing {
+            pause: std::time::Duration::ZERO,
+            budget: std::time::Duration::ZERO,
+        });
+        let stopped = filter_unreferenced_parent_children_within(conn, &children, Some(&spent))
+            .await
+            .unwrap();
+        assert_eq!(stopped, None);
+
+        let unbounded = retention_prune::SweepPacer::new(retention_prune::PrunePacing {
+            pause: std::time::Duration::ZERO,
+            budget: std::time::Duration::MAX,
+        });
+        let within = filter_unreferenced_parent_children_within(conn, &children, Some(&unbounded))
+            .await
+            .unwrap();
+        let plain = filter_unreferenced_parent_children(conn, &children)
+            .await
+            .unwrap();
+        assert_eq!(plain.len(), 4);
+        assert_eq!(within, Some(plain));
+        assert_eq!(parent_edge_count(conn, parent).await, 4);
+    }
+
+    #[tokio::test]
+    async fn retention_parent_edge_probes_stop_on_budget_sqlite_and_pg() {
+        let sqlite = fresh_retention_db().await;
+        assert_parent_edge_probes_stop_on_budget(&sqlite).await;
+        if let Some(pg) = crate::test_support::PostgresTestDatabase::migrated_through(
+            "retention_parent_edge_probes_budget",
+            None,
+        )
+        .await
+        {
+            assert_parent_edge_probes_stop_on_budget(&pg.conn).await;
+        }
     }
 
     /// On PostgreSQL the purge-guarded transaction waits at most its

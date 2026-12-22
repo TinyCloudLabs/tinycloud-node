@@ -13,6 +13,7 @@ import { buildConfig, nodeImage, ingressImage, vectorImage, cloudflaredImage } f
 import { canary, nodeRequest } from '../log-shipper/cases.mjs';
 import { LEDGER_EVENTS, LEDGER_ERROR_KINDS, LEDGER_BACKUP_SUCCEEDED_EVENT, LEDGER_BACKUP_FAILED_EVENT, LEDGER_BACKUP_REASONS, LEDGER_BACKUP_ERROR_KINDS, LEDGER_BACKUP_COUNTERS } from '../log-shipper/ledger.mjs';
 import { RETENTION_ARCHIVE_FAILED_EVENT, RETENTION_ARCHIVE_ERROR_CLASSES } from '../log-shipper/retention-archive.mjs';
+import { RETENTION_SWEEP_SUMMARY_EVENT, RETENTION_SWEEP_OUTCOMES, RETENTION_SWEEP_COUNTERS, RETENTION_SWEEP_OUTCOME_FIELDS } from '../log-shipper/retention-sweep.mjs';
 import { awaitReadiness, classifyProbeError, classifyStartupOutput, hasUdpListener, componentCounters } from './tc959-readiness.mjs';
 import { owner, assertHostedRunner, cleanupOwnedResources, burstEvidence, assertHealthyBurst, progressEvidence, assertServiceParity, assertLogshipNetwork, composeRuntimeValues, socketEvidence, hostUdpEvidence, numericMetrics, diagnosticCounts, assertThresholdMemberCompose } from './tc959-compose-proof.mjs';
 
@@ -131,6 +132,16 @@ export function assertCapture(events, fields) {
       assert.equal(event.level, 'warn');
       assert.ok(RETENTION_ARCHIVE_ERROR_CLASSES.includes(event.error_class));
       allowed = [...base, 'error_class'];
+    } else if (event.event === RETENTION_SWEEP_SUMMARY_EVENT) {
+      assert.equal(event.svc, 'api');
+      assert.ok(['info', 'warn'].includes(event.level));
+      for (const counter of RETENTION_SWEEP_COUNTERS) {
+        assert.ok(Number.isSafeInteger(event[counter]) && event[counter] >= 0);
+      }
+      for (const field of RETENTION_SWEEP_OUTCOME_FIELDS) {
+        assert.ok(RETENTION_SWEEP_OUTCOMES.includes(event[field]));
+      }
+      allowed = [...base, ...RETENTION_SWEEP_COUNTERS, ...RETENTION_SWEEP_OUTCOME_FIELDS];
     } else {
       assert.equal(event.event, 'logship_gate_summary_total');
       assert.equal(event.svc, 'logship');
