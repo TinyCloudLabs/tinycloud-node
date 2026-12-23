@@ -1779,7 +1779,7 @@ pub(crate) fn is_policy_session(delegation: &TinyCloudDelegation) -> bool {
             .is_some_and(|depth| depth <= 8)
 }
 
-fn is_policy_root(delegation: &TinyCloudDelegation) -> bool {
+pub(crate) fn is_policy_root(delegation: &TinyCloudDelegation) -> bool {
     let TinyCloudDelegation::Ucan(ucan) = delegation else {
         return false;
     };
@@ -1928,6 +1928,14 @@ fn model_is_compute_root(model: &Model, encryption: Option<&ColumnEncryption>) -
         model.serialization_format,
         encryption,
     )
+}
+
+/// Whether the stored row carries a profile (policy root, policy session or
+/// compute binding root) that gives it a meaning of its own.
+pub(crate) fn model_has_profile(model: &Model, encryption: Option<&ColumnEncryption>) -> bool {
+    model.facts.as_ref().is_some_and(|facts| {
+        facts.0.contains_key(POLICY_ROOT_FACT_KEY) || facts.0.contains_key(POLICY_SESSION_FACT_KEY)
+    }) || model_is_compute_root(model, encryption)
 }
 
 fn signed_policy_fact(
