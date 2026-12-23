@@ -1215,7 +1215,30 @@ mod tests {
         };
         seed_current_kv_and_renewal_lease(&fixture.conn).await;
 
-        // Build a pool with 1ms server statement_timeout and 1ms driver timeout.
+        // Make one online build outlast the pool's timeouts on any machine: an
+        // event trigger holds it for 1.5s, and the pool allows 1s. The limits
+        // also cover the transaction's BEGIN and the statement that lifts them,
+        // so they must leave those ordinary round trips enough time.
+        const LIMIT: std::time::Duration = std::time::Duration::from_secs(1);
+        fixture
+            .conn
+            .execute_unprepared(
+                "CREATE SEQUENCE slowed_builds;
+                 CREATE FUNCTION slow_build() RETURNS event_trigger LANGUAGE plpgsql AS $$
+                 BEGIN
+                     IF current_query() LIKE
+                         'CREATE INDEX CONCURRENTLY % idx_current_kv_invocation %' THEN
+                         PERFORM pg_sleep(1.5);
+                         PERFORM nextval('slowed_builds');
+                     END IF;
+                 END $$;
+                 CREATE EVENT TRIGGER slow_build ON ddl_command_start
+                     WHEN TAG IN ('CREATE INDEX') EXECUTE FUNCTION slow_build();",
+            )
+            .await
+            .unwrap();
+
+        // Build a pool with a 1s server statement_timeout and a 1s driver timeout.
         let base_url = crate::test_support::postgres_test_url(
             "postgres_pre_tx_exempts_timeouts_without_leaking_to_pool",
         )
@@ -1233,10 +1256,10 @@ mod tests {
             .max_connections(1)
             .after_connect(|conn, _meta| {
                 Box::pin(async move {
-                    sea_orm::sqlx::Executor::execute(&mut *conn, "SET statement_timeout = 1")
+                    sea_orm::sqlx::Executor::execute(&mut *conn, "SET statement_timeout = '1s'")
                         .await?;
                     conn.set_client_statement_timeout(
-                        Some(std::time::Duration::from_millis(1)),
+                        Some(LIMIT),
                         "test_timeout_exempt",
                         |_, _, _| {},
                     );
@@ -1259,31 +1282,45 @@ mod tests {
             );
         }
 
-        // Pool connections must still carry statement_timeout = 1ms (never leaked 0).
-        // Clear only the driver-side client timeout on the checked-out connection
-        // (without reconnecting) and retry server-side SQLSTATE 57014 on SHOW.
-        use sea_orm::sqlx::Row as _;
+        let slowed = fixture
+            .conn
+            .query_one(Statement::from_string(
+                DbBackend::Postgres,
+                "SELECT is_called FROM slowed_builds",
+            ))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            slowed.try_get::<bool>("", "is_called").unwrap(),
+            "no online build outlasted the pool's timeouts"
+        );
+
+        // The pooled connection must still carry the server timeout (never leaked 0).
+        use sea_orm::sqlx::{Connection as _, Row as _};
         let mut pooled = pool_check.acquire().await.unwrap();
-        pooled.set_client_statement_timeout(None, "test_timeout_exempt", |_, _, _| {});
-        const TRIES: usize = 20;
-        let mut timeout = None;
-        for attempt in 1..=TRIES {
-            match sea_orm::sqlx::query("SHOW statement_timeout")
-                .fetch_one(&mut *pooled)
-                .await
-            {
-                Ok(row) => {
-                    timeout = Some(row.try_get::<String, _>(0).unwrap());
-                    break;
-                }
-                Err(sea_orm::sqlx::Error::Database(err))
-                    if attempt < TRIES && err.code().as_deref() == Some("57014") => {}
-                Err(err) => {
-                    panic!("SHOW statement_timeout failed on try {attempt}/{TRIES}: {err:?}")
-                }
-            }
-        }
-        assert_eq!(timeout.unwrap(), "1ms");
+        let timeout: String = sea_orm::sqlx::query("SHOW statement_timeout")
+            .fetch_one(&mut *pooled)
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(timeout, "1s");
+
+        // And the driver timeout: with the server one off, it still ends a slow
+        // statement in a transaction.
+        sea_orm::sqlx::query("SET statement_timeout = 0")
+            .execute(&mut *pooled)
+            .await
+            .unwrap();
+        let mut tx = pooled.begin().await.unwrap();
+        let err = sea_orm::sqlx::query("SELECT pg_sleep(1.5)")
+            .execute(&mut *tx)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("client_statement_timeout"),
+            "{err}"
+        );
     }
 
     #[tokio::test]
