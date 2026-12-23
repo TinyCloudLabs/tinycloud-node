@@ -170,6 +170,12 @@ Repository-level production secrets used only by `environment: production` jobs:
 part of the list above: it is optional and does not exist yet. Create it only
 in the `production` environment, never at repository level.
 
+`PROD_TINYCLOUD_AT_REST_ROOT_KEY`,
+`PROD_TINYCLOUD_READ_AUDIT_ARCHIVE_AWS_ACCESS_KEY_ID` and
+`PROD_TINYCLOUD_READ_AUDIT_ARCHIVE_AWS_SECRET_ACCESS_KEY` (used by deploy-phala,
+required for every production deploy) are not part of the list above either:
+they belong only in the `production` environment.
+
 Repository secrets no workflow references: `AWS_DEPLOY_ROLE_ARN`,
 `GH_PACKAGE_PUSH_TOKEN`, `TINYCLOUD_AWS_ACCESS_KEY_ID`,
 `TINYCLOUD_AWS_SECRET_ACCESS_KEY`.

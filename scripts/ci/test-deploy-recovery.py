@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Run actual workflow Bash against offline CLI/HTTP boundaries only."""
+import base64
 import hashlib
 import json
 from pathlib import Path
@@ -12,6 +13,7 @@ import sys
 import tempfile
 import textwrap
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 SOURCE = (ROOT / ".github/workflows/docker.yml").read_text()
@@ -127,6 +129,7 @@ if name=='docker':
     elif args[0]=='run':
         assert args[-1]=='--validate-config' and 'none' in args and '--read-only' in args; event('sealed-preflight')
         passed = dict(a.split('=', 1) if '=' in a else (a, os.environ.get(a, '')) for a in (args[i + 1] for i, x in enumerate(args) if x == '-e'))
+        if passed.get('TINYCLOUD_KEYS__TYPE') == 'Static': event('storage-preflight=' + json.dumps(passed, sort_keys=True)); sys.exit(0)
         event('preflight-named-keys=' + passed.get('TINYCLOUD_ENCRYPTION_NETWORK__NAMED_KEYS_V1', '<absent>') + ' ledger=' + passed.get('TINYCLOUD_ENCRYPTION_NETWORK__DELETION_LEDGER_PATH', '<absent>'))
         # Stands for the node's startup rule: named keys on needs an absolute deletion ledger path.
         if passed.get('TINYCLOUD_ENCRYPTION_NETWORK__NAMED_KEYS_V1') == 'true' and not passed.get('TINYCLOUD_ENCRYPTION_NETWORK__DELETION_LEDGER_PATH', '').startswith('/'):
@@ -933,6 +936,95 @@ class RecoveryTests(unittest.TestCase):
         self.assertIn("deletion_ledger_path is required", logs)
         code, events, logs = self.run_preflight(CURRENT, "true")
         self.assertEqual(code, 0, "Gate on with the composed ledger path must pass")
+
+    def test_storage_settings_get_their_own_static_pass_with_synthetic_values_only(self):
+        # TC-887 / TC-1491: the at-rest, retention and SQL store settings of the deployed compose.
+        for passes, compose in ((1, CURRENT), (0, PRE_N0), (0, PRE_N0_TEMPLATE)):
+            with self.subTest(passes=passes):
+                result = self.run_deploy(compose)
+                self.assertTrue(result["success"], result["logs"])
+                self.assertEqual(result["events"].count("sealed-preflight"), 1 + passes)
+                self.assertEqual(sum(event.startswith("preflight-named-keys=") for event in result["events"]), 1)
+                found = [json.loads(event.split("=", 1)[1]) for event in result["events"] if event.startswith("storage-preflight=")]
+                self.assertEqual(len(found), passes)
+        code, events, logs = self.run_preflight(CURRENT, "false")
+        self.assertEqual(code, 0, logs)
+        passed = json.loads(next(event for event in events if event.startswith("storage-preflight=")).split("=", 1)[1])
+        composed = set(re.findall(rb"(?m)^      (TINYCLOUD_(?:AT_REST|RETENTION|SQL_STORE)_[A-Z0-9_]+):", CURRENT))
+        self.assertEqual({name.decode() for name in composed}, {name for name in passed if re.match(r"TINYCLOUD_(AT_REST|RETENTION|SQL_STORE)_", name)})
+        self.assertFalse([name for name, value in passed.items() if "$" in value], "No compose reference may reach the node unresolved")
+        root = base64.b64decode(passed["TINYCLOUD_AT_REST_ROOT_KEY"], validate=True)
+        self.assertEqual(root, b"preflight-synthetic-key-not-real")
+        self.assertEqual(passed["TINYCLOUD_AT_REST__ROOT_SOURCE"], "env")
+        self.assertEqual(passed["TINYCLOUD_STORAGE_BLOCKS_BUCKET"], "preflight-blocks-bucket")
+        self.assertNotEqual(passed["TINYCLOUD_RETENTION__READ_AUDIT_ARCHIVE__STORE__BUCKET"], passed["TINYCLOUD_STORAGE_BLOCKS_BUCKET"])
+
+    def test_storage_preflight_refuses_a_reference_without_a_synthetic_value(self):
+        for value in (b'"${AT_REST_MODE:?set}"', b'"${TINYCLOUD_AT_REST_ROOT_KEY:-}"', b'"off$X"'):
+            with self.subTest(value=value):
+                changed = CURRENT.replace(b'      TINYCLOUD_AT_REST__MODE: "off"\n', b"      TINYCLOUD_AT_REST__MODE: " + value + b"\n")
+                self.assertNotEqual(changed, CURRENT)
+                code, events, logs = self.run_preflight(changed, "false")
+                self.assertNotEqual(code, 0)
+                self.assertFalse([event for event in events if event.startswith("storage-preflight=")])
+                self.assertIn("::error::Runtime preflight has no synthetic value for the reference in TINYCLOUD_AT_REST__MODE", logs)
+
+    def test_storage_preflight_holds_a_compose_with_an_env_root_to_printable_ascii(self):
+        self.assertFalse(re.findall(rb"[^\n\x20-\x7e]", CURRENT), "The deployed compose is newlines and printable ASCII")
+        source = b'      TINYCLOUD_AT_REST__ROOT_SOURCE: "env"\n'
+        self.assertEqual(CURRENT.count(source), 1)
+        last = CURRENT.count(b"\n") + 1
+        for changed, line in ((CURRENT.replace(source, b"      # sealed \xe2\x80\x94 key\n" + source), CURRENT[:CURRENT.index(source)].count(b"\n") + 1),
+                              (b"# caf\xc3\xa9\n" + CURRENT, 1), (CURRENT + b"#\ttab\n", last), (CURRENT + b"# end\r\n", last)):
+            with self.subTest(line=line):
+                code, events, logs = self.run_preflight(changed, "false")
+                self.assertNotEqual(code, 0)
+                self.assertFalse([event for event in events if event.startswith("storage-preflight=")])
+                self.assertIn(f"::error::docker-compose.dstack-postgres.yaml line {line}: TINYCLOUD_AT_REST__ROOT_SOURCE=env needs printable ASCII", logs)
+        # The rule belongs to the env root: without it, comments are not restricted.
+        without = b"# caf\xc3\xa9\n" + re.sub(rb"(?m)^      TINYCLOUD_AT_REST_[A-Z_]+: .*\n", b"", CURRENT)
+        self.assertNotIn(b"ROOT_SOURCE:", without)
+        code, events, logs = self.run_preflight(without, "false")
+        self.assertEqual(code, 0, logs)
+        self.assertEqual(len([event for event in events if event.startswith("storage-preflight=")]), 1)
+
+    def test_storage_preflight_forwards_no_value_of_the_job_environment(self):
+        step = SOURCE.split("- name: Preflight sealed runtime configuration\n", 1)[1].split("        run: |\n", 1)[0]
+        names = re.findall(r"(?m)^          ([A-Z0-9_]+): ", step)
+        self.assertIn("TINYCLOUD_STORAGE__DATABASE", names)
+        real_run = subprocess.run
+        def run(*args, **kwargs):
+            job = {name: "job-value-of-" + name for name in names if name != "TINYCLOUD_ENCRYPTION_NETWORK__NAMED_KEYS_V1"}
+            return real_run(*args, **{**kwargs, "env": {**kwargs["env"], **job}})
+        with mock.patch.object(subprocess, "run", run):
+            code, events, logs = self.run_preflight(CURRENT, "false")
+        self.assertEqual(code, 0, logs)
+        passed = json.loads(next(event for event in events if event.startswith("storage-preflight=")).split("=", 1)[1])
+        self.assertEqual(passed["TINYCLOUD_STORAGE__DATABASE"], "postgres://preflight@db.invalid/preflight?sslmode=verify-full")
+        self.assertFalse([name for name, value in passed.items() if "job-value-of-" in value])
+        storage_pass = shell_for_step("Preflight sealed runtime configuration").rsplit("docker run", 1)[1]
+        self.assertFalse(re.findall(r"-e '?[A-Z0-9_]+'?(?![A-Z0-9_=])", storage_pass), "Every -e of this pass carries its own value")
+
+    def test_at_rest_and_archive_secrets_are_required_single_line_and_sealed_once(self):
+        names = ("TINYCLOUD_AT_REST_ROOT_KEY", "READ_AUDIT_ARCHIVE_AWS_KEY", "READ_AUDIT_ARCHIVE_AWS_SECRET")
+        sealed = self.run_deploy()
+        self.assertTrue(sealed["success"], sealed["logs"])
+        real_run = subprocess.run
+        for name in names:
+            self.assertEqual(sealed["env_names"].count(name), 1)
+            for value, message in (("", "::error::Missing required GitHub secret for Phala deploy: " + name),
+                                   ("first\nsecond", "::error::Phala deploy inputs must be single-line values"),
+                                   ("first\rsecond", "::error::Phala deploy inputs must be single-line values")):
+                def run(*args, **kwargs):
+                    if "PHALA_ENV_" + name in (kwargs.get("env") or {}):
+                        kwargs["env"] = {**kwargs["env"], "PHALA_ENV_" + name: value}
+                    return real_run(*args, **kwargs)
+                with self.subTest(name=name, value=value), mock.patch.object(subprocess, "run", run):
+                    refused = self.run_deploy()
+                    self.assertFalse(refused["success"])
+                    self.assertIn(message, refused["logs"])
+                    self.assertNotIn("whitelist-check", refused["events"], "The sealed file must not be written first")
+                    self.assertEqual(refused["events"].count("cvm-deploy"), 0)
 
     def test_last_restart_precedes_health_inventory_and_quota(self):
         result = self.run_deploy(N0, {"rollback_pre_n0": "true", "rollback_privacy_mode": "keep-json-file"}, approved_privacy="keep-json-file")

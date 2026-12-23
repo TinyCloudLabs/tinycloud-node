@@ -135,6 +135,34 @@ services:
       TINYCLOUD_RETENTION__READ_AUDIT_ARCHIVE__STORAGE_MODE: "partitioned"
       TINYCLOUD_RETENTION__PRUNE_INVOCATION_PARENT_EDGES: "true"
       TINYCLOUD_RETENTION__DELEGATION_EXPIRED_DAYS: "30"
+      # TC-887: the at-rest root key comes from the sealed environment. Mode off
+      # seals the read-audit archive bundles and the sql/v1 store objects below;
+      # KV blocks and PostgreSQL artifacts keep their current format. The source
+      # and mode are literals so the compose hash attests them, and the key is a
+      # plain reference with single underscores (it is not a config field).
+      TINYCLOUD_AT_REST__ROOT_SOURCE: "env"
+      TINYCLOUD_AT_REST__MODE: "off"
+      TINYCLOUD_AT_REST_ROOT_KEY: "${TINYCLOUD_AT_REST_ROOT_KEY:?seal 32-byte base64 at-rest root key}"
+      # Option B Stage 2, archive only: copy read-audit rows older than 30 days,
+      # legacy read invocations included, to the archive bucket and verify each
+      # bundle. DROP_AFTER_VERIFY false keeps every archived row in the database.
+      # The store has its own bucket and write credentials, separate from the
+      # block store above. No ENDPOINT line: the region selects it.
+      TINYCLOUD_RETENTION__READ_AUDIT_ARCHIVE__ENABLED: "true"
+      TINYCLOUD_RETENTION__READ_AUDIT_ARCHIVE__RETENTION_DAYS: "30"
+      TINYCLOUD_RETENTION__READ_AUDIT_ARCHIVE__ARCHIVE_LEGACY_INVOCATIONS: "true"
+      TINYCLOUD_RETENTION__READ_AUDIT_ARCHIVE__DROP_AFTER_VERIFY: "false"
+      TINYCLOUD_RETENTION__READ_AUDIT_ARCHIVE__STORE__TYPE: "S3"
+      TINYCLOUD_RETENTION__READ_AUDIT_ARCHIVE__STORE__BUCKET: "tinycloud-node-read-audit-archive"
+      TINYCLOUD_RETENTION__READ_AUDIT_ARCHIVE__STORE__REGION: "us-west-1"
+      TINYCLOUD_RETENTION__READ_AUDIT_ARCHIVE__STORE__ACCESS_KEY_ID: "${READ_AUDIT_ARCHIVE_AWS_KEY:?seal archive writer access key id}"
+      TINYCLOUD_RETENTION__READ_AUDIT_ARCHIVE__STORE__SECRET_ACCESS_KEY: "${READ_AUDIT_ARCHIVE_AWS_SECRET:?seal archive writer secret access key}"
+      # TC-1491 P4.6: S3 SQLite store pilot for the spaces listed here (canonical
+      # space ids). CUTOVERS_PAUSED true keeps every database on its current
+      # store; the listed spaces get shadow copies in the sql/v1 store.
+      TINYCLOUD_SQL_STORE__ENABLED: "true"
+      TINYCLOUD_SQL_STORE__CUTOVERS_PAUSED: "true"
+      TINYCLOUD_SQL_STORE__SPACES: '["tinycloud:pkh:eip155:1:0x0530A47c4725A793a136e3eEE3d751F16842eEb3:applications"]'
       # --- addressed sharing (TC-397) ------------------------------------
       #
       # The public trust document shared with Share and OpenCredentials,
@@ -143,8 +171,8 @@ services:
       # entrypoint cannot work here) and a dstack deployment uploads only
       # this compose file (so there is no host path to bind-mount from).
       #
-      # Seal the base64 of the reviewed trust-bundle.production.json — the
-      # same bytes share-api serves — into the CVM's encrypted environment as
+      # Seal the base64 of the reviewed trust-bundle.production.json -- the
+      # same bytes share-api serves -- into the CVM's encrypted environment as
       # SHARE_TRUST_BUNDLE_BASE64. Same variable name and same wire form
       # share-api already uses, so one sealed value feeds both services and
       # cannot drift between them.

@@ -609,7 +609,10 @@ Environment settings (Settings → Environments → `production`):
   `PROD_TINYCLOUD_SHARE_TRUST_BUNDLE_BASE64`,
   `PROD_TINYCLOUD_CLOUDFLARE_API_TOKEN`, `PROD_TINYCLOUD_DSTACK_GATEWAY_DOMAIN`,
   `PROD_TINYCLOUD_CERTBOT_EMAIL`, `PROD_TINYCLOUD_KEYS_SECRET`,
-  `PROD_TINYCLOUD_ADMIN_SECRET`, `PROD_TINYCLOUD_BETTERSTACK_SOURCE_TOKEN`.
+  `PROD_TINYCLOUD_ADMIN_SECRET`, `PROD_TINYCLOUD_BETTERSTACK_SOURCE_TOKEN`,
+  `PROD_TINYCLOUD_AT_REST_ROOT_KEY`,
+  `PROD_TINYCLOUD_READ_AUDIT_ARCHIVE_AWS_ACCESS_KEY_ID`,
+  `PROD_TINYCLOUD_READ_AUDIT_ARCHIVE_AWS_SECRET_ACCESS_KEY`.
 - None of these may also exist as a repository secret; this repository
   must not be selected for the organization secret `PHALA_CLOUD_API_KEY`. A
   same-named repository or organization secret is still readable by a job
@@ -633,6 +636,18 @@ Environment settings (Settings → Environments → `production`):
   only when the token is set (TC-4466). After a deploy has sealed it, the CVM's
   `allowed_envs` contains the name and `sync.mjs` refuses any later deploy
   that omits the secret, so the tunnel cannot be dropped by accident.
+- `PROD_TINYCLOUD_AT_REST_ROOT_KEY` (TC-887, the base64 of 32 bytes),
+  `PROD_TINYCLOUD_READ_AUDIT_ARCHIVE_AWS_ACCESS_KEY_ID` and
+  `PROD_TINYCLOUD_READ_AUDIT_ARCHIVE_AWS_SECRET_ACCESS_KEY` (the read-audit
+  archive bucket's writer) are required, single-line values: `docker.yml` seals
+  them as `TINYCLOUD_AT_REST_ROOT_KEY`, `READ_AUDIT_ARCHIVE_AWS_KEY` and
+  `READ_AUDIT_ARCHIVE_AWS_SECRET` on every deploy, rollbacks included. Set all
+  three before the first deploy of this compose. After a deploy has sealed
+  them, the CVM's `allowed_envs` keeps all three names and `sync.mjs` refuses
+  any later deploy that omits one; dropping one later takes a reviewed pull
+  request that adds the name to `RETIRED` in `sync.mjs`. The
+  sealed-configuration preflight never reads them: it validates these settings
+  with synthetic values.
 
 What this blocks: a dispatch on an unlocked branch fails the environment's
 branch policy, even if that branch edits `docker.yml` to name the environment.
@@ -977,7 +992,9 @@ Before any CVM mutation the workflow requires:
   is refused by the version guard);
 - the main compose, with its one node digest replaced by 64 zeros, to hash
   to the reviewed N0 template
-  **`ace8f379763353f321095d6c703d528a92df23a9a963563d5096b2b6b6331b67`**
+  **`3eec6211ec15c0986864563b3a2ed86bdf945128a548e9247a9ea82bd68c0c7c`**
+  (raw `f2760a6cb16ffdee273e455fa8e8de2ee0a695835005df7a575528936d44078e` normalized). Before the env at-rest root, the Option B Stage 2 read-audit archive and the TC-1491 P4.6 SQL store pilot settings, the template was
+  `ace8f379763353f321095d6c703d528a92df23a9a963563d5096b2b6b6331b67`
   (raw `75e9cda06c582d5171d1bc324d475d166d5a83e5b3e57318c62ab9b73280010e` normalized). Before the `retention_sweep_summary` event in the Vector config, the template was
   `3d55fe69776bd4f9f569130a54922ae3a08bb64a066e5c65428a05f4f423b4cd`
   (raw `640e2e8c1a1700ca33c412be0335d5ce77e149192786bf21a2374902a0081f4a` normalized). Before replication peer discovery through the node registry (`TINYCLOUD_REPLICATION__REGISTRY_URL`, `TINYCLOUD_REPLICATION__LOG_RETENTION_DAYS`), the template was
@@ -1385,8 +1402,8 @@ gh workflow run docker.yml -R TinyCloudLabs/tinycloud-node --ref main \
 
 The served/OCI identity remains **1.20.6-dstack / e18578ff9162986ddd813259c60f73866e3e60d1**.
 With the template lock on main this redeploys exactly main's raw compose
-`75e9cda06c582d5171d1bc324d475d166d5a83e5b3e57318c62ab9b73280010e`
-(main's reviewed N0 compose without the TC-3838 `ssh-gateway` service, with the durable deletion-ledger backup Vector config, Option B Stage 1 partitioned read-audit plus Part 2B bounded retention pruner env settings, the TC-1491 P4.5 `sql_store_plaintext_uploads_enabled` diagnostic, the TC-2518 OpenSSL 3.5 ingress pin, hosted Asymmetric Compute env settings, host replication turned on with registry peer discovery, and the `retention_sweep_summary` event in the Vector config), whatever digest
+`f2760a6cb16ffdee273e455fa8e8de2ee0a695835005df7a575528936d44078e`
+(main's reviewed N0 compose without the TC-3838 `ssh-gateway` service, with the durable deletion-ledger backup Vector config, Option B Stage 1 partitioned read-audit plus Part 2B bounded retention pruner env settings, the TC-1491 P4.5 `sql_store_plaintext_uploads_enabled` diagnostic, the TC-2518 OpenSSL 3.5 ingress pin, hosted Asymmetric Compute env settings, host replication turned on with registry peer discovery, the `retention_sweep_summary` event in the Vector config, the env at-rest root, the read-audit archive (archive only), and the SQL store pilot), whatever digest
 main's template currently pins. **Since TC-3554 only 1.26.15 or later boots
 on this compose, and only once the database holds the `root_wrap` blob:**
 1.26.14 needs the sidecar this compose lacks,
@@ -1396,7 +1413,14 @@ than serve under the moved KMS root. Since the host replication turn-on,
 this compose sets both `TINYCLOUD_COMPUTE__ENABLED` and
 `TINYCLOUD_REPLICATION__ENABLED`. A main image built between the compute
 routes (#890) and the change that lets compute run with replication refuses
-to start with both on, so promoting one of those images fails closed. It is not a rollback of a
+to start with both on, so promoting one of those images fails closed. Since
+the env at-rest root, the read-audit archive and the SQL store pilot, **the
+image floor of this compose is 1.26.46**: `TINYCLOUD_AT_REST__ROOT_SOURCE: "env"`
+with the archive and `TINYCLOUD_SQL_STORE__CUTOVERS_PAUSED` settings needs
+1.26.45, and compute next to host replication needs 1.26.46. Promote or roll
+back only to images at or above that floor with this compose; the
+sealed-configuration preflight refuses the releases just below it (1.26.43 to
+1.26.45) before any CVM change. It is not a rollback of a
 later release across a schema migration. Current pre-N0 tag/pinned
 equivalents are separately hash-checked; arbitrary same-image config
 substitutions fail before mutation.
