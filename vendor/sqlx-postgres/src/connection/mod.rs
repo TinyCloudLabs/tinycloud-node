@@ -452,6 +452,16 @@ impl Connection for PgConnection {
     }
 
     #[doc(hidden)]
+    fn is_clean_idle(&self) -> bool {
+        !self.was_cancelled()
+            && self.inner.transaction_depth == 0
+            && self.inner.pending_ready_for_query_count == 0
+            && matches!(self.inner.transaction_status, TransactionStatus::Idle)
+            && self.inner.stream.write_buffer().is_empty()
+            && self.inner.stream.read_buffer_is_empty()
+    }
+
+    #[doc(hidden)]
     fn clear_cancel_tokens_on_release(&mut self) {
         self.inner.close_on_cancel.clear();
     }

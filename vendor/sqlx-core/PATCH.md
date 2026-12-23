@@ -263,3 +263,26 @@ unaffected.
 
 Copy `src/write_begin.rs` and its `pub mod` line. Remove when sea-orm can pass
 a custom `BEGIN` statement for SQLite.
+
+## Skip release ping on clean idle connections
+
+### Why
+
+When a connection is returned to the pool after completing normally, sending an
+extra bare `Sync` ping adds one round trip per checkout.
+
+### The delta
+
+- `src/net/socket/buffered.rs`: `ReadBuffer::is_empty` and
+  `BufferedSocket::read_buffer_is_empty`.
+- `src/connection.rs`: hidden `Connection::is_clean_idle(&self) -> bool`
+  (defaults to `false`).
+- `sqlx-postgres/src/connection/mod.rs`: overrides `is_clean_idle` to return
+  `true` only when not cancelled, `transaction_depth == 0`,
+  `pending_ready_for_query_count == 0`, `transaction_status == Idle`, and both
+  write and read buffers are empty.
+- `src/pool/connection.rs`, `Floating::return_to_pool`: after checking
+  cancellation, pool closure, max lifetime, and `after_release`, skips
+  `self.raw.ping().await` when `!self.raw.was_cancelled()`, the cancel token is
+  not poisoned, and `self.raw.is_clean_idle()` holds. Dirty, in-transaction,
+  pending, or cancelled connections still take the existing ping and close paths.

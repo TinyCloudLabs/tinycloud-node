@@ -245,7 +245,8 @@ async fn shape(db: &DatabaseConnection, space: &SpaceId) -> Shape {
 }
 
 /// A put on PostgreSQL reads sequence and heads in one statement and writes the
-/// epoch, head, edge and event rows in one: two statements where there were six.
+/// epoch, head, edge, event, actor, invocation, ability, kv_write, ordered
+/// current_kv upsert, and orphan-candidate finish in one fused statement.
 /// The first put of a space has no head to move and no parent to link; later
 /// puts update the head row and add an edge.
 #[tokio::test]
@@ -264,17 +265,31 @@ async fn postgres_a_put_is_one_read_and_one_write_statement() {
     let first = drain(&log);
     assert_eq!(kinds(&first), ["fused read", "fused write"], "{first:#?}");
     let write = statement(&first, "WITH epoch_ins");
-    assert!(write.contains("head_ins AS") && write.contains("event_ins AS"));
+    assert!(
+        write.contains("head_ins AS")
+            && write.contains("event_ins AS")
+            && write.contains("purge_guard AS")
+            && write.contains("inv AS")
+            && write.contains("writes_ins AS")
+            && write.contains("current_kv_ins AS")
+            && write.contains("finish_removed AS"),
+        "{write}"
+    );
     assert!(!write.contains("head_upd AS") && !write.contains("order_ins AS"));
-    assert_eq!(ctes(write), 4, "{write}");
 
     run(&db, &owner, &[Op::Put("b", b"2")]).await;
     let second = drain(&log);
     assert_eq!(kinds(&second), ["fused read", "fused write"], "{second:#?}");
     let write = statement(&second, "WITH epoch_ins");
-    assert!(write.contains("head_upd AS") && write.contains("order_ins AS"));
+    assert!(
+        write.contains("head_upd AS")
+            && write.contains("order_ins AS")
+            && write.contains("writes_ins AS")
+            && write.contains("current_kv_ins AS")
+            && write.contains("finish_removed AS"),
+        "{write}"
+    );
     assert!(!write.contains("head_ins AS"));
-    assert_eq!(ctes(write), 5, "{write}");
     // The read is a SELECT the pool may retry like any other read.
     let read = statement(&second, "SELECT v.column1 AS space");
     assert!(crate::db_pool::is_read_only_statement(read), "{read}");
@@ -448,6 +463,60 @@ async fn postgres_failed_appends_name_the_failing_row_and_write_nothing() {
             (AppendError::Other(error), Some(_)) => panic!("{label}: plain error {error:?}"),
         }
         assert_eq!(counts(conn).await, before, "{label}: wrote rows");
+    }
+}
+
+/// Fails closed on every CTE count: if a trigger drops a row from
+/// `epoch_head` (insert or update), `epoch_order`, or `event_order`,
+/// `save_fused` returns an error and the enclosing transaction rolls back all
+/// rows.
+#[tokio::test]
+async fn postgres_append_verifies_all_cte_counts_and_rolls_back_on_mismatch() {
+    let cases = [
+        ("head insert", "epoch_head", "INSERT", false),
+        ("head update", "epoch_head", "UPDATE", true),
+        ("order insert", "epoch_order", "INSERT", true),
+        ("event insert", "event_order", "INSERT", false),
+    ];
+    for (label, table, event, seed_prior) in cases {
+        let Some(fixture) = PostgresTestSchema::new(
+            "postgres_append_verifies_all_cte_counts_and_rolls_back_on_mismatch",
+        )
+        .await
+        else {
+            return;
+        };
+        let conn = &fixture.conn;
+        let space = space_of();
+        add_space(conn, &space).await;
+        let (parents, seq) = if seed_prior {
+            let e0 = add_epoch(conn, &space, 0, "e0").await;
+            add_head(conn, &space, e0, 0).await;
+            (vec![e0], 1)
+        } else {
+            (vec![], 0)
+        };
+        let before = counts(conn).await;
+        let (_, heads) = read(conn, &[wrap(&space)]).await.unwrap();
+        conn.execute_unprepared(&format!(
+            "CREATE FUNCTION skip_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$; \
+             CREATE TRIGGER skip_row BEFORE {event} ON {table} FOR EACH ROW EXECUTE FUNCTION skip_row()"
+        ))
+        .await
+        .unwrap();
+        let tx = conn.begin().await.unwrap();
+        let appended = append(&space, &parents, hash(b"e-new"), seq, &[(hash(b"ev"), 0)]);
+        let error = appended.save_fused(&tx, &heads).await;
+        assert!(
+            matches!(&error, Err(AppendError::Other(DbErr::Custom(_)))),
+            "{label}: expected count mismatch error"
+        );
+        tx.rollback().await.unwrap();
+        assert_eq!(
+            counts(conn).await,
+            before,
+            "{label}: rows leaked after rollback"
+        );
     }
 }
 

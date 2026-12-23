@@ -528,7 +528,7 @@ async fn validate<C: ConnectionTrait>(
     validate_with_witnesses(db, invocation, time, auth_graph, delegated_sql_caveats, &[]).await
 }
 
-async fn validate_with_witnesses<C: ConnectionTrait>(
+pub(crate) async fn validate_with_witnesses<C: ConnectionTrait>(
     db: &C,
     invocation: &util::InvocationInfo,
     time: Option<OffsetDateTime>,
@@ -1285,43 +1285,8 @@ async fn save_with_stamps<C: ConnectionTrait>(
     // the leading `kv/put` writes are one statement.
     let mut fused_writes = 0;
     if db.get_database_backend() == DatabaseBackend::Postgres {
-        let writes: Vec<kv_write::Model> = parameters
-            .iter()
-            .enumerate()
-            .map_while(|(idx, param)| match param {
-                VersionedOperation::KvWrite {
-                    key,
-                    value,
-                    generation,
-                    metadata,
-                    size,
-                    space,
-                    seq,
-                    epoch,
-                    epoch_seq,
-                } => {
-                    let op_stamp = stamps.get(idx).and_then(|s| s.as_ref());
-                    Some(kv_write::Model {
-                        invocation: hash,
-                        key: key.clone().into(),
-                        value: *value,
-                        generation: *generation,
-                        space: space.clone().into(),
-                        metadata: metadata.clone(),
-                        size: Some(*size),
-                        seq: *seq,
-                        epoch: *epoch,
-                        epoch_seq: *epoch_seq,
-                        stamp_l: op_stamp.map(|s| s.stamp.l),
-                        stamp_c: op_stamp.map(|s| i32::try_from(s.stamp.c).unwrap_or(i32::MAX)),
-                        stamp_h: op_stamp.map(|s| s.stamp.h.to_vec()),
-                        origin_host: op_stamp.map(|s| s.origin_host.clone()),
-                    })
-                }
-                VersionedOperation::KvDelete { .. } => None,
-            })
-            .take(MAX_FUSED_KV_WRITES)
-            .collect();
+        let writes = leading_kv_writes(&parameters, stamps, hash);
+        let fuse_current_kv = can_fuse_current_kv(&parameters, &writes);
         let abilities: Vec<invoked_abilities::Model> = invocation
             .capabilities
             .into_iter()
@@ -1347,18 +1312,21 @@ async fn save_with_stamps<C: ConnectionTrait>(
                 serialization: stored_serialization,
                 serialization_format: if encryption.is_some() { 2 } else { 0 },
                 facts: None,
-                invoker,
+                invoker: invoker.clone(),
             },
             abilities,
             parents,
             &writes,
+            fuse_current_kv,
         )
         .await?;
         if !inserted {
             return Ok((hash, false));
         }
-        for write in &writes {
-            upsert_current_kv(db, write.clone()).await?;
+        if !fuse_current_kv {
+            for write in &writes {
+                upsert_current_kv(db, write.clone()).await?;
+            }
         }
         fused_writes = writes.len();
     } else {
@@ -1407,7 +1375,21 @@ async fn save_with_stamps<C: ConnectionTrait>(
         }
     }
 
-    for (idx, param) in parameters.iter().enumerate().skip(fused_writes) {
+    let mut remaining_idx = fused_writes;
+    if db.get_database_backend() == DatabaseBackend::Postgres && remaining_idx < parameters.len() {
+        let rest = &parameters[remaining_idx..];
+        let rest_stamps = if stamps.len() > remaining_idx {
+            &stamps[remaining_idx..]
+        } else {
+            &[]
+        };
+        if rest.len() <= MAX_FUSED_KV_DELETES && can_batch_kv_deletes(rest) {
+            batch_kv_deletes_postgres(db, hash, rest, rest_stamps).await?;
+            remaining_idx = parameters.len();
+        }
+    }
+
+    for (idx, param) in parameters.iter().enumerate().skip(remaining_idx) {
         let op_stamp = stamps.get(idx).and_then(|s| s.as_ref());
         match param {
             VersionedOperation::KvWrite {
@@ -1559,113 +1541,486 @@ async fn save_with_stamps<C: ConnectionTrait>(
     Ok((hash, true))
 }
 
-/// Most `kv/put` rows one fused insert statement carries: 10 bind values each,
-/// far below PostgreSQL's limit of 65535 binds per statement.
+/// Most `kv/put` rows one fused insert statement carries.
 const MAX_FUSED_KV_WRITES: usize = 2_000;
+/// Most `kv/del` rows one batched delete CTE carries.
+const MAX_FUSED_KV_DELETES: usize = 2_000;
 
-/// One `INSERT ... SELECT` CTE named `cte` for `models`: a row of the
-/// `A` table per model, selected from `source` so that it inserts nothing
-/// when `source` returns no row. `tail` follows the select. Bind values are
-/// appended to `binds`.
-fn insert_cte<A, M>(
-    cte: &str,
-    source: &str,
-    tail: &str,
-    models: Vec<M>,
+fn leading_kv_writes(
+    parameters: &[VersionedOperation],
+    stamps: &[Option<KvOpStamp>],
+    hash: Hash,
+) -> Vec<kv_write::Model> {
+    parameters
+        .iter()
+        .enumerate()
+        .map_while(|(idx, param)| match param {
+            VersionedOperation::KvWrite {
+                key,
+                value,
+                generation,
+                metadata,
+                size,
+                space,
+                seq,
+                epoch,
+                epoch_seq,
+            } => {
+                let op_stamp = stamps.get(idx).and_then(|s| s.as_ref());
+                Some(kv_write::Model {
+                    invocation: hash,
+                    key: key.clone().into(),
+                    value: *value,
+                    generation: *generation,
+                    space: space.clone().into(),
+                    metadata: metadata.clone(),
+                    size: Some(*size),
+                    seq: *seq,
+                    epoch: *epoch,
+                    epoch_seq: *epoch_seq,
+                    stamp_l: op_stamp.map(|s| s.stamp.l),
+                    stamp_c: op_stamp.map(|s| i32::try_from(s.stamp.c).unwrap_or(i32::MAX)),
+                    stamp_h: op_stamp.map(|s| s.stamp.h.to_vec()),
+                    origin_host: op_stamp.map(|s| s.origin_host.clone()),
+                })
+            }
+            VersionedOperation::KvDelete { .. } => None,
+        })
+        .take(MAX_FUSED_KV_WRITES)
+        .collect()
+}
+
+fn can_fuse_current_kv(parameters: &[VersionedOperation], writes: &[kv_write::Model]) -> bool {
+    if writes.is_empty() || parameters.len() > MAX_FUSED_KV_WRITES {
+        return false;
+    }
+    if parameters
+        .iter()
+        .any(|p| matches!(p, VersionedOperation::KvDelete { .. }))
+    {
+        return false;
+    }
+    let mut seen = std::collections::HashSet::with_capacity(writes.len());
+    writes
+        .iter()
+        .all(|w| seen.insert((&w.space, w.key.0.as_str())))
+}
+
+fn can_batch_kv_deletes(parameters: &[VersionedOperation]) -> bool {
+    if parameters.is_empty() {
+        return false;
+    }
+    let mut seen = std::collections::HashSet::with_capacity(parameters.len());
+    parameters.iter().all(|param| match param {
+        VersionedOperation::KvDelete { space, key, .. } => seen.insert((space, key.as_str())),
+        VersionedOperation::KvWrite { .. } => false,
+    })
+}
+
+/// Prepared signed-record payload for full single-statement commit fusion on
+/// PostgreSQL (`epoch_head` + `invocation` + `current_kv` + optional
+/// `finish_candidates`).
+pub(crate) struct FusedInvocationPayload {
+    pub(crate) hash: Hash,
+    pub(crate) invoker: String,
+    pub(crate) issued_at: OffsetDateTime,
+    pub(crate) model: Model,
+    pub(crate) abilities: Vec<invoked_abilities::Model>,
+    pub(crate) parents: Vec<parent_delegations::Model>,
+    pub(crate) writes: Vec<kv_write::Model>,
+}
+
+/// Build [`FusedInvocationPayload`] when every operation in `parameters` can
+/// fuse into one PostgreSQL statement (pure unique-key `KvWrite`s within
+/// `MAX_FUSED_KV_WRITES`, or zero ops).
+pub(crate) fn prepare_fused_invocation(
+    invocation: &util::InvocationInfo,
+    serialization: &[u8],
+    parameters: &[VersionedOperation],
+    stamps: &[Option<KvOpStamp>],
+    encryption: Option<&ColumnEncryption>,
+    time: OffsetDateTime,
+) -> Option<FusedInvocationPayload> {
+    if parameters.len() > MAX_FUSED_KV_WRITES {
+        return None;
+    }
+    if parameters
+        .iter()
+        .any(|p| matches!(p, VersionedOperation::KvDelete { .. }))
+    {
+        return None;
+    }
+    let hash = crate::hash::hash(serialization);
+    let writes = leading_kv_writes(parameters, stamps, hash);
+    if writes.len() != parameters.len() {
+        return None;
+    }
+    if !writes.is_empty() && !can_fuse_current_kv(parameters, &writes) {
+        return None;
+    }
+    let stored_serialization = crate::encryption::maybe_encrypt(
+        encryption,
+        serialization,
+        crate::encryption::RowBinding::new(
+            "invocation",
+            "serialization",
+            &[&Vec::<u8>::from(hash)],
+        ),
+    );
+    let invoker = invocation.invoker.clone();
+    let abilities = invocation
+        .capabilities
+        .iter()
+        .map(|c| invoked_abilities::Model {
+            invocation: hash,
+            resource: c.resource.clone(),
+            ability: c.ability.clone(),
+        })
+        .collect();
+    let parents = invocation
+        .parents
+        .iter()
+        .map(|p| parent_delegations::Model {
+            child: hash,
+            parent: (*p).into(),
+        })
+        .collect();
+    Some(FusedInvocationPayload {
+        hash,
+        invoker: invoker.clone(),
+        issued_at: time,
+        model: Model {
+            id: hash,
+            issued_at: time,
+            serialization: stored_serialization,
+            serialization_format: if encryption.is_some() { 2 } else { 0 },
+            facts: None,
+            invoker,
+        },
+        abilities,
+        parents,
+        writes,
+    })
+}
+
+pub(crate) async fn enqueue_kv_webhooks_after_fused<C: ConnectionTrait>(
+    db: &C,
+    hash: Hash,
+    invoker: &str,
+    issued_at: OffsetDateTime,
+    parameters: &[VersionedOperation],
+) -> Result<(), DbErr> {
+    enqueue_kv_webhook_deliveries(db, hash, invoker, issued_at, parameters).await
+}
+
+fn push_arr(binds: &mut Vec<Value>, ty: sea_orm::sea_query::ArrayType, items: Vec<Value>) -> usize {
+    binds.push(Value::Array(ty, Some(Box::new(items))));
+    binds.len()
+}
+
+/// Append PostgreSQL CTEs for actor, invocation, invoked_abilities,
+/// parent_delegation, leading `kv_write` (via `UNNEST`), and (when
+/// `fuse_current_kv` is true) an ordered set-based `current_kv` upsert fed
+/// directly from `writes_ins RETURNING`.
+///
+/// When `epoch_gate` is `Some(expected_epochs)`, `actor_ins` and `inv` also
+/// require `epoch_done.n = expected_epochs`, making every write depend on the
+/// preceding epoch CTEs in the same statement.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn insert_signed_records_ctes_postgres(
+    invocation: Model,
+    abilities: Vec<invoked_abilities::Model>,
+    parents: Vec<parent_delegations::Model>,
+    writes: &[kv_write::Model],
+    fuse_current_kv: bool,
+    epoch_gate: Option<usize>,
     binds: &mut Vec<Value>,
-) -> String
-where
-    A: ActiveModelTrait + From<M>,
-{
-    use sea_orm::{sea_query::Iden, Iterable};
-    type Col<A> = <<A as ActiveModelTrait>::Entity as EntityTrait>::Column;
-    let table = <A::Entity as Default>::default().table_name().to_owned();
-    let columns: Vec<String> = Col::<A>::iter()
+) -> (Vec<String>, bool) {
+    use sea_orm::sea_query::{ArrayType, Iden};
+    use sea_orm::Iterable;
+    let actor_idx = {
+        binds.push(invocation.invoker.clone().into());
+        binds.len()
+    };
+    let (epoch_join, epoch_where) = match epoch_gate {
+        Some(expected) => (
+            " CROSS JOIN epoch_done",
+            format!(" WHERE epoch_done.n = {expected}"),
+        ),
+        None => ("", String::new()),
+    };
+    let inv_columns: Vec<String> = Column::iter()
         .map(|column| format!("\"{}\"", Iden::to_string(&column)))
         .collect();
-    let column_list = columns.join(",");
-    let selected = columns
-        .iter()
-        .map(|column| format!("v.{column}"))
-        .collect::<Vec<_>>()
-        .join(",");
-    let rows = models
-        .into_iter()
-        .map(|model| {
-            let active = A::from(model);
-            let placeholders = Col::<A>::iter()
-                .map(|column| {
-                    binds.push(active.get(column).unwrap());
-                    format!("${}", binds.len())
-                })
-                .collect::<Vec<_>>()
-                .join(",");
-            format!("({placeholders})")
+    let inv_active = ActiveModel::from(invocation);
+    let inv_placeholders: Vec<String> = Column::iter()
+        .map(|column| {
+            binds.push(inv_active.get(column).unwrap());
+            format!("${}", binds.len())
         })
-        .collect::<Vec<_>>()
-        .join(",");
-    format!(
-        "{cte} AS (INSERT INTO \"{table}\" ({column_list}) SELECT {selected} FROM {source} CROSS JOIN (VALUES {rows}) AS v({column_list}){tail})"
-    )
+        .collect();
+    let mut ctes = vec![
+        crate::space_purge_records::OPERATION_GUARD_CTE.to_owned(),
+        format!(
+            "actor_ins AS (INSERT INTO actor(id) SELECT actors.id FROM purge_guard{epoch_join} CROSS JOIN (VALUES (${actor_idx})) AS actors(id){epoch_where} ON CONFLICT(id) DO NOTHING)"
+        ),
+        format!(
+            "inv AS (INSERT INTO \"invocation\" ({cols}) SELECT {vals} FROM purge_guard{epoch_join}{epoch_where} ON CONFLICT (\"id\") DO NOTHING RETURNING \"id\")",
+            cols = inv_columns.join(","),
+            vals = inv_placeholders.join(","),
+        ),
+    ];
+    if !abilities.is_empty() {
+        let inv_arr = push_arr(
+            binds,
+            ArrayType::Bytes,
+            abilities.iter().map(|a| a.invocation.into()).collect(),
+        );
+        let res_arr = push_arr(
+            binds,
+            ArrayType::String,
+            abilities
+                .iter()
+                .map(|a| a.resource.clone().into())
+                .collect(),
+        );
+        let ab_arr = push_arr(
+            binds,
+            ArrayType::String,
+            abilities.iter().map(|a| a.ability.clone().into()).collect(),
+        );
+        ctes.push(format!(
+            "abilities_ins AS (INSERT INTO \"invoked_abilities\" (\"invocation\",\"resource\",\"ability\") \
+             SELECT u.\"invocation\", u.\"resource\", u.\"ability\" \
+             FROM inv CROSS JOIN UNNEST(${inv_arr}::bytea[],${res_arr}::text[],${ab_arr}::text[]) \
+             AS u(\"invocation\",\"resource\",\"ability\"))"
+        ));
+    }
+    if !parents.is_empty() {
+        let child_arr = push_arr(
+            binds,
+            ArrayType::Bytes,
+            parents.iter().map(|p| p.child.into()).collect(),
+        );
+        let parent_arr = push_arr(
+            binds,
+            ArrayType::Bytes,
+            parents.iter().map(|p| p.parent.into()).collect(),
+        );
+        ctes.push(format!(
+            "parents_ins AS (INSERT INTO \"parent_delegation\" (\"child\",\"parent\") \
+             SELECT u.\"child\", u.\"parent\" \
+             FROM inv CROSS JOIN UNNEST(${child_arr}::bytea[],${parent_arr}::bytea[]) \
+             AS u(\"child\",\"parent\"))"
+        ));
+    }
+    let fused_ck = fuse_current_kv && !writes.is_empty();
+    if !writes.is_empty() {
+        let sp = push_arr(
+            binds,
+            ArrayType::String,
+            writes.iter().map(|w| w.space.clone().into()).collect(),
+        );
+        let ky = push_arr(
+            binds,
+            ArrayType::String,
+            writes.iter().map(|w| w.key.clone().into()).collect(),
+        );
+        let iv = push_arr(
+            binds,
+            ArrayType::Bytes,
+            writes.iter().map(|w| w.invocation.into()).collect(),
+        );
+        let sq = push_arr(
+            binds,
+            ArrayType::BigInt,
+            writes.iter().map(|w| w.seq.into()).collect(),
+        );
+        let ep = push_arr(
+            binds,
+            ArrayType::Bytes,
+            writes.iter().map(|w| w.epoch.into()).collect(),
+        );
+        let eq = push_arr(
+            binds,
+            ArrayType::BigInt,
+            writes.iter().map(|w| w.epoch_seq.into()).collect(),
+        );
+        let vl = push_arr(
+            binds,
+            ArrayType::Bytes,
+            writes.iter().map(|w| w.value.into()).collect(),
+        );
+        let gn = push_arr(
+            binds,
+            ArrayType::BigInt,
+            writes.iter().map(|w| w.generation.into()).collect(),
+        );
+        let md = push_arr(
+            binds,
+            ArrayType::Json,
+            writes.iter().map(|w| w.metadata.clone().into()).collect(),
+        );
+        let sz_ok = push_arr(
+            binds,
+            ArrayType::Bool,
+            writes.iter().map(|w| w.size.is_some().into()).collect(),
+        );
+        let sz = push_arr(
+            binds,
+            ArrayType::BigInt,
+            writes.iter().map(|w| w.size.unwrap_or(0).into()).collect(),
+        );
+        let sl_ok = push_arr(
+            binds,
+            ArrayType::Bool,
+            writes.iter().map(|w| w.stamp_l.is_some().into()).collect(),
+        );
+        let sl = push_arr(
+            binds,
+            ArrayType::BigInt,
+            writes
+                .iter()
+                .map(|w| w.stamp_l.unwrap_or(0).into())
+                .collect(),
+        );
+        let sc_ok = push_arr(
+            binds,
+            ArrayType::Bool,
+            writes.iter().map(|w| w.stamp_c.is_some().into()).collect(),
+        );
+        let sc = push_arr(
+            binds,
+            ArrayType::Int,
+            writes
+                .iter()
+                .map(|w| w.stamp_c.unwrap_or(0).into())
+                .collect(),
+        );
+        let sh_ok = push_arr(
+            binds,
+            ArrayType::Bool,
+            writes.iter().map(|w| w.stamp_h.is_some().into()).collect(),
+        );
+        let sh = push_arr(
+            binds,
+            ArrayType::Bytes,
+            writes
+                .iter()
+                .map(|w| w.stamp_h.clone().unwrap_or_default().into())
+                .collect(),
+        );
+        let oh_ok = push_arr(
+            binds,
+            ArrayType::Bool,
+            writes
+                .iter()
+                .map(|w| w.origin_host.is_some().into())
+                .collect(),
+        );
+        let oh = push_arr(
+            binds,
+            ArrayType::String,
+            writes
+                .iter()
+                .map(|w| w.origin_host.clone().unwrap_or_default().into())
+                .collect(),
+        );
+        let returning = if fused_ck {
+            " RETURNING \"space\",\"key\",\"invocation\",\"seq\",\"epoch\",\"epoch_seq\",\"value\",\"generation\",\"metadata\",\"size\",\"stamp_l\",\"stamp_c\",\"stamp_h\",\"origin_host\""
+        } else {
+            ""
+        };
+        ctes.push(format!(
+            "writes_ins AS (INSERT INTO \"kv_write\" (\
+                \"space\",\"key\",\"invocation\",\"seq\",\"epoch\",\"epoch_seq\",\
+                \"value\",\"generation\",\"metadata\",\"size\",\
+                \"stamp_l\",\"stamp_c\",\"stamp_h\",\"origin_host\"\
+             ) SELECT \
+                u.\"space\",u.\"key\",u.\"invocation\",u.\"seq\",u.\"epoch\",u.\"epoch_seq\",\
+                u.\"value\",u.\"generation\",u.\"metadata\",\
+                CASE WHEN u.\"has_size\" THEN u.\"size\" ELSE NULL END,\
+                CASE WHEN u.\"has_stamp_l\" THEN u.\"stamp_l\" ELSE NULL END,\
+                CASE WHEN u.\"has_stamp_c\" THEN u.\"stamp_c\" ELSE NULL END,\
+                CASE WHEN u.\"has_stamp_h\" THEN u.\"stamp_h\" ELSE NULL END,\
+                CASE WHEN u.\"has_origin_host\" THEN u.\"origin_host\" ELSE NULL END \
+             FROM inv CROSS JOIN UNNEST(\
+                ${sp}::text[],${ky}::text[],${iv}::bytea[],${sq}::bigint[],${ep}::bytea[],${eq}::bigint[],\
+                ${vl}::bytea[],${gn}::bigint[],${md}::json[],\
+                ${sz_ok}::bool[],${sz}::bigint[],\
+                ${sl_ok}::bool[],${sl}::bigint[],\
+                ${sc_ok}::bool[],${sc}::int4[],\
+                ${sh_ok}::bool[],${sh}::bytea[],\
+                ${oh_ok}::bool[],${oh}::text[]\
+             ) AS u(\
+                \"space\",\"key\",\"invocation\",\"seq\",\"epoch\",\"epoch_seq\",\
+                \"value\",\"generation\",\"metadata\",\
+                \"has_size\",\"size\",\
+                \"has_stamp_l\",\"stamp_l\",\
+                \"has_stamp_c\",\"stamp_c\",\
+                \"has_stamp_h\",\"stamp_h\",\
+                \"has_origin_host\",\"origin_host\"\
+             ){returning})"
+        ));
+        if fused_ck {
+            ctes.push(
+                "current_kv_ins AS (INSERT INTO \"current_kv\" (\
+                    \"space\",\"key\",\"invocation\",\"seq\",\"epoch\",\"epoch_seq\",\
+                    \"value\",\"generation\",\"metadata\",\"size\",\"deleted\",\
+                    \"stamp_l\",\"stamp_c\",\"stamp_h\",\"origin_host\"\
+                 ) SELECT \
+                    \"space\",\"key\",\"invocation\",\"seq\",\"epoch\",\"epoch_seq\",\
+                    \"value\",\"generation\",\"metadata\",\"size\",false,\
+                    \"stamp_l\",\"stamp_c\",\"stamp_h\",\"origin_host\" \
+                 FROM writes_ins \
+                 ORDER BY \"space\", \"key\" \
+                 ON CONFLICT (\"space\", \"key\") DO UPDATE SET \
+                    \"invocation\" = EXCLUDED.\"invocation\",\
+                    \"seq\" = EXCLUDED.\"seq\",\
+                    \"epoch\" = EXCLUDED.\"epoch\",\
+                    \"epoch_seq\" = EXCLUDED.\"epoch_seq\",\
+                    \"value\" = EXCLUDED.\"value\",\
+                    \"generation\" = EXCLUDED.\"generation\",\
+                    \"metadata\" = EXCLUDED.\"metadata\",\
+                    \"size\" = EXCLUDED.\"size\",\
+                    \"deleted\" = EXCLUDED.\"deleted\",\
+                    \"stamp_l\" = EXCLUDED.\"stamp_l\",\
+                    \"stamp_c\" = EXCLUDED.\"stamp_c\",\
+                    \"stamp_h\" = EXCLUDED.\"stamp_h\",\
+                    \"origin_host\" = EXCLUDED.\"origin_host\" \
+                 WHERE EXCLUDED.\"seq\" > \"current_kv\".\"seq\" \
+                    OR (EXCLUDED.\"seq\" = \"current_kv\".\"seq\" AND EXCLUDED.\"epoch\" > \"current_kv\".\"epoch\") \
+                    OR (EXCLUDED.\"seq\" = \"current_kv\".\"seq\" AND EXCLUDED.\"epoch\" = \"current_kv\".\"epoch\" AND EXCLUDED.\"epoch_seq\" > \"current_kv\".\"epoch_seq\") \
+                    OR (EXCLUDED.\"seq\" = \"current_kv\".\"seq\" AND EXCLUDED.\"epoch\" = \"current_kv\".\"epoch\" AND EXCLUDED.\"epoch_seq\" = \"current_kv\".\"epoch_seq\" AND \"current_kv\".\"deleted\"))"
+                    .to_owned(),
+            );
+        }
+    }
+    (ctes, fused_ck)
 }
 
 /// PostgreSQL: the invoker's `actor`, the `invocation`, its
-/// `invoked_abilities`, its `parent_delegation` links and the leading
-/// `kv_write` rows in ONE statement (TC-4642). Returns whether the
-/// invocation row was inserted; `false` is a replay, which, as before, stores
-/// nothing but the (idempotent) actor.
-///
-/// The shared purge guard is read by the actor and invocation inserts, so it
-/// is taken before any of them writes, where the unfused path took it. The
-/// invocation insert returns its id; abilities, parents and writes select
-/// from that, so they are written exactly when the invocation was. Every
-/// foreign key is checked at the end of the statement, after all of them.
+/// `invoked_abilities`, its `parent_delegation` links, the leading
+/// `kv_write` rows, and (when safe) the ordered `current_kv` upsert fed from
+/// `writes_ins RETURNING`, all in ONE statement (TC-4642).
 async fn insert_signed_records_postgres<C: ConnectionTrait>(
     db: &C,
     invocation: Model,
     abilities: Vec<invoked_abilities::Model>,
     parents: Vec<parent_delegations::Model>,
     writes: &[kv_write::Model],
+    fuse_current_kv: bool,
 ) -> Result<bool, DbErr> {
-    let mut binds: Vec<Value> = vec![invocation.invoker.clone().into()];
-    let mut ctes = vec![
-        crate::space_purge_records::OPERATION_GUARD_CTE.to_owned(),
-        "actor_ins AS (INSERT INTO actor(id) SELECT actors.id FROM purge_guard CROSS JOIN (VALUES ($1)) AS actors(id) ON CONFLICT(id) DO NOTHING)".to_owned(),
-        insert_cte::<ActiveModel, _>(
-            "inv",
-            "purge_guard",
-            " ON CONFLICT (\"id\") DO NOTHING RETURNING \"id\"",
-            vec![invocation],
-            &mut binds,
-        ),
-    ];
-    if !abilities.is_empty() {
-        ctes.push(insert_cte::<invoked_abilities::ActiveModel, _>(
-            "abilities_ins",
-            "inv",
-            "",
-            abilities,
-            &mut binds,
-        ));
-    }
-    if !parents.is_empty() {
-        ctes.push(insert_cte::<parent_delegations::ActiveModel, _>(
-            "parents_ins",
-            "inv",
-            "",
-            parents,
-            &mut binds,
-        ));
-    }
-    if !writes.is_empty() {
-        ctes.push(insert_cte::<kv_write::ActiveModel, _>(
-            "writes_ins",
-            "inv",
-            "",
-            writes.to_vec(),
-            &mut binds,
-        ));
-    }
+    let mut binds = Vec::new();
+    let (ctes, _) = insert_signed_records_ctes_postgres(
+        invocation,
+        abilities,
+        parents,
+        writes,
+        fuse_current_kv,
+        None,
+        &mut binds,
+    );
     let row = db
         .query_one(Statement::from_sql_and_values(
             DatabaseBackend::Postgres,
@@ -1678,6 +2033,221 @@ async fn insert_signed_records_postgres<C: ConnectionTrait>(
         .await?
         .ok_or_else(|| DbErr::Custom("a write statement returned no row".to_string()))?;
     Ok(row.try_get_by_index::<i64>(0)? > 0)
+}
+
+/// PostgreSQL: batch target lookup, `kv_delete`, `kv_erasure`, and a single
+/// conditional `current_kv` tombstone update per unique `(space, key)` in one
+/// `UNNEST` CTE statement. Never updates a target row twice in sibling CTEs.
+async fn batch_kv_deletes_postgres<C: ConnectionTrait>(
+    db: &C,
+    hash: Hash,
+    deletes: &[VersionedOperation],
+    stamps: &[Option<KvOpStamp>],
+) -> Result<(), Error> {
+    use sea_orm::sea_query::ArrayType;
+    let mut spaces = Vec::with_capacity(deletes.len());
+    let mut keys = Vec::with_capacity(deletes.len());
+    let mut key_hashes = Vec::with_capacity(deletes.len());
+    let mut del_seqs = Vec::with_capacity(deletes.len());
+    let mut del_epochs = Vec::with_capacity(deletes.len());
+    let mut del_epoch_seqs = Vec::with_capacity(deletes.len());
+    let mut has_versions = Vec::with_capacity(deletes.len());
+    let mut ver_seqs = Vec::with_capacity(deletes.len());
+    let mut ver_epochs = Vec::with_capacity(deletes.len());
+    let mut ver_epoch_seqs = Vec::with_capacity(deletes.len());
+    let mut has_stamps = Vec::with_capacity(deletes.len());
+    let mut stamp_ls = Vec::with_capacity(deletes.len());
+    let mut stamp_cs = Vec::with_capacity(deletes.len());
+    let mut stamp_hs = Vec::with_capacity(deletes.len());
+    let mut origin_hosts = Vec::with_capacity(deletes.len());
+
+    for (idx, param) in deletes.iter().enumerate() {
+        let VersionedOperation::KvDelete {
+            key,
+            version,
+            space,
+            seq,
+            epoch,
+            epoch_seq,
+        } = param
+        else {
+            return Err(Error::Db(DbErr::Custom(
+                "batch_kv_deletes_postgres received non-delete op".into(),
+            )));
+        };
+        spaces.push(space.to_string().into());
+        keys.push(key.as_str().to_owned().into());
+        key_hashes.push(Sha256::digest(key.as_str().as_bytes()).to_vec().into());
+        del_seqs.push((*seq).into());
+        del_epochs.push(Vec::<u8>::from(*epoch).into());
+        del_epoch_seqs.push((*epoch_seq).into());
+        match version {
+            Some((vs, ve, ves)) => {
+                has_versions.push(true.into());
+                ver_seqs.push((*vs).into());
+                ver_epochs.push(Vec::<u8>::from(*ve).into());
+                ver_epoch_seqs.push((*ves).into());
+            }
+            None => {
+                has_versions.push(false.into());
+                ver_seqs.push(0i64.into());
+                ver_epochs.push(Vec::<u8>::new().into());
+                ver_epoch_seqs.push(0i64.into());
+            }
+        }
+        match stamps.get(idx).and_then(|s| s.as_ref()) {
+            Some(op_stamp) => {
+                let (sl, sc, sh) = op_stamp.stamp.to_db_tuple();
+                has_stamps.push(true.into());
+                stamp_ls.push(sl.into());
+                stamp_cs.push(sc.into());
+                stamp_hs.push(sh.into());
+                origin_hosts.push(op_stamp.origin_host.clone().into());
+            }
+            None => {
+                has_stamps.push(false.into());
+                stamp_ls.push(0i64.into());
+                stamp_cs.push(0i32.into());
+                stamp_hs.push(Vec::<u8>::new().into());
+                origin_hosts.push(String::new().into());
+            }
+        }
+    }
+
+    let mut binds = vec![Value::from(hash)];
+    let sp = push_arr(&mut binds, ArrayType::String, spaces);
+    let ky = push_arr(&mut binds, ArrayType::String, keys);
+    let kh = push_arr(&mut binds, ArrayType::Bytes, key_hashes);
+    let dsq = push_arr(&mut binds, ArrayType::BigInt, del_seqs);
+    let dep = push_arr(&mut binds, ArrayType::Bytes, del_epochs);
+    let deq = push_arr(&mut binds, ArrayType::BigInt, del_epoch_seqs);
+    let hv = push_arr(&mut binds, ArrayType::Bool, has_versions);
+    let vsq = push_arr(&mut binds, ArrayType::BigInt, ver_seqs);
+    let vep = push_arr(&mut binds, ArrayType::Bytes, ver_epochs);
+    let veq = push_arr(&mut binds, ArrayType::BigInt, ver_epoch_seqs);
+    let hs = push_arr(&mut binds, ArrayType::Bool, has_stamps);
+    let sl = push_arr(&mut binds, ArrayType::BigInt, stamp_ls);
+    let sc = push_arr(&mut binds, ArrayType::Int, stamp_cs);
+    let sh = push_arr(&mut binds, ArrayType::Bytes, stamp_hs);
+    let oh = push_arr(&mut binds, ArrayType::String, origin_hosts);
+
+    let sql = format!(
+        "WITH req AS MATERIALIZED (
+            SELECT u.\"space\", u.\"key\", u.\"key_hash\", u.\"del_seq\", u.\"del_epoch\", u.\"del_epoch_seq\",
+                   u.\"has_version\", u.\"ver_seq\", u.\"ver_epoch\", u.\"ver_epoch_seq\",
+                   u.\"has_stamp\", u.\"stamp_l\", u.\"stamp_c\", u.\"stamp_h\", u.\"origin_host\"
+            FROM UNNEST(
+                ${sp}::text[], ${ky}::text[], ${kh}::bytea[],
+                ${dsq}::bigint[], ${dep}::bytea[], ${deq}::bigint[],
+                ${hv}::bool[], ${vsq}::bigint[], ${vep}::bytea[], ${veq}::bigint[],
+                ${hs}::bool[], ${sl}::bigint[], ${sc}::int4[], ${sh}::bytea[], ${oh}::text[]
+            ) AS u(
+                \"space\", \"key\", \"key_hash\", \"del_seq\", \"del_epoch\", \"del_epoch_seq\",
+                \"has_version\", \"ver_seq\", \"ver_epoch\", \"ver_epoch_seq\",
+                \"has_stamp\", \"stamp_l\", \"stamp_c\", \"stamp_h\", \"origin_host\"
+            )
+            ORDER BY u.\"space\", u.\"key\"
+        ), targets AS MATERIALIZED (
+            SELECT r.*,
+                CASE
+                    WHEN r.\"has_version\" THEN (
+                        SELECT w.\"invocation\" FROM \"kv_write\" AS w
+                        WHERE w.\"space\" = r.\"space\" AND w.\"key\" = r.\"key\"
+                          AND w.\"seq\" = r.\"ver_seq\" AND w.\"epoch\" = r.\"ver_epoch\" AND w.\"epoch_seq\" = r.\"ver_epoch_seq\"
+                        LIMIT 1
+                    )
+                    ELSE COALESCE(
+                        (
+                            SELECT ck.\"invocation\" FROM \"current_kv\" AS ck
+                            WHERE ck.\"space\" = r.\"space\" AND ck.\"key\" = r.\"key\" AND ck.\"deleted\" = false
+                            LIMIT 1
+                        ),
+                        (
+                            SELECT w.\"invocation\" FROM \"kv_write\" AS w
+                            WHERE w.\"space\" = r.\"space\" AND w.\"key\" = r.\"key\"
+                            ORDER BY w.\"seq\" DESC, w.\"epoch\" DESC, w.\"epoch_seq\" DESC
+                            LIMIT 1
+                        )
+                    )
+                END AS \"deleted_invocation_id\"
+            FROM req r
+        ), missing AS (
+            SELECT \"key\" FROM targets WHERE \"deleted_invocation_id\" IS NULL ORDER BY \"space\", \"key\" LIMIT 1
+        ), del_ok AS MATERIALIZED (
+            SELECT NOT EXISTS(SELECT 1 FROM missing) AS ok
+        ), kv_del_ins AS (
+            INSERT INTO \"kv_delete\" (\"key\", \"invocation_id\", \"space\", \"deleted_invocation_id\")
+            SELECT t.\"key\", $1, t.\"space\", t.\"deleted_invocation_id\"
+            FROM targets t CROSS JOIN del_ok WHERE del_ok.ok
+            RETURNING 1
+        ), kv_erasure_ins AS (
+            INSERT INTO \"kv_erasure\" (
+                \"space\", \"delete_invocation\", \"key\", \"key_hash\",
+                \"delete_seq\", \"delete_epoch\", \"delete_epoch_seq\",
+                \"accepted_at\", \"tier\", \"tier_source\", \"tier_reason\", \"deadline_at\", \"due_at\"
+            )
+            SELECT t.\"space\", $1, t.\"key\", t.\"key_hash\",
+                   t.\"del_seq\", t.\"del_epoch\", t.\"del_epoch_seq\",
+                   CURRENT_TIMESTAMP, 'unknown', 'none', 'no_entry',
+                   CURRENT_TIMESTAMP + INTERVAL '7 days',
+                   CURRENT_TIMESTAMP + INTERVAL '6 days'
+            FROM targets t CROSS JOIN del_ok WHERE del_ok.ok
+            RETURNING 1
+        ), ck_upd AS (
+            UPDATE \"current_kv\" AS ck
+            SET \"deleted\" = true,
+                \"seq\" = CASE WHEN (ck.\"seq\" < t.\"del_seq\")
+                             OR (ck.\"seq\" = t.\"del_seq\" AND ck.\"epoch\" < t.\"del_epoch\")
+                             OR (ck.\"seq\" = t.\"del_seq\" AND ck.\"epoch\" = t.\"del_epoch\" AND ck.\"epoch_seq\" < t.\"del_epoch_seq\")
+                           THEN t.\"del_seq\" ELSE ck.\"seq\" END,
+                \"epoch\" = CASE WHEN (ck.\"seq\" < t.\"del_seq\")
+                               OR (ck.\"seq\" = t.\"del_seq\" AND ck.\"epoch\" < t.\"del_epoch\")
+                               OR (ck.\"seq\" = t.\"del_seq\" AND ck.\"epoch\" = t.\"del_epoch\" AND ck.\"epoch_seq\" < t.\"del_epoch_seq\")
+                             THEN t.\"del_epoch\" ELSE ck.\"epoch\" END,
+                \"epoch_seq\" = CASE WHEN (ck.\"seq\" < t.\"del_seq\")
+                                   OR (ck.\"seq\" = t.\"del_seq\" AND ck.\"epoch\" < t.\"del_epoch\")
+                                   OR (ck.\"seq\" = t.\"del_seq\" AND ck.\"epoch\" = t.\"del_epoch\" AND ck.\"epoch_seq\" < t.\"del_epoch_seq\")
+                                 THEN t.\"del_epoch_seq\" ELSE ck.\"epoch_seq\" END,
+                \"stamp_l\" = CASE WHEN t.\"has_stamp\" THEN t.\"stamp_l\" ELSE ck.\"stamp_l\" END,
+                \"stamp_c\" = CASE WHEN t.\"has_stamp\" THEN t.\"stamp_c\" ELSE ck.\"stamp_c\" END,
+                \"stamp_h\" = CASE WHEN t.\"has_stamp\" THEN t.\"stamp_h\" ELSE ck.\"stamp_h\" END,
+                \"origin_host\" = CASE WHEN t.\"has_stamp\" THEN t.\"origin_host\" ELSE ck.\"origin_host\" END
+            FROM targets t CROSS JOIN del_ok
+            WHERE del_ok.ok
+              AND ck.\"space\" = t.\"space\"
+              AND ck.\"key\" = t.\"key\"
+              AND ck.\"invocation\" = t.\"deleted_invocation_id\"
+            RETURNING 1
+        )
+        SELECT (SELECT \"key\" FROM missing) AS \"missing_key\",
+               (SELECT COUNT(*)::bigint FROM kv_del_ins) AS \"deleted_count\",
+               (SELECT COUNT(*)::bigint FROM kv_erasure_ins) AS \"erasure_count\""
+    );
+    let row = db
+        .query_one(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            sql,
+            binds,
+        ))
+        .await?
+        .ok_or_else(|| DbErr::Custom("KV delete batch returned no row".into()))?;
+    if let Some(missing) = row.try_get::<Option<String>>("", "missing_key")? {
+        let path: Path = missing
+            .parse()
+            .map_err(|_| DbErr::Custom("KV delete missing key invalid path".into()))?;
+        return Err(InvocationError::MissingKvWrite(path).into());
+    }
+    let deleted_count = row.try_get::<i64>("", "deleted_count")?;
+    let erasure_count = row.try_get::<i64>("", "erasure_count")?;
+    if usize::try_from(deleted_count) != Ok(deletes.len())
+        || usize::try_from(erasure_count) != Ok(deletes.len())
+    {
+        return Err(Error::Db(DbErr::Custom(format!(
+            "KV delete batch wrote {deleted_count} deletes and {erasure_count} erasures for {} ops",
+            deletes.len()
+        ))));
+    }
+    Ok(())
 }
 
 /// Whether the `incoming` row should replace the `existing` `current_kv` row:

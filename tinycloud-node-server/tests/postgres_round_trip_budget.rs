@@ -184,14 +184,14 @@ use tokio::{
 /// once at node startup and reused on requests, so it adds no per-request
 /// database round trips. Fusion follow-up: TC-2426.
 const BUDGETS: [(&str, u64); 8] = [
-    ("sign-in", 71),
-    ("sql write", 18),
-    ("kv put", 22),
-    ("kv get", 16),
-    ("kv batch get", 16),
-    ("kv batch head", 16),
-    ("kv put 2 blobs", 26),
-    ("kv put 1 blob 2 keys", 23),
+    ("sign-in", 32),
+    ("sql write", 8),
+    ("kv put", 15),
+    ("kv get", 6),
+    ("kv batch get", 6),
+    ("kv batch head", 6),
+    ("kv put 2 blobs", 15),
+    ("kv put 1 blob 2 keys", 15),
 ];
 
 /// Full sign-in plus put plus get rounds run before the measured one.
@@ -1580,9 +1580,9 @@ async fn postgres_round_trip_budget() {
 /// the `/admin/usage` shape (one `store_size` call per space) would grow with
 /// the space count and fail both checks.
 ///
-/// Measured on PostgreSQL: 2 round trips per request, the statement itself
-/// and sqlx's release ping, with exactly 1 statement.
-const ADMIN_STATS_BUDGET: u64 = 2;
+/// Measured on PostgreSQL: 1 round trip per request (clean idle connections
+/// skip the release ping), with exactly 1 statement.
+const ADMIN_STATS_BUDGET: u64 = 1;
 const ADMIN_STATS_TOKEN: &str = "tc1482-round-trip-token-6e1f0b3a9c5d8274";
 
 /// `count` spaces named from `first`, each owned by its own address and

@@ -248,6 +248,7 @@ async fn read_fused<C: ConnectionTrait>(
 /// seq as `transact` computed it (absent for a space with no events). The
 /// caller holds the sequence lock of every space and, after appending one
 /// epoch per space, records them with [`advance`].
+#[cfg(test)]
 pub(crate) async fn current<C: ConnectionTrait>(
     db: &C,
     spaces: &[SpaceIdWrap],
@@ -313,6 +314,24 @@ pub(crate) enum AppendError {
 /// Larger appends take the per-table inserts, as before.
 const MAX_FUSED_BINDS: usize = 30_000;
 
+/// Expected row counts verified across every CTE of a fused epoch append.
+pub(crate) struct AppendExpected {
+    pub(crate) epochs: usize,
+    pub(crate) head_inserted: usize,
+    pub(crate) head_updated: usize,
+    pub(crate) orders: usize,
+    pub(crate) events: usize,
+}
+
+fn push_array(
+    binds: &mut Vec<Value>,
+    array_type: sea_orm::sea_query::ArrayType,
+    items: Vec<Value>,
+) -> usize {
+    binds.push(Value::Array(array_type, Some(Box::new(items))));
+    binds.len()
+}
+
 impl Append {
     /// Whether one statement can carry every row: per space 3 binds for the
     /// epoch and 3 for its head, 3 per edge, 5 per event.
@@ -321,9 +340,231 @@ impl Append {
             <= MAX_FUSED_BINDS
     }
 
+    /// Build the PostgreSQL CTEs for this append using fixed typed `UNNEST`
+    /// shapes, returning the CTE SQL fragments, expected row counts, and any
+    /// forked spaces that still require `advance` delete-and-insert.
+    pub(crate) fn append_ctes_postgres(
+        &self,
+        heads: &Heads,
+        binds: &mut Vec<Value>,
+    ) -> (Vec<String>, AppendExpected, Vec<(SpaceIdWrap, Hash, i64)>) {
+        use sea_orm::sea_query::ArrayType;
+        let expected_epochs = self.epochs.len();
+        let (mut fresh_spaces, mut fresh_ids, mut fresh_seqs) =
+            (Vec::new(), Vec::new(), Vec::new());
+        let (mut moved_spaces, mut moved_ids, mut moved_seqs) =
+            (Vec::new(), Vec::new(), Vec::new());
+        let mut forked = Vec::new();
+        for epoch in &self.epochs {
+            match heads.cached_rows.get(&epoch.space).copied().unwrap_or(0) {
+                0 => {
+                    fresh_spaces.push(Value::from(epoch.space.clone()));
+                    fresh_ids.push(Value::from(epoch.id));
+                    fresh_seqs.push(Value::from(epoch.seq));
+                }
+                1 => {
+                    moved_spaces.push(Value::from(epoch.space.clone()));
+                    moved_ids.push(Value::from(epoch.id));
+                    moved_seqs.push(Value::from(epoch.seq));
+                }
+                _ => forked.push((epoch.space.clone(), epoch.id, epoch.seq)),
+            }
+        }
+        let fresh_len = fresh_spaces.len();
+        let moved_len = moved_spaces.len();
+        let order_len = self.epoch_orders.len();
+        let event_len = self.event_orders.len();
+
+        let ep_seqs = push_array(
+            binds,
+            ArrayType::BigInt,
+            self.epochs.iter().map(|e| Value::from(e.seq)).collect(),
+        );
+        let ep_ids = push_array(
+            binds,
+            ArrayType::Bytes,
+            self.epochs.iter().map(|e| Value::from(e.id)).collect(),
+        );
+        let ep_spaces = push_array(
+            binds,
+            ArrayType::String,
+            self.epochs
+                .iter()
+                .map(|e| Value::from(e.space.clone()))
+                .collect(),
+        );
+        let mut ctes = vec![
+            format!(
+                r#"epoch_ins AS (INSERT INTO "epoch" ("seq","id","space") SELECT v."seq",v."id",v."space" FROM UNNEST(${ep_seqs}::bigint[],${ep_ids}::bytea[],${ep_spaces}::text[]) AS v("seq","id","space") RETURNING "id")"#
+            ),
+            "epoch_done AS (SELECT count(*) AS n FROM epoch_ins)".to_owned(),
+        ];
+        if fresh_len > 0 {
+            let s = push_array(binds, ArrayType::String, fresh_spaces);
+            let i = push_array(binds, ArrayType::Bytes, fresh_ids);
+            let q = push_array(binds, ArrayType::BigInt, fresh_seqs);
+            ctes.push(format!(
+                r#"head_ins AS (INSERT INTO "epoch_head" ("space","id","seq") SELECT v."space",v."id",v."seq" FROM epoch_done CROSS JOIN UNNEST(${s}::text[],${i}::bytea[],${q}::bigint[]) AS v("space","id","seq") WHERE epoch_done.n = {expected_epochs} RETURNING 1)"#
+            ));
+        }
+        if moved_len > 0 {
+            let s = push_array(binds, ArrayType::String, moved_spaces);
+            let i = push_array(binds, ArrayType::Bytes, moved_ids);
+            let q = push_array(binds, ArrayType::BigInt, moved_seqs);
+            ctes.push(format!(
+                r#"head_upd AS (UPDATE "epoch_head" AS h SET "id" = v."id", "seq" = v."seq" FROM epoch_done CROSS JOIN UNNEST(${s}::text[],${i}::bytea[],${q}::bigint[]) AS v("space","id","seq") WHERE h."space" = v."space" AND epoch_done.n = {expected_epochs} RETURNING 1)"#
+            ));
+        }
+        if order_len > 0 {
+            let p = push_array(
+                binds,
+                ArrayType::Bytes,
+                self.epoch_orders
+                    .iter()
+                    .map(|edge| Value::from(edge.parent))
+                    .collect(),
+            );
+            let c = push_array(
+                binds,
+                ArrayType::Bytes,
+                self.epoch_orders
+                    .iter()
+                    .map(|edge| Value::from(edge.child))
+                    .collect(),
+            );
+            let s = push_array(
+                binds,
+                ArrayType::String,
+                self.epoch_orders
+                    .iter()
+                    .map(|edge| Value::from(edge.space.clone()))
+                    .collect(),
+            );
+            ctes.push(format!(
+                r#"order_ins AS (INSERT INTO "epoch_order" ("parent","child","space") SELECT v."parent",v."child",v."space" FROM epoch_done CROSS JOIN UNNEST(${p}::bytea[],${c}::bytea[],${s}::text[]) AS v("parent","child","space") WHERE epoch_done.n = {expected_epochs} RETURNING 1)"#
+            ));
+        }
+        if event_len > 0 {
+            let q = push_array(
+                binds,
+                ArrayType::BigInt,
+                self.event_orders
+                    .iter()
+                    .map(|ev| Value::from(ev.seq))
+                    .collect(),
+            );
+            let ep = push_array(
+                binds,
+                ArrayType::Bytes,
+                self.event_orders
+                    .iter()
+                    .map(|ev| Value::from(ev.epoch))
+                    .collect(),
+            );
+            let eq = push_array(
+                binds,
+                ArrayType::BigInt,
+                self.event_orders
+                    .iter()
+                    .map(|ev| Value::from(ev.epoch_seq))
+                    .collect(),
+            );
+            let ev = push_array(
+                binds,
+                ArrayType::Bytes,
+                self.event_orders
+                    .iter()
+                    .map(|ev| Value::from(ev.event))
+                    .collect(),
+            );
+            let s = push_array(
+                binds,
+                ArrayType::String,
+                self.event_orders
+                    .iter()
+                    .map(|ev| Value::from(ev.space.clone()))
+                    .collect(),
+            );
+            ctes.push(format!(
+                r#"event_ins AS (INSERT INTO "event_order" ("seq","epoch","epoch_seq","event","space") SELECT v."seq",v."epoch",v."epoch_seq",v."event",v."space" FROM epoch_done CROSS JOIN UNNEST(${q}::bigint[],${ep}::bytea[],${eq}::bigint[],${ev}::bytea[],${s}::text[]) AS v("seq","epoch","epoch_seq","event","space") WHERE epoch_done.n = {expected_epochs} RETURNING 1)"#
+            ));
+        }
+        (
+            ctes,
+            AppendExpected {
+                epochs: expected_epochs,
+                head_inserted: fresh_len,
+                head_updated: moved_len,
+                orders: order_len,
+                events: event_len,
+            },
+            forked,
+        )
+    }
+
+    pub(crate) fn count_select_exprs(expected: &AppendExpected) -> Vec<String> {
+        let count_or_zero = |n: usize, cte: &str, alias: &str| {
+            if n > 0 {
+                format!("(SELECT count(*)::bigint FROM {cte}) AS {alias}")
+            } else {
+                format!("0::bigint AS {alias}")
+            }
+        };
+        vec![
+            "epoch_done.n::bigint AS epoch_inserted".to_owned(),
+            count_or_zero(expected.head_inserted, "head_ins", "head_inserted"),
+            count_or_zero(expected.head_updated, "head_upd", "head_updated"),
+            count_or_zero(expected.orders, "order_ins", "order_inserted"),
+            count_or_zero(expected.events, "event_ins", "event_inserted"),
+        ]
+    }
+
+    pub(crate) fn verify_counts(
+        expected: &AppendExpected,
+        row: &sea_orm::QueryResult,
+    ) -> Result<(), DbErr> {
+        let epoch_inserted = row.try_get::<i64>("", "epoch_inserted")?;
+        let head_inserted = row.try_get::<i64>("", "head_inserted")?;
+        let head_updated = row.try_get::<i64>("", "head_updated")?;
+        let order_inserted = row.try_get::<i64>("", "order_inserted")?;
+        let event_inserted = row.try_get::<i64>("", "event_inserted")?;
+        if usize::try_from(epoch_inserted) != Ok(expected.epochs) {
+            return Err(DbErr::Custom(format!(
+                "epoch insert wrote {epoch_inserted} of {} rows",
+                expected.epochs
+            )));
+        }
+        if usize::try_from(head_inserted) != Ok(expected.head_inserted) {
+            return Err(DbErr::Custom(format!(
+                "epoch_head insert wrote {head_inserted} of {} rows",
+                expected.head_inserted
+            )));
+        }
+        if usize::try_from(head_updated) != Ok(expected.head_updated) {
+            return Err(DbErr::Custom(format!(
+                "epoch_head update wrote {head_updated} of {} rows",
+                expected.head_updated
+            )));
+        }
+        if usize::try_from(order_inserted) != Ok(expected.orders) {
+            return Err(DbErr::Custom(format!(
+                "epoch_order insert wrote {order_inserted} of {} rows",
+                expected.orders
+            )));
+        }
+        if usize::try_from(event_inserted) != Ok(expected.events) {
+            return Err(DbErr::Custom(format!(
+                "event_order insert wrote {event_inserted} of {} rows",
+                expected.events
+            )));
+        }
+        Ok(())
+    }
+
     /// PostgreSQL: the `epoch` rows, each space's `epoch_head` row, the
     /// `epoch_order` edges and the `event_order` rows in ONE statement
-    /// (TC-4642), where each was a statement of its own.
+    /// (TC-4642), verifying every CTE's written row count (caller must run in
+    /// a transaction so a mismatch rolls back the whole statement).
     ///
     /// The epoch insert comes first: `epoch_done` counts what it returned, and
     /// every other insert selects from that one row, so none of them starts
@@ -342,83 +583,13 @@ impl Append {
         db: &C,
         heads: &Heads,
     ) -> Result<(), AppendError> {
-        let expected = self.epochs.len();
         let mut binds: Vec<Value> = Vec::new();
-        let (mut fresh, mut moved, mut forked) = (Vec::new(), Vec::new(), Vec::new());
-        for epoch in &self.epochs {
-            let head = vec![
-                Value::from(epoch.space.clone()),
-                Value::from(epoch.id),
-                Value::from(epoch.seq),
-            ];
-            match heads.cached_rows.get(&epoch.space).copied().unwrap_or(0) {
-                0 => fresh.push(head),
-                1 => moved.push(head),
-                _ => forked.push((epoch.space.clone(), epoch.id, epoch.seq)),
-            }
-        }
-        let epoch_rows = values(
-            self.epochs.iter().map(|epoch| {
-                vec![
-                    Value::from(epoch.seq),
-                    Value::from(epoch.id),
-                    Value::from(epoch.space.clone()),
-                ]
-            }),
-            &mut binds,
-        );
-        let mut ctes = vec![
-            format!(
-                r#"epoch_ins AS (INSERT INTO "epoch" ("seq","id","space") VALUES {epoch_rows} RETURNING "id")"#
-            ),
-            "epoch_done AS (SELECT count(*) AS n FROM epoch_ins)".to_owned(),
-        ];
-        if !fresh.is_empty() {
-            let rows = values(fresh, &mut binds);
-            ctes.push(format!(
-                r#"head_ins AS (INSERT INTO "epoch_head" ("space","id","seq") SELECT v."space",v."id",v."seq" FROM epoch_done CROSS JOIN (VALUES {rows}) AS v("space","id","seq") WHERE epoch_done.n = {expected})"#
-            ));
-        }
-        if !moved.is_empty() {
-            let rows = values(moved, &mut binds);
-            ctes.push(format!(
-                r#"head_upd AS (UPDATE "epoch_head" AS h SET "id" = v."id", "seq" = v."seq" FROM epoch_done CROSS JOIN (VALUES {rows}) AS v("space","id","seq") WHERE h."space" = v."space" AND epoch_done.n = {expected})"#
-            ));
-        }
-        if !self.epoch_orders.is_empty() {
-            let rows = values(
-                self.epoch_orders.iter().map(|edge| {
-                    vec![
-                        Value::from(edge.parent),
-                        Value::from(edge.child),
-                        Value::from(edge.space.clone()),
-                    ]
-                }),
-                &mut binds,
-            );
-            ctes.push(format!(
-                r#"order_ins AS (INSERT INTO "epoch_order" ("parent","child","space") SELECT v."parent",v."child",v."space" FROM epoch_done CROSS JOIN (VALUES {rows}) AS v("parent","child","space") WHERE epoch_done.n = {expected})"#
-            ));
-        }
-        let rows = values(
-            self.event_orders.iter().map(|event| {
-                vec![
-                    Value::from(event.seq),
-                    Value::from(event.epoch),
-                    Value::from(event.epoch_seq),
-                    Value::from(event.event),
-                    Value::from(event.space.clone()),
-                ]
-            }),
-            &mut binds,
-        );
-        ctes.push(format!(
-            r#"event_ins AS (INSERT INTO "event_order" ("seq","epoch","epoch_seq","event","space") SELECT v."seq",v."epoch",v."epoch_seq",v."event",v."space" FROM epoch_done CROSS JOIN (VALUES {rows}) AS v("seq","epoch","epoch_seq","event","space") WHERE epoch_done.n = {expected})"#
-        ));
+        let (ctes, expected, forked) = self.append_ctes_postgres(heads, &mut binds);
+        let selects = Self::count_select_exprs(&expected).join(", ");
         let row = db
             .query_one(Statement::from_sql_and_values(
                 DatabaseBackend::Postgres,
-                format!("WITH {} SELECT n FROM epoch_done", ctes.join(", ")),
+                format!("WITH {} SELECT {selects} FROM epoch_done", ctes.join(", ")),
                 binds,
             ))
             .await
@@ -428,37 +599,23 @@ impl Append {
                 } else {
                     AppendError::Other(error)
                 }
+            })?
+            .ok_or_else(|| {
+                AppendError::Other(DbErr::Custom(
+                    "a write statement returned no row".to_string(),
+                ))
             })?;
-        let inserted = row
-            .ok_or_else(|| DbErr::Custom("a write statement returned no row".to_string()))
-            .and_then(|row| row.try_get_by_index::<i64>(0))
-            .map_err(AppendError::Other)?;
-        if usize::try_from(inserted) != Ok(expected) {
-            return Err(AppendError::Other(DbErr::Custom(format!(
-                "epoch insert wrote {inserted} of {expected} rows"
-            ))));
-        }
+        Self::verify_counts(&expected, &row).map_err(AppendError::Other)?;
         advance(db, heads, forked).await.map_err(AppendError::Other)
     }
-}
 
-/// A `VALUES` list for `rows`, `($n,$n+1,..),..`, appending their values to
-/// `binds`.
-fn values(rows: impl IntoIterator<Item = Vec<Value>>, binds: &mut Vec<Value>) -> String {
-    rows.into_iter()
-        .map(|row| {
-            let placeholders = row
-                .into_iter()
-                .map(|value| {
-                    binds.push(value);
-                    format!("${}", binds.len())
-                })
-                .collect::<Vec<_>>()
-                .join(",");
-            format!("({placeholders})")
-        })
-        .collect::<Vec<_>>()
-        .join(",")
+    pub(crate) fn map_fused_error(error: DbErr) -> AppendError {
+        if is_epoch_error(&error) {
+            AppendError::Epoch(error)
+        } else {
+            AppendError::Other(error)
+        }
+    }
 }
 
 /// Whether a failed fused append is reported as the `epoch` insert failing,

@@ -9,7 +9,7 @@ use rand::{rngs::OsRng, RngCore};
 use sea_orm::sea_query::OnConflict;
 use sea_orm::{
     ColumnTrait, ConnectionTrait, DbBackend, DbErr, EntityTrait, QueryFilter, QueryOrder,
-    QuerySelect, Statement, Value,
+    QuerySelect, Statement,
 };
 use serde::{de, Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::BTreeMap;
@@ -674,8 +674,9 @@ pub fn verify_restarted_log(
     Ok(())
 }
 
+#[cfg(test)]
 fn build_postgres_append_cte(entries: &[HostLogEntry], head: &HostHead) -> Statement {
-    let mut values: Vec<Value> = Vec::with_capacity(entries.len() * 10 + 8);
+    let mut values: Vec<sea_orm::Value> = Vec::with_capacity(entries.len() * 10 + 8);
     let mut row_placeholders: Vec<String> = Vec::with_capacity(entries.len());
     let mut param = 1usize;
 
@@ -752,6 +753,104 @@ fn build_postgres_append_cte(entries: &[HostLogEntry], head: &HostHead) -> State
     Statement::from_sql_and_values(DbBackend::Postgres, sql, values)
 }
 
+fn build_postgres_batch_append_cte(entries: &[HostLogEntry], heads: &[HostHead]) -> Statement {
+    let mut spaces = Vec::with_capacity(entries.len());
+    let mut host_dids = Vec::with_capacity(entries.len());
+    let mut host_seqs = Vec::with_capacity(entries.len());
+    let mut prev_hashes = Vec::with_capacity(entries.len());
+    let mut kinds = Vec::with_capacity(entries.len());
+    let mut stamp_ls = Vec::with_capacity(entries.len());
+    let mut stamp_cs = Vec::with_capacity(entries.len());
+    let mut stamp_hs = Vec::with_capacity(entries.len());
+    let mut payload_jsons = Vec::with_capacity(entries.len());
+    let mut entry_hashes = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let (sl, sc, sh) = entry.stamp.to_db_tuple();
+        spaces.push(entry.space.clone().into());
+        host_dids.push(entry.host_did.clone().into());
+        host_seqs.push(entry.host_seq.into());
+        prev_hashes.push(entry.prev_hash.to_vec().into());
+        kinds.push(entry.kind.clone().into());
+        stamp_ls.push(sl.into());
+        stamp_cs.push(sc.into());
+        stamp_hs.push(sh.into());
+        payload_jsons.push(entry.payload_json.clone().into());
+        entry_hashes.push(entry.entry_hash.to_vec().into());
+    }
+
+    let mut head_spaces = Vec::with_capacity(heads.len());
+    let mut head_host_dids = Vec::with_capacity(heads.len());
+    let mut head_seqs = Vec::with_capacity(heads.len());
+    let mut head_hashes = Vec::with_capacity(heads.len());
+    let mut head_stamp_ls = Vec::with_capacity(heads.len());
+    let mut head_stamp_cs = Vec::with_capacity(heads.len());
+    let mut head_stamp_hs = Vec::with_capacity(heads.len());
+    let mut head_sigs = Vec::with_capacity(heads.len());
+    for head in heads {
+        let (sl, sc, sh) = head.stamp.to_db_tuple();
+        head_spaces.push(head.space.clone().into());
+        head_host_dids.push(head.host_did.clone().into());
+        head_seqs.push(head.host_seq.into());
+        head_hashes.push(head.head_hash.to_vec().into());
+        head_stamp_ls.push(sl.into());
+        head_stamp_cs.push(sc.into());
+        head_stamp_hs.push(sh.into());
+        head_sigs.push(head.sig.clone().into());
+    }
+
+    use sea_orm::sea_query::ArrayType;
+    use sea_orm::Value;
+    let arr = |ty: ArrayType, v: Vec<Value>| Value::Array(ty, Some(Box::new(v)));
+    let sql = "WITH inserted_log AS (\
+            INSERT INTO \"host_log\" (\
+                \"space\", \"host_did\", \"host_seq\", \"prev_hash\", \"kind\", \
+                \"stamp_l\", \"stamp_c\", \"stamp_h\", \"payload_json\", \"entry_hash\"\
+            ) SELECT * FROM UNNEST(\
+                $1::text[], $2::text[], $3::bigint[], $4::bytea[], $5::text[], \
+                $6::bigint[], $7::int4[], $8::bytea[], $9::text[], $10::bytea[]\
+            )\
+        ) \
+        INSERT INTO \"host_head\" (\
+            \"space\", \"host_did\", \"host_seq\", \"head_hash\", \
+            \"stamp_l\", \"stamp_c\", \"stamp_h\", \"sig\"\
+        ) SELECT * FROM UNNEST(\
+            $11::text[], $12::text[], $13::bigint[], $14::bytea[], \
+            $15::bigint[], $16::int4[], $17::bytea[], $18::bytea[]\
+        ) \
+        ORDER BY 1, 2 \
+        ON CONFLICT (\"space\", \"host_did\") DO UPDATE SET \
+            \"host_seq\" = EXCLUDED.\"host_seq\", \
+            \"head_hash\" = EXCLUDED.\"head_hash\", \
+            \"stamp_l\" = EXCLUDED.\"stamp_l\", \
+            \"stamp_c\" = EXCLUDED.\"stamp_c\", \
+            \"stamp_h\" = EXCLUDED.\"stamp_h\", \
+            \"sig\" = EXCLUDED.\"sig\"";
+    Statement::from_sql_and_values(
+        DbBackend::Postgres,
+        sql,
+        [
+            arr(ArrayType::String, spaces),
+            arr(ArrayType::String, host_dids),
+            arr(ArrayType::BigInt, host_seqs),
+            arr(ArrayType::Bytes, prev_hashes),
+            arr(ArrayType::String, kinds),
+            arr(ArrayType::BigInt, stamp_ls),
+            arr(ArrayType::Int, stamp_cs),
+            arr(ArrayType::Bytes, stamp_hs),
+            arr(ArrayType::String, payload_jsons),
+            arr(ArrayType::Bytes, entry_hashes),
+            arr(ArrayType::String, head_spaces),
+            arr(ArrayType::String, head_host_dids),
+            arr(ArrayType::BigInt, head_seqs),
+            arr(ArrayType::Bytes, head_hashes),
+            arr(ArrayType::BigInt, head_stamp_ls),
+            arr(ArrayType::Int, head_stamp_cs),
+            arr(ArrayType::Bytes, head_stamp_hs),
+            arr(ArrayType::Bytes, head_sigs),
+        ],
+    )
+}
+
 /// Append one entry to `host_log` and atomically advance & re-sign `host_head` for `(space, host_did)`.
 pub async fn append_host_log_entry<C: ConnectionTrait>(
     db: &C,
@@ -772,7 +871,7 @@ pub async fn append_host_log_entry<C: ConnectionTrait>(
         .ok_or_else(|| DbErr::Custom("host_log batch returned no result".to_string()))
 }
 
-/// Append zero or more entries grouped per space, keeping SQL overhead to 2 round trips per space on PostgreSQL.
+/// Append zero or more entries grouped per space, keeping SQL overhead to 2 round trips total on PostgreSQL.
 pub async fn append_host_log_entries<C: ConnectionTrait, K: AsRef<str>>(
     db: &C,
     signer: &HostSigner,
@@ -799,6 +898,90 @@ pub async fn append_host_log_entries<C: ConnectionTrait, K: AsRef<str>>(
     let host_did = signer.host_did();
     let backend = db.get_database_backend();
     let mut ordered_results: Vec<Option<(HostLogEntry, HostHead)>> = vec![None; total];
+
+    if backend == DbBackend::Postgres {
+        let space_ids: Vec<String> = grouped.iter().map(|(space, _)| space.clone()).collect();
+        let current_heads: std::collections::HashMap<String, host_head::Model> =
+            host_head::Entity::find()
+                .filter(host_head::Column::HostDid.eq(host_did))
+                .filter(host_head::Column::Space.is_in(space_ids))
+                .all(db)
+                .await?
+                .into_iter()
+                .map(|head| (head.space.clone(), head))
+                .collect();
+
+        let mut all_entries: Vec<HostLogEntry> = Vec::with_capacity(total);
+        let mut all_heads: Vec<HostHead> = Vec::with_capacity(grouped.len());
+        let mut per_group_results: Vec<(Vec<usize>, Vec<HostLogEntry>, HostHead)> =
+            Vec::with_capacity(grouped.len());
+
+        for (space, items) in grouped {
+            let (mut prev_seq, mut prev_hash) = match current_heads.get(&space) {
+                Some(head) => {
+                    let hash: [u8; 32] = head.head_hash.as_slice().try_into().map_err(|_| {
+                        DbErr::Custom("corrupt host_head head_hash length".to_string())
+                    })?;
+                    (head.host_seq, hash)
+                }
+                None => (0, [0u8; 32]),
+            };
+
+            let mut space_entries = Vec::with_capacity(items.len());
+            let mut indices = Vec::with_capacity(items.len());
+            let mut last_stamp: Option<HlcStamp> = None;
+
+            for (idx, kind, stamp, payload_json) in items {
+                let host_seq = prev_seq + 1;
+                let entry_hash = compute_entry_hash(
+                    &space,
+                    host_did,
+                    host_seq,
+                    &prev_hash,
+                    &kind,
+                    &stamp,
+                    &payload_json,
+                );
+                let entry = HostLogEntry {
+                    space: space.clone(),
+                    host_did: host_did.to_string(),
+                    host_seq,
+                    prev_hash,
+                    kind,
+                    stamp,
+                    payload_json,
+                    entry_hash,
+                };
+                all_entries.push(entry.clone());
+                space_entries.push(entry);
+                indices.push(idx);
+                prev_seq = host_seq;
+                prev_hash = entry_hash;
+                last_stamp = Some(stamp);
+            }
+
+            let tip_stamp = last_stamp
+                .ok_or_else(|| DbErr::Custom("host_log batch group had no entries".to_string()))?;
+            let signed_head = signer.build_head(&space, prev_seq, prev_hash, tip_stamp);
+            all_heads.push(signed_head.clone());
+            per_group_results.push((indices, space_entries, signed_head));
+        }
+
+        all_heads.sort_by(|a, b| {
+            a.space
+                .cmp(&b.space)
+                .then_with(|| a.host_did.cmp(&b.host_did))
+        });
+        db.execute(build_postgres_batch_append_cte(&all_entries, &all_heads))
+            .await?;
+
+        for (indices, space_entries, signed_head) in per_group_results {
+            for (idx, entry) in indices.into_iter().zip(space_entries) {
+                ordered_results[idx] = Some((entry, signed_head.clone()));
+            }
+        }
+        return Ok(ordered_results.into_iter().flatten().collect());
+    }
 
     for (space, items) in grouped {
         let current = host_head::Entity::find()
@@ -853,57 +1036,52 @@ pub async fn append_host_log_entries<C: ConnectionTrait, K: AsRef<str>>(
             .ok_or_else(|| DbErr::Custom("host_log batch group had no entries".to_string()))?;
         let signed_head = signer.build_head(&space, prev_seq, prev_hash, tip_stamp);
 
-        if backend == DbBackend::Postgres {
-            db.execute(build_postgres_append_cte(&space_entries, &signed_head))
-                .await?;
-        } else {
-            let log_models: Vec<host_log::ActiveModel> = space_entries
-                .iter()
-                .map(|entry| {
-                    let (stamp_l, stamp_c, stamp_h_vec) = entry.stamp.to_db_tuple();
-                    host_log::ActiveModel::from(host_log::Model {
-                        space: entry.space.clone(),
-                        host_did: entry.host_did.clone(),
-                        host_seq: entry.host_seq,
-                        prev_hash: entry.prev_hash.to_vec(),
-                        kind: entry.kind.clone(),
-                        stamp_l,
-                        stamp_c,
-                        stamp_h: stamp_h_vec,
-                        payload_json: entry.payload_json.clone(),
-                        entry_hash: entry.entry_hash.to_vec(),
-                    })
+        let log_models: Vec<host_log::ActiveModel> = space_entries
+            .iter()
+            .map(|entry| {
+                let (stamp_l, stamp_c, stamp_h_vec) = entry.stamp.to_db_tuple();
+                host_log::ActiveModel::from(host_log::Model {
+                    space: entry.space.clone(),
+                    host_did: entry.host_did.clone(),
+                    host_seq: entry.host_seq,
+                    prev_hash: entry.prev_hash.to_vec(),
+                    kind: entry.kind.clone(),
+                    stamp_l,
+                    stamp_c,
+                    stamp_h: stamp_h_vec,
+                    payload_json: entry.payload_json.clone(),
+                    entry_hash: entry.entry_hash.to_vec(),
                 })
-                .collect();
-            host_log::Entity::insert_many(log_models).exec(db).await?;
+            })
+            .collect();
+        host_log::Entity::insert_many(log_models).exec(db).await?;
 
-            let (head_stamp_l, head_stamp_c, head_stamp_h_vec) = signed_head.stamp.to_db_tuple();
-            let head_model = host_head::Model {
-                space: space.clone(),
-                host_did: host_did.to_string(),
-                host_seq: signed_head.host_seq,
-                head_hash: signed_head.head_hash.to_vec(),
-                stamp_l: head_stamp_l,
-                stamp_c: head_stamp_c,
-                stamp_h: head_stamp_h_vec,
-                sig: signed_head.sig.clone(),
-            };
-            host_head::Entity::insert(host_head::ActiveModel::from(head_model))
-                .on_conflict(
-                    OnConflict::columns([host_head::Column::Space, host_head::Column::HostDid])
-                        .update_columns([
-                            host_head::Column::HostSeq,
-                            host_head::Column::HeadHash,
-                            host_head::Column::StampL,
-                            host_head::Column::StampC,
-                            host_head::Column::StampH,
-                            host_head::Column::Sig,
-                        ])
-                        .to_owned(),
-                )
-                .exec(db)
-                .await?;
-        }
+        let (head_stamp_l, head_stamp_c, head_stamp_h_vec) = signed_head.stamp.to_db_tuple();
+        let head_model = host_head::Model {
+            space: space.clone(),
+            host_did: host_did.to_string(),
+            host_seq: signed_head.host_seq,
+            head_hash: signed_head.head_hash.to_vec(),
+            stamp_l: head_stamp_l,
+            stamp_c: head_stamp_c,
+            stamp_h: head_stamp_h_vec,
+            sig: signed_head.sig.clone(),
+        };
+        host_head::Entity::insert(host_head::ActiveModel::from(head_model))
+            .on_conflict(
+                OnConflict::columns([host_head::Column::Space, host_head::Column::HostDid])
+                    .update_columns([
+                        host_head::Column::HostSeq,
+                        host_head::Column::HeadHash,
+                        host_head::Column::StampL,
+                        host_head::Column::StampC,
+                        host_head::Column::StampH,
+                        host_head::Column::Sig,
+                    ])
+                    .to_owned(),
+            )
+            .exec(db)
+            .await?;
 
         for (idx, entry) in indices.into_iter().zip(space_entries) {
             ordered_results[idx] = Some((entry, signed_head.clone()));
@@ -1815,5 +1993,59 @@ mod tests {
             .sql
             .contains("ON CONFLICT (\"space\", \"host_did\") DO UPDATE SET"));
         assert_eq!(stmt.values.as_ref().map(|v| v.iter().count()), Some(28));
+    }
+
+    #[tokio::test]
+    async fn postgres_append_host_log_entries_batches_multiple_spaces_in_two_statements() {
+        use std::sync::{Arc, Mutex};
+        let Some(fixture) = crate::test_support::PostgresTestSchema::new(
+            "postgres_append_host_log_entries_batches_multiple_spaces_in_two_statements",
+        )
+        .await
+        else {
+            return;
+        };
+        let mut conn = fixture.connect(5).await;
+        let statements = Arc::new(Mutex::new(Vec::<String>::new()));
+        let sink = statements.clone();
+        conn.set_metric_callback(move |info| {
+            sink.lock().unwrap().push(info.statement.sql.clone());
+        });
+        let signer = HostSigner::from_seed([0x55; 32]);
+        let clock = HlcClock::new();
+        let s1 = clock.tick(4_000, [0x01; 32]);
+        let s2 = clock.tick(4_001, [0x02; 32]);
+        let s3 = clock.tick(4_002, [0x03; 32]);
+        let s4 = clock.tick(4_003, [0x04; 32]);
+        let results = append_host_log_entries(
+            &conn,
+            &signer,
+            vec![
+                ("sp-a".to_string(), "receipt", s1, "{\"k\":1}".into()),
+                ("sp-b".to_string(), "receipt", s2, "{\"k\":2}".into()),
+                ("sp-c".to_string(), "receipt", s3, "{\"k\":3}".into()),
+                ("sp-a".to_string(), "auth", s4, "{\"k\":4}".into()),
+            ],
+        )
+        .await
+        .unwrap();
+        let seen = std::mem::take(&mut *statements.lock().unwrap());
+        assert_eq!(
+            seen.len(),
+            2,
+            "3 spaces should take exactly 2 statements (1 head read + 1 UNNEST CTE): {seen:#?}"
+        );
+        assert_eq!(results.len(), 4);
+        for (space, expected_seq) in [("sp-a", 2), ("sp-b", 1), ("sp-c", 1)] {
+            let head = load_host_head(&conn, space, signer.host_did())
+                .await
+                .unwrap()
+                .unwrap();
+            let entries = load_host_log_since(&conn, space, signer.host_did(), 0, 100)
+                .await
+                .unwrap();
+            assert_eq!(head.host_seq, expected_seq);
+            verify_log_chain(space, signer.host_did(), 0, None, &entries, Some(&head)).unwrap();
+        }
     }
 }

@@ -105,14 +105,23 @@ pub async fn lock_space_sequences<'a, C: ConnectionTrait>(
                 .collect::<Vec<_>>();
             keys.sort_unstable();
             keys.dedup();
-            for key in keys {
-                db.query_one(Statement::from_sql_and_values(
-                    DbBackend::Postgres,
-                    "SELECT pg_advisory_xact_lock($1)",
-                    [key.into()],
-                ))
-                .await?;
+            if keys.is_empty() {
+                return Ok(());
             }
+            db.query_one(Statement::from_sql_and_values(
+                DbBackend::Postgres,
+                "WITH keys AS MATERIALIZED (
+                    SELECT DISTINCT k
+                    FROM UNNEST($1::bigint[]) AS raw(k)
+                    ORDER BY k
+                )
+                SELECT COUNT(pg_advisory_xact_lock(k))::bigint FROM keys",
+                [sea_orm::Value::Array(
+                    sea_orm::sea_query::ArrayType::BigInt,
+                    Some(Box::new(keys.into_iter().map(Into::into).collect())),
+                )],
+            ))
+            .await?;
             Ok(())
         }
         DbBackend::MySql => {
@@ -3325,6 +3334,39 @@ pub(crate) mod tests {
             let before = locks.load(Ordering::SeqCst);
             run(&db, &owner, ops).await;
             assert_eq!(locks.load(Ordering::SeqCst) - before, 1, "{label}");
+        }
+    }
+
+    #[tokio::test]
+    async fn postgres_lock_space_sequences_batches_multiple_spaces_in_one_statement() {
+        let Some(schema) = crate::test_support::PostgresTestSchema::new(
+            "postgres_lock_space_sequences_batches_multiple_spaces_in_one_statement",
+        )
+        .await
+        else {
+            return;
+        };
+        let (conn, locks) = counting_sequence_locks(&schema.conn);
+        let spaces = [
+            Owner::generate().space,
+            Owner::generate().space,
+            Owner::generate().space,
+        ];
+        let tx = conn.begin().await.unwrap();
+        lock_space_sequences(&tx, [&spaces[2], &spaces[0], &spaces[1], &spaces[0]])
+            .await
+            .unwrap();
+        assert_eq!(
+            locks.load(Ordering::SeqCst),
+            1,
+            "multiple spaces should lock in one UNNEST statement"
+        );
+        for space in &spaces {
+            assert!(!sequence_lock_is_free(&schema.conn, space).await);
+        }
+        tx.commit().await.unwrap();
+        for space in &spaces {
+            assert!(sequence_lock_is_free(&schema.conn, space).await);
         }
     }
 }
