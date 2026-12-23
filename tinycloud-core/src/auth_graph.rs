@@ -1759,11 +1759,7 @@ impl AuthGraphSnapshot {
         self.delegations
             .iter()
             .map(|(id, model)| {
-                let mode = self
-                    .modes
-                    .get(id)
-                    .copied()
-                    .unwrap_or(delegation_mode::StoredDelegationMode::Invalid);
+                let mode = self.modes.get(id).copied();
                 let abilities = self.abilities.get(id).cloned().unwrap_or_default();
                 let parents = self.parents.get(id).cloned().unwrap_or_default();
                 let lock_alias = lock_aliases.get(id).copied();

@@ -5868,6 +5868,7 @@ where
         );
         let authz_start = Instant::now();
         let closure_start = Instant::now();
+        let is_non_kv_mutation = kv_mutation_keys(&invocation).is_empty();
         // A write's route loaded this closure for its first authorization;
         // the lock keys and modes come from that load when it was for exactly
         // these roots (an edge or alias never changes once stored). The
@@ -5881,7 +5882,13 @@ where
         } else {
             None
         };
-        let closure = match shared {
+        let cached = if shared.is_none() && is_non_kv_mutation {
+            self.auth_graph_cache
+                .try_load_closure_with_modes(&guard_roots)
+        } else {
+            None
+        };
+        let closure = match shared.or(cached) {
             Some(closure) => closure,
             None => {
                 crate::auth_graph::load_chain_lock_ids_and_modes(&self.conn, &guard_roots).await

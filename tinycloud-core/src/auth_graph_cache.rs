@@ -51,7 +51,7 @@ pub(crate) struct CachedDelegationNode {
     pub(crate) abilities: Vec<abilities::Model>,
     pub(crate) parents: Vec<Hash>,
     pub(crate) lock_alias: Option<Hash>,
-    pub(crate) mode: delegation_mode::StoredDelegationMode,
+    pub(crate) mode: Option<delegation_mode::StoredDelegationMode>,
     pub(crate) estimated_bytes: usize,
 }
 
@@ -61,7 +61,7 @@ impl CachedDelegationNode {
         abilities: Vec<abilities::Model>,
         parents: Vec<Hash>,
         lock_alias: Option<Hash>,
-        mode: delegation_mode::StoredDelegationMode,
+        mode: Option<delegation_mode::StoredDelegationMode>,
     ) -> Self {
         // `first_seen_at` and `expiry` are read fresh on every Primary
         // validity query; never retain them in the immutable node cache.
@@ -309,7 +309,6 @@ impl AuthGraphCache {
 
     /// Resolve a `ClosureWithModes` from immutable RAM nodes without touching SQL
     /// (caller still acquires locks and re-authorizes inside its transaction).
-    #[allow(dead_code)]
     pub(crate) fn try_load_closure_with_modes(
         &self,
         roots: &[Hash],
@@ -340,7 +339,9 @@ impl AuthGraphCache {
                 let mut edges = HashMap::with_capacity(resolved.len());
                 let mut modes = HashMap::with_capacity(resolved.len());
                 for (&id, cached) in &resolved {
-                    modes.insert(id, cached.mode);
+                    if let Some(mode) = cached.mode {
+                        modes.insert(id, mode);
+                    }
                     if !cached.parents.is_empty() {
                         edges.insert(id, cached.parents.clone());
                     }
@@ -424,7 +425,9 @@ impl AuthGraphCache {
             if let Some(canonical) = cached.lock_alias {
                 lock_aliases.insert(id, canonical);
             }
-            modes.insert(id, cached.mode);
+            if let Some(mode) = cached.mode {
+                modes.insert(id, mode);
+            }
             let mut model = cached.model.clone();
             model.first_seen_at = first_seen_at;
             model.expiry = expiry;
@@ -524,7 +527,7 @@ mod tests {
                 Vec::new(),
                 Vec::new(),
                 None,
-                delegation_mode::StoredDelegationMode::Attenuable,
+                Some(delegation_mode::StoredDelegationMode::Attenuable),
             );
             cache.insert_nodes(vec![(id, node)]);
             inserted += 1;
@@ -545,7 +548,7 @@ mod tests {
             Vec::new(),
             Vec::new(),
             None,
-            delegation_mode::StoredDelegationMode::Attenuable,
+            Some(delegation_mode::StoredDelegationMode::Attenuable),
         );
         cache.insert_nodes(vec![(id, node)]);
         assert_eq!(cache.stats().entries, 0);
@@ -868,5 +871,113 @@ mod tests {
         );
         assert_eq!(cache.stats().hits, 2);
         assert_eq!(cache.stats().validity_checks, 2);
+    }
+
+    #[tokio::test]
+    async fn unmarked_mode_stays_absent_and_closure_hit_preserves_aliases_and_edges() {
+        let conn = Database::connect("sqlite::memory:").await.unwrap();
+        Migrator::up(&conn, None).await.unwrap();
+
+        let owner = "did:key:z6MkUnmarked1";
+        let holder = "did:key:z6MkUnmarked2";
+        for did in [owner, holder] {
+            actor::ActiveModel {
+                id: Set(did.to_owned()),
+            }
+            .insert(&conn)
+            .await
+            .unwrap();
+        }
+        let parent_id = hash(b"parent-marked-attenuable");
+        let child_id = hash(b"child-unmarked-legacy");
+        let canonical_child = hash(b"child-canonical-alias");
+        for id in [parent_id, child_id] {
+            let model = dummy_delegation(id, owner, holder);
+            delegation::ActiveModel {
+                id: Set(model.id),
+                delegator: Set(model.delegator),
+                delegatee: Set(model.delegatee),
+                expiry: Set(model.expiry),
+                issued_at: Set(model.issued_at),
+                not_before: Set(model.not_before),
+                facts: Set(model.facts),
+                serialization: Set(model.serialization),
+                serialization_format: Set(model.serialization_format),
+                first_seen_at: Set(model.first_seen_at),
+            }
+            .insert(&conn)
+            .await
+            .unwrap();
+        }
+        crate::relationships::parent_delegations::ActiveModel {
+            child: Set(child_id),
+            parent: Set(parent_id),
+        }
+        .insert(&conn)
+        .await
+        .unwrap();
+        delegation_mode::ActiveModel {
+            delegation_id: Set(parent_id),
+            mode: Set("attenuable".to_owned()),
+        }
+        .insert(&conn)
+        .await
+        .unwrap();
+
+        let cache = AuthGraphCache::new(true, DEFAULT_AUTH_GRAPH_MAX_BYTES);
+        let mut delegations = HashMap::new();
+        delegations.insert(child_id, dummy_delegation(child_id, owner, holder));
+        delegations.insert(parent_id, dummy_delegation(parent_id, owner, holder));
+        let mut parents = HashMap::new();
+        parents.insert(child_id, vec![parent_id]);
+        let mut modes = HashMap::new();
+        modes.insert(parent_id, delegation_mode::StoredDelegationMode::Attenuable);
+        let snapshot_with_unmarked_child = AuthGraphSnapshot::from_cached(
+            parents,
+            delegations,
+            HashMap::new(),
+            HashSet::new(),
+            HashMap::new(),
+            HashMap::new(),
+            modes,
+            HashSet::new(),
+            HashSet::new(),
+        );
+        let mut lock_aliases = HashMap::new();
+        lock_aliases.insert(child_id, canonical_child);
+        let cached_nodes = snapshot_with_unmarked_child.to_cached_nodes(&lock_aliases);
+        let child_node = cached_nodes
+            .iter()
+            .find(|(id, _)| *id == child_id)
+            .map(|(_, node)| node)
+            .expect("child node cached");
+        assert_eq!(child_node.mode, None);
+        cache.insert_nodes(cached_nodes);
+
+        let closure = cache
+            .try_load_closure_with_modes(&[child_id])
+            .expect("warm closure hit")
+            .unwrap();
+        assert!(closure.nodes.contains(&canonical_child));
+        assert!(closure.nodes.contains(&parent_id));
+        assert!(!closure.nodes.contains(&child_id));
+        assert_eq!(closure.edges.get(&child_id), Some(&vec![parent_id]));
+        assert!(!closure.modes.contains_key(&child_id));
+        assert_eq!(
+            closure.modes.get(&parent_id),
+            Some(&delegation_mode::StoredDelegationMode::Attenuable)
+        );
+        assert_eq!(cache.stats().closure_hits, 1);
+
+        let (warm, _, _) = cache
+            .try_load_snapshot_with_primary_validity(&conn, &[child_id], None, &[], None)
+            .await
+            .unwrap()
+            .expect("warm snapshot hit");
+        assert_eq!(warm.delegation_mode(&child_id), None);
+        assert_eq!(
+            warm.delegation_mode(&parent_id),
+            Some(delegation_mode::StoredDelegationMode::Attenuable)
+        );
     }
 }
