@@ -3868,3 +3868,69 @@ async fn postgres_retention_prune_expired_page_reads_the_expiry_index_in_order()
         }
     }
 }
+
+async fn assert_history_head_multi_space_ties_preserved<C: ConnectionTrait>(conn: &C) {
+    let space_a = insert_space(conn, "did:key:z6MkhisA", "alpha").await;
+    let space_b = insert_space(conn, "did:key:z6MkhisB", "beta").await;
+    let epoch_a = insert_epoch(conn, &space_a, b"ties-epoch-a", 0).await;
+    let epoch_b = insert_epoch(conn, &space_b, b"ties-epoch-b", 0).await;
+
+    let old_a = crate::hash::hash(b"ties-a-old");
+    let tie_a1 = crate::hash::hash(b"ties-a-1");
+    let tie_a2 = crate::hash::hash(b"ties-a-2");
+    for (epoch_seq, seq, event) in [(0i64, 1i64, old_a), (1, 5, tie_a1), (2, 5, tie_a2)] {
+        insert_history_entry(conn, &space_a, (epoch_a, seq), epoch_seq, event).await;
+    }
+
+    let old_b = crate::hash::hash(b"ties-b-old");
+    let tie_b1 = crate::hash::hash(b"ties-b-1");
+    let tie_b2 = crate::hash::hash(b"ties-b-2");
+    for (epoch_seq, seq, event) in [(0i64, 2i64, old_b), (1, 10, tie_b1), (2, 10, tie_b2)] {
+        insert_history_entry(conn, &space_b, (epoch_b, seq), epoch_seq, event).await;
+    }
+
+    let all = [old_a, tie_a1, tie_a2, old_b, tie_b1, tie_b2];
+    let heads = super::retention_prune::load_history_heads(conn, &all)
+        .await
+        .unwrap();
+    for old in [old_a, old_b] {
+        assert!(!heads.contains(&old), "older event flagged as head");
+    }
+    for tied in [tie_a1, tie_a2, tie_b1, tie_b2] {
+        assert!(heads.contains(&tied), "tied head event missing");
+    }
+
+    // Repeating the strict older-than check per space deletes only old_a and old_b.
+    let deleted = super::retention_prune::delete_history_entries(conn, &all)
+        .await
+        .unwrap();
+    assert_eq!(deleted, 2);
+
+    for (space, gone, kept) in [
+        (&space_a, old_a, [tie_a1, tie_a2]),
+        (&space_b, old_b, [tie_b1, tie_b2]),
+    ] {
+        let remaining: Vec<Hash> = event_order::Entity::find()
+            .select_only()
+            .column(event_order::Column::Event)
+            .filter(event_order::Column::Space.eq(space.clone()))
+            .into_tuple()
+            .all(conn)
+            .await
+            .unwrap();
+        assert_eq!(remaining.len(), 2);
+        assert!(!remaining.contains(&gone));
+        for event in kept {
+            assert!(remaining.contains(&event));
+        }
+    }
+}
+
+#[tokio::test]
+async fn retention_prune_history_heads_preserve_multi_space_ties_sqlite_and_pg() {
+    let sqlite = fresh_sqlite_db().await;
+    assert_history_head_multi_space_ties_preserved(&sqlite).await;
+    if let Some(pg) = crate::test_support::PostgresTestSchema::new("pg_history_head_ties").await {
+        assert_history_head_multi_space_ties_preserved(&pg.conn).await;
+    }
+}

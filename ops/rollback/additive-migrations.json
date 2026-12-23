@@ -47,6 +47,20 @@
       "reason": "Creates at most three performance-only indexes, on empty PostgreSQL tables, and changes no table or column; a node from before it runs with or without them. It has no data precondition, and up() is re-runnable after its row is deregistered.",
       "proof_test": "postgres_retention_indexes_up_reregisters_after_deregistration",
       "requires_no_rows": null
+    },
+    {
+      "name": "m20261224_000000_retention_and_renewal_indexes",
+      "sha256": "d261f46921cff1067ec2b1a51235d131a863cc4f36d0ffbe75919f64e6209b39",
+      "reason": "Creates four performance-only indexes on current_kv, kv_erasure, kv_erasure_release, and renewal_lease (online via CREATE INDEX CONCURRENTLY on non-empty PostgreSQL tables) and changes no table or column; a node from before it runs with or without them. It has no data precondition, and up() is re-runnable after its row is deregistered.",
+      "proof_test": "postgres_retention_and_renewal_indexes_up_reregisters_after_deregistration",
+      "requires_no_rows": null
+    },
+    {
+      "name": "m20261224_010000_storage_hygiene_and_autovacuum",
+      "sha256": "ac0c565350443a1c763c5d6a57bf29d54ea019f5120ee66213a83e20f6a85de0",
+      "reason": "Applies metadata-only PostgreSQL autovacuum tuning and LZ4 column compression options (skipping invocation_replay, locked tables, and unsupported servers) and changes no schema shape; a node from before it runs identically with or without them. It has no data precondition, and up() is re-runnable after its row is deregistered.",
+      "proof_test": "postgres_storage_hygiene_up_reregisters_after_deregistration",
+      "requires_no_rows": null
     }
   ]
 }
