@@ -878,6 +878,7 @@ fn snapshot_query_with_options(
 pub(crate) struct PrimaryValidity {
     pub(crate) revoked: HashSet<Hash>,
     pub(crate) first_seen_at: HashMap<Hash, Option<time::OffsetDateTime>>,
+    pub(crate) expiry: HashMap<Hash, Option<time::OffsetDateTime>>,
     pub(crate) renewal_candidates: Vec<RenewalCandidate>,
     pub(crate) retired: HashMap<String, (time::OffsetDateTime, time::OffsetDateTime)>,
     pub(crate) present_spaces: HashSet<tinycloud_auth::resource::SpaceId>,
@@ -1021,16 +1022,18 @@ fn validity_query_with_options(
         );
     query.union(UnionType::All, aliased_tombstones);
 
-    // Fetch mutable `first_seen_at` metadata from Primary so the immutable
-    // cache never serves stale session-retirement ordering state.
-    let mut first_seen_rows = snapshot_branch(11, revocation_fields());
-    first_seen_rows.from(delegation::Entity).join(
+    // Fetch mutable `first_seen_at` and `expiry` metadata from Primary so the
+    // immutable cache never serves stale retirement ordering or expiry state.
+    let mut metadata_fields = revocation_fields();
+    metadata_fields[4] = Expr::col((delegation::Entity, delegation::Column::Expiry)).into();
+    let mut metadata_rows = snapshot_branch(11, metadata_fields);
+    metadata_rows.from(delegation::Entity).join(
         JoinType::InnerJoin,
         lookup_name.clone(),
         Expr::col((delegation::Entity, delegation::Column::Id))
             .equals((lookup_name.clone(), id.clone())),
     );
-    query.union(UnionType::All, first_seen_rows);
+    query.union(UnionType::All, metadata_rows);
 
     if include_renewals {
         let mut renewal_rows = renewal_rows_query();
@@ -1140,6 +1143,7 @@ pub(crate) async fn load_primary_validity<C: ConnectionTrait>(
     let mut replayed = replay.map(|_| false);
     let mut revoked = HashSet::new();
     let mut first_seen_at = HashMap::new();
+    let mut expiry = HashMap::new();
     let mut renewal_candidates = Vec::new();
     let mut retired = HashMap::new();
     let mut present_spaces = HashSet::new();
@@ -1147,6 +1151,7 @@ pub(crate) async fn load_primary_validity<C: ConnectionTrait>(
         return Ok(PrimaryValidity {
             revoked,
             first_seen_at,
+            expiry,
             renewal_candidates,
             retired,
             present_spaces,
@@ -1172,7 +1177,9 @@ pub(crate) async fn load_primary_validity<C: ConnectionTrait>(
                 revoked.insert(row.try_get("", "node")?);
             }
             11 => {
-                first_seen_at.insert(row.try_get("", "node")?, row.try_get("", "first_seen_at")?);
+                let node_id: Hash = row.try_get("", "node")?;
+                first_seen_at.insert(node_id, row.try_get("", "first_seen_at")?);
+                expiry.insert(node_id, row.try_get("", "expiry")?);
             }
             5 => {
                 if let Some(identity) = identity {
@@ -1200,6 +1207,7 @@ pub(crate) async fn load_primary_validity<C: ConnectionTrait>(
     Ok(PrimaryValidity {
         revoked,
         first_seen_at,
+        expiry,
         renewal_candidates,
         retired,
         present_spaces,

@@ -12,7 +12,7 @@ use tinycloud_core::{
     db_retry::{retry_owner, Replay},
     encryption::RowBinding,
     registry_admission::RegistryError,
-    sea_orm::DbErr,
+    sea_orm::{ConnectionTrait, DbBackend, DbErr},
     ColumnEncryption,
 };
 
@@ -90,14 +90,26 @@ impl WebhookDispatcher {
         let mut claim_error = None;
         let mut claimed_count = 0usize;
         for _ in 0..DISPATCH_BATCH_SIZE {
-            // On PostgreSQL, claim runs in one FOR UPDATE SKIP LOCKED
-            // UPDATE ... RETURNING + hook_subscription join. A second run takes
-            // a fresh token and only happens when the tracker shows the UPDATE
-            // cannot have committed (TC-2610).
+            // On PostgreSQL, claim runs as one autocommit FOR UPDATE SKIP LOCKED
+            // UPDATE ... RETURNING + hook_subscription join with no explicit
+            // transaction, and the lease_expires_at predicate prevents
+            // re-claiming if attempt 1 committed before a connection drop.
+            // SQLite keeps its multi-statement path on Replay::Never.
+            let replay = if self
+                .tinycloud
+                .connection()
+                .sea_orm_connection()
+                .get_database_backend()
+                == DbBackend::Postgres
+            {
+                Replay::IdempotentStatement
+            } else {
+                Replay::Never
+            };
             let (claimed, _) = retry_owner(
                 "webhook_claim_delivery",
                 self.tinycloud.connection().retry_policy(),
-                Replay::Never,
+                replay,
                 || self.tinycloud.claim_due_webhook_deliveries(1, lease),
                 |error: &DbErr| Some(error),
             )

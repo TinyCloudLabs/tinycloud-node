@@ -63,9 +63,10 @@ impl CachedDelegationNode {
         lock_alias: Option<Hash>,
         mode: delegation_mode::StoredDelegationMode,
     ) -> Self {
-        // `first_seen_at` is mutable DB metadata fetched on every Primary
-        // validity query; never retain it in the immutable node cache.
+        // `first_seen_at` and `expiry` are read fresh on every Primary
+        // validity query; never retain them in the immutable node cache.
         model.first_seen_at = None;
+        model.expiry = None;
         let facts_bytes = model
             .facts
             .as_ref()
@@ -402,7 +403,9 @@ impl AuthGraphCache {
         let mut modes = HashMap::with_capacity(resolved.len());
         let mut lock_aliases = HashMap::new();
         for (id, cached) in resolved {
-            let Some(&first_seen_at) = validity.first_seen_at.get(&id) else {
+            let (Some(&first_seen_at), Some(&expiry)) =
+                (validity.first_seen_at.get(&id), validity.expiry.get(&id))
+            else {
                 let mut shard = self.shard_for(&id).lock();
                 if let Some(evicted) = shard.lru.pop(&id) {
                     shard.bytes = shard.bytes.saturating_sub(evicted.estimated_bytes);
@@ -423,6 +426,7 @@ impl AuthGraphCache {
             modes.insert(id, cached.mode);
             let mut model = cached.model.clone();
             model.first_seen_at = first_seen_at;
+            model.expiry = expiry;
             delegations.insert(id, model);
         }
         self.hits.fetch_add(1, Ordering::Relaxed);
@@ -786,5 +790,82 @@ mod tests {
         .await
         .unwrap();
         assert!(db.auth_graph_cache_stats().enabled);
+    }
+
+    #[tokio::test]
+    async fn expiry_shortening_is_visible_on_next_cache_hit() {
+        let conn = Database::connect("sqlite::memory:").await.unwrap();
+        Migrator::up(&conn, None).await.unwrap();
+
+        let owner = "did:key:z6MkExpiryTest1";
+        let holder = "did:key:z6MkExpiryTest2";
+        for did in [owner, holder] {
+            actor::ActiveModel {
+                id: Set(did.to_owned()),
+            }
+            .insert(&conn)
+            .await
+            .unwrap();
+        }
+        let del_id = hash(b"del-expiry-update");
+        let original_expiry = OffsetDateTime::now_utc() + Duration::hours(2);
+        let mut model = dummy_delegation(del_id, owner, holder);
+        model.expiry = Some(original_expiry);
+        delegation::ActiveModel {
+            id: Set(model.id),
+            delegator: Set(model.delegator.clone()),
+            delegatee: Set(model.delegatee.clone()),
+            expiry: Set(model.expiry),
+            issued_at: Set(model.issued_at),
+            not_before: Set(model.not_before),
+            facts: Set(model.facts.clone()),
+            serialization: Set(model.serialization.clone()),
+            serialization_format: Set(model.serialization_format),
+            first_seen_at: Set(model.first_seen_at),
+        }
+        .insert(&conn)
+        .await
+        .unwrap();
+
+        let cache = AuthGraphCache::new(true, DEFAULT_AUTH_GRAPH_MAX_BYTES);
+        let (cold, lock_aliases, _) =
+            AuthGraphSnapshot::load_rows(&conn, &[del_id], None, None, &[], None)
+                .await
+                .unwrap();
+        cache.insert_nodes(cold.to_cached_nodes(&lock_aliases));
+        assert!(cache.get(&del_id).unwrap().model.expiry.is_none());
+        assert!(cache.get(&del_id).unwrap().model.first_seen_at.is_none());
+
+        let (warm, _, _) = cache
+            .try_load_snapshot_with_primary_validity(&conn, &[del_id], None, &[], None)
+            .await
+            .unwrap()
+            .expect("warm cache hit");
+        assert_eq!(
+            warm.delegation(&del_id).unwrap().expiry,
+            Some(original_expiry)
+        );
+
+        let shortened_expiry = OffsetDateTime::now_utc() - Duration::seconds(5);
+        delegation::ActiveModel {
+            id: Set(del_id),
+            expiry: Set(Some(shortened_expiry)),
+            ..Default::default()
+        }
+        .update(&conn)
+        .await
+        .unwrap();
+
+        let (after, _, _) = cache
+            .try_load_snapshot_with_primary_validity(&conn, &[del_id], None, &[], None)
+            .await
+            .unwrap()
+            .expect("warm cache hit still reflects updated expiry");
+        assert_eq!(
+            after.delegation(&del_id).unwrap().expiry,
+            Some(shortened_expiry)
+        );
+        assert_eq!(cache.stats().hits, 2);
+        assert_eq!(cache.stats().validity_checks, 2);
     }
 }

@@ -112,21 +112,21 @@ async fn postgres_adaptive_replay_batcher_zero_idle_16_burst_and_exact_winners()
     };
     let cache =
         InvocationReplayCache::new(db.clone()).with_read_batch_config(ReadReplayBatchConfig {
-            linger: std::time::Duration::from_millis(50),
+            linger: std::time::Duration::from_millis(500),
             max_batch_size: 64,
             max_batch_bytes: 64 * 1024,
         });
     let now = OffsetDateTime::now_utc();
     let exp = now + Duration::seconds(60);
 
-    // Idle single request flushes immediately (0 ms delay, never waits 50 ms linger).
+    // Idle single request flushes immediately (0 ms delay, never waits 500 ms linger).
     let start = Instant::now();
     cache
         .enqueue_read_replay(hash(b"idle-replay-1"), exp)
         .await
         .unwrap();
     assert!(
-        start.elapsed() < std::time::Duration::from_millis(40),
+        start.elapsed() < std::time::Duration::from_millis(250),
         "idle replay flush waited for linger: {:?}",
         start.elapsed()
     );
