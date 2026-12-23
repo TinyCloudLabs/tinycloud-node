@@ -176,6 +176,14 @@ pub trait Connection: Send {
         false
     }
 
+    /// Whether the connection is provably idle with no open transaction, no pending
+    /// `ReadyForQuery` messages, no buffered bytes in either direction, and no cancellation.
+    /// Drivers that do not track all of these report `false` so release still pings.
+    #[doc(hidden)]
+    fn is_clean_idle(&self) -> bool {
+        false
+    }
+
     /// Forget completed operation scopes after a checked-out connection has been safely
     /// released. An unrelated later borrower must not inherit the previous operation's token.
     #[doc(hidden)]

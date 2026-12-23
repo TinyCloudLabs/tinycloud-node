@@ -54,7 +54,7 @@ pub type Delegation = SerializedEvent<DelegationInfo>;
 pub type Invocation = SerializedEvent<InvocationInfo>;
 pub type Revocation = SerializedEvent<RevocationInfo>;
 
-#[derive(Debug, Hash, PartialEq, Eq)]
+#[derive(Debug, Clone, Hash, PartialEq, Eq)]
 pub(crate) enum Operation {
     KvWrite {
         space: SpaceId,

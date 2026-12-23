@@ -2,6 +2,9 @@
 #[path = "db/cacao_terminal_mode_tests.rs"]
 mod cacao_terminal_mode_tests;
 #[cfg(test)]
+#[path = "db/epoch_append_tests.rs"]
+mod epoch_append_tests;
+#[cfg(test)]
 #[path = "db/preflight_tests.rs"]
 mod preflight_tests;
 #[cfg(test)]
@@ -5015,7 +5018,7 @@ where
 
         let (write_seq, write_epoch) = if won_lww {
             let (mut max_seqs, mut heads) =
-                crate::epoch_head::current(&tx, std::slice::from_ref(&space_wrap)).await?;
+                crate::epoch_head::read(&tx, std::slice::from_ref(&space_wrap)).await?;
             let seq = max_seqs.remove(&entry.space).unwrap_or(0);
             let parents = heads.parents.remove(&entry.space).unwrap_or_default();
             let epoch =
@@ -5940,20 +5943,39 @@ where
             );
             // The current row is read only where it is used: to check a
             // precondition, or to answer a `kv/del` with the hash it removed.
-            // A put with no precondition on its key needs no read.
+            // A put with no precondition on its key needs no read. When more
+            // than one key needs reading on PostgreSQL, fetch them in one
+            // `UNNEST` statement after waiting on the sequence lock.
             let delete_keys = kv_delete_keys(&caps);
             let mut deleted_hashes = HashMap::new();
+            let mut lookup_keys = Vec::new();
+            let mut lookup_seen = HashSet::new();
+            for key in &mutation_keys {
+                if (options.preconditions.contains_key(key) || delete_keys.contains(key))
+                    && lookup_seen.insert(key.clone())
+                {
+                    lookup_keys.push(key);
+                }
+            }
+            let prefetched =
+                if lookup_keys.len() > 1 && tx.get_database_backend() == DbBackend::Postgres {
+                    Some(batch_get_kv_hashes(&tx, &lookup_keys).await?)
+                } else {
+                    None
+                };
             for key @ (space, path) in &mutation_keys {
                 let precondition = options.preconditions.get(key);
                 if precondition.is_none() && !delete_keys.contains(key) {
                     continue;
                 }
-                let current = get_kv_entity(&tx, space, path).await?;
+                let current_value = match &prefetched {
+                    Some(map) => map.get(key).copied(),
+                    None => get_kv_entity(&tx, space, path)
+                        .await?
+                        .map(|entry| entry.value),
+                };
                 if let Some(precondition) = precondition {
-                    let matches = kv_precondition_matches(
-                        *precondition,
-                        current.as_ref().map(|entry| entry.value),
-                    );
+                    let matches = kv_precondition_matches(*precondition, current_value);
                     if !matches {
                         // The precondition rides unsigned beside the signed
                         // invocation. Commit the transaction so the replay
@@ -5969,8 +5991,8 @@ where
                         return Err(TxStoreError::KvPreconditionFailed);
                     }
                 }
-                if let Some(entry) = current {
-                    deleted_hashes.insert(key.clone(), entry.value);
+                if let Some(value) = current_value {
+                    deleted_hashes.insert(key.clone(), value);
                 }
             }
             //  verify and commit invocation and kv operations
@@ -5981,7 +6003,8 @@ where
                 InvokeMode::Admitted => Event::AdmittedInvocation(Box::new(invocation), ops),
                 InvokeMode::Public => Event::Invocation(Box::new(invocation), ops),
             };
-            let commit = transact_with_host_log(
+            let finish_ctx = (!blobs.is_empty()).then_some((blobs.as_slice(), attempt_id.as_str()));
+            let (commit, candidates_finished) = transact_with_host_log_and_finish(
                 &tx,
                 &self.storage,
                 &self.secrets,
@@ -5996,13 +6019,14 @@ where
                 self.space_purge_fence.as_deref(),
                 None,
                 self.host_log_ctx(),
+                finish_ctx,
             )
             .await?;
 
             let pending = self
                 .invocation_side_effects::<S>(&tx, &caps, &write_hashes, &deleted_hashes)
                 .await?;
-            if !blobs.is_empty() {
+            if !blobs.is_empty() && !candidates_finished {
                 crate::kv_orphans::finish_candidates(&tx, &blobs, &attempt_id).await?;
             }
 
@@ -7133,7 +7157,7 @@ fn delegation_guard_roots(retained_hash: Hash, parent_hashes: &[Hash]) -> Vec<Ha
     keys
 }
 
-fn is_pk_epoch_conflict(error: &DbErr) -> bool {
+pub(crate) fn is_pk_epoch_conflict(error: &DbErr) -> bool {
     match error {
         DbErr::Exec(RuntimeErr::SqlxError(SqlxError::Database(db_err)))
         | DbErr::Query(RuntimeErr::SqlxError(SqlxError::Database(db_err))) => {
@@ -7534,8 +7558,10 @@ pub(crate) async fn transact<S: StorageSetup, K: Secrets>(
     .await
 }
 
+type FinishBlobs<'a> = (&'a [(SpaceId, Hash, i64)], &'a str);
+
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn transact_with_host_log<S: StorageSetup, K: Secrets>(
+async fn transact_with_host_log_and_finish<S: StorageSetup, K: Secrets>(
     db: &DatabaseTransaction,
     store_setup: &S,
     secrets: &K,
@@ -7549,8 +7575,9 @@ pub(crate) async fn transact_with_host_log<S: StorageSetup, K: Secrets>(
     fence: Option<&crate::space_purge_fence::SpacePurgeFence>,
     registry_spaces: Option<&HashSet<SpaceId>>,
     host_log_ctx: Option<(&crate::hlc::HlcClock, &crate::host_log::HostSigner)>,
-) -> Result<TransactResult, TxError<S, K>> {
-    transact_verified(
+    finish_blobs: Option<FinishBlobs<'_>>,
+) -> Result<(TransactResult, bool), TxError<S, K>> {
+    transact_verified_inner(
         db,
         store_setup,
         secrets,
@@ -7565,6 +7592,8 @@ pub(crate) async fn transact_with_host_log<S: StorageSetup, K: Secrets>(
         &PreVerified::default(),
         registry_spaces,
         host_log_ctx,
+        &[],
+        finish_blobs,
     )
     .await
 }
@@ -7572,6 +7601,7 @@ pub(crate) async fn transact_with_host_log<S: StorageSetup, K: Secrets>(
 /// As [`transact`]. The signatures `verified` holds were checked before the
 /// transaction (TC-2986); inside it, those events have only their time
 /// window checked.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn transact_verified<S: StorageSetup, K: Secrets>(
     db: &DatabaseTransaction,
@@ -7627,6 +7657,47 @@ pub(crate) async fn transact_verified_with_witnesses<S: StorageSetup, K: Secrets
     host_log_ctx: Option<(&crate::hlc::HlcClock, &crate::host_log::HostSigner)>,
     witness_audiences: &[String],
 ) -> Result<TransactResult, TxError<S, K>> {
+    transact_verified_inner(
+        db,
+        store_setup,
+        secrets,
+        node_identity,
+        events,
+        encryption,
+        auth_graph,
+        sequence_locks_held,
+        delegated_sql_caveats,
+        named_keys,
+        fence,
+        verified,
+        registry_spaces,
+        host_log_ctx,
+        witness_audiences,
+        None,
+    )
+    .await
+    .map(|(result, _)| result)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn transact_verified_inner<S: StorageSetup, K: Secrets>(
+    db: &DatabaseTransaction,
+    store_setup: &S,
+    secrets: &K,
+    node_identity: Option<&crate::renewal::RenewalNodeIdentity>,
+    events: Vec<Event>,
+    encryption: Option<&ColumnEncryption>,
+    auth_graph: Option<&crate::auth_graph::AuthGraphSnapshot>,
+    sequence_locks_held: &[SpaceId],
+    delegated_sql_caveats: bool,
+    named_keys: bool,
+    fence: Option<&crate::space_purge_fence::SpacePurgeFence>,
+    verified: &PreVerified,
+    registry_spaces: Option<&HashSet<SpaceId>>,
+    host_log_ctx: Option<(&crate::hlc::HlcClock, &crate::host_log::HostSigner)>,
+    witness_audiences: &[String],
+    finish_blobs: Option<FinishBlobs<'_>>,
+) -> Result<(TransactResult, bool), TxError<S, K>> {
     // for each event, get the hash and the relevent space(s)
     let event_hashes = events
         .into_iter()
@@ -7944,16 +8015,14 @@ pub(crate) async fn transact_verified_with_witnesses<S: StorageSetup, K: Secrets
     // If all spaces were filtered out, we still process delegations below
     // but skip epoch/event ordering creation
     if !event_spaces.is_empty() {
-        // Each space's next sequence and current heads (TC-1274), in one
-        // statement per space (spaces per commit are ~1; R3). The next seq is
-        // an ungrouped MAX(seq), which gets the O(log n) backward index probe
-        // on `idx_event_order_space_seq`; a space with no events is absent,
-        // so the later `.remove().unwrap_or(0)` starts it at sequence 0. The
-        // heads come from the `epoch_head` cache, falling back to history only
-        // for a space whose cache is not provably current. The sequence locks
-        // taken above are held to commit.
+        // The next sequence of each space and its current heads (TC-1274):
+        // O(#heads) from the `epoch_head` cache, falling back to history only
+        // for a space whose cache is not provably current. Spaces with no
+        // events stay absent from `max_seqs`, so the later
+        // `.remove().unwrap_or(0)` still starts them at sequence 0. The
+        // sequence locks taken above are held to commit.
         let head_spaces: Vec<SpaceIdWrap> = event_spaces.keys().cloned().map(SpaceIdWrap).collect();
-        let (mut max_seqs, mut heads) = crate::epoch_head::current(db, &head_spaces).await?;
+        let (mut max_seqs, mut heads) = crate::epoch_head::read(db, &head_spaces).await?;
 
         // get all the orderings and associated data
         let (epoch_order, space_order, event_order, epochs) = event_spaces
@@ -7975,8 +8044,7 @@ pub(crate) async fn transact_verified_with_witnesses<S: StorageSetup, K: Secrets
                             child: epoch,
                             space: space.clone().into(),
                         })
-                        .map(epoch_order::ActiveModel::from)
-                        .collect::<Vec<epoch_order::ActiveModel>>(),
+                        .collect::<Vec<epoch_order::Model>>(),
                     (
                         space.clone(),
                         (
@@ -8000,8 +8068,7 @@ pub(crate) async fn transact_verified_with_witnesses<S: StorageSetup, K: Secrets
                             epoch,
                             epoch_seq: es as i64,
                         })
-                        .map(event_order::ActiveModel::from)
-                        .collect::<Vec<event_order::ActiveModel>>(),
+                        .collect::<Vec<event_order::Model>>(),
                     epoch::Model {
                         seq,
                         id: epoch,
@@ -8011,235 +8078,293 @@ pub(crate) async fn transact_verified_with_witnesses<S: StorageSetup, K: Secrets
             })
             .fold(
                 (
-                    Vec::<epoch_order::ActiveModel>::new(),
+                    Vec::<epoch_order::Model>::new(),
                     HashMap::<SpaceId, (i64, Hash, Vec<Hash>, HashMap<Hash, i64>)>::new(),
-                    Vec::<event_order::ActiveModel>::new(),
-                    Vec::<epoch::ActiveModel>::new(),
+                    Vec::<event_order::Model>::new(),
+                    Vec::<epoch::Model>::new(),
                 ),
                 |(mut eo, mut so, mut ev, mut ep), (eo2, order, ev2, ep2)| {
                     eo.extend(eo2);
                     ev.extend(ev2);
                     so.insert(order.0, order.1);
-                    ep.push(ep2.into());
+                    ep.push(ep2);
                     (eo, so, ev, ep)
                 },
             );
 
-        // save epochs
-        epoch::Entity::insert_many(epochs)
-            .exec(db)
-            .await
-            .map_err(|e| {
-                tracing::error!(
-                    operation = "epoch_insert",
-                    error_class = "database",
-                    "epoch insert failed"
-                );
-                TxError::EpochInsert(e)
-            })?;
-
-        // Each space's only head is now the epoch just appended: its parents
-        // were all of the previous heads.
-        crate::epoch_head::advance(
-            db,
-            &heads,
-            space_order
-                .iter()
-                .map(|(space, (seq, epoch, _, _))| (SpaceIdWrap(space.clone()), *epoch, *seq))
-                .collect(),
-        )
-        .await?;
-
-        // save epoch orderings
-        if !epoch_order.is_empty() {
-            epoch_order::Entity::insert_many(epoch_order)
-                .exec(db)
-                .await?;
-        }
-
-        // save event orderings
-        event_order::Entity::insert_many(event_order)
-            .exec(db)
-            .await?;
-
-        let mut delegation_cids = Vec::new();
+        let appended = crate::epoch_head::Append {
+            epochs,
+            epoch_orders: epoch_order,
+            event_orders: event_order,
+        };
+        let mut candidates_finished = false;
+        let mut fused_invocation_done = false;
         let mut pending_host_logs: Vec<(String, &'static str, crate::hlc::HlcStamp, String)> =
             Vec::new();
         let now_ms = crate::hlc::now_ms();
         let issued_at_unix = now_ms / 1000;
-        for (hash, event) in event_hashes {
-            let fence_targets = match &event {
-                Event::Invocation(i, _)
-                | Event::InternalInvocation(i, _)
-                | Event::AdmittedInvocation(i, _) => Some((
-                    i.0.spaces().cloned().collect::<Vec<_>>(),
-                    i.0.invoker.clone(),
-                )),
-                Event::Revocation(r) => Some((
-                    space_order
-                        .iter()
-                        .filter(|(_, (_, _, _, hashes))| hashes.contains_key(&hash))
-                        .map(|(space, _)| space.clone())
-                        .collect(),
-                    r.0.revoker.clone(),
-                )),
-                Event::Delegation(_) => None,
+
+        let can_try_full_fusion = db.get_database_backend() == sea_orm::DatabaseBackend::Postgres
+            && appended.fits_one_statement()
+            && event_hashes.len() == 1
+            && matches!(
+                event_hashes[0].1,
+                Event::Invocation(_, _)
+                    | Event::InternalInvocation(_, _)
+                    | Event::AdmittedInvocation(_, _)
+            );
+
+        if can_try_full_fusion {
+            let (hash, ref event) = event_hashes[0];
+            let (inv_ref, ops_ref, is_public, is_admitted) = match event {
+                Event::Invocation(i, ops) => (i, ops, true, false),
+                Event::InternalInvocation(i, ops) => (i, ops, false, false),
+                Event::AdmittedInvocation(i, ops) => (i, ops, false, true),
+                _ => unreachable!(),
             };
-            match event {
-                Event::Delegation(_) => {
-                    // Already registered atomically before epoch construction.
-                    // Do not call delegation::process again.
-                    if let Some(reg) = registered.get(&hash) {
-                        delegation_cids.push(reg.hash());
+            let versioned_ops: Vec<crate::events::VersionedOperation> = ops_ref
+                .iter()
+                .cloned()
+                .map(|op| {
+                    let v = space_order
+                        .get(op.space())
+                        .and_then(|(s, e, _, h)| Some((s, e, h.get(&hash)?)))
+                        .unwrap();
+                    op.version(*v.0, *v.1, *v.2)
+                })
+                .collect();
+            let (stamps, receipts) = prepare_kv_host_logs(
+                host_log_ctx,
+                now_ms,
+                issued_at_unix,
+                hash,
+                &inv_ref.0.invoker,
+                ops_ref,
+                &space_order,
+            )?;
+            let now = OffsetDateTime::now_utc();
+            if let Some(payload) = invocation::prepare_fused_invocation(
+                &inv_ref.0,
+                &inv_ref.1,
+                &versioned_ops,
+                &stamps,
+                encryption,
+                now,
+            ) {
+                if is_public {
+                    invocation::verify_invocation(&inv_ref.0.invocation).await?;
+                } else if is_admitted {
+                    inv_ref
+                        .0
+                        .invocation
+                        .payload()
+                        .validate_time(None)
+                        .map_err(|_| invocation::InvocationError::InvalidTime)?;
+                }
+                for space in inv_ref.0.spaces() {
+                    crate::request_telemetry::observe_space(space);
+                }
+                if is_public || is_admitted {
+                    invocation::validate_with_witnesses(
+                        db,
+                        &inv_ref.0,
+                        Some(now),
+                        auth_graph,
+                        delegated_sql_caveats,
+                        witness_audiences,
+                    )
+                    .await?;
+                }
+                let mut binds = Vec::new();
+                let (mut ctes, expected, forked) =
+                    appended.append_ctes_postgres(&heads, &mut binds);
+                let (inv_ctes, _) = invocation::insert_signed_records_ctes_postgres(
+                    payload.model,
+                    payload.abilities,
+                    payload.parents,
+                    &payload.writes,
+                    true,
+                    Some(expected.epochs),
+                    &mut binds,
+                );
+                ctes.extend(inv_ctes);
+                let mut selects = crate::epoch_head::Append::count_select_exprs(&expected);
+                selects.push("(SELECT count(*)::bigint FROM inv) AS inv_inserted".to_owned());
+                let finish_expected = if let Some((blobs, attempt_id)) = finish_blobs {
+                    let writes_cte = (!payload.writes.is_empty()).then_some("writes_ins");
+                    let (finish_ctes, count) = crate::kv_orphans::finish_candidates_ctes_postgres(
+                        blobs, attempt_id, writes_cte, &mut binds,
+                    );
+                    ctes.extend(finish_ctes);
+                    selects.push(
+                        "(SELECT count(*)::bigint FROM finish_removed) AS finish_removed"
+                            .to_owned(),
+                    );
+                    selects.push(
+                        "(SELECT count(*)::bigint FROM finish_refs WHERE present) AS finish_referenced"
+                            .to_owned(),
+                    );
+                    Some(count)
+                } else {
+                    None
+                };
+                let row = db
+                    .query_one(Statement::from_sql_and_values(
+                        sea_orm::DatabaseBackend::Postgres,
+                        format!(
+                            "WITH {} SELECT {} FROM epoch_done",
+                            ctes.join(", "),
+                            selects.join(", ")
+                        ),
+                        binds,
+                    ))
+                    .await
+                    .map_err(
+                        |error| match crate::epoch_head::Append::map_fused_error(error) {
+                            crate::epoch_head::AppendError::Epoch(e) => {
+                                tracing::error!(
+                                    operation = "epoch_insert",
+                                    error_class = "database",
+                                    "epoch insert failed"
+                                );
+                                TxError::EpochInsert(e)
+                            }
+                            crate::epoch_head::AppendError::Other(e) => TxError::Db(e),
+                        },
+                    )?
+                    .ok_or_else(|| {
+                        TxError::Db(DbErr::Custom(
+                            "fused commit statement returned no row".to_string(),
+                        ))
+                    })?;
+                crate::epoch_head::Append::verify_counts(&expected, &row)?;
+                let inv_inserted = row.try_get::<i64>("", "inv_inserted")? > 0;
+                if let Some(finish_count) = finish_expected {
+                    let referenced = row.try_get::<i64>("", "finish_referenced")?;
+                    let removed = row.try_get::<i64>("", "finish_removed")?;
+                    crate::kv_orphans::check_finish_counts(finish_count, referenced, removed)?;
+                    candidates_finished = true;
+                }
+                crate::epoch_head::advance(db, &heads, forked).await?;
+                if inv_inserted {
+                    invocation::enqueue_kv_webhooks_after_fused(
+                        db,
+                        payload.hash,
+                        &payload.invoker,
+                        payload.issued_at,
+                        &versioned_ops,
+                    )
+                    .await?;
+                    pending_host_logs.extend(receipts);
+                }
+                let spaces = inv_ref.0.spaces().cloned().collect::<Vec<_>>();
+                for space in &spaces {
+                    space_purge::lock_live::<S, K>(db, fence, space, &inv_ref.0.invoker).await?;
+                }
+                fused_invocation_done = true;
+            }
+        }
+
+        if fused_invocation_done {
+            // Epoch bookkeeping, signed invocation rows, current_kv upsert, and
+            // eligible orphan-candidate finish already ran in one statement.
+        } else if db.get_database_backend() == sea_orm::DatabaseBackend::Postgres
+            && appended.fits_one_statement()
+        {
+            // TC-4642: the epochs, each space's head, the epoch orderings and
+            // the event orderings are one statement on PostgreSQL. Each space's
+            // only head is now the epoch just appended: its parents were all of
+            // the previous heads.
+            appended
+                .save_fused(db, &heads)
+                .await
+                .map_err(|error| match error {
+                    crate::epoch_head::AppendError::Epoch(e) => {
+                        tracing::error!(
+                            operation = "epoch_insert",
+                            error_class = "database",
+                            "epoch insert failed"
+                        );
+                        TxError::EpochInsert(e)
                     }
-                    if let Some((clock, _)) = host_log_ctx {
-                        let mut affected: Vec<&SpaceId> = space_order
+                    crate::epoch_head::AppendError::Other(e) => TxError::Db(e),
+                })?;
+        } else {
+            // save epochs
+            epoch::Entity::insert_many(appended.epochs.into_iter().map(epoch::ActiveModel::from))
+                .exec(db)
+                .await
+                .map_err(|e| {
+                    tracing::error!(
+                        operation = "epoch_insert",
+                        error_class = "database",
+                        "epoch insert failed"
+                    );
+                    TxError::EpochInsert(e)
+                })?;
+
+            // Each space's only head is now the epoch just appended: its
+            // parents were all of the previous heads.
+            crate::epoch_head::advance(
+                db,
+                &heads,
+                space_order
+                    .iter()
+                    .map(|(space, (seq, epoch, _, _))| (SpaceIdWrap(space.clone()), *epoch, *seq))
+                    .collect(),
+            )
+            .await?;
+
+            // save epoch orderings
+            if !appended.epoch_orders.is_empty() {
+                epoch_order::Entity::insert_many(
+                    appended
+                        .epoch_orders
+                        .into_iter()
+                        .map(epoch_order::ActiveModel::from),
+                )
+                .exec(db)
+                .await?;
+            }
+
+            // save event orderings
+            event_order::Entity::insert_many(
+                appended
+                    .event_orders
+                    .into_iter()
+                    .map(event_order::ActiveModel::from),
+            )
+            .exec(db)
+            .await?;
+        }
+
+        let mut delegation_cids = Vec::new();
+        if !fused_invocation_done {
+            for (hash, event) in event_hashes {
+                let fence_targets = match &event {
+                    Event::Invocation(i, _)
+                    | Event::InternalInvocation(i, _)
+                    | Event::AdmittedInvocation(i, _) => Some((
+                        i.0.spaces().cloned().collect::<Vec<_>>(),
+                        i.0.invoker.clone(),
+                    )),
+                    Event::Revocation(r) => Some((
+                        space_order
                             .iter()
                             .filter(|(_, (_, _, _, hashes))| hashes.contains_key(&hash))
-                            .map(|(space, _)| space)
-                            .collect();
-                        affected.sort_by_key(|s| s.to_string());
-                        if !affected.is_empty() {
-                            let object_id_hex = hex::encode(Vec::<u8>::from(hash));
-                            let cid = hash.to_cid(0x55).to_string();
-                            for space in affected {
-                                let space_str = space.to_string();
-                                let op_hash = crate::host_log::compute_auth_op_hash(
-                                    &space_str,
-                                    "delegation",
-                                    &hash,
-                                );
-                                let stamp = clock.tick(now_ms, op_hash);
-                                let payload = crate::host_log::AuthLogPayload {
-                                    auth_kind: "delegation".to_string(),
-                                    object_id_hex: object_id_hex.clone(),
-                                    cid: cid.clone(),
-                                };
-                                let payload_json = serde_json::to_string(&payload)
-                                    .map_err(|e| DbErr::Custom(e.to_string()))?;
-                                pending_host_logs.push((
-                                    space_str,
-                                    crate::host_log::HOST_LOG_KIND_AUTH,
-                                    stamp,
-                                    payload_json,
-                                ));
-                            }
+                            .map(|(space, _)| space.clone())
+                            .collect(),
+                        r.0.revoker.clone(),
+                    )),
+                    Event::Delegation(_) => None,
+                };
+                match event {
+                    Event::Delegation(_) => {
+                        // Already registered atomically before epoch construction.
+                        // Do not call delegation::process again.
+                        if let Some(reg) = registered.get(&hash) {
+                            delegation_cids.push(reg.hash());
                         }
-                    }
-                }
-                Event::Invocation(i, ops) => {
-                    let (stamps, receipts) = prepare_kv_host_logs(
-                        host_log_ctx,
-                        now_ms,
-                        issued_at_unix,
-                        hash,
-                        &i.0.invoker,
-                        &ops,
-                        &space_order,
-                    )?;
-                    let (_, inserted) = invocation::process_stamped_with_witnesses(
-                        db,
-                        *i,
-                        ops.into_iter()
-                            .map(|op| {
-                                let v = space_order
-                                    .get(op.space())
-                                    .and_then(|(s, e, _, h)| Some((s, e, h.get(&hash)?)))
-                                    .unwrap();
-                                op.version(*v.0, *v.1, *v.2)
-                            })
-                            .collect(),
-                        &stamps,
-                        encryption,
-                        auth_graph,
-                        delegated_sql_caveats,
-                        witness_audiences,
-                    )
-                    .await?;
-                    if inserted {
-                        pending_host_logs.extend(receipts);
-                    }
-                }
-                Event::InternalInvocation(i, ops) => {
-                    let (stamps, receipts) = prepare_kv_host_logs(
-                        host_log_ctx,
-                        now_ms,
-                        issued_at_unix,
-                        hash,
-                        &i.0.invoker,
-                        &ops,
-                        &space_order,
-                    )?;
-                    let (_, inserted) = invocation::process_internal_stamped(
-                        db,
-                        *i,
-                        ops.into_iter()
-                            .map(|op| {
-                                let v = space_order
-                                    .get(op.space())
-                                    .and_then(|(s, e, _, h)| Some((s, e, h.get(&hash)?)))
-                                    .unwrap();
-                                op.version(*v.0, *v.1, *v.2)
-                            })
-                            .collect(),
-                        &stamps,
-                        encryption,
-                    )
-                    .await?;
-                    if inserted {
-                        pending_host_logs.extend(receipts);
-                    }
-                }
-                Event::AdmittedInvocation(i, ops) => {
-                    let (stamps, receipts) = prepare_kv_host_logs(
-                        host_log_ctx,
-                        now_ms,
-                        issued_at_unix,
-                        hash,
-                        &i.0.invoker,
-                        &ops,
-                        &space_order,
-                    )?;
-                    let (_, inserted) = invocation::process_admitted_stamped_with_witnesses(
-                        db,
-                        *i,
-                        ops.into_iter()
-                            .map(|op| {
-                                let v = space_order
-                                    .get(op.space())
-                                    .and_then(|(s, e, _, h)| Some((s, e, h.get(&hash)?)))
-                                    .unwrap();
-                                op.version(*v.0, *v.1, *v.2)
-                            })
-                            .collect(),
-                        &stamps,
-                        encryption,
-                        auth_graph,
-                        delegated_sql_caveats,
-                        witness_audiences,
-                    )
-                    .await?;
-                    if inserted {
-                        pending_host_logs.extend(receipts);
-                    }
-                }
-                Event::Revocation(r) => {
-                    let was_new = host_log_ctx.is_some()
-                        && revocation::Entity::find_by_id(hash)
-                            .one(db)
-                            .await?
-                            .is_none();
-                    if verified.is_replicated(&hash) {
-                        revocation::process_replicated(db, *r).await?;
-                    } else {
-                        revocation::process_with(db, *r, verified.contains(&hash)).await?;
-                    }
-                    for (space, (_, _, _, hashes)) in &space_order {
-                        if hashes.contains_key(&hash) {
-                            crate::request_telemetry::observe_space(space);
-                        }
-                    }
-                    if was_new {
                         if let Some((clock, _)) = host_log_ctx {
                             let mut affected: Vec<&SpaceId> = space_order
                                 .iter()
@@ -8254,12 +8379,12 @@ pub(crate) async fn transact_verified_with_witnesses<S: StorageSetup, K: Secrets
                                     let space_str = space.to_string();
                                     let op_hash = crate::host_log::compute_auth_op_hash(
                                         &space_str,
-                                        "revocation",
+                                        "delegation",
                                         &hash,
                                     );
                                     let stamp = clock.tick(now_ms, op_hash);
                                     let payload = crate::host_log::AuthLogPayload {
-                                        auth_kind: "revocation".to_string(),
+                                        auth_kind: "delegation".to_string(),
                                         object_id_hex: object_id_hex.clone(),
                                         cid: cid.clone(),
                                     };
@@ -8275,14 +8400,163 @@ pub(crate) async fn transact_verified_with_witnesses<S: StorageSetup, K: Secrets
                             }
                         }
                     }
-                }
-            };
-            if let Some((spaces, actor)) = fence_targets {
-                for space in &spaces {
-                    space_purge::lock_live::<S, K>(db, fence, space, &actor).await?;
+                    Event::Invocation(i, ops) => {
+                        let (stamps, receipts) = prepare_kv_host_logs(
+                            host_log_ctx,
+                            now_ms,
+                            issued_at_unix,
+                            hash,
+                            &i.0.invoker,
+                            &ops,
+                            &space_order,
+                        )?;
+                        let (_, inserted) = invocation::process_stamped_with_witnesses(
+                            db,
+                            *i,
+                            ops.into_iter()
+                                .map(|op| {
+                                    let v = space_order
+                                        .get(op.space())
+                                        .and_then(|(s, e, _, h)| Some((s, e, h.get(&hash)?)))
+                                        .unwrap();
+                                    op.version(*v.0, *v.1, *v.2)
+                                })
+                                .collect(),
+                            &stamps,
+                            encryption,
+                            auth_graph,
+                            delegated_sql_caveats,
+                            witness_audiences,
+                        )
+                        .await?;
+                        if inserted {
+                            pending_host_logs.extend(receipts);
+                        }
+                    }
+                    Event::InternalInvocation(i, ops) => {
+                        let (stamps, receipts) = prepare_kv_host_logs(
+                            host_log_ctx,
+                            now_ms,
+                            issued_at_unix,
+                            hash,
+                            &i.0.invoker,
+                            &ops,
+                            &space_order,
+                        )?;
+                        let (_, inserted) = invocation::process_internal_stamped(
+                            db,
+                            *i,
+                            ops.into_iter()
+                                .map(|op| {
+                                    let v = space_order
+                                        .get(op.space())
+                                        .and_then(|(s, e, _, h)| Some((s, e, h.get(&hash)?)))
+                                        .unwrap();
+                                    op.version(*v.0, *v.1, *v.2)
+                                })
+                                .collect(),
+                            &stamps,
+                            encryption,
+                        )
+                        .await?;
+                        if inserted {
+                            pending_host_logs.extend(receipts);
+                        }
+                    }
+                    Event::AdmittedInvocation(i, ops) => {
+                        let (stamps, receipts) = prepare_kv_host_logs(
+                            host_log_ctx,
+                            now_ms,
+                            issued_at_unix,
+                            hash,
+                            &i.0.invoker,
+                            &ops,
+                            &space_order,
+                        )?;
+                        let (_, inserted) = invocation::process_admitted_stamped_with_witnesses(
+                            db,
+                            *i,
+                            ops.into_iter()
+                                .map(|op| {
+                                    let v = space_order
+                                        .get(op.space())
+                                        .and_then(|(s, e, _, h)| Some((s, e, h.get(&hash)?)))
+                                        .unwrap();
+                                    op.version(*v.0, *v.1, *v.2)
+                                })
+                                .collect(),
+                            &stamps,
+                            encryption,
+                            auth_graph,
+                            delegated_sql_caveats,
+                            witness_audiences,
+                        )
+                        .await?;
+                        if inserted {
+                            pending_host_logs.extend(receipts);
+                        }
+                    }
+                    Event::Revocation(r) => {
+                        let was_new = host_log_ctx.is_some()
+                            && revocation::Entity::find_by_id(hash)
+                                .one(db)
+                                .await?
+                                .is_none();
+                        if verified.is_replicated(&hash) {
+                            revocation::process_replicated(db, *r).await?;
+                        } else {
+                            revocation::process_with(db, *r, verified.contains(&hash)).await?;
+                        }
+                        for (space, (_, _, _, hashes)) in &space_order {
+                            if hashes.contains_key(&hash) {
+                                crate::request_telemetry::observe_space(space);
+                            }
+                        }
+                        if was_new {
+                            if let Some((clock, _)) = host_log_ctx {
+                                let mut affected: Vec<&SpaceId> = space_order
+                                    .iter()
+                                    .filter(|(_, (_, _, _, hashes))| hashes.contains_key(&hash))
+                                    .map(|(space, _)| space)
+                                    .collect();
+                                affected.sort_by_key(|s| s.to_string());
+                                if !affected.is_empty() {
+                                    let object_id_hex = hex::encode(Vec::<u8>::from(hash));
+                                    let cid = hash.to_cid(0x55).to_string();
+                                    for space in affected {
+                                        let space_str = space.to_string();
+                                        let op_hash = crate::host_log::compute_auth_op_hash(
+                                            &space_str,
+                                            "revocation",
+                                            &hash,
+                                        );
+                                        let stamp = clock.tick(now_ms, op_hash);
+                                        let payload = crate::host_log::AuthLogPayload {
+                                            auth_kind: "revocation".to_string(),
+                                            object_id_hex: object_id_hex.clone(),
+                                            cid: cid.clone(),
+                                        };
+                                        let payload_json = serde_json::to_string(&payload)
+                                            .map_err(|e| DbErr::Custom(e.to_string()))?;
+                                        pending_host_logs.push((
+                                            space_str,
+                                            crate::host_log::HOST_LOG_KIND_AUTH,
+                                            stamp,
+                                            payload_json,
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                };
+                if let Some((spaces, actor)) = fence_targets {
+                    for space in &spaces {
+                        space_purge::lock_live::<S, K>(db, fence, space, &actor).await?;
+                    }
                 }
             }
-        }
+        } // !fused_invocation_done
 
         if let Some((_, signer)) = host_log_ctx {
             crate::host_log::append_host_log_entries(db, signer, pending_host_logs).await?;
@@ -8299,25 +8573,28 @@ pub(crate) async fn transact_verified_with_witnesses<S: StorageSetup, K: Secrets
                 .map_err(TxError::Secrets)?;
         }
 
-        Ok(TransactResult {
-            commits: space_order
-                .into_iter()
-                .map(|(o, (seq, rev, consumed_epochs, h))| {
-                    (
-                        o,
-                        Commit {
-                            seq,
-                            rev,
-                            consumed_epochs,
-                            committed_events: h.keys().cloned().collect(),
-                        },
-                    )
-                })
-                .collect(),
-            skipped_spaces,
-            delegation_cids,
-            proof_abilities: None,
-        })
+        Ok((
+            TransactResult {
+                commits: space_order
+                    .into_iter()
+                    .map(|(o, (seq, rev, consumed_epochs, h))| {
+                        (
+                            o,
+                            Commit {
+                                seq,
+                                rev,
+                                consumed_epochs,
+                                committed_events: h.keys().cloned().collect(),
+                            },
+                        )
+                    })
+                    .collect(),
+                skipped_spaces,
+                delegation_cids,
+                proof_abilities: None,
+            },
+            candidates_finished,
+        ))
     } else {
         // All spaces were skipped (delegation-only with no existing spaces).
         // Delegations are already registered; collect their CIDs.
@@ -8379,12 +8656,15 @@ pub(crate) async fn transact_verified_with_witnesses<S: StorageSetup, K: Secrets
                 .map_err(TxError::Secrets)?;
         }
 
-        Ok(TransactResult {
-            commits: HashMap::new(),
-            skipped_spaces,
-            delegation_cids,
-            proof_abilities: None,
-        })
+        Ok((
+            TransactResult {
+                commits: HashMap::new(),
+                skipped_spaces,
+                delegation_cids,
+                proof_abilities: None,
+            },
+            false,
+        ))
     }
 }
 
@@ -9099,6 +9379,63 @@ async fn kv_details_visible<C: ConnectionTrait>(
         );
     }
     Ok(visible)
+}
+
+async fn batch_get_kv_hashes<C: ConnectionTrait>(
+    db: &C,
+    keys: &[&(SpaceId, Path)],
+) -> Result<HashMap<(SpaceId, Path), Hash>, DbErr> {
+    let start = Instant::now();
+    let spaces = sea_orm::Value::Array(
+        sea_orm::sea_query::ArrayType::String,
+        Some(Box::new(
+            keys.iter()
+                .map(|(space, _)| space.to_string().into())
+                .collect(),
+        )),
+    );
+    let paths = sea_orm::Value::Array(
+        sea_orm::sea_query::ArrayType::String,
+        Some(Box::new(
+            keys.iter()
+                .map(|(_, path)| path.as_str().to_owned().into())
+                .collect(),
+        )),
+    );
+    let query_result = db
+        .query_all(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "SELECT ck.space, ck.key, ck.value \
+             FROM UNNEST($1::text[], $2::text[]) AS req(space, key) \
+             JOIN current_kv AS ck \
+               ON ck.space = req.space AND ck.key = req.key AND ck.deleted = false",
+            [spaces, paths],
+        ))
+        .await;
+    let rows = match query_result {
+        Ok(rows) => rows,
+        Err(error) => {
+            crate::telemetry::observe_stage(
+                crate::telemetry::InvocationStage::KvIndexLookup,
+                crate::telemetry::StageOutcome::Error,
+                start.elapsed(),
+            );
+            return Err(error);
+        }
+    };
+    let mut out = HashMap::with_capacity(rows.len());
+    for row in rows {
+        let space: SpaceIdWrap = row.try_get("", "space")?;
+        let key: crate::types::Path = row.try_get("", "key")?;
+        let value: Hash = row.try_get("", "value")?;
+        out.insert((space.0, key.0), value);
+    }
+    crate::telemetry::observe_stage(
+        crate::telemetry::InvocationStage::KvIndexLookup,
+        crate::telemetry::StageOutcome::Ok,
+        start.elapsed(),
+    );
+    Ok(out)
 }
 
 async fn get_kv_entity<C: ConnectionTrait>(

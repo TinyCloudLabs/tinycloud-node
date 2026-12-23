@@ -88,6 +88,10 @@ impl<S: Socket> BufferedSocket<S> {
         &mut self.write_buf
     }
 
+    pub fn read_buffer_is_empty(&self) -> bool {
+        self.read_buf.is_empty()
+    }
+
     pub async fn read<'de, T>(&mut self, byte_len: usize) -> Result<T, Error>
     where
         T: ProtocolDecode<'de, ()>,
@@ -275,6 +279,10 @@ impl WriteBuffer {
 }
 
 impl ReadBuffer {
+    pub fn is_empty(&self) -> bool {
+        self.read.is_empty()
+    }
+
     async fn read(&mut self, len: usize, socket: &mut impl Socket) -> io::Result<()> {
         // Because of how `BytesMut` works, we should only be shifting capacity back and forth
         // between `read` and `available` unless we have to read an oversize message.

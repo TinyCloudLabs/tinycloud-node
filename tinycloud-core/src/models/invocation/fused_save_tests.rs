@@ -353,3 +353,113 @@ async fn postgres_fused_save_waits_for_the_purge_guard() {
     saver.await.unwrap().unwrap();
     assert_eq!(Entity::find().all(&fixture.conn).await.unwrap().len(), 1);
 }
+
+#[tokio::test]
+async fn postgres_repeated_key_put_falls_back_and_matches_unfused_rows() {
+    let Some(fixture) = crate::test_support::PostgresTestSchema::new(
+        "postgres_repeated_key_put_falls_back_and_matches_unfused_rows",
+    )
+    .await
+    else {
+        return;
+    };
+    let inputs = SaveInputs::new(false);
+    let sqlite = sqlite_db().await;
+    for db in [&sqlite, &fixture.conn] {
+        inputs.seed(db).await;
+    }
+    let make_ops = || {
+        let mut first = inputs.write("a", 1);
+        let mut second = inputs.write("a", 2);
+        if let VersionedOperation::KvWrite { value, .. } = &mut first {
+            *value = crate::hash::hash(b"first-val");
+        }
+        if let VersionedOperation::KvWrite { value, .. } = &mut second {
+            *value = crate::hash::hash(b"second-val");
+        }
+        vec![first, second]
+    };
+    let pg_err = inputs
+        .save(&fixture.conn, make_ops())
+        .await
+        .expect_err("duplicate (space, key, invocation) must fail");
+    let sq_err = inputs
+        .save(&sqlite, make_ops())
+        .await
+        .expect_err("duplicate (space, key, invocation) must fail on SQLite");
+    assert!(matches!(sq_err, Error::Db(_)), "{sq_err:?}");
+    let pg_msg = pg_err.to_string();
+    assert!(
+        pg_msg.contains("pk-kv_write"),
+        "expected pk-kv_write conflict after unfused fallback (not ON CONFLICT 21000): {pg_msg}"
+    );
+}
+
+#[tokio::test]
+async fn postgres_batch_kv_delete_matches_sqlite_and_refuses_missing_target() {
+    let Some(fixture) = crate::test_support::PostgresTestSchema::new(
+        "postgres_batch_kv_delete_matches_sqlite_and_refuses_missing_target",
+    )
+    .await
+    else {
+        return;
+    };
+    let inputs_put = SaveInputs::new(false);
+    let mut inputs_missing = SaveInputs::new(false);
+    inputs_missing.space = inputs_put.space.clone();
+    inputs_missing.epoch = inputs_put.epoch;
+    inputs_missing.grant = inputs_put.grant.clone();
+    inputs_missing.invocation = inputs_put.invocation.clone();
+    inputs_missing.serialization = b"delete-missing-invocation-bytes".to_vec();
+
+    let mut inputs_del = SaveInputs::new(false);
+    inputs_del.space = inputs_put.space.clone();
+    inputs_del.epoch = inputs_put.epoch;
+    inputs_del.grant = inputs_put.grant.clone();
+    inputs_del.invocation = inputs_put.invocation.clone();
+    inputs_del.serialization = b"delete-invocation-bytes".to_vec();
+
+    let sqlite = sqlite_db().await;
+    for db in [&sqlite, &fixture.conn] {
+        inputs_put.seed(db).await;
+        inputs_put
+            .save(db, vec![inputs_put.write("a", 1)])
+            .await
+            .unwrap();
+    }
+    // Missing target must fail cleanly and write no kv_delete row.
+    let err = inputs_missing
+        .save(&fixture.conn, vec![inputs_missing.delete("missing", 2)])
+        .await;
+    assert!(
+        matches!(
+            err,
+            Err(Error::InvalidInvocation(InvocationError::MissingKvWrite(_)))
+        ),
+        "expected MissingKvWrite, got {err:?}"
+    );
+    assert_eq!(
+        kv_delete::Entity::find()
+            .all(&fixture.conn)
+            .await
+            .unwrap()
+            .len(),
+        0
+    );
+
+    // Valid delete updates current_kv tombstone in place and matches SQLite.
+    for db in [&sqlite, &fixture.conn] {
+        inputs_del
+            .save(db, vec![inputs_del.delete("a", 2)])
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        saved_rows(&fixture.conn).await.current,
+        saved_rows(&sqlite).await.current
+    );
+    assert_eq!(
+        saved_rows(&fixture.conn).await.deletes,
+        saved_rows(&sqlite).await.deletes
+    );
+}

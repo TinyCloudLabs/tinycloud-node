@@ -337,6 +337,21 @@ impl<DB: Database> Floating<DB, Live<DB>> {
             }
         }
 
+        // Skip the release ping only when the connection is provably clean and idle
+        // (not cancelled/poisoned, no open transaction, no pending ReadyForQuery, and
+        // empty write/read buffers). Any uncertain or dirty connection still pays the
+        // bounded release ping and transaction-block check below.
+        if !self.raw.was_cancelled()
+            && !close_on_cancel
+                .as_ref()
+                .is_some_and(|token| token.is_poisoned())
+            && self.raw.is_clean_idle()
+        {
+            self.raw.clear_cancel_tokens_on_release();
+            self.release();
+            return true;
+        }
+
         // test the connection on-release to ensure it is still viable,
         // and flush anything time-sensitive like transaction rollbacks
         // if an Executor future/stream is dropped during an `.await` call, the connection

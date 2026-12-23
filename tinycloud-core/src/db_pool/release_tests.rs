@@ -231,3 +231,77 @@ async fn postgres_a_connection_released_inside_a_transaction_is_closed() {
         "(pooled again, state, write survived)"
     );
 }
+
+/// A provably clean idle connection skips sqlx's release Sync ping on the wire.
+#[tokio::test]
+async fn postgres_clean_idle_connection_skips_release_ping() {
+    let Some(fixture) =
+        PostgresTestSchema::new("postgres_clean_idle_connection_skips_release_ping").await
+    else {
+        return;
+    };
+    let direct = single_connection_pool(&fixture).await;
+    let options = direct.connect_options().as_ref().clone();
+    direct.close().await;
+    let syncs = Arc::new(AtomicU64::new(0));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let upstream = (options.get_host().to_owned(), options.get_port());
+    let syncs_srv = Arc::clone(&syncs);
+    tokio::spawn(async move {
+        while let Ok((client, _)) = listener.accept().await {
+            let server = tokio::net::TcpStream::connect((upstream.0.as_str(), upstream.1))
+                .await
+                .unwrap();
+            let (mut client_read, mut client_write) = client.into_split();
+            let (mut server_read, mut server_write) = server.into_split();
+            let syncs_conn = Arc::clone(&syncs_srv);
+            tokio::spawn(async move {
+                let mut buf = vec![0; 64 * 1024];
+                let mut started = false;
+                while let Ok(n @ 1..) = client_read.read(&mut buf).await {
+                    if started && buf[..n].windows(5).any(|w| w == [b'S', 0, 0, 0, 4]) {
+                        // Count every bare Sync frame forwarded to PostgreSQL.
+                        syncs_conn.fetch_add(1, Ordering::SeqCst);
+                    }
+                    started = true;
+                    if server_write.write_all(&buf[..n]).await.is_err() {
+                        break;
+                    }
+                }
+            });
+            tokio::spawn(async move {
+                let _ = tokio::io::copy(&mut server_read, &mut client_write).await;
+            });
+        }
+    });
+    let pool = PgPoolOptions::new()
+        .max_connections(1)
+        .test_before_acquire(false)
+        .connect_with(options.host("127.0.0.1").port(port))
+        .await
+        .unwrap();
+    // Warm up startup & first statement; release must send no extra bare Sync.
+    let _ = sqlx::query_scalar::<_, i32>("SELECT 1")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    while pool.num_idle() == 0 {
+        tokio::task::yield_now().await;
+    }
+    let before = syncs.load(Ordering::SeqCst);
+    let _ = sqlx::query_scalar::<_, i32>("SELECT 1")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    while pool.num_idle() == 0 {
+        tokio::task::yield_now().await;
+    }
+    let after = syncs.load(Ordering::SeqCst);
+    assert_eq!(
+        after - before,
+        1,
+        "one SELECT 1 checkout/release should send 1 Sync (the query), not 2 (query + release ping)"
+    );
+    pool.close().await;
+}

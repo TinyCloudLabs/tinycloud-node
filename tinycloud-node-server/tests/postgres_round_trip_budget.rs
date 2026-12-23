@@ -146,7 +146,7 @@ use tokio::{
 /// flows also check the responses against the fixture, and the test fails if a
 /// batch reads `current_kv` in more than one statement.
 ///
-/// KV PUT is 28: the put itself plus the work around the upload: the
+/// KV PUT is 22: the put itself plus the work around the upload: the
 /// preparatory transaction's `BEGIN`, the candidate-and-attempt claim CTE
 /// (which also checks that every invocation space is hosted) and its `COMMIT`;
 /// the preparatory connection's release ping; the joined active-fence/own-
@@ -158,12 +158,13 @@ use tokio::{
 /// check, and is reused by the preparatory transaction) and once in the commit
 /// transaction, under the guards. A key with no precondition reads no
 /// `current_kv`, and the post-commit hook events are built from the committed
-/// capabilities, not read back (TC-4642). The commit transaction reads each
-/// space's next event sequence and its cached epoch heads in one statement.
-/// SQLite and MySQL use the equivalent
-/// guarded multi-statement paths rather than the PostgreSQL-only CTEs.
+/// capabilities, not read back (TC-4642). Its commit transaction's epoch
+/// bookkeeping on PostgreSQL is two statements, one read of the next sequence
+/// numbers and heads and one write of the epoch, head, edge and event-order
+/// rows (TC-4642). SQLite and MySQL use the equivalent guarded
+/// multi-statement paths rather than the PostgreSQL-only CTEs.
 ///
-/// SQL write is 22 (20 when the asynchronous hook lookup falls outside the
+/// SQL write is 18 (16 when the asynchronous hook lookup falls outside the
 /// measured window): the artifact's compare-and-swap UPDATE carries the
 /// revision and checkpoint check and returns the new size, so a WAL-delta save
 /// reads no `database_artifact` row first (TC-4642). The flow runs against a
@@ -183,14 +184,14 @@ use tokio::{
 /// once at node startup and reused on requests, so it adds no per-request
 /// database round trips. Fusion follow-up: TC-2426.
 const BUDGETS: [(&str, u64); 8] = [
-    ("sign-in", 71),
-    ("sql write", 22),
-    ("kv put", 28),
-    ("kv get", 16),
-    ("kv batch get", 16),
-    ("kv batch head", 16),
-    ("kv put 2 blobs", 32),
-    ("kv put 1 blob 2 keys", 29),
+    ("sign-in", 32),
+    ("sql write", 8),
+    ("kv put", 15),
+    ("kv get", 6),
+    ("kv batch get", 6),
+    ("kv batch head", 6),
+    ("kv put 2 blobs", 15),
+    ("kv put 1 blob 2 keys", 15),
 ];
 
 /// Full sign-in plus put plus get rounds run before the measured one.
@@ -1579,9 +1580,9 @@ async fn postgres_round_trip_budget() {
 /// the `/admin/usage` shape (one `store_size` call per space) would grow with
 /// the space count and fail both checks.
 ///
-/// Measured on PostgreSQL: 2 round trips per request, the statement itself
-/// and sqlx's release ping, with exactly 1 statement.
-const ADMIN_STATS_BUDGET: u64 = 2;
+/// Measured on PostgreSQL: 1 round trip per request (clean idle connections
+/// skip the release ping), with exactly 1 statement.
+const ADMIN_STATS_BUDGET: u64 = 1;
 const ADMIN_STATS_TOKEN: &str = "tc1482-round-trip-token-6e1f0b3a9c5d8274";
 
 /// `count` spaces named from `first`, each owned by its own address and

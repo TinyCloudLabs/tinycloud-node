@@ -57,6 +57,37 @@ fn ordered_unique(blobs: &[(SpaceId, Hash)]) -> Cow<'_, [(SpaceId, Hash)]> {
     Cow::Owned(ordered)
 }
 
+fn ordered_unique_generations(blobs: &[(SpaceId, Hash, i64)]) -> Cow<'_, [(SpaceId, Hash, i64)]> {
+    if blobs.windows(2).all(|pair| pair[0] < pair[1]) {
+        return Cow::Borrowed(blobs);
+    }
+    let mut ordered = blobs.to_vec();
+    ordered.sort_unstable();
+    ordered.dedup();
+    Cow::Owned(ordered)
+}
+
+fn value_strings(items: impl IntoIterator<Item = String>) -> sea_orm::Value {
+    sea_orm::Value::Array(
+        sea_orm::sea_query::ArrayType::String,
+        Some(Box::new(items.into_iter().map(Into::into).collect())),
+    )
+}
+
+fn value_bytes_vec(items: impl IntoIterator<Item = Vec<u8>>) -> sea_orm::Value {
+    sea_orm::Value::Array(
+        sea_orm::sea_query::ArrayType::Bytes,
+        Some(Box::new(items.into_iter().map(Into::into).collect())),
+    )
+}
+
+fn value_i64_vec(items: impl IntoIterator<Item = i64>) -> sea_orm::Value {
+    sea_orm::Value::Array(
+        sea_orm::sea_query::ArrayType::BigInt,
+        Some(Box::new(items.into_iter().map(Into::into).collect())),
+    )
+}
+
 /// Register this invocation's durable claim in a short preparatory transaction.
 /// The caller commits before uploading. Replaying the same ID is harmless.
 pub async fn register_candidates<C: ConnectionTrait>(
@@ -67,12 +98,11 @@ pub async fn register_candidates<C: ConnectionTrait>(
     register_candidates_hosted(conn, blobs, attempt_id, &[]).await
 }
 
-/// PostgreSQL registration: one statement per distinct blob, each run by
-/// `query`. The ledger upsert serializes registration against deletion; a
-/// deleting fence returns no row, so no caller starts an upload. One
-/// statement claims its blob or nothing; several blobs commit together only
-/// if `query` runs them inside one transaction. Every row is keyed by the
-/// attempt ID, so a second run of a statement writes nothing new.
+/// PostgreSQL registration: one vectorized statement over sorted unique
+/// `(space, value)` arrays. The ledger upsert serializes registration against
+/// deletion in deterministic order; a deleting fence returns no row, so no
+/// claim is inserted and no caller starts an upload. Every row is keyed by the
+/// attempt ID, so a second run of the statement writes nothing new.
 async fn register_candidates_postgres<F, Fut>(
     blobs: &[(SpaceId, Hash)],
     attempt_id: &str,
@@ -81,75 +111,105 @@ async fn register_candidates_postgres<F, Fut>(
 ) -> Result<Vec<(SpaceId, Hash, i64)>, DbErr>
 where
     F: FnMut(Statement) -> Fut,
-    Fut: Future<Output = Result<Option<sea_orm::QueryResult>, DbErr>>,
+    Fut: Future<Output = Result<Vec<sea_orm::QueryResult>, DbErr>>,
 {
-    let hosted_ids: Vec<String> = hosted_spaces.iter().map(ToString::to_string).collect();
-    let hosted_count = hosted_ids.len() as i64;
-    let mut generations = Vec::with_capacity(blobs.len());
-    for (space, value) in ordered_unique(blobs).iter() {
-        let key = SpaceIdWrap(space.clone());
-        let row = query(Statement::from_sql_and_values(
-            DbBackend::Postgres,
-            "WITH generation AS (
-                    INSERT INTO kv_blob_generation (space, value, generation)
-                    SELECT $1::text, $2::bytea, 0
-                    WHERE $5 = 0
-                       OR (SELECT COUNT(*) FROM space WHERE id = ANY($4::text[])) = $5
-                    ON CONFLICT (space, value) DO UPDATE
-                        SET generation = kv_blob_generation.generation
-                    RETURNING space, value, generation
-                ), fence AS (
-                    INSERT INTO kv_orphan_candidate
-                        (space, value, generation, created_at, deleting_at, deletion_bytes)
-                    SELECT space, value, generation, CURRENT_TIMESTAMP, NULL, NULL
-                    FROM generation WHERE true
-                    ON CONFLICT (space, value) DO UPDATE
-                        SET created_at = EXCLUDED.created_at
-                        WHERE kv_orphan_candidate.deleting_at IS NULL
-                          AND kv_orphan_candidate.generation = EXCLUDED.generation
-                    RETURNING space, value, generation
-                ), claim AS (
-                    INSERT INTO kv_orphan_attempt (space, value, attempt_id, generation, created_at)
-                    SELECT space, value, $3, generation, CURRENT_TIMESTAMP FROM fence WHERE true
-                    ON CONFLICT (space, value, attempt_id) DO NOTHING
-                    RETURNING attempt_id
-                )
-                SELECT (SELECT generation FROM fence) AS generation,
-                       (SELECT COUNT(*) FROM claim) AS inserted,
-                       ($5 = 0
-                        OR (SELECT COUNT(*) FROM space WHERE id = ANY($4::text[])) = $5) AS hosted",
-            [
-                key.into(),
-                (*value).into(),
-                attempt_id.to_owned().into(),
-                hosted_ids.clone().into(),
-                hosted_count.into(),
-            ],
-        ))
-        .await?
-        .ok_or_else(|| DbErr::Custom("KV candidate registration returned no row".into()))?;
+    let unique = ordered_unique(blobs);
+    if unique.is_empty() {
+        return Ok(Vec::new());
+    }
+    let spaces = value_strings(unique.iter().map(|(space, _)| space.to_string()));
+    let values = value_bytes_vec(unique.iter().map(|(_, value)| Vec::<u8>::from(*value)));
+    let hosted_ids = value_strings(hosted_spaces.iter().map(ToString::to_string));
+    let hosted_count = hosted_spaces.len() as i64;
+    let expected = unique.len() as i64;
+    let rows = query(Statement::from_sql_and_values(
+        DbBackend::Postgres,
+        "WITH req AS MATERIALIZED (
+                SELECT u.space, u.value
+                FROM UNNEST($1::text[], $2::bytea[]) AS u(space, value)
+                ORDER BY u.space, u.value
+            ), hosted_ok AS MATERIALIZED (
+                SELECT ($5 = 0
+                    OR (SELECT COUNT(*) FROM space WHERE id = ANY($4::text[])) = $5) AS ok
+            ), generation AS (
+                INSERT INTO kv_blob_generation (space, value, generation)
+                SELECT r.space, r.value, 0
+                FROM req r
+                CROSS JOIN hosted_ok h
+                WHERE h.ok
+                ORDER BY r.space, r.value
+                ON CONFLICT (space, value) DO UPDATE
+                    SET generation = kv_blob_generation.generation
+                RETURNING space, value, generation
+            ), fence AS (
+                INSERT INTO kv_orphan_candidate
+                    (space, value, generation, created_at, deleting_at, deletion_bytes)
+                SELECT space, value, generation, CURRENT_TIMESTAMP, NULL, NULL
+                FROM generation
+                ORDER BY space, value
+                ON CONFLICT (space, value) DO UPDATE
+                    SET created_at = EXCLUDED.created_at
+                    WHERE kv_orphan_candidate.deleting_at IS NULL
+                      AND kv_orphan_candidate.generation = EXCLUDED.generation
+                RETURNING space, value, generation
+            ), fence_all_ok AS MATERIALIZED (
+                SELECT (SELECT COUNT(*) FROM fence) = $6 AS ok
+            ), claim AS (
+                INSERT INTO kv_orphan_attempt (space, value, attempt_id, generation, created_at)
+                SELECT f.space, f.value, $3, f.generation, CURRENT_TIMESTAMP
+                FROM fence f
+                CROSS JOIN fence_all_ok ok
+                WHERE ok.ok
+                ORDER BY f.space, f.value
+                ON CONFLICT (space, value, attempt_id) DO NOTHING
+                RETURNING space, value
+            )
+            SELECT r.space, r.value, f.generation, h.ok AS hosted
+            FROM req r
+            CROSS JOIN hosted_ok h
+            LEFT JOIN fence f ON f.space = r.space AND f.value = r.value
+            ORDER BY r.space, r.value",
+        [
+            spaces,
+            values,
+            attempt_id.to_owned().into(),
+            hosted_ids,
+            hosted_count.into(),
+            expected.into(),
+        ],
+    ))
+    .await?;
+    if rows.len() != unique.len() {
+        return Err(DbErr::Custom(
+            "KV candidate registration returned unexpected row count".into(),
+        ));
+    }
+    let mut generations = Vec::with_capacity(unique.len());
+    for row in rows {
         // The statement wrote nothing when a required space is unhosted.
         if !row.try_get::<bool>("", "hosted")? {
             return Err(DbErr::Custom(UNHOSTED_SPACE.into()));
         }
+        let space: SpaceIdWrap = row.try_get("", "space")?;
+        let value: Hash = row.try_get("", "value")?;
         let generation: Option<i64> = row.try_get("", "generation")?;
         generations.push((
-            space.clone(),
-            *value,
+            space.0,
+            value,
             generation.ok_or_else(|| DbErr::Custom(UNAVAILABLE_DELETING.into()))?,
         ));
     }
+    generations.sort_unstable();
     Ok(generations)
 }
 
 /// [`register_candidates`] that, on PostgreSQL, also checks hosting (TC-735).
-/// With `hosted_spaces` non-empty, every registration statement writes nothing
+/// With `hosted_spaces` non-empty, the registration statement writes nothing
 /// unless each listed space exists, and reports [`is_space_not_hosted`]
 /// otherwise, so an unhosted space is refused before any bytes reach the store
-/// without a separate COUNT round trip. The caller runs the claims of one
-/// invocation in one transaction, so they commit together or not at all. Other
-/// backends ignore `hosted_spaces`: their callers count hosted spaces
-/// themselves.
+/// without a separate COUNT round trip. All claims of one invocation execute
+/// in one vectorized statement inside the caller's transaction. Other backends
+/// ignore `hosted_spaces`: their callers count hosted spaces themselves.
 pub async fn register_candidates_hosted<C: ConnectionTrait>(
     conn: &C,
     blobs: &[(SpaceId, Hash)],
@@ -158,7 +218,7 @@ pub async fn register_candidates_hosted<C: ConnectionTrait>(
 ) -> Result<Vec<(SpaceId, Hash, i64)>, DbErr> {
     if conn.get_database_backend() == DbBackend::Postgres {
         return register_candidates_postgres(blobs, attempt_id, hosted_spaces, |statement| {
-            conn.query_one(statement)
+            conn.query_all(statement)
         })
         .await;
     }
@@ -404,37 +464,53 @@ pub async fn lock_candidates(
     blobs: &[(SpaceId, Hash, i64)],
     attempt_id: &str,
 ) -> Result<(), DbErr> {
+    if tx.get_database_backend() == DbBackend::Postgres {
+        let unique = ordered_unique_generations(blobs);
+        if unique.is_empty() {
+            return Ok(());
+        }
+        let spaces = value_strings(unique.iter().map(|(space, _, _)| space.to_string()));
+        let values = value_bytes_vec(unique.iter().map(|(_, value, _)| Vec::<u8>::from(*value)));
+        let generations = value_i64_vec(unique.iter().map(|(_, _, generation)| *generation));
+        // The joined row lock covers both every active fence and this exact
+        // durable attempt in sorted `(space, value, generation)` order. GC
+        // removes attempts only after taking the same fence lock, so no row
+        // can disappear before commit.
+        let row = tx
+            .query_one(Statement::from_sql_and_values(
+                DbBackend::Postgres,
+                "WITH req AS MATERIALIZED (
+                    SELECT u.space, u.value, u.generation
+                    FROM UNNEST($1::text[], $2::bytea[], $3::bigint[]) AS u(space, value, generation)
+                    ORDER BY u.space, u.value, u.generation
+                ), locked AS (
+                    SELECT fence.space, fence.value, fence.generation
+                    FROM req r
+                    JOIN kv_orphan_candidate AS fence
+                      ON fence.space = r.space
+                     AND fence.value = r.value
+                     AND fence.generation = r.generation
+                     AND fence.deleting_at IS NULL
+                    JOIN kv_orphan_attempt AS claim
+                      ON claim.space = fence.space
+                     AND claim.value = fence.value
+                     AND claim.generation = fence.generation
+                     AND claim.attempt_id = $4
+                    ORDER BY fence.space, fence.value, fence.generation
+                    FOR UPDATE OF fence
+                )
+                SELECT COUNT(*)::bigint AS locked FROM locked",
+                [spaces, values, generations, attempt_id.to_owned().into()],
+            ))
+            .await?
+            .ok_or_else(|| DbErr::Custom("KV candidate lock returned no row".into()))?;
+        if row.try_get::<i64>("", "locked")? != unique.len() as i64 {
+            return Err(DbErr::Custom(UNAVAILABLE_MISSING.into()));
+        }
+        return Ok(());
+    }
     for (space, value, generation) in blobs {
         let key = SpaceIdWrap(space.clone());
-        if tx.get_database_backend() == DbBackend::Postgres {
-            // The joined row lock covers both the active fence and this exact
-            // durable attempt. GC removes attempts only after taking that
-            // same fence lock, so neither row can disappear before commit.
-            let owned = tx
-                .query_one(Statement::from_sql_and_values(
-                    DbBackend::Postgres,
-                    "SELECT 1 AS owned FROM kv_orphan_candidate AS fence
-                     JOIN kv_orphan_attempt AS claim
-                       ON claim.space = fence.space AND claim.value = fence.value
-                         AND claim.generation = fence.generation
-                     WHERE fence.space = $1 AND fence.value = $2
-                       AND fence.generation = $4
-                       AND fence.deleting_at IS NULL AND claim.attempt_id = $3
-                     FOR UPDATE OF fence",
-                    [
-                        key.into(),
-                        (*value).into(),
-                        attempt_id.to_owned().into(),
-                        (*generation).into(),
-                    ],
-                ))
-                .await?
-                .is_some();
-            if !owned {
-                return Err(DbErr::Custom(UNAVAILABLE_MISSING.into()));
-            }
-            continue;
-        }
         if tx.get_database_backend() == DbBackend::Sqlite {
             let owned = tx
                 .execute(Statement::from_sql_and_values(
@@ -504,89 +580,172 @@ pub async fn lock_candidates(
     Ok(())
 }
 
+/// Append CTE fragments that retire `blobs` for `attempt_id` on PostgreSQL,
+/// starting bind numbering at `binds.len() + 1`. When `writes_cte` is `Some`,
+/// newly inserted `kv_write` rows from that sibling CTE count as committed
+/// references alongside pre-existing `kv_write`/`current_kv` rows.
+pub(crate) fn finish_candidates_ctes_postgres(
+    blobs: &[(SpaceId, Hash, i64)],
+    attempt_id: &str,
+    writes_cte: Option<&str>,
+    binds: &mut Vec<sea_orm::Value>,
+) -> (Vec<String>, usize) {
+    let unique = ordered_unique_generations(blobs);
+    let spaces_idx = binds.len() + 1;
+    binds.push(value_strings(
+        unique.iter().map(|(space, _, _)| space.to_string()),
+    ));
+    let values_idx = binds.len() + 1;
+    binds.push(value_bytes_vec(
+        unique.iter().map(|(_, value, _)| Vec::<u8>::from(*value)),
+    ));
+    let gens_idx = binds.len() + 1;
+    binds.push(value_i64_vec(
+        unique.iter().map(|(_, _, generation)| *generation),
+    ));
+    let attempt_idx = binds.len() + 1;
+    binds.push(attempt_id.to_owned().into());
+    let pending_write_arm = writes_cte
+        .map(|cte| {
+            format!(
+                "EXISTS(SELECT 1 FROM {cte} AS nw \
+                 WHERE nw.space = r.space AND nw.value = r.value AND nw.generation = r.generation) OR "
+            )
+        })
+        .unwrap_or_default();
+    let ctes = vec![
+        format!(
+            "finish_req AS MATERIALIZED (
+                SELECT u.space, u.value, u.generation
+                FROM UNNEST(${spaces_idx}::text[], ${values_idx}::bytea[], ${gens_idx}::bigint[]) AS u(space, value, generation)
+                ORDER BY u.space, u.value, u.generation
+            )"
+        ),
+        "finish_locked AS MATERIALIZED (
+            SELECT fence.space, fence.value, fence.generation
+            FROM finish_req r
+            JOIN kv_orphan_candidate AS fence
+              ON fence.space = r.space
+             AND fence.value = r.value
+             AND fence.generation = r.generation
+             AND fence.deleting_at IS NULL
+            ORDER BY fence.space, fence.value, fence.generation
+            FOR UPDATE OF fence
+        )"
+        .to_owned(),
+        format!(
+            "finish_refs AS MATERIALIZED (
+                SELECT r.space, r.value, r.generation,
+                    ({pending_write_arm}EXISTS(
+                        SELECT 1 FROM kv_write AS w
+                        WHERE w.space = r.space AND w.value = r.value AND w.generation = r.generation
+                          AND NOT EXISTS (
+                              SELECT 1 FROM kv_erasure_release AS er
+                              WHERE er.space = w.space AND er.invocation = w.invocation
+                                AND er.key = w.key AND er.released_at IS NOT NULL
+                          )
+                    ) OR EXISTS(
+                        SELECT 1 FROM current_kv AS ck
+                        WHERE ck.space = r.space AND ck.value = r.value AND ck.generation = r.generation
+                          AND ck.deleted = false
+                    )) AS present
+                FROM finish_req r
+            )"
+        ),
+        format!(
+            "finish_removed AS (
+                DELETE FROM kv_orphan_attempt AS a
+                USING finish_locked l, finish_refs rf
+                WHERE a.space = l.space AND a.value = l.value AND a.generation = l.generation
+                  AND a.attempt_id = ${attempt_idx}
+                  AND rf.space = l.space AND rf.value = l.value AND rf.generation = l.generation
+                  AND rf.present
+                RETURNING a.space, a.value, a.generation
+            )"
+        ),
+        format!(
+            "finish_woken AS (
+                UPDATE kv_orphan_attempt AS other
+                   SET retry_after = statement_timestamp()
+                FROM finish_removed rm
+                WHERE other.space = rm.space AND other.value = rm.value
+                  AND other.generation = rm.generation AND other.attempt_id <> ${attempt_idx}
+                  AND other.retry_after IS NOT NULL
+                RETURNING 1
+            )"
+        ),
+        format!(
+            "finish_retired AS (
+                DELETE FROM kv_orphan_candidate AS fence
+                USING finish_removed rm
+                WHERE fence.space = rm.space
+                  AND fence.value = rm.value
+                  AND fence.generation = rm.generation
+                  AND NOT EXISTS(
+                      SELECT 1 FROM kv_orphan_attempt AS other
+                      WHERE other.space = fence.space
+                        AND other.value = fence.value
+                        AND other.generation = fence.generation
+                        AND other.attempt_id <> ${attempt_idx}
+                  )
+                RETURNING 1
+            )"
+        ),
+    ];
+    (ctes, unique.len())
+}
+
+pub(crate) fn check_finish_counts(
+    expected: usize,
+    referenced: i64,
+    removed: i64,
+) -> Result<(), DbErr> {
+    if referenced != expected as i64 {
+        return Err(DbErr::Custom("KV blob has no committed reference".into()));
+    }
+    if removed != expected as i64 {
+        return Err(DbErr::Custom(
+            "KV blob attempt disappeared before commit".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Remove only this invocation's claims in the same transaction as its KV refs.
 pub async fn finish_candidates(
     tx: &DatabaseTransaction,
     blobs: &[(SpaceId, Hash, i64)],
     attempt_id: &str,
 ) -> Result<(), DbErr> {
+    if tx.get_database_backend() == DbBackend::Postgres {
+        if blobs.is_empty() {
+            return Ok(());
+        }
+        let mut binds = Vec::new();
+        let (ctes, expected) = finish_candidates_ctes_postgres(blobs, attempt_id, None, &mut binds);
+        let row = tx
+            .query_one(Statement::from_sql_and_values(
+                DbBackend::Postgres,
+                format!(
+                    "WITH {} SELECT \
+                     (SELECT COUNT(*)::bigint FROM finish_removed) AS removed, \
+                     (SELECT COUNT(*)::bigint FROM finish_refs WHERE present) AS referenced, \
+                     (SELECT COUNT(*)::bigint FROM finish_woken) AS woken, \
+                     (SELECT COUNT(*)::bigint FROM finish_retired) AS retired",
+                    ctes.join(", ")
+                ),
+                binds,
+            ))
+            .await?
+            .ok_or_else(|| DbErr::Custom("KV candidate finish returned no row".into()))?;
+        return check_finish_counts(
+            expected,
+            row.try_get::<i64>("", "referenced")?,
+            row.try_get::<i64>("", "removed")?,
+        );
+    }
     for (space, value, generation) in blobs {
         let key = SpaceIdWrap(space.clone());
-        if tx.get_database_backend() == DbBackend::Postgres {
-            // This is only the *successful* KV commit path: transact already
-            // wrote the reference in this transaction. Its earlier
-            // lock_candidates call holds this fence; `locked` also makes the
-            // dependency explicit for the single statement. PostgreSQL CTEs
-            // share a snapshot, so exclude our own still-visible attempt
-            // when deciding whether another writer remains.
-            let row = tx
-                .query_one(Statement::from_sql_and_values(
-                    DbBackend::Postgres,
-                    "WITH locked AS MATERIALIZED (
-                        SELECT space, value FROM kv_orphan_candidate
-                        WHERE space = $1 AND value = $2 AND generation = $4
-                          AND deleting_at IS NULL
-                        FOR UPDATE
-                    ), refs AS MATERIALIZED (
-                        SELECT EXISTS(
-                            SELECT 1 FROM kv_write AS w WHERE w.space = $1 AND w.value = $2 AND w.generation = $4
-                              AND NOT EXISTS (
-                                  SELECT 1 FROM kv_erasure_release AS r
-                                  WHERE r.space = w.space AND r.invocation = w.invocation
-                                    AND r.key = w.key AND r.released_at IS NOT NULL
-                              )
-                        ) OR EXISTS(
-                            SELECT 1 FROM current_kv WHERE space = $1 AND value = $2 AND generation = $4
-                              AND deleted = false
-                        ) AS present
-                    ), removed AS (
-                        DELETE FROM kv_orphan_attempt
-                        WHERE space = $1 AND value = $2 AND attempt_id = $3
-                          AND generation = $4
-                          AND EXISTS(SELECT 1 FROM locked)
-                          AND (SELECT present FROM refs)
-                        RETURNING space, value
-                    ), woken AS (
-                        UPDATE kv_orphan_attempt AS other
-                           SET retry_after = statement_timestamp()
-                        WHERE other.space = $1 AND other.value = $2
-                          AND other.generation = $4 AND other.attempt_id <> $3
-                          AND other.retry_after IS NOT NULL
-                          AND EXISTS(SELECT 1 FROM removed)
-                        RETURNING 1
-                    ), retired AS (
-                        DELETE FROM kv_orphan_candidate AS fence
-                        USING removed
-                        WHERE fence.space = removed.space
-                          AND fence.value = removed.value
-                          AND fence.generation = $4
-                          AND NOT EXISTS(
-                              SELECT 1 FROM kv_orphan_attempt AS other
-                              WHERE other.space = fence.space
-                                AND other.value = fence.value
-                                AND other.generation = $4
-                                AND other.attempt_id <> $3
-                          )
-                        RETURNING 1
-                    )
-                    SELECT (SELECT COUNT(*) FROM removed) AS removed,
-                           (SELECT present FROM refs) AS referenced,
-                           (SELECT COUNT(*) FROM woken) AS woken,
-                           (SELECT COUNT(*) FROM retired) AS retired",
-                    [key.into(), (*value).into(), attempt_id.to_owned().into(), (*generation).into()],
-                ))
-                .await?
-                .ok_or_else(|| DbErr::Custom("KV candidate finish returned no row".into()))?;
-            if !row.try_get::<bool>("", "referenced")? {
-                return Err(DbErr::Custom("KV blob has no committed reference".into()));
-            }
-            if row.try_get::<i64>("", "removed")? != 1 {
-                return Err(DbErr::Custom(
-                    "KV blob attempt disappeared before commit".into(),
-                ));
-            }
-            continue;
-        }
         let removed = attempt::Entity::delete_many()
             .filter(attempt::Column::Space.eq(key.clone()))
             .filter(attempt::Column::Value.eq(*value))
@@ -3631,5 +3790,99 @@ mod tests {
             1
         );
         assert!(!inner.contains(&space, &next, 0).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn postgres_multi_blob_register_lock_and_finish_use_one_statement_each() {
+        use sea_orm::{ActiveModelTrait, ActiveValue::Set};
+        use std::sync::{Arc, Mutex};
+        let Some(fixture) = crate::test_support::PostgresTestSchema::new(
+            "postgres_multi_blob_register_lock_and_finish_use_one_statement_each",
+        )
+        .await
+        else {
+            return;
+        };
+        let mut conn = fixture.connect(5).await;
+        let statements = Arc::new(Mutex::new(Vec::<String>::new()));
+        let sink = statements.clone();
+        conn.set_metric_callback(move |info| {
+            sink.lock().unwrap().push(info.statement.sql.clone());
+        });
+        let s1 = space();
+        let s2 = space();
+        for sp in [&s1, &s2] {
+            crate::models::space::ActiveModel {
+                id: Set(SpaceIdWrap(sp.clone())),
+            }
+            .insert(&fixture.conn)
+            .await
+            .unwrap();
+        }
+        let h1 = crate::hash::hash(b"orphan-batch-1");
+        let h2 = crate::hash::hash(b"orphan-batch-2");
+        let blobs = [(s2.clone(), h2), (s1.clone(), h1), (s1.clone(), h1)];
+        let hosted = [s1.clone(), s2.clone()];
+
+        statements.lock().unwrap().clear();
+        let registered = register_candidates_hosted(&conn, &blobs, "batch-attempt", &hosted)
+            .await
+            .unwrap();
+        let reg_sqls = std::mem::take(&mut *statements.lock().unwrap());
+        assert_eq!(
+            reg_sqls.len(),
+            1,
+            "register should be 1 UNNEST statement: {reg_sqls:#?}"
+        );
+        let mut expected = vec![(s1.clone(), h1, 0), (s2.clone(), h2, 0)];
+        expected.sort_unstable();
+        assert_eq!(registered, expected);
+
+        let tx = conn.begin().await.unwrap();
+        statements.lock().unwrap().clear();
+        lock_candidates(&tx, &registered, "batch-attempt")
+            .await
+            .unwrap();
+        let lock_sqls = std::mem::take(&mut *statements.lock().unwrap());
+        assert_eq!(
+            lock_sqls.len(),
+            1,
+            "lock should be 1 UNNEST statement: {lock_sqls:#?}"
+        );
+
+        // Seed committed current_kv references for both blobs so finish succeeds.
+        for (idx, (sp, val, gen)) in registered.iter().enumerate() {
+            current_kv::ActiveModel {
+                space: Set(SpaceIdWrap(sp.clone())),
+                key: Set(crate::types::Path(format!("k{idx}").parse().unwrap())),
+                invocation: Set(crate::hash::hash(format!("inv-{idx}").as_bytes())),
+                seq: Set(1),
+                epoch: Set(crate::hash::hash(b"ep")),
+                epoch_seq: Set(idx as i64),
+                value: Set(*val),
+                generation: Set(*gen),
+                metadata: Set(crate::types::Metadata(std::collections::BTreeMap::new())),
+                size: Set(Some(1)),
+                deleted: Set(false),
+                stamp_l: Set(None),
+                stamp_c: Set(None),
+                stamp_h: Set(None),
+                origin_host: Set(None),
+            }
+            .insert(&tx)
+            .await
+            .unwrap();
+        }
+        statements.lock().unwrap().clear();
+        finish_candidates(&tx, &registered, "batch-attempt")
+            .await
+            .unwrap();
+        let finish_sqls = std::mem::take(&mut *statements.lock().unwrap());
+        assert_eq!(
+            finish_sqls.len(),
+            1,
+            "finish should be 1 UNNEST statement: {finish_sqls:#?}"
+        );
+        tx.commit().await.unwrap();
     }
 }

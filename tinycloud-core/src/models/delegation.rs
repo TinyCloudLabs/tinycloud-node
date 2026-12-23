@@ -9,7 +9,7 @@ use crate::{events::Delegation, models::*, relationships::*, util};
 use sea_orm::ActiveValue::Set;
 use sea_orm::{
     entity::prelude::*,
-    sea_query::{Alias, CommonTableExpression, Condition, Expr, OnConflict, Query, WithClause},
+    sea_query::{Alias, Condition, Expr, OnConflict, Query},
     ConnectionTrait, DbBackend, Iterable, QuerySelect, Statement,
 };
 use std::collections::BTreeMap;
@@ -1083,8 +1083,11 @@ async fn validate_grant<C: ConnectionTrait>(
                 }
             }
 
-            // get delegated abilities from each parent
-            let parent_abilities = parents.load_many(abilities::Entity, db).await?;
+            // Reuse abilities already fetched in the `AuthGraphSnapshot` above.
+            let parent_abilities: Vec<&[abilities::Model]> = parents
+                .iter()
+                .map(|parent| graph.abilities(&parent.id))
+                .collect();
 
             if policy_session {
                 for c in &dependant_caps {
@@ -2341,136 +2344,172 @@ async fn save<C: ConnectionTrait>(
     // SQLite always looks; PostgreSQL reads it from the insert below. MySQL
     // keeps none (see `pending_revocation::keep`).
     let mut awaited = db.get_database_backend() != DbBackend::MySql;
+    let mut wrote_children = false;
     if db.get_database_backend() == DbBackend::Postgres {
-        let claimed = Alias::new("registered_delegation");
-        // TC-4092: the row is inserted only while no tombstone names these
-        // bytes, their canonical form or their other ECDSA encoding. It runs
-        // in this statement, after the shared purge lock of `save_actors`
-        // above, so it sees what a purge that held the exclusive lock
-        // committed, and costs no round trip.
-        let mut values = Vec::new();
+        // Statement 1 (`save_actors` above) already took the shared purge
+        // guard, optional session-retire lock, and shared pending-revocation
+        // locks. Under READ COMMITTED this second statement takes a fresh
+        // snapshot strictly after waiting on those locks, so it sees any
+        // concurrent tombstone, revocation, retire row, or pending revocation,
+        // while fusing delegation, alias, mode, optional retire update,
+        // abilities, and parent edges into ONE statement with fixed UNNEST shapes.
+        let mut binds: Vec<sea_orm::Value> = Vec::new();
+        let push = |binds: &mut Vec<sea_orm::Value>, value: sea_orm::Value| -> usize {
+            binds.push(value);
+            binds.len()
+        };
+        let mut deleg_vals = Vec::new();
         for column in Column::iter() {
-            values.push(Expr::val(model.get(column).into_value().ok_or_else(
-                || DbErr::Custom("delegation insert: column not set".into()),
-            )?));
+            let value = model
+                .get(column)
+                .into_value()
+                .ok_or_else(|| DbErr::Custom("delegation insert: column not set".into()))?;
+            deleg_vals.push(format!("${}", push(&mut binds, value)));
         }
-        let mut delegation_insert = Query::insert();
-        delegation_insert
-            .into_table(Entity)
-            .columns(Column::iter())
-            .select_from(
-                Query::select()
-                    .exprs(values)
-                    .and_where(
-                        Expr::exists(
-                            Query::select()
-                                .expr(Expr::val(1))
-                                .from(revocation_tombstone::Entity)
-                                .and_where(
-                                    Expr::col(revocation_tombstone::Column::DelegationCanonical)
-                                        .is_in(tombstone_keys.iter().copied()),
-                                )
-                                .to_owned(),
-                        )
-                        .not(),
-                    )
-                    // An equivalent encoding was revoked: told apart below.
-                    .and_where(
-                        Expr::exists(
-                            Query::select()
-                                .expr(Expr::val(1))
-                                .from(revocation::Entity)
-                                .cond_where(equivalent_revocation(hash, canonical))
-                                .to_owned(),
-                        )
-                        .not(),
-                    )
-                    .to_owned(),
-            )
-            .map_err(|error| DbErr::Custom(error.to_string()))?
-            .on_conflict(OnConflict::column(Column::Id).do_nothing().to_owned())
-            .returning(Query::returning().column(Column::Id).to_owned());
-        let mut alias_insert = Query::insert();
-        alias_insert
-            .into_table(delegation_cid_alias::Entity)
-            .columns([
-                delegation_cid_alias::Column::Id,
-                delegation_cid_alias::Column::Canonical,
-                delegation_cid_alias::Column::Encrypted,
-            ])
-            .select_from(
-                Query::select()
-                    .column(Column::Id)
-                    .expr(Expr::val(canonical))
-                    .expr(Expr::val(encryption.is_some()))
-                    .from(claimed.clone())
-                    .to_owned(),
-            )
-            .map_err(|error| DbErr::Custom(error.to_string()))?
-            .returning(
-                Query::returning()
-                    .exprs([
-                        Expr::col(delegation_cid_alias::Column::Id).into(),
-                        // Whether a kept revocation waits for these bytes,
-                        // read in this statement so a fresh registration
-                        // costs no extra round trip.
-                        pending_revocation::awaits_statement(&settle_keys),
-                    ])
-                    .to_owned(),
-            )
-            .with_cte({
-                let mut with = WithClause::new();
-                with.cte(
-                    CommonTableExpression::new()
-                        .table_name(claimed.clone())
-                        .query(delegation_insert)
-                        .to_owned(),
-                );
-                // TC-3810: write the `delegation_mode` side-table row in the
-                // exact same statement/transaction (zero extra round trips).
-                let mut mode_insert = Query::insert();
-                mode_insert
-                    .into_table(delegation_mode::Entity)
-                    .columns([
-                        delegation_mode::Column::DelegationId,
-                        delegation_mode::Column::Mode,
-                    ])
-                    .select_from(
-                        Query::select()
-                            .column(Column::Id)
-                            .expr(Expr::val(stored_mode.as_str()))
-                            .from(claimed.clone())
-                            .to_owned(),
-                    )
-                    .map_err(|error| DbErr::Custom(error.to_string()))?
-                    .on_conflict(
-                        OnConflict::column(delegation_mode::Column::DelegationId)
-                            .do_nothing()
-                            .to_owned(),
-                    );
-                with.cte(
-                    CommonTableExpression::new()
-                        .table_name(Alias::new("registered_delegation_mode"))
-                        .query(mode_insert)
-                        .to_owned(),
-                );
-                // In the same statement, so no extra round trip; it runs
-                // only when the delegation row was inserted.
-                if let Some(mut raise) = raise_retire {
-                    raise.and_where(Expr::exists(
-                        Query::select().expr(Expr::val(1)).from(claimed).to_owned(),
-                    ));
-                    with.cte(
-                        CommonTableExpression::new()
-                            .table_name(Alias::new("raised_session_retire"))
-                            .query(raise)
-                            .to_owned(),
-                    );
+        let tombstone_arr = sea_orm::Value::Array(
+            sea_orm::sea_query::ArrayType::Bytes,
+            Some(Box::new(
+                tombstone_keys
+                    .iter()
+                    .map(|k| Vec::<u8>::from(*k).into())
+                    .collect(),
+            )),
+        );
+        let tombstone_idx = push(&mut binds, tombstone_arr);
+        let hash_idx = push(&mut binds, hash.into());
+        let canon_idx = push(&mut binds, canonical.into());
+        let canonical_eq_arm = if canonical != hash {
+            format!(" OR r.\"revoked\" = ${canon_idx}")
+        } else {
+            String::new()
+        };
+        let mut ctes = vec![format!(
+            "registered_delegation AS (\
+                INSERT INTO \"delegation\" ({columns}) \
+                SELECT {deleg_vals} \
+                WHERE NOT EXISTS (\
+                    SELECT 1 FROM \"revocation_tombstone\" rt \
+                    WHERE rt.\"delegation_canonical\" = ANY(${tombstone_idx}::bytea[])\
+                ) AND NOT EXISTS (\
+                    SELECT 1 FROM \"revocation\" r \
+                    WHERE r.\"revoked\" IN (\
+                        SELECT a.\"id\" FROM \"delegation_cid_alias\" a \
+                        WHERE a.\"canonical\" = ${canon_idx} AND a.\"id\" <> ${hash_idx}\
+                    ){canonical_eq_arm}\
+                ) \
+                ON CONFLICT (\"id\") DO NOTHING \
+                RETURNING \"id\"\
+            )",
+            columns = Column::iter()
+                .map(|c| format!("\"{}\"", sea_orm::sea_query::Iden::to_string(&c)))
+                .collect::<Vec<_>>()
+                .join(","),
+            deleg_vals = deleg_vals.join(","),
+        )];
+        let mode_idx = push(&mut binds, stored_mode.as_str().into());
+        ctes.push(format!(
+            "registered_delegation_mode AS (\
+                INSERT INTO \"delegation_mode\" (\"delegation_id\", \"mode\") \
+                SELECT \"id\", ${mode_idx} FROM registered_delegation \
+                ON CONFLICT (\"delegation_id\") DO NOTHING\
+            )"
+        ));
+        if let Some(raise) = raise_retire {
+            let stmt = db.get_database_backend().build(&raise);
+            let offset = binds.len();
+            let renumbered = renumber_pg_placeholders(&stmt.sql, offset);
+            if let Some(values) = stmt.values {
+                for value in values.0 {
+                    binds.push(value);
                 }
-                with
-            });
+            }
+            ctes.push(format!(
+                "raised_session_retire AS ({renumbered} AND EXISTS (SELECT 1 FROM registered_delegation))"
+            ));
+        }
+        let mut ab_resources = Vec::with_capacity(delegation.capabilities.len());
+        let mut ab_abilities = Vec::with_capacity(delegation.capabilities.len());
+        let mut ab_caveats = Vec::with_capacity(delegation.capabilities.len());
+        for ab in &delegation.capabilities {
+            ab_resources.push(ab.resource.clone().into());
+            ab_abilities.push(ab.ability.clone().into());
+            ab_caveats.push(ab.caveats.clone().into());
+        }
+        let ab_res_idx = push(
+            &mut binds,
+            sea_orm::Value::Array(
+                sea_orm::sea_query::ArrayType::String,
+                Some(Box::new(ab_resources)),
+            ),
+        );
+        let ab_ab_idx = push(
+            &mut binds,
+            sea_orm::Value::Array(
+                sea_orm::sea_query::ArrayType::String,
+                Some(Box::new(ab_abilities)),
+            ),
+        );
+        let ab_cav_idx = push(
+            &mut binds,
+            sea_orm::Value::Array(
+                sea_orm::sea_query::ArrayType::Json,
+                Some(Box::new(ab_caveats)),
+            ),
+        );
+        ctes.push(format!(
+            "registered_abilities AS (\
+                INSERT INTO \"ability\" (\"resource\", \"ability\", \"delegation\", \"caveats\") \
+                SELECT u.\"resource\", u.\"ability\", rd.\"id\", u.\"caveats\" \
+                FROM registered_delegation rd \
+                CROSS JOIN UNNEST(${ab_res_idx}::text[], ${ab_ab_idx}::text[], ${ab_cav_idx}::json[]) \
+                    AS u(\"resource\", \"ability\", \"caveats\")\
+            )"
+        ));
+        let parent_bytes = sea_orm::Value::Array(
+            sea_orm::sea_query::ArrayType::Bytes,
+            Some(Box::new(
+                delegation
+                    .parents
+                    .iter()
+                    .map(|p| Vec::<u8>::from(Hash::from(*p)).into())
+                    .collect(),
+            )),
+        );
+        let parent_idx = push(&mut binds, parent_bytes);
+        ctes.push(format!(
+            "registered_parents AS (\
+                INSERT INTO \"parent_delegation\" (\"parent\", \"child\") \
+                SELECT u.\"parent\", rd.\"id\" \
+                FROM registered_delegation rd \
+                CROSS JOIN UNNEST(${parent_idx}::bytea[]) AS u(\"parent\")\
+            )"
+        ));
+        let encrypted_idx = push(&mut binds, encryption.is_some().into());
+        let settle_arr = sea_orm::Value::Array(
+            sea_orm::sea_query::ArrayType::Bytes,
+            Some(Box::new(
+                settle_keys
+                    .iter()
+                    .map(|k| Vec::<u8>::from(*k).into())
+                    .collect(),
+            )),
+        );
+        let settle_idx = push(&mut binds, settle_arr);
+        let sql = format!(
+            "WITH {} \
+             INSERT INTO \"delegation_cid_alias\" (\"id\", \"canonical\", \"encrypted\") \
+             SELECT \"id\", ${canon_idx}, ${encrypted_idx} FROM registered_delegation \
+             RETURNING \"id\", EXISTS(\
+                 SELECT 1 FROM \"pending_revocation\" WHERE \"awaiting\" = ANY(${settle_idx}::bytea[])\
+             )",
+            ctes.join(", ")
+        );
         let Some(row) = db
-            .query_one(db.get_database_backend().build(&alias_insert))
+            .query_one(Statement::from_sql_and_values(
+                DbBackend::Postgres,
+                sql,
+                binds,
+            ))
             .await?
         else {
             // Not inserted: already stored, or refused by the tombstone or
@@ -2479,6 +2518,7 @@ async fn save<C: ConnectionTrait>(
             return Box::pin(refuse_unstored(db, hash, &tombstone_keys)).await;
         };
         awaited = row.try_get_by_index::<bool>(1)?;
+        wrote_children = true;
     } else {
         refuse_tombstoned(db, hash, &tombstone_keys).await?;
         match Entity::insert(model)
@@ -2522,33 +2562,35 @@ async fn save<C: ConnectionTrait>(
         }
     }
 
-    // save abilities — persist UCAN caveats with the delegation row. W1
-    // contract: caveats MUST NOT be reconstructed from invocation facts;
-    // SQL constrained-statement guarantees fail in adversarial cases
-    // otherwise (see policy-engine/spec/revocation.md §2.5).
-    if !delegation.capabilities.is_empty() {
-        abilities::Entity::insert_many(delegation.capabilities.into_iter().map(|ab| {
-            abilities::ActiveModel::from(abilities::Model {
-                delegation: hash,
-                resource: ab.resource,
-                ability: ab.ability,
-                caveats: ab.caveats,
-            })
-        }))
-        .exec(db)
-        .await?;
-    }
+    if !wrote_children {
+        // save abilities — persist UCAN caveats with the delegation row. W1
+        // contract: caveats MUST NOT be reconstructed from invocation facts;
+        // SQL constrained-statement guarantees fail in adversarial cases
+        // otherwise (see policy-engine/spec/revocation.md §2.5).
+        if !delegation.capabilities.is_empty() {
+            abilities::Entity::insert_many(delegation.capabilities.into_iter().map(|ab| {
+                abilities::ActiveModel::from(abilities::Model {
+                    delegation: hash,
+                    resource: ab.resource,
+                    ability: ab.ability,
+                    caveats: ab.caveats,
+                })
+            }))
+            .exec(db)
+            .await?;
+        }
 
-    // save parent relationships
-    if !delegation.parents.is_empty() {
-        parent_delegations::Entity::insert_many(delegation.parents.into_iter().map(|p| {
-            parent_delegations::ActiveModel::from(parent_delegations::Model {
-                child: hash,
-                parent: p.into(),
-            })
-        }))
-        .exec(db)
-        .await?;
+        // save parent relationships
+        if !delegation.parents.is_empty() {
+            parent_delegations::Entity::insert_many(delegation.parents.into_iter().map(|p| {
+                parent_delegations::ActiveModel::from(parent_delegations::Model {
+                    child: hash,
+                    parent: p.into(),
+                })
+            }))
+            .exec(db)
+            .await?;
+        }
     }
 
     // A revocation kept before these bytes arrived is applied now, in this
@@ -2667,6 +2709,31 @@ async fn refuse_unstored<C: ConnectionTrait>(
         return Err(DelegationError::Revoked(hash.to_cid(0x55).to_string()).into());
     }
     Ok(DelegationRegistration::Existing(hash))
+}
+
+fn renumber_pg_placeholders(sql: &str, offset: usize) -> String {
+    let bytes = sql.as_bytes();
+    let mut out = String::with_capacity(sql.len() + 8);
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'$' {
+            let mut j = i + 1;
+            while j < bytes.len() && bytes[j].is_ascii_digit() {
+                j += 1;
+            }
+            if j > i + 1 {
+                if let Ok(index) = sql[i + 1..j].parse::<usize>() {
+                    out.push('$');
+                    out.push_str(&(index + offset).to_string());
+                    i = j;
+                    continue;
+                }
+            }
+        }
+        out.push(bytes[i] as char);
+        i += 1;
+    }
+    out
 }
 
 async fn save_actors<C: ConnectionTrait>(

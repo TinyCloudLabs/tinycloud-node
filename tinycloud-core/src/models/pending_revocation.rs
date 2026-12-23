@@ -233,18 +233,6 @@ pub(crate) async fn forget<C: ConnectionTrait>(db: &C, ids: &[Hash]) -> Result<u
         .rows_affected)
 }
 
-/// Whether a revocation kept here waits for one of `ids`, as an expression
-/// for a statement that already runs (see `delegation::save`).
-pub(crate) fn awaits_statement(ids: &[Hash]) -> sea_orm::sea_query::SimpleExpr {
-    Expr::exists(
-        sea_orm::sea_query::Query::select()
-            .expr(Expr::val(1))
-            .from(Entity)
-            .and_where(Expr::col(Column::Awaiting).is_in(ids.iter().copied()))
-            .to_owned(),
-    )
-}
-
 /// The delegation `ids` (its stored id and its canonical hash) was stored in
 /// this transaction, with its abilities and parents: apply each revocation
 /// waiting for it. One whose revoker may revoke it is stored as a

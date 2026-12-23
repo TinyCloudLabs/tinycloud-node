@@ -3065,12 +3065,13 @@ mod tests {
             .expect("the freed slot serves a new connection");
         assert_eq!(pool.size(), 1);
         assert_eq!(server.accepted.load(Ordering::SeqCst), 2);
-        // A connection released with nothing in flight is pinged too, and this
-        // server never answers: the same bound closes it.
+        // A provably clean idle connection skips the release ping and stays
+        // pooled until a subsequent statement hits the black hole and closes it.
         drop(fresh);
-        until(|| pool.size() == 0 && server.closed.load(Ordering::SeqCst) == 2).await;
+        until(|| pool.size() == 1 && pool.num_idle() == 1).await;
+        assert_eq!(server.closed.load(Ordering::SeqCst), 1);
 
-        // The drain went on: the next batch opens a connection, fails at its
+        // The drain went on: the next batch reuses that connection, fails at its
         // statement bound, and closes it as well.
         assert_eq!(
             bounded(&pipeline, 1).await,
@@ -3078,8 +3079,8 @@ mod tests {
         );
         assert_eq!(pipeline.health().timed_out_batches, 0);
         until(|| pool.size() == 0).await;
-        until(|| server.closed.load(Ordering::SeqCst) == 3).await;
-        assert_eq!(server.accepted.load(Ordering::SeqCst), 3);
+        until(|| server.closed.load(Ordering::SeqCst) == 2).await;
+        assert_eq!(server.accepted.load(Ordering::SeqCst), 2);
     }
 
     /// A batch that did commit but whose result never arrived is failed like
