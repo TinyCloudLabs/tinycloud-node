@@ -219,6 +219,12 @@
       "notes": "POST /space/purge and /space/purge/status require direct owner-PKH proof on one exact SpaceId/space resource; delegated grants and wildcards cannot authorize them."
     },
     {
+      "urn": "tinycloud.space/peers",
+      "service": "tinycloud.space",
+      "status": "active",
+      "notes": "Owner management of replication peers: /replication/spaces/<space>/peers (list, connect, approve, block). Separate from space/host, which every hosting node holds, so a node cannot approve itself."
+    },
+    {
       "urn": "tinycloud.space/list",
       "service": "tinycloud.space",
       "status": "active",

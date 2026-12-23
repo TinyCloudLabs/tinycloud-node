@@ -712,6 +712,7 @@ async fn compute_routes_refuse_a_purging_or_purged_space() -> Result<()> {
             .expect("privacy world manages the staging store")
             .clone(),
         crate::config::ReplicationConfig::default(),
+        crate::egress::EgressPolicy::test_loopback(),
     )?;
     let rocket = rocket
         .mount("/", crate::routes::compute::compute_routes())

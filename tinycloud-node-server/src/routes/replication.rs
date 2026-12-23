@@ -7,23 +7,34 @@ use rocket::{
     Route, State,
 };
 use serde::Serialize;
-use tinycloud_auth::{
-    authorization::TinyCloudInvocation, resource::SpaceId, share_email_evidence::did_key_public_key,
-};
+use tinycloud_auth::resource::SpaceId;
 use tinycloud_core::{
-    did_resolution::verify_ucan_signature,
     hash::Hash,
     host_log::{
         hash_from_blake3_digest, list_host_heads, list_peer_cursors, load_host_head,
         load_host_log_since, oldest_host_log_seq, AuthLogPayload, HostHead, HOST_LOG_KIND_AUTH,
+        PEER_PULL_ABILITY, PEER_REGISTER_ABILITY, PEER_REGISTRATION_FACT,
     },
     models::compute_artifact,
+    policy_capability::ability_matches,
     sea_orm::{EntityTrait, QuerySelect},
     storage::Content,
+    util::InvocationInfo,
 };
 use tokio_util::compat::FuturesAsyncReadCompatExt;
 
+use super::signing::{normalize_ability, verify_signing_invocation};
+use super::InvokeError;
 use crate::auth_guards::STREAM_MAX_CHUNK_SIZE;
+use crate::authorization::AuthHeaderGetter;
+use crate::config::Config;
+use crate::invocation_replay::InvocationReplayCache;
+use crate::policy_v3::PolicyV3Runtime;
+use crate::replicator::peer_token::PeerToken;
+use crate::replicator::peers::{
+    ConnectPeerRequest, ConnectPeerResponse, PeerView, RegisterPeerRequest, RegisterPeerResponse,
+    Registration,
+};
 use crate::replicator::{
     HeadResponse, LogAuthObject, LogResponse, PeerAuthorization, Replicator, RevokedResponse,
     SyncSpaceReport, MAX_REPLICATED_BLOB_BYTES,
@@ -31,24 +42,11 @@ use crate::replicator::{
 use crate::routes::admin::AdminAuth;
 use crate::TinyCloud;
 
-/// Longest time a peer request may be valid for. Nodes sign for a minute.
-const MAX_PEER_REQUEST_SECS: f64 = 5.0 * 60.0;
-
-/// Whether `ucan` has the form of a request a node signs for itself: no
-/// parent, and valid for a short time only.
-fn is_peer_request(ucan: &TinyCloudInvocation) -> bool {
-    let payload = ucan.payload();
-    payload.proof.is_empty()
-        && payload.not_before.is_some_and(|start| {
-            payload.expiration.as_seconds() - start.as_seconds() <= MAX_PEER_REQUEST_SECS
-        })
-}
-
-/// Authenticated peer host identity extracted from an Ed25519 `did:key` UCAN
-/// addressed to this node.
+/// Another node, authenticated by the token it sent to this one.
 pub struct PeerHostAuth {
-    pub peer_did: String,
-    pub ucan: TinyCloudInvocation,
+    token: PeerToken,
+    /// The token as sent.
+    raw: String,
 }
 
 #[rocket::async_trait]
@@ -62,40 +60,18 @@ impl<'r> FromRequest<'r> for PeerHostAuth {
         let Some(header) = request.headers().get_one("Authorization") else {
             return Outcome::Error((Status::Unauthorized, "Missing Authorization header"));
         };
-        let token = header
+        let raw = header
             .strip_prefix("Bearer ")
             .or_else(|| header.strip_prefix("bearer "))
             .unwrap_or(header)
             .trim();
-        let Ok(ucan) = TinyCloudInvocation::decode(token) else {
-            return Outcome::Error((Status::Unauthorized, "Invalid UCAN token"));
-        };
-        let issuer_raw = ucan.payload().issuer.as_str();
-        let peer_did = issuer_raw
-            .split('#')
-            .next()
-            .unwrap_or(issuer_raw)
-            .to_string();
-        if did_key_public_key(&peer_did).is_err() {
-            return Outcome::Error((
-                Status::Unauthorized,
-                "Peer issuer must be an Ed25519 did:key",
-            ));
+        match PeerToken::verify(raw, tinycloud.host_signer().host_did()).await {
+            Ok(token) => Outcome::Success(PeerHostAuth {
+                token,
+                raw: raw.to_string(),
+            }),
+            Err(message) => Outcome::Error((Status::Unauthorized, message)),
         }
-        let expected_audience = tinycloud.host_signer().host_did();
-        if ucan.payload().audience.as_str() != expected_audience {
-            return Outcome::Error((Status::Unauthorized, "UCAN audience mismatch"));
-        }
-        if ucan.payload().validate_time(None).is_err() {
-            return Outcome::Error((Status::Unauthorized, "UCAN expired or not yet valid"));
-        }
-        if !is_peer_request(&ucan) {
-            return Outcome::Error((Status::Unauthorized, "UCAN is not a peer request"));
-        }
-        if verify_ucan_signature(&ucan).await.is_err() {
-            return Outcome::Error((Status::Unauthorized, "Invalid UCAN signature"));
-        }
-        Outcome::Success(PeerHostAuth { peer_did, ucan })
     }
 }
 
@@ -127,35 +103,33 @@ impl From<LogRefusal> for Refusal {
 
 const NOT_AUTHORIZED: &str = "Peer is not authorized for this space";
 
+/// The space a peer's token is for; it must be the one in the route, and the
+/// token must be for this kind of request.
+fn peer_token_space(
+    peer: &PeerHostAuth,
+    space_str: &str,
+    ability: &str,
+) -> Result<SpaceId, (Status, &'static str)> {
+    let space: SpaceId = space_str
+        .parse()
+        .map_err(|_| (Status::BadRequest, "Invalid space ID"))?;
+    if !peer.token.grants(&space, ability) {
+        return Err((
+            Status::Forbidden,
+            "UCAN capability does not authorize host replication for requested space",
+        ));
+    }
+    Ok(space)
+}
+
 async fn authorize_peer_for_space(
     peer: &PeerHostAuth,
     space_str: &str,
     replicator: &Replicator,
 ) -> Result<SpaceId, LogRefusal> {
-    let space: SpaceId = space_str
-        .parse()
-        .map_err(|_| (Status::BadRequest, "Invalid space ID"))?;
-    let expected_prefix = space.to_string();
-    let expected_space_resource = format!("{expected_prefix}/space");
-    let abilities = peer.ucan.payload().attenuation.abilities();
-    let attenuation_ok = !abilities.is_empty()
-        && abilities.iter().any(|(resource, actions)| {
-            let r = resource.as_str();
-            let resource_matches = r == expected_prefix || r == expected_space_resource;
-            let ability_matches = actions
-                .iter()
-                .any(|(ability, _)| ability.as_ref() == "tinycloud.space/host");
-            resource_matches && ability_matches
-        });
-    if !attenuation_ok {
-        return Err((
-            Status::Forbidden,
-            "UCAN capability does not authorize host replication for requested space",
-        )
-            .into());
-    }
+    let space = peer_token_space(peer, space_str, PEER_PULL_ABILITY)?;
     match replicator
-        .is_authorized_peer_for_space(&space, &peer.peer_did)
+        .is_authorized_peer_for_space(&space, &peer.token.peer_did)
         .await
     {
         PeerAuthorization::Authorized => Ok(space),
@@ -399,6 +373,201 @@ pub async fn get_space_compute_artifact(
     Ok((ContentType::Binary, wasm_bytes))
 }
 
+/// The ability an owner manages a space's peers with. A hosting node never
+/// has it: its approval grants `tinycloud.space/host` only.
+const MANAGE_PEERS: &str = "tinycloud.space/peers";
+
+/// Check that the request comes from the owner of `space`, or from a session
+/// the owner granted [`MANAGE_PEERS`] on it, and use the request up.
+async fn authorize_owner(
+    span: &'static str,
+    space: &str,
+    authorization: AuthHeaderGetter<InvocationInfo>,
+    tinycloud: &TinyCloud,
+    policy_v3: &PolicyV3Runtime,
+    replay: &InvocationReplayCache,
+    config: &Config,
+) -> Result<SpaceId, InvokeError> {
+    let space: SpaceId = space
+        .parse()
+        .map_err(|_| (Status::BadRequest, "Invalid space ID".to_string()))?;
+    let verified = verify_signing_invocation(
+        span,
+        authorization.0,
+        tinycloud,
+        policy_v3,
+        config,
+        tinycloud.host_signer().host_did(),
+    )
+    .await?;
+    let allowed = verified.info().capabilities.iter().any(|cap| {
+        cap.resource.tinycloud_resource().is_some_and(|resource| {
+            resource.space() == &space
+                && resource.service().as_str() == "space"
+                && resource.path().is_none()
+        }) && ability_matches(&normalize_ability(&cap.ability.to_string()), MANAGE_PEERS)
+    });
+    if !allowed {
+        return Err((
+            Status::Forbidden,
+            format!("owner_required: this request does not grant {MANAGE_PEERS} on this space"),
+        )
+            .into());
+    }
+    verified.consume(replay, config).await?;
+    Ok(space)
+}
+
+/// A node registers as a peer for `space` with the owner's approval for it to
+/// host that space. Its token says where the node can be reached and which
+/// address it sends the registration to.
+#[rocket::post(
+    "/replication/spaces/<space>/peers/register",
+    format = "json",
+    data = "<body>"
+)]
+pub async fn register_peer(
+    peer: PeerHostAuth,
+    space: &str,
+    body: Json<RegisterPeerRequest>,
+    replicator: &State<Replicator>,
+) -> Result<Json<RegisterPeerResponse>, (Status, String)> {
+    let space = peer_token_space(&peer, space, PEER_REGISTER_ABILITY)
+        .map_err(|(status, text)| (status, text.to_string()))?;
+    let malformed = || {
+        (
+            Status::BadRequest,
+            "the token is not a peer registration".to_string(),
+        )
+    };
+    let fact = peer
+        .token
+        .fact(PEER_REGISTRATION_FACT)
+        .ok_or_else(malformed)?;
+    let url = match fact.get("url") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(url) => Some(url.as_str().ok_or_else(malformed)?),
+    };
+    let to = fact
+        .get("to")
+        .and_then(|to| to.as_str())
+        .ok_or_else(malformed)?;
+    let registration = Registration {
+        token: &peer.raw,
+        peer_did: &peer.token.peer_did,
+        url,
+        to,
+    };
+    replicator
+        .register_peer(&space, registration, &body)
+        .await
+        .map(Json)
+}
+
+/// The owner asks this node to register at another node and work with it.
+#[rocket::post(
+    "/replication/spaces/<space>/peers/connect",
+    format = "json",
+    data = "<body>"
+)]
+#[allow(clippy::too_many_arguments)]
+pub async fn connect_peer(
+    authorization: AuthHeaderGetter<InvocationInfo>,
+    space: &str,
+    body: Json<ConnectPeerRequest>,
+    tinycloud: &State<TinyCloud>,
+    policy_v3: &State<PolicyV3Runtime>,
+    replay: &State<InvocationReplayCache>,
+    config: &State<Config>,
+    replicator: &State<Replicator>,
+) -> Result<Json<ConnectPeerResponse>, InvokeError> {
+    let space = authorize_owner(
+        "server.replication.peers_connect.auth",
+        space,
+        authorization,
+        tinycloud,
+        policy_v3,
+        replay,
+        config,
+    )
+    .await?;
+    Ok(Json(replicator.connect_peer(&space, &body).await?))
+}
+
+/// The nodes this node remembers for `space`, for its owner: who asked, who
+/// is waiting, who is in and who is blocked.
+#[rocket::get("/replication/spaces/<space>/peers")]
+pub async fn list_peers(
+    authorization: AuthHeaderGetter<InvocationInfo>,
+    space: &str,
+    tinycloud: &State<TinyCloud>,
+    policy_v3: &State<PolicyV3Runtime>,
+    replay: &State<InvocationReplayCache>,
+    config: &State<Config>,
+    replicator: &State<Replicator>,
+) -> Result<Json<PeersResponse>, InvokeError> {
+    let space = authorize_owner(
+        "server.replication.peers_list.auth",
+        space,
+        authorization,
+        tinycloud,
+        policy_v3,
+        replay,
+        config,
+    )
+    .await?;
+    Ok(Json(PeersResponse {
+        approval_required: config.replication.require_peer_approval,
+        peers: replicator.list_peers(&space).await?,
+    }))
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PeersResponse {
+    /// Whether a new node waits here until the owner accepts it.
+    pub approval_required: bool,
+    pub peers: Vec<PeerView>,
+}
+
+/// The owner accepts (`approve`) a remembered node, or refuses (`block`) any
+/// node.
+#[rocket::post("/replication/spaces/<space>/peers/<node_id>/<decision>", rank = 2)]
+#[allow(clippy::too_many_arguments)]
+pub async fn decide_peer(
+    authorization: AuthHeaderGetter<InvocationInfo>,
+    space: &str,
+    node_id: &str,
+    decision: &str,
+    tinycloud: &State<TinyCloud>,
+    policy_v3: &State<PolicyV3Runtime>,
+    replay: &State<InvocationReplayCache>,
+    config: &State<Config>,
+    replicator: &State<Replicator>,
+) -> Result<Status, InvokeError> {
+    let accept = match decision {
+        "approve" => true,
+        "block" => false,
+        _ => return Err((Status::NotFound, "Unknown peer action".to_string()).into()),
+    };
+    let space = authorize_owner(
+        "server.replication.peers_decide.auth",
+        space,
+        authorization,
+        tinycloud,
+        policy_v3,
+        replay,
+        config,
+    )
+    .await?;
+    if accept {
+        replicator.accept_peer(&space, node_id).await?;
+    } else {
+        replicator.block_peer(&space, node_id).await?;
+    }
+    Ok(Status::NoContent)
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PeerCursorStatus {
@@ -473,5 +642,9 @@ pub fn routes() -> Vec<Route> {
         get_space_compute_artifact,
         admin_replication_status,
         admin_replication_sync,
+        register_peer,
+        connect_peer,
+        list_peers,
+        decide_peer,
     ]
 }

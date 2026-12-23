@@ -239,8 +239,7 @@ impl EgressPolicy {
         {
             return false;
         }
-        let forbidden = Self::forbidden(ip)
-            .is_some_and(|class| scope == AddressScope::PublicOnly || !is_private_class(class));
+        let forbidden = Self::forbidden(ip).is_some_and(|class| !scope.permits_class(class));
         #[cfg(test)]
         let forbidden = forbidden && !(self.allow_loopback && ip.is_loopback());
         !forbidden
@@ -457,6 +456,10 @@ pub enum AddressScope {
     /// Public addresses and the private, loopback, link-local and CGNAT
     /// classes, for an operator-configured destination on a private network.
     AllowPrivate,
+    /// As [`Self::AllowPrivate`] without link-local addresses, where hosting
+    /// providers answer with a machine's own credentials. For addresses that
+    /// came from another node.
+    PeerNetwork,
 }
 
 impl AddressScope {
@@ -464,8 +467,15 @@ impl AddressScope {
     /// internal-endpoint deny-set. For configuration checks without a lookup
     /// policy; every connection is vetted again by the policy.
     pub fn permits(self, ip: IpAddr) -> bool {
-        EgressPolicy::forbidden(ip)
-            .is_none_or(|class| self == Self::AllowPrivate && is_private_class(class))
+        EgressPolicy::forbidden(ip).is_none_or(|class| self.permits_class(class))
+    }
+
+    fn permits_class(self, class: &str) -> bool {
+        match self {
+            Self::PublicOnly => false,
+            Self::AllowPrivate => is_private_class(class),
+            Self::PeerNetwork => is_private_class(class) && class != "link_local",
+        }
     }
 }
 
@@ -641,6 +651,7 @@ impl EgressRequest {
             self.destination,
             &lease.addresses,
             self.timeout,
+            false,
         )?;
         let mut request = client.post(url).headers(self.headers);
         if let Some(body) = self.body {
@@ -655,8 +666,43 @@ impl EgressRequest {
     }
 }
 
+/// One request to another node at an address that came from a peer record.
+/// It uses the same pinned, redirect-free, proxy-free client as [`post`], and
+/// returns the response unread. Plain `http` is allowed only when the
+/// destination was vetted with [`AddressScope::PeerNetwork`] and every one of
+/// its addresses is private: a node on the operator's own network. The request
+/// does not hold up a refresh of the internal endpoints, since any owner can
+/// choose a peer that answers slowly.
+pub async fn peer_request(
+    policy: Arc<EgressPolicy>,
+    destination: VettedDestination,
+    method: reqwest::Method,
+    bearer: Option<&str>,
+    json: Option<Vec<u8>>,
+    timeout: Duration,
+) -> Result<reqwest::Response, SendError> {
+    let plain_http = destination.scope == AddressScope::PeerNetwork
+        && destination
+            .addresses
+            .iter()
+            .all(|address| EgressPolicy::forbidden(address.ip()).is_some_and(is_private_class));
+    let lease = policy.send_lease().await?;
+    let (client, url) = pinned_client(&policy, destination, &lease.addresses, timeout, plain_http)?;
+    let mut request = client.request(method, url);
+    if let Some(bearer) = bearer {
+        request = request.bearer_auth(bearer);
+    }
+    if let Some(json) = json {
+        request = request
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(json);
+    }
+    drop(lease);
+    request.send().await.map_err(SendError::Transport)
+}
+
 /// The one place a client is built for a vetted destination: no proxy, no
-/// redirects, `https` only, a two-second connect bound, and a resolver that
+/// redirects, `https` only (unless `plain_http`, see [`peer_request`]), a two-second connect bound, and a resolver that
 /// answers only with the addresses vetted by the destination's single lookup,
 /// so the socket connects to a vetted address and TLS verifies the URL's host
 /// name. The caller holds the read lease the deny-set was taken from.
@@ -665,6 +711,7 @@ fn pinned_client(
     destination: VettedDestination,
     denied: &Arc<HashSet<IpAddr>>,
     timeout: Duration,
+    plain_http: bool,
 ) -> Result<(Client, Url), SendError> {
     if !destination.addresses.iter().any(|address| {
         policy.permits_ip_in(
@@ -682,9 +729,9 @@ fn pinned_client(
         .ok_or(EgressError::Forbidden)?
         .to_owned();
     #[cfg(not(test))]
-    let https_only = true;
+    let https_only = !plain_http;
     #[cfg(test)]
-    let https_only = !(policy.allow_loopback && destination.is_loopback());
+    let https_only = !plain_http && !(policy.allow_loopback && destination.is_loopback());
     let builder = Client::builder()
         .no_proxy()
         .https_only(https_only)
@@ -811,6 +858,7 @@ impl EgressGet {
             self.destination,
             &lease.addresses,
             self.timeout,
+            false,
         )?;
         let sent = client
             .get(url)

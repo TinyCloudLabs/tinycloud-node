@@ -2153,6 +2153,11 @@ impl AuthGraphSnapshot {
         self.abilities.get(id).map(Vec::as_slice).unwrap_or(&[])
     }
 
+    /// Stored parents of a loaded delegation.
+    pub(crate) fn parents(&self, id: &Hash) -> &[Hash] {
+        self.parents.get(id).map(Vec::as_slice).unwrap_or(&[])
+    }
+
     pub(crate) fn is_parentless(&self, id: &Hash) -> bool {
         self.delegations.contains_key(id) && self.parents.get(id).is_none_or(Vec::is_empty)
     }

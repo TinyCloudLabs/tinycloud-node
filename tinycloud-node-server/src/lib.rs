@@ -2216,7 +2216,13 @@ async fn app_with_control_inner(
         tinycloud.clone(),
         staging_store.clone(),
         tinycloud_config.replication.clone(),
-    )?;
+        egress_policy.clone(),
+    )?
+    .with_space_limits(
+        quota_cache.clone(),
+        tinycloud_config.public_spaces.storage_limit.as_u64(),
+        tinycloud_config.compute.clone(),
+    );
     let archive_provider = validate_read_audit_archive_boot(&tinycloud_config, &at_rest_runtime)?;
     let archive_store = if tinycloud_config.retention.enabled
         && tinycloud_config.retention.read_audit_archive.enabled
@@ -2915,6 +2921,11 @@ fn build_rocket(inputs: RocketBuildInputs<'_>) -> Rocket<Build> {
             let replicator = replicator_worker.clone();
             let shutdown = rocket.shutdown();
             Box::pin(async move {
+                let recorded = replicator.clone();
+                let recorded_shutdown = shutdown.clone();
+                tokio::spawn(async move {
+                    recorded.run_recorded_loop(recorded_shutdown).await;
+                });
                 tokio::spawn(async move {
                     replicator.run_loop(shutdown).await;
                 });

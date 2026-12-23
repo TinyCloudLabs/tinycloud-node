@@ -352,7 +352,7 @@ async fn ended_grants_do_not_hide_a_current_one() {
         renewer_did: "did:key:zRenewer".into(),
         epoch: 1,
     };
-    for (renewal, at_most) in [(None, 1), (Some(&identity), checks)] {
+    for (renewal, at_most) in [(None, 1), (Some(&identity), 1)] {
         let found = crate::host_grant::candidates(
             &k.db.conn,
             None,
@@ -580,7 +580,10 @@ async fn finds_a_current_grant_among_many_others(k: Keys) {
         child.expires = now() + 300;
         store(&k.db, &child.sign()).await;
     }
-    assert!(!candidates(&k, None).await.contains(&current[0]));
+    // The owner's own grants come first, however many were stored later.
+    let found = candidates(&k, None).await;
+    assert_eq!(found.len(), crate::host_grant::MAX_HOST_GRANT_CHECKS);
+    assert_eq!(found[0], current[0]);
     assert!(is_host(&k.db, &k.space, &k.peer).await);
     revoke(&k.db, &k.owner, &parent).await;
     assert_eq!(candidates(&k, None).await, current, "below a revoked one");
@@ -712,6 +715,15 @@ async fn reads_times_with_any_offset(k: Keys) {
         assert_eq!(
             is_host(&k.db, &space, &peer).await,
             holds,
+            "{start} to {end}"
+        );
+        // The query that picks the grants to check reads the times alike.
+        let now = OffsetDateTime::now_utc();
+        let picked =
+            crate::host_grant::candidates(&k.db.conn, None, None, &space, &peer, now).await;
+        assert_eq!(
+            picked.unwrap().len(),
+            usize::from(holds),
             "{start} to {end}"
         );
     }
@@ -875,4 +887,137 @@ async fn revoking_a_grant_that_was_no_approval_changes_nothing() {
         .unwrap();
     revoke(&k.db, &k.session, &foreign).await;
     assert!(!is_approval_revoked(&k).await);
+}
+
+/// A delegation the owner made to an approved key, which passes hosting on.
+async fn approved_key(k: &Keys) -> (JWK, String, Cid) {
+    let key = JWK::generate_ed25519().unwrap();
+    let key_did = did(&key);
+    let approval = Grant::new(&k.owner, &key_did, &k.space).sign();
+    store(&k.db, &approval).await;
+    (key, key_did, cid(&approval))
+}
+
+fn link(k: &Keys, issuer: &JWK, parent: Cid) -> Vec<u8> {
+    let mut link = Grant::new(issuer, &k.peer, &k.space);
+    link.proof = vec![parent];
+    link.expires = now() + 300;
+    link.sign()
+}
+
+async fn approved_dids(k: &Keys) -> Vec<Vec<String>> {
+    let grants = k.db.host_grants(&k.space, &k.peer).await.unwrap();
+    grants.into_iter().map(|grant| grant.approved).collect()
+}
+
+async fn finds_the_approved_did(k: Keys) {
+    let (key, key_did, parent) = approved_key(&k).await;
+    store(&k.db, &link(&k, &key, parent)).await;
+    assert_eq!(approved_dids(&k).await, [vec![key_did.clone()]]);
+    let blocked = HashSet::from([key_did.clone()]);
+    let usable = |blocked: HashSet<String>| {
+        let k = &k;
+        async move {
+            let grant = k.db.usable_host_grant(&k.space, &k.peer, &blocked).await;
+            grant.unwrap().map(|grant| grant.approved)
+        }
+    };
+    assert_eq!(usable(blocked.clone()).await, None);
+    assert_eq!(usable(HashSet::new()).await, Some(vec![key_did.clone()]));
+
+    // The owner's own grant comes first and does not pass the blocked key.
+    for _ in 0..crate::host_grant::MAX_HOST_GRANT_CHECKS + 4 {
+        store(&k.db, &link(&k, &key, parent)).await;
+    }
+    store_earlier(&k).await;
+    assert_eq!(usable(HashSet::new()).await, Some(vec![k.peer.clone()]));
+    assert_eq!(usable(blocked).await, Some(vec![k.peer.clone()]));
+
+    // Every approved key is found, however many grants another one made.
+    let (second, second_did, parent) = approved_key(&k).await;
+    store(&k.db, &link(&k, &second, parent)).await;
+    let mut found =
+        k.db.approved_host_dids(&k.space, &k.peer, &HashSet::new(), 256)
+            .await
+            .unwrap();
+    found.sort();
+    let mut expected = vec![key_did, second_did];
+    expected.sort();
+    assert_eq!(found, expected);
+}
+
+#[tokio::test]
+async fn the_approved_did_is_found_through_any_number_of_grants() {
+    finds_the_approved_did(keys().await).await;
+}
+
+#[tokio::test]
+async fn postgres_the_approved_did_is_found_through_any_number_of_grants() {
+    let test = "postgres_the_approved_did_is_found_through_any_number_of_grants";
+    let Some(pg) = crate::test_support::PostgresTestSchema::new(test).await else {
+        return;
+    };
+    finds_the_approved_did(keys_on(pg.conn.clone()).await).await;
+}
+
+/// A grant counts only through a parent made to the one who signed it.
+#[tokio::test]
+async fn a_grant_counts_only_below_one_made_to_its_signer() {
+    let k = keys().await;
+    let (key, _, parent) = approved_key(&k).await;
+    let grant = link(&k, &key, parent);
+    store(&k.db, &grant).await;
+    assert!(is_host(&k.db, &k.space, &k.peer).await);
+    // Another approved key, which the grant does not name as its parent.
+    let (_, other_did, _) = approved_key(&k).await;
+    delegation::Entity::update_many()
+        .col_expr(delegation::Column::Delegator, Expr::value(other_did))
+        .filter(delegation::Column::Id.eq(crate::hash::hash(&grant)))
+        .exec(&k.db.conn)
+        .await
+        .unwrap();
+    assert!(approved_dids(&k).await.is_empty());
+    assert!(!is_host(&k.db, &k.space, &k.peer).await);
+}
+
+/// The log of a space is no source for a delegation that does not name it.
+#[tokio::test]
+async fn a_peers_delegation_must_name_the_space() {
+    let k = keys().await;
+    let other = space_of(&k.session);
+    let elsewhere = Grant::new(&k.session, &k.peer, &other).sign();
+    let refused = k.db.apply_peer_delegation(&k.space, &elsewhere, true).await;
+    assert!(refused.is_err());
+    let grant = Grant::new(&k.owner, &k.peer, &k.space).sign();
+    let stored = k.db.apply_peer_delegation(&k.space, &grant, true).await;
+    assert!(stored.is_ok());
+    assert!(is_host(&k.db, &k.space, &k.peer).await);
+}
+
+/// A record that moves to another approval counts against its share.
+#[tokio::test]
+async fn a_record_that_moves_takes_a_place_in_the_new_share() {
+    use crate::replication_peers::{
+        list, remember, update_address, PeerStatus, MAX_PEERS_PER_APPROVAL,
+    };
+    let db = keys().await.db.conn;
+    let add = |peer: String, host: &'static str| {
+        let db = &db;
+        async move {
+            let status = PeerStatus::Active;
+            let known = remember(db, "space", &peer, host, None, status).await;
+            assert!(known.unwrap().is_some());
+            update_address(db, "space", &peer, host, None)
+                .await
+                .unwrap();
+        }
+    };
+    add("did:key:moves".into(), "did:key:first").await;
+    for n in 0..MAX_PEERS_PER_APPROVAL {
+        add(format!("did:key:{n}"), "did:key:second").await;
+    }
+    add("did:key:moves".into(), "did:key:second").await;
+    let known = list(&db, "space").await.unwrap();
+    assert_eq!(known.len(), MAX_PEERS_PER_APPROVAL, "{known:?}");
+    assert!(known.iter().any(|peer| peer.peer_did == "did:key:moves"));
 }

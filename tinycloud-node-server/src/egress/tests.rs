@@ -258,7 +258,7 @@ async fn tc1737_exempt_destination_remains_vetted_at_connect_time() -> anyhow::R
         .await?;
     let denied = policy.deny.read().await.addresses.clone();
     let (client, pinned_url) =
-        pinned_client(&policy, destination, &denied, Duration::from_secs(3))?;
+        pinned_client(&policy, destination, &denied, Duration::from_secs(3), false)?;
     assert_eq!(
         client.get(pinned_url).send().await?.status(),
         reqwest::StatusCode::OK

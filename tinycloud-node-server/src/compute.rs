@@ -318,6 +318,29 @@ pub struct ComputeService {
     credentials: Box<dyn CredentialBinding>,
 }
 
+/// The compute limits `config` gives the users of `space`.
+pub async fn limits_for_space(
+    config: &ComputeConfig,
+    space: &SpaceId,
+    quota_cache: &QuotaCache,
+) -> Result<ComputeLimits, String> {
+    match config.profile {
+        NodeProfile::Local => config.local.limits().map_err(|e| e.to_string()),
+        NodeProfile::Hosted => {
+            // `account_usage` reads only what the quota cache holds;
+            // `get_limit` fetches the space's quota on first sight.
+            quota_cache.get_limit(space).await;
+            let plan = quota_cache
+                .account_usage(space)
+                .await
+                .and_then(|usage| usage.plan);
+            Ok(ComputeLimits::for_tier(ComputeTier::for_hosted_plan(
+                plan.as_deref(),
+            )))
+        }
+    }
+}
+
 impl ComputeService {
     /// Constructs a `ComputeService` backed by `signer` and the configured database.
     pub fn new(
@@ -576,21 +599,7 @@ impl ComputeService {
         space: &SpaceId,
         quota_cache: &QuotaCache,
     ) -> Result<ComputeLimits, String> {
-        match self.config.profile {
-            NodeProfile::Local => self.config.local.limits().map_err(|e| e.to_string()),
-            NodeProfile::Hosted => {
-                // `account_usage` reads only what the quota cache holds;
-                // `get_limit` fetches the space's quota on first sight.
-                quota_cache.get_limit(space).await;
-                let plan = quota_cache
-                    .account_usage(space)
-                    .await
-                    .and_then(|usage| usage.plan);
-                Ok(ComputeLimits::for_tier(ComputeTier::for_hosted_plan(
-                    plan.as_deref(),
-                )))
-            }
-        }
+        limits_for_space(&self.config, space, quota_cache).await
     }
 
     /// Evaluates pinned-primary routing without touching database quota state:

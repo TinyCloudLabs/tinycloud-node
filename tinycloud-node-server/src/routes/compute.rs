@@ -731,6 +731,26 @@ async fn load_space_artifact_usage<C: ConnectionTrait>(
         .collect())
 }
 
+/// Whether another node's artifact of `size` bytes fits the caps of the space
+/// here; the inner error says why not.
+pub(crate) async fn check_artifact_fits<C: ConnectionTrait>(
+    conn: &C,
+    config: &tinycloud_compute::ComputeConfig,
+    space_key: &str,
+    function_cid: &str,
+    size: u64,
+) -> Result<Result<(), String>, DbErr> {
+    let rows = load_space_artifact_usage(conn, space_key).await?;
+    Ok(check_space_artifact_caps(
+        &rows,
+        function_cid,
+        size,
+        config.effective_max_artifacts_per_space(),
+        config.effective_max_space_artifact_bytes(),
+    )
+    .map_err(|_| "the space holds as many artifacts as this node takes".into()))
+}
+
 fn check_space_artifact_caps(
     rows: &[ArtifactUsage],
     replacing_cid: &str,

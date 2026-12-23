@@ -69,11 +69,13 @@ use crate::events::{
     epoch_hash, Delegation, Event, HashError, Invocation, Operation, Revocation, SerializedEvent,
 };
 use crate::hash::Hash;
+use crate::host_grant::HostGrant;
 use crate::keys::{get_did_key, Secrets, StaticSecret};
 use crate::migrations::Migrator;
 use crate::models::*;
 use crate::read_audit::ReadAuditPipeline;
 use crate::relationships::*;
+use crate::replication_peers::HostApproval;
 use crate::sql_sizes::SqlSizes;
 use crate::storage::{
     either::EitherError, ByteRangeSpec, Content, HashBuffer, ImmutableDeleteStore,
@@ -5029,18 +5031,169 @@ where
         space: &SpaceId,
         peer_did: &str,
     ) -> Result<bool, DbErr> {
+        Ok(self
+            .usable_host_grant(space, peer_did, &HashSet::new())
+            .await?
+            .is_some())
+    }
+
+    /// An active, unrevoked grant with which `peer_did` may host `space` and
+    /// that passes through none of the `blocked` DIDs.
+    pub async fn usable_host_grant(
+        &self,
+        space: &SpaceId,
+        peer_did: &str,
+        blocked: &HashSet<String>,
+    ) -> Result<Option<HostGrant>, DbErr> {
+        let found = self
+            .active_host_delegations(space, peer_did, blocked, HostGrantSearch::First)
+            .await?;
+        Ok(found.grants.into_iter().next())
+    }
+
+    /// The active, unrevoked grants with which `peer_did` may host `space`,
+    /// as far as they are checked.
+    pub async fn host_grants(
+        &self,
+        space: &SpaceId,
+        peer_did: &str,
+    ) -> Result<Vec<HostGrant>, DbErr> {
+        let found = self
+            .active_host_delegations(space, peer_did, &HashSet::new(), HostGrantSearch::Any)
+            .await?;
+        Ok(found.grants)
+    }
+
+    /// The other DIDs the owner approved through which `peer_did` may host
+    /// `space`: the keys it, or a node before it, hands out for the space.
+    /// Grants through the `blocked` DIDs are left out. At most `limit` are
+    /// returned.
+    pub async fn approved_host_dids(
+        &self,
+        space: &SpaceId,
+        peer_did: &str,
+        blocked: &HashSet<String>,
+        limit: usize,
+    ) -> Result<Vec<String>, DbErr> {
+        let peer_did = crate::host_grant::plain_did(peer_did);
+        let mut excluded = blocked.clone();
+        excluded.remove(peer_did);
+        let mut dids = Vec::new();
+        let mut skip = 0;
+        while dids.len() < limit {
+            let found = self
+                .active_host_delegations(
+                    space,
+                    peer_did,
+                    &excluded,
+                    HostGrantSearch::PassedOn { skip },
+                )
+                .await?;
+            let known = dids.len();
+            for did in found.grants.into_iter().flat_map(|grant| grant.approved) {
+                if did != peer_did && excluded.insert(did.clone()) {
+                    dids.push(did);
+                }
+            }
+            if dids.len() > known {
+                // Grants through these no longer take up the checks.
+                skip = 0;
+            } else if found.checked < crate::host_grant::MAX_HOST_GRANT_CHECKS {
+                break;
+            } else {
+                skip += found.checked;
+            }
+        }
+        dids.truncate(limit);
+        Ok(dids)
+    }
+
+    /// The approval with which `space`'s owner currently lets this node host
+    /// it, as another node can check it. The owner approved either this
+    /// node's DID or, as the SDK does, the key this node hands out for the
+    /// space; that key then vouches for the DID.
+    pub async fn own_host_approval(&self, space: &SpaceId) -> Result<Option<HostApproval>, DbErr>
+    where
+        K: Secrets,
+    {
+        let node_did = self.host_signer.host_did();
         let now = OffsetDateTime::now_utc();
-        for id in crate::host_grant::candidates(
+        for HostGrant { id, .. } in self.host_grants(space, node_did).await? {
+            if let Some(owner) = self.load_auth_object_bytes("delegation", id).await? {
+                let approval = HostApproval { owner, link: None };
+                if approval.check(space, node_did, now).await.is_ok() {
+                    return Ok(Some(approval));
+                }
+            }
+        }
+        let Some(space_key) = self
+            .secrets
+            .get_keypair(space)
+            .await
+            .ok()
+            .and_then(|key| crate::host_log::HostSigner::from_libp2p_keypair(&key))
+        else {
+            return Ok(None);
+        };
+        for HostGrant { id, .. } in self.host_grants(space, space_key.host_did()).await? {
+            let Some(owner) = self.load_auth_object_bytes("delegation", id).await? else {
+                continue;
+            };
+            let Some(row) = delegation::Entity::find_by_id(id).one(&self.conn).await? else {
+                continue;
+            };
+            let link = crate::host_log::sign_host_link_ucan(
+                &space_key,
+                node_did,
+                space,
+                crate::hash::hash(&owner).to_cid(0x55),
+                // Whole seconds, rounded into the approval's own period.
+                row.not_before
+                    .map(|start| start.unix_timestamp() + i64::from(start.nanosecond() > 0)),
+                row.expiry.map(OffsetDateTime::unix_timestamp),
+            )
+            .map_err(DbErr::Custom)?;
+            let approval = HostApproval {
+                owner,
+                link: Some(link.into_bytes()),
+            };
+            if approval.check(space, node_did, now).await.is_ok() {
+                return Ok(Some(approval));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Active, unrevoked `tinycloud.space/host` delegations of `space` to
+    /// `peer_did` that pass through no `excluded` DID.
+    async fn active_host_delegations(
+        &self,
+        space: &SpaceId,
+        peer_did: &str,
+        excluded: &HashSet<String>,
+        search: HostGrantSearch,
+    ) -> Result<HostGrants, DbErr> {
+        let (skip, passed_on) = match search {
+            HostGrantSearch::PassedOn { skip } => (skip, true),
+            HostGrantSearch::First | HostGrantSearch::Any => (0, false),
+        };
+        let now = OffsetDateTime::now_utc();
+        let candidates = crate::host_grant::candidates_without(
             &self.conn,
             self.encryption.as_ref(),
             self.renewal_identity.as_ref(),
             space,
             peer_did,
+            excluded,
+            skip,
+            passed_on,
             now,
         )
-        .await?
-        {
-            if crate::host_grant::authorizes_host(
+        .await?;
+        let checked = candidates.len();
+        let mut grants = Vec::new();
+        for id in candidates {
+            if let Some(grant) = crate::host_grant::active_grant(
                 &self.conn,
                 self.encryption.as_ref(),
                 self.renewal_identity.as_ref(),
@@ -5051,10 +5204,30 @@ where
             )
             .await?
             {
-                return Ok(true);
+                grants.push(grant);
+                if matches!(search, HostGrantSearch::First) {
+                    break;
+                }
             }
         }
-        Ok(false)
+        Ok(HostGrants { checked, grants })
+    }
+
+    /// [`Self::apply_replicated_delegation`] for a delegation from the log a
+    /// peer keeps for `space`: one that does not name it is refused. With
+    /// `only_this_space`, one that also names others does not make this node
+    /// host those.
+    pub async fn apply_peer_delegation(
+        &self,
+        space: &SpaceId,
+        raw_bytes: &[u8],
+        only_this_space: bool,
+    ) -> Result<TransactResult, TxError<B, K>>
+    where
+        B: StorageSetup,
+    {
+        self.apply_delegation_from(Some(space), raw_bytes, only_this_space)
+            .await
     }
 
     /// The signed revocations that ended `peer_did`'s approval as a host of
@@ -5089,9 +5262,26 @@ where
     where
         B: StorageSetup,
     {
+        self.apply_delegation_from(None, raw_bytes, false).await
+    }
+
+    async fn apply_delegation_from(
+        &self,
+        space: Option<&SpaceId>,
+        raw_bytes: &[u8],
+        only_this_space: bool,
+    ) -> Result<TransactResult, TxError<B, K>>
+    where
+        B: StorageSetup,
+    {
         let parsed = tinycloud_auth::authorization::TinyCloudDelegation::from_bytes(raw_bytes)?;
         let info = DelegationInfo::try_from(parsed)
             .map_err(|e| TxError::InvalidReplicatedObject(format!("delegation payload: {e}")))?;
+        if space.is_some_and(|space| !crate::host_grant::belongs_to(&info, space)) {
+            return Err(TxError::InvalidReplicatedObject(
+                "the delegation is for another space".into(),
+            ));
+        }
         // A compute binding root is stored like any delegation: its profile
         // fact is indexed, so it is refused as a parent or proof on this host
         // as on the host it was bound on.
@@ -5099,7 +5289,10 @@ where
             return Err(delegation::DelegationError::UnauthorizedDelegator(info.delegator).into());
         }
         let delegation = Delegation::from_raw_bytes(info, raw_bytes.to_vec());
-        let verified = PreVerified::replicated_delegation(&delegation).await?;
+        let mut verified = PreVerified::replicated_delegation(&delegation).await?;
+        if only_this_space {
+            verified.only_space = space.cloned();
+        }
         let result = self
             .transact_verified_with_host_log(
                 vec![Event::Delegation(Box::new(delegation))],
@@ -5181,6 +5374,31 @@ where
     where
         B: StorageSetup,
     {
+        self.apply_revocation_from(raw_bytes, self.keep_pending_revocations)
+            .await
+    }
+
+    /// As [`Self::apply_replicated_revocation`], but one that cannot apply
+    /// yet is an error to retry later: it takes none of the room all
+    /// replicated revocations share.
+    pub async fn apply_peer_revocation(
+        &self,
+        raw_bytes: &[u8],
+    ) -> Result<ReplicatedRevocation, TxError<B, K>>
+    where
+        B: StorageSetup,
+    {
+        self.apply_revocation_from(raw_bytes, false).await
+    }
+
+    async fn apply_revocation_from(
+        &self,
+        raw_bytes: &[u8],
+        keep: bool,
+    ) -> Result<ReplicatedRevocation, TxError<B, K>>
+    where
+        B: StorageSetup,
+    {
         let parsed = tinycloud_auth::authorization::TinyCloudRevocation::from_bytes(raw_bytes)?;
         let info = crate::util::RevocationInfo::try_from(parsed)
             .map_err(|e| TxError::InvalidReplicatedObject(format!("revocation payload: {e}")))?;
@@ -5201,7 +5419,7 @@ where
                     revocation::RevocationError::MissingParents
                     | revocation::RevocationError::UnauthorizedRevoker(_),
                 ),
-            ) if self.keep_pending_revocations => {
+            ) if keep => {
                 use crate::telemetry::{observe_pending_revocations, PendingRevocationOutcome};
                 match self.keep_pending_revocation(&kept).await? {
                     pending_revocation::Keep::Kept { pending } => {
@@ -7851,6 +8069,25 @@ fn auth_log_entry(
     Ok((space, crate::host_log::HOST_LOG_KIND_AUTH, stamp, payload))
 }
 
+/// Which active host grants of a peer to look for.
+#[derive(Clone, Copy)]
+enum HostGrantSearch {
+    /// Any one.
+    First,
+    /// All that are checked at once.
+    Any,
+    /// Those that name a parent, after the first `skip`. One without a parent
+    /// is the owner's own and approves the peer itself.
+    PassedOn { skip: usize },
+}
+
+/// Active host grants of a peer, and how many stored ones were checked for
+/// them.
+struct HostGrants {
+    checked: usize,
+    grants: Vec<HostGrant>,
+}
+
 /// Content hashes of signed delegations and revocations whose signatures
 /// were checked before their transaction opened (TC-2986). Inside it,
 /// [`transact_verified`] checks only their time window, so a slow or forged
@@ -7862,13 +8099,15 @@ pub struct PreVerified {
     /// Objects pulled from a replication peer's log (also in `checked`):
     /// registered without the "valid now" time check.
     replicated: HashSet<Hash>,
+    /// The only space these objects may create, when set.
+    only_space: Option<SpaceId>,
 }
 
 impl PreVerified {
     fn from_checked(checked: HashSet<Hash>) -> Self {
         Self {
             checked,
-            replicated: HashSet::new(),
+            ..Self::default()
         }
     }
 
@@ -7884,6 +8123,7 @@ impl PreVerified {
     pub fn union(mut self, other: PreVerified) -> Self {
         self.checked.extend(other.checked);
         self.replicated.extend(other.replicated);
+        self.only_space = self.only_space.or(other.only_space);
         self
     }
 
@@ -7896,6 +8136,7 @@ impl PreVerified {
         Ok(Self {
             checked: HashSet::from([id]),
             replicated: HashSet::from([id]),
+            ..Self::default()
         })
     }
 
@@ -7908,6 +8149,7 @@ impl PreVerified {
         Ok(Self {
             checked: HashSet::from([id]),
             replicated: HashSet::from([id]),
+            ..Self::default()
         })
     }
 
@@ -8461,6 +8703,12 @@ async fn transact_verified_with_witnesses_inner<S: StorageSetup, K: Secrets>(
             _ => None,
         })
         .flatten()
+        .filter(|space| {
+            verified
+                .only_space
+                .as_ref()
+                .is_none_or(|only| *only == space.0)
+        })
         .collect::<Vec<SpaceIdWrap>>();
     new_spaces.dedup();
 
