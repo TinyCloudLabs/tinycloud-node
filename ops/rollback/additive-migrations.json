@@ -50,7 +50,7 @@
     },
     {
       "name": "m20261224_000000_retention_and_renewal_indexes",
-      "sha256": "d261f46921cff1067ec2b1a51235d131a863cc4f36d0ffbe75919f64e6209b39",
+      "sha256": "de1c98c2c4f70b169a4105db8f34a8a5fe2c9802a35537efe2a71381a4cfa79d",
       "reason": "Creates four performance-only indexes on current_kv, kv_erasure, kv_erasure_release, and renewal_lease (online via CREATE INDEX CONCURRENTLY on non-empty PostgreSQL tables) and changes no table or column; a node from before it runs with or without them. It has no data precondition, and up() is re-runnable after its row is deregistered.",
       "proof_test": "postgres_retention_and_renewal_indexes_up_reregisters_after_deregistration",
       "requires_no_rows": null
