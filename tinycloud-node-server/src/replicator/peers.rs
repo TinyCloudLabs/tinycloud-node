@@ -12,7 +12,10 @@
 //!
 //! With `replication.require_peer_approval`, A keeps B `pending` until the
 //! owner accepts it at A ([`Replicator::accept_peer`]).
-use super::{peer_token::PeerToken, PeerAddress, Replicator, SyncSpaceReport, LOG_REQUEST_TIMEOUT};
+use super::{
+    failure_kind, peer_token::PeerToken, PeerAddress, Replicator, SyncSpaceReport,
+    LOG_REQUEST_TIMEOUT,
+};
 use crate::egress::{peer_request, AddressScope};
 use futures::stream::{self, StreamExt as _};
 use reqwest::{Method, Url};
@@ -271,8 +274,8 @@ fn scope(allow_private: bool) -> AddressScope {
     }
 }
 
-fn unavailable(error: impl std::fmt::Display) -> (Status, String) {
-    tracing::info!(%error, "peer registration storage failed");
+fn unavailable<E>(_: E) -> (Status, String) {
+    tracing::info!("peer registration storage failed");
     (
         Status::ServiceUnavailable,
         "peer records are unavailable; retry later".into(),
@@ -333,8 +336,8 @@ impl Replicator {
                 }
                 let _operation = match self.admit_space(space).await {
                     Ok(operation) => operation,
-                    Err(error) => {
-                        tracing::info!(%error, "peer was not remembered");
+                    Err(_) => {
+                        tracing::info!("peer was not remembered");
                         return false;
                     }
                 };
@@ -350,8 +353,8 @@ impl Replicator {
         if self.effective_status(&record) != PeerStatus::Active {
             return false;
         }
-        if let Err(error) = replication_peers::touch(db, &record).await {
-            tracing::info!(%error, "peer last-seen time was not updated");
+        if replication_peers::touch(db, &record).await.is_err() {
+            tracing::info!("peer last-seen time was not updated");
         }
         true
     }
@@ -507,8 +510,8 @@ impl Replicator {
                             running.remove(&space);
                         }
                         // Which space it was is unknown; start over.
-                        Err(error) => {
-                            tracing::info!(%error, "remembered peers sync task failed");
+                        Err(_) => {
+                            tracing::info!("remembered peers sync task failed");
                             tasks.shutdown().await;
                             running.clear();
                         }
@@ -521,7 +524,8 @@ impl Replicator {
             let mut spaces = match replication_peers::spaces_with_address(db).await {
                 Ok(spaces) => spaces,
                 Err(error) => {
-                    tracing::info!(%error, "remembered peers could not be read");
+                    let kind = failure_kind(&error);
+                    tracing::info!(kind, "remembered peers could not be read");
                     continue;
                 }
             };
@@ -584,18 +588,18 @@ impl Replicator {
         let report = match self.sync_space_with(space, peers).await {
             Ok(report) => report,
             Err(error) => {
-                tracing::info!(%space, %error, "remembered peers space pass failed");
+                let kind = failure_kind(error.as_ref());
+                tracing::info!(kind, "remembered peers space pass failed");
                 return None;
             }
         };
         let mut backoff = self.inner.peer_backoff.lock().await;
         for outcome in &report.peers {
             let key = key(&outcome.peer_did);
-            let Some(error) = &outcome.error else {
+            if outcome.error.is_none() {
                 backoff.remove(&key);
                 continue;
-            };
-            tracing::info!(%space, peer_did = %outcome.peer_did, %error, "remembered peer sync failed");
+            }
             let now = Instant::now();
             if backoff.len() >= MAX_BACKOFFS {
                 backoff.retain(|_, wait| wait.until > now);
@@ -732,8 +736,8 @@ impl Replicator {
                     return refuse(Status::Forbidden, "the owner cancelled this approval");
                 }
                 Err(TxError::Db(error)) => return Err(unavailable(error)),
-                Err(error) => {
-                    tracing::info!(%error, "peer approval was not stored");
+                Err(_) => {
+                    tracing::info!("peer approval was not stored");
                     return refuse(Status::Forbidden, "this node cannot accept the approval");
                 }
             }
@@ -788,7 +792,7 @@ impl Replicator {
         let blocked = self.blocked(space).await?;
         if blocked.contains(peer_did) && !blocked.contains(&approved_did) {
             // Blocked before this node knew which key the owner approved for
-            // it: under that key it could come back with another DID.
+            // it: the block covers both.
             let _operation = self.admit_peer_change(space).await?;
             replication_peers::block(db, &space_str, peer_did, &[approved_did])
                 .await
@@ -846,7 +850,7 @@ impl Replicator {
             ANSWER_TTL_SECS,
         )
         .map_err(unavailable)?;
-        tracing::info!(peer_did, status = status.as_str(), "peer registered");
+        tracing::info!(status = status.as_str(), "peer registered");
         Ok(RegisterPeerResponse {
             node_id: signer.host_did().to_string(),
             status: status.as_str().to_string(),
@@ -998,7 +1002,8 @@ impl Replicator {
             .checked_request(method, url, token, json, LOG_REQUEST_TIMEOUT)
             .await
             .map_err(|error| {
-                tracing::info!(%error, "peer node was not reached");
+                let kind = failure_kind(error.as_ref());
+                tracing::info!(kind, "peer node was not reached");
                 (
                     Status::BadGateway,
                     "the other node could not be reached".to_string(),
@@ -1128,21 +1133,31 @@ impl Replicator {
             return refuse(Status::NotFound, NO_SUCH_PEER);
         }
         let _operation = self.admit_peer_change(space).await?;
+        let db = self.inner.tinycloud.connection();
+        let space_str = space.to_string();
         let blocked = self.blocked(space).await?;
+        // The node itself first: looking up its keys can take a while in a
+        // space with many grants.
+        let full = || refuse(Status::Conflict, "this space has too many blocked nodes");
+        if !replication_peers::block(db, &space_str, peer_did, &[])
+            .await
+            .map_err(unavailable)?
+        {
+            return full();
+        }
         let approved = self
             .inner
             .tinycloud
             .approved_host_dids(space, peer_did, &blocked, MAX_BLOCKED_PER_SPACE)
             .await
             .map_err(unavailable)?;
-        let db = self.inner.tinycloud.connection();
-        if replication_peers::block(db, &space.to_string(), peer_did, &approved)
+        if replication_peers::block(db, &space_str, peer_did, &approved)
             .await
             .map_err(unavailable)?
         {
             Ok(())
         } else {
-            refuse(Status::Conflict, "this space has too many blocked nodes")
+            full()
         }
     }
 }

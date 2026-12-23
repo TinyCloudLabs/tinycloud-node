@@ -294,8 +294,7 @@ pub async fn forget<C: ConnectionTrait>(db: &C, space: &str, peer_did: &str) -> 
 }
 
 /// Block `peer_did`, known or not, together with the DIDs the owner
-/// `approved` for it, so that it cannot return under another DID. `false`
-/// when the space's blocked DIDs are full.
+/// `approved` for it. `false` when the space's blocked DIDs are full.
 pub async fn block<C: ConnectionTrait>(
     db: &C,
     space: &str,

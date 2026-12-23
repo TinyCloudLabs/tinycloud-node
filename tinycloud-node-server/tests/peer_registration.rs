@@ -9,6 +9,7 @@ use serde_json::{json, Value};
 use sha3::{Digest, Keccak256};
 use std::collections::BTreeMap;
 use std::net::TcpListener;
+use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
 use tempfile::TempDir;
 use time::OffsetDateTime;
@@ -43,6 +44,47 @@ use tinycloud_sdk_wasm::{
     host::{generate_host_siwe_message, siwe_to_delegation_headers, SignedMessage},
     session::{complete_session_setup, prepare_session, SignedSession},
 };
+
+/// What the node's own code logs at the production level, from every test in
+/// this file.
+#[derive(Clone, Default)]
+struct Logs(std::sync::Arc<Mutex<Vec<u8>>>);
+
+static LOGS: LazyLock<Logs> = LazyLock::new(|| {
+    let logs = Logs::default();
+    let collector = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_env_filter("off,tinycloud=info,tinycloud_core=info")
+        .with_writer(logs.clone())
+        .finish();
+    tracing::subscriber::set_global_default(collector).expect("the first subscriber");
+    logs
+});
+
+impl Logs {
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
+    }
+}
+
+impl std::io::Write for Logs {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Logs {
+    type Writer = Logs;
+
+    fn make_writer(&'a self) -> Logs {
+        self.clone()
+    }
+}
 
 const HOST: &str = "tinycloud.space/host";
 const PEERS: &str = "tinycloud.space/peers";
@@ -128,6 +170,7 @@ impl Node {
     }
 
     async fn start_on(ip: &str, configure: impl FnOnce(&mut Config, &str)) -> Result<Node> {
+        LazyLock::force(&LOGS);
         let secret: [u8; 32] = rand::random();
         let port = TcpListener::bind((ip, 0))?.local_addr()?.port();
         let url = format!("http://{ip}:{port}");
@@ -1543,6 +1586,54 @@ async fn connect_says_why_the_other_node_refused() -> Result<()> {
     for node in [off, unnamed, empty, b] {
         node.stop().await;
     }
+    Ok(())
+}
+
+/// Production logs are public (TC-961): registering, a failed connect and a
+/// failed sync are logged without the space, a node or an address.
+#[tokio::test]
+async fn the_log_names_no_space_node_or_address() -> Result<()> {
+    let (a, b) = tokio::try_join!(Node::start(|_, _| {}), Node::start(|_, _| {}))?;
+    let owner = Owner::new()?;
+    owner.host_on(&a).await?;
+    owner.host_on(&b).await?;
+    let (status, answer) = owner.connect(&b, &a).await?;
+    assert_eq!(status, 200, "{answer}");
+    owner.put(&a, "from-a", "one").await?;
+    owner.arrives(&b, "from-a", "one").await?;
+
+    // Nothing answers at this address.
+    let closed = format!("http://{}", TcpListener::bind("127.0.0.1:0")?.local_addr()?);
+    let body = json!({ "url": closed });
+    let (status, answer) = owner
+        .call(&b, reqwest::Method::POST, "/connect", Some(body))
+        .await?;
+    assert_eq!(status, 502, "{answer}");
+
+    a.stop().await;
+    let logged = |line: &str| LOGS.text().contains(line);
+    wait_for("the failed sync", || async {
+        Ok(logged("remembered peer sync failed kind=\"connection\""))
+    })
+    .await?;
+    assert!(logged("peer registered"));
+    assert!(logged("peer node was not reached"));
+
+    // Also in the lines of the tests that ran so far.
+    let logs = LOGS.text();
+    for private in [
+        "tinycloud:key:",
+        "tinycloud:pkh:",
+        "z6Mk",
+        "0x",
+        "://",
+        "127.0.0",
+    ] {
+        let line = logs.lines().find(|line| line.contains(private));
+        assert!(line.is_none(), "{private} in the log: {line:?}");
+    }
+
+    b.stop().await;
     Ok(())
 }
 

@@ -27,7 +27,7 @@ use tinycloud_core::models::{
 use tinycloud_core::registry_admission::{RegistryAdmission, RegistryError};
 use tinycloud_core::replication_peers::{self, PeerStatus};
 use tinycloud_core::sea_orm::{
-    sea_query::OnConflict, ActiveValue, ColumnTrait, EntityTrait, QueryFilter, QueryOrder,
+    sea_query::OnConflict, ActiveValue, ColumnTrait, DbErr, EntityTrait, QueryFilter, QueryOrder,
     QuerySelect,
 };
 use tinycloud_core::space_purge_fence::{FenceError, SpaceOperation};
@@ -36,7 +36,7 @@ use tinycloud_core::{PendingRevocationPrune, ReplicatedAuthDisposition, Replicat
 use tokio::sync::Mutex;
 
 use crate::config::ReplicationConfig;
-use crate::egress::EgressPolicy;
+use crate::egress::{EgressError, EgressPolicy, SendError};
 use crate::quota::QuotaCache;
 use crate::routes::compute::{
     check_replicated_binding, store_replicated_binding, ReplicatedBindingOutcome,
@@ -398,10 +398,12 @@ impl Replicator {
             None
         };
         if config.enabled {
-            for peer in config.peers.iter().filter(|peer| peer.spaces.is_empty()) {
+            let unused = config.peers.iter().filter(|peer| peer.spaces.is_empty());
+            let unused = unused.count();
+            if unused > 0 {
                 tracing::info!(
-                    peer_did = %peer.did,
-                    "replication peer has no spaces; list space IDs or \"*\" to replicate with it"
+                    peers = unused,
+                    "replication peers have no spaces; list space IDs or \"*\" to replicate with them"
                 );
             }
         }
@@ -576,7 +578,7 @@ impl Replicator {
             Ok(blocked) => blocked,
             // A block that cannot be read must not be passed over.
             Err(err) => {
-                tracing::info!(%err, "peer record lookup failed");
+                tracing::info!(kind = failure_kind(&err), "peer record lookup failed");
                 return PeerAuthorization::Denied;
             }
         };
@@ -641,7 +643,8 @@ impl Replicator {
         let records = match replication_peers::list(db, &space_str).await {
             Ok(records) => records,
             Err(err) => {
-                tracing::info!(%err, "peer records could not be read; nothing is pulled");
+                let kind = failure_kind(&err);
+                tracing::info!(kind, "peer records could not be read; nothing is pulled");
                 return Vec::new();
             }
         };
@@ -712,7 +715,7 @@ impl Replicator {
                     skipped: 0,
                     auth_applied: 0,
                     last_host_seq: 0,
-                    error: Some(format!("{err:#}")),
+                    error: Some(sync_failure(peer_url, &err)),
                 },
             };
             outcomes.push(outcome);
@@ -735,7 +738,7 @@ impl Replicator {
                         outcome.auth_applied += retried.applied;
                         outcome.skipped += retried.skipped;
                     }
-                    Err(err) => outcome.error = Some(format!("{err:#}")),
+                    Err(err) => outcome.error = Some(sync_failure(peer_url, &err)),
                 }
             }
         }
@@ -827,7 +830,8 @@ impl Replicator {
             match self.sync_space_with(&space, peers).await {
                 Ok(report) => reports.push(report),
                 Err(err) => {
-                    tracing::info!(space = %space, %err, "host-replicator space pass failed");
+                    let kind = failure_kind(err.as_ref());
+                    tracing::info!(kind, "host-replicator space pass failed");
                 }
             }
         }
@@ -876,14 +880,18 @@ impl Replicator {
             tokio::select! {
                 _ = interval.tick() => {
                     if let Err(err) = self.sync_configured_once().await {
-                        tracing::info!(%err, "host-replicator sync pass failed");
+                        let kind = failure_kind(err.as_ref());
+                        tracing::info!(kind, "host-replicator sync pass failed");
                     }
                 }
                 _ = prune.tick() => {
                     match self.prune_once().await {
                         Ok(0) => {}
                         Ok(removed) => tracing::info!(removed, "host log entries pruned"),
-                        Err(err) => tracing::info!(%err, "host log pruning failed"),
+                        Err(err) => {
+                            let kind = failure_kind(err.as_ref());
+                            tracing::info!(kind, "host log pruning failed");
+                        }
                     }
                     match self.prune_pending_revocations_once().await {
                         Ok(prune) if prune.removed > 0 => tracing::info!(
@@ -892,7 +900,10 @@ impl Replicator {
                             "kept revocations pruned"
                         ),
                         Ok(_) => {}
-                        Err(err) => tracing::info!(%err, "kept revocation pruning failed"),
+                        Err(err) => {
+                            let kind = failure_kind(err.as_ref());
+                            tracing::info!(kind, "kept revocation pruning failed");
+                        }
                     }
                 }
                 _ = &mut shutdown => break,
@@ -963,7 +974,6 @@ impl Replicator {
             .await?;
             let Some((log_page, bytes)) = page else {
                 tracing::info!(
-                    peer_did,
                     after_seq = cursor,
                     "peer pruned the host log entries this node still needs; \
                      replication from it stays behind until resynced"
@@ -1003,7 +1013,6 @@ impl Replicator {
                                 .context(format!("peer log verification failed ({restart_err:#})"))
                         })?;
                     tracing::info!(
-                        peer_did,
                         previous_host_seq = cursor,
                         "peer host log was started again; pulling it from the beginning"
                     );
@@ -1038,13 +1047,7 @@ impl Replicator {
             self.check_still_a_peer(space, peer_did, peer_url).await?;
             let mut checked = Instant::now();
             let ingest = self
-                .ingest_auth_objects(
-                    space,
-                    peer_did,
-                    peer_url,
-                    &log_page.entries,
-                    &log_page.auth_objects,
-                )
+                .ingest_auth_objects(space, peer_url, &log_page.entries, &log_page.auth_objects)
                 .await?;
             total_applied += ingest.applied;
             total_auth_applied += ingest.applied;
@@ -1070,7 +1073,6 @@ impl Replicator {
             for entry in &log_page.entries {
                 if hold_at.is_some_and(|seq| entry.host_seq >= seq) {
                     tracing::info!(
-                        peer_did,
                         host_seq = entry.host_seq,
                         "replication from this peer waits for its pending auth entries"
                     );
@@ -1111,7 +1113,6 @@ impl Replicator {
                                 // Info level until the log schema registers a
                                 // replication event_code for warn lines.
                                 tracing::info!(
-                                    peer_did,
                                     host_seq = entry.host_seq,
                                     entry_stamp_ms = entry.stamp.l,
                                     max_future_drift_ms = MAX_FUTURE_DRIFT_MS,
@@ -1130,7 +1131,6 @@ impl Replicator {
                             }
                             Err(err) if err.downcast_ref::<BlobTooLarge>().is_some() => {
                                 tracing::info!(
-                                    peer_did,
                                     host_seq = entry.host_seq,
                                     max_bytes = MAX_REPLICATED_BLOB_BYTES,
                                     "skipping replicated KV value larger than this node pulls"
@@ -1156,7 +1156,6 @@ impl Replicator {
                         {
                             Ok(ComputeEntryOutcome::DeferredClockAhead) => {
                                 tracing::info!(
-                                    peer_did,
                                     host_seq = entry.host_seq,
                                     entry_stamp_ms = entry.stamp.l,
                                     max_future_drift_ms = MAX_FUTURE_DRIFT_MS,
@@ -1331,7 +1330,6 @@ impl Replicator {
     async fn ingest_auth_objects(
         &self,
         space: &SpaceId,
-        peer_did: &str,
         peer_url: &PeerAddress,
         entries: &[HostLogEntry],
         auth_objects: &[LogAuthObject],
@@ -1342,14 +1340,14 @@ impl Replicator {
 
         for entry in entries.iter().filter(|e| e.kind == HOST_LOG_KIND_AUTH) {
             let Ok(auth) = serde_json::from_str::<AuthLogPayload>(&entry.payload_json) else {
-                skip_auth_entry(peer_did, entry.host_seq, "invalid auth payload");
+                skip_auth_entry(entry.host_seq, "invalid auth payload");
                 ingest.skipped += 1;
                 continue;
             };
             let bytes = match auth_object_bytes(&auth, auth_objects) {
                 Ok(bytes) => bytes,
                 Err(reason) => {
-                    skip_auth_entry(peer_did, entry.host_seq, &reason);
+                    skip_auth_entry(entry.host_seq, reason);
                     ingest.skipped += 1;
                     continue;
                 }
@@ -1357,8 +1355,8 @@ impl Replicator {
             match auth.auth_kind.as_str() {
                 "delegation" => delegations.push((entry.host_seq, auth, bytes)),
                 "revocation" => revocations.push((entry.host_seq, auth, bytes)),
-                kind => {
-                    skip_auth_entry(peer_did, entry.host_seq, &format!("unknown kind {kind}"));
+                _ => {
+                    skip_auth_entry(entry.host_seq, "unknown kind");
                     ingest.skipped += 1;
                 }
             }
@@ -1390,7 +1388,7 @@ impl Replicator {
             }
             if deferred.len() == before {
                 for ((seq, auth, _), (disposition, err)) in deferred.into_iter().zip(errors) {
-                    settle_auth_failure(peer_did, seq, auth, disposition, &err, &mut ingest)?;
+                    settle_auth_failure(seq, auth, disposition, &err, &mut ingest)?;
                 }
                 break;
             }
@@ -1401,19 +1399,12 @@ impl Replicator {
             match self.apply_revocation(peer_url, &raw).await {
                 Ok(ReplicatedRevocation::Applied(_)) => ingest.applied += 1,
                 Ok(ReplicatedRevocation::Kept { pending }) => {
-                    kept_revocation(peer_did, seq, pending);
+                    kept_revocation(seq, pending);
                     ingest.kept += 1;
                 }
                 Err(err) => {
                     let disposition = err.replicated_auth_disposition();
-                    settle_auth_failure(
-                        peer_did,
-                        seq,
-                        auth,
-                        disposition,
-                        &err.to_string(),
-                        &mut ingest,
-                    )?;
+                    settle_auth_failure(seq, auth, disposition, &err.to_string(), &mut ingest)?;
                 }
             }
         }
@@ -1494,7 +1485,6 @@ impl Replicator {
             .exec_without_returning(conn)
             .await?;
             tracing::info!(
-                peer_did,
                 host_seq = seq,
                 "replicated auth entry waits for its target; it is retried on later passes"
             );
@@ -1570,11 +1560,7 @@ impl Replicator {
             .fetch_pending_object(space, peer_did, peer_url, row)
             .await?
         else {
-            skip_auth_entry(
-                peer_did,
-                row.host_seq,
-                "auth object no longer served by peer",
-            );
+            skip_auth_entry(row.host_seq, "auth object no longer served by peer");
             peer_pending_auth::Entity::delete_by_id(key)
                 .exec(conn)
                 .await?;
@@ -1594,7 +1580,7 @@ impl Replicator {
                 // Kept until its delegation is stored: it no longer needs
                 // this entry, nor a retry limit.
                 Ok(ReplicatedRevocation::Kept { pending }) => {
-                    kept_revocation(peer_did, row.host_seq, pending);
+                    kept_revocation(row.host_seq, pending);
                     peer_pending_auth::Entity::delete_by_id(key)
                         .exec(conn)
                         .await?;
@@ -1615,11 +1601,7 @@ impl Replicator {
         };
         match err.replicated_auth_disposition() {
             ReplicatedAuthDisposition::Skip => {
-                skip_auth_entry(
-                    peer_did,
-                    row.host_seq,
-                    &format!("{} not applied: {err}", row.auth_kind),
-                );
+                skip_auth_entry(row.host_seq, "not applied");
                 peer_pending_auth::Entity::delete_by_id(key)
                     .exec(conn)
                     .await?;
@@ -1629,14 +1611,7 @@ impl Replicator {
                 let attempts = row.attempts.saturating_add(1);
                 let max_attempts = self.inner.config.pending_auth_max_attempts;
                 if u32::try_from(attempts).unwrap_or(u32::MAX) >= max_attempts {
-                    skip_auth_entry(
-                        peer_did,
-                        row.host_seq,
-                        &format!(
-                            "{} still not applied after {attempts} retries: {err}",
-                            row.auth_kind
-                        ),
-                    );
+                    skip_auth_entry(row.host_seq, "still not applied after the last retry");
                     peer_pending_auth::Entity::delete_by_id(key)
                         .exec(conn)
                         .await?;
@@ -1911,18 +1886,18 @@ impl Replicator {
         }
         let Ok(payload) = serde_json::from_str::<ComputeBindingLogPayload>(&entry.payload_json)
         else {
-            skip_compute_entry(peer_did, entry.host_seq, "invalid compute payload");
+            skip_compute_entry(entry.host_seq, "invalid compute payload");
             return Ok(ComputeEntryOutcome::Skipped);
         };
         let limits = self.inner.space_limits.as_ref();
         if peer_url.recorded && limits.is_some_and(|limits| !limits.compute.enabled) {
-            skip_compute_entry(peer_did, entry.host_seq, "compute is off on this node");
+            skip_compute_entry(entry.host_seq, "compute is off on this node");
             return Ok(ComputeEntryOutcome::Skipped);
         }
         let binding = match check_replicated_binding(tinycloud, space, peer_did, &payload).await? {
             Ok(binding) => binding,
             Err(reason) => {
-                skip_compute_entry(peer_did, entry.host_seq, &reason);
+                skip_compute_entry(entry.host_seq, &reason);
                 return Ok(ComputeEntryOutcome::Skipped);
             }
         };
@@ -1944,7 +1919,7 @@ impl Replicator {
                     .check_compute_limits(space, &payload.function_cid, size)
                     .await?
                 {
-                    skip_compute_entry(peer_did, entry.host_seq, &reason);
+                    skip_compute_entry(entry.host_seq, &reason);
                     return Ok(ComputeEntryOutcome::Skipped);
                 }
                 self.check_storage(space, size).await?;
@@ -1961,7 +1936,7 @@ impl Replicator {
             {
                 Some(bytes) => Some(bytes),
                 None => {
-                    skip_compute_entry(peer_did, entry.host_seq, "artifact unavailable from peer");
+                    skip_compute_entry(entry.host_seq, "artifact unavailable from peer");
                     return Ok(ComputeEntryOutcome::Skipped);
                 }
             }
@@ -1987,11 +1962,7 @@ impl Replicator {
                         bail!("replicated binding root waits for its parents: {err}");
                     }
                     ReplicatedAuthDisposition::Skip => {
-                        skip_compute_entry(
-                            peer_did,
-                            entry.host_seq,
-                            "binding root is refused on this host",
-                        );
+                        skip_compute_entry(entry.host_seq, "binding root is refused on this host");
                         return Ok(ComputeEntryOutcome::Skipped);
                     }
                 }
@@ -2017,7 +1988,6 @@ impl Replicator {
             }
             ReplicatedBindingOutcome::RootConflict => {
                 skip_compute_entry(
-                    peer_did,
                     entry.host_seq,
                     "binding root is stored here for another binding",
                 );
@@ -2114,14 +2084,51 @@ impl Replicator {
     }
 }
 
+/// What kind of failure `error` is, for the log. Its own text can name a
+/// space, a node or an address, and production logs are public (TC-961).
+fn failure_kind(error: &(dyn std::error::Error + 'static)) -> &'static str {
+    let mut next = Some(error);
+    while let Some(error) = next {
+        let request = match error.downcast_ref::<SendError>() {
+            Some(SendError::Policy(_)) => return "address",
+            Some(SendError::Timeout) => return "timeout",
+            Some(SendError::Transport(error)) => Some(error),
+            _ => error.downcast_ref::<reqwest::Error>(),
+        };
+        if let Some(error) = request {
+            return match error {
+                error if error.is_timeout() => "timeout",
+                error if error.is_connect() => "connection",
+                _ => "request",
+            };
+        }
+        if error.is::<EgressError>() {
+            return "address";
+        }
+        if error.is::<DbErr>() {
+            return "storage";
+        }
+        if error.is::<HostLogVerifyError>() {
+            return "log verification";
+        }
+        next = error.source();
+    }
+    "other"
+}
+
+/// The error a sync report carries. For a remembered peer the log gets its
+/// kind; the report itself never reaches the log.
+fn sync_failure(peer: &PeerAddress, error: &anyhow::Error) -> String {
+    if peer.recorded {
+        let kind = failure_kind(error.as_ref());
+        tracing::info!(kind, "remembered peer sync failed");
+    }
+    format!("{error:#}")
+}
+
 /// Log a `compute` entry that can never apply here; the cursor moves past it.
-fn skip_compute_entry(peer_did: &str, host_seq: i64, reason: &str) {
-    tracing::info!(
-        peer_did,
-        host_seq,
-        reason,
-        "skipping replicated compute binding"
-    );
+fn skip_compute_entry(host_seq: i64, reason: &str) {
+    tracing::info!(host_seq, reason, "skipping replicated compute binding");
 }
 
 /// The signed bytes an `auth` entry names, checked against the content hash
@@ -2129,22 +2136,21 @@ fn skip_compute_entry(peer_did: &str, host_seq: i64, reason: &str) {
 fn auth_object_bytes(
     auth: &AuthLogPayload,
     auth_objects: &[LogAuthObject],
-) -> std::result::Result<Vec<u8>, String> {
+) -> std::result::Result<Vec<u8>, &'static str> {
     let object = auth_objects
         .iter()
         .find(|obj| obj.cid == auth.cid && obj.auth_kind == auth.auth_kind)
-        .ok_or_else(|| "auth object not served by peer".to_string())?;
+        .ok_or("auth object not served by peer")?;
     let bytes = base64::decode_config(&object.raw_b64, base64::URL_SAFE_NO_PAD)
-        .map_err(|_| "invalid auth object encoding".to_string())?;
+        .map_err(|_| "invalid auth object encoding")?;
     if hex::encode(Vec::<u8>::from(tinycloud_core::hash::hash(&bytes))) != auth.object_id_hex {
-        return Err("auth object does not match its log entry".to_string());
+        return Err("auth object does not match its log entry");
     }
     Ok(bytes)
 }
 
 /// Settle an `auth` entry whose object did not apply.
 fn settle_auth_failure(
-    peer_did: &str,
     host_seq: i64,
     auth: AuthLogPayload,
     disposition: ReplicatedAuthDisposition,
@@ -2153,11 +2159,7 @@ fn settle_auth_failure(
 ) -> Result<()> {
     match disposition {
         ReplicatedAuthDisposition::Skip => {
-            skip_auth_entry(
-                peer_did,
-                host_seq,
-                &format!("{} not applied: {err}", auth.auth_kind),
-            );
+            skip_auth_entry(host_seq, "not applied");
             ingest.skipped += 1;
         }
         ReplicatedAuthDisposition::Retry => ingest.retry.push((host_seq, auth)),
@@ -2206,15 +2208,14 @@ fn stamp_key(stamp: &HlcStamp) -> (i64, u32) {
 
 /// A pulled revocation whose delegation is not stored yet was kept, to be
 /// applied when that delegation is stored.
-fn kept_revocation(peer_did: &str, host_seq: i64, pending: u64) {
+fn kept_revocation(host_seq: i64, pending: u64) {
     tracing::info!(
-        peer_did,
         host_seq,
         pending,
         "kept replicated revocation until its delegation arrives"
     );
 }
 
-fn skip_auth_entry(peer_did: &str, host_seq: i64, reason: &str) {
-    tracing::info!(peer_did, host_seq, reason, "skipping replicated auth entry");
+fn skip_auth_entry(host_seq: i64, reason: &'static str) {
+    tracing::info!(host_seq, reason, "skipping replicated auth entry");
 }

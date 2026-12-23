@@ -456,9 +456,8 @@ pub enum AddressScope {
     /// Public addresses and the private, loopback, link-local and CGNAT
     /// classes, for an operator-configured destination on a private network.
     AllowPrivate,
-    /// As [`Self::AllowPrivate`] without link-local addresses, where hosting
-    /// providers answer with a machine's own credentials. For addresses that
-    /// came from another node.
+    /// As [`Self::AllowPrivate`] without link-local addresses. For addresses
+    /// that came from another node.
     PeerNetwork,
 }
 
@@ -671,8 +670,8 @@ impl EgressRequest {
 /// returns the response unread. Plain `http` is allowed only when the
 /// destination was vetted with [`AddressScope::PeerNetwork`] and every one of
 /// its addresses is private: a node on the operator's own network. The request
-/// does not hold up a refresh of the internal endpoints, since any owner can
-/// choose a peer that answers slowly.
+/// does not hold up a refresh of the internal endpoints, however long the
+/// other node takes to answer.
 pub async fn peer_request(
     policy: Arc<EgressPolicy>,
     destination: VettedDestination,
