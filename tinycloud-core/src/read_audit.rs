@@ -4131,5 +4131,4 @@ mod tests {
 }
 
 #[cfg(test)]
-#[path = "read_audit_pr3_tests.rs"]
-mod read_audit_pr3_tests;
+mod pr3_tests;

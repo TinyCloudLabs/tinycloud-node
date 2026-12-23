@@ -57,12 +57,15 @@ pub(crate) struct CachedDelegationNode {
 
 impl CachedDelegationNode {
     pub(crate) fn new(
-        model: delegation::Model,
+        mut model: delegation::Model,
         abilities: Vec<abilities::Model>,
         parents: Vec<Hash>,
         lock_alias: Option<Hash>,
         mode: delegation_mode::StoredDelegationMode,
     ) -> Self {
+        // `first_seen_at` is mutable DB metadata fetched on every Primary
+        // validity query; never retain it in the immutable node cache.
+        model.first_seen_at = None;
         let facts_bytes = model
             .facts
             .as_ref()
@@ -392,7 +395,6 @@ impl AuthGraphCache {
             load_primary_validity(primary_db, &nodes, &dids, identity, required_spaces, replay)
                 .await?;
         self.validity_checks.fetch_add(1, Ordering::Relaxed);
-        self.hits.fetch_add(1, Ordering::Relaxed);
 
         let mut parents = HashMap::with_capacity(resolved.len());
         let mut delegations = HashMap::with_capacity(resolved.len());
@@ -400,6 +402,15 @@ impl AuthGraphCache {
         let mut modes = HashMap::with_capacity(resolved.len());
         let mut lock_aliases = HashMap::new();
         for (id, cached) in resolved {
+            let Some(&first_seen_at) = validity.first_seen_at.get(&id) else {
+                let mut shard = self.shard_for(&id).lock();
+                if let Some(evicted) = shard.lru.pop(&id) {
+                    shard.bytes = shard.bytes.saturating_sub(evicted.estimated_bytes);
+                }
+                drop(shard);
+                self.misses.fetch_add(1, Ordering::Relaxed);
+                return Ok(None);
+            };
             if !cached.parents.is_empty() {
                 parents.insert(id, cached.parents.clone());
             }
@@ -410,8 +421,11 @@ impl AuthGraphCache {
                 lock_aliases.insert(id, canonical);
             }
             modes.insert(id, cached.mode);
-            delegations.insert(id, cached.model.clone());
+            let mut model = cached.model.clone();
+            model.first_seen_at = first_seen_at;
+            delegations.insert(id, model);
         }
+        self.hits.fetch_add(1, Ordering::Relaxed);
         let renewal_effective_ends = effective_ends(
             &parents,
             &delegations,

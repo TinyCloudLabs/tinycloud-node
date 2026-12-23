@@ -573,7 +573,7 @@ async fn run_read_replay_batcher(
                     error_class = tinycloud_core::db_pool::transient_error_class(&error)
                         .unwrap_or("database"),
                     batch_size = batch.len(),
-                    "batched invocation replay insert failed"
+                    "invocation replay insert failed"
                 );
                 // Fail closed: no caller in the failed batch may proceed, and
                 // uncertain failures stay `outcome_unknown` (never retried fresh).
@@ -585,7 +585,7 @@ async fn run_read_replay_batcher(
                 tracing::warn!(
                     error_class = "replay_batch_timeout",
                     batch_size = batch.len(),
-                    "batched invocation replay insert timed out after send"
+                    "invocation replay insert failed"
                 );
                 for cmd in batch {
                     let _ = cmd.result.send(Err(InvocationReplayError::Failed {

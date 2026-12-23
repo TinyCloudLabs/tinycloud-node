@@ -503,7 +503,7 @@ async fn run_webhook_dispatcher_loop(dispatcher: WebhookDispatcher, idle_poll: D
                     }
                     Ok(next) => (wake_delay(next, idle_poll), true),
                     Err(_) => {
-                        tracing::warn!("webhook dispatcher next-wake check failed");
+                        tracing::warn!(stage = "next_wake", "webhook dispatcher loop failed");
                         (ERROR_RETRY_INTERVAL.min(idle_poll), false)
                     }
                 },
@@ -526,7 +526,7 @@ async fn run_webhook_dispatcher_loop(dispatcher: WebhookDispatcher, idle_poll: D
                 }
                 Ok(next) => (wake_delay(next, idle_poll), true),
                 Err(_) => {
-                    tracing::warn!("webhook dispatcher idle probe failed");
+                    tracing::warn!(stage = "idle_probe", "webhook dispatcher loop failed");
                     (ERROR_RETRY_INTERVAL.min(idle_poll), false)
                 }
             }

@@ -301,7 +301,8 @@ async fn process_candidate_page(
         Err(_) => {
             ::tracing::warn!(
                 event = "renewal_scheduler_batch_revocation_check_failed",
-                "batched primary revocation check failed; retrying shortly"
+                code = "renewal_db_unavailable",
+                "internal renewal scheduler pass failed"
             );
             record_earliest_due(
                 earliest_due_at,
