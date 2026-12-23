@@ -4087,7 +4087,8 @@ async fn postgres_retention_prune_bounds_lock_hold_across_statements() {
 
 /// A slow family at the front of a batch does not use up every sweep: with a
 /// budget too short to get past it in one sweep, later sweeps with the same
-/// cursor leave it out and delete the family behind it.
+/// cursor leave it out and delete the family behind it. It is tried again once
+/// discovery starts over.
 #[tokio::test]
 async fn postgres_retention_prune_slow_family_does_not_stall_later_sweeps() {
     let Some(pg) = crate::test_support::PostgresTestDatabase::migrated_through(
@@ -4108,19 +4109,19 @@ async fn postgres_retention_prune_slow_family_does_not_stall_later_sweeps() {
     };
     let mut cursor = super::retention_prune::DiscoveryCursor::default();
     for _ in 0..4 {
-        super::retention_prune::prune_expired_delegations_paced_from(
-            &pg.conn,
-            f.cutoff,
-            f.now,
-            Duration::seconds(60),
-            100,
-            5,
-            pacing,
-            &mut cursor,
-        )
-        .await
-        .unwrap();
+        sweep_from(&pg.conn, &f, pacing, &mut cursor).await;
     }
     assert!(exists(&pg.conn, ids[0]).await);
     assert!(!exists(&pg.conn, ids[1]).await);
+
+    // Discovery has started over by now or does so within two sweeps, and
+    // tries the family again.
+    pg.conn
+        .execute_unprepared("DROP TRIGGER slow_delete ON delegation")
+        .await
+        .unwrap();
+    for _ in 0..2 {
+        sweep_from(&pg.conn, &f, pacing, &mut cursor).await;
+    }
+    assert!(!exists(&pg.conn, ids[0]).await);
 }
