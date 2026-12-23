@@ -192,7 +192,7 @@ pub(crate) async fn read<C: ConnectionTrait>(
         }
         cached.insert(space.clone(), rows);
     }
-    let heads = resolve(db, spaces, &next_seqs, cached).await?;
+    let heads = plan_heads(db, spaces, &next_seqs, cached).await?;
     Ok((next_seqs, heads))
 }
 
@@ -741,7 +741,7 @@ mod tests {
         );
 
         let tx = conn.begin().await.unwrap();
-        let (next, heads) = current(&tx, &[wrap(&owner.space)]).await.unwrap();
+        let (next, heads) = read(&tx, &[wrap(&owner.space)]).await.unwrap();
         tx.rollback().await.unwrap();
         assert_eq!(next, HashMap::from([(wrap(&owner.space), 4)]));
         assert_eq!(

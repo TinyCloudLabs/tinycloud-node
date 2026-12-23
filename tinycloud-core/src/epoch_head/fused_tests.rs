@@ -40,9 +40,10 @@ fn drain(log: &Log) -> Vec<String> {
 
 /// The epoch bookkeeping statements among `statements`, by what they are.
 fn kinds(statements: &[String]) -> Vec<&'static str> {
-    const LEADS: [(&str, &str); 9] = [
+    const LEADS: [(&str, &str); 10] = [
         ("SELECT v.column1 AS space", "fused read"),
         ("WITH epoch_ins", "fused write"),
+        (r#"SELECT "newest"."max_seq""#, "max seq + heads"),
         (r#"SELECT MAX("event_order"."seq")"#, "max seq"),
         (r#"SELECT "epoch_head"."space""#, "heads"),
         (r#"INSERT INTO "epoch" ("#, "insert epoch"),
@@ -279,8 +280,8 @@ async fn postgres_a_put_is_one_read_and_one_write_statement() {
     assert!(crate::db_pool::is_read_only_statement(read), "{read}");
 }
 
-/// SQLite keeps the per-table statements, in their old order: MAX(seq), the
-/// cached heads, the epoch, the head, the edge, the event.
+/// SQLite keeps the per-table write statements (and origin/main's combined
+/// `next_seq_and_cached` read), in order: max seq + heads, epoch, head, edge, event.
 #[tokio::test]
 async fn sqlite_a_put_keeps_the_per_table_statements() {
     let (db, log) = sqlite_db().await;
@@ -292,8 +293,7 @@ async fn sqlite_a_put_keeps_the_per_table_statements() {
     assert_eq!(
         kinds(&drain(&log)),
         [
-            "max seq",
-            "heads",
+            "max seq + heads",
             "insert epoch",
             "insert head",
             "insert event"
@@ -303,8 +303,7 @@ async fn sqlite_a_put_keeps_the_per_table_statements() {
     assert_eq!(
         kinds(&drain(&log)),
         [
-            "max seq",
-            "heads",
+            "max seq + heads",
             "insert epoch",
             "update head",
             "insert order",

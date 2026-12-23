@@ -5018,7 +5018,7 @@ where
 
         let (write_seq, write_epoch) = if won_lww {
             let (mut max_seqs, mut heads) =
-                crate::epoch_head::current(&tx, std::slice::from_ref(&space_wrap)).await?;
+                crate::epoch_head::read(&tx, std::slice::from_ref(&space_wrap)).await?;
             let seq = max_seqs.remove(&entry.space).unwrap_or(0);
             let parents = heads.parents.remove(&entry.space).unwrap_or_default();
             let epoch =
