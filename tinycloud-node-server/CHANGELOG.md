@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.26.53](https://github.com/TinyCloudLabs/tinycloud-node/compare/v1.26.52...v1.26.53) - 2026-12-23
+
+### Changed
+
+- *(database)* On PostgreSQL, KV writes and deletes, delegation saves and host log appends are sent as fewer, set-based statements inside the same commit transactions, and a pooled connection that is known to be clean and idle is returned without a ping. What is stored is unchanged ([#842](https://github.com/TinyCloudLabs/tinycloud-node/pull/842))
+- *(retention)* On PostgreSQL, the expired-delegation prune reads expired delegations in `(expiry, id)` order and continues from its position in the next sweep, and the parent-edge prune checks `current_kv` for a whole window in one query. Which delegations are deleted is unchanged. Migration `m20261223_000000_retention_indexes` covers three performance-only indexes: created on an empty table, otherwise built by the operator (`docs/releasing.md`, section "Retention indexes"); the node boots without them ([#931](https://github.com/TinyCloudLabs/tinycloud-node/pull/931))
+
 ## [1.26.52](https://github.com/TinyCloudLabs/tinycloud-node/compare/v1.26.51...v1.26.52) - 2026-12-22
 
 ### Changed
