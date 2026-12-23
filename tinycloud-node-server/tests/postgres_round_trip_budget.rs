@@ -70,6 +70,11 @@
 //! depend on the pool size. The flows then run three times first, so the
 //! statements are prepared.
 //!
+//! A SQL write answers before its webhook lookup has run: the lookup is a
+//! detached task, and an idle pool does not show whether it has started. So a
+//! request that published a database write event is measured until its lookup
+//! is on the wire, and the lookup is counted in every run.
+//!
 //! # Budgets
 //!
 //! Each budget is the count measured when it was last changed, with no slack.
@@ -105,6 +110,7 @@ use rocket::{
     local::asynchronous::{Client, LocalRequest},
 };
 use sha3::{Digest, Keccak256};
+use tinycloud::hooks::{HookRuntime, WriteEvent};
 use tinycloud_auth::{
     cacaos::{
         siwe::{Message, TimeStamp},
@@ -126,6 +132,7 @@ use tinycloud_sdk_wasm::{
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
+    sync::broadcast::{error::TryRecvError, Receiver},
 };
 
 /// Round trips allowed per flow; see the module docs. Each invocation's
@@ -137,8 +144,8 @@ use tokio::{
 /// - sign-in 71 = peer key 0 plus host `/delegate` 18 plus session
 ///   `/delegate` 19 plus account-space SQL write 34, including the `epoch_head`
 ///   cache writes and post-commit `hook_subscription` SELECT and release ping.
-///   The hook lookup runs asynchronously and can fall outside the measured
-///   window, so a run may print 2 fewer. Details: TC-2214
+///   The hook lookup runs after the response and is always inside the measured
+///   window. Details: TC-2214
 /// - kv get 16, including its durable read-audit commit.
 ///
 /// TC-1274: a batch of 100 `kv/get` or `kv/metadata` capabilities is one
@@ -164,11 +171,12 @@ use tokio::{
 /// rows (TC-4642). SQLite and MySQL use the equivalent guarded
 /// multi-statement paths rather than the PostgreSQL-only CTEs.
 ///
-/// SQL write is 18 (16 when the asynchronous hook lookup falls outside the
-/// measured window): the artifact's compare-and-swap UPDATE carries the
-/// revision and checkpoint check and returns the new size, so a WAL-delta save
-/// reads no `database_artifact` row first (TC-4642). The flow runs against a
-/// file-backed database so it saves a WAL delta, as production does.
+/// SQL write is 9, including the `hook_subscription` SELECT that runs after the
+/// response (see the module docs): the artifact's compare-and-swap UPDATE
+/// carries the revision and checkpoint check and returns the new size, so a
+/// WAL-delta save reads no `database_artifact` row first (TC-4642). The flow
+/// runs against a file-backed database so it saves a WAL delta, as production
+/// does.
 ///
 /// Multi-write puts (a multipart `kv/put` of several keys, one invocation):
 /// the two-key rows use the same request shape, so they differ only in how
@@ -185,7 +193,7 @@ use tokio::{
 /// database round trips. Fusion follow-up: TC-2426.
 const BUDGETS: [(&str, u64); 8] = [
     ("sign-in", 32),
-    ("sql write", 8),
+    ("sql write", 9),
     ("kv put", 15),
     ("kv get", 6),
     ("kv batch get", 6),
@@ -658,6 +666,16 @@ impl Window {
             .count() as u64
     }
 
+    /// Whether a request's webhook subscription lookup is in this window. The
+    /// dispatcher's own poll, which is excluded, does not count.
+    fn has_hook_lookup(&self) -> bool {
+        self.round_trips
+            .iter()
+            .filter(|round_trip| round_trip.kind == Kind::Counted)
+            .flat_map(|round_trip| &round_trip.executed)
+            .any(|sql| sql.contains(r#"FROM "hook_subscription""#))
+    }
+
     fn describe(&self, out: &mut String) {
         for round_trip in &self.round_trips {
             let kind = match round_trip.kind {
@@ -740,7 +758,42 @@ impl Node {
         self.settle().await
     }
 
-    /// Dispatch `request` between two settled marks.
+    /// Subscribe to the write events the node publishes.
+    fn write_events(&self) -> Receiver<WriteEvent> {
+        self.client
+            .rocket()
+            .state::<HookRuntime>()
+            .expect("the node manages its HookRuntime")
+            .bus()
+            .subscribe()
+    }
+
+    /// Wait until the webhook lookup of a database write is on the wire. The
+    /// node publishes the write's events before it answers, but looks up their
+    /// subscriptions in a detached task, which may not have asked the pool for
+    /// a connection yet. A KV write looks them up in its own transaction.
+    async fn await_hook_lookup(&self, events: &mut Receiver<WriteEvent>, mark: Mark) -> Result<()> {
+        let mut database_write = false;
+        loop {
+            match events.try_recv() {
+                Ok(event) => database_write |= event.service != "kv",
+                Err(TryRecvError::Lagged(_)) => {}
+                Err(TryRecvError::Empty | TryRecvError::Closed) => break,
+            }
+        }
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while database_write && !self.wire.since(mark).has_hook_lookup() {
+            ensure!(
+                Instant::now() < deadline,
+                "a database write ran no hook_subscription lookup within 30 s"
+            );
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        Ok(())
+    }
+
+    /// Dispatch `request` between two settled marks. The window also holds the
+    /// webhook lookup that a database write runs after its response.
     async fn measure(
         &self,
         flow: &'static str,
@@ -749,10 +802,14 @@ impl Node {
         out: &mut Vec<Measured>,
     ) -> Result<(Status, String)> {
         self.settle().await?;
+        let mut events = self.write_events();
         let mark = self.wire.mark();
         let response = request.dispatch().await;
         let status = response.status();
         let body = response.into_string().await.unwrap_or_default();
+        self.await_hook_lookup(&mut events, mark)
+            .await
+            .with_context(|| format!("{flow}: {request_label}"))?;
         self.settle().await?;
         out.push(Measured {
             flow,
