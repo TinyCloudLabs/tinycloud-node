@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.26.54](https://github.com/TinyCloudLabs/tinycloud-node/compare/v1.26.53...v1.26.54) - 2026-12-23
+
+### Changed
+
+- *(retention)* On PostgreSQL, one transaction of the expired-delegation prune holds the exclusive purge lock for a bounded time: 500 ms per statement, no new statement later than 500 ms after the lock is taken, and at most 5 families per transaction instead of 25. A group that reaches a limit is rolled back and retried in halves; a family that reaches it alone is set aside until the expired branch has been read to its end. Which delegations are eligible is unchanged ([#937](https://github.com/TinyCloudLabs/tinycloud-node/pull/937))
+- *(retention)* On PostgreSQL, deleting old `event_order` rows no longer reads every `kv_write` row of the space. Migration `m20261225_000000_kv_write_epoch_seq_index` adds `idx_kv_write_epoch_seq` on `kv_write (epoch, epoch_seq)`: built online at boot on a table with rows, before the node serves; the node boots without it and tries again at the next boot (`docs/releasing.md`, section "Foreign key index on kv_write") ([#938](https://github.com/TinyCloudLabs/tinycloud-node/pull/938))
+- *(database)* On PostgreSQL, migration `m20261224_000000_retention_and_renewal_indexes` adds four performance-only indexes, built online at boot on tables with rows, and `m20261224_010000_storage_hygiene_and_autovacuum` sets autovacuum options and LZ4 column compression. The weekly read-audit archive takes unverified weeks first, and the history prune looks up each space's newest event once per batch ([#925](https://github.com/TinyCloudLabs/tinycloud-node/pull/925))
+
 ## [1.26.53](https://github.com/TinyCloudLabs/tinycloud-node/compare/v1.26.52...v1.26.53) - 2026-12-23
 
 ### Changed
