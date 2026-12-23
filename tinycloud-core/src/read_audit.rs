@@ -1123,7 +1123,7 @@ async fn persist_partitioned_once(
 }
 
 /// Stabilized PostgreSQL `UNNEST` statement shape for `read_audit_event`
-/// batches: always 8 bind parameters regardless of batch size.
+/// batches: always 9 bind parameters regardless of batch size.
 fn postgres_partitioned_unnest_statement<'a>(
     records: impl IntoIterator<Item = &'a ReadAuditRecord>,
 ) -> Option<Statement> {

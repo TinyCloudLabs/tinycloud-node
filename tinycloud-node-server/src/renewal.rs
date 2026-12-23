@@ -141,7 +141,9 @@ pub(crate) async fn scheduler_tick_next_wait(
         .ok_or_else(|| anyhow!("node renewal identity is not initialized"))?;
     let (signer, verification_method) = renewal_invocation_signer(secret)?;
     let earliest_due_at = std::sync::Mutex::new(None::<i64>);
-    let mut seen_leases = std::collections::HashSet::<tinycloud_core::hash::Hash>::new();
+    let mut seen_leases =
+        std::collections::HashSet::<(tinycloud_core::hash::Hash, tinycloud_core::hash::Hash)>::new(
+        );
     let mut use_primary = !tinycloud.has_separate_read_pool();
     let mut cursor: Option<renewal::RenewalCandidateCursor> = None;
 
@@ -246,7 +248,10 @@ async fn process_candidate_page(
     signer: &JWK,
     verification_method: &str,
     earliest_due_at: &std::sync::Mutex<Option<i64>>,
-    seen_leases: &mut std::collections::HashSet<tinycloud_core::hash::Hash>,
+    seen_leases: &mut std::collections::HashSet<(
+        tinycloud_core::hash::Hash,
+        tinycloud_core::hash::Hash,
+    )>,
 ) {
     let conn = tinycloud.connection();
     let mut by_original = std::collections::BTreeMap::<
@@ -254,7 +259,7 @@ async fn process_candidate_page(
         Vec<renewal::RenewalLeaseCandidate>,
     >::new();
     for candidate in page {
-        if !seen_leases.insert(candidate.lease_hash) {
+        if !seen_leases.insert((candidate.original_hash, candidate.lease_hash)) {
             continue;
         }
         if candidate.record.state != "active"

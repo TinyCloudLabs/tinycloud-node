@@ -8550,8 +8550,7 @@ async fn transact_verified_with_witnesses_inner<S: StorageSetup, K: Secrets>(
         };
         let mut candidates_finished = false;
         let mut fused_invocation_done = false;
-        let mut webhook_candidate_spaces: std::collections::BTreeSet<String> =
-            std::collections::BTreeSet::new();
+        let mut webhook_enqueued = false;
         let mut pending_host_logs: Vec<(String, &'static str, crate::hlc::HlcStamp, String)> =
             Vec::new();
         let now_ms = crate::hlc::now_ms();
@@ -8700,9 +8699,7 @@ async fn transact_verified_with_witnesses_inner<S: StorageSetup, K: Secrets>(
                 }
                 crate::epoch_head::advance(db, &heads, forked).await?;
                 if inv_inserted {
-                    webhook_candidate_spaces
-                        .extend(ops_ref.iter().map(|op| op.space().to_string()));
-                    invocation::enqueue_kv_webhooks_after_fused(
+                    webhook_enqueued |= invocation::enqueue_kv_webhooks_after_fused(
                         db,
                         payload.hash,
                         &payload.invoker,
@@ -8865,9 +8862,7 @@ async fn transact_verified_with_witnesses_inner<S: StorageSetup, K: Secrets>(
                             &ops,
                             &space_order,
                         )?;
-                        let op_spaces: Vec<String> =
-                            ops.iter().map(|op| op.space().to_string()).collect();
-                        let (_, inserted) = invocation::process_stamped_with_witnesses(
+                        let (_, inserted, enqueued) = invocation::process_stamped_with_witnesses(
                             db,
                             *i,
                             ops.into_iter()
@@ -8887,7 +8882,7 @@ async fn transact_verified_with_witnesses_inner<S: StorageSetup, K: Secrets>(
                         )
                         .await?;
                         if inserted {
-                            webhook_candidate_spaces.extend(op_spaces);
+                            webhook_enqueued |= enqueued;
                             pending_host_logs.extend(receipts);
                         }
                     }
@@ -8901,9 +8896,7 @@ async fn transact_verified_with_witnesses_inner<S: StorageSetup, K: Secrets>(
                             &ops,
                             &space_order,
                         )?;
-                        let op_spaces: Vec<String> =
-                            ops.iter().map(|op| op.space().to_string()).collect();
-                        let (_, inserted) = invocation::process_internal_stamped(
+                        let (_, inserted, enqueued) = invocation::process_internal_stamped(
                             db,
                             *i,
                             ops.into_iter()
@@ -8920,7 +8913,7 @@ async fn transact_verified_with_witnesses_inner<S: StorageSetup, K: Secrets>(
                         )
                         .await?;
                         if inserted {
-                            webhook_candidate_spaces.extend(op_spaces);
+                            webhook_enqueued |= enqueued;
                             pending_host_logs.extend(receipts);
                         }
                     }
@@ -8934,29 +8927,28 @@ async fn transact_verified_with_witnesses_inner<S: StorageSetup, K: Secrets>(
                             &ops,
                             &space_order,
                         )?;
-                        let op_spaces: Vec<String> =
-                            ops.iter().map(|op| op.space().to_string()).collect();
-                        let (_, inserted) = invocation::process_admitted_stamped_with_witnesses(
-                            db,
-                            *i,
-                            ops.into_iter()
-                                .map(|op| {
-                                    let v = space_order
-                                        .get(op.space())
-                                        .and_then(|(s, e, _, h)| Some((s, e, h.get(&hash)?)))
-                                        .unwrap();
-                                    op.version(*v.0, *v.1, *v.2)
-                                })
-                                .collect(),
-                            &stamps,
-                            encryption,
-                            auth_graph,
-                            delegated_sql_caveats,
-                            witness_audiences,
-                        )
-                        .await?;
+                        let (_, inserted, enqueued) =
+                            invocation::process_admitted_stamped_with_witnesses(
+                                db,
+                                *i,
+                                ops.into_iter()
+                                    .map(|op| {
+                                        let v = space_order
+                                            .get(op.space())
+                                            .and_then(|(s, e, _, h)| Some((s, e, h.get(&hash)?)))
+                                            .unwrap();
+                                        op.version(*v.0, *v.1, *v.2)
+                                    })
+                                    .collect(),
+                                &stamps,
+                                encryption,
+                                auth_graph,
+                                delegated_sql_caveats,
+                                witness_audiences,
+                            )
+                            .await?;
                         if inserted {
-                            webhook_candidate_spaces.extend(op_spaces);
+                            webhook_enqueued |= enqueued;
                             pending_host_logs.extend(receipts);
                         }
                     }
@@ -9036,29 +9028,6 @@ async fn transact_verified_with_witnesses_inner<S: StorageSetup, K: Secrets>(
                 .await
                 .map_err(TxError::Secrets)?;
         }
-
-        // Check whether any active KV webhook subscription covers the mutated
-        // spaces so we wake the dispatcher after commit without modifying
-        // `models/invocation.rs`.
-        let webhook_enqueued = if !webhook_candidate_spaces.is_empty() {
-            let space_ids: Vec<String> = webhook_candidate_spaces.into_iter().collect();
-            hook_subscription::Entity::find()
-                .select_only()
-                .column(hook_subscription::Column::Id)
-                .filter(
-                    Condition::all()
-                        .add(hook_subscription::Column::Active.eq(true))
-                        .add(hook_subscription::Column::TargetService.eq("kv"))
-                        .add(hook_subscription::Column::SpaceId.is_in(space_ids)),
-                )
-                .limit(1)
-                .into_tuple::<String>()
-                .one(db)
-                .await?
-                .is_some()
-        } else {
-            false
-        };
 
         Ok((
             TransactOutcome {

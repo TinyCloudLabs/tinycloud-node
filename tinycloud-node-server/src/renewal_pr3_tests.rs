@@ -202,3 +202,164 @@ async fn postgres_paged_renewal_skips_not_due_batches_revocations_and_falls_back
         .await
         .unwrap();
 }
+
+#[tokio::test]
+async fn postgres_revoked_chains_batch_handles_unnest_alias_twin_and_depth_overflow() {
+    let Some(url) = std::env::var("TINYCLOUD_TEST_POSTGRES_URL")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+    else {
+        return;
+    };
+    if std::env::var("TINYCLOUD_ALLOW_LOCAL_PG").as_deref() != Ok("1")
+        && std::env::var("GITHUB_ACTIONS").as_deref() != Ok("true")
+    {
+        return;
+    }
+    let schema = format!(
+        "tc_ren_batch_{}_{}",
+        std::process::id(),
+        OffsetDateTime::now_utc().unix_timestamp_nanos()
+    );
+    let admin = Database::connect(ConnectOptions::new(url.clone()))
+        .await
+        .unwrap();
+    admin
+        .execute(Statement::from_string(
+            DbBackend::Postgres,
+            format!("CREATE SCHEMA {schema}"),
+        ))
+        .await
+        .unwrap();
+    let mut opts = ConnectOptions::new(url);
+    opts.max_connections(2)
+        .set_schema_search_path(schema.clone());
+    let db = Database::connect(opts).await.unwrap();
+    tinycloud_core::migrations::Migrator::up(&db, None)
+        .await
+        .unwrap();
+    db.execute_unprepared("INSERT INTO actor (id) VALUES ('did:key:owner'), ('did:key:holder')")
+        .await
+        .unwrap();
+
+    let insert_del = |id: tinycloud_core::hash::Hash| {
+        let db = db.clone();
+        async move {
+            db.execute(Statement::from_sql_and_values(
+                DbBackend::Postgres,
+                "INSERT INTO delegation (id, delegator, delegatee, serialization, serialization_format) \
+                 VALUES ($1,'did:key:owner','did:key:holder',$2,0)",
+                [
+                    Value::Bytes(Some(Box::new(Vec::<u8>::from(id)))),
+                    Value::Bytes(Some(Box::new(Vec::new()))),
+                ],
+            ))
+            .await
+            .unwrap();
+        }
+    };
+    let insert_parent = |child: tinycloud_core::hash::Hash, parent: tinycloud_core::hash::Hash| {
+        let db = db.clone();
+        async move {
+            db.execute(Statement::from_sql_and_values(
+                DbBackend::Postgres,
+                "INSERT INTO parent_delegation (child, parent) VALUES ($1,$2)",
+                [
+                    Value::Bytes(Some(Box::new(Vec::<u8>::from(child)))),
+                    Value::Bytes(Some(Box::new(Vec::<u8>::from(parent)))),
+                ],
+            ))
+            .await
+            .unwrap();
+        }
+    };
+    let insert_rev = |rev_id: tinycloud_core::hash::Hash, target: tinycloud_core::hash::Hash| {
+        let db = db.clone();
+        async move {
+            db.execute(Statement::from_sql_and_values(
+                DbBackend::Postgres,
+                "INSERT INTO revocation (id, revoked, revoker, serialization) \
+                 VALUES ($1,$2,'did:key:owner',$3)",
+                [
+                    Value::Bytes(Some(Box::new(Vec::<u8>::from(rev_id)))),
+                    Value::Bytes(Some(Box::new(Vec::<u8>::from(target)))),
+                    Value::Bytes(Some(Box::new(vec![1]))),
+                ],
+            ))
+            .await
+            .unwrap();
+        }
+    };
+
+    // 1. Direct revocation inside a batch > 520 unique IDs (exercises PG UNNEST).
+    let mut query_ids = Vec::with_capacity(528);
+    for i in 0..520usize {
+        query_ids.push(hash(format!("pg-unnest-clean-{i}").as_bytes()));
+    }
+    let direct_revoked = hash(b"pg-unnest-direct-revoked");
+    insert_del(direct_revoked).await;
+    insert_rev(hash(b"pg-rev-direct"), direct_revoked).await;
+    query_ids.push(direct_revoked);
+
+    // 2. Alias twin revocation via `delegation_cid_alias`.
+    let alias_root = hash(b"pg-alias-root");
+    let alias_twin = hash(b"pg-alias-twin");
+    let alias_canonical = hash(b"pg-alias-canonical");
+    insert_del(alias_root).await;
+    insert_del(alias_twin).await;
+    for id in [alias_root, alias_twin] {
+        db.execute(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "INSERT INTO delegation_cid_alias (id, canonical, encrypted) VALUES ($1,$2,false)",
+            [
+                Value::Bytes(Some(Box::new(Vec::<u8>::from(id)))),
+                Value::Bytes(Some(Box::new(Vec::<u8>::from(alias_canonical)))),
+            ],
+        ))
+        .await
+        .unwrap();
+    }
+    insert_rev(hash(b"pg-rev-alias-twin"), alias_twin).await;
+    query_ids.push(alias_root);
+
+    // 3. Chain at exact `MAX_CHAIN_TRAVERSAL_NODES` edges (no parent past max depth) -> NOT flagged.
+    let max_nodes = tinycloud_core::models::revocation::MAX_CHAIN_TRAVERSAL_NODES;
+    let ok_nodes: Vec<_> = (0..=max_nodes)
+        .map(|i| hash(format!("pg-chain-ok-{i}").as_bytes()))
+        .collect();
+    for &node in &ok_nodes {
+        insert_del(node).await;
+    }
+    for pair in ok_nodes.windows(2) {
+        insert_parent(pair[0], pair[1]).await;
+    }
+    query_ids.push(ok_nodes[0]);
+
+    // 4. Chain exceeding `MAX_CHAIN_TRAVERSAL_NODES` edges -> fail-closed flagged.
+    let overflow_nodes: Vec<_> = (0..=(max_nodes + 1))
+        .map(|i| hash(format!("pg-chain-overflow-{i}").as_bytes()))
+        .collect();
+    for &node in &overflow_nodes {
+        insert_del(node).await;
+    }
+    for pair in overflow_nodes.windows(2) {
+        insert_parent(pair[0], pair[1]).await;
+    }
+    query_ids.push(overflow_nodes[0]);
+
+    let got = renewal::revoked_chains_batch(&db, &query_ids)
+        .await
+        .unwrap();
+    let expected: std::collections::HashSet<_> = [direct_revoked, alias_root, overflow_nodes[0]]
+        .into_iter()
+        .collect();
+    assert_eq!(got, expected);
+
+    admin
+        .execute(Statement::from_string(
+            DbBackend::Postgres,
+            format!("DROP SCHEMA IF EXISTS {schema} CASCADE"),
+        ))
+        .await
+        .unwrap();
+}

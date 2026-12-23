@@ -267,6 +267,7 @@ impl AuthGraphCache {
         roots: &[Hash],
     ) -> Result<Option<RamClosure>, ChainTraversalError> {
         let mut nodes = roots.to_vec();
+        nodes.sort_unstable_by(|a, b| a.as_ref().cmp(b.as_ref()));
         nodes.dedup();
         if nodes.len() > MAX_CHAIN_TRAVERSAL_NODES {
             return Err(ChainTraversalError::LimitExceeded);

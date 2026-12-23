@@ -795,9 +795,13 @@ pub async fn active_due_candidates_on_primary<C: ConnectionTrait>(
     Ok(out)
 }
 
+const NON_PG_REVOKED_CHAINS_CHUNK: usize = 200;
+
 /// Batch-check revocation chains (including `delegation_cid_alias` twins and
 /// fail-closed chain-depth overflow) for a page of candidate hashes in one
-/// Primary SQL round trip.
+/// Primary SQL round trip on PostgreSQL (`UNNEST($1::bytea[])`), or chunked
+/// queries on non-PostgreSQL backends to stay well below SQLite's compound
+/// SELECT term limit.
 pub async fn revoked_chains_batch<C: ConnectionTrait>(
     primary: &C,
     ids: &[Hash],
@@ -809,19 +813,10 @@ pub async fn revoked_chains_batch<C: ConnectionTrait>(
     if unique.is_empty() {
         return Ok(HashSet::new());
     }
-    let mut seed_sql = String::with_capacity(unique.len() * 18 + 32);
-    let mut values = Vec::with_capacity(unique.len());
-    for (idx, id) in unique.iter().enumerate() {
-        if idx > 0 {
-            seed_sql.push_str(" UNION ");
-        }
-        seed_sql.push_str(&format!("SELECT ${} AS root, ${} AS id", idx + 1, idx + 1));
-        values.push(Value::Bytes(Some(Box::new(Vec::<u8>::from(*id)))));
-    }
+    let backend = primary.get_database_backend();
     let max_nodes = crate::models::revocation::MAX_CHAIN_TRAVERSAL_NODES;
-    let sql = format!(
-        "WITH RECURSIVE seed(root, id) AS ({seed_sql}), \
-         chain(root, id, depth) AS ( \
+    let query_body = format!(
+        "chain(root, id, depth) AS ( \
            SELECT root, id, 0 FROM seed \
            UNION \
            SELECT c.root, p.parent, c.depth + 1 \
@@ -846,17 +841,50 @@ pub async fn revoked_chains_batch<C: ConnectionTrait>(
          JOIN parent_delegation p ON p.child = c.id \
          WHERE c.depth = {max_nodes}"
     );
-    let rows = primary
-        .query_all(Statement::from_sql_and_values(
-            primary.get_database_backend(),
-            sql,
-            values,
-        ))
-        .await?;
-    let mut revoked = HashSet::with_capacity(rows.len());
-    for row in rows {
-        let bytes: Vec<u8> = row.try_get("", "revoked_root")?;
-        revoked.insert(Hash::try_from(bytes).map_err(DbErr::from)?);
+    let mut revoked = HashSet::new();
+    if backend == DatabaseBackend::Postgres {
+        let sql = format!(
+            "WITH RECURSIVE seed(root, id) AS ( \
+               SELECT v AS root, v AS id FROM UNNEST($1::bytea[]) AS t(v) \
+             ), {query_body}"
+        );
+        let values = vec![Value::Array(
+            sea_orm::sea_query::ArrayType::Bytes,
+            Some(Box::new(
+                unique
+                    .iter()
+                    .map(|id| Value::Bytes(Some(Box::new(Vec::<u8>::from(*id)))))
+                    .collect(),
+            )),
+        )];
+        let rows = primary
+            .query_all(Statement::from_sql_and_values(backend, sql, values))
+            .await?;
+        revoked.reserve(rows.len());
+        for row in rows {
+            let bytes: Vec<u8> = row.try_get("", "revoked_root")?;
+            revoked.insert(Hash::try_from(bytes).map_err(DbErr::from)?);
+        }
+        return Ok(revoked);
+    }
+    for chunk in unique.chunks(NON_PG_REVOKED_CHAINS_CHUNK) {
+        let mut seed_sql = String::with_capacity(chunk.len() * 24 + 32);
+        let mut values = Vec::with_capacity(chunk.len());
+        for (idx, id) in chunk.iter().enumerate() {
+            if idx > 0 {
+                seed_sql.push_str(" UNION ");
+            }
+            seed_sql.push_str(&format!("SELECT ${} AS root, ${} AS id", idx + 1, idx + 1));
+            values.push(Value::Bytes(Some(Box::new(Vec::<u8>::from(*id)))));
+        }
+        let sql = format!("WITH RECURSIVE seed(root, id) AS ({seed_sql}), {query_body}");
+        let rows = primary
+            .query_all(Statement::from_sql_and_values(backend, sql, values))
+            .await?;
+        for row in rows {
+            let bytes: Vec<u8> = row.try_get("", "revoked_root")?;
+            revoked.insert(Hash::try_from(bytes).map_err(DbErr::from)?);
+        }
     }
     Ok(revoked)
 }
@@ -3443,5 +3471,59 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn revoked_chains_batch_chunks_above_sqlite_compound_select_limit() {
+        let db = Database::connect("sqlite::memory:").await.unwrap();
+        crate::migrations::Migrator::up(&db, None).await.unwrap();
+        db.execute_unprepared(
+            "INSERT INTO actor (id) VALUES ('did:key:owner'), ('did:key:holder')",
+        )
+        .await
+        .unwrap();
+
+        let total = 540usize;
+        let mut ids = Vec::with_capacity(total);
+        for i in 0..total {
+            let id = hash(format!("sqlite-batch-del-{i}").as_bytes());
+            db.execute(Statement::from_sql_and_values(
+                DatabaseBackend::Sqlite,
+                "INSERT INTO delegation (id, delegator, delegatee, serialization, serialization_format) \
+                 VALUES ($1,'did:key:owner','did:key:holder',$2,0)",
+                [
+                    Value::Bytes(Some(Box::new(Vec::<u8>::from(id)))),
+                    Value::Bytes(Some(Box::new(Vec::new()))),
+                ],
+            ))
+            .await
+            .unwrap();
+            ids.push(id);
+        }
+
+        // Revoke one hash in each of the 3 chunks (chunk size = 200).
+        let expected_revoked: std::collections::HashSet<Hash> = [10usize, 250usize, 520usize]
+            .into_iter()
+            .map(|idx| ids[idx])
+            .collect();
+        for (n, target) in expected_revoked.iter().enumerate() {
+            db.execute(Statement::from_sql_and_values(
+                DatabaseBackend::Sqlite,
+                "INSERT INTO revocation (id, revoker, revoked, serialization, revoked_at) \
+                 VALUES ($1,'did:key:owner',$2,$3,NULL)",
+                [
+                    Value::Bytes(Some(Box::new(Vec::<u8>::from(hash(
+                        format!("sqlite-batch-rev-{n}").as_bytes(),
+                    ))))),
+                    Value::Bytes(Some(Box::new(Vec::<u8>::from(*target)))),
+                    Value::Bytes(Some(Box::new(vec![1]))),
+                ],
+            ))
+            .await
+            .unwrap();
+        }
+
+        let got = revoked_chains_batch(&db, &ids).await.unwrap();
+        assert_eq!(got, expected_revoked);
     }
 }
