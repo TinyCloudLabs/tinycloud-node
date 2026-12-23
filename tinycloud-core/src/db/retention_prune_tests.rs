@@ -3104,7 +3104,7 @@ async fn remaining<C: ConnectionTrait>(conn: &C, ids: &[Hash]) -> usize {
 
 #[test]
 fn retention_prune_pacing_constants() {
-    assert_eq!(super::retention_prune::FAMILIES_PER_LOCK, 25);
+    assert_eq!(super::retention_prune::FAMILIES_PER_LOCK, 5);
     let pacing = super::retention_prune::PrunePacing::default();
     assert_eq!(pacing.pause, std::time::Duration::from_millis(50));
     assert_eq!(pacing.budget, std::time::Duration::from_secs(60));
@@ -3793,7 +3793,8 @@ async fn postgres_retention_prune_stopped_deletion_keeps_the_cursor() {
     };
     let conn = &pg.conn;
     let f = prune_fixture(conn, 0xb1).await;
-    let ids = seed_expired_families(conn, &f, b"stopped", 40).await;
+    let per_lock = super::retention_prune::FAMILIES_PER_LOCK as u32;
+    let ids = seed_expired_families(conn, &f, b"stopped", per_lock + 3).await;
     let mut cursor = super::retention_prune::DiscoveryCursor::default();
 
     // The purge lock is held elsewhere: nothing is deleted.
@@ -3812,9 +3813,12 @@ async fn postgres_retention_prune_stopped_deletion_keeps_the_cursor() {
         pause: std::time::Duration::ZERO,
         budget: std::time::Duration::ZERO,
     };
-    assert_eq!(sweep_from(conn, &f, spent, &mut cursor).await, 25);
+    assert_eq!(
+        sweep_from(conn, &f, spent, &mut cursor).await,
+        u64::from(per_lock)
+    );
     assert_eq!(cursor, Default::default());
-    assert_eq!(sweep_from(conn, &f, spent, &mut cursor).await, 15);
+    assert_eq!(sweep_from(conn, &f, spent, &mut cursor).await, 3);
     assert_eq!(remaining(conn, &ids).await, 0);
 }
 
@@ -3933,4 +3937,191 @@ async fn retention_prune_history_heads_preserve_multi_space_ties_sqlite_and_pg()
     if let Some(pg) = crate::test_support::PostgresTestSchema::new("pg_history_head_ties").await {
         assert_history_head_multi_space_ties_preserved(&pg.conn).await;
     }
+}
+
+/// Makes each delete of the `delegation` rows `ids` take `seconds`.
+async fn slow_delegation_delete<C: ConnectionTrait>(conn: &C, ids: &[Hash], seconds: f64) {
+    let ids = ids
+        .iter()
+        .map(|id| format!("'\\x{}'::bytea", hex::encode(Vec::<u8>::from(*id))))
+        .collect::<Vec<_>>()
+        .join(",");
+    conn.execute_unprepared(&format!(
+        "CREATE FUNCTION slow_delete() RETURNS trigger LANGUAGE plpgsql AS \
+         $$ BEGIN PERFORM pg_sleep({seconds}); RETURN OLD; END $$; \
+         CREATE TRIGGER slow_delete BEFORE DELETE ON delegation FOR EACH ROW \
+         WHEN (OLD.id IN ({ids})) EXECUTE FUNCTION slow_delete()"
+    ))
+    .await
+    .unwrap();
+}
+
+/// Runs `work` while another session takes the shared purge lock again and
+/// again. Returns the output and the longest wait for that lock.
+async fn longest_shared_lock_wait<T>(
+    pg: &crate::test_support::PostgresTestDatabase,
+    work: impl std::future::Future<Output = T>,
+) -> (T, std::time::Duration) {
+    let probe = pg.connect(1).await;
+    let mut longest = std::time::Duration::ZERO;
+    tokio::pin!(work);
+    loop {
+        let started = std::time::Instant::now();
+        let shared = async {
+            let tx = probe.begin().await.unwrap();
+            crate::space_purge_records::operation(&tx).await.unwrap();
+            tx.commit().await.unwrap();
+        };
+        tokio::pin!(shared);
+        let output = tokio::select! {
+            output = &mut work => Some(output),
+            () = &mut shared => None,
+        };
+        if let Some(output) = output {
+            return (output, longest.max(started.elapsed()));
+        }
+        longest = longest.max(started.elapsed());
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+}
+
+/// The purge lock is held for a bounded time: a family whose deletion is slow
+/// is left whole, the others in its group are deleted, and shared-lock holders
+/// never wait for the slow one to finish.
+#[tokio::test]
+async fn postgres_retention_prune_bounds_lock_hold_and_skips_a_slow_family() {
+    let Some(pg) = crate::test_support::PostgresTestDatabase::migrated_through(
+        "postgres_retention_prune_bounds_lock_hold",
+        None,
+    )
+    .await
+    else {
+        return;
+    };
+    let f = prune_fixture(&pg.conn, 0xa1).await;
+    let ids = seed_expired_families(&pg.conn, &f, b"slow-one", 8).await;
+    slow_delegation_delete(&pg.conn, &ids[3..4], 8.0).await;
+
+    let (deleted, longest) = longest_shared_lock_wait(
+        &pg,
+        prune_expired_delegations(&pg.conn, f.cutoff, f.now, Duration::seconds(60), 100, 5),
+    )
+    .await;
+    assert_eq!(deleted.unwrap(), 7);
+    assert!(exists(&pg.conn, ids[3]).await);
+    assert_eq!(remaining(&pg.conn, &ids).await, 1);
+    assert!(
+        longest < std::time::Duration::from_millis(2500),
+        "a shared-lock holder waited {longest:?}"
+    );
+}
+
+/// A group that is only slow as a whole is deleted in smaller groups.
+#[tokio::test]
+async fn postgres_retention_prune_retries_a_slow_group_in_smaller_ones() {
+    let Some(pg) = crate::test_support::PostgresTestDatabase::migrated_through(
+        "postgres_retention_prune_retries_smaller",
+        None,
+    )
+    .await
+    else {
+        return;
+    };
+    let f = prune_fixture(&pg.conn, 0xa3).await;
+    let ids = seed_expired_families(&pg.conn, &f, b"slow-all", 16).await;
+    slow_delegation_delete(&pg.conn, &ids, 0.3).await;
+
+    let (deleted, longest) = longest_shared_lock_wait(
+        &pg,
+        prune_expired_delegations(&pg.conn, f.cutoff, f.now, Duration::seconds(60), 100, 5),
+    )
+    .await;
+    assert_eq!(deleted.unwrap(), 16);
+    assert_eq!(remaining(&pg.conn, &ids).await, 0);
+    assert!(
+        longest < std::time::Duration::from_millis(2500),
+        "a shared-lock holder waited {longest:?}"
+    );
+}
+
+/// The lock hold is bounded over the whole transaction, not only per
+/// statement: several statements that each stay under the statement limit
+/// still end it.
+#[tokio::test]
+async fn postgres_retention_prune_bounds_lock_hold_across_statements() {
+    let Some(pg) = crate::test_support::PostgresTestDatabase::migrated_through(
+        "postgres_retention_prune_hold_across_statements",
+        None,
+    )
+    .await
+    else {
+        return;
+    };
+    let f = prune_fixture(&pg.conn, 0xa5).await;
+    let ids = seed_expired_families(&pg.conn, &f, b"many-slow", 1).await;
+    pg.conn
+        .execute_unprepared(
+            "CREATE FUNCTION slow_statement() RETURNS trigger LANGUAGE plpgsql AS \
+             $$ BEGIN PERFORM pg_sleep(0.3); RETURN NULL; END $$; \
+             CREATE TRIGGER slow_statement BEFORE DELETE ON ability \
+             FOR EACH STATEMENT EXECUTE FUNCTION slow_statement(); \
+             CREATE TRIGGER slow_statement BEFORE DELETE ON parent_delegation \
+             FOR EACH STATEMENT EXECUTE FUNCTION slow_statement(); \
+             CREATE TRIGGER slow_statement BEFORE DELETE ON delegation_mode \
+             FOR EACH STATEMENT EXECUTE FUNCTION slow_statement(); \
+             CREATE TRIGGER slow_statement BEFORE DELETE ON delegation_cid_alias \
+             FOR EACH STATEMENT EXECUTE FUNCTION slow_statement(); \
+             CREATE TRIGGER slow_statement BEFORE DELETE ON delegation \
+             FOR EACH STATEMENT EXECUTE FUNCTION slow_statement()",
+        )
+        .await
+        .unwrap();
+
+    let deleted =
+        prune_expired_delegations(&pg.conn, f.cutoff, f.now, Duration::seconds(60), 100, 5)
+            .await
+            .unwrap();
+    assert_eq!(deleted, 0);
+    assert_eq!(remaining(&pg.conn, &ids).await, 1);
+}
+
+/// A slow family at the front of a batch does not use up every sweep: with a
+/// budget too short to get past it in one sweep, later sweeps with the same
+/// cursor leave it out and delete the family behind it. It is tried again once
+/// discovery starts over.
+#[tokio::test]
+async fn postgres_retention_prune_slow_family_does_not_stall_later_sweeps() {
+    let Some(pg) = crate::test_support::PostgresTestDatabase::migrated_through(
+        "postgres_retention_prune_slow_family_no_stall",
+        None,
+    )
+    .await
+    else {
+        return;
+    };
+    let f = prune_fixture(&pg.conn, 0xa7).await;
+    let mut ids = seed_expired_families(&pg.conn, &f, b"front", 2).await;
+    ids.sort_by_key(|id| Vec::<u8>::from(*id));
+    slow_delegation_delete(&pg.conn, &ids[..1], 8.0).await;
+    let pacing = super::retention_prune::PrunePacing {
+        pause: std::time::Duration::ZERO,
+        budget: std::time::Duration::from_millis(750),
+    };
+    let mut cursor = super::retention_prune::DiscoveryCursor::default();
+    for _ in 0..4 {
+        sweep_from(&pg.conn, &f, pacing, &mut cursor).await;
+    }
+    assert!(exists(&pg.conn, ids[0]).await);
+    assert!(!exists(&pg.conn, ids[1]).await);
+
+    // Discovery has started over by now or does so within two sweeps, and
+    // tries the family again.
+    pg.conn
+        .execute_unprepared("DROP TRIGGER slow_delete ON delegation")
+        .await
+        .unwrap();
+    for _ in 0..2 {
+        sweep_from(&pg.conn, &f, pacing, &mut cursor).await;
+    }
+    assert!(!exists(&pg.conn, ids[0]).await);
 }

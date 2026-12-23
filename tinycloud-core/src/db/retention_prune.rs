@@ -14,8 +14,8 @@ use crate::relationships::{invoked_abilities, parent_delegations};
 use sea_orm::{
     error::{RuntimeErr, SqlxError},
     sea_query::{Condition, Expr},
-    ColumnTrait, ConnectionTrait, DbBackend, DbErr, EntityTrait, QueryFilter, QueryOrder,
-    QuerySelect, QueryTrait, Statement, TransactionTrait,
+    ColumnTrait, ConnectionTrait, DatabaseTransaction, DbBackend, DbErr, EntityTrait, ExecResult,
+    QueryFilter, QueryOrder, QueryResult, QuerySelect, QueryTrait, Statement, TransactionTrait,
 };
 use std::collections::{BTreeSet, HashMap, HashSet};
 use time::OffsetDateTime;
@@ -282,7 +282,7 @@ const POLICY_CID_CODECS: [u64; 2] = [0x55, 0x71];
 /// Whole families deleted per exclusive purge-lock transaction. Each group
 /// takes the lock, reloads and re-checks its own families, and commits, so
 /// one lock hold covers a bounded amount of work at any `batch_rows`.
-pub(super) const FAMILIES_PER_LOCK: usize = 25;
+pub(super) const FAMILIES_PER_LOCK: usize = 5;
 
 /// Pause between two purge-lock transactions of one sweep, so shared-lock
 /// holders are admitted between groups.
@@ -295,6 +295,18 @@ pub(super) const SWEEP_WALL_TIME_BUDGET: std::time::Duration = std::time::Durati
 
 /// PostgreSQL lock wait cap of a prune transaction, set before its purge lock.
 pub(super) const PRUNE_LOCK_TIMEOUT_SQL: &str = "SET LOCAL lock_timeout = '2s'";
+
+/// PostgreSQL cap on one statement of a prune transaction, set once it holds
+/// the purge lock.
+const PRUNE_STATEMENT_TIMEOUT_SQL: &str = "SET LOCAL statement_timeout = '500ms'";
+
+/// How long after taking the purge lock a prune transaction may still start a
+/// statement. With [`PRUNE_STATEMENT_TIMEOUT_SQL`] this bounds how long the
+/// exclusive lock is held.
+const PRUNE_LOCK_HOLD_BUDGET: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// Message of the error a [`BoundedHold`] returns once its budget is spent.
+const LOCK_HOLD_SPENT: &str = "prune lock hold budget spent";
 
 /// Pacing of one prune sweep: the pause between lock transactions and the
 /// soft wall-time budget.
@@ -318,6 +330,11 @@ pub(super) struct SweepPacer {
     pacing: PrunePacing,
     started: tokio::time::Instant,
     transactions: usize,
+    /// Most families the next lock transaction may take. Halved each time one
+    /// reaches its time limit.
+    group_limit: usize,
+    /// Families that reached the time limit on their own.
+    set_aside: HashSet<Hash>,
 }
 
 impl SweepPacer {
@@ -326,6 +343,8 @@ impl SweepPacer {
             pacing,
             started: tokio::time::Instant::now(),
             transactions: 0,
+            group_limit: usize::MAX,
+            set_aside: HashSet::new(),
         }
     }
 
@@ -361,13 +380,74 @@ pub(super) async fn set_prune_lock_timeout<C: ConnectionTrait>(tx: &C) -> Result
 
 /// SQLSTATE `55P03` (`lock_not_available`), raised when `lock_timeout` elapses.
 pub(super) fn is_lock_not_available(error: &DbErr) -> bool {
+    has_sqlstate(error, "55P03")
+}
+
+/// Whether a lock transaction ended at its time limit: SQLSTATE `57014`
+/// (`query_canceled`), raised when `statement_timeout` elapses, or a spent
+/// [`BoundedHold`].
+fn is_lock_hold_spent(error: &DbErr) -> bool {
+    has_sqlstate(error, "57014")
+        || matches!(error, DbErr::Custom(message) if message == LOCK_HOLD_SPENT)
+}
+
+fn has_sqlstate(error: &DbErr, sqlstate: &str) -> bool {
     let (DbErr::Conn(RuntimeErr::SqlxError(SqlxError::Database(database)))
     | DbErr::Exec(RuntimeErr::SqlxError(SqlxError::Database(database)))
     | DbErr::Query(RuntimeErr::SqlxError(SqlxError::Database(database)))) = error
     else {
         return false;
     };
-    database.code().as_deref() == Some("55P03")
+    database.code().as_deref() == Some(sqlstate)
+}
+
+/// A transaction that refuses to start a statement after `until`.
+struct BoundedHold<'a> {
+    tx: &'a DatabaseTransaction,
+    /// `None` off PostgreSQL, where there is no purge lock.
+    until: Option<tokio::time::Instant>,
+}
+
+impl BoundedHold<'_> {
+    fn check(&self) -> Result<(), DbErr> {
+        match self.until {
+            Some(until) if tokio::time::Instant::now() >= until => {
+                Err(DbErr::Custom(LOCK_HOLD_SPENT.to_owned()))
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl ConnectionTrait for BoundedHold<'_> {
+    fn get_database_backend(&self) -> DbBackend {
+        self.tx.get_database_backend()
+    }
+
+    async fn execute(&self, stmt: Statement) -> Result<ExecResult, DbErr> {
+        self.check()?;
+        self.tx.execute(stmt).await
+    }
+
+    async fn execute_unprepared(&self, sql: &str) -> Result<ExecResult, DbErr> {
+        self.check()?;
+        self.tx.execute_unprepared(sql).await
+    }
+
+    async fn query_one(&self, stmt: Statement) -> Result<Option<QueryResult>, DbErr> {
+        self.check()?;
+        self.tx.query_one(stmt).await
+    }
+
+    async fn query_all(&self, stmt: Statement) -> Result<Vec<QueryResult>, DbErr> {
+        self.check()?;
+        self.tx.query_all(stmt).await
+    }
+
+    fn support_returning(&self) -> bool {
+        self.tx.support_returning()
+    }
 }
 
 fn discovery_page_rows(batch_rows: u64) -> u64 {
@@ -421,6 +501,9 @@ pub struct DiscoveryCursor {
     after_expired: Option<(OffsetDateTime, Hash)>,
     /// Nothing is left after `after_expired`.
     expired_done: bool,
+    /// Keys of families whose deletion reached its time limit. They are left
+    /// out until the expired branch starts from the front again.
+    set_aside: HashSet<Hash>,
 }
 
 impl DiscoveryCursor {
@@ -439,6 +522,7 @@ impl DiscoveryCursor {
         if self.expired_done {
             self.after_expired = None;
             self.expired_done = false;
+            self.set_aside.clear();
         }
     }
 }
@@ -1606,7 +1690,9 @@ pub(super) struct GroupsOutcome {
 
 /// [`prune_families_in_groups`] under `pacer`: pauses between lock
 /// transactions, stops once the sweep budget is spent, and stops when a lock
-/// transaction yields on `lock_timeout`.
+/// transaction yields on `lock_timeout`. A group that reaches its time limit
+/// is retried in halves; a family that reaches it alone is set aside in
+/// `pacer` and the sweep goes on.
 pub(super) async fn prune_families_paced<C: ConnectionTrait + TransactionTrait>(
     conn: &C,
     families: &[ApprovedFamily],
@@ -1616,17 +1702,28 @@ pub(super) async fn prune_families_paced<C: ConnectionTrait + TransactionTrait>(
     pacer: &mut SweepPacer,
 ) -> Result<GroupsOutcome, DbErr> {
     let mut outcome = GroupsOutcome::default();
-    for group in families.chunks(families_per_lock.max(1)) {
+    let mut rest = families;
+    while !rest.is_empty() {
+        let size = families_per_lock
+            .min(pacer.group_limit)
+            .clamp(1, rest.len());
+        let (group, later) = rest.split_at(size);
         if !pacer.admit_transaction().await {
             outcome.stopped = true;
             break;
         }
         match prune_family_group(conn, group, expired_before, tombstone_floor).await? {
-            Some(deleted) => {
+            GroupResult::Deleted(deleted) => {
                 outcome.deleted += deleted;
                 outcome.transactions += 1;
+                rest = later;
             }
-            None => {
+            GroupResult::HoldSpent if size > 1 => pacer.group_limit = size / 2,
+            GroupResult::HoldSpent => {
+                pacer.set_aside.insert(group[0].family.key);
+                rest = later;
+            }
+            GroupResult::LockTimeout => {
                 outcome.stopped = true;
                 break;
             }
@@ -1635,40 +1732,60 @@ pub(super) async fn prune_families_paced<C: ConnectionTrait + TransactionTrait>(
     Ok(outcome)
 }
 
-/// Deletes one group in its own lock transaction. Returns `None` when the
-/// transaction yielded on `lock_timeout` (SQLSTATE `55P03`) and was rolled
-/// back with nothing deleted.
+/// How one lock transaction ended. Unless `Deleted`, it was rolled back with
+/// nothing deleted.
+enum GroupResult {
+    /// Committed, with this many `delegation` rows deleted.
+    Deleted(u64),
+    /// The wait for the purge lock reached `lock_timeout`.
+    LockTimeout,
+    /// The purge lock was held up to its time limit.
+    HoldSpent,
+}
+
+/// Deletes one group in its own lock transaction.
 async fn prune_family_group<C: ConnectionTrait + TransactionTrait>(
     conn: &C,
     families: &[ApprovedFamily],
     expired_before: OffsetDateTime,
     tombstone_floor: OffsetDateTime,
-) -> Result<Option<u64>, DbErr> {
+) -> Result<GroupResult, DbErr> {
     if families.is_empty() {
-        return Ok(Some(0));
+        return Ok(GroupResult::Deleted(0));
     }
     let tx = conn.begin().await?;
     match prune_family_group_in(&tx, families, expired_before, tombstone_floor).await {
         Ok(deleted) => {
             tx.commit().await?;
-            Ok(Some(deleted))
+            Ok(GroupResult::Deleted(deleted))
         }
         Err(error) if is_lock_not_available(&error) => {
             tx.rollback().await?;
-            Ok(None)
+            Ok(GroupResult::LockTimeout)
+        }
+        Err(error) if is_lock_hold_spent(&error) => {
+            tx.rollback().await?;
+            Ok(GroupResult::HoldSpent)
         }
         Err(error) => Err(error),
     }
 }
 
 async fn prune_family_group_in(
-    tx: &sea_orm::DatabaseTransaction,
+    tx: &DatabaseTransaction,
     families: &[ApprovedFamily],
     expired_before: OffsetDateTime,
     tombstone_floor: OffsetDateTime,
 ) -> Result<u64, DbErr> {
     set_prune_lock_timeout(tx).await?;
     crate::space_purge_records::lock(tx).await?;
+    // Not before the lock: its wait is bounded by `lock_timeout`.
+    let postgres = tx.get_database_backend() == DbBackend::Postgres;
+    let until = postgres.then(|| tokio::time::Instant::now() + PRUNE_LOCK_HOLD_BUDGET);
+    let tx = &BoundedHold { tx, until };
+    if postgres {
+        tx.execute_unprepared(PRUNE_STATEMENT_TIMEOUT_SQL).await?;
+    }
     let seeds: Vec<Hash> = families.iter().flat_map(|f| f.member_ids()).collect();
     let reloaded = load_families(tx, &seeds).await?;
     let approved = evaluate_families(tx, reloaded, expired_before).await?;
@@ -1777,7 +1894,12 @@ async fn prune_family_group_in(
 /// page, and between lock transactions). On PostgreSQL each lock transaction first sets
 /// [`PRUNE_LOCK_TIMEOUT_SQL`]; a transaction that reaches it (SQLSTATE
 /// `55P03`) is rolled back and the sweep ends. Either way the rows deleted so
-/// far are returned and the rest is left for the next sweep.
+/// far are returned and the rest is left for the next sweep. Once it holds the
+/// lock, each statement is bounded by [`PRUNE_STATEMENT_TIMEOUT_SQL`] and none
+/// starts after [`PRUNE_LOCK_HOLD_BUDGET`]; a transaction that reaches either
+/// limit is rolled back and its families are retried in smaller groups. A
+/// family that reaches it alone is set aside in the cursor, so later sweeps go
+/// on to other families first.
 ///
 /// A family is pruned only when every member passes all guards:
 /// 1. Leaf-only: no family hash is a `parent_delegation.parent`.
@@ -1930,9 +2052,14 @@ pub(super) async fn prune_expired_delegations_paced_from<C: ConnectionTrait + Tr
             }
             continue;
         }
+        let families: Vec<ApprovedFamily> = batch
+            .families
+            .into_iter()
+            .filter(|item| !cursor.set_aside.contains(&item.family.key))
+            .collect();
         let groups = prune_families_paced(
             conn,
-            &batch.families,
+            &families,
             expired_before,
             tombstone_floor,
             FAMILIES_PER_LOCK,
@@ -1940,10 +2067,18 @@ pub(super) async fn prune_expired_delegations_paced_from<C: ConnectionTrait + Tr
         )
         .await?;
         deleted += groups.deleted;
+        if !pacer.set_aside.is_empty() {
+            tracing::info!(
+                families = pacer.set_aside.len(),
+                "retention: set aside delegation families that reached the time limit"
+            );
+            cursor.set_aside.extend(pacer.set_aside.drain());
+        }
         if groups.stopped {
             // Some of this batch was not deleted: read it again next time.
             break;
         }
+        next.set_aside.clone_from(&cursor.set_aside);
         *cursor = next;
         if batch.stopped {
             break;

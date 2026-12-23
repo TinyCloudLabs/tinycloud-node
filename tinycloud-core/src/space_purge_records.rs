@@ -970,8 +970,8 @@ pub(crate) async fn insert_tombstones(
 /// [`insert_tombstones`] with an optional `delegation_expiry` per target.
 /// `Some(expiry)` records that expiry (a renewed delegation's effective end)
 /// instead of the stored `delegation.expiry`; `None` reads the stored value.
-pub(crate) async fn insert_tombstones_with_expiry(
-    tx: &DatabaseTransaction,
+pub(crate) async fn insert_tombstones_with_expiry<C: ConnectionTrait>(
+    tx: &C,
     revoked: Vec<(Hash, Option<OffsetDateTime>, Option<Option<OffsetDateTime>>)>,
 ) -> Result<(), DbErr> {
     if revoked.is_empty() {
