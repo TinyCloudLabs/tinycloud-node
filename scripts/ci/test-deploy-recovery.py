@@ -1303,6 +1303,70 @@ class RollbackMigrationGuardTests(unittest.TestCase):
         with self.subTest("missing file"), tempfile.TemporaryDirectory() as directory:
             self.assertRefused(build_guard_repo(directory), "allowlist is missing", drop_allowlist=True)
 
+    @staticmethod
+    def load_guard():
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("rollback_migration_guard", GUARD_SCRIPT)
+        guard = importlib.util.module_from_spec(spec); spec.loader.exec_module(guard)
+        return guard
+
+    @staticmethod
+    def allowlist_with(names, preconditions):
+        """An allowlist of `names` whose `requires_no_rows` is replaced where `preconditions` has the name."""
+        data = json.loads(allowlist_json(names))
+        for entry in data["migrations"]:
+            entry["requires_no_rows"] = preconditions.get(entry["name"], entry["requires_no_rows"])
+        return json.dumps(data).encode()
+
+    def test_null_precondition_is_accepted_once_the_migration_row_is_gone(self):
+        listed = self.allowlist_with((KEM_MIGRATION,), {KEM_MIGRATION: None})
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "allowlist.json"; path.write_bytes(listed)
+            self.assertIsNone(self.load_guard().load_allowlist(path)[KEM_MIGRATION]["requires_no_rows"])
+        for database in (True, False):
+            with self.subTest(database=database), tempfile.TemporaryDirectory() as directory:
+                # The precondition count would refuse if it were asked for.
+                result, events = self.guard(build_guard_repo(directory), allowlist=listed, database=database,
+                                            db={"precondition": {KEM_MIGRATION: 2}})
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(events, ["db-read"] if database else [])
+
+    def test_null_precondition_reads_only_seaql_migrations(self):
+        from unittest import mock
+        guard = self.load_guard()
+        entry = {**json.loads(allowlist_json((KEM_MIGRATION,)))["migrations"][0], "requires_no_rows": None}
+        answer = subprocess.CompletedProcess([], 0, stdout=f"registered|{KEM_MIGRATION}|0\n", stderr="")
+        with mock.patch.dict(guard.os.environ, {"ROLLBACK_DATABASE_URL": "postgres://db.invalid/prod"}), \
+                mock.patch.object(guard.subprocess, "run", return_value=answer) as run:
+            guard.check_database([entry])
+        self.assertEqual(re.findall(r"\bFROM\s+(\S+)", run.call_args.kwargs["input"]), ["seaql_migrations"])
+
+    def test_null_precondition_still_refuses_while_the_migration_is_registered(self):
+        listed = self.allowlist_with((KEM_MIGRATION,), {KEM_MIGRATION: None})
+        with tempfile.TemporaryDirectory() as directory:
+            self.assertRefused(build_guard_repo(directory), "seaql_migrations still lists", allowlist=listed,
+                               db={"registered": {KEM_MIGRATION: 1}}, reads_database=True)
+
+    def test_null_precondition_leaves_the_other_migrations_preconditions_in_force(self):
+        names = (KEM_MIGRATION, OTHER_MIGRATION)
+        listed = self.allowlist_with(names, {OTHER_MIGRATION: None})
+        with tempfile.TemporaryDirectory() as directory:
+            self.assertRefused(build_guard_repo(directory, added=names), f"precondition for {KEM_MIGRATION} does not hold",
+                               allowlist=listed, db={"precondition": {KEM_MIGRATION: 1}}, reads_database=True)
+
+    def test_missing_or_malformed_precondition_is_refused(self):
+        good = json.loads(allowlist_json((KEM_MIGRATION,)))
+        entry = good["migrations"][0]
+        contents = [("missing key", {key: value for key, value in entry.items() if key != "requires_no_rows"})]
+        for value in ("", "null", {}, [], [None], False, True, 0, 1, {"table": "encryption_network"}, {"column": "c"},
+                      {"table": None, "column": None}, {"table": "encryption_network", "column": None},
+                      {"table": "", "column": ""}, {"table": "encryption_network", "column": "c", "extra": "x"}):
+            contents.append((json.dumps(value), {**entry, "requires_no_rows": value}))
+        for label, changed in contents:
+            with self.subTest(label), tempfile.TemporaryDirectory() as directory:
+                self.assertRefused(build_guard_repo(directory), "allowlist is malformed",
+                                   allowlist=json.dumps({**good, "migrations": [changed]}).encode())
+
     def test_unknown_or_malformed_revisions_are_refused(self):
         with tempfile.TemporaryDirectory() as directory:
             repo, target, running, listed = build_guard_repo(directory)

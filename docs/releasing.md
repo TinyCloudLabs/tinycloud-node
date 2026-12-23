@@ -168,7 +168,7 @@ operator step, then the node deploy.**
 
 An index that only speeds up reads is **performance-only**: the node boots and
 serves without it, so its migration never builds it on a non-empty table and
-never fails the boot over it. It logs a typed warning and keeps serving; an
+never fails the boot over it. It logs a typed event and keeps serving; an
 index built later is picked up by the planner with no restart.
 
 ### Backup retention limit (TC-2869)
@@ -265,13 +265,13 @@ So, for any release whose migrations create tables:
 
 On every node deploy, verify both sets of operator-built indexes on the PlanetScale primary:
 
-1. Performance-only indexes (missing indexes log one warning and keep queries slower until created):
+1. Performance-only indexes (missing indexes log one event each and keep queries slower until created):
 
 ```sql
-SELECT c.relname, i.indisvalid, i.indisready, i.indislive FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid WHERE c.relname IN ('idx_current_kv_space_deleted_key_c','idx_kv_write_space_value');
+SELECT c.relname, i.indisvalid, i.indisready, i.indislive FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid WHERE c.relname IN ('idx_current_kv_space_deleted_key_c','idx_kv_write_space_value','idx_kv_delete_deleted_invocation','idx_delegation_expiry_id','idx_revocation_revoked_at');
 ```
 
-Expect **two rows, every flag `t`**. A missing row, or any `f`, is fixed with the statement in that index's own section below before the next deploy.
+Expect **five rows, every flag `t`**. A missing row, or any `f`, is fixed with the statement in that index's own section below before the next deploy.
 
 2. Boot-required Part 2B indexes (`m20261211_000000_invocation_issued_at_index`, `m20261211_010000_consolidate_epoch_order_and_ability_pks`):
 
@@ -454,6 +454,73 @@ start while `seaql_migrations` lists a migration it does not ship, so a binary
 rollback also needs
 `DELETE FROM seaql_migrations WHERE version = 'm20261026_000000_kv_write_space_value_index';`
 first. The migration's `down` keeps the index.
+
+### Retention indexes (`m20261223_000000_retention_indexes`)
+
+Three indexes serve the retention sweep's reads:
+
+- `idx_delegation_expiry_id` returns expired delegations in the order the sweep
+  reads them;
+- `idx_revocation_revoked_at` finds revocations past the grace period;
+- `idx_kv_delete_deleted_invocation` answers whether a KV delete names an
+  invocation as the one it deleted.
+
+**Performance-only:** the node boots and serves without them, and a sweep only
+reads more rows. Run step 1 before the deploy that carries this migration on any
+database whose three tables have rows and which lacks one of the indexes. Where
+all three are already valid there is nothing to do: the migration leaves them as
+they are.
+
+1. As the role that owns the tables, **outside any transaction**, one statement
+   at a time:
+
+   ```sql
+   SET statement_timeout = 0;
+   CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_kv_delete_deleted_invocation ON kv_delete (deleted_invocation_id);
+   CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_delegation_expiry_id ON delegation (expiry, id) WHERE expiry IS NOT NULL;
+   CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_revocation_revoked_at ON revocation (revoked_at) WHERE revoked_at IS NOT NULL;
+   ```
+
+   Writes to the tables continue during each build. It waits for transactions
+   that were open when it started and does not block them.
+
+2. Check the result. Expect three rows, every flag `t`:
+
+   ```sql
+   SELECT c.relname, i.indisvalid, i.indisready, i.indislive FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid WHERE c.relname IN ('idx_kv_delete_deleted_invocation','idx_delegation_expiry_id','idx_revocation_revoked_at') ORDER BY c.relname;
+   ```
+
+3. A cancelled or failed build leaves its index INVALID, and `IF NOT EXISTS`
+   would skip it. When no build is running, drop that index with
+   `DROP INDEX CONCURRENTLY IF EXISTS <name>;` and redo its statement from
+   step 1.
+
+4. Deploy the node. At boot the migration reads `pg_index` for each exact name.
+   It never builds an index on a table with rows, waits at most 2 s per index
+   for a lock on an empty table, and never fails the boot over an index. Every
+   event is logged at info with the index's name in `index`:
+   - valid, ready and live with the definition above: no DDL, nothing logged;
+   - missing and the table empty (a fresh database): created;
+   - missing and the table not empty: logs `retention_index_missing` with
+     `reason` `table_not_empty`. The same event with `reason` `build_failed`
+     means the build on an empty table did not get its lock or was refused. Run
+     step 1;
+   - the definition above but not valid, not ready or not live: logs
+     `retention_index_invalid`. If a build is still running, wait for it;
+     otherwise do step 3;
+   - that name with another definition: logs `retention_index_wrong_shape`. Drop
+     it as in step 3 and run step 1.
+
+   The migration is recorded as applied in every case, so it does not check
+   again at the next boot; use the query in step 2.
+
+Rollback: a node image from before this migration refuses to start while
+`seaql_migrations` lists a migration it does not ship, so a binary rollback also
+needs
+`DELETE FROM seaql_migrations WHERE version = 'm20261223_000000_retention_indexes';`
+first. The indexes can stay: an older image runs with them, and the migration's
+`down` keeps them. The next deploy of this release records the migration again
+and leaves valid indexes as they are.
 
 ### Part 2B concurrent indexes (`m20261211_000000`, `m20261211_010000`)
 
@@ -1252,6 +1319,18 @@ delegation, and emptied as those delegations are stored):
    its row again.
 
 Run both `DELETE`s immediately before the dispatch, as above.
+
+For `m20261223_000000_retention_indexes` (three performance-only indexes, no
+table or column, no data precondition): remove the migration's row immediately
+before the dispatch. The indexes stay and an older node runs with them:
+
+```sql
+DELETE FROM seaql_migrations
+WHERE version = 'm20261223_000000_retention_indexes';
+```
+
+Going forward again, the migration finds the indexes, changes nothing and
+records its row again.
 
 A migration joins the list by a reviewed change to
 `ops/rollback/additive-migrations.json`. Editing a listed migration file

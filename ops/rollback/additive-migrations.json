@@ -40,6 +40,13 @@
         "table": "pending_revocation",
         "column": "serialization"
       }
+    },
+    {
+      "name": "m20261223_000000_retention_indexes",
+      "sha256": "5f6a0fd8ed9b81b64d9789c85c4f9bf862bbf4635ed4282b604939deb3e859b9",
+      "reason": "Creates at most three performance-only indexes, on empty PostgreSQL tables, and changes no table or column; a node from before it runs with or without them. It has no data precondition, and up() is re-runnable after its row is deregistered.",
+      "proof_test": "postgres_retention_indexes_up_reregisters_after_deregistration",
+      "requires_no_rows": null
     }
   ]
 }

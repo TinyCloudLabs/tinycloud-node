@@ -14,6 +14,8 @@ known to be non-empty. It accepts one narrow shape and refuses everything else:
   precondition holds (`SELECT count(*) FROM <table> WHERE <column> IS NOT NULL` is 0) and
   `seaql_migrations` no longer lists it. An older binary refuses to start while that table
   lists a migration it does not ship, so the operator removes the row first (docs/releasing.md).
+  `"requires_no_rows": null` is for data-free migrations, such as index-only ones: there is no
+  precondition to query, and the `seaql_migrations` check still applies.
 
 Modified, deleted, renamed or type-changed files, non-allowlisted names, an unparseable
 allowlist, a git or database error, and any other doubt all refuse. Exit 0 accepts, 1 refuses.
@@ -68,8 +70,9 @@ def load_allowlist(path):
                 or not isinstance(entry["sha256"], str) or not SHA256.fullmatch(entry["sha256"])
                 or not isinstance(entry["reason"], str) or not entry["reason"].strip() or "\n" in entry["reason"]
                 or not isinstance(entry["proof_test"], str) or not TEST_NAME.fullmatch(entry["proof_test"])
-                or not isinstance(precondition, dict) or set(precondition) != {"table", "column"}
-                or not all(isinstance(v, str) and IDENT.fullmatch(v) for v in precondition.values())):
+                or precondition is not None and (
+                    not isinstance(precondition, dict) or set(precondition) != {"table", "column"}
+                    or not all(isinstance(v, str) and IDENT.fullmatch(v) for v in precondition.values()))):
             raise bad
         entries[entry["name"]] = entry
     return entries
@@ -139,10 +142,12 @@ def check_database(entries):
     expected = {}
     for entry in entries:
         name, precondition = entry["name"], entry["requires_no_rows"]
-        statements.append(f"SELECT 'precondition', '{name}', count(*) FROM {precondition['table']} "
-                          f"WHERE {precondition['column']} IS NOT NULL;")
+        if precondition is not None:
+            statements.append(f"SELECT 'precondition', '{name}', count(*) FROM {precondition['table']} "
+                              f"WHERE {precondition['column']} IS NOT NULL;")
+            expected[("precondition", name)] = None
         statements.append(f"SELECT 'registered', '{name}', count(*) FROM seaql_migrations WHERE version = '{name}';")
-        expected[("precondition", name)] = expected[("registered", name)] = None
+        expected[("registered", name)] = None
     statements.append("ROLLBACK;")
     env = dict(os.environ, PGCONNECT_TIMEOUT="15", PGOPTIONS="-c default_transaction_read_only=on")
     result = subprocess.run(["psql", "--no-psqlrc", "--quiet", "--tuples-only", "--no-align", "--set=ON_ERROR_STOP=1",

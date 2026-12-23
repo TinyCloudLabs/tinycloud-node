@@ -8,7 +8,7 @@ use sea_orm::{
     ActiveModelTrait, ActiveValue::Set, ConnectionTrait, Database, EntityTrait, Statement,
     TransactionTrait,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use time::{format_description::well_known::Rfc3339, Duration, OffsetDateTime};
 use tinycloud_auth::authorization::TinyCloudRevocation;
 use tinycloud_auth::resource::SpaceId;
@@ -2912,8 +2912,9 @@ async fn assert_split_discover_page_behavior<C: ConnectionTrait + TransactionTra
     .await
     .unwrap();
 
-    let mut expected = vec![
-        d_expired,
+    // `d_both` is revoked and expired: it comes with the expired rows only.
+    let mut expected_expired = vec![d_expired, d_both];
+    let mut expected_revoked = vec![
         d_direct_rev,
         stored_canon,
         d_canon_rev,
@@ -2921,9 +2922,10 @@ async fn assert_split_discover_page_behavior<C: ConnectionTrait + TransactionTra
         d_sibling_revoked,
         d_rev_canon_target,
         d_rev_canon_alias,
-        d_both,
     ];
-    expected.sort_by_cached_key(|h| Vec::<u8>::from(*h));
+    // Both expired rows have the same expiry, so `id` orders them.
+    expected_expired.sort_by_cached_key(|h| Vec::<u8>::from(*h));
+    expected_revoked.sort_by_cached_key(|h| Vec::<u8>::from(*h));
 
     let candidates = super::retention_prune::load_revoked_delegation_candidates(conn, cutoff)
         .await
@@ -2939,29 +2941,61 @@ async fn assert_split_discover_page_behavior<C: ConnectionTrait + TransactionTra
     assert!(!candidates.contains(&d_null_rev));
     assert!(!candidates.contains(&d_active));
 
-    // Full page matches expected set in exact ascending serialized byte order.
-    let full = super::retention_prune::discover_page_split(conn, None, cutoff, 100, &candidates)
+    // A full page has every row once, each branch in its own order.
+    let full = super::retention_prune::discover_page_split(
+        conn,
+        &super::retention_prune::DiscoveryCursor::default(),
+        cutoff,
+        100,
+        &candidates,
+    )
+    .await
+    .unwrap();
+    assert_eq!(full.ids, expected_revoked);
+    assert_eq!(
+        full.expired.iter().map(|(_, id)| *id).collect::<Vec<_>>(),
+        expected_expired
+    );
+    assert!(full.ids_done && full.expired_done);
+
+    // A walk with page_rows = 2 returns the same rows across every cursor
+    // boundary.
+    let (revoked, expired) = walk_pages(conn, cutoff, 2, &candidates).await;
+    assert_eq!(revoked, expected_revoked);
+    assert_eq!(
+        expired.into_iter().map(|(_, id)| id).collect::<Vec<_>>(),
+        expected_expired
+    );
+}
+
+/// Every row of both branches, read in pages of `page_rows` that move a cursor
+/// as a sweep does.
+async fn walk_pages<C: ConnectionTrait>(
+    conn: &C,
+    cutoff: OffsetDateTime,
+    page_rows: u64,
+    candidates: &[Hash],
+) -> (Vec<Hash>, Vec<(OffsetDateTime, Hash)>) {
+    let mut cursor = super::retention_prune::DiscoveryCursor::default();
+    let (mut revoked, mut expired) = (Vec::new(), Vec::new());
+    loop {
+        let page = super::retention_prune::discover_page_split(
+            conn, &cursor, cutoff, page_rows, candidates,
+        )
         .await
         .unwrap();
-    assert_eq!(full, expected);
-
-    // Paginated walk with page_rows = 2 matches `expected` across every cursor
-    // boundary, including upper-bound displacement when expired + revoked mix.
-    let mut collected = Vec::new();
-    let mut after_id = None;
-    loop {
-        let page =
-            super::retention_prune::discover_page_split(conn, after_id, cutoff, 2, &candidates)
-                .await
-                .unwrap();
-        if page.is_empty() {
-            break;
+        assert!(page.len() as u64 <= page_rows);
+        for index in 0..page.len() {
+            page.advance(&mut cursor, index);
         }
-        assert!(page.len() <= 2);
-        after_id = page.last().copied();
-        collected.extend(page);
+        page.finish(&mut cursor);
+        revoked.extend(page.ids.iter().copied());
+        expired.extend(page.expired.iter().copied());
+        if page.ids_done && page.expired_done {
+            return (revoked, expired);
+        }
+        assert!(page.len() > 0, "a page that is not the last has rows");
     }
-    assert_eq!(collected, expected);
 }
 
 #[tokio::test]
@@ -3387,5 +3421,450 @@ async fn retention_prune_discovery_stops_between_pages_on_budget_sqlite_and_pg()
     .await
     {
         assert_discovery_stops_between_pages_on_budget(&pg.conn).await;
+    }
+}
+
+/// A policy row naming `id`, which keeps the delegation.
+async fn keep_by_policy<C: ConnectionTrait>(conn: &C, f: &PruneFixture, id: Hash) {
+    policy_delegation::ActiveModel {
+        delegation_cid: Set(id.to_cid(0x55).to_string()),
+        role: Set("session".into()),
+        delegation_mode: Set("attenuable".into()),
+        artifact_json: Set(serde_json::json!({ "delegationCid": id.to_cid(0x55).to_string() })),
+        not_before: Set(f.old.format(&Rfc3339).unwrap()),
+        expires_at: Set(f.now.format(&Rfc3339).unwrap()),
+        status_checked_at: Set(f.old.format(&Rfc3339).unwrap()),
+        status_fresh_until: Set(None),
+        status_sequence: Set(1),
+        revoked_at: Set(None),
+    }
+    .insert(conn)
+    .await
+    .unwrap();
+}
+
+/// What [`seed_mixed_delegations`] stored.
+struct MixedRows {
+    /// Rows a sweep deletes.
+    prunable: BTreeSet<Hash>,
+    /// Rows a sweep keeps.
+    kept: BTreeSet<Hash>,
+}
+
+/// Rows of every kind discovery has to tell apart: kept rows with the earliest
+/// expiries, runs of equal expiries, alias families, rows that are revoked
+/// with a later or no expiry, and rows both revoked and expired.
+async fn seed_mixed_delegations<C: ConnectionTrait>(conn: &C, f: &PruneFixture) -> MixedRows {
+    let mut rows = MixedRows {
+        prunable: BTreeSet::new(),
+        kept: BTreeSet::new(),
+    };
+    let store = |label: String, expiry: Option<OffsetDateTime>| async move {
+        let id = crate::hash::hash(label.as_bytes());
+        insert_delegation_row(
+            conn,
+            id,
+            &f.owner,
+            &f.holder,
+            expiry,
+            "tinycloud.kv/get",
+            &f.kv,
+        )
+        .await;
+        id
+    };
+    let revoke = |id: Hash| async move {
+        let label = [b"mixed-rev-".to_vec(), Vec::<u8>::from(id)].concat();
+        insert_revocation(conn, &label, &f.owner, id, f.old).await;
+    };
+    for i in 0..7 {
+        let expiry = f.old - Duration::days(10) + Duration::seconds(i / 3);
+        let id = store(format!("mixed-kept-{i}"), Some(expiry)).await;
+        keep_by_policy(conn, f, id).await;
+        rows.kept.insert(id);
+    }
+    // Four runs of five rows with one expiry each; every fifth row is revoked
+    // as well.
+    for i in 0..20 {
+        let expiry = f.old + Duration::seconds(i / 5);
+        let id = store(format!("mixed-expired-{i}"), Some(expiry)).await;
+        if i % 5 == 0 {
+            revoke(id).await;
+        }
+        rows.prunable.insert(id);
+    }
+    for i in 0..6 {
+        let id = store(format!("mixed-revoked-{i}"), Some(f.future)).await;
+        revoke(id).await;
+        rows.prunable.insert(id);
+        let id = store(format!("mixed-no-expiry-{i}"), None).await;
+        revoke(id).await;
+        rows.prunable.insert(id);
+        rows.kept
+            .insert(store(format!("mixed-active-{i}"), Some(f.future)).await);
+        rows.kept
+            .insert(store(format!("mixed-endless-{i}"), None).await);
+    }
+    // Two alias families of three stored rows: one expired, one revoked.
+    for (tag, expiry) in [("old", Some(f.old)), ("rev", None)] {
+        let canonical = crate::hash::hash(format!("mixed-family-{tag}").as_bytes());
+        for i in 0..3 {
+            let id = store(format!("mixed-family-{tag}-{i}"), expiry).await;
+            seed_alias_row(conn, id, canonical).await;
+            if tag == "rev" && i == 0 {
+                revoke(id).await;
+            }
+            rows.prunable.insert(id);
+        }
+    }
+    rows
+}
+
+async fn all_delegations<C: ConnectionTrait>(conn: &C) -> Vec<delegation::Model> {
+    delegation::Entity::find().all(conn).await.unwrap()
+}
+
+/// Pages of any size return exactly the rows a full read and a check of every
+/// row finds: none skipped, none repeated, each branch in its order.
+async fn assert_pages_match_brute_force<C: ConnectionTrait + TransactionTrait>(conn: &C) {
+    let f = prune_fixture(conn, 0x9d).await;
+    let mixed = seed_mixed_delegations(conn, &f).await;
+    let candidates = super::retention_prune::load_revoked_delegation_candidates(conn, f.cutoff)
+        .await
+        .unwrap();
+
+    let (mut revoked, mut expired) = (Vec::new(), Vec::new());
+    for row in all_delegations(conn).await {
+        match row.expiry {
+            Some(expiry) if expiry < f.cutoff => expired.push((expiry, row.id)),
+            _ if candidates.contains(&row.id) => revoked.push(row.id),
+            _ => {}
+        }
+    }
+    revoked.sort_by_cached_key(|id| Vec::<u8>::from(*id));
+    expired.sort_by_cached_key(|(expiry, id)| (*expiry, Vec::<u8>::from(*id)));
+    assert_eq!(revoked.len() + expired.len(), mixed.prunable.len() + 7);
+
+    for page_rows in [1, 2, 3, 4, 7, 16, 37, 100] {
+        let walked = walk_pages(conn, f.cutoff, page_rows, &candidates).await;
+        assert_eq!(walked.0, revoked, "revoked, page_rows {page_rows}");
+        assert_eq!(walked.1, expired, "expired, page_rows {page_rows}");
+    }
+}
+
+#[tokio::test]
+async fn retention_prune_discovery_pages_match_brute_force_sqlite_and_pg() {
+    let sqlite = fresh_sqlite_db().await;
+    assert_pages_match_brute_force(&sqlite).await;
+    if let Some(pg) = crate::test_support::PostgresTestDatabase::migrated_through(
+        "retention_prune_discovery_pages_match_brute_force",
+        None,
+    )
+    .await
+    {
+        assert_pages_match_brute_force(&pg.conn).await;
+    }
+}
+
+/// Batches of any shape, with deletion in between, select each prunable row
+/// once and nothing else, also when a family does not fit its batch.
+async fn assert_batches_delete_exactly_the_prunable_rows<C: ConnectionTrait + TransactionTrait>(
+    conn: &C,
+    seed: u8,
+    (batch_rows, page_rows, max_pages): (u64, u64, u32),
+) {
+    let label = format!("batch_rows {batch_rows} page_rows {page_rows} max_pages {max_pages}");
+    let f = prune_fixture(conn, seed).await;
+    let mixed = seed_mixed_delegations(conn, &f).await;
+    let mut cursor = super::retention_prune::DiscoveryCursor::default();
+    let mut selected = Vec::new();
+    loop {
+        let batch = super::retention_prune::select_batch(
+            conn,
+            &mut cursor,
+            f.cutoff,
+            batch_rows,
+            page_rows,
+            max_pages,
+        )
+        .await
+        .unwrap();
+        if batch.scanned == 0 {
+            break;
+        }
+        let rows: Vec<Hash> = batch.families.iter().flat_map(|x| x.member_ids()).collect();
+        assert!(
+            rows.len() as u64 <= batch_rows || batch.families.len() == 1,
+            "{label}"
+        );
+        let deleted =
+            super::retention_prune::prune_families(conn, &batch.families, f.cutoff, f.now)
+                .await
+                .unwrap();
+        assert_eq!(deleted, rows.len() as u64, "{label}");
+        selected.extend(rows);
+    }
+    let distinct: BTreeSet<Hash> = selected.iter().copied().collect();
+    assert_eq!(distinct.len(), selected.len(), "{label}: repeated");
+    assert_eq!(distinct, mixed.prunable, "{label}");
+    let left: BTreeSet<Hash> = all_delegations(conn).await.iter().map(|r| r.id).collect();
+    assert_eq!(left, mixed.kept, "{label}");
+}
+
+#[tokio::test]
+async fn retention_prune_batches_select_every_row_once_sqlite_and_pg() {
+    for (seed, shape) in [
+        (0xa1, (1, 1, 1)),
+        (0xa3, (2, 3, 1)),
+        (0xa5, (2, 4, 4)),
+        (0xa7, (5, 2, 3)),
+        (0xa9, (100, 7, 2)),
+        (0xab, (1000, 1000, 1)),
+    ] {
+        let sqlite = fresh_sqlite_db().await;
+        assert_batches_delete_exactly_the_prunable_rows(&sqlite, seed, shape).await;
+        if let Some(pg) = crate::test_support::PostgresTestSchema::new(&format!(
+            "retention_prune_batches_select_every_row_once_{seed:x}"
+        ))
+        .await
+        {
+            assert_batches_delete_exactly_the_prunable_rows(&pg.conn, seed, shape).await;
+        }
+    }
+}
+
+/// The budget runs out while a page is being read: the page is dropped, the
+/// cursor stays where it was, and later batches return every row of it.
+#[tokio::test]
+async fn postgres_retention_prune_budget_spent_within_a_page_keeps_the_cursor() {
+    let Some(pg) = crate::test_support::PostgresTestDatabase::migrated_through(
+        "postgres_retention_prune_budget_spent_within_a_page",
+        None,
+    )
+    .await
+    else {
+        return;
+    };
+    let conn = &pg.conn;
+    let f = prune_fixture(conn, 0xad).await;
+    let mixed = seed_mixed_delegations(conn, &f).await;
+    let mut cursor = super::retention_prune::DiscoveryCursor::default();
+    let start = super::retention_prune::select_batch(conn, &mut cursor, f.cutoff, 100, 10, 1)
+        .await
+        .unwrap();
+    assert_eq!(start.scanned, 10);
+    let before = cursor.clone();
+
+    // Only the page query reads this table, so the lock holds up exactly that
+    // read until the budget is spent.
+    let holder_pool = pg.connect(1).await;
+    let holder = holder_pool.begin().await.unwrap();
+    holder
+        .execute_unprepared("LOCK TABLE space_purge_shared_residue IN ACCESS EXCLUSIVE MODE")
+        .await
+        .unwrap();
+    let release = async {
+        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+        holder.rollback().await.unwrap();
+    };
+    let pacer = super::retention_prune::SweepPacer::new(super::retention_prune::PrunePacing {
+        pause: std::time::Duration::ZERO,
+        budget: std::time::Duration::from_secs(2),
+    });
+    let (batch, ()) = tokio::join!(
+        super::retention_prune::select_batch_budgeted(
+            conn,
+            &mut cursor,
+            f.cutoff,
+            100,
+            10,
+            4,
+            &pacer,
+            false,
+        ),
+        release,
+    );
+    let batch = batch.unwrap();
+    assert!(batch.stopped);
+    assert_eq!(batch.scanned, 10, "the page was read, then dropped");
+    assert!(batch.families.is_empty());
+    assert_eq!(cursor, before);
+
+    let rest = super::retention_prune::select_batch(conn, &mut cursor, f.cutoff, 1000, 10, 100)
+        .await
+        .unwrap();
+    let selected: BTreeSet<Hash> = [start, rest]
+        .iter()
+        .flat_map(|batch| &batch.families)
+        .flat_map(|family| family.member_ids())
+        .collect();
+    assert_eq!(selected, mixed.prunable);
+}
+
+/// Sweeps that share a cursor and each have time for one page: kept rows that
+/// fill the first page do not hold up the rows behind them, and once a sweep
+/// has read to the end the next one starts from the front.
+async fn assert_sweeps_continue_from_the_cursor<C: ConnectionTrait + TransactionTrait>(conn: &C) {
+    let f = prune_fixture(conn, 0xaf).await;
+    // One page is 100 rows at `batch_rows` 100.
+    for i in 0..120u8 {
+        let expiry = f.old - Duration::days(1);
+        let id = f
+            .delegation(conn, &[b'k', b'e', b'p', b't', i], expiry)
+            .await;
+        keep_by_policy(conn, &f, id).await;
+    }
+    let behind = seed_expired_families(conn, &f, b"behind", 5).await;
+    let one_page = super::retention_prune::PrunePacing {
+        pause: std::time::Duration::ZERO,
+        budget: std::time::Duration::ZERO,
+    };
+    let mut cursor = super::retention_prune::DiscoveryCursor::default();
+    let mut deleted = Vec::new();
+    for _ in 0..2 {
+        deleted.push(sweep_from(conn, &f, one_page, &mut cursor).await);
+    }
+    assert_eq!(deleted.iter().sum::<u64>(), 5);
+    assert_eq!(remaining(conn, &behind).await, 0);
+    if conn.get_database_backend() == DbBackend::Postgres {
+        assert_eq!(deleted, [0, 5], "the first page has kept rows only");
+    }
+
+    let front = f
+        .delegation(conn, b"front-again", f.old - Duration::days(2))
+        .await;
+    let mut again = Vec::new();
+    for _ in 0..2 {
+        again.push(sweep_from(conn, &f, one_page, &mut cursor).await);
+    }
+    assert_eq!(again.iter().sum::<u64>(), 1);
+    assert!(!exists(conn, front).await);
+    if conn.get_database_backend() == DbBackend::Postgres {
+        assert_eq!(again, [1, 0], "the third sweep starts from the front");
+    }
+}
+
+/// One sweep in batches of 100 rows from `cursor`.
+async fn sweep_from<C: ConnectionTrait + TransactionTrait>(
+    conn: &C,
+    f: &PruneFixture,
+    pacing: super::retention_prune::PrunePacing,
+    cursor: &mut super::retention_prune::DiscoveryCursor,
+) -> u64 {
+    super::retention_prune::prune_expired_delegations_paced_from(
+        conn,
+        f.cutoff,
+        f.now,
+        Duration::seconds(60),
+        100,
+        5,
+        pacing,
+        cursor,
+    )
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn retention_prune_sweeps_continue_from_the_cursor_sqlite_and_pg() {
+    let sqlite = fresh_sqlite_db().await;
+    assert_sweeps_continue_from_the_cursor(&sqlite).await;
+    if let Some(pg) = crate::test_support::PostgresTestDatabase::migrated_through(
+        "retention_prune_sweeps_continue_from_the_cursor",
+        None,
+    )
+    .await
+    {
+        assert_sweeps_continue_from_the_cursor(&pg.conn).await;
+    }
+}
+
+/// A batch whose deletion stops leaves the cursor before it, so the next
+/// sweep finds the same rows first.
+#[tokio::test]
+async fn postgres_retention_prune_stopped_deletion_keeps_the_cursor() {
+    let Some(pg) = crate::test_support::PostgresTestDatabase::migrated_through(
+        "postgres_retention_prune_stopped_deletion",
+        None,
+    )
+    .await
+    else {
+        return;
+    };
+    let conn = &pg.conn;
+    let f = prune_fixture(conn, 0xb1).await;
+    let ids = seed_expired_families(conn, &f, b"stopped", 40).await;
+    let mut cursor = super::retention_prune::DiscoveryCursor::default();
+
+    // The purge lock is held elsewhere: nothing is deleted.
+    let holder_pool = pg.connect(1).await;
+    let holder = holder_pool.begin().await.unwrap();
+    holder
+        .execute_unprepared("SELECT pg_advisory_xact_lock_shared(1413698384, 2871)")
+        .await
+        .unwrap();
+    assert_eq!(sweep_from(conn, &f, unpaced(), &mut cursor).await, 0);
+    assert_eq!(cursor, Default::default());
+    holder.commit().await.unwrap();
+
+    // The budget ends after the first group of the batch.
+    let spent = super::retention_prune::PrunePacing {
+        pause: std::time::Duration::ZERO,
+        budget: std::time::Duration::ZERO,
+    };
+    assert_eq!(sweep_from(conn, &f, spent, &mut cursor).await, 25);
+    assert_eq!(cursor, Default::default());
+    assert_eq!(sweep_from(conn, &f, spent, &mut cursor).await, 15);
+    assert_eq!(remaining(conn, &ids).await, 0);
+}
+
+/// Pages of expired rows are range reads of `idx_delegation_expiry_id` in
+/// index order: no sort and no read of the rest of the table, on the first
+/// page and after a cursor.
+#[tokio::test]
+async fn postgres_retention_prune_expired_page_reads_the_expiry_index_in_order() {
+    let Some(pg) =
+        crate::test_support::PostgresTestSchema::new("retention_prune_expired_page_plan").await
+    else {
+        return;
+    };
+    let conn = &pg.conn;
+    let f = prune_fixture(conn, 0xb3).await;
+    let first = f.delegation(conn, b"plan-row", f.old).await;
+    conn.execute_unprepared(
+        "INSERT INTO delegation              (id, delegator, delegatee, expiry, serialization, serialization_format)          SELECT decode('1e20' || md5(i::text) || md5('x' || i), 'hex'), delegator, delegatee,                 CASE WHEN i % 5 = 0 THEN NULL                      WHEN i % 5 < 3 THEN expiry + (i / 50) * interval '1 second'                      ELSE expiry + interval '60 days' END,                 serialization, serialization_format          FROM delegation, generate_series(1, 20000) i",
+    )
+    .await
+    .unwrap();
+    conn.execute_unprepared("ANALYZE delegation").await.unwrap();
+
+    for after in [None, Some((f.old + Duration::seconds(100), first))] {
+        let query = super::retention_prune::discover_page_branch_a_query(after, f.cutoff, 100)
+            .build(DbBackend::Postgres);
+        let plan = conn
+            .query_all(Statement::from_sql_and_values(
+                DbBackend::Postgres,
+                format!("EXPLAIN {}", query.sql),
+                query.values.map(|v| v.0).unwrap_or_default(),
+            ))
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|row| row.try_get::<String>("", "QUERY PLAN").unwrap())
+            .collect::<Vec<_>>()
+            .join(
+                "
+",
+            );
+        assert!(plan.contains("idx_delegation_expiry_id"), "{plan}");
+        assert!(!plan.contains("Sort"), "{plan}");
+        assert!(!plan.contains("Seq Scan on delegation"), "{plan}");
+        if after.is_some() {
+            assert!(
+                plan.contains("ROW("),
+                "the cursor bounds the scan:
+{plan}"
+            );
+        }
     }
 }

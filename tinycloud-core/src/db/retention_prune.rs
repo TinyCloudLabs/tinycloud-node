@@ -406,19 +406,93 @@ impl ApprovedFamily {
     }
 }
 
-/// Discovery position across the batches of one sweep.
-#[derive(Clone, Debug, Default)]
-pub(super) struct DiscoveryCursor {
+/// Discovery position of the expired-delegation prune, kept across the batches
+/// of one sweep and, by a caller that passes the same value again
+/// ([`prune_expired_delegations_with_cursor`]), across sweeps.
+///
+/// PostgreSQL discovery has two branches, each with a position of its own:
+/// revoked delegations in `id` order and expired ones in `(expiry, id)` order.
+/// Elsewhere one walk in `id` order covers both and uses the first position.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DiscoveryCursor {
     after_id: Option<Hash>,
-    exhausted: bool,
+    /// Nothing is left after `after_id`.
+    ids_done: bool,
+    after_expired: Option<(OffsetDateTime, Hash)>,
+    /// Nothing is left after `after_expired`.
+    expired_done: bool,
+}
+
+impl DiscoveryCursor {
+    /// Whether this sweep has read everything there is to read.
+    fn exhausted(&self) -> bool {
+        self.ids_done && self.expired_done
+    }
+
+    /// Starts a sweep: a branch the last one read to its end starts from the
+    /// front, any other continues where it stopped.
+    fn rewind_finished(&mut self) {
+        if self.ids_done {
+            self.after_id = None;
+            self.ids_done = false;
+        }
+        if self.expired_done {
+            self.after_expired = None;
+            self.expired_done = false;
+        }
+    }
+}
+
+/// One page of discovery, at most `page_rows` rows over both branches. No row
+/// is in both.
+#[derive(Debug, Default)]
+pub(super) struct DiscoveredPage {
+    /// Rows of the `id`-ordered branch, ascending by id.
+    pub(super) ids: Vec<Hash>,
+    /// Rows of the expired branch, ascending by `(expiry, id)`.
+    pub(super) expired: Vec<(OffsetDateTime, Hash)>,
+    /// `ids` reaches the end of its branch.
+    pub(super) ids_done: bool,
+    /// `expired` reaches the end of its branch.
+    pub(super) expired_done: bool,
+}
+
+impl DiscoveredPage {
+    pub(super) fn len(&self) -> usize {
+        self.ids.len() + self.expired.len()
+    }
+
+    /// The candidate ids, `ids` first.
+    pub(super) fn seeds(&self) -> impl Iterator<Item = Hash> + '_ {
+        self.ids
+            .iter()
+            .copied()
+            .chain(self.expired.iter().map(|(_, id)| *id))
+    }
+
+    /// Moves `cursor` past the seed at `index` of [`Self::seeds`]. Only that
+    /// seed's own branch moves.
+    pub(super) fn advance(&self, cursor: &mut DiscoveryCursor, index: usize) {
+        match index.checked_sub(self.ids.len()) {
+            None => cursor.after_id = Some(self.ids[index]),
+            Some(expired) => cursor.after_expired = Some(self.expired[expired]),
+        }
+    }
+
+    /// Records in `cursor` the branches this page reads to their end. Called
+    /// once every seed is evaluated.
+    pub(super) fn finish(&self, cursor: &mut DiscoveryCursor) {
+        cursor.ids_done |= self.ids_done;
+        cursor.expired_done |= self.expired_done;
+    }
 }
 
 #[derive(Debug, Default)]
 pub(super) struct SelectedBatch {
     pub(super) families: Vec<ApprovedFamily>,
     pub(super) scanned: u64,
-    /// Discovery ended early because the sweep budget was spent. The cursor
-    /// stays before the first id not yet admitted.
+    /// Discovery ended early because the sweep budget was spent. Each branch
+    /// of the cursor stays before its first row not yet evaluated.
     pub(super) stopped: bool,
 }
 
@@ -1107,8 +1181,8 @@ pub(super) async fn load_revoked_delegation_candidates<C: ConnectionTrait>(
     Ok(ordered)
 }
 
-fn discover_page_base_query(after_id: Option<Hash>) -> sea_orm::Select<delegation::Entity> {
-    let mut query = delegation::Entity::find()
+fn discover_page_base_query() -> sea_orm::Select<delegation::Entity> {
+    delegation::Entity::find()
         .select_only()
         .column(delegation::Column::Id)
         .filter(Expr::cust(
@@ -1118,114 +1192,147 @@ fn discover_page_base_query(after_id: Option<Hash>) -> sea_orm::Select<delegatio
                  WHERE r.record_id = delegation.id \
                    AND r.record_kind IN ('delegation', 'revocation') \
              )",
-        ));
-    if let Some(cursor) = after_id {
-        query = query.filter(delegation::Column::Id.gt(cursor));
-    }
-    query
+        ))
 }
 
+/// Expired rows after `after_expired`, selecting `(id, expiry)` in
+/// `(expiry, id)` order, which `idx_delegation_expiry_id` returns without a
+/// sort. A row without an expiry is never expired and is not returned.
 pub(super) fn discover_page_branch_a_query(
-    after_id: Option<Hash>,
+    after_expired: Option<(OffsetDateTime, Hash)>,
     expired_before: OffsetDateTime,
     page_rows: u64,
 ) -> sea_orm::Select<delegation::Entity> {
-    discover_page_base_query(after_id)
-        .filter(delegation::Column::Expiry.lt(expired_before))
+    let mut query = discover_page_base_query()
+        .column(delegation::Column::Expiry)
+        .filter(delegation::Column::Expiry.lt(expired_before));
+    if let Some((expiry, id)) = after_expired {
+        query = query.filter(
+            Expr::tuple([
+                Expr::col(delegation::Column::Expiry.as_column_ref()).into(),
+                Expr::col(delegation::Column::Id.as_column_ref()).into(),
+            ])
+            .gt(Expr::tuple([Expr::value(expiry), Expr::value(id)])),
+        );
+    }
+    query
+        .order_by_asc(delegation::Column::Expiry)
         .order_by_asc(delegation::Column::Id)
         .limit(page_rows)
 }
 
-/// Split discovery used on PostgreSQL: runs the expired-delegation branch
-/// without any correlated `revocation` subquery, probes pre-expanded
-/// `revoked_candidates` by PK in chunks of [`DELETE_CHUNK_SIZE`], and merges
-/// the top `page_rows` IDs strictly greater than `after_id` in ascending
-/// serialized byte order.
+/// Split discovery used on PostgreSQL, without any correlated `revocation`
+/// subquery. Each branch continues from its own position in `cursor`:
+///
+/// - revoked: `revoked_candidates` after `after_id`, probed by primary key in
+///   chunks of [`DELETE_CHUNK_SIZE`], keeping rows that are not expired (a row
+///   without an expiry is only found here);
+/// - expired: [`discover_page_branch_a_query`].
+///
+/// The revoked branch gets at most half of `page_rows` while the expired one
+/// has rows left, so neither holds up the other.
 pub(super) async fn discover_page_split<C: ConnectionTrait>(
     conn: &C,
-    after_id: Option<Hash>,
+    cursor: &DiscoveryCursor,
     expired_before: OffsetDateTime,
     page_rows: u64,
     revoked_candidates: &[Hash],
-) -> Result<Vec<Hash>, DbErr> {
-    let mut branch_a: Vec<Hash> = discover_page_branch_a_query(after_id, expired_before, page_rows)
-        .into_tuple::<Hash>()
-        .all(conn)
-        .await?;
-
-    let tail = match after_id {
-        Some(cursor) => {
-            let cursor_bytes = Vec::<u8>::from(cursor);
-            let start = revoked_candidates.partition_point(|h| Vec::<u8>::from(*h) <= cursor_bytes);
-            &revoked_candidates[start..]
-        }
-        None => revoked_candidates,
+) -> Result<DiscoveredPage, DbErr> {
+    let mut page = DiscoveredPage {
+        ids_done: cursor.ids_done,
+        expired_done: cursor.expired_done,
+        ..Default::default()
     };
-    let bounded = if branch_a.len() == page_rows as usize {
-        if let Some(last) = branch_a.last() {
-            let max_bytes = Vec::<u8>::from(*last);
-            let end = tail.partition_point(|h| Vec::<u8>::from(*h) <= max_bytes);
-            &tail[..end]
+    if !cursor.ids_done {
+        let revoked_rows = if cursor.expired_done {
+            page_rows
         } else {
-            tail
+            page_rows.div_ceil(2)
+        } as usize;
+        let tail = match cursor.after_id {
+            Some(after_id) => {
+                let after = Vec::<u8>::from(after_id);
+                let start = revoked_candidates.partition_point(|h| Vec::<u8>::from(*h) <= after);
+                &revoked_candidates[start..]
+            }
+            None => revoked_candidates,
+        };
+        page.ids_done = true;
+        for chunk in tail.chunks(DELETE_CHUNK_SIZE) {
+            if page.ids.len() >= revoked_rows {
+                page.ids_done = false;
+                break;
+            }
+            page.ids.extend(
+                discover_page_base_query()
+                    .filter(delegation::Column::Id.is_in(chunk.iter().copied()))
+                    .filter(
+                        Condition::any()
+                            .add(delegation::Column::Expiry.is_null())
+                            .add(delegation::Column::Expiry.gte(expired_before)),
+                    )
+                    .order_by_asc(delegation::Column::Id)
+                    .into_tuple::<Hash>()
+                    .all(conn)
+                    .await?,
+            );
         }
-    } else {
-        tail
-    };
-
-    let mut branch_b = Vec::new();
-    for chunk in bounded.chunks(DELETE_CHUNK_SIZE) {
-        let rows = discover_page_base_query(None)
-            .filter(delegation::Column::Id.is_in(chunk.iter().copied()))
-            .order_by_asc(delegation::Column::Id)
-            .into_tuple::<Hash>()
-            .all(conn)
-            .await?;
-        branch_b.extend(rows);
-        if branch_b.len() >= page_rows as usize {
-            break;
+        if page.ids.len() > revoked_rows {
+            page.ids.truncate(revoked_rows);
+            page.ids_done = false;
         }
     }
-
-    branch_a.extend(branch_b);
-    branch_a.sort_by_cached_key(|h| Vec::<u8>::from(*h));
-    branch_a.dedup();
-    branch_a.truncate(page_rows as usize);
-    Ok(branch_a)
+    let expired_rows = page_rows - page.ids.len() as u64;
+    if !cursor.expired_done && expired_rows > 0 {
+        page.expired =
+            discover_page_branch_a_query(cursor.after_expired, expired_before, expired_rows)
+                .into_tuple::<(Hash, OffsetDateTime)>()
+                .all(conn)
+                .await?
+                .into_iter()
+                .map(|(id, expiry)| (expiry, id))
+                .collect();
+        page.expired_done = (page.expired.len() as u64) < expired_rows;
+    }
+    Ok(page)
 }
 
-/// One page of candidate ids after `after_id`. The SQL filters are a cheap
+/// One page of candidates after `cursor`. The SQL filters are a cheap
 /// prefilter; [`evaluate_families`] decides.
 async fn discover_page<C: ConnectionTrait>(
     conn: &C,
-    after_id: Option<Hash>,
+    cursor: &DiscoveryCursor,
     expired_before: OffsetDateTime,
     page_rows: u64,
     revoked_candidates: &[Hash],
-) -> Result<Vec<Hash>, DbErr> {
+) -> Result<DiscoveredPage, DbErr> {
     if conn.get_database_backend() == DbBackend::Postgres {
-        return discover_page_split(
-            conn,
-            after_id,
-            expired_before,
-            page_rows,
-            revoked_candidates,
-        )
-        .await;
+        return discover_page_split(conn, cursor, expired_before, page_rows, revoked_candidates)
+            .await;
     }
-    discover_page_base_query(after_id)
+    let mut query = discover_page_base_query();
+    if let Some(after_id) = cursor.after_id {
+        query = query.filter(delegation::Column::Id.gt(after_id));
+    }
+    let ids = query
         .order_by_asc(delegation::Column::Id)
         .limit(page_rows)
         .into_tuple::<Hash>()
         .all(conn)
-        .await
+        .await?;
+    Ok(DiscoveredPage {
+        ids_done: (ids.len() as u64) < page_rows,
+        ids,
+        expired: Vec::new(),
+        expired_done: true,
+    })
 }
 
 /// Discovery for one batch, outside any transaction: reads at most
-/// `max_pages` pages of `page_rows` ids from `cursor`, and returns whole
+/// `max_pages` pages of `page_rows` rows from `cursor`, and returns whole
 /// approved families totalling at most `batch_rows` stored rows (a single
 /// family larger than `batch_rows` is returned on its own). A family that
-/// does not fit leaves the cursor before it for the next batch.
+/// does not fit leaves its branch of the cursor before it for the next batch.
 #[cfg(test)]
 pub(super) async fn select_batch<C: ConnectionTrait>(
     conn: &C,
@@ -1306,38 +1413,29 @@ async fn select_batch_with_revoked<C: ConnectionTrait>(
     let mut rows = 0u64;
     let mut admitted = HashSet::new();
     for page_index in 0..max_pages {
-        if cursor.exhausted {
+        if cursor.exhausted() {
             break;
         }
         if budget.spent(page_index) {
             batch.stopped = true;
             break;
         }
-        let page = discover_page(
-            conn,
-            cursor.after_id,
-            expired_before,
-            page_rows,
-            revoked_candidates,
-        )
-        .await?;
+        let page =
+            discover_page(conn, cursor, expired_before, page_rows, revoked_candidates).await?;
         batch.scanned += page.len() as u64;
-        if (page.len() as u64) < page_rows {
-            cursor.exhausted = true;
-        }
-        if page.is_empty() {
+        let seeds: Vec<Hash> = page.seeds().collect();
+        if seeds.is_empty() {
+            page.finish(cursor);
             break;
         }
-        // The cursor moves past an id of this page only once it is evaluated,
+        // The cursor moves past a row of this page only once it is evaluated,
         // so a page dropped here is read again by a later batch or sweep.
         if budget.spent(page_index) {
-            cursor.exhausted = false;
             batch.stopped = true;
             break;
         }
-        let families = load_families(conn, &page).await?;
+        let families = load_families(conn, &seeds).await?;
         if budget.spent(page_index) {
-            cursor.exhausted = false;
             batch.stopped = true;
             break;
         }
@@ -1356,8 +1454,8 @@ async fn select_batch_with_revoked<C: ConnectionTrait>(
             }
         }
         let mut full = false;
-        for &seed in &page {
-            if let Some(&index) = family_of.get(&seed) {
+        for (position, seed) in seeds.iter().enumerate() {
+            if let Some(&index) = family_of.get(seed) {
                 if let Some(item) = approved[index].as_ref() {
                     let size = item.family.members.len() as u64;
                     if !admitted.contains(&item.family.key) {
@@ -1373,12 +1471,12 @@ async fn select_batch_with_revoked<C: ConnectionTrait>(
                     }
                 }
             }
-            cursor.after_id = Some(seed);
+            page.advance(cursor, position);
         }
         if full {
-            cursor.exhausted = false;
             break;
         }
+        page.finish(cursor);
         if rows >= batch_rows {
             break;
         }
@@ -1602,9 +1700,11 @@ async fn prune_family_group_in(
 ///
 /// Each batch has two phases:
 /// - Discovery ([`select_batch_with_revoked`]), outside any transaction: at most
-///   `4 * clamp(batch_rows, 100, 1000)` ids are read from a cursor that
+///   `4 * clamp(batch_rows, 100, 1000)` rows are read from a cursor that
 ///   advances across the sweep, grouped into `delegation_cid_alias` families
-///   (every stored encoding sharing a canonical hash) and pre-checked.
+///   (every stored encoding sharing a canonical hash) and pre-checked. On
+///   PostgreSQL expired rows are read in `(expiry, id)` order and revoked ones
+///   in `id` order ([`discover_page_split`]).
 /// - Deletion ([`prune_families_paced`]): short transactions of at most
 ///   [`FAMILIES_PER_LOCK`] whole families, each under the exclusive
 ///   [`crate::space_purge_records::lock`], reload each family, re-check every
@@ -1667,6 +1767,33 @@ pub async fn prune_expired_delegations<C: ConnectionTrait + TransactionTrait>(
     .await
 }
 
+/// [`prune_expired_delegations`] continuing from `cursor`, so a sweep that
+/// ends before it has read everything is continued by the next one instead of
+/// starting over at rows that are being kept. A part read to its end starts
+/// from the front again in the next sweep. The cursor only passes a batch
+/// once its deletion has run to the end.
+pub async fn prune_expired_delegations_with_cursor<C: ConnectionTrait + TransactionTrait>(
+    conn: &C,
+    expired_before: OffsetDateTime,
+    now: OffsetDateTime,
+    max_expiry_skew: time::Duration,
+    batch_rows: u64,
+    max_batches: u32,
+    cursor: &mut DiscoveryCursor,
+) -> Result<u64, DbErr> {
+    prune_expired_delegations_paced_from(
+        conn,
+        expired_before,
+        now,
+        max_expiry_skew,
+        batch_rows,
+        max_batches,
+        PrunePacing::default(),
+        cursor,
+    )
+    .await
+}
+
 /// [`prune_expired_delegations`] with explicit `pacing`.
 pub(super) async fn prune_expired_delegations_paced<C: ConnectionTrait + TransactionTrait>(
     conn: &C,
@@ -1676,6 +1803,31 @@ pub(super) async fn prune_expired_delegations_paced<C: ConnectionTrait + Transac
     batch_rows: u64,
     max_batches: u32,
     pacing: PrunePacing,
+) -> Result<u64, DbErr> {
+    prune_expired_delegations_paced_from(
+        conn,
+        expired_before,
+        now,
+        max_expiry_skew,
+        batch_rows,
+        max_batches,
+        pacing,
+        &mut DiscoveryCursor::default(),
+    )
+    .await
+}
+
+/// [`prune_expired_delegations_with_cursor`] with explicit `pacing`.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn prune_expired_delegations_paced_from<C: ConnectionTrait + TransactionTrait>(
+    conn: &C,
+    expired_before: OffsetDateTime,
+    now: OffsetDateTime,
+    max_expiry_skew: time::Duration,
+    batch_rows: u64,
+    max_batches: u32,
+    pacing: PrunePacing,
+    cursor: &mut DiscoveryCursor,
 ) -> Result<u64, DbErr> {
     if batch_rows == 0 || max_batches == 0 {
         return Ok(0);
@@ -1688,7 +1840,7 @@ pub(super) async fn prune_expired_delegations_paced<C: ConnectionTrait + Transac
     } else {
         Vec::new()
     };
-    let mut cursor = DiscoveryCursor::default();
+    cursor.rewind_finished();
     let mut deleted = 0u64;
     for index in 0..max_batches {
         if index > 0 && pacer.budget_spent() {
@@ -1696,9 +1848,10 @@ pub(super) async fn prune_expired_delegations_paced<C: ConnectionTrait + Transac
         }
         // The first page of a sweep always runs, so every sweep makes
         // progress; later pages stop once the budget is spent.
+        let mut next = cursor.clone();
         let batch = select_batch_with_revoked(
             conn,
-            &mut cursor,
+            &mut next,
             expired_before,
             batch_rows,
             page_rows,
@@ -1711,7 +1864,8 @@ pub(super) async fn prune_expired_delegations_paced<C: ConnectionTrait + Transac
         )
         .await?;
         if batch.families.is_empty() {
-            if cursor.exhausted || batch.stopped {
+            *cursor = next;
+            if cursor.exhausted() || batch.stopped {
                 break;
             }
             continue;
@@ -1726,7 +1880,12 @@ pub(super) async fn prune_expired_delegations_paced<C: ConnectionTrait + Transac
         )
         .await?;
         deleted += groups.deleted;
-        if groups.stopped || batch.stopped {
+        if groups.stopped {
+            // Some of this batch was not deleted: read it again next time.
+            break;
+        }
+        *cursor = next;
+        if batch.stopped {
             break;
         }
     }

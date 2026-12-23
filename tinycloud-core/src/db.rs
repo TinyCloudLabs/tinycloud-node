@@ -34,8 +34,9 @@ pub use retention_archive::{
     DEFAULT_MAX_PART_UNCOMPRESSED_BYTES,
 };
 pub use retention_prune::{
-    prune_expired_delegations, prune_expired_read_invocations, prune_expired_read_invocations_with,
-    ReadInvocationPruneScope,
+    prune_expired_delegations, prune_expired_delegations_with_cursor,
+    prune_expired_read_invocations, prune_expired_read_invocations_with,
+    DiscoveryCursor as DelegationPruneCursor, ReadInvocationPruneScope,
 };
 #[cfg(test)]
 #[path = "db/pending_revocation_tests.rs"]
@@ -2672,11 +2673,30 @@ where
     E: EntityTrait,
     Col: ColumnTrait + Copy,
 {
+    let chunk_rows = retention_prune::DELETE_CHUNK_SIZE;
+    remove_referenced_by_chunks::<C, E, Col>(conn, remaining, column, extra, budget, chunk_rows)
+        .await
+}
+
+/// [`remove_referenced_by`] with `chunk_rows` hashes per query.
+async fn remove_referenced_by_chunks<C, E, Col>(
+    conn: &C,
+    remaining: &mut HashSet<Hash>,
+    column: Col,
+    extra: Option<Condition>,
+    budget: Option<&retention_prune::SweepPacer>,
+    chunk_rows: usize,
+) -> Result<bool, DbErr>
+where
+    C: ConnectionTrait,
+    E: EntityTrait,
+    Col: ColumnTrait + Copy,
+{
     if remaining.is_empty() {
         return Ok(true);
     }
     let probe: Vec<Hash> = remaining.iter().copied().collect();
-    for chunk in probe.chunks(retention_prune::DELETE_CHUNK_SIZE) {
+    for chunk in probe.chunks(chunk_rows) {
         if probe_budget_spent(budget) {
             return Ok(false);
         }
@@ -2835,13 +2855,15 @@ async fn filter_unreferenced_parent_children_within<C: ConnectionTrait>(
     {
         return Ok(None);
     }
-    // 7. current_kv (unindexed)
-    if !remove_referenced_by::<_, current_kv::Entity, _>(
+    // 7. current_kv (unindexed): every query reads the whole table, so the
+    // window goes in one.
+    if !remove_referenced_by_chunks::<_, current_kv::Entity, _>(
         conn,
         &mut remaining,
         current_kv::Column::Invocation,
         None,
         budget,
+        PARENT_DELEGATION_SCAN_WINDOW as usize,
     )
     .await?
     {
@@ -20439,6 +20461,65 @@ mod test {
         .await
         {
             assert_parent_edge_probes_stop_on_budget(&pg.conn).await;
+        }
+    }
+
+    /// A full window is probed against `current_kv` in one list: a reference
+    /// is found wherever it is in the window.
+    async fn assert_current_kv_probe_covers_the_window<C: ConnectionTrait>(conn: &C) {
+        let children: Vec<Hash> = (0..PARENT_DELEGATION_SCAN_WINDOW)
+            .map(|i| crate::hash::hash(format!("current-kv-window-{i}").as_bytes()))
+            .collect();
+        let owner = "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK";
+        let space: tinycloud_auth::resource::SpaceId =
+            format!("tinycloud:{}:default", owner.strip_prefix("did:").unwrap())
+                .parse()
+                .unwrap();
+        let referenced = [0, 199, 200, 500, 999].map(|i| children[i]);
+        for (i, invocation) in referenced.into_iter().enumerate() {
+            current_kv::ActiveModel {
+                space: Set(SpaceIdWrap(space.clone())),
+                key: Set(format!("window-{i}").parse::<Path>().unwrap().into()),
+                invocation: Set(invocation),
+                seq: Set(1),
+                epoch: Set(crate::hash::hash(b"window-epoch")),
+                epoch_seq: Set(1),
+                value: Set(crate::hash::hash(b"window-value")),
+                generation: Set(0),
+                metadata: Set(Metadata(std::collections::BTreeMap::new())),
+                size: Set(None),
+                deleted: Set(false),
+                stamp_l: Set(None),
+                stamp_c: Set(None),
+                stamp_h: Set(None),
+                origin_host: Set(None),
+            }
+            .insert(conn)
+            .await
+            .unwrap();
+        }
+        let mut expected: HashSet<Hash> = children.iter().copied().collect();
+        for invocation in &referenced {
+            expected.remove(invocation);
+        }
+        assert_eq!(expected.len(), children.len() - referenced.len());
+        let unreferenced = filter_unreferenced_parent_children(conn, &children)
+            .await
+            .unwrap();
+        assert_eq!(unreferenced, expected);
+    }
+
+    #[tokio::test]
+    async fn retention_parent_edge_current_kv_probe_covers_the_window_sqlite_and_pg() {
+        let sqlite = fresh_retention_db().await;
+        assert_current_kv_probe_covers_the_window(&sqlite).await;
+        if let Some(pg) = crate::test_support::PostgresTestDatabase::migrated_through(
+            "retention_parent_edge_current_kv_probe",
+            None,
+        )
+        .await
+        {
+            assert_current_kv_probe_covers_the_window(&pg.conn).await;
         }
     }
 
