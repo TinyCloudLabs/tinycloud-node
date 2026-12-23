@@ -38,10 +38,9 @@ pub use retention_archive::{
 };
 pub use retention_prune::{
     prune_expired_delegations, prune_expired_delegations_with_cursor,
-    prune_expired_delegations_with_cursor_and_read_pool,
-    prune_expired_delegations_with_read_pool, prune_expired_read_invocations,
-    prune_expired_read_invocations_with, DiscoveryCursor as DelegationPruneCursor,
-    ReadInvocationPruneScope,
+    prune_expired_delegations_with_cursor_and_read_pool, prune_expired_delegations_with_read_pool,
+    prune_expired_read_invocations, prune_expired_read_invocations_with,
+    DiscoveryCursor as DelegationPruneCursor, ReadInvocationPruneScope,
 };
 #[cfg(test)]
 #[path = "db/pending_revocation_tests.rs"]

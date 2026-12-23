@@ -4274,6 +4274,7 @@ async fn run_retention_sweep_with_archive_and_cursor<
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_retention_sweep_with_archive_and_read_pool<
     R: tinycloud_core::sea_orm::ConnectionTrait,
     C: tinycloud_core::sea_orm::ConnectionTrait + tinycloud_core::sea_orm::TransactionTrait,
