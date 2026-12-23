@@ -439,8 +439,8 @@ impl Drop for MySqlTestDatabase {
 ///
 /// A thread-scoped subscriber can miss events while other threads of this
 /// parallel test process register the same callsites, so this installs one
-/// process-wide subscriber (first use) that records the WARN and ERROR
-/// events carrying an `event` field. Nothing else in the library's tests
+/// process-wide subscriber (first use) that records the events carrying an
+/// `event` field, from INFO up. Nothing else in the library's tests
 /// installs a subscriber. [`capture_events`] serializes its callers, so a
 /// test sees only the events of its own run.
 pub(crate) mod events {
@@ -507,9 +507,19 @@ pub(crate) mod events {
     static STORE: OnceLock<Arc<Mutex<Vec<CapturedEvent>>>> = OnceLock::new();
     static ONE_CAPTURE_AT_A_TIME: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-    /// Run `run`, and return its output with the captured events whose
-    /// `event` starts with `prefix`, in order.
+    /// Run `run`, and return its output with the captured WARN and ERROR
+    /// events whose `event` starts with `prefix`, in order.
     pub(crate) async fn capture_events<F: std::future::Future>(
+        prefix: &str,
+        run: F,
+    ) -> (F::Output, Vec<CapturedEvent>) {
+        capture_events_from(tracing::Level::WARN, prefix, run).await
+    }
+
+    /// [`capture_events`] with every event at `level` or more severe; INFO is
+    /// the least severe level recorded.
+    pub(crate) async fn capture_events_from<F: std::future::Future>(
+        level: tracing::Level,
         prefix: &str,
         run: F,
     ) -> (F::Output, Vec<CapturedEvent>) {
@@ -518,7 +528,7 @@ pub(crate) mod events {
             let store = Arc::new(Mutex::new(Vec::new()));
             tracing::subscriber::set_global_default(
                 tracing_subscriber::registry()
-                    .with(Capture(store.clone()).with_filter(LevelFilter::WARN)),
+                    .with(Capture(store.clone()).with_filter(LevelFilter::INFO)),
             )
             .expect("another tracing subscriber is already the process default");
             store
@@ -529,7 +539,7 @@ pub(crate) mod events {
             .lock()
             .unwrap()
             .drain(..)
-            .filter(|event| event.event.starts_with(prefix))
+            .filter(|event| event.level <= level && event.event.starts_with(prefix))
             .collect();
         (output, captured)
     }

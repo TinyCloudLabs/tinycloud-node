@@ -2908,6 +2908,7 @@ fn build_rocket(inputs: RocketBuildInputs<'_>) -> Rocket<Build> {
                     let provider_ref = archive_provider.as_deref();
                     let fence_ref = archive_purge_fence.as_deref();
                     let mut parent_edge_cursor = None;
+                    let mut delegation_cursor = Default::default();
                     tokio::pin!(shutdown);
                     if !retention_start_delay(RETENTION_START_DELAY, &mut shutdown).await {
                         return;
@@ -2921,6 +2922,7 @@ fn build_rocket(inputs: RocketBuildInputs<'_>) -> Rocket<Build> {
                             provider_ref,
                             fence_ref,
                             &mut parent_edge_cursor,
+                            &mut delegation_cursor,
                         ),
                     )
                     .await;
@@ -2937,6 +2939,7 @@ fn build_rocket(inputs: RocketBuildInputs<'_>) -> Rocket<Build> {
                                         provider_ref,
                                         fence_ref,
                                         &mut parent_edge_cursor,
+                                        &mut delegation_cursor,
                                     ),
                                 )
                                 .await;
@@ -3742,11 +3745,13 @@ async fn run_retention_sweep<
     read_invocation_scope: tinycloud_core::db::ReadInvocationPruneScope,
 ) -> bool {
     let mut parent_edge_cursor = None;
+    let mut delegation_cursor = Default::default();
     run_retention_sweep_with_cursor(
         conn,
         retention,
         read_invocation_scope,
         &mut parent_edge_cursor,
+        &mut delegation_cursor,
     )
     .await
 }
@@ -3758,6 +3763,7 @@ async fn run_retention_sweep_with_cursor<
     retention: &config::RetentionConfig,
     read_invocation_scope: tinycloud_core::db::ReadInvocationPruneScope,
     parent_edge_cursor: &mut Option<(tinycloud_core::hash::Hash, tinycloud_core::hash::Hash)>,
+    delegation_cursor: &mut tinycloud_core::db::DelegationPruneCursor,
 ) -> bool {
     use time::format_description::well_known::Rfc3339;
 
@@ -3901,13 +3907,14 @@ async fn run_retention_sweep_with_cursor<
         const EXPIRY_SKEW: time::Duration = time::Duration::seconds(60);
         let expired_before = now - time::Duration::days(days as i64);
         let started = tokio::time::Instant::now();
-        let result = tinycloud_core::db::prune_expired_delegations(
+        let result = tinycloud_core::db::prune_expired_delegations_with_cursor(
             conn,
             expired_before,
             now,
             EXPIRY_SKEW,
             retention.batch_rows,
             retention.max_batches_per_sweep,
+            delegation_cursor,
         )
         .await;
         summary.delegation = RetentionStepSummary::finished(started, &result);
@@ -4124,6 +4131,7 @@ async fn run_retention_sweep_with_archive<
     purge_fence: Option<&tinycloud_core::space_purge_fence::SpacePurgeFence>,
 ) -> bool {
     let mut parent_edge_cursor = None;
+    let mut delegation_cursor = Default::default();
     run_retention_sweep_with_archive_and_cursor(
         conn,
         retention,
@@ -4131,6 +4139,7 @@ async fn run_retention_sweep_with_archive<
         archive_provider,
         purge_fence,
         &mut parent_edge_cursor,
+        &mut delegation_cursor,
     )
     .await
 }
@@ -4174,6 +4183,7 @@ async fn run_retention_sweep_with_archive_and_cursor<
     archive_provider: Option<&dyn tinycloud_core::at_rest::DataKeyProvider>,
     purge_fence: Option<&tinycloud_core::space_purge_fence::SpacePurgeFence>,
     parent_edge_cursor: &mut Option<(tinycloud_core::hash::Hash, tinycloud_core::hash::Hash)>,
+    delegation_cursor: &mut tinycloud_core::db::DelegationPruneCursor,
 ) -> bool {
     let mut succeeded = true;
     let now = time::OffsetDateTime::now_utc();
@@ -4360,8 +4370,14 @@ async fn run_retention_sweep_with_archive_and_cursor<
     } else {
         tinycloud_core::db::ReadInvocationPruneScope::Unreferenced
     };
-    if !run_retention_sweep_with_cursor(conn, retention, read_invocation_scope, parent_edge_cursor)
-        .await
+    if !run_retention_sweep_with_cursor(
+        conn,
+        retention,
+        read_invocation_scope,
+        parent_edge_cursor,
+        delegation_cursor,
+    )
+    .await
     {
         succeeded = false;
     }
