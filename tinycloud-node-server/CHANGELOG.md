@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.26.56](https://github.com/TinyCloudLabs/tinycloud-node/compare/v1.26.55...v1.26.56) - 2026-12-23
+
+### Changed
+
+- *(retention)* On PostgreSQL, the expired-delegation prune sends at most 5 statements while it holds the exclusive purge lock, for any number of families and tables. Which delegations are deleted and the time limits are unchanged. A sweep ends after 3 families in a row whose deletion reached its time limit. `retention_sweep_summary` has a new integer field `delegation_set_aside`, which changes the Vector config in the production compose ([#942](https://github.com/TinyCloudLabs/tinycloud-node/pull/942))
+
 ## [1.26.55](https://github.com/TinyCloudLabs/tinycloud-node/compare/v1.26.54...v1.26.55) - 2026-12-23
 
 ### Fixed
