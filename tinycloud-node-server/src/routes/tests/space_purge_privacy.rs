@@ -548,8 +548,9 @@ async fn fenced_delegate_matches_genuine_revoked_chain_without_storing_metadata(
 /// ledger; measured on the second request so first-use work is out of the
 /// count. Purge-fence share: two admission checks (one each side of the
 /// locks) plus core's one probe under the lease. Before TC-4527 this read sent
-/// 14 statements, 11 after TC-4527, and 10 after batching the policy_v3 single-
-/// parent probe into one query.
+/// 14 statements, 11 after TC-4527, 10 after batching the policy_v3 single-
+/// parent probe into one query, and 9 after AuthGraphCache serves the warm
+/// chain-closure lookup.
 #[tokio::test]
 async fn a_delegated_read_sends_the_expected_statements() -> Result<()> {
     let mut owner_key = JWK::generate_secp256k1();
@@ -593,8 +594,8 @@ async fn a_delegated_read_sends_the_expected_statements() -> Result<()> {
     eprintln!("statements={sent} warm={} measured={}", warm.0, measured.0);
     assert_eq!(measured.0, warm.0);
     assert_eq!(
-        sent, 10,
-        "statements for one delegated read (14 before TC-4527, 11 before batched policy_v3 probe)"
+        sent, 9,
+        "statements for one delegated read (14 before TC-4527, 11 before batched policy_v3 probe, 10 before AuthGraphCache)"
     );
     Ok(())
 }
