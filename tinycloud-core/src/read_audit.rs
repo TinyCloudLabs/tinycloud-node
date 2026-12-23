@@ -455,7 +455,7 @@ impl ReadAuditPipeline {
             worker_count.max(1)
         };
         let (sender, receiver) = mpsc::channel(CHANNEL_CAPACITY);
-        let receiver = Arc::new(Mutex::new(receiver));
+        let queue = Arc::new(Mutex::new(SharedQueue::new(receiver)));
         let stats = Arc::new(PipelineStats::with_workers_and_mode(workers, mode));
         #[cfg(test)]
         let gate = Arc::new(Mutex::new(()));
@@ -463,7 +463,7 @@ impl ReadAuditPipeline {
             tokio::spawn(run_pipeline(
                 conn.clone(),
                 writer_lock.clone(),
-                receiver.clone(),
+                queue.clone(),
                 stats.clone(),
                 worker,
                 #[cfg(test)]
@@ -758,19 +758,36 @@ fn prepare_batch_payloads(batch: &mut [QueuedCommand]) {
     }
 }
 
+/// The queue every drain worker shares. A record that does not fit a batch's
+/// byte cap waits here, not in the worker that took it: that worker commits
+/// next, while an idle one would hold the queue in `recv` and never see it.
+struct SharedQueue {
+    receiver: mpsc::Receiver<QueuedCommand>,
+    overflow: Option<QueuedCommand>,
+}
+
+impl SharedQueue {
+    fn new(receiver: mpsc::Receiver<QueuedCommand>) -> Self {
+        Self {
+            receiver,
+            overflow: None,
+        }
+    }
+}
+
 async fn run_pipeline(
     conn: RecoveringConnection,
     writer_lock: Option<Arc<Mutex<()>>>,
-    receiver: Arc<Mutex<mpsc::Receiver<QueuedCommand>>>,
+    queue: Arc<Mutex<SharedQueue>>,
     stats: Arc<PipelineStats>,
     worker: usize,
     #[cfg(test)] gate: Arc<Mutex<()>>,
 ) {
-    let mut overflow: Option<QueuedCommand> = None;
     loop {
         // Only batch formation owns the queue mutex; no worker holds it while
         // compressing, waiting for the writer lock, a connection, or its commit.
-        let mut receiver = receiver.lock().await;
+        let mut queue = queue.lock().await;
+        let SharedQueue { receiver, overflow } = &mut *queue;
         let first = match overflow.take() {
             Some(cmd) => cmd,
             None => match receiver.recv().await {
@@ -789,7 +806,7 @@ async fn run_pipeline(
                     let cmd_bytes = queued.command.record.serialization.len();
                     if batch_bytes.saturating_add(cmd_bytes) > MAX_BATCH_BYTES && !batch.is_empty()
                     {
-                        overflow = Some(queued);
+                        *overflow = Some(queued);
                         break;
                     }
                     batch_bytes = batch_bytes.saturating_add(cmd_bytes);
@@ -823,7 +840,7 @@ async fn run_pipeline(
                         if batch_bytes.saturating_add(cmd_bytes) > MAX_BATCH_BYTES
                             && !batch.is_empty()
                         {
-                            overflow = Some(queued);
+                            *overflow = Some(queued);
                             break;
                         }
                         batch_bytes = batch_bytes.saturating_add(cmd_bytes);
@@ -840,7 +857,7 @@ async fn run_pipeline(
                                 if batch_bytes.saturating_add(cmd_bytes) > MAX_BATCH_BYTES
                                     && !batch.is_empty()
                                 {
-                                    overflow = Some(queued);
+                                    *overflow = Some(queued);
                                     break;
                                 }
                                 batch_bytes = batch_bytes.saturating_add(cmd_bytes);
@@ -853,7 +870,7 @@ async fn run_pipeline(
                 }
             }
         }
-        drop(receiver);
+        drop(queue);
         let formed = Instant::now();
         let queue_wait = batch
             .iter()

@@ -311,6 +311,63 @@ async fn adaptive_batcher_flushes_immediately_when_idle_and_coalesces_16_burst_w
     );
 }
 
+/// A record over the byte cap is committed by whichever worker is free. No
+/// later request may be needed to release it from an idle worker.
+#[tokio::test]
+async fn a_record_past_the_byte_cap_commits_without_another_request() {
+    let conn = Database::connect("sqlite::memory:").await.unwrap();
+    crate::migrations::Migrator::up(&conn, None).await.unwrap();
+    let mode = ReadAuditStorageMode::Partitioned;
+    let (sender, receiver) = mpsc::channel(CHANNEL_CAPACITY);
+    let mut receipts = Vec::new();
+    for key in ["first", "second"] {
+        let invocation = signed_read_with_caps(vec![(
+            format!("tinycloud:key:z6MkOverflowAudit:files/kv/{key}")
+                .parse::<ResourceId>()
+                .unwrap()
+                .as_uri(),
+            vec!["tinycloud.kv/get".parse().unwrap()],
+        )]);
+        let mut record = ReadAuditRecord::from_invocation_for_mode(&invocation, None, None, mode);
+        record.serialization = vec![0; MAX_BATCH_BYTES * 2 / 3];
+        let (committed, receipt) = oneshot::channel();
+        let queued = QueuedCommand {
+            command: Command {
+                record,
+                committed,
+                context: None,
+                enqueued: Instant::now(),
+            },
+            pending_encryption: None,
+        };
+        assert!(sender.send(queued).await.is_ok());
+        receipts.push(receipt);
+    }
+
+    let queue = Arc::new(Mutex::new(SharedQueue::new(receiver)));
+    let stats = Arc::new(PipelineStats::with_workers_and_mode(2, mode));
+    let gate = Arc::new(Mutex::new(()));
+    for worker in 0..2 {
+        tokio::spawn(run_pipeline(
+            conn.clone().into(),
+            None,
+            queue.clone(),
+            stats.clone(),
+            worker,
+            gate.clone(),
+        ));
+    }
+    for receipt in receipts {
+        let committed = tokio::time::timeout(Duration::from_secs(10), receipt)
+            .await
+            .expect("the record waited for another request")
+            .unwrap();
+        assert!(matches!(committed, Ok(true)));
+    }
+    assert_eq!(stats.batches.load(Ordering::Relaxed), 2);
+    drop(sender);
+}
+
 #[tokio::test]
 async fn postgres_read_audit_unnest_and_archive_restore_mixed_roundtrip() {
     let Some(schema) =

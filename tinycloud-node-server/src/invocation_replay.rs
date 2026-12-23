@@ -442,35 +442,25 @@ async fn run_read_replay_batcher(
     active_flushes: Arc<AtomicUsize>,
     config: ReadReplayBatchConfig,
 ) {
-    let max_batch = config.max_batch_size.max(1);
-    let max_bytes = config.max_batch_bytes.max(REPLAY_ENTRY_BYTES);
-    let mut overflow: Option<ReadReplayCommand> = None;
+    // Every entry has the same size, so the byte cap is a row cap.
+    let max_batch = config
+        .max_batch_size
+        .min(config.max_batch_bytes / REPLAY_ENTRY_BYTES)
+        .max(1);
     loop {
         let mut rx = receiver.lock().await;
-        let first = match overflow.take() {
-            Some(cmd) => cmd,
-            None => match rx.recv().await {
-                Some(cmd) => cmd,
-                None => break,
-            },
+        let Some(first) = rx.recv().await else {
+            break;
         };
         let oldest_enqueued = first.enqueued;
         let mut batch_deadline = first.deadline;
-        let mut batch_bytes = REPLAY_ENTRY_BYTES;
         let mut batch = vec![first];
 
-        // Drain immediately ready work first up to row and byte caps.
-        while batch.len() < max_batch && batch_bytes < max_bytes {
+        // Drain immediately ready work first up to the row cap.
+        while batch.len() < max_batch {
             match rx.try_recv() {
                 Ok(cmd) => {
-                    if batch_bytes.saturating_add(REPLAY_ENTRY_BYTES) > max_bytes
-                        && !batch.is_empty()
-                    {
-                        overflow = Some(cmd);
-                        break;
-                    }
                     batch_deadline = batch_deadline.min(cmd.deadline);
-                    batch_bytes = batch_bytes.saturating_add(REPLAY_ENTRY_BYTES);
                     batch.push(cmd);
                 }
                 Err(_) => break,
@@ -480,26 +470,17 @@ async fn run_read_replay_batcher(
         // Adaptive zero-idle group commit: flush immediately (0 ms delay) when
         // active_flushes == 0; coalesce burst arrivals only while a flush is in
         // flight, bounded by the oldest request's linger deadline, shared replay
-        // deadline, row cap, and byte cap.
-        if overflow.is_none()
-            && !config.linger.is_zero()
+        // deadline, and row cap.
+        if !config.linger.is_zero()
             && active_flushes.load(Ordering::Acquire) > 0
             && batch.len() < max_batch
-            && batch_bytes < max_bytes
         {
             let coalesce_deadline =
                 tokio::time::Instant::from_std(oldest_enqueued + config.linger).min(batch_deadline);
-            while batch.len() < max_batch && batch_bytes < max_bytes {
+            while batch.len() < max_batch {
                 match rx.try_recv() {
                     Ok(cmd) => {
-                        if batch_bytes.saturating_add(REPLAY_ENTRY_BYTES) > max_bytes
-                            && !batch.is_empty()
-                        {
-                            overflow = Some(cmd);
-                            break;
-                        }
                         batch_deadline = batch_deadline.min(cmd.deadline);
-                        batch_bytes = batch_bytes.saturating_add(REPLAY_ENTRY_BYTES);
                         batch.push(cmd);
                     }
                     Err(mpsc::error::TryRecvError::Empty) => {
@@ -509,14 +490,7 @@ async fn run_read_replay_batcher(
                         }
                         match tokio::time::timeout_at(wait_until, rx.recv()).await {
                             Ok(Some(cmd)) => {
-                                if batch_bytes.saturating_add(REPLAY_ENTRY_BYTES) > max_bytes
-                                    && !batch.is_empty()
-                                {
-                                    overflow = Some(cmd);
-                                    break;
-                                }
                                 batch_deadline = batch_deadline.min(cmd.deadline);
-                                batch_bytes = batch_bytes.saturating_add(REPLAY_ENTRY_BYTES);
                                 batch.push(cmd);
                             }
                             Ok(None) | Err(_) => break,
