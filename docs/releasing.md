@@ -309,10 +309,10 @@ On every node deploy, verify both sets of operator-built indexes on the PlanetSc
 1. Performance-only indexes (missing indexes log one event each and keep queries slower until created):
 
 ```sql
-SELECT c.relname, i.indisvalid, i.indisready, i.indislive FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid WHERE c.relname IN ('idx_current_kv_space_deleted_key_c','idx_kv_write_space_value','idx_kv_delete_deleted_invocation','idx_delegation_expiry_id','idx_revocation_revoked_at');
+SELECT c.relname, i.indisvalid, i.indisready, i.indislive FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid WHERE c.relname IN ('idx_current_kv_space_deleted_key_c','idx_kv_write_space_value','idx_kv_delete_deleted_invocation','idx_delegation_expiry_id','idx_revocation_revoked_at','idx_kv_write_epoch_seq');
 ```
 
-Expect **five rows, every flag `t`**. A missing row, or any `f`, is fixed with the statement in that index's own section below before the next deploy.
+Expect **six rows, every flag `t`**. A missing row, or any `f`, is fixed with the statement in that index's own section below before the next deploy.
 
 2. Boot-required Part 2B indexes (`m20261211_000000_invocation_issued_at_index`, `m20261211_010000_consolidate_epoch_order_and_ability_pks`):
 
@@ -562,6 +562,50 @@ needs
 first. The indexes can stay: an older image runs with them, and the migration's
 `down` keeps them. The next deploy of this release records the migration again
 and leaves valid indexes as they are.
+
+### Foreign key index on kv_write (`m20261225_000000_kv_write_epoch_seq_index`)
+
+`idx_kv_write_epoch_seq` serves the foreign key from `kv_write` to
+`event_order`. When an `event_order` row is deleted, PostgreSQL looks for
+`kv_write` rows that still point at it. Without the index that check reads every
+`kv_write` row of the space.
+
+**Performance-only:** the node boots and serves without it. On a table with rows
+the node builds it online at boot, before it serves, and logs
+`kv_write_epoch_index_not_built` at info when it could not. To keep the build out
+of the boot, or when the node's role does not own `kv_write`, build it before the
+deploy:
+
+1. As the role that owns the table, **outside any transaction**:
+
+   ```sql
+   SET statement_timeout = 0;
+   CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_kv_write_epoch_seq ON kv_write (epoch, epoch_seq);
+   ```
+
+   Writes continue during the build. It waits for transactions that were open
+   when it started and does not block them.
+
+2. Check the result. Expect one row, every flag `t`:
+
+   ```sql
+   SELECT i.indisvalid, i.indisready, i.indislive FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid WHERE c.relname = 'idx_kv_write_epoch_seq';
+   ```
+
+3. A cancelled or failed build leaves the index INVALID. The next boot drops it
+   and builds it again. By hand: when no build is running,
+   `DROP INDEX CONCURRENTLY IF EXISTS idx_kv_write_epoch_seq;` and step 1.
+
+The event's `reason` is `build_failed` (a lock wait of the build reached 2 s, or
+the statement was refused), `build_in_progress` (another session is building it),
+`wrong_shape` (another definition under this name; drop it and run step 1) or
+`probe_failed`. The migration is recorded in every case, and every boot checks
+again.
+
+Rollback: a binary rollback also needs
+`DELETE FROM seaql_migrations WHERE version = 'm20261225_000000_kv_write_epoch_seq_index';`
+first. The index can stay: an older image runs with it, and the migration's
+`down` keeps it.
 
 ### Part 2B concurrent indexes (`m20261211_000000`, `m20261211_010000`)
 
@@ -1376,6 +1420,14 @@ WHERE version = 'm20261223_000000_retention_indexes';
 
 Going forward again, the migration finds the indexes, changes nothing and
 records its row again.
+
+For `m20261225_000000_kv_write_epoch_seq_index` (one performance-only index, no
+table or column, no data precondition), do the same:
+
+```sql
+DELETE FROM seaql_migrations
+WHERE version = 'm20261225_000000_kv_write_epoch_seq_index';
+```
 
 A migration joins the list by a reviewed change to
 `ops/rollback/additive-migrations.json`. Editing a listed migration file

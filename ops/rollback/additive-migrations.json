@@ -61,6 +61,13 @@
       "reason": "Applies metadata-only PostgreSQL autovacuum tuning and LZ4 column compression options (skipping invocation_replay, locked tables, and unsupported servers) and changes no schema shape; a node from before it runs identically with or without them. It has no data precondition, and up() is re-runnable after its row is deregistered.",
       "proof_test": "postgres_storage_hygiene_up_reregisters_after_deregistration",
       "requires_no_rows": null
+    },
+    {
+      "name": "m20261225_000000_kv_write_epoch_seq_index",
+      "sha256": "e877060d1bb2320102882bf96bc967dc0b056a8544b0c0c34ee7861ea7d4a345",
+      "reason": "Creates one performance-only index on kv_write (online via CREATE INDEX CONCURRENTLY on a non-empty PostgreSQL table) and changes no table or column; a node from before it runs with or without it. It has no data precondition, and up() is re-runnable after its row is deregistered.",
+      "proof_test": "postgres_kv_write_epoch_seq_index_up_reregisters_after_deregistration",
+      "requires_no_rows": null
     }
   ]
 }

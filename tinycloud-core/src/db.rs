@@ -1100,6 +1100,7 @@ pub async fn migrate(pool: &RecoveringConnection) -> Result<(), DbErr> {
     if conn.get_database_backend() != sea_orm::DatabaseBackend::Postgres {
         return Migrator::up(conn, None).await;
     }
+    crate::migrations::m20261225_000000_kv_write_epoch_seq_index::build_online(conn).await;
     let mut defer_state =
         crate::migrations::m20261224_000000_retention_and_renewal_indexes::create_missing_indexes_concurrently_on_postgres(conn).await?;
     for attempt in 0..2 {
