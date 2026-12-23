@@ -1321,10 +1321,8 @@ delegation, and emptied as those delegations are stored):
 Run both `DELETE`s immediately before the dispatch, as above.
 
 For `m20261223_000000_retention_indexes` (three performance-only indexes, no
-table or column, so its allowlist entry repeats the `pending_revocation`
-precondition): do step 1 of the paragraph above, then remove the migration's
-row immediately before the dispatch. The indexes stay and an older node runs
-with them:
+table or column, no data precondition): remove the migration's row immediately
+before the dispatch. The indexes stay and an older node runs with them:
 
 ```sql
 DELETE FROM seaql_migrations
