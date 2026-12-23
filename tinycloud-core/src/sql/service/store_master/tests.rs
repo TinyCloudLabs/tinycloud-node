@@ -3365,7 +3365,7 @@ async fn p43_recovery_timeout_releases_flight_slot_cleans_disk_and_allows_retry(
         .with_store_hydration_metrics(metrics.clone());
 
     store.delay_ms.store(1500, Ordering::Release);
-    let ctx = super::StoreRecoveryContext {
+    let mut ctx = super::StoreRecoveryContext {
         control: rig.control.clone(),
         store: store.clone(),
         disk: disk.clone(),
@@ -3390,9 +3390,14 @@ async fn p43_recovery_timeout_releases_flight_slot_cleans_disk_and_allows_retry(
     assert!(!rig.main_path().exists());
     assert!(!seq_path(&rig.main_path()).exists());
     assert_eq!(disk.reserved(), 0);
+    // The timeout may have struck before the scratch directory was made.
+    let scratch = std::fs::read_dir(rig.dir.path().join("to-scratch"));
+    assert_eq!(scratch.map_or(0, Iterator::count), 0);
 
     // Next attempt (with store healthy again) proves the single-flight guard was freed.
+    // A slot still held refuses at once, so the retry needs no short timeout.
     store.delay_ms.store(0, Ordering::Release);
+    ctx.hydration = Some(HydrationConfig::default());
     let report = svc.recover_from_store(&rig.space, DB, &ctx).await.unwrap();
     assert_eq!(report.frontier_seq, 7);
     assert_eq!(count(&svc, &rig.space).await, 1);
