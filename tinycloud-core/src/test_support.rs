@@ -302,6 +302,23 @@ impl PostgresTestDatabase {
             .await
             .expect("connect to isolated test database")
     }
+
+    /// A pool of `max_connections` that reaches this database through a
+    /// [`DelayProxy`] with the given round-trip time.
+    pub(crate) async fn connect_delayed(
+        &self,
+        max_connections: u32,
+        round_trip: std::time::Duration,
+    ) -> (sea_orm::DatabaseConnection, DelayProxy) {
+        let proxy = DelayProxy::start(&self.url, round_trip);
+        let mut options =
+            sea_orm::ConnectOptions::new(url_through_local_port(&self.url, proxy.port));
+        options.max_connections(max_connections).sqlx_logging(false);
+        let conn = sea_orm::Database::connect(options)
+            .await
+            .expect("connect through the delay proxy");
+        (conn, proxy)
+    }
 }
 
 impl Drop for PostgresTestDatabase {
@@ -741,4 +758,202 @@ mod postgres_schema_fixture_tests {
         assert_eq!(remaining, 0, "schema cleanup left its schema behind");
         foreign.close().await.unwrap();
     }
+}
+
+/// One time a session held the exclusive purge lock, as a [`DelayProxy`] saw it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PurgeLockHold {
+    /// Round trips from the message that takes the lock up to and including
+    /// the one that ends the transaction.
+    pub(crate) round_trips: usize,
+    /// The SQL texts sent in them. A statement the client already prepared on
+    /// that connection is not sent again and not listed.
+    pub(crate) sql: Vec<String>,
+    /// From the arrival of the first of these messages at the server to the
+    /// arrival of the last. Includes the wait for the lock.
+    pub(crate) held: std::time::Duration,
+}
+
+/// A TCP proxy in front of the PostgreSQL test server that delivers every byte
+/// half a round-trip time late in each direction, like a server a network hop
+/// away. It delays without limiting throughput, and records what each session
+/// sends while it holds the exclusive purge lock.
+pub(crate) struct DelayProxy {
+    port: u16,
+    holds: std::sync::Arc<std::sync::Mutex<Vec<PurgeLockHold>>>,
+}
+
+impl DelayProxy {
+    /// Starts a proxy to the server of `url` on a local port. Its threads end
+    /// with their connections; the accepting one ends with the process.
+    pub(crate) fn start(url: &str, round_trip: std::time::Duration) -> Self {
+        let upstream = url_host_and_port(url);
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind delay proxy");
+        let port = listener.local_addr().expect("delay proxy address").port();
+        let holds = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = holds.clone();
+        std::thread::spawn(move || {
+            for client in listener.incoming().flatten() {
+                let Ok(server) = std::net::TcpStream::connect(&upstream) else {
+                    continue;
+                };
+                let _ = client.set_nodelay(true);
+                let _ = server.set_nodelay(true);
+                let (Ok(client_out), Ok(server_out)) = (client.try_clone(), server.try_clone())
+                else {
+                    continue;
+                };
+                let mut frontend = FrontendMessages::new(recorded.clone());
+                delay_stream(client, server_out, round_trip / 2, move |bytes| {
+                    frontend.arrived(bytes)
+                });
+                delay_stream(server, client_out, round_trip / 2, |_| ());
+            }
+        });
+        Self { port, holds }
+    }
+
+    /// The holds of the exclusive purge lock that ended so far.
+    pub(crate) fn holds(&self) -> Vec<PurgeLockHold> {
+        self.holds.lock().expect("recorded holds").clone()
+    }
+}
+
+/// Copies `from` to `to`, writing each chunk `delay` after it was read and
+/// handing it to `arrived` just before.
+fn delay_stream(
+    mut from: std::net::TcpStream,
+    mut to: std::net::TcpStream,
+    delay: std::time::Duration,
+    mut arrived: impl FnMut(&[u8]) + Send + 'static,
+) {
+    use std::io::{Read, Write};
+
+    let (sender, receiver) = std::sync::mpsc::channel::<(std::time::Instant, Vec<u8>)>();
+    std::thread::spawn(move || {
+        let mut buffer = vec![0u8; 64 * 1024];
+        while let Ok(read @ 1..) = from.read(&mut buffer) {
+            let due = std::time::Instant::now() + delay;
+            if sender.send((due, buffer[..read].to_vec())).is_err() {
+                break;
+            }
+        }
+    });
+    std::thread::spawn(move || {
+        for (due, bytes) in receiver {
+            std::thread::sleep(due.saturating_duration_since(std::time::Instant::now()));
+            arrived(&bytes);
+            if to.write_all(&bytes).is_err() {
+                break;
+            }
+        }
+        let _ = to.shutdown(std::net::Shutdown::Both);
+    });
+}
+
+/// Reads the PostgreSQL messages of one client connection and records the
+/// exclusive purge lock holds in `holds`.
+struct FrontendMessages {
+    unread: Vec<u8>,
+    started: bool,
+    hold: Option<(std::time::Instant, PurgeLockHold)>,
+    holds: std::sync::Arc<std::sync::Mutex<Vec<PurgeLockHold>>>,
+}
+
+impl FrontendMessages {
+    fn new(holds: std::sync::Arc<std::sync::Mutex<Vec<PurgeLockHold>>>) -> Self {
+        Self {
+            unread: Vec::new(),
+            started: false,
+            hold: None,
+            holds,
+        }
+    }
+
+    fn arrived(&mut self, bytes: &[u8]) {
+        self.unread.extend_from_slice(bytes);
+        loop {
+            // The startup message has no type byte.
+            let header = usize::from(self.started);
+            let Some(length) = self.unread.get(header..header + 4) else {
+                return;
+            };
+            let length = u32::from_be_bytes(length.try_into().expect("four bytes")) as usize;
+            if self.unread.len() < header + length {
+                return;
+            }
+            let message: Vec<u8> = self.unread.drain(..header + length).collect();
+            if self.started {
+                self.message(message[0], &message[5..]);
+            }
+            self.started = true;
+        }
+    }
+
+    fn message(&mut self, kind: u8, body: &[u8]) {
+        let text = |bytes: &[u8]| {
+            let end = bytes.iter().position(|b| *b == 0).unwrap_or(bytes.len());
+            String::from_utf8_lossy(&bytes[..end]).into_owned()
+        };
+        // Query, or Parse with its statement name first.
+        let sql = match kind {
+            b'Q' => Some(text(body)),
+            b'P' => body
+                .iter()
+                .position(|b| *b == 0)
+                .map(|name| text(&body[name + 1..])),
+            _ => None,
+        };
+        if self.hold.is_none()
+            && sql
+                .as_deref()
+                .is_some_and(|sql| sql.contains("pg_advisory_xact_lock(1413698384"))
+        {
+            self.hold = Some((std::time::Instant::now(), PurgeLockHold::default()));
+        }
+        let Some((since, hold)) = &mut self.hold else {
+            return;
+        };
+        // The server answers a Query and a Sync, and the client waits for it.
+        if matches!(kind, b'Q' | b'S') {
+            hold.round_trips += 1;
+        }
+        let ended = sql
+            .as_deref()
+            .is_some_and(|sql| matches!(sql, "COMMIT" | "ROLLBACK"));
+        hold.sql.extend(sql);
+        if ended {
+            hold.held = since.elapsed();
+            let hold = std::mem::take(hold);
+            self.hold = None;
+            self.holds.lock().expect("recorded holds").push(hold);
+        }
+    }
+}
+
+/// The host and port of `url`, a database URL with an authority.
+fn url_host_and_port(url: &str) -> (String, u16) {
+    let authority = url
+        .split_once("://")
+        .map(|(_, rest)| rest.split(['/', '?']).next().unwrap_or(rest))
+        .expect("the test database URL has an authority");
+    let host = authority.rsplit('@').next().unwrap_or(authority);
+    match host.rsplit_once(':') {
+        Some((host, port)) => (host.to_owned(), port.parse().expect("a port number")),
+        None => (host.to_owned(), 5432),
+    }
+}
+
+/// `url` pointed at `port` on this machine, without TLS.
+fn url_through_local_port(url: &str, port: u16) -> String {
+    let (scheme, rest) = url
+        .split_once("://")
+        .expect("the test database URL has a scheme");
+    let split = rest.find(['/', '?']).unwrap_or(rest.len());
+    let (authority, tail) = rest.split_at(split);
+    let login = authority
+        .rsplit_once('@')
+        .map_or(String::new(), |(login, _)| format!("{login}@"));
+    let separator = if tail.contains('?') { '&' } else { '?' };
+    format!("{scheme}://{login}127.0.0.1:{port}{tail}{separator}sslmode=disable")
 }

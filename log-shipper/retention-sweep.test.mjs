@@ -17,8 +17,8 @@ const nodeSchema = JSON.parse(await readFile(new URL('./fields.json', import.met
 const diagnostics = JSON.parse(await readFile(new URL('./diagnostics.json', import.meta.url), 'utf8'));
 const source = path => readFile(new URL(`../${path}`, import.meta.url), 'utf8');
 
-test('the counters and outcome fields are exactly the per-step fields plus the sweep total', () => {
-  assert.deepEqual(RETENTION_SWEEP_COUNTERS, ['elapsed_ms', ...RETENTION_SWEEP_STEPS.flatMap(step => [`${step}_ms`, `${step}_deleted`])]);
+test('the counters and outcome fields are exactly the per-step fields plus the sweep total and the families put off', () => {
+  assert.deepEqual(RETENTION_SWEEP_COUNTERS, ['elapsed_ms', ...RETENTION_SWEEP_STEPS.flatMap(step => [`${step}_ms`, `${step}_deleted`]), 'delegation_set_aside']);
   assert.deepEqual(RETENTION_SWEEP_OUTCOME_FIELDS, RETENTION_SWEEP_STEPS.map(step => `${step}_outcome`));
   assert.equal(new Set([...RETENTION_SWEEP_COUNTERS, ...RETENTION_SWEEP_OUTCOME_FIELDS]).size, RETENTION_SWEEP_COUNTERS.length + RETENTION_SWEEP_OUTCOME_FIELDS.length);
 });

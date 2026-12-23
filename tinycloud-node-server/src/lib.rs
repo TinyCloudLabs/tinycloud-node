@@ -3918,6 +3918,9 @@ async fn run_retention_sweep_with_cursor<
         )
         .await;
         summary.delegation = RetentionStepSummary::finished(started, &result);
+        summary.delegation_set_aside = delegation_cursor
+            .set_aside_in_last_sweep()
+            .min(LOG_SAFE_INTEGER_MAX);
         match result {
             Ok(deleted) if deleted > 0 => {
                 ::tracing::info!(deleted, "retention: pruned expired or revoked delegations")
@@ -4007,6 +4010,8 @@ struct RetentionSweepSummary {
     parent_edge: RetentionStepSummary,
     read_invocation: RetentionStepSummary,
     delegation: RetentionStepSummary,
+    /// Delegation families whose deletion reached its time limit.
+    delegation_set_aside: u64,
 }
 
 impl RetentionSweepSummary {
@@ -4050,6 +4055,7 @@ fn emit_retention_sweep_summary(summary: &RetentionSweepSummary) {
             read_invocation_outcome = s.read_invocation.outcome.as_str(),
             delegation_ms = s.delegation.elapsed_ms,
             delegation_deleted = s.delegation.deleted,
+            delegation_set_aside = s.delegation_set_aside,
             delegation_outcome = s.delegation.outcome.as_str(),
             "{RETENTION_SWEEP_SUMMARY_MESSAGE}"
         );
@@ -4075,6 +4081,7 @@ fn emit_retention_sweep_summary(summary: &RetentionSweepSummary) {
             read_invocation_outcome = s.read_invocation.outcome.as_str(),
             delegation_ms = s.delegation.elapsed_ms,
             delegation_deleted = s.delegation.deleted,
+            delegation_set_aside = s.delegation_set_aside,
             delegation_outcome = s.delegation.outcome.as_str(),
             "{RETENTION_SWEEP_SUMMARY_MESSAGE}"
         );
@@ -7239,6 +7246,7 @@ mod retention_sweep_summary_tests {
             assert_eq!(fields[format!("{step}_ms")], 0, "{step}");
             assert_eq!(fields[format!("{step}_deleted")], 0, "{step}");
         }
+        assert_eq!(fields["delegation_set_aside"], 0);
     }
 
     #[tokio::test]
@@ -7258,6 +7266,34 @@ mod retention_sweep_summary_tests {
         }
         for step in ["parent_edge", "read_invocation", "delegation"] {
             assert_eq!(fields[format!("{step}_outcome")], "skipped", "{step}");
+        }
+    }
+
+    #[test]
+    fn the_summary_carries_the_set_aside_count_at_both_levels() {
+        for (outcome, level) in [
+            (RetentionStepOutcome::Ok, "INFO"),
+            (RetentionStepOutcome::Failed, "WARN"),
+        ] {
+            let captured = Captured::default();
+            let subscriber = tracing_subscriber::fmt()
+                .json()
+                .with_writer(captured.clone())
+                .finish();
+            ::tracing::subscriber::with_default(subscriber, || {
+                emit_retention_sweep_summary(&RetentionSweepSummary {
+                    delegation: RetentionStepSummary {
+                        outcome,
+                        ..Default::default()
+                    },
+                    delegation_set_aside: 3,
+                    ..Default::default()
+                })
+            });
+            let summary: Value = serde_json::from_slice(&captured.0.lock().unwrap()).unwrap();
+            assert_eq!(summary["level"], level);
+            assert_shipped_shape(&summary);
+            assert_eq!(summary["fields"]["delegation_set_aside"], 3);
         }
     }
 

@@ -4105,7 +4105,7 @@ async fn postgres_retention_prune_slow_family_does_not_stall_later_sweeps() {
     slow_delegation_delete(&pg.conn, &ids[..1], 8.0).await;
     let pacing = super::retention_prune::PrunePacing {
         pause: std::time::Duration::ZERO,
-        budget: std::time::Duration::from_millis(750),
+        budget: std::time::Duration::from_millis(850),
     };
     let mut cursor = super::retention_prune::DiscoveryCursor::default();
     for _ in 0..4 {
@@ -4124,4 +4124,677 @@ async fn postgres_retention_prune_slow_family_does_not_stall_later_sweeps() {
         sweep_from(&pg.conn, &f, pacing, &mut cursor).await;
     }
     assert!(!exists(&pg.conn, ids[0]).await);
+}
+
+/// A space with an epoch and a newest history entry far ahead of the ones
+/// [`seed_full_family`] adds.
+async fn seed_history_space<C: ConnectionTrait>(conn: &C, f: &PruneFixture) -> (SpaceIdWrap, Hash) {
+    let space = insert_space(conn, &f.owner, "default").await;
+    let epoch = insert_epoch(conn, &space, b"full-family-epoch", 0).await;
+    let newest = crate::hash::hash(b"full-family-newest");
+    insert_history_entry(conn, &space, (epoch, 1_000_000), 1_000_000, newest).await;
+    (space, epoch)
+}
+
+/// A prunable family with rows in every table its deletion reaches: two stored
+/// encodings with their aliases, abilities, parent edges, modes and history,
+/// and an ended lease with its stamp. With `revoked`, also a revocation with a
+/// history entry and a parent edge, and an expiry that needs a tombstone.
+async fn seed_full_family<C: ConnectionTrait>(
+    conn: &C,
+    f: &PruneFixture,
+    (space, epoch): &(SpaceIdWrap, Hash),
+    index: i64,
+    revoked: bool,
+) -> Vec<Hash> {
+    let label = |part: &str| format!("full-family-{index}-{part}").into_bytes();
+    let canonical = crate::hash::hash(&label("canonical"));
+    let parent = f.delegation(conn, &label("parent"), f.future).await;
+    let edge = |child: Hash| parent_delegations::ActiveModel {
+        parent: Set(parent),
+        child: Set(child),
+    };
+    let expiry = if revoked { f.future } else { f.old };
+    let mut ids = Vec::new();
+    for encoding in 0..2 {
+        let id = f
+            .delegation(conn, &label(&format!("member-{encoding}")), expiry)
+            .await;
+        seed_alias_row(conn, id, canonical).await;
+        edge(id).insert(conn).await.unwrap();
+        delegation_mode::ActiveModel {
+            delegation_id: Set(id),
+            mode: Set("attenuable".into()),
+        }
+        .insert(conn)
+        .await
+        .unwrap();
+        let at = index * 10 + encoding;
+        insert_history_entry(conn, space, (*epoch, at), at, id).await;
+        ids.push(id);
+    }
+    let lease = crate::hash::hash(&label("lease"));
+    conn.execute(Statement::from_sql_and_values(
+        conn.get_database_backend(),
+        "INSERT INTO renewal_lease (original_canonical, lease_cid, state, generation, grantor, renewer_did, renewer_epoch, lease_expiry, original_expiry, period_seconds, audience_public_key) \
+         VALUES ($1, $2, 'active', 1, $3, $4, 1, $5, $5, 3600, $6)",
+        [
+            canonical.into(),
+            lease.into(),
+            f.owner.clone().into(),
+            f.holder.clone().into(),
+            f.old.into(),
+            vec![7u8; 32].into(),
+        ],
+    ))
+    .await
+    .unwrap();
+    conn.execute(Statement::from_sql_and_values(
+        conn.get_database_backend(),
+        "INSERT INTO renewal_stamp (cid, original_canonical, lease_cid, generation, previous_stamp_cid, renewer_epoch, new_end, signed_bytes, signature, replay_hash) \
+         VALUES ($1, $2, $3, 1, $3, 1, $4, $5, $6, $7)",
+        [
+            crate::hash::hash(&label("stamp")).into(),
+            canonical.into(),
+            lease.into(),
+            f.old.into(),
+            b"sb".to_vec().into(),
+            vec![8u8; 64].into(),
+            crate::hash::hash(&label("replay")).into(),
+        ],
+    ))
+    .await
+    .unwrap();
+    if revoked {
+        let id = insert_revocation(conn, &label("revocation"), &f.owner, ids[0], f.old).await;
+        edge(id).insert(conn).await.unwrap();
+        let at = index * 10 + 2;
+        insert_history_entry(conn, space, (*epoch, at), at, id).await;
+    }
+    ids
+}
+
+/// The canonical hash and the id of the revocation of a [`seed_full_family`].
+fn full_family_canonical(index: i64) -> Hash {
+    crate::hash::hash(format!("full-family-{index}-canonical").as_bytes())
+}
+
+fn full_family_revocation(index: i64) -> Hash {
+    crate::hash::hash(format!("full-family-{index}-revocation").as_bytes())
+}
+
+/// How many rows each table has that name a hash of the full family `index`.
+async fn full_family_rows<C: ConnectionTrait>(
+    conn: &C,
+    index: i64,
+    ids: &[Hash],
+) -> BTreeMap<&'static str, i64> {
+    let hashes = ids
+        .iter()
+        .copied()
+        .chain([full_family_canonical(index), full_family_revocation(index)])
+        .map(|h| format!("'\\x{}'::bytea", hex::encode(Vec::<u8>::from(h))))
+        .collect::<Vec<_>>()
+        .join(",");
+    let mut rows = BTreeMap::new();
+    for (table, column) in [
+        ("ability", "delegation"),
+        ("delegation", "id"),
+        ("delegation_cid_alias", "id"),
+        ("delegation_mode", "delegation_id"),
+        ("event_order", "event"),
+        ("parent_delegation", "child"),
+        ("renewal_lease", "original_canonical"),
+        ("renewal_stamp", "original_canonical"),
+        ("revocation", "id"),
+        ("revocation_tombstone", "delegation_canonical"),
+    ] {
+        let count = conn
+            .query_one(Statement::from_string(
+                conn.get_database_backend(),
+                format!("SELECT COUNT(*) FROM {table} WHERE {column} IN ({hashes})"),
+            ))
+            .await
+            .unwrap()
+            .unwrap()
+            .try_get_by_index(0)
+            .unwrap();
+        if count > 0 {
+            rows.insert(table, count);
+        }
+    }
+    rows
+}
+
+/// A family with rows in every table is deleted whole when the database is a
+/// network hop away, at a usual round-trip time and at a long one.
+#[tokio::test]
+async fn postgres_retention_prune_deletes_a_full_family_over_a_slow_network() {
+    for (round_trip, revoked) in [(25, false), (25, true), (75, false), (75, true)] {
+        let Some(pg) = crate::test_support::PostgresTestDatabase::migrated_through(
+            "postgres_retention_prune_slow_network",
+            None,
+        )
+        .await
+        else {
+            return;
+        };
+        let f = prune_fixture(&pg.conn, 0xc1).await;
+        let at = seed_history_space(&pg.conn, &f).await;
+        let ids = seed_full_family(&pg.conn, &f, &at, 1, revoked).await;
+        let mut stored = BTreeMap::from([
+            ("ability", 2),
+            ("delegation", 2),
+            ("delegation_cid_alias", 2),
+            ("delegation_mode", 2),
+            ("event_order", 2),
+            ("parent_delegation", 2),
+            ("renewal_lease", 1),
+            ("renewal_stamp", 1),
+        ]);
+        if revoked {
+            stored.insert("revocation", 1);
+            *stored.get_mut("event_order").unwrap() += 1;
+            *stored.get_mut("parent_delegation").unwrap() += 1;
+        }
+        assert_eq!(full_family_rows(&pg.conn, 1, &ids).await, stored);
+
+        let (slow, proxy) = pg
+            .connect_delayed(1, std::time::Duration::from_millis(round_trip))
+            .await;
+        let deleted =
+            prune_expired_delegations(&slow, f.cutoff, f.now, Duration::seconds(60), 100, 5)
+                .await
+                .unwrap();
+        let label = format!(
+            "{round_trip} ms, revoked {revoked}, holds {:?}",
+            proxy
+                .holds()
+                .iter()
+                .map(|hold| (hold.round_trips, hold.held))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(deleted, 2, "{label}");
+        let tombstones = if revoked {
+            BTreeMap::from([("revocation_tombstone", 3)])
+        } else {
+            BTreeMap::new()
+        };
+        assert_eq!(
+            full_family_rows(&pg.conn, 1, &ids).await,
+            tombstones,
+            "{label}"
+        );
+    }
+}
+
+/// The number of round trips under the purge lock is small and does not depend
+/// on what the families have or how many there are.
+#[tokio::test]
+async fn postgres_retention_prune_round_trips_under_the_lock_are_few() {
+    let Some(pg) = crate::test_support::PostgresTestDatabase::migrated_through(
+        "postgres_retention_prune_round_trips",
+        None,
+    )
+    .await
+    else {
+        return;
+    };
+    let f = prune_fixture(&pg.conn, 0xc3).await;
+    let at = seed_history_space(&pg.conn, &f).await;
+    let mut index = 0;
+    for (plain, full) in [
+        (1, 0),
+        (0, 1),
+        (0, super::retention_prune::FAMILIES_PER_LOCK),
+    ] {
+        let mut ids = seed_expired_families(&pg.conn, &f, b"round-trips", plain).await;
+        for family in 0..full {
+            index += 1;
+            ids.extend(seed_full_family(&pg.conn, &f, &at, index, family % 2 == 0).await);
+        }
+        // A new connection has no prepared statements yet; the second sweep on
+        // it finds them.
+        let (conn, proxy) = pg.connect_delayed(1, std::time::Duration::ZERO).await;
+        let label = format!("{plain} plain and {full} full families");
+        assert_eq!(
+            prune_expired_delegations(&conn, f.cutoff, f.now, Duration::seconds(60), 100, 5)
+                .await
+                .unwrap(),
+            ids.len() as u64,
+            "{label}"
+        );
+        let holds = proxy.holds();
+        assert_eq!(holds.len(), 1, "{label}");
+        // Lock, re-check, prepare and run the delete, commit.
+        assert!(holds[0].round_trips <= 5, "{label}: {:#?}", holds[0]);
+
+        index += 1;
+        seed_full_family(&pg.conn, &f, &at, index, true).await;
+        assert_eq!(
+            prune_expired_delegations(&conn, f.cutoff, f.now, Duration::seconds(60), 100, 5)
+                .await
+                .unwrap(),
+            2,
+            "{label}"
+        );
+        let holds = proxy.holds();
+        assert_eq!(holds.len(), 2, "{label}");
+        assert!(holds[1].round_trips <= 4, "{label}: {:#?}", holds[1]);
+    }
+}
+
+/// Families that no longer pass the guards are left without taking the purge
+/// lock at all.
+#[tokio::test]
+async fn postgres_retention_prune_takes_no_lock_for_families_that_stay() {
+    let Some(pg) = crate::test_support::PostgresTestDatabase::migrated_through(
+        "postgres_retention_prune_no_lock",
+        None,
+    )
+    .await
+    else {
+        return;
+    };
+    let f = prune_fixture(&pg.conn, 0xc5).await;
+    let ids = seed_expired_families(&pg.conn, &f, b"renewed", 2).await;
+    let (conn, proxy) = pg.connect_delayed(1, std::time::Duration::ZERO).await;
+    let mut cursor = super::retention_prune::DiscoveryCursor::default();
+    let batch = super::retention_prune::select_batch(&conn, &mut cursor, f.cutoff, 100, 100, 1)
+        .await
+        .unwrap();
+    assert_eq!(batch.families.len(), 2);
+    let prune = || super::retention_prune::prune_families(&conn, &batch.families, f.cutoff, f.now);
+
+    for id in &ids {
+        keep_by_policy(&pg.conn, &f, *id).await;
+    }
+    assert_eq!(prune().await.unwrap(), 0);
+    assert_eq!(proxy.holds().len(), 0);
+    assert_eq!(remaining(&pg.conn, &ids).await, 2);
+
+    // One of two is enough to take it, and only that one is deleted.
+    policy_delegation::Entity::delete_by_id(ids[0].to_cid(0x55).to_string())
+        .exec(&pg.conn)
+        .await
+        .unwrap();
+    assert_eq!(prune().await.unwrap(), 1);
+    assert_eq!(proxy.holds().len(), 1);
+    assert!(!exists(&pg.conn, ids[0]).await);
+    assert!(exists(&pg.conn, ids[1]).await);
+}
+
+/// A transaction that has held the lock for its whole budget does not start
+/// the deletion any more, and the family is left whole.
+#[tokio::test]
+async fn postgres_retention_prune_starts_no_deletion_after_the_hold_budget() {
+    let Some(pg) = crate::test_support::PostgresTestDatabase::migrated_through(
+        "postgres_retention_prune_hold_budget",
+        None,
+    )
+    .await
+    else {
+        return;
+    };
+    let f = prune_fixture(&pg.conn, 0xc7).await;
+    let at = seed_history_space(&pg.conn, &f).await;
+    let ids = seed_full_family(&pg.conn, &f, &at, 1, true).await;
+    let stored = full_family_rows(&pg.conn, 1, &ids).await;
+    let mut cursor = super::retention_prune::DiscoveryCursor::default();
+    let batch = super::retention_prune::select_batch(&pg.conn, &mut cursor, f.cutoff, 100, 100, 1)
+        .await
+        .unwrap();
+    // The re-check alone takes a round trip, longer than the budget.
+    let (slow, proxy) = pg
+        .connect_delayed(1, std::time::Duration::from_millis(600))
+        .await;
+    let deleted = super::retention_prune::prune_families(&slow, &batch.families, f.cutoff, f.now)
+        .await
+        .unwrap();
+    assert_eq!(deleted, 0);
+    let holds = proxy.holds();
+    assert_eq!(holds.len(), 1);
+    assert!(
+        !holds[0].sql.iter().any(|sql| sql.contains("DELETE")),
+        "{:#?}",
+        holds[0]
+    );
+    assert_eq!(full_family_rows(&pg.conn, 1, &ids).await, stored);
+}
+
+/// When every family reaches the time limit, a sweep takes the lock only a few
+/// times. The next one goes on behind the families set aside, and all of them
+/// are deleted once they are fast again.
+#[tokio::test]
+async fn postgres_retention_prune_gives_way_when_every_family_is_slow() {
+    let Some(pg) = crate::test_support::PostgresTestDatabase::migrated_through(
+        "postgres_retention_prune_gives_way",
+        None,
+    )
+    .await
+    else {
+        return;
+    };
+    let f = prune_fixture(&pg.conn, 0xc9).await;
+    let ids = seed_expired_families(&pg.conn, &f, b"all-slow", 12).await;
+    slow_delegation_delete(&pg.conn, &ids, 8.0).await;
+    let (conn, proxy) = pg.connect_delayed(1, std::time::Duration::ZERO).await;
+    let limit = super::retention_prune::MAX_SET_ASIDE_IN_A_ROW;
+    let mut cursor = super::retention_prune::DiscoveryCursor::default();
+    for sweep in 1..=2 {
+        assert_eq!(sweep_from(&conn, &f, unpaced(), &mut cursor).await, 0);
+        assert_eq!(cursor.set_aside_in_last_sweep(), limit as u64);
+        // Five and two families together, then one at a time.
+        assert_eq!(proxy.holds().len(), sweep * (2 + limit));
+    }
+    assert_eq!(remaining(&pg.conn, &ids).await, 12);
+
+    pg.conn
+        .execute_unprepared("DROP TRIGGER slow_delete ON delegation")
+        .await
+        .unwrap();
+    assert_eq!(sweep_from(&conn, &f, unpaced(), &mut cursor).await, 6);
+    assert_eq!(cursor.set_aside_in_last_sweep(), 0);
+    assert_eq!(sweep_from(&conn, &f, unpaced(), &mut cursor).await, 6);
+}
+
+/// Slow families between fast ones do not end the sweep.
+#[tokio::test]
+async fn postgres_retention_prune_goes_on_past_scattered_slow_families() {
+    let Some(pg) = crate::test_support::PostgresTestDatabase::migrated_through(
+        "postgres_retention_prune_scattered_slow",
+        None,
+    )
+    .await
+    else {
+        return;
+    };
+    let f = prune_fixture(&pg.conn, 0xcb).await;
+    let mut ids = seed_expired_families(&pg.conn, &f, b"scattered", 8).await;
+    ids.sort_by_key(|id| Vec::<u8>::from(*id));
+    let slow = [ids[0], ids[1], ids[3], ids[4]];
+    slow_delegation_delete(&pg.conn, &slow, 8.0).await;
+    let mut cursor = super::retention_prune::DiscoveryCursor::default();
+    assert_eq!(sweep_from(&pg.conn, &f, unpaced(), &mut cursor).await, 4);
+    assert_eq!(cursor.set_aside_in_last_sweep(), 4);
+    assert_eq!(remaining(&pg.conn, &slow).await, 4);
+}
+
+/// A family set aside is left out until the branch that leads to it starts
+/// over, also when the other branch does so earlier.
+#[tokio::test]
+async fn postgres_retention_prune_keeps_families_set_aside_until_both_branches_restart() {
+    let Some(pg) = crate::test_support::PostgresTestDatabase::migrated_through(
+        "postgres_retention_prune_set_aside_branches",
+        None,
+    )
+    .await
+    else {
+        return;
+    };
+    let f = prune_fixture(&pg.conn, 0xcd).await;
+    let mut ids = Vec::new();
+    for index in 0..150 {
+        let label = format!("only-revoked-{index}");
+        let id = f.delegation(&pg.conn, label.as_bytes(), f.future).await;
+        let label = format!("only-revoked-{index}-revocation");
+        insert_revocation(&pg.conn, label.as_bytes(), &f.owner, id, f.old).await;
+        ids.push(id);
+    }
+    ids.sort_by_key(|id| Vec::<u8>::from(*id));
+    // At the front of the second batch.
+    slow_delegation_delete(&pg.conn, &ids[100..103], 8.0).await;
+    let mut cursor = super::retention_prune::DiscoveryCursor::default();
+    // The first batch reads the branch of expired families to its end; there
+    // are none.
+    assert_eq!(sweep_from(&pg.conn, &f, unpaced(), &mut cursor).await, 100);
+    assert_eq!(cursor.set_aside_in_last_sweep(), 3);
+    assert_eq!(sweep_from(&pg.conn, &f, unpaced(), &mut cursor).await, 47);
+    assert_eq!(cursor.set_aside_in_last_sweep(), 0);
+    // Both have started over: the families are tried again.
+    assert_eq!(sweep_from(&pg.conn, &f, unpaced(), &mut cursor).await, 0);
+    assert_eq!(cursor.set_aside_in_last_sweep(), 3);
+    assert_eq!(remaining(&pg.conn, &ids).await, 3);
+}
+
+/// Adds a row to `table` with `value` in `column` and any valid value in the
+/// other columns.
+async fn insert_reference<C: ConnectionTrait>(conn: &C, table: &str, column: &str, value: &str) {
+    conn.execute_unprepared(&format!(
+        "INSERT INTO {table} SELECT r.* FROM jsonb_populate_record(NULL::{table}, ( \
+             SELECT jsonb_object_agg(attname, CASE \
+                 WHEN attname = '{column}' THEN to_jsonb('{value}'::text) \
+                 WHEN format_type(atttypid, -1) = 'character varying' \
+                     THEN to_jsonb('{value}-' || attname) \
+                 WHEN format_type(atttypid, -1) = 'bytea' THEN to_jsonb('\\x01'::text) \
+                 ELSE to_jsonb(1) END) \
+             FROM pg_attribute \
+             WHERE attrelid = '{table}'::regclass AND attnum > 0 AND NOT attisdropped)) r"
+    ))
+    .await
+    .unwrap();
+}
+
+/// The re-check under the purge lock reads everything in one statement. It
+/// approves the same families, with the same expiry and revocations, as the
+/// checks that read table by table, and each single guard keeps a family.
+#[tokio::test]
+async fn postgres_retention_prune_combined_recheck_applies_every_guard() {
+    let Some(pg) = crate::test_support::PostgresTestDatabase::migrated_through(
+        "postgres_retention_prune_combined_recheck",
+        None,
+    )
+    .await
+    else {
+        return;
+    };
+    let conn = &pg.conn;
+    let f = prune_fixture(conn, 0xcf).await;
+    let at = seed_history_space(conn, &f).await;
+    conn.execute_unprepared(
+        "ALTER TABLE policy_edge DROP CONSTRAINT policy_edge_child_cid_fkey, \
+         DROP CONSTRAINT policy_edge_parent_cid_fkey",
+    )
+    .await
+    .unwrap();
+    let run = |sql: &'static str, values: Vec<sea_orm::Value>| async move {
+        let changed = conn
+            .execute(Statement::from_sql_and_values(
+                conn.get_database_backend(),
+                sql,
+                values,
+            ))
+            .await
+            .unwrap()
+            .rows_affected();
+        assert_eq!(changed, 1, "{sql}");
+    };
+    // Name, any member of the family, and whether it is approved.
+    let mut cases: Vec<(String, Hash, bool)> = Vec::new();
+    let mut index = 0;
+    let mut next = || {
+        index += 1;
+        index
+    };
+
+    for revoked in [false, true] {
+        let ids = seed_full_family(conn, &f, &at, next(), revoked).await;
+        cases.push((format!("full, revoked {revoked}"), ids[1], true));
+    }
+
+    // Guard 1.
+    let ids = seed_full_family(conn, &f, &at, next(), true).await;
+    let child = f.delegation(conn, b"recheck-child", f.future).await;
+    parent_delegations::ActiveModel {
+        parent: Set(ids[1]),
+        child: Set(child),
+    }
+    .insert(conn)
+    .await
+    .unwrap();
+    cases.push(("child".into(), ids[0], false));
+
+    // Guard 2.
+    for (name, sql, approved) in [
+        (
+            "member not expired",
+            "UPDATE delegation SET expiry = $2 WHERE id = $1",
+            false,
+        ),
+        (
+            "member without expiry",
+            "UPDATE delegation SET expiry = NULL WHERE id = $1 AND $2::timestamptz IS NOT NULL",
+            false,
+        ),
+        (
+            "active stamp",
+            "UPDATE renewal_stamp SET new_end = $2 \
+             WHERE original_canonical = (SELECT canonical FROM delegation_cid_alias WHERE id = $1)",
+            false,
+        ),
+        (
+            "active lease",
+            "UPDATE renewal_lease SET lease_expiry = $2 \
+             WHERE original_canonical = (SELECT canonical FROM delegation_cid_alias WHERE id = $1)",
+            false,
+        ),
+        (
+            "revoked lease",
+            "UPDATE renewal_lease SET lease_expiry = $2, state = 'revoked' \
+             WHERE original_canonical = (SELECT canonical FROM delegation_cid_alias WHERE id = $1)",
+            true,
+        ),
+    ] {
+        let index = next();
+        let ids = seed_full_family(conn, &f, &at, index, false).await;
+        run(sql, vec![ids[1].into(), f.future.into()]).await;
+        cases.push((name.into(), ids[0], approved));
+        // The renewal rows also count for a delegation they name as lease.
+        let label = format!("full-family-{index}-lease");
+        let lease = f.delegation(conn, label.as_bytes(), f.old).await;
+        cases.push((
+            format!("lease of: {name}"),
+            lease,
+            !name.starts_with("active"),
+        ));
+    }
+    for (name, expiry, approved) in [("unexpired", f.future, false), ("expired", f.old, true)] {
+        let label = format!("recheck-recent-{name}");
+        let id = f.delegation(conn, label.as_bytes(), expiry).await;
+        let label = format!("recheck-recent-{name}-revocation");
+        insert_revocation(conn, label.as_bytes(), &f.owner, id, f.now).await;
+        cases.push((format!("recently revoked, {name}"), id, approved));
+    }
+
+    // Guard 3: every column, by member and by canonical hash, with both codecs.
+    let columns = [
+        ("policy_v3_root", "root_cid"),
+        ("policy_v3_root", "policy_cid"),
+        ("policy_v3_session", "session_cid"),
+        ("policy_v3_session", "policy_cid"),
+        ("policy_v3_registration", "policy_cid"),
+        ("policy_v3_registration", "policy_root_cid"),
+        ("policy_v3_registration", "enforcement_root_cid"),
+        ("owner_share_policy", "policy_cid"),
+        ("owner_share_policy", "registration_cid"),
+        ("owner_share_policy", "owner_delegation_cid"),
+        ("owner_share_policy", "enforcement_delegation_cid"),
+        ("policy_delegation", "delegation_cid"),
+        ("policy_edge", "child_cid"),
+        ("policy_edge", "parent_cid"),
+    ];
+    for (n, (table, column)) in columns.into_iter().enumerate() {
+        let index = next();
+        let ids = seed_full_family(conn, &f, &at, index, n % 3 == 0).await;
+        let hash = if n % 2 == 0 {
+            ids[1]
+        } else {
+            full_family_canonical(index)
+        };
+        let codec = if n % 4 < 2 { 0x55 } else { 0x71 };
+        insert_reference(conn, table, column, &hash.to_cid(codec).to_string()).await;
+        cases.push((format!("{table}.{column}"), ids[0], false));
+    }
+
+    // Guard 4.
+    for (kind, of_revocation, approved) in [
+        ("delegation", false, false),
+        ("revocation", true, false),
+        ("invocation", false, true),
+    ] {
+        let index = next();
+        let ids = seed_full_family(conn, &f, &at, index, true).await;
+        space_purge_shared_residue::ActiveModel {
+            purge_id: Set("recheck".into()),
+            record_kind: Set(kind.into()),
+            record_id: Set(if of_revocation {
+                full_family_revocation(index)
+            } else {
+                ids[1]
+            }),
+        }
+        .insert(conn)
+        .await
+        .unwrap();
+        cases.push((format!("residue of kind {kind}"), ids[0], approved));
+    }
+
+    // Guard 5: the grantee delegates outside the family, or only inside it.
+    for (seed, outside) in [(0xd4, true), (0xd5, false)] {
+        let (_, grantee, _) = key(seed);
+        let canonical = crate::hash::hash(format!("recheck-list-{seed}").as_bytes());
+        let mut ids = Vec::new();
+        for (label, delegator, ability) in [
+            ("granted", &f.owner, "tinycloud.delegation/list"),
+            ("delegated", &grantee, "tinycloud.kv/get"),
+        ] {
+            let id = crate::hash::hash(format!("recheck-list-{seed}-{label}").as_bytes());
+            insert_delegation_row(conn, id, delegator, &grantee, Some(f.old), ability, &f.kv).await;
+            ids.push(id);
+        }
+        if !outside {
+            for id in &ids {
+                seed_alias_row(conn, *id, canonical).await;
+            }
+        }
+        cases.push((format!("list, outside {outside}"), ids[0], !outside));
+    }
+
+    // Guard 6.
+    for of_revocation in [false, true] {
+        let index = next();
+        let ids = seed_full_family(conn, &f, &at, index, true).await;
+        let owner = format!("recheck-{index}");
+        let space = insert_space(conn, &f.owner, &owner).await;
+        let epoch = insert_epoch(conn, &space, owner.as_bytes(), 0).await;
+        let event = if of_revocation {
+            full_family_revocation(index)
+        } else {
+            ids[1]
+        };
+        insert_history_entry(conn, &space, (epoch, 0), 7, event).await;
+        cases.push((
+            format!("history head, revocation {of_revocation}"),
+            ids[0],
+            false,
+        ));
+    }
+
+    for (name, id, approved) in &cases {
+        let [at_once, by_table] =
+            super::retention_prune::approvals_both_ways(conn, &[*id], f.cutoff)
+                .await
+                .unwrap();
+        assert_eq!(at_once, by_table, "{name}");
+        assert_eq!(at_once.len(), usize::from(*approved), "{name}");
+    }
+    let seeds: Vec<Hash> = cases.iter().map(|(_, id, _)| *id).collect();
+    let [at_once, by_table] = super::retention_prune::approvals_both_ways(conn, &seeds, f.cutoff)
+        .await
+        .unwrap();
+    assert_eq!(at_once, by_table);
+    assert_eq!(
+        at_once.len(),
+        cases.iter().filter(|(_, _, approved)| *approved).count()
+    );
 }

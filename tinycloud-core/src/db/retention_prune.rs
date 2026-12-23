@@ -21,6 +21,11 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use time::OffsetDateTime;
 use tinycloud_auth::ipld_core::cid::Cid;
 
+#[path = "retention_prune_postgres.rs"]
+mod postgres;
+#[cfg(test)]
+pub(super) use postgres::approvals_both_ways;
+
 pub(super) const DELETE_CHUNK_SIZE: usize = 200;
 
 /// Part 2B: an `invocation` row a read-audit prune or the legacy archiver may
@@ -305,6 +310,11 @@ const PRUNE_STATEMENT_TIMEOUT_SQL: &str = "SET LOCAL statement_timeout = '500ms'
 /// exclusive lock is held.
 const PRUNE_LOCK_HOLD_BUDGET: std::time::Duration = std::time::Duration::from_millis(500);
 
+/// A sweep ends once this many families in a row reached the time limit on
+/// their own: whatever slows them down is likely to slow down the rest too,
+/// and each further try would make request writers wait for nothing.
+pub(super) const MAX_SET_ASIDE_IN_A_ROW: usize = 3;
+
 /// Message of the error a [`BoundedHold`] returns once its budget is spent.
 const LOCK_HOLD_SPENT: &str = "prune lock hold budget spent";
 
@@ -335,6 +345,8 @@ pub(super) struct SweepPacer {
     group_limit: usize,
     /// Families that reached the time limit on their own.
     set_aside: HashSet<Hash>,
+    /// Families set aside since rows were last deleted.
+    set_aside_in_a_row: usize,
 }
 
 impl SweepPacer {
@@ -345,6 +357,7 @@ impl SweepPacer {
             transactions: 0,
             group_limit: usize::MAX,
             set_aside: HashSet::new(),
+            set_aside_in_a_row: 0,
         }
     }
 
@@ -404,18 +417,15 @@ fn has_sqlstate(error: &DbErr, sqlstate: &str) -> bool {
 /// A transaction that refuses to start a statement after `until`.
 struct BoundedHold<'a> {
     tx: &'a DatabaseTransaction,
-    /// `None` off PostgreSQL, where there is no purge lock.
-    until: Option<tokio::time::Instant>,
+    until: tokio::time::Instant,
 }
 
 impl BoundedHold<'_> {
     fn check(&self) -> Result<(), DbErr> {
-        match self.until {
-            Some(until) if tokio::time::Instant::now() >= until => {
-                Err(DbErr::Custom(LOCK_HOLD_SPENT.to_owned()))
-            }
-            _ => Ok(()),
+        if tokio::time::Instant::now() >= self.until {
+            return Err(DbErr::Custom(LOCK_HOLD_SPENT.to_owned()));
         }
+        Ok(())
     }
 }
 
@@ -454,7 +464,7 @@ fn discovery_page_rows(batch_rows: u64) -> u64 {
     batch_rows.clamp(100, 1000)
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct Member {
     id: Hash,
     delegatee: String,
@@ -463,7 +473,7 @@ struct Member {
 
 /// Every stored encoding sharing one canonical hash. Families are admitted,
 /// verified and deleted as a unit.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct AliasFamily {
     key: Hash,
     /// The canonical hash, every alias id and every stored member id.
@@ -472,15 +482,29 @@ struct AliasFamily {
     members: Vec<Member>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct ApprovedFamily {
     family: AliasFamily,
     effective_expiry: Option<OffsetDateTime>,
-    revoked: bool,
+    /// Ids of the revocations of any family hash.
+    revocations: Vec<Hash>,
     first_revoked_at: Option<OffsetDateTime>,
 }
 
 impl ApprovedFamily {
+    fn has_member(&self, id: &Hash) -> bool {
+        self.family.members.iter().any(|m| m.id == *id)
+    }
+
+    /// Whether the family is revoked and could still be used if it were
+    /// stored again.
+    fn needs_tombstone(&self, tombstone_floor: OffsetDateTime) -> bool {
+        !self.revocations.is_empty()
+            && self
+                .effective_expiry
+                .is_none_or(|exp| exp >= tombstone_floor)
+    }
+
     pub(super) fn member_ids(&self) -> Vec<Hash> {
         self.family.members.iter().map(|m| m.id).collect()
     }
@@ -501,9 +525,19 @@ pub struct DiscoveryCursor {
     after_expired: Option<(OffsetDateTime, Hash)>,
     /// Nothing is left after `after_expired`.
     expired_done: bool,
-    /// Keys of families whose deletion reached its time limit. They are left
-    /// out until the expired branch starts from the front again.
-    set_aside: HashSet<Hash>,
+    /// Keys of families whose deletion reached its time limit. Each is left
+    /// out until both branches, as either can lead to it, have started from
+    /// the front again.
+    set_aside: HashMap<Hash, RestartedBranches>,
+    /// Families set aside in the current or last sweep.
+    set_aside_in_sweep: u64,
+}
+
+/// The branches that started from the front since a family was set aside.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct RestartedBranches {
+    ids: bool,
+    expired: bool,
 }
 
 impl DiscoveryCursor {
@@ -512,18 +546,36 @@ impl DiscoveryCursor {
         self.ids_done && self.expired_done
     }
 
+    /// Families whose deletion reached its time limit in the last sweep that
+    /// used this cursor, also one that ended with an error.
+    pub fn set_aside_in_last_sweep(&self) -> u64 {
+        self.set_aside_in_sweep
+    }
+
+    fn set_aside(&mut self, keys: impl IntoIterator<Item = Hash>) {
+        for key in keys {
+            self.set_aside.insert(key, RestartedBranches::default());
+            self.set_aside_in_sweep += 1;
+        }
+    }
+
     /// Starts a sweep: a branch the last one read to its end starts from the
     /// front, any other continues where it stopped.
     fn rewind_finished(&mut self) {
-        if self.ids_done {
+        let (ids, expired) = (self.ids_done, self.expired_done);
+        if ids {
             self.after_id = None;
             self.ids_done = false;
         }
-        if self.expired_done {
+        if expired {
             self.after_expired = None;
             self.expired_done = false;
-            self.set_aside.clear();
         }
+        self.set_aside.retain(|_, restarted| {
+            restarted.ids |= ids;
+            restarted.expired |= expired;
+            !(restarted.ids && restarted.expired)
+        });
     }
 }
 
@@ -627,6 +679,18 @@ fn insert_cid_hash(set: &mut HashSet<Hash>, value: &str) {
     }
 }
 
+/// The CID strings under which a policy table can record one of `hashes`.
+fn policy_cid_strings<'a>(hashes: impl IntoIterator<Item = &'a Hash>) -> Vec<String> {
+    hashes
+        .into_iter()
+        .flat_map(|hash| {
+            POLICY_CID_CODECS
+                .iter()
+                .map(move |codec| hash.to_cid(*codec).to_string())
+        })
+        .collect()
+}
+
 /// Every CID string in `columns` of the `E` rows where any of `columns`
 /// holds one of `values`: one query per table.
 async fn policy_table_hits<C, E>(
@@ -666,14 +730,7 @@ async fn load_policy_references<C: ConnectionTrait>(
 ) -> Result<HashSet<Hash>, DbErr> {
     let mut hits = HashSet::new();
     for chunk in hashes.chunks(DELETE_CHUNK_SIZE / POLICY_CID_CODECS.len()) {
-        let values: Vec<String> = chunk
-            .iter()
-            .flat_map(|hash| {
-                POLICY_CID_CODECS
-                    .iter()
-                    .map(move |codec| hash.to_cid(*codec).to_string())
-            })
-            .collect();
+        let values = policy_cid_strings(chunk);
         policy_table_hits::<_, policy_v3_root::Entity>(
             conn,
             &[
@@ -771,31 +828,15 @@ async fn load_families<C: ConnectionTrait>(
                 .await?,
         );
     }
-    let mut canonical_for_id = HashMap::new();
-    let mut encodings: HashMap<Hash, BTreeSet<Hash>> = HashMap::new();
-    for row in alias_rows {
-        canonical_for_id.insert(row.id, row.canonical);
-        encodings.entry(row.canonical).or_default().insert(row.id);
-    }
+    let aliases: Vec<(Hash, Hash)> = alias_rows
+        .iter()
+        .map(|row| (row.id, row.canonical))
+        .collect();
+    let grouped = group_hashes(seeds, &aliases);
 
-    let mut order = Vec::new();
-    let mut by_key: HashMap<Hash, BTreeSet<Hash>> = HashMap::new();
-    for &seed in seeds {
-        let key = canonical_for_id.get(&seed).copied().unwrap_or(seed);
-        let hashes = by_key.entry(key).or_insert_with(|| {
-            order.push(key);
-            BTreeSet::from([key])
-        });
-        hashes.insert(seed);
-        if let Some(ids) = encodings.get(&key) {
-            hashes.extend(ids.iter().copied());
-        }
-    }
-
-    let all: Vec<Hash> = by_key
-        .values()
-        .flatten()
-        .copied()
+    let all: Vec<Hash> = grouped
+        .iter()
+        .flat_map(|(_, hashes)| hashes.iter().copied())
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
@@ -824,21 +865,54 @@ async fn load_families<C: ConnectionTrait>(
         }
     }
 
-    Ok(order
+    Ok(with_members(grouped, &stored))
+}
+
+/// The canonical hash and all hashes of the family of each of `seeds`, in
+/// first-seen order. `aliases` holds `(id, canonical)` rows: at least those
+/// naming a seed and those sharing a canonical hash with one.
+fn group_hashes(seeds: &[Hash], aliases: &[(Hash, Hash)]) -> Vec<(Hash, BTreeSet<Hash>)> {
+    let canonical_for_id: HashMap<Hash, Hash> = aliases.iter().copied().collect();
+    let mut encodings: HashMap<Hash, BTreeSet<Hash>> = HashMap::new();
+    for &(id, canonical) in aliases {
+        encodings.entry(canonical).or_default().insert(id);
+    }
+
+    let mut order = Vec::new();
+    let mut by_key: HashMap<Hash, BTreeSet<Hash>> = HashMap::new();
+    for &seed in seeds {
+        let key = canonical_for_id.get(&seed).copied().unwrap_or(seed);
+        let hashes = by_key.entry(key).or_insert_with(|| {
+            order.push(key);
+            BTreeSet::from([key])
+        });
+        hashes.insert(seed);
+        if let Some(ids) = encodings.get(&key) {
+            hashes.extend(ids.iter().copied());
+        }
+    }
+    order
         .into_iter()
-        .map(|key| {
-            let hashes = by_key.remove(&key).unwrap_or_default();
-            let members = hashes
+        .map(|key| (key, by_key.remove(&key).unwrap_or_default()))
+        .collect()
+}
+
+/// The families of `grouped`, with their members among the `stored` rows.
+fn with_members(
+    grouped: Vec<(Hash, BTreeSet<Hash>)>,
+    stored: &HashMap<Hash, Member>,
+) -> Vec<AliasFamily> {
+    grouped
+        .into_iter()
+        .map(|(key, hashes)| AliasFamily {
+            key,
+            members: hashes
                 .iter()
                 .filter_map(|hash| stored.get(hash).cloned())
-                .collect();
-            AliasFamily {
-                key,
-                hashes,
-                members,
-            }
+                .collect(),
+            hashes,
         })
-        .collect())
+        .collect()
 }
 
 async fn load_renewal_rows<C: ConnectionTrait>(
@@ -1064,6 +1138,108 @@ async fn delete_renewal_rows_for_keys<C: ConnectionTrait>(
     Ok(())
 }
 
+/// The rows the guards look at, for a set of families.
+#[derive(Debug, Default)]
+struct GuardFacts {
+    /// Guard 1: hashes that are the parent of an edge.
+    parents_with_children: HashSet<Hash>,
+    /// Guard 2: revocations of a family hash.
+    revocations: Vec<RevocationRow>,
+    /// Guard 2: renewal rows naming a family hash.
+    stamps: Vec<StampRow>,
+    leases: Vec<LeaseRow>,
+    /// Guard 3: hashes a policy table references.
+    policy_refs: HashSet<Hash>,
+    /// Guard 4: family hashes and revocation ids in shared purge residue.
+    residue: HashSet<Hash>,
+    /// Guard 5: members granting `tinycloud.delegation/list`.
+    list_granters: HashSet<Hash>,
+    /// Guard 6: family hashes and revocation ids at their space's newest
+    /// sequence.
+    history_heads: HashSet<Hash>,
+}
+
+impl GuardFacts {
+    /// `family` if it passes every guard but the fifth, which needs rows
+    /// outside the family. One failing member keeps the whole family. Facts
+    /// about other families make no difference.
+    fn approve(
+        &self,
+        family: AliasFamily,
+        expired_before: OffsetDateTime,
+    ) -> Option<ApprovedFamily> {
+        if family.members.is_empty() {
+            return None;
+        }
+        if family.hashes.iter().any(|h| {
+            self.parents_with_children.contains(h)
+                || self.policy_refs.contains(h)
+                || self.residue.contains(h)
+                || self.history_heads.contains(h)
+        }) {
+            return None;
+        }
+        let revocations: Vec<&RevocationRow> = self
+            .revocations
+            .iter()
+            .filter(|r| family.hashes.contains(&r.revoked))
+            .collect();
+        if revocations
+            .iter()
+            .any(|r| self.residue.contains(&r.id) || self.history_heads.contains(&r.id))
+        {
+            return None;
+        }
+
+        let in_family = |a: &Hash, b: &Hash| family.hashes.contains(a) || family.hashes.contains(b);
+        let stamps: Vec<&StampRow> = self
+            .stamps
+            .iter()
+            .filter(|s| in_family(&s.original_canonical, &s.lease_cid))
+            .collect();
+        let leases: Vec<&LeaseRow> = self
+            .leases
+            .iter()
+            .filter(|l| in_family(&l.original_canonical, &l.lease_cid))
+            .collect();
+
+        let revoked_past_grace = revocations
+            .iter()
+            .any(|r| r.revoked_at.is_some_and(|at| at < expired_before));
+        let expired_past_grace = family
+            .members
+            .iter()
+            .all(|m| m.expiry.is_some_and(|exp| exp < expired_before));
+        let has_active_stamp = stamps.iter().any(|s| s.new_end >= expired_before);
+        let has_active_lease = leases
+            .iter()
+            .any(|l| l.state != "revoked" && l.lease_expiry >= expired_before);
+        let eligible =
+            revoked_past_grace || (expired_past_grace && !has_active_stamp && !has_active_lease);
+        if !eligible {
+            return None;
+        }
+
+        let effective_expiry = if family.members.iter().any(|m| m.expiry.is_none()) {
+            None
+        } else {
+            family
+                .members
+                .iter()
+                .filter_map(|m| m.expiry)
+                .chain(stamps.iter().map(|s| s.new_end))
+                .chain(leases.iter().map(|l| l.lease_expiry))
+                .max()
+        };
+        Some(ApprovedFamily {
+            effective_expiry,
+            first_revoked_at: revocations.iter().filter_map(|r| r.revoked_at).min(),
+            revocations: revocations.iter().map(|r| r.id).collect(),
+            family,
+        })
+    }
+}
+
 /// The families that pass every guard, in input order. A family is approved
 /// only when every member passes; one failing member keeps the whole family.
 async fn evaluate_families<C: ConnectionTrait>(
@@ -1074,6 +1250,48 @@ async fn evaluate_families<C: ConnectionTrait>(
     if families.is_empty() {
         return Ok(Vec::new());
     }
+    let facts = load_guard_facts(conn, &families).await?;
+    let mut approved = Vec::new();
+    for family in families {
+        let Some(item) = facts.approve(family, expired_before) else {
+            continue;
+        };
+        // Guard 5: wait while a list grantee still delegates outside the family.
+        let ids = item.member_ids();
+        let mut still_delegates = false;
+        for member in item
+            .family
+            .members
+            .iter()
+            .filter(|m| facts.list_granters.contains(&m.id))
+        {
+            if delegation::Entity::find()
+                .select_only()
+                .column(delegation::Column::Id)
+                .filter(delegation::Column::Delegator.eq(&member.delegatee))
+                .filter(delegation::Column::Id.is_not_in(ids.iter().copied()))
+                .limit(1)
+                .into_tuple::<Hash>()
+                .one(conn)
+                .await?
+                .is_some()
+            {
+                still_delegates = true;
+                break;
+            }
+        }
+        if !still_delegates {
+            approved.push(item);
+        }
+    }
+    Ok(approved)
+}
+
+/// Reads the [`GuardFacts`] of `families`.
+async fn load_guard_facts<C: ConnectionTrait>(
+    conn: &C,
+    families: &[AliasFamily],
+) -> Result<GuardFacts, DbErr> {
     let all_hashes: Vec<Hash> = families
         .iter()
         .flat_map(|f| f.hashes.iter().copied())
@@ -1166,105 +1384,16 @@ async fn evaluate_families<C: ConnectionTrait>(
         );
     }
 
-    let mut approved = Vec::new();
-    for family in families {
-        if family.members.is_empty() {
-            continue;
-        }
-        if family.hashes.iter().any(|h| {
-            parents_with_children.contains(h)
-                || policy_refs.contains(h)
-                || residue.contains(h)
-                || history_heads.contains(h)
-        }) {
-            continue;
-        }
-        let family_revocations: Vec<&RevocationRow> = revocations
-            .iter()
-            .filter(|r| family.hashes.contains(&r.revoked))
-            .collect();
-        if family_revocations
-            .iter()
-            .any(|r| residue.contains(&r.id) || history_heads.contains(&r.id))
-        {
-            continue;
-        }
-
-        let in_family = |a: &Hash, b: &Hash| family.hashes.contains(a) || family.hashes.contains(b);
-        let family_stamps: Vec<&StampRow> = stamps
-            .iter()
-            .filter(|s| in_family(&s.original_canonical, &s.lease_cid))
-            .collect();
-        let family_leases: Vec<&LeaseRow> = leases
-            .iter()
-            .filter(|l| in_family(&l.original_canonical, &l.lease_cid))
-            .collect();
-
-        let revoked_past_grace = family_revocations
-            .iter()
-            .any(|r| r.revoked_at.is_some_and(|at| at < expired_before));
-        let expired_past_grace = family
-            .members
-            .iter()
-            .all(|m| m.expiry.is_some_and(|exp| exp < expired_before));
-        let has_active_stamp = family_stamps.iter().any(|s| s.new_end >= expired_before);
-        let has_active_lease = family_leases
-            .iter()
-            .any(|l| l.state != "revoked" && l.lease_expiry >= expired_before);
-        let eligible =
-            revoked_past_grace || (expired_past_grace && !has_active_stamp && !has_active_lease);
-        if !eligible {
-            continue;
-        }
-
-        // Guard 5: wait while a list grantee still delegates outside the family.
-        let ids: Vec<Hash> = family.members.iter().map(|m| m.id).collect();
-        let mut still_delegates = false;
-        for member in family
-            .members
-            .iter()
-            .filter(|m| list_granters.contains(&m.id))
-        {
-            if delegation::Entity::find()
-                .select_only()
-                .column(delegation::Column::Id)
-                .filter(delegation::Column::Delegator.eq(&member.delegatee))
-                .filter(delegation::Column::Id.is_not_in(ids.iter().copied()))
-                .limit(1)
-                .into_tuple::<Hash>()
-                .one(conn)
-                .await?
-                .is_some()
-            {
-                still_delegates = true;
-                break;
-            }
-        }
-        if still_delegates {
-            continue;
-        }
-
-        let effective_expiry = if family.members.iter().any(|m| m.expiry.is_none()) {
-            None
-        } else {
-            family
-                .members
-                .iter()
-                .filter_map(|m| m.expiry)
-                .chain(family_stamps.iter().map(|s| s.new_end))
-                .chain(family_leases.iter().map(|l| l.lease_expiry))
-                .max()
-        };
-        let revoked = !family_revocations.is_empty();
-        let first_revoked_at = family_revocations.iter().filter_map(|r| r.revoked_at).min();
-        approved.push(ApprovedFamily {
-            family,
-            effective_expiry,
-            revoked,
-            first_revoked_at,
-        });
-    }
-    Ok(approved)
+    Ok(GuardFacts {
+        parents_with_children,
+        revocations,
+        stamps,
+        leases,
+        policy_refs,
+        residue,
+        list_granters,
+        history_heads,
+    })
 }
 
 /// Load and expand all `delegation` candidate IDs revoked strictly before
@@ -1683,8 +1812,8 @@ pub(super) struct GroupsOutcome {
     pub(super) deleted: u64,
     /// Lock transactions committed.
     pub(super) transactions: usize,
-    /// The sweep ended early: its budget was spent, or a purge-lock wait
-    /// reached `lock_timeout`.
+    /// The sweep ended early: its budget was spent, a purge-lock wait reached
+    /// `lock_timeout`, or [`MAX_SET_ASIDE_IN_A_ROW`] families were set aside.
     pub(super) stopped: bool,
 }
 
@@ -1692,7 +1821,8 @@ pub(super) struct GroupsOutcome {
 /// transactions, stops once the sweep budget is spent, and stops when a lock
 /// transaction yields on `lock_timeout`. A group that reaches its time limit
 /// is retried in halves; a family that reaches it alone is set aside in
-/// `pacer` and the sweep goes on.
+/// `pacer` and the sweep goes on, unless it was the last of
+/// [`MAX_SET_ASIDE_IN_A_ROW`].
 pub(super) async fn prune_families_paced<C: ConnectionTrait + TransactionTrait>(
     conn: &C,
     families: &[ApprovedFamily],
@@ -1716,11 +1846,19 @@ pub(super) async fn prune_families_paced<C: ConnectionTrait + TransactionTrait>(
             GroupResult::Deleted(deleted) => {
                 outcome.deleted += deleted;
                 outcome.transactions += 1;
+                if deleted > 0 {
+                    pacer.set_aside_in_a_row = 0;
+                }
                 rest = later;
             }
             GroupResult::HoldSpent if size > 1 => pacer.group_limit = size / 2,
             GroupResult::HoldSpent => {
                 pacer.set_aside.insert(group[0].family.key);
+                pacer.set_aside_in_a_row += 1;
+                if pacer.set_aside_in_a_row >= MAX_SET_ASIDE_IN_A_ROW {
+                    outcome.stopped = true;
+                    break;
+                }
                 rest = later;
             }
             GroupResult::LockTimeout => {
@@ -1754,7 +1892,12 @@ async fn prune_family_group<C: ConnectionTrait + TransactionTrait>(
         return Ok(GroupResult::Deleted(0));
     }
     let tx = conn.begin().await?;
-    match prune_family_group_in(&tx, families, expired_before, tombstone_floor).await {
+    let result = if tx.get_database_backend() == DbBackend::Postgres {
+        postgres::prune_family_group_in(&tx, families, expired_before, tombstone_floor).await
+    } else {
+        prune_family_group_in(&tx, families, expired_before, tombstone_floor).await
+    };
+    match result {
         Ok(deleted) => {
             tx.commit().await?;
             Ok(GroupResult::Deleted(deleted))
@@ -1771,21 +1914,15 @@ async fn prune_family_group<C: ConnectionTrait + TransactionTrait>(
     }
 }
 
+/// The body of one transaction on a database without the purge lock: one
+/// statement for each guard and table. The PostgreSQL one is
+/// [`postgres::prune_family_group_in`].
 async fn prune_family_group_in(
     tx: &DatabaseTransaction,
     families: &[ApprovedFamily],
     expired_before: OffsetDateTime,
     tombstone_floor: OffsetDateTime,
 ) -> Result<u64, DbErr> {
-    set_prune_lock_timeout(tx).await?;
-    crate::space_purge_records::lock(tx).await?;
-    // Not before the lock: its wait is bounded by `lock_timeout`.
-    let postgres = tx.get_database_backend() == DbBackend::Postgres;
-    let until = postgres.then(|| tokio::time::Instant::now() + PRUNE_LOCK_HOLD_BUDGET);
-    let tx = &BoundedHold { tx, until };
-    if postgres {
-        tx.execute_unprepared(PRUNE_STATEMENT_TIMEOUT_SQL).await?;
-    }
     let seeds: Vec<Hash> = families.iter().flat_map(|f| f.member_ids()).collect();
     let reloaded = load_families(tx, &seeds).await?;
     let approved = evaluate_families(tx, reloaded, expired_before).await?;
@@ -1796,12 +1933,7 @@ async fn prune_family_group_in(
     // Tombstones before aliases, renewal rows or revocations go.
     let tombstones: Vec<_> = approved
         .iter()
-        .filter(|item| {
-            item.revoked
-                && item
-                    .effective_expiry
-                    .is_none_or(|exp| exp >= tombstone_floor)
-        })
+        .filter(|item| item.needs_tombstone(tombstone_floor))
         .map(|item| {
             (
                 item.family.members[0].id,
@@ -1885,7 +2017,10 @@ async fn prune_family_group_in(
 /// - Deletion ([`prune_families_paced`]): short transactions of at most
 ///   [`FAMILIES_PER_LOCK`] whole families, each under the exclusive
 ///   [`crate::space_purge_records::lock`], reload each family, re-check every
-///   guard and delete whole families only.
+///   guard and delete whole families only. On PostgreSQL a transaction does
+///   the re-check in one statement and the deletes in another, so the number
+///   of round trips under the lock does not depend on the families
+///   ([`postgres`]).
 ///
 /// Pacing ([`PrunePacing::default`]): lock transactions are
 /// [`INTER_GROUP_PAUSE`] apart, and the sweep ends once it has run for
@@ -1899,7 +2034,8 @@ async fn prune_family_group_in(
 /// starts after [`PRUNE_LOCK_HOLD_BUDGET`]; a transaction that reaches either
 /// limit is rolled back and its families are retried in smaller groups. A
 /// family that reaches it alone is set aside in the cursor, so later sweeps go
-/// on to other families first.
+/// on to other families first. The sweep ends once
+/// [`MAX_SET_ASIDE_IN_A_ROW`] families in a row are set aside.
 ///
 /// A family is pruned only when every member passes all guards:
 /// 1. Leaf-only: no family hash is a `parent_delegation.parent`.
@@ -1926,6 +2062,8 @@ async fn prune_family_group_in(
 ///    `event_order` (family hashes) -> `delegation_cid_alias` ->
 ///    `event_order` (revocation ids) -> `revocation` -> `delegation`.
 ///    `epoch` and `epoch_order` rows stay, so each space keeps its sequence.
+///    On PostgreSQL these are parts of one statement, and the foreign keys
+///    are checked at its end.
 ///
 /// A batch holds at most `batch_rows` stored rows unless a single family is
 /// larger; families are never split across batches.
@@ -2011,6 +2149,7 @@ pub(super) async fn prune_expired_delegations_paced_from<C: ConnectionTrait + Tr
     pacing: PrunePacing,
     cursor: &mut DiscoveryCursor,
 ) -> Result<u64, DbErr> {
+    cursor.set_aside_in_sweep = 0;
     if batch_rows == 0 || max_batches == 0 {
         return Ok(0);
     }
@@ -2055,7 +2194,7 @@ pub(super) async fn prune_expired_delegations_paced_from<C: ConnectionTrait + Tr
         let families: Vec<ApprovedFamily> = batch
             .families
             .into_iter()
-            .filter(|item| !cursor.set_aside.contains(&item.family.key))
+            .filter(|item| !cursor.set_aside.contains_key(&item.family.key))
             .collect();
         let groups = prune_families_paced(
             conn,
@@ -2065,20 +2204,22 @@ pub(super) async fn prune_expired_delegations_paced_from<C: ConnectionTrait + Tr
             FAMILIES_PER_LOCK,
             &mut pacer,
         )
-        .await?;
-        deleted += groups.deleted;
+        .await;
         if !pacer.set_aside.is_empty() {
             tracing::info!(
                 families = pacer.set_aside.len(),
                 "retention: set aside delegation families that reached the time limit"
             );
-            cursor.set_aside.extend(pacer.set_aside.drain());
+            cursor.set_aside(pacer.set_aside.drain());
         }
+        let groups = groups?;
+        deleted += groups.deleted;
         if groups.stopped {
             // Some of this batch was not deleted: read it again next time.
             break;
         }
         next.set_aside.clone_from(&cursor.set_aside);
+        next.set_aside_in_sweep = cursor.set_aside_in_sweep;
         *cursor = next;
         if batch.stopped {
             break;
