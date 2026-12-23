@@ -23,7 +23,7 @@
 
 use crate::{
     db_pool::{is_transient_error, transient_error_class, RecoveringConnection},
-    encryption::{maybe_encrypt, ColumnEncryption, RowBinding},
+    encryption::{maybe_decrypt_cow, maybe_encrypt, ColumnEncryption, EncryptionError, RowBinding},
     events::Invocation,
     hash::Hash,
     models::{actor, invocation, invocation_replay, read_audit_event},
@@ -32,24 +32,96 @@ use crate::{
     request_telemetry::{self, Metrics, RequestContext, Snapshot},
     types::{Ability, Resource},
 };
+use flate2::{read::GzDecoder, Compression, GzBuilder};
 use sea_orm::{
     error::{RuntimeErr, SqlxError},
-    sea_query::{Alias, CommonTableExpression, OnConflict, WithClause},
+    sea_query::{Alias, ArrayType, CommonTableExpression, OnConflict, WithClause},
     ActiveValue::Set,
     ConnectionTrait, DbBackend, DbErr, EntityTrait, Insert, QueryTrait, Statement,
-    TransactionTrait,
+    TransactionTrait, Value,
 };
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::io::{Read, Write};
 use std::sync::{
-    atomic::{AtomicU64, AtomicU8, Ordering},
+    atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering},
     Arc,
 };
 use std::time::{Duration, Instant};
-use time::OffsetDateTime;
+use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 use tokio::sync::{mpsc, oneshot, Mutex};
 
 const CHANNEL_CAPACITY: usize = 1024;
 const MAX_BATCH_SIZE: usize = 64;
+const MAX_BATCH_BYTES: usize = 1024 * 1024;
+const MAX_DECOMPRESSED_SERIALIZATION_BYTES: usize = 16 * 1024 * 1024;
+
+/// Magic prefix identifying a deterministic gzip-compressed
+/// `read_audit_event.serialization` payload (applied prior to AES-256-GCM
+/// encryption). Starts with `b'T'` (`0x54`), so unencrypted legacy rows cannot
+/// collide with column-encryption version bytes (`0x01`/`0x02`).
+pub const READ_AUDIT_GZIP_MAGIC: &[u8; 5] = b"TCGZ\x01";
+
+/// Default maximum coalescing window in `Partitioned` read-audit mode when
+/// another batch flush is already in flight (`0 ms` delay when idle).
+pub const DEFAULT_READ_AUDIT_LINGER: Duration = Duration::from_millis(15);
+
+/// Errors returned when decrypting or decompressing a stored or archived
+/// read-audit `serialization` payload.
+#[derive(Debug, thiserror::Error)]
+pub enum ReadAuditSerializationError {
+    #[error(transparent)]
+    Decrypt(#[from] EncryptionError),
+    #[error("read-audit payload decompression failed: {0}")]
+    Decompress(#[from] std::io::Error),
+}
+
+/// Compress a serialized read-audit invocation with deterministic gzip
+/// (`mtime(0)`, `Compression::fast()`) prior to encryption. Returns `raw`
+/// untouched when compression does not shrink it.
+pub fn compress_read_audit_serialization(raw: &[u8]) -> Cow<'_, [u8]> {
+    let mut encoder = GzBuilder::new().mtime(0).write(
+        Vec::from(READ_AUDIT_GZIP_MAGIC.as_slice()),
+        Compression::fast(),
+    );
+    if encoder.write_all(raw).is_err() {
+        return Cow::Borrowed(raw);
+    }
+    match encoder.finish() {
+        Ok(encoded) if encoded.len() < raw.len() => Cow::Owned(encoded),
+        _ => Cow::Borrowed(raw),
+    }
+}
+
+/// Decompress a plaintext read-audit `serialization` payload when prefixed with
+/// [`READ_AUDIT_GZIP_MAGIC`]; otherwise return legacy uncompressed bytes verbatim.
+pub fn decompress_read_audit_serialization(payload: &[u8]) -> Result<Vec<u8>, std::io::Error> {
+    let Some(gz_body) = payload.strip_prefix(READ_AUDIT_GZIP_MAGIC) else {
+        return Ok(payload.to_vec());
+    };
+    let mut decoder = GzDecoder::new(gz_body).take(MAX_DECOMPRESSED_SERIALIZATION_BYTES as u64 + 1);
+    let mut out = Vec::new();
+    decoder.read_to_end(&mut out)?;
+    if out.len() > MAX_DECOMPRESSED_SERIALIZATION_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "decompressed read-audit payload exceeds maximum allowed size",
+        ));
+    }
+    Ok(out)
+}
+
+/// Decrypt (per stored `serialization_format`) and transparently decompress a
+/// stored or archived read-audit `serialization` payload.
+pub fn decrypt_read_audit_serialization(
+    encryption: Option<&ColumnEncryption>,
+    data: &[u8],
+    binding: RowBinding<'_>,
+    format: i16,
+) -> Result<Vec<u8>, ReadAuditSerializationError> {
+    let plaintext = maybe_decrypt_cow(encryption, data, binding, format)?;
+    Ok(decompress_read_audit_serialization(&plaintext)?)
+}
 
 /// What a read's audit stores: the signed request, who sent it, and the
 /// capabilities it cites. The parents it cites are in `serialization`; see the
@@ -113,19 +185,21 @@ impl ReadAuditRecord {
                 seen_abilities.insert(entry.clone()).then_some(entry)
             })
             .collect();
-        let binding_table = match mode {
-            ReadAuditStorageMode::LegacyInvocation => "invocation",
-            ReadAuditStorageMode::Partitioned => "read_audit_event",
+        let serialization = match mode {
+            ReadAuditStorageMode::LegacyInvocation => maybe_encrypt(
+                encryption,
+                invocation.serialized_bytes(),
+                RowBinding::new("invocation", "serialization", &[&Vec::<u8>::from(id)]),
+            ),
+            // Defer deterministic gzip compression and encryption to the
+            // background batch worker so request threads do zero compression.
+            ReadAuditStorageMode::Partitioned => invocation.serialized_bytes().to_vec(),
         };
         Self {
             id,
             invoker: invocation.0.invoker.clone(),
             issued_at: OffsetDateTime::now_utc(),
-            serialization: maybe_encrypt(
-                encryption,
-                invocation.serialized_bytes(),
-                RowBinding::new(binding_table, "serialization", &[&Vec::<u8>::from(id)]),
-            ),
+            serialization,
             serialization_format: if encryption.is_some() { 2 } else { 0 },
             abilities,
             replay,
@@ -163,6 +237,13 @@ struct Command {
     enqueued: Instant,
 }
 
+struct QueuedCommand {
+    command: Command,
+    /// When set, compression + encryption run on the background batch worker
+    /// rather than the tokio request thread.
+    pending_encryption: Option<Option<ColumnEncryption>>,
+}
+
 #[derive(Debug)]
 struct PipelineStats {
     records: AtomicU64,
@@ -189,6 +270,8 @@ struct PipelineStats {
     /// The bound on one batch's commit, in ms.
     batch_timeout_ms: AtomicU64,
     storage_mode: AtomicU8,
+    linger_ms: AtomicU64,
+    active_flushes: AtomicUsize,
     epoch: Instant,
     /// Test-only fault: this pipeline's next batch commit panics.
     #[cfg(test)]
@@ -219,6 +302,8 @@ impl Default for PipelineStats {
             timed_out_batches: AtomicU64::new(0),
             batch_timeout_ms: AtomicU64::new(BATCH_COMMIT_TIMEOUT.as_millis() as u64),
             storage_mode: AtomicU8::new(0),
+            linger_ms: AtomicU64::new(DEFAULT_READ_AUDIT_LINGER.as_millis() as u64),
+            active_flushes: AtomicUsize::new(0),
             epoch: Instant::now(),
             #[cfg(test)]
             panic_next_batch: std::sync::atomic::AtomicBool::new(false),
@@ -334,7 +419,7 @@ pub const DEFAULT_READ_AUDIT_WAIT: Duration = Duration::from_secs(20);
 
 #[derive(Clone, Debug)]
 pub(crate) struct ReadAuditPipeline {
-    sender: mpsc::Sender<Command>,
+    sender: mpsc::Sender<QueuedCommand>,
     stats: Arc<PipelineStats>,
     wait_ms: Arc<AtomicU64>,
     #[cfg(test)]
@@ -401,6 +486,14 @@ impl ReadAuditPipeline {
             .store(wait.as_millis() as u64, Ordering::Relaxed);
     }
 
+    /// Set the adaptive coalescing cap used only while another batch flush is
+    /// already in flight (`0` disables coalescing).
+    pub(crate) fn set_linger(&self, linger: Duration) {
+        self.stats
+            .linger_ms
+            .store(linger.as_millis() as u64, Ordering::Release);
+    }
+
     pub(crate) fn set_storage_mode(&self, mode: ReadAuditStorageMode) {
         self.stats.set_storage_mode(mode);
     }
@@ -425,13 +518,14 @@ impl ReadAuditPipeline {
         invocation: &Invocation,
         encryption: Option<&ColumnEncryption>,
     ) -> Result<(), ReadAuditError> {
-        self.enqueue(ReadAuditRecord::from_invocation_for_mode(
-            invocation,
-            encryption,
-            None,
-            self.stats.storage_mode(),
-        ))
+        let mode = self.stats.storage_mode();
+        let pending = (mode == ReadAuditStorageMode::Partitioned).then(|| encryption.cloned());
+        self.submit_with_encryption(
+            ReadAuditRecord::from_invocation_for_mode(invocation, encryption, None, mode),
+            pending,
+        )
         .await
+        .map(|_| ())
     }
 
     /// Record a read and, in the same transaction, spend its invocation-replay
@@ -443,12 +537,12 @@ impl ReadAuditPipeline {
         encryption: Option<&ColumnEncryption>,
         replay: Option<invocation_replay::Model>,
     ) -> Result<bool, ReadAuditError> {
-        self.submit(ReadAuditRecord::from_invocation_for_mode(
-            invocation,
-            encryption,
-            replay,
-            self.stats.storage_mode(),
-        ))
+        let mode = self.stats.storage_mode();
+        let pending = (mode == ReadAuditStorageMode::Partitioned).then(|| encryption.cloned());
+        self.submit_with_encryption(
+            ReadAuditRecord::from_invocation_for_mode(invocation, encryption, replay, mode),
+            pending,
+        )
         .await
     }
 
@@ -457,22 +551,34 @@ impl ReadAuditPipeline {
         self.submit(record).await.map(|_| ())
     }
 
+    #[cfg(test)]
+    async fn submit(&self, record: ReadAuditRecord) -> Result<bool, ReadAuditError> {
+        self.submit_with_encryption(record, None).await
+    }
+
     /// Queue `record` and wait for its commit, at most the wait bound.
     ///
     /// Giving up drops the receipt. The drain then skips the record if its
     /// batch has not formed yet, and commits it otherwise; either way nothing
     /// is confirmed to a caller whose record is not committed.
-    async fn submit(&self, record: ReadAuditRecord) -> Result<bool, ReadAuditError> {
+    async fn submit_with_encryption(
+        &self,
+        record: ReadAuditRecord,
+        pending_encryption: Option<Option<ColumnEncryption>>,
+    ) -> Result<bool, ReadAuditError> {
         let bound = Duration::from_millis(self.wait_ms.load(Ordering::Relaxed));
         crate::request_cancel::set_stage(crate::request_cancel::Stage::ReadAudit);
         let waited = tokio::time::timeout(bound, async {
             let (committed, receipt) = oneshot::channel();
             self.sender
-                .send(Command {
-                    record,
-                    committed,
-                    context: request_telemetry::current(),
-                    enqueued: Instant::now(),
+                .send(QueuedCommand {
+                    command: Command {
+                        record,
+                        committed,
+                        context: request_telemetry::current(),
+                        enqueued: Instant::now(),
+                    },
+                    pending_encryption,
                 })
                 .await
                 .map_err(|_| ReadAuditError::Stopped)?;
@@ -506,7 +612,7 @@ impl ReadAuditPipeline {
     }
 }
 
-fn health(stats: &PipelineStats, sender: &mpsc::Sender<Command>) -> ReadAuditHealth {
+fn health(stats: &PipelineStats, sender: &mpsc::Sender<QueuedCommand>) -> ReadAuditHealth {
     ReadAuditHealth {
         records: stats.records.load(Ordering::Relaxed),
         batches: stats.batches.load(Ordering::Relaxed),
@@ -546,7 +652,7 @@ struct WatchdogState {
 /// A drain that is stuck cannot report itself, so a separate task watches
 /// it (TC-1317). Every warning carries counts and durations only, and each
 /// repeats at most once per [`WARNING_INTERVAL`].
-async fn run_watchdog(sender: mpsc::WeakSender<Command>, stats: Arc<PipelineStats>) {
+async fn run_watchdog(sender: mpsc::WeakSender<QueuedCommand>, stats: Arc<PipelineStats>) {
     let mut state = WatchdogState::default();
     let mut tick = tokio::time::interval(WATCHDOG_TICK);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -629,34 +735,129 @@ fn watch(stats: &PipelineStats, state: &mut WatchdogState, now: ReadAuditHealth,
     }
 }
 
+struct ActiveFlushGuard<'a>(&'a AtomicUsize);
+
+impl Drop for ActiveFlushGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn prepare_batch_payloads(batch: &mut [QueuedCommand]) {
+    for queued in batch {
+        if let Some(encryption) = queued.pending_encryption.take() {
+            let compressed =
+                compress_read_audit_serialization(&queued.command.record.serialization);
+            let id_bytes = Vec::<u8>::from(queued.command.record.id);
+            queued.command.record.serialization = maybe_encrypt(
+                encryption.as_ref(),
+                &compressed,
+                RowBinding::new("read_audit_event", "serialization", &[&id_bytes]),
+            );
+        }
+    }
+}
+
 async fn run_pipeline(
     conn: RecoveringConnection,
     writer_lock: Option<Arc<Mutex<()>>>,
-    receiver: Arc<Mutex<mpsc::Receiver<Command>>>,
+    receiver: Arc<Mutex<mpsc::Receiver<QueuedCommand>>>,
     stats: Arc<PipelineStats>,
     worker: usize,
     #[cfg(test)] gate: Arc<Mutex<()>>,
 ) {
+    let mut overflow: Option<QueuedCommand> = None;
     loop {
         // Only batch formation owns the queue mutex; no worker holds it while
-        // waiting for the writer lock, a connection, or its batch commit.
+        // compressing, waiting for the writer lock, a connection, or its commit.
         let mut receiver = receiver.lock().await;
-        let Some(first) = receiver.recv().await else {
-            break;
+        let first = match overflow.take() {
+            Some(cmd) => cmd,
+            None => match receiver.recv().await {
+                Some(cmd) => cmd,
+                None => break,
+            },
         };
+        let mut batch_bytes = first.command.record.serialization.len();
+        let oldest_enqueued = first.command.enqueued;
         let mut batch = vec![first];
-        tokio::task::yield_now().await;
-        while batch.len() < MAX_BATCH_SIZE {
+
+        // Drain immediately ready work first up to row and byte caps.
+        while batch.len() < MAX_BATCH_SIZE && batch_bytes < MAX_BATCH_BYTES {
             match receiver.try_recv() {
-                Ok(command) => batch.push(command),
+                Ok(queued) => {
+                    let cmd_bytes = queued.command.record.serialization.len();
+                    if batch_bytes.saturating_add(cmd_bytes) > MAX_BATCH_BYTES && !batch.is_empty()
+                    {
+                        overflow = Some(queued);
+                        break;
+                    }
+                    batch_bytes = batch_bytes.saturating_add(cmd_bytes);
+                    batch.push(queued);
+                }
                 Err(_) => break,
+            }
+        }
+
+        // Adaptive zero-idle group commit: flush immediately (0 ms delay) when
+        // no flush is currently in flight; coalesce burst arrivals only while
+        // active_flushes > 0 up to the oldest request's deadline, row, and byte caps.
+        let mode = stats.storage_mode();
+        let linger_ms = if mode == ReadAuditStorageMode::Partitioned {
+            stats.linger_ms.load(Ordering::Acquire)
+        } else {
+            0
+        };
+        if overflow.is_none()
+            && linger_ms > 0
+            && stats.active_flushes.load(Ordering::Acquire) > 0
+            && batch.len() < MAX_BATCH_SIZE
+            && batch_bytes < MAX_BATCH_BYTES
+        {
+            let deadline =
+                tokio::time::Instant::from_std(oldest_enqueued + Duration::from_millis(linger_ms));
+            while batch.len() < MAX_BATCH_SIZE && batch_bytes < MAX_BATCH_BYTES {
+                match receiver.try_recv() {
+                    Ok(queued) => {
+                        let cmd_bytes = queued.command.record.serialization.len();
+                        if batch_bytes.saturating_add(cmd_bytes) > MAX_BATCH_BYTES
+                            && !batch.is_empty()
+                        {
+                            overflow = Some(queued);
+                            break;
+                        }
+                        batch_bytes = batch_bytes.saturating_add(cmd_bytes);
+                        batch.push(queued);
+                    }
+                    Err(mpsc::error::TryRecvError::Empty) => {
+                        let now = tokio::time::Instant::now();
+                        if now >= deadline {
+                            break;
+                        }
+                        match tokio::time::timeout_at(deadline, receiver.recv()).await {
+                            Ok(Some(queued)) => {
+                                let cmd_bytes = queued.command.record.serialization.len();
+                                if batch_bytes.saturating_add(cmd_bytes) > MAX_BATCH_BYTES
+                                    && !batch.is_empty()
+                                {
+                                    overflow = Some(queued);
+                                    break;
+                                }
+                                batch_bytes = batch_bytes.saturating_add(cmd_bytes);
+                                batch.push(queued);
+                            }
+                            Ok(None) | Err(_) => break,
+                        }
+                    }
+                    Err(mpsc::error::TryRecvError::Disconnected) => break,
+                }
             }
         }
         drop(receiver);
         let formed = Instant::now();
         let queue_wait = batch
             .iter()
-            .map(|command| formed.duration_since(command.enqueued))
+            .map(|queued| formed.duration_since(queued.command.enqueued))
             .max()
             .unwrap_or_default();
         stats
@@ -667,13 +868,34 @@ async fn run_pipeline(
         // Committing its record would only spend drain time on a read nobody
         // received. A waiter that leaves after this point is still committed.
         let before = batch.len();
-        batch.retain(|command| !command.committed.is_closed());
+        batch.retain(|queued| !queued.command.committed.is_closed());
         stats
             .abandoned
             .fetch_add((before - batch.len()) as u64, Ordering::Relaxed);
         if batch.is_empty() {
             continue;
         }
+
+        // Run pre-encryption compression + encryption off the tokio request
+        // thread and before acquiring the writer lock or a database connection.
+        if batch
+            .iter()
+            .any(|queued| queued.pending_encryption.is_some())
+        {
+            batch = match tokio::task::spawn_blocking(move || {
+                prepare_batch_payloads(&mut batch);
+                batch
+            })
+            .await
+            {
+                Ok(prepared) => prepared,
+                Err(_) => {
+                    stats.failed_batches.fetch_add(1, Ordering::Relaxed);
+                    continue;
+                }
+            };
+        }
+        let batch: Vec<Command> = batch.into_iter().map(|queued| queued.command).collect();
 
         // In flight from here, including the SQLite writer-lock wait, so a
         // batch stuck on that lock shows as a stalled drain.
@@ -685,7 +907,10 @@ async fn run_pipeline(
             Some(lock) => Some(lock.lock().await),
             None => None,
         };
+        stats.active_flushes.fetch_add(1, Ordering::AcqRel);
+        let flush_guard = ActiveFlushGuard(&stats.active_flushes);
         commit_batch(&conn, batch, &stats).await;
+        drop(flush_guard);
         stats.in_flight_since[worker].store(0, Ordering::Release);
         let took = stats.epoch.elapsed().saturating_sub(started);
         if took >= SLOW_BATCH {
@@ -872,11 +1097,10 @@ async fn persist_partitioned_once(
         return Ok(recorded);
     }
     let recorded = vec![true; batch.len()];
-    let Some(inserts) = partitioned_inserts_for(batch.iter().map(|command| &command.record)) else {
-        return Ok(recorded);
-    };
     if conn.get_database_backend() == DbBackend::Postgres {
-        if let Some(statement) = postgres_partitioned_single_statement(&inserts) {
+        if let Some(statement) =
+            postgres_partitioned_unnest_statement(batch.iter().map(|command| &command.record))
+        {
             let (result, _) = crate::db_retry::retry_owner(
                 "read_audit_batch",
                 conn.retry_policy(),
@@ -887,11 +1111,140 @@ async fn persist_partitioned_once(
             .await;
             return result.map(|_| recorded);
         }
+        return Ok(recorded);
     }
+    let Some(inserts) = partitioned_inserts_for(batch.iter().map(|command| &command.record)) else {
+        return Ok(recorded);
+    };
     let tx = conn.begin().await?;
     persist_partitioned_inserts(&tx, inserts).await?;
     conn.commit_transaction(tx).await?;
     Ok(recorded)
+}
+
+/// Stabilized PostgreSQL `UNNEST` statement shape for `read_audit_event`
+/// batches: always 8 bind parameters regardless of batch size.
+fn postgres_partitioned_unnest_statement<'a>(
+    records: impl IntoIterator<Item = &'a ReadAuditRecord>,
+) -> Option<Statement> {
+    let mut seen_keys = HashSet::new();
+    let mut records: Vec<&ReadAuditRecord> = records
+        .into_iter()
+        .filter(|record| seen_keys.insert((record.issued_at, record.id)))
+        .collect();
+    if records.is_empty() {
+        return None;
+    }
+    records.sort_unstable_by_key(|record| (record.issued_at, record.id));
+
+    let mut seen_actors = HashSet::new();
+    let mut actor_ids: Vec<&str> = records
+        .iter()
+        .filter(|record| seen_actors.insert(record.invoker.as_str()))
+        .map(|record| record.invoker.as_str())
+        .collect();
+    actor_ids.sort_unstable();
+    let actors_val = Value::Array(
+        ArrayType::String,
+        Some(Box::new(
+            actor_ids
+                .into_iter()
+                .map(|id| Value::String(Some(Box::new(id.to_owned()))))
+                .collect(),
+        )),
+    );
+
+    let len = records.len();
+    let mut issued_at = Vec::with_capacity(len);
+    let mut ids = Vec::with_capacity(len);
+    let mut invokers = Vec::with_capacity(len);
+    let mut spaces = Vec::with_capacity(len);
+    let mut has_spaces = Vec::with_capacity(len);
+    let mut abilities = Vec::with_capacity(len);
+    let mut serializations = Vec::with_capacity(len);
+    let mut formats = Vec::with_capacity(len);
+
+    for record in records {
+        let mut sorted_abilities: Vec<(&Resource, &Ability)> =
+            record.abilities.iter().map(|(r, a)| (r, a)).collect();
+        sorted_abilities.sort_unstable();
+        let space = single_space_for_abilities(&sorted_abilities);
+        let abilities_json = serde_json::Value::Array(
+            sorted_abilities
+                .into_iter()
+                .map(|(resource, ability)| {
+                    serde_json::json!({
+                        "resource": resource.to_string(),
+                        "ability": ability.to_string(),
+                    })
+                })
+                .collect(),
+        );
+        issued_at.push(Value::String(Some(Box::new(
+            record
+                .issued_at
+                .to_offset(time::UtcOffset::UTC)
+                .format(&Rfc3339)
+                .expect("audit timestamp formats as RFC3339"),
+        ))));
+        ids.push(Value::Bytes(Some(Box::new(Vec::<u8>::from(record.id)))));
+        invokers.push(Value::String(Some(Box::new(record.invoker.clone()))));
+        // `sea-query-binder` expects non-null elements inside `ArrayType::String`,
+        // so encode `Option<String>` via an explicit presence flag array.
+        match space {
+            Some(s) => {
+                spaces.push(Value::String(Some(Box::new(s))));
+                has_spaces.push(Value::SmallInt(Some(1)));
+            }
+            None => {
+                spaces.push(Value::String(Some(Box::new(String::new()))));
+                has_spaces.push(Value::SmallInt(Some(0)));
+            }
+        }
+        abilities.push(Value::String(Some(Box::new(
+            serde_json::to_string(&abilities_json).expect("abilities JSON serializes"),
+        ))));
+        serializations.push(Value::Bytes(Some(Box::new(record.serialization.clone()))));
+        formats.push(Value::SmallInt(Some(record.serialization_format)));
+    }
+
+    Some(Statement::from_sql_and_values(
+        DbBackend::Postgres,
+        "WITH read_audit_actor AS ( \
+             INSERT INTO actor (id) \
+             SELECT DISTINCT u.id \
+             FROM UNNEST($1::text[]) AS u(id) \
+             ON CONFLICT (id) DO NOTHING \
+         ) \
+         INSERT INTO read_audit_event ( \
+             issued_at, id, invoker, space, abilities, serialization, serialization_format \
+         ) \
+         SELECT u.issued_at, u.id, u.invoker, \
+                CASE WHEN u.has_space = 1 THEN u.space ELSE NULL END, \
+                u.abilities, u.serialization, u.serialization_format \
+         FROM UNNEST( \
+             $2::text[]::timestamptz[], \
+             $3::bytea[], \
+             $4::text[], \
+             $5::text[], \
+             $6::smallint[], \
+             $7::text[]::jsonb[], \
+             $8::bytea[], \
+             $9::smallint[] \
+         ) AS u(issued_at, id, invoker, space, has_space, abilities, serialization, serialization_format) \
+         ON CONFLICT (issued_at, id) DO NOTHING",
+        [
+            actors_val,
+            Value::Array(ArrayType::String, Some(Box::new(issued_at))),
+            Value::Array(ArrayType::Bytes, Some(Box::new(ids))),
+            Value::Array(ArrayType::String, Some(Box::new(invokers))),
+            Value::Array(ArrayType::String, Some(Box::new(spaces))),
+            Value::Array(ArrayType::SmallInt, Some(Box::new(has_spaces))),
+            Value::Array(ArrayType::String, Some(Box::new(abilities))),
+            Value::Array(ArrayType::Bytes, Some(Box::new(serializations))),
+            Value::Array(ArrayType::SmallInt, Some(Box::new(formats))),
+        ],
+    ))
 }
 
 struct PartitionedInserts {
@@ -986,6 +1339,7 @@ fn partitioned_inserts_for<'a>(
     Some(PartitionedInserts { actors, events })
 }
 
+#[allow(dead_code)]
 fn postgres_partitioned_single_statement(inserts: &PartitionedInserts) -> Option<Statement> {
     let mut ctes = WithClause::new();
     ctes.cte(
@@ -3775,3 +4129,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "read_audit_pr3_tests.rs"]
+mod read_audit_pr3_tests;

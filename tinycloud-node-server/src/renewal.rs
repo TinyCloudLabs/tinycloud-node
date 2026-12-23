@@ -101,12 +101,32 @@ pub(crate) fn tick_failure_code(error: &anyhow::Error) -> &'static str {
     }
 }
 
+#[cfg(test)]
+#[allow(dead_code)]
 pub(crate) async fn scheduler_tick(
     tinycloud: &crate::TinyCloud,
     secret: &StaticSecret,
 ) -> Result<()> {
+    scheduler_tick_next_wait(tinycloud, secret)
+        .await
+        .map(|_| ())
+}
+
+const MIN_SCHEDULER_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
+
+fn record_earliest_due(slot: &std::sync::Mutex<Option<i64>>, due_at: i64) {
+    let mut guard = slot.lock().unwrap();
+    *guard = Some(guard.map_or(due_at, |current| current.min(due_at)));
+}
+
+pub(crate) async fn scheduler_tick_next_wait(
+    tinycloud: &crate::TinyCloud,
+    secret: &StaticSecret,
+) -> Result<std::time::Duration> {
+    let max_wait = scheduler_interval();
     let now = renewal::verifier_now().unix_timestamp();
     let conn = tinycloud.connection();
+    let read_conn = tinycloud.read_connection();
     // Paused node-wide: issue nothing and log nothing; the stamp transaction
     // re-checks the switch, so a pause landing mid-pass also stops stamps.
     if renewal::renewal_switch(conn)
@@ -114,48 +134,268 @@ pub(crate) async fn scheduler_tick(
         .map_err(|_| SwitchUnavailable)?
         .paused
     {
-        return Ok(());
+        return Ok(max_wait);
     }
     let identity = tinycloud
         .renewal_identity()
         .ok_or_else(|| anyhow!("node renewal identity is not initialized"))?;
-    let leases = renewal::active_leases_for_current_epoch(conn, identity).await?;
     let (signer, verification_method) = renewal_invocation_signer(secret)?;
-    for_each_scheduled_lease(leases, |lease| {
-        let signer = &signer;
-        let verification_method = &verification_method;
-        async move {
-            if lease.state != "active" || lease.renewer_did != identity.renewer_did {
-                return Ok(());
-            }
-            let Some(end) =
-                renewal::effective_end(conn, &lease.original_cid, &lease.lease_cid, now, identity)
+    let earliest_due_at = std::sync::Mutex::new(None::<i64>);
+    let mut seen_leases = std::collections::HashSet::<tinycloud_core::hash::Hash>::new();
+    let mut use_primary = !tinycloud.has_separate_read_pool();
+    let mut cursor: Option<renewal::RenewalCandidateCursor> = None;
+
+    loop {
+        let (page, next_cursor) = if use_primary {
+            renewal::active_lease_candidates_page(
+                conn,
+                identity,
+                cursor.as_ref(),
+                renewal::DEFAULT_RENEWAL_PAGE_SIZE,
+            )
+            .await?
+        } else {
+            match renewal::active_lease_candidates_page(
+                read_conn,
+                identity,
+                cursor.as_ref(),
+                renewal::DEFAULT_RENEWAL_PAGE_SIZE,
+            )
+            .await
+            {
+                Ok(res) => res,
+                Err(_) => {
+                    use_primary = true;
+                    ::tracing::info!(
+                        event = "renewal_discovery_replica_fallback",
+                        "renewal candidate discovery failed on read pool; falling back to primary"
+                    );
+                    renewal::active_lease_candidates_page(
+                        conn,
+                        identity,
+                        cursor.as_ref(),
+                        renewal::DEFAULT_RENEWAL_PAGE_SIZE,
+                    )
                     .await?
-            else {
-                return Ok(());
-            };
-            if !due_for_renewal(now, end, lease.period_seconds) {
-                return Ok(());
+                }
             }
-            let (signed, replay_expires_at) =
-                build_scheduled_invocation(&lease, signer, verification_method, now)?;
-            let encoded = signed.encode()?;
-            let event = Invocation::from_header_ser::<TinyCloudInvocation>(&encoded)
-                .map_err(|error| anyhow!("{error:?}"))?;
-            let replay_hash = event.content_hash();
-            let issue = StampIssue {
-                invocation: event.0,
-                original_cid: lease.original_cid,
-                lease_cid: lease.lease_cid,
-                replay_hash,
-                replay_expires_at,
-            };
-            tinycloud.issue_renewal_stamp(issue).await?;
-            Ok(())
+        };
+        if page.is_empty() {
+            break;
+        }
+        process_candidate_page(
+            tinycloud,
+            identity,
+            now,
+            page,
+            &signer,
+            &verification_method,
+            &earliest_due_at,
+            &mut seen_leases,
+        )
+        .await;
+        match next_cursor {
+            Some(next) => cursor = Some(next),
+            None => break,
+        }
+    }
+
+    // When discovery ran against a separate read replica, perform a bounded
+    // Primary deadline sweep so newly created or `<600s` leases due within the
+    // scheduler horizon are never delayed by replica lag.
+    if tinycloud.has_separate_read_pool() && !use_primary {
+        let primary_due = renewal::active_due_candidates_on_primary(
+            conn,
+            identity,
+            now,
+            max_wait.as_secs().max(1),
+            renewal::DEFAULT_RENEWAL_PAGE_SIZE,
+        )
+        .await?;
+        if !primary_due.is_empty() {
+            process_candidate_page(
+                tinycloud,
+                identity,
+                now,
+                primary_due,
+                &signer,
+                &verification_method,
+                &earliest_due_at,
+                &mut seen_leases,
+            )
+            .await;
+        }
+    }
+
+    let next_wait = match *earliest_due_at.lock().unwrap() {
+        Some(due_at) if due_at > now => std::time::Duration::from_secs((due_at - now) as u64)
+            .max(MIN_SCHEDULER_WAIT.min(max_wait))
+            .min(max_wait),
+        Some(_) => MIN_SCHEDULER_WAIT.min(max_wait),
+        None => max_wait,
+    };
+    Ok(next_wait)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn process_candidate_page(
+    tinycloud: &crate::TinyCloud,
+    identity: &renewal::RenewalNodeIdentity,
+    now: i64,
+    page: Vec<renewal::RenewalLeaseCandidate>,
+    signer: &JWK,
+    verification_method: &str,
+    earliest_due_at: &std::sync::Mutex<Option<i64>>,
+    seen_leases: &mut std::collections::HashSet<tinycloud_core::hash::Hash>,
+) {
+    let conn = tinycloud.connection();
+    let mut by_original = std::collections::BTreeMap::<
+        tinycloud_core::hash::Hash,
+        Vec<renewal::RenewalLeaseCandidate>,
+    >::new();
+    for candidate in page {
+        if !seen_leases.insert(candidate.lease_hash) {
+            continue;
+        }
+        if candidate.record.state != "active"
+            || candidate.record.renewer_did != identity.renewer_did
+        {
+            continue;
+        }
+        by_original
+            .entry(candidate.original_hash)
+            .or_default()
+            .push(candidate);
+    }
+
+    // Split out leases that have a stamp hint strictly outside the renewal
+    // horizon so Primary is queried only for leases due (or without a hint).
+    let mut primary_candidates = Vec::new();
+    let mut check_ids = Vec::new();
+    for (_, mut group) in by_original {
+        group.sort_by(|a, b| a.record.lease_cid.cmp(&b.record.lease_cid));
+        for candidate in group {
+            if let Some(hint_end) = candidate.latest_stamp_end {
+                if !due_for_renewal(now, hint_end, candidate.record.period_seconds)
+                    && candidate.record.lease_expiry > now
+                {
+                    let lead = (candidate.record.period_seconds / 2)
+                        .max(1)
+                        .min(i64::MAX as u64) as i64;
+                    record_earliest_due(earliest_due_at, hint_end.saturating_sub(lead));
+                    continue;
+                }
+            }
+            check_ids.push(candidate.original_hash);
+            check_ids.push(candidate.lease_hash);
+            primary_candidates.push(candidate);
+        }
+    }
+    if primary_candidates.is_empty() {
+        return;
+    }
+
+    // One batched Primary chain-revocation check per page.
+    let revoked = match renewal::revoked_chains_batch(conn, &check_ids).await {
+        Ok(revoked) => revoked,
+        Err(_) => {
+            ::tracing::warn!(
+                event = "renewal_scheduler_batch_revocation_check_failed",
+                "batched primary revocation check failed; retrying shortly"
+            );
+            record_earliest_due(
+                earliest_due_at,
+                now.saturating_add(MIN_SCHEDULER_WAIT.as_secs() as i64),
+            );
+            return;
+        }
+    };
+
+    let mut per_original =
+        std::collections::BTreeMap::<tinycloud_core::hash::Hash, LeaseRecord>::new();
+    let mut ambiguous = std::collections::HashSet::<tinycloud_core::hash::Hash>::new();
+    for candidate in primary_candidates {
+        if revoked.contains(&candidate.original_hash) || revoked.contains(&candidate.lease_hash) {
+            continue;
+        }
+        if per_original.contains_key(&candidate.original_hash) {
+            ambiguous.insert(candidate.original_hash);
+            continue;
+        }
+        per_original.insert(candidate.original_hash, candidate.record);
+    }
+    let leases: Vec<LeaseRecord> = per_original
+        .into_iter()
+        .filter_map(|(orig, lease)| (!ambiguous.contains(&orig)).then_some(lease))
+        .collect();
+
+    for_each_scheduled_lease(leases, |lease| async move {
+        let lead = (lease.period_seconds / 2).max(1).min(i64::MAX as u64) as i64;
+        let end = match renewal::effective_end(
+            conn,
+            &lease.original_cid,
+            &lease.lease_cid,
+            now,
+            identity,
+        )
+        .await
+        {
+            Ok(Some(end)) => end,
+            Ok(None) => return Ok(()),
+            Err(error) => {
+                if !is_expected_skip_error(&error) {
+                    record_earliest_due(
+                        earliest_due_at,
+                        now.saturating_add(MIN_SCHEDULER_WAIT.as_secs() as i64),
+                    );
+                }
+                return Err(error.into());
+            }
+        };
+        if !due_for_renewal(now, end, lease.period_seconds) {
+            record_earliest_due(earliest_due_at, end.saturating_sub(lead));
+            return Ok(());
+        }
+        let (signed, replay_expires_at) =
+            build_scheduled_invocation(&lease, signer, verification_method, now)?;
+        let encoded = signed.encode()?;
+        let event = Invocation::from_header_ser::<TinyCloudInvocation>(&encoded)
+            .map_err(|error| anyhow!("{error:?}"))?;
+        let replay_hash = event.content_hash();
+        let issue = StampIssue {
+            invocation: event.0,
+            original_cid: lease.original_cid,
+            lease_cid: lease.lease_cid,
+            replay_hash,
+            replay_expires_at,
+        };
+        match tinycloud.issue_renewal_stamp(issue).await {
+            Ok(record) => {
+                record_earliest_due(earliest_due_at, record.new_end.saturating_sub(lead));
+                Ok(())
+            }
+            Err(error) => {
+                if !is_expected_skip_error(&error) {
+                    record_earliest_due(
+                        earliest_due_at,
+                        now.saturating_add(MIN_SCHEDULER_WAIT.as_secs() as i64),
+                    );
+                }
+                Err(error.into())
+            }
         }
     })
     .await;
-    Ok(())
+}
+
+fn is_expected_skip_error(error: &RenewalStoreError) -> bool {
+    matches!(
+        error,
+        RenewalStoreError::LeaseUnavailable
+            | RenewalStoreError::IdentityEpoch
+            | RenewalStoreError::Paused
+            | RenewalStoreError::SessionRetired(_)
+    )
 }
 
 async fn for_each_scheduled_lease<F, Fut>(leases: Vec<LeaseRecord>, mut process: F)
@@ -537,3 +777,7 @@ mod tests {
         .is_err());
     }
 }
+
+#[cfg(test)]
+#[path = "renewal_pr3_tests.rs"]
+mod renewal_pr3_tests;

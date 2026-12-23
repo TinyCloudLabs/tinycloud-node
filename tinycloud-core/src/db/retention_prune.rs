@@ -2075,14 +2075,43 @@ pub async fn prune_expired_delegations<C: ConnectionTrait + TransactionTrait>(
     batch_rows: u64,
     max_batches: u32,
 ) -> Result<u64, DbErr> {
-    prune_expired_delegations_paced(
+    prune_expired_delegations_with_read_pool(
+        conn,
         conn,
         expired_before,
         now,
         max_expiry_skew,
         batch_rows,
         max_batches,
-        PrunePacing::default(),
+    )
+    .await
+}
+
+/// Like [`prune_expired_delegations`], running read-only candidate discovery
+/// against `read_conn` (falling back to `conn` on replica read error) while
+/// keeping all purge locks, authoritative re-checks, tombstones, and deletes
+/// strictly on `conn`.
+pub async fn prune_expired_delegations_with_read_pool<
+    R: ConnectionTrait,
+    C: ConnectionTrait + TransactionTrait,
+>(
+    read_conn: &R,
+    conn: &C,
+    expired_before: OffsetDateTime,
+    now: OffsetDateTime,
+    max_expiry_skew: time::Duration,
+    batch_rows: u64,
+    max_batches: u32,
+) -> Result<u64, DbErr> {
+    prune_expired_delegations_with_cursor_and_read_pool(
+        read_conn,
+        conn,
+        expired_before,
+        now,
+        max_expiry_skew,
+        batch_rows,
+        max_batches,
+        &mut DiscoveryCursor::default(),
     )
     .await
 }
@@ -2101,7 +2130,39 @@ pub async fn prune_expired_delegations_with_cursor<C: ConnectionTrait + Transact
     max_batches: u32,
     cursor: &mut DiscoveryCursor,
 ) -> Result<u64, DbErr> {
-    prune_expired_delegations_paced_from(
+    prune_expired_delegations_with_cursor_and_read_pool(
+        conn,
+        conn,
+        expired_before,
+        now,
+        max_expiry_skew,
+        batch_rows,
+        max_batches,
+        cursor,
+    )
+    .await
+}
+
+/// Like [`prune_expired_delegations_with_cursor`], running read-only candidate
+/// discovery against `read_conn` (falling back to `conn` on replica read
+/// error) while keeping all purge locks, authoritative re-checks, tombstones,
+/// and deletes strictly on `conn`.
+#[allow(clippy::too_many_arguments)]
+pub async fn prune_expired_delegations_with_cursor_and_read_pool<
+    R: ConnectionTrait,
+    C: ConnectionTrait + TransactionTrait,
+>(
+    read_conn: &R,
+    conn: &C,
+    expired_before: OffsetDateTime,
+    now: OffsetDateTime,
+    max_expiry_skew: time::Duration,
+    batch_rows: u64,
+    max_batches: u32,
+    cursor: &mut DiscoveryCursor,
+) -> Result<u64, DbErr> {
+    prune_expired_delegations_paced_from_with_read_pool(
+        read_conn,
         conn,
         expired_before,
         now,
@@ -2115,6 +2176,7 @@ pub async fn prune_expired_delegations_with_cursor<C: ConnectionTrait + Transact
 }
 
 /// [`prune_expired_delegations`] with explicit `pacing`.
+#[cfg(test)]
 pub(super) async fn prune_expired_delegations_paced<C: ConnectionTrait + TransactionTrait>(
     conn: &C,
     expired_before: OffsetDateTime,
@@ -2124,7 +2186,8 @@ pub(super) async fn prune_expired_delegations_paced<C: ConnectionTrait + Transac
     max_batches: u32,
     pacing: PrunePacing,
 ) -> Result<u64, DbErr> {
-    prune_expired_delegations_paced_from(
+    prune_expired_delegations_paced_from_with_read_pool(
+        conn,
         conn,
         expired_before,
         now,
@@ -2138,8 +2201,38 @@ pub(super) async fn prune_expired_delegations_paced<C: ConnectionTrait + Transac
 }
 
 /// [`prune_expired_delegations_with_cursor`] with explicit `pacing`.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn prune_expired_delegations_paced_from<C: ConnectionTrait + TransactionTrait>(
+    conn: &C,
+    expired_before: OffsetDateTime,
+    now: OffsetDateTime,
+    max_expiry_skew: time::Duration,
+    batch_rows: u64,
+    max_batches: u32,
+    pacing: PrunePacing,
+    cursor: &mut DiscoveryCursor,
+) -> Result<u64, DbErr> {
+    prune_expired_delegations_paced_from_with_read_pool(
+        conn,
+        conn,
+        expired_before,
+        now,
+        max_expiry_skew,
+        batch_rows,
+        max_batches,
+        pacing,
+        cursor,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn prune_expired_delegations_paced_from_with_read_pool<
+    R: ConnectionTrait,
+    C: ConnectionTrait + TransactionTrait,
+>(
+    read_conn: &R,
     conn: &C,
     expired_before: OffsetDateTime,
     now: OffsetDateTime,
@@ -2156,8 +2249,19 @@ pub(super) async fn prune_expired_delegations_paced_from<C: ConnectionTrait + Tr
     let mut pacer = SweepPacer::new(pacing);
     let tombstone_floor = now - max_expiry_skew;
     let page_rows = discovery_page_rows(batch_rows);
-    let revoked_candidates = if conn.get_database_backend() == DbBackend::Postgres {
-        load_revoked_delegation_candidates(conn, expired_before).await?
+    let mut use_primary = false;
+    let revoked_candidates = if read_conn.get_database_backend() == DbBackend::Postgres {
+        match load_revoked_delegation_candidates(read_conn, expired_before).await {
+            Ok(candidates) => candidates,
+            Err(error) => {
+                use_primary = true;
+                tracing::info!(
+                    error_class = crate::db_pool::transient_error_class(&error).unwrap_or("database"),
+                    "retention: read-pool revoked-candidate discovery failed; falling back to primary"
+                );
+                load_revoked_delegation_candidates(conn, expired_before).await?
+            }
+        }
     } else {
         Vec::new()
     };
@@ -2170,20 +2274,63 @@ pub(super) async fn prune_expired_delegations_paced_from<C: ConnectionTrait + Tr
         // The first page of a sweep always runs, so every sweep makes
         // progress; later pages stop once the budget is spent.
         let mut next = cursor.clone();
-        let batch = select_batch_with_revoked(
-            conn,
-            &mut next,
-            expired_before,
-            batch_rows,
-            page_rows,
-            DISCOVERY_PAGES_PER_BATCH,
-            &revoked_candidates,
-            DiscoveryBudget {
-                pacer: Some(&pacer),
-                first_page_exempt: index == 0,
-            },
-        )
-        .await?;
+        let batch = if use_primary {
+            select_batch_with_revoked(
+                conn,
+                &mut next,
+                expired_before,
+                batch_rows,
+                page_rows,
+                DISCOVERY_PAGES_PER_BATCH,
+                &revoked_candidates,
+                DiscoveryBudget {
+                    pacer: Some(&pacer),
+                    first_page_exempt: index == 0,
+                },
+            )
+            .await?
+        } else {
+            match select_batch_with_revoked(
+                read_conn,
+                &mut next,
+                expired_before,
+                batch_rows,
+                page_rows,
+                DISCOVERY_PAGES_PER_BATCH,
+                &revoked_candidates,
+                DiscoveryBudget {
+                    pacer: Some(&pacer),
+                    first_page_exempt: index == 0,
+                },
+            )
+            .await
+            {
+                Ok(batch) => batch,
+                Err(error) => {
+                    use_primary = true;
+                    next = cursor.clone();
+                    tracing::info!(
+                        error_class =
+                            crate::db_pool::transient_error_class(&error).unwrap_or("database"),
+                        "retention: read-pool delegation discovery failed; falling back to primary"
+                    );
+                    select_batch_with_revoked(
+                        conn,
+                        &mut next,
+                        expired_before,
+                        batch_rows,
+                        page_rows,
+                        DISCOVERY_PAGES_PER_BATCH,
+                        &revoked_candidates,
+                        DiscoveryBudget {
+                            pacer: Some(&pacer),
+                            first_page_exempt: index == 0,
+                        },
+                    )
+                    .await?
+                }
+            }
+        };
         if batch.families.is_empty() {
             *cursor = next;
             if cursor.exhausted() || batch.stopped {

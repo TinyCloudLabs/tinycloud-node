@@ -19,6 +19,14 @@
       "reason": "Host replication runs alongside Asymmetric Compute on the hosted TEE node compose; the node finds the other hosts of a space through the node registry (registry.tinycloud.xyz) and keeps its host log forever."
     },
     {
+      "name": "cache.auth_graph_enabled",
+      "surface": "[cache].auth_graph_enabled",
+      "prodState": "on",
+      "owner": "Amos",
+      "targetFlipDate": "2026-12-23",
+      "reason": "Sharded in-process LRU cache for immutable content-addressed authorization graph nodes only. Ships ON by default; every authorization check still executes one lightweight Primary SQL validity query against mutable tables (revocation, revocation_tombstone, session_retire, renewal, space)."
+    },
+    {
       "name": "sql_store.enabled",
       "surface": "[sql_store].enabled",
       "prodState": "off",

@@ -192,7 +192,7 @@ pub async fn get_usage(
     tinycloud: &State<TinyCloud>,
 ) -> Result<Json<UsageResponse>, (Status, String)> {
     let space_ids = tinycloud
-        .list_space_ids()
+        .list_space_ids_for_usage()
         .await
         .map_err(|e| (Status::InternalServerError, e.to_string()))?;
     for sid in &space_ids {

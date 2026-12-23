@@ -1,11 +1,20 @@
-use std::{sync::Arc, time::Instant};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    },
+    time::Instant,
+};
 
 use rocket::http::Status;
-use time::{Duration, OffsetDateTime};
+use time::{format_description::well_known::Rfc3339, Duration, OffsetDateTime};
 use tinycloud_core::models::invocation_replay;
 use tinycloud_core::sea_orm::{
-    sea_query::OnConflict, ActiveValue::Set, ColumnTrait, Condition, DbErr, EntityTrait,
-    QueryFilter,
+    sea_query::{ArrayType, OnConflict},
+    ActiveValue::Set,
+    ColumnTrait, Condition, ConnectionTrait, DbBackend, DbErr, EntityTrait, QueryFilter, Statement,
+    Value,
 };
 use tinycloud_core::RecoveringConnection;
 use tinycloud_core::{
@@ -13,6 +22,20 @@ use tinycloud_core::{
     hash::{hash, Hash},
     AdmittedInvocation,
 };
+use tokio::sync::{mpsc, oneshot, Mutex};
+
+/// Default coalescing cap (in ms) when another replay flush is already in
+/// flight. When idle (`active_flushes == 0`), flushes run immediately (0 ms).
+pub const DEFAULT_READ_REPLAY_BATCH_LINGER_MS: u64 = 5;
+/// Default maximum rows per batched Postgres read-only replay INSERT.
+pub const DEFAULT_READ_REPLAY_MAX_BATCH_SIZE: usize = 64;
+/// Default maximum approximate payload bytes per batched replay INSERT.
+pub const DEFAULT_READ_REPLAY_MAX_BATCH_BYTES: usize = 64 * 1024;
+/// Shared deadline bounding queue + DB flush wait for a read replay reservation.
+const READ_REPLAY_SHARED_DEADLINE: std::time::Duration = std::time::Duration::from_secs(5);
+const READ_REPLAY_CHANNEL_CAPACITY: usize = 1024;
+const READ_REPLAY_DRAIN_WORKERS: usize = 2;
+const REPLAY_ENTRY_BYTES: usize = 64;
 
 const CLOCK_SKEW_SECONDS: i64 = 60;
 
@@ -42,10 +65,77 @@ pub enum InvocationReplayError {
     MissingNonce,
 }
 
+/// Tuning parameters for multi-node-safe adaptive zero-idle batched Postgres
+/// read-only `invocation_replay` inserts. Every batch executes one stabilized
+/// `UNNEST` `INSERT ... ON CONFLICT (content_hash) DO NOTHING RETURNING content_hash`
+/// directly against shared Postgres (`synchronous_commit = on`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReadReplayBatchConfig {
+    pub linger: std::time::Duration,
+    pub max_batch_size: usize,
+    pub max_batch_bytes: usize,
+}
+
+impl Default for ReadReplayBatchConfig {
+    fn default() -> Self {
+        Self {
+            linger: std::time::Duration::from_millis(DEFAULT_READ_REPLAY_BATCH_LINGER_MS),
+            max_batch_size: DEFAULT_READ_REPLAY_MAX_BATCH_SIZE,
+            max_batch_bytes: DEFAULT_READ_REPLAY_MAX_BATCH_BYTES,
+        }
+    }
+}
+
+struct ReadReplayCommand {
+    key: Hash,
+    expires_at: OffsetDateTime,
+    enqueued: std::time::Instant,
+    deadline: tokio::time::Instant,
+    result: oneshot::Sender<Result<(), InvocationReplayError>>,
+}
+
+struct ActiveFlushGuard<'a>(&'a AtomicUsize);
+
+impl Drop for ActiveFlushGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Strict allow-list of strictly read-only capabilities eligible for batched
+/// Postgres `invocation_replay` coalescing. Mutations, wildcards, empty
+/// capability sets, and mixed invocations take the direct atomic path.
+pub fn is_read_only_invocation(invocation: &Invocation) -> bool {
+    !invocation.0.capabilities.is_empty()
+        && invocation.0.capabilities.iter().all(|cap| {
+            let Some(resource) = cap.resource.tinycloud_resource() else {
+                return false;
+            };
+            let ability = cap.ability.as_ref().as_ref();
+            match resource.service().as_str() {
+                "kv" => matches!(
+                    ability,
+                    "tinycloud.kv/get" | "tinycloud.kv/list" | "tinycloud.kv/metadata"
+                ),
+                "sql" => ability == "tinycloud.sql/read",
+                "duckdb" => ability == "tinycloud.duckdb/read",
+                "capabilities" => ability == "tinycloud.capabilities/read",
+                _ => false,
+            }
+        })
+}
+
+struct ReadBatcherState {
+    sender: Option<mpsc::Sender<ReadReplayCommand>>,
+    active_flushes: Arc<AtomicUsize>,
+}
+
 #[derive(Clone)]
 pub struct InvocationReplayCache {
     conn: RecoveringConnection,
     sqlite_writer_lock: Option<Arc<tokio::sync::Mutex<()>>>,
+    read_batch_config: ReadReplayBatchConfig,
+    read_batcher: Arc<parking_lot::Mutex<ReadBatcherState>>,
 }
 
 impl InvocationReplayCache {
@@ -53,7 +143,26 @@ impl InvocationReplayCache {
         Self {
             conn: conn.into(),
             sqlite_writer_lock: None,
+            read_batch_config: ReadReplayBatchConfig::default(),
+            read_batcher: Arc::new(parking_lot::Mutex::new(ReadBatcherState {
+                sender: None,
+                active_flushes: Arc::new(AtomicUsize::new(0)),
+            })),
         }
+    }
+
+    /// Configure adaptive coalescing parameters for Postgres read-only replay
+    /// inserts.
+    pub fn with_read_batch_config(mut self, mut config: ReadReplayBatchConfig) -> Self {
+        config.max_batch_size = config.max_batch_size.max(1);
+        config.max_batch_bytes = config.max_batch_bytes.max(REPLAY_ENTRY_BYTES);
+        self.read_batch_config = config;
+        {
+            let mut state = self.read_batcher.lock();
+            state.sender = None;
+            state.active_flushes = Arc::new(AtomicUsize::new(0));
+        }
+        self
     }
 
     /// Replay writes share the node's SQLite gate with delegation transactions
@@ -133,6 +242,98 @@ impl InvocationReplayCache {
             start.elapsed(),
         );
         result
+    }
+
+    /// Record a non-policy-session, strictly read-only invocation. On Postgres
+    /// (without a SQLite writer lock), uses adaptive zero-idle coalescing into
+    /// one stabilized `UNNEST` `INSERT ... ON CONFLICT (content_hash) DO NOTHING
+    /// RETURNING content_hash` so replay rejection stays exact across multiple
+    /// stateless CVMs. Non-read invocations and SQLite use [`Self::check_and_insert`].
+    pub async fn check_and_insert_read(
+        &self,
+        invocation: &AdmittedInvocation,
+        max_lifetime_secs: u64,
+    ) -> Result<(), InvocationReplayError> {
+        if self.conn.get_database_backend() != DbBackend::Postgres
+            || self.sqlite_writer_lock.is_some()
+            || !is_read_only_invocation(invocation.invocation())
+        {
+            return self.check_and_insert(invocation, max_lifetime_secs).await;
+        }
+        let inv = invocation.invocation();
+        let start = Instant::now();
+        let now = OffsetDateTime::now_utc();
+        let key = inv.content_hash();
+        let expires_at = invocation_expires_at(inv, now, max_lifetime_secs);
+        let result = self.enqueue_read_replay(key, expires_at).await;
+        crate::prometheus::observe_stage(
+            crate::prometheus::InvocationStage::ReplayCheck,
+            crate::prometheus::StageOutcome::from(result.is_ok()),
+            start.elapsed(),
+        );
+        result
+    }
+
+    async fn enqueue_read_replay(
+        &self,
+        key: Hash,
+        expires_at: OffsetDateTime,
+    ) -> Result<(), InvocationReplayError> {
+        let sender = {
+            let mut state = self.read_batcher.lock();
+            if let Some(existing) = state.sender.as_ref().filter(|tx| !tx.is_closed()) {
+                existing.clone()
+            } else {
+                let (tx, rx) = mpsc::channel(READ_REPLAY_CHANNEL_CAPACITY);
+                let rx = Arc::new(Mutex::new(rx));
+                let active_flushes = Arc::clone(&state.active_flushes);
+                for _ in 0..READ_REPLAY_DRAIN_WORKERS {
+                    tokio::spawn(run_read_replay_batcher(
+                        self.conn.clone(),
+                        rx.clone(),
+                        active_flushes.clone(),
+                        self.read_batch_config,
+                    ));
+                }
+                state.sender = Some(tx.clone());
+                tx
+            }
+        };
+        let enqueued = Instant::now();
+        let deadline = tokio::time::Instant::from_std(enqueued + READ_REPLAY_SHARED_DEADLINE);
+        let (result_tx, result_rx) = oneshot::channel();
+        let cmd = ReadReplayCommand {
+            key,
+            expires_at,
+            enqueued,
+            deadline,
+            result: result_tx,
+        };
+        // Timeout before enqueue guarantees nothing was sent to Postgres yet.
+        match tokio::time::timeout_at(deadline, sender.send(cmd)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(_)) => return Err(InvocationReplayError::Database),
+            Err(_) => {
+                return Err(InvocationReplayError::Failed {
+                    status: Status::ServiceUnavailable,
+                    body: "unavailable_retryable: invocation replay queue saturated".to_owned(),
+                });
+            }
+        }
+        // Once queued, the worker may already have sent the INSERT: on timeout
+        // report `outcome_unknown` so callers never retry an uncertain reservation
+        // as fresh.
+        match tokio::time::timeout_at(deadline, result_rx).await {
+            Ok(Ok(result)) => result,
+            Ok(Err(_)) => Err(InvocationReplayError::Failed {
+                status: Status::InternalServerError,
+                body: "outcome_unknown: invocation replay worker dropped".to_owned(),
+            }),
+            Err(_) => Err(InvocationReplayError::Failed {
+                status: Status::InternalServerError,
+                body: "outcome_unknown: invocation replay deadline expired".to_owned(),
+            }),
+        }
     }
 
     /// Reserve the shared replay identity for policy-session data.  Native KV
@@ -233,6 +434,217 @@ impl InvocationReplayCache {
                 InvocationReplayError::Database
             })
     }
+}
+
+async fn run_read_replay_batcher(
+    conn: RecoveringConnection,
+    receiver: Arc<Mutex<mpsc::Receiver<ReadReplayCommand>>>,
+    active_flushes: Arc<AtomicUsize>,
+    config: ReadReplayBatchConfig,
+) {
+    let max_batch = config.max_batch_size.max(1);
+    let max_bytes = config.max_batch_bytes.max(REPLAY_ENTRY_BYTES);
+    let mut overflow: Option<ReadReplayCommand> = None;
+    loop {
+        let mut rx = receiver.lock().await;
+        let first = match overflow.take() {
+            Some(cmd) => cmd,
+            None => match rx.recv().await {
+                Some(cmd) => cmd,
+                None => break,
+            },
+        };
+        let oldest_enqueued = first.enqueued;
+        let mut batch_deadline = first.deadline;
+        let mut batch_bytes = REPLAY_ENTRY_BYTES;
+        let mut batch = vec![first];
+
+        // Drain immediately ready work first up to row and byte caps.
+        while batch.len() < max_batch && batch_bytes < max_bytes {
+            match rx.try_recv() {
+                Ok(cmd) => {
+                    if batch_bytes.saturating_add(REPLAY_ENTRY_BYTES) > max_bytes
+                        && !batch.is_empty()
+                    {
+                        overflow = Some(cmd);
+                        break;
+                    }
+                    batch_deadline = batch_deadline.min(cmd.deadline);
+                    batch_bytes = batch_bytes.saturating_add(REPLAY_ENTRY_BYTES);
+                    batch.push(cmd);
+                }
+                Err(_) => break,
+            }
+        }
+
+        // Adaptive zero-idle group commit: flush immediately (0 ms delay) when
+        // active_flushes == 0; coalesce burst arrivals only while a flush is in
+        // flight, bounded by the oldest request's linger deadline, shared replay
+        // deadline, row cap, and byte cap.
+        if overflow.is_none()
+            && !config.linger.is_zero()
+            && active_flushes.load(Ordering::Acquire) > 0
+            && batch.len() < max_batch
+            && batch_bytes < max_bytes
+        {
+            let coalesce_deadline =
+                tokio::time::Instant::from_std(oldest_enqueued + config.linger).min(batch_deadline);
+            while batch.len() < max_batch && batch_bytes < max_bytes {
+                match rx.try_recv() {
+                    Ok(cmd) => {
+                        if batch_bytes.saturating_add(REPLAY_ENTRY_BYTES) > max_bytes
+                            && !batch.is_empty()
+                        {
+                            overflow = Some(cmd);
+                            break;
+                        }
+                        batch_deadline = batch_deadline.min(cmd.deadline);
+                        batch_bytes = batch_bytes.saturating_add(REPLAY_ENTRY_BYTES);
+                        batch.push(cmd);
+                    }
+                    Err(mpsc::error::TryRecvError::Empty) => {
+                        let wait_until = coalesce_deadline.min(batch_deadline);
+                        if tokio::time::Instant::now() >= wait_until {
+                            break;
+                        }
+                        match tokio::time::timeout_at(wait_until, rx.recv()).await {
+                            Ok(Some(cmd)) => {
+                                if batch_bytes.saturating_add(REPLAY_ENTRY_BYTES) > max_bytes
+                                    && !batch.is_empty()
+                                {
+                                    overflow = Some(cmd);
+                                    break;
+                                }
+                                batch_deadline = batch_deadline.min(cmd.deadline);
+                                batch_bytes = batch_bytes.saturating_add(REPLAY_ENTRY_BYTES);
+                                batch.push(cmd);
+                            }
+                            Ok(None) | Err(_) => break,
+                        }
+                    }
+                    Err(mpsc::error::TryRecvError::Disconnected) => break,
+                }
+            }
+        }
+        drop(rx);
+
+        // Drop already-cancelled waiters before deduplicating so a dead caller
+        // cannot consume a replay row or falsely reject a live retry.
+        batch.retain(|cmd| !cmd.result.is_closed());
+        if batch.is_empty() {
+            continue;
+        }
+        if tokio::time::Instant::now() >= batch_deadline {
+            // Never sent to Postgres yet, so retryable 503 is exact.
+            for cmd in batch {
+                let _ = cmd.result.send(Err(InvocationReplayError::Failed {
+                    status: Status::ServiceUnavailable,
+                    body: "unavailable_retryable: invocation replay deadline elapsed before send"
+                        .to_owned(),
+                }));
+            }
+            continue;
+        }
+
+        active_flushes.fetch_add(1, Ordering::AcqRel);
+        let flush_guard = ActiveFlushGuard(&active_flushes);
+        let outcome = tokio::time::timeout_at(
+            batch_deadline,
+            tinycloud_core::sea_orm::sqlx::pool::close_on_cancel(execute_read_replay_batch(
+                &conn, &batch,
+            )),
+        )
+        .await;
+        drop(flush_guard);
+        match outcome {
+            Ok(Ok((first_winner, inserted))) => {
+                for (index, cmd) in batch.into_iter().enumerate() {
+                    if first_winner.get(&cmd.key) == Some(&index) && inserted.contains(&cmd.key) {
+                        crate::prometheus::observe_replay_insert(true);
+                        let _ = cmd.result.send(Ok(()));
+                    } else {
+                        crate::prometheus::observe_replay_insert(false);
+                        let _ = cmd.result.send(Err(InvocationReplayError::Duplicate));
+                    }
+                }
+            }
+            Ok(Err(error)) => {
+                tracing::warn!(
+                    error_class = tinycloud_core::db_pool::transient_error_class(&error)
+                        .unwrap_or("database"),
+                    batch_size = batch.len(),
+                    "batched invocation replay insert failed"
+                );
+                // Fail closed: no caller in the failed batch may proceed, and
+                // uncertain failures stay `outcome_unknown` (never retried fresh).
+                for cmd in batch {
+                    let _ = cmd.result.send(Err(replay_insert_failure(&error)));
+                }
+            }
+            Err(_) => {
+                tracing::warn!(
+                    error_class = "replay_batch_timeout",
+                    batch_size = batch.len(),
+                    "batched invocation replay insert timed out after send"
+                );
+                for cmd in batch {
+                    let _ = cmd.result.send(Err(InvocationReplayError::Failed {
+                        status: Status::InternalServerError,
+                        body: "outcome_unknown: invocation replay batch timed out".to_owned(),
+                    }));
+                }
+            }
+        }
+    }
+}
+
+async fn execute_read_replay_batch(
+    conn: &RecoveringConnection,
+    batch: &[ReadReplayCommand],
+) -> Result<(HashMap<Hash, usize>, HashSet<Hash>), DbErr> {
+    let mut first_winner: HashMap<Hash, usize> = HashMap::with_capacity(batch.len());
+    let mut unique_rows: Vec<(Hash, OffsetDateTime)> = Vec::with_capacity(batch.len());
+    for (index, cmd) in batch.iter().enumerate() {
+        if let std::collections::hash_map::Entry::Vacant(entry) = first_winner.entry(cmd.key) {
+            entry.insert(index);
+            unique_rows.push((cmd.key, cmd.expires_at));
+        }
+    }
+    // Sort by PK so concurrent CVMs / batch workers lock unique index entries in one order.
+    unique_rows.sort_unstable_by_key(|(key, _)| *key);
+
+    let mut keys = Vec::with_capacity(unique_rows.len());
+    let mut expiries = Vec::with_capacity(unique_rows.len());
+    for (content_hash, expires_at) in unique_rows {
+        keys.push(Value::Bytes(Some(Box::new(Vec::<u8>::from(content_hash)))));
+        expiries.push(Value::String(Some(Box::new(
+            expires_at
+                .to_offset(time::UtcOffset::UTC)
+                .format(&Rfc3339)
+                .expect("replay expiry formats as RFC3339"),
+        ))));
+    }
+
+    // Stabilized PostgreSQL UNNEST SQL shape: always 2 bind parameters
+    // regardless of batch size. Keeps `synchronous_commit = on`.
+    let statement = Statement::from_sql_and_values(
+        DbBackend::Postgres,
+        "INSERT INTO invocation_replay (content_hash, expires_at) \
+         SELECT u.content_hash, u.expires_at \
+         FROM UNNEST($1::bytea[], $2::text[]::timestamptz[]) AS u(content_hash, expires_at) \
+         ON CONFLICT (content_hash) DO NOTHING \
+         RETURNING content_hash",
+        [
+            Value::Array(ArrayType::Bytes, Some(Box::new(keys))),
+            Value::Array(ArrayType::String, Some(Box::new(expiries))),
+        ],
+    );
+    let rows = conn.query_all(statement).await?;
+    let mut inserted = HashSet::with_capacity(rows.len());
+    for row in rows {
+        inserted.insert(row.try_get::<Hash>("", "content_hash")?);
+    }
+    Ok((first_winner, inserted))
 }
 
 fn invoker_nonce_key(invoker: &str, nonce: &str) -> Hash {
@@ -695,3 +1107,6 @@ mod tests {
 
 #[cfg(test)]
 mod write_snapshot_tests;
+
+#[cfg(test)]
+mod pr3_tests;
