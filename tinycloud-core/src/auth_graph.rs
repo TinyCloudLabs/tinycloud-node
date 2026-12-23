@@ -494,14 +494,12 @@ fn snapshot_query_with_options(
     closure_query.union(UnionType::Distinct, recursive);
     let edges_cte = CommonTableExpression::new()
         .table_name(edges_name.clone())
-        .columns([child.clone(), parent.clone()])
         .query(closure_query)
         .to_owned();
 
     let edge_cap = MAX_CHAIN_TRAVERSAL_NODES * MAX_CHAIN_TRAVERSAL_NODES;
     let bounded_cte = CommonTableExpression::new()
         .table_name(bounded_name.clone())
-        .columns([child.clone(), parent.clone()])
         .query(
             Query::select()
                 .columns([
@@ -533,7 +531,6 @@ fn snapshot_query_with_options(
     );
     let nodes_cte = CommonTableExpression::new()
         .table_name(nodes_name.clone())
-        .column(id.clone())
         .query(node_query)
         .to_owned();
     // The authorization limit is 64 nodes. Keep one sentinel in the planner-
@@ -541,7 +538,6 @@ fn snapshot_query_with_options(
     // edge-bounded graph_nodes result, so truncation cannot authorize a chain.
     let lookup_cte = CommonTableExpression::new()
         .table_name(lookup_name.clone())
-        .column(id.clone())
         .query(
             Query::select()
                 .column((nodes_name.clone(), id.clone()))
@@ -1221,7 +1217,7 @@ fn renewal_rows_query() -> SelectStatement {
     let stamp = Alias::new("renewal_stamp");
     let original_alias = Alias::new("renewal_original_alias");
     let renewal_revoked = Expr::cust(format!(
-        "EXISTS (WITH RECURSIVE lease_chain(id, depth) AS (SELECT renewal_lease.lease_cid, 0 UNION ALL SELECT p.parent, c.depth + 1 FROM parent_delegation p JOIN lease_chain c ON p.child = c.id WHERE c.depth < {MAX_CHAIN_TRAVERSAL_NODES}) SELECT 1 FROM lease_chain c JOIN revocation r ON r.revoked = c.id) OR EXISTS (WITH RECURSIVE lease_chain(id, depth) AS (SELECT renewal_lease.lease_cid, 0 UNION ALL SELECT p.parent, c.depth + 1 FROM parent_delegation p JOIN lease_chain c ON p.child = c.id WHERE c.depth < {MAX_CHAIN_TRAVERSAL_NODES}) SELECT 1 FROM lease_chain c JOIN delegation_cid_alias a ON a.id = c.id JOIN delegation_cid_alias other ON other.canonical = a.canonical JOIN revocation r ON r.revoked = other.id) OR EXISTS (WITH RECURSIVE lease_chain(id, depth) AS (SELECT renewal_lease.lease_cid, 0 UNION ALL SELECT p.parent, c.depth + 1 FROM parent_delegation p JOIN lease_chain c ON p.child = c.id WHERE c.depth < {MAX_CHAIN_TRAVERSAL_NODES}) SELECT 1 FROM lease_chain c JOIN parent_delegation p ON p.child = c.id WHERE c.depth = {MAX_CHAIN_TRAVERSAL_NODES})"
+        "EXISTS (WITH RECURSIVE \"lease_chain\"(\"id\", \"depth\") AS (SELECT renewal_lease.lease_cid, 0 UNION ALL SELECT p.parent, c.depth + 1 FROM parent_delegation p JOIN \"lease_chain\" c ON p.child = c.id WHERE c.depth < {MAX_CHAIN_TRAVERSAL_NODES}) SELECT 1 FROM \"lease_chain\" c JOIN revocation r ON r.revoked = c.id) OR EXISTS (WITH RECURSIVE \"lease_chain\"(\"id\", \"depth\") AS (SELECT renewal_lease.lease_cid, 0 UNION ALL SELECT p.parent, c.depth + 1 FROM parent_delegation p JOIN \"lease_chain\" c ON p.child = c.id WHERE c.depth < {MAX_CHAIN_TRAVERSAL_NODES}) SELECT 1 FROM \"lease_chain\" c JOIN delegation_cid_alias a ON a.id = c.id JOIN delegation_cid_alias other ON other.canonical = a.canonical JOIN revocation r ON r.revoked = other.id) OR EXISTS (WITH RECURSIVE \"lease_chain\"(\"id\", \"depth\") AS (SELECT renewal_lease.lease_cid, 0 UNION ALL SELECT p.parent, c.depth + 1 FROM parent_delegation p JOIN \"lease_chain\" c ON p.child = c.id WHERE c.depth < {MAX_CHAIN_TRAVERSAL_NODES}) SELECT 1 FROM \"lease_chain\" c JOIN parent_delegation p ON p.child = c.id WHERE c.depth = {MAX_CHAIN_TRAVERSAL_NODES})"
     ));
     let mut renewal_rows = snapshot_branch(
         5,
@@ -3846,6 +3842,45 @@ mod tests {
             assert_eq!(snapshot.chain_ids_from(&leaf).len(), depth + 1);
             assert_eq!(legacy_queries, expected_legacy, "depth {depth}");
             assert_eq!(optimized_queries, 2, "depth {depth}");
+        }
+    }
+
+    #[test]
+    fn auth_graph_queries_classify_as_read_only() {
+        use sea_orm::sea_query::{PostgresQueryBuilder, SqliteQueryBuilder};
+        let node_a = crate::hash::hash(b"auth-graph-ro-node-a");
+        let node_b = crate::hash::hash(b"auth-graph-ro-node-b");
+        let replay = Some(crate::hash::hash(b"auth-graph-ro-replay"));
+        let dids = vec![
+            "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK".to_owned(),
+            "did:key:z6MkmM42vWWqGMnbvggW674x6T6N6R4r2y3oZ5Z5Z5Z5Z5Z5".to_owned(),
+        ];
+        let spaces: Vec<tinycloud_auth::resource::SpaceId> = vec![
+            "tinycloud:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK:default"
+                .parse()
+                .unwrap(),
+        ];
+        for nodes in [&[node_a][..], &[node_a, node_b][..]] {
+            for include_renewals in [true, false] {
+                let validity =
+                    validity_query_with_options(nodes, &dids, &spaces, include_renewals, replay);
+                let snapshot =
+                    snapshot_query_with_options(nodes, &spaces, include_renewals, replay);
+                for (name, query) in [("validity", &validity), ("snapshot", &snapshot)] {
+                    let (pg_sql, _) = query.build(PostgresQueryBuilder);
+                    assert!(
+                        crate::db_pool::is_read_only_statement(&pg_sql),
+                        "{name} (nodes={}, include_renewals={include_renewals}) postgres SQL not read-only: {pg_sql}",
+                        nodes.len()
+                    );
+                    let (sqlite_sql, _) = query.build(SqliteQueryBuilder);
+                    assert!(
+                        crate::db_pool::is_read_only_statement(&sqlite_sql),
+                        "{name} (nodes={}, include_renewals={include_renewals}) sqlite SQL not read-only: {sqlite_sql}",
+                        nodes.len()
+                    );
+                }
+            }
         }
     }
 }
