@@ -832,13 +832,19 @@ fn hash_values(hashes: &[Hash]) -> (String, Vec<sea_orm::Value>) {
 }
 
 /// Hashes among `events` with an `event_order` entry at its space's newest
-/// `seq`. A space's next event takes `MAX(event_order.seq) + 1`, so such an
-/// entry, and the records it orders, stay until a newer event lands there.
-async fn load_history_heads<C: ConnectionTrait>(
+/// `seq`. Materializes candidate `event_order` rows, probes the newest `seq`
+/// once per distinct space, and joins back while preserving all ties at the
+/// newest `seq`.
+pub(super) async fn load_history_heads<C: ConnectionTrait>(
     conn: &C,
     events: &[Hash],
 ) -> Result<HashSet<Hash>, DbErr> {
     let backend = conn.get_database_backend();
+    let materialized = if backend == DbBackend::Postgres {
+        " AS MATERIALIZED"
+    } else {
+        " AS"
+    };
     let mut heads = HashSet::new();
     for chunk in events.chunks(DELETE_CHUNK_SIZE) {
         let (placeholders, values) = hash_values(chunk);
@@ -846,9 +852,23 @@ async fn load_history_heads<C: ConnectionTrait>(
             .query_all(Statement::from_sql_and_values(
                 backend,
                 format!(
-                    "SELECT DISTINCT e.event FROM event_order e \
-                     WHERE e.event IN ({placeholders}) \
-                       AND e.seq >= (SELECT MAX(m.seq) FROM event_order m WHERE m.space = e.space)"
+                    "WITH candidates{materialized} ( \
+                         SELECT e.event, e.space, e.seq \
+                         FROM event_order e \
+                         WHERE e.event IN ({placeholders}) \
+                     ), \
+                     spaces AS ( \
+                         SELECT DISTINCT space FROM candidates \
+                     ), \
+                     space_heads AS ( \
+                         SELECT s.space, \
+                                (SELECT MAX(m.seq) FROM event_order m WHERE m.space = s.space) AS max_seq \
+                         FROM spaces s \
+                     ) \
+                     SELECT DISTINCT c.event \
+                     FROM candidates c \
+                     JOIN space_heads h ON h.space = c.space \
+                     WHERE c.seq >= h.max_seq"
                 ),
                 values,
             ))
@@ -860,9 +880,11 @@ async fn load_history_heads<C: ConnectionTrait>(
     Ok(heads)
 }
 
-/// Deletes the `event_order` entries of `events`, in chunks. An entry at its
-/// space's newest `seq` is never deleted, so every space keeps its sequence.
-async fn delete_history_entries<C: ConnectionTrait>(
+/// Deletes the `event_order` entries of `events`, in chunks. Materializes
+/// candidate rows, probes the newest `seq` once per distinct space on the
+/// primary transaction, and repeats the strict older-than check (`seq <
+/// max_seq`) at delete time so all ties at the newest `seq` stay intact.
+pub(super) async fn delete_history_entries<C: ConnectionTrait>(
     conn: &C,
     events: &[Hash],
 ) -> Result<u64, DbErr> {
@@ -870,17 +892,55 @@ async fn delete_history_entries<C: ConnectionTrait>(
     let mut deleted = 0u64;
     for chunk in events.chunks(DELETE_CHUNK_SIZE) {
         let (placeholders, values) = hash_values(chunk);
+        let sql = if backend == DbBackend::Postgres {
+            format!(
+                "WITH candidates AS MATERIALIZED ( \
+                     SELECT e.space, e.epoch, e.epoch_seq, e.seq \
+                     FROM event_order e \
+                     WHERE e.event IN ({placeholders}) \
+                 ), \
+                 spaces AS ( \
+                     SELECT DISTINCT space FROM candidates \
+                 ), \
+                 space_heads AS ( \
+                     SELECT s.space, \
+                            (SELECT MAX(m.seq) FROM event_order m WHERE m.space = s.space) AS max_seq \
+                     FROM spaces s \
+                 ) \
+                 DELETE FROM event_order \
+                 USING candidates c \
+                 JOIN space_heads h ON h.space = c.space \
+                 WHERE event_order.space = c.space \
+                   AND event_order.epoch = c.epoch \
+                   AND event_order.epoch_seq = c.epoch_seq \
+                   AND c.seq < h.max_seq"
+            )
+        } else {
+            format!(
+                "WITH candidates AS ( \
+                     SELECT e.space, e.epoch, e.epoch_seq, e.seq \
+                     FROM event_order e \
+                     WHERE e.event IN ({placeholders}) \
+                 ), \
+                 spaces AS ( \
+                     SELECT DISTINCT space FROM candidates \
+                 ), \
+                 space_heads AS ( \
+                     SELECT s.space, \
+                            (SELECT MAX(m.seq) FROM event_order m WHERE m.space = s.space) AS max_seq \
+                     FROM spaces s \
+                 ) \
+                 DELETE FROM event_order \
+                 WHERE (space, epoch, epoch_seq) IN ( \
+                     SELECT c.space, c.epoch, c.epoch_seq \
+                     FROM candidates c \
+                     JOIN space_heads h ON h.space = c.space \
+                     WHERE c.seq < h.max_seq \
+                 )"
+            )
+        };
         deleted += conn
-            .execute(Statement::from_sql_and_values(
-                backend,
-                format!(
-                    "DELETE FROM event_order \
-                     WHERE event IN ({placeholders}) \
-                       AND seq < (SELECT MAX(m.seq) FROM event_order m \
-                                  WHERE m.space = event_order.space)"
-                ),
-                values,
-            ))
+            .execute(Statement::from_sql_and_values(backend, sql, values))
             .await?
             .rows_affected();
     }

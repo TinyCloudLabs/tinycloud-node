@@ -84,6 +84,8 @@ pub mod m20261220_010000_read_audit_archived_invocation;
 pub mod m20261220_020000_compute_mysql_payload_columns;
 pub mod m20261220_030000_pending_revocation;
 pub mod m20261223_000000_retention_indexes;
+pub mod m20261224_000000_retention_and_renewal_indexes;
+pub mod m20261224_010000_storage_hygiene_and_autovacuum;
 
 pub struct Migrator;
 
@@ -166,6 +168,8 @@ impl MigratorTrait for Migrator {
             // Reversible: listed with the two above for the same reason.
             Box::new(m20261220_030000_pending_revocation::Migration),
             Box::new(m20261223_000000_retention_indexes::Migration),
+            Box::new(m20261224_000000_retention_and_renewal_indexes::Migration),
+            Box::new(m20261224_010000_storage_hygiene_and_autovacuum::Migration),
             Box::new(m20261210_000000_sql_store_freeze::Migration),
             Box::new(m20261211_000000_invocation_issued_at_index::Migration),
             Box::new(m20261211_010000_consolidate_epoch_order_and_ability_pks::Migration),

@@ -1100,19 +1100,42 @@ pub async fn migrate(pool: &RecoveringConnection) -> Result<(), DbErr> {
     if conn.get_database_backend() != sea_orm::DatabaseBackend::Postgres {
         return Migrator::up(conn, None).await;
     }
-    let transaction = conn.begin().await?;
-    transaction
-        .execute_unprepared(crate::db_pool::EXEMPT_STATEMENT_TIMEOUT)
-        .await?;
-    transaction
-        .execute_unprepared(&format!(
-            "SET LOCAL lock_timeout = '{MIGRATION_LOCK_TIMEOUT}'"
-        ))
-        .await?;
-    Migrator::up(&transaction, None)
-        .await
-        .map_err(migration_lock_wait_error)?;
-    transaction.commit().await
+    let mut defer_state =
+        crate::migrations::m20261224_000000_retention_and_renewal_indexes::create_missing_indexes_concurrently_on_postgres(conn).await?;
+    for attempt in 0..2 {
+        let transaction = conn.begin().await?;
+        transaction
+            .execute_unprepared(crate::db_pool::EXEMPT_STATEMENT_TIMEOUT)
+            .await?;
+        transaction
+            .execute_unprepared(&format!(
+                "SET LOCAL lock_timeout = '{MIGRATION_LOCK_TIMEOUT}'"
+            ))
+            .await?;
+        let outcome =
+            crate::migrations::m20261224_000000_retention_and_renewal_indexes::scope_boot_defer(
+                defer_state.clone(),
+                Migrator::up(&transaction, None),
+            )
+            .await;
+        match outcome {
+            Ok(()) => {
+                if defer_state.did_defer() {
+                    crate::migrations::m20261224_000000_retention_and_renewal_indexes::clear_migration_record(&transaction).await?;
+                }
+                return transaction.commit().await;
+            }
+            Err(error)
+                if attempt == 0
+                    && crate::migrations::m20261224_000000_retention_and_renewal_indexes::is_missing_non_empty_error(&error) =>
+            {
+                let _ = transaction.rollback().await;
+                defer_state = crate::migrations::m20261224_000000_retention_and_renewal_indexes::create_missing_indexes_concurrently_on_postgres(conn).await?;
+            }
+            Err(error) => return Err(migration_lock_wait_error(error)),
+        }
+    }
+    unreachable!("migration retry loop exits within two attempts")
 }
 
 /// Name a migration's lock-wait failure (SQLSTATE 55P03, which

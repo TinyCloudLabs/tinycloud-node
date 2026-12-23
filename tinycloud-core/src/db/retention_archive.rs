@@ -1748,6 +1748,53 @@ async fn stream_and_upload_pg_partition<C: ConnectionTrait>(
     })
 }
 
+async fn verified_pg_partition_timestamps<C: ConnectionTrait>(
+    conn: &C,
+) -> Result<HashMap<String, OffsetDateTime>, RetentionArchiveError> {
+    let rows = read_audit_archive_manifest::Entity::find()
+        .select_only()
+        .column(read_audit_archive_manifest::Column::PartitionName)
+        .column(read_audit_archive_manifest::Column::ArchivedAt)
+        .filter(read_audit_archive_manifest::Column::SourceKind.eq("pg_partition"))
+        .filter(read_audit_archive_manifest::Column::Status.eq("verified"))
+        .into_tuple::<(Option<String>, OffsetDateTime)>()
+        .all(conn)
+        .await?;
+    let mut latest: HashMap<String, OffsetDateTime> = HashMap::new();
+    for (name, archived_at) in rows {
+        let Some(name) = name else {
+            continue;
+        };
+        latest
+            .entry(name)
+            .and_modify(|existing| {
+                if archived_at > *existing {
+                    *existing = archived_at;
+                }
+            })
+            .or_insert(archived_at);
+    }
+    Ok(latest)
+}
+
+async fn touch_verified_pg_partition_timestamp<C: ConnectionTrait>(
+    conn: &C,
+    partition_name: &str,
+) -> Result<(), RetentionArchiveError> {
+    let now = OffsetDateTime::now_utc().to_offset(UtcOffset::UTC);
+    read_audit_archive_manifest::Entity::update_many()
+        .col_expr(
+            read_audit_archive_manifest::Column::ArchivedAt,
+            Expr::value(now),
+        )
+        .filter(read_audit_archive_manifest::Column::SourceKind.eq("pg_partition"))
+        .filter(read_audit_archive_manifest::Column::PartitionName.eq(partition_name))
+        .filter(read_audit_archive_manifest::Column::Status.eq("verified"))
+        .exec(conn)
+        .await?;
+    Ok(())
+}
+
 /// Archive expired closed PostgreSQL weekly `read_audit_event` partitions to S3
 /// using streaming encryption (`TCE1`) and per-space crypto-shredding, verify
 /// upload size + SHA-256 + manifest readback, and when `drop_after_verify` is true,
@@ -1778,6 +1825,22 @@ pub async fn archive_and_drop_expired_pg_partitions<C: ConnectionTrait>(
     for attached in list_expired_closed_partitions(conn, opts.older_than).await? {
         candidates.push((attached.window, true, attached.detach_pending));
     }
+
+    // Prioritize detached / unverified weeks ahead of already-verified weeks
+    // so verify-only sweeps cannot starve newer expired weeks behind the first
+    // `max_partitions_per_sweep` entries. Already-verified weeks rotate by
+    // oldest verification timestamp so late rows are still re-checked across
+    // restarts without an in-memory cursor.
+    let verified_last_at = verified_pg_partition_timestamps(conn).await?;
+    candidates.sort_by_key(|(window, is_attached, detach_pending)| {
+        if !*is_attached || *detach_pending {
+            (0u8, OffsetDateTime::UNIX_EPOCH, window.start)
+        } else if let Some(last_verified) = verified_last_at.get(&window.name) {
+            (2u8, *last_verified, window.start)
+        } else {
+            (1u8, OffsetDateTime::UNIX_EPOCH, window.start)
+        }
+    });
     candidates.truncate(opts.max_partitions_per_sweep as usize);
 
     let mut report = PartitionArchiveReport::default();
@@ -1796,6 +1859,9 @@ pub async fn archive_and_drop_expired_pg_partitions<C: ConnectionTrait>(
             )
             .await?
         {
+            if !opts.drop_after_verify {
+                touch_verified_pg_partition_timestamp(conn, &window.name).await?;
+            }
             report.partitions_archived += 1;
             report.rows_archived += reused_archived;
             report.rows_skipped_purged += reused_skipped;
@@ -2406,4 +2472,210 @@ pub async fn archive_manifest_status_counts<C: ConnectionTrait>(
         *counts.entry(row.status).or_insert(0) += 1;
     }
     Ok(counts)
+}
+
+#[cfg(test)]
+mod rotation_tests {
+    use super::*;
+    use crate::at_rest::FixedKeyProvider;
+    use crate::models::{actor, read_audit_archive_manifest, read_audit_event};
+    use crate::read_audit_partition::{ensure_weekly_partitions, iso_week_partition_for};
+    use crate::test_support::PostgresTestSchema;
+    use sea_orm::{ActiveModelTrait, EntityTrait};
+    use std::sync::{Arc, Mutex};
+    use time::{Duration, Month};
+
+    #[derive(Default, Clone)]
+    struct TestMemoryStore {
+        objects: Arc<Mutex<BTreeMap<String, Vec<u8>>>>,
+    }
+
+    #[async_trait]
+    impl ReadAuditArchiveStore for TestMemoryStore {
+        async fn put_object(
+            &self,
+            key: &str,
+            bytes: &[u8],
+            _content_type: &str,
+            _sha256_b64: &str,
+            _sha256_hex: &str,
+        ) -> Result<(), ArchiveStoreError> {
+            self.objects
+                .lock()
+                .unwrap()
+                .entry(key.to_owned())
+                .or_insert_with(|| bytes.to_vec());
+            Ok(())
+        }
+
+        async fn put_file(
+            &self,
+            key: &str,
+            path: &Path,
+            _content_type: &str,
+            _sha256_b64: &str,
+            _sha256_hex: &str,
+            _expected_bytes: u64,
+        ) -> Result<(), ArchiveStoreError> {
+            let bytes =
+                std::fs::read(path).map_err(|e| ArchiveStoreError::Backend(e.to_string()))?;
+            self.objects
+                .lock()
+                .unwrap()
+                .entry(key.to_owned())
+                .or_insert(bytes);
+            Ok(())
+        }
+
+        async fn verify_object(
+            &self,
+            key: &str,
+            expected_size: u64,
+            expected_sha256_hex: &str,
+        ) -> Result<VerifiedObject, ArchiveStoreError> {
+            let bytes = self
+                .objects
+                .lock()
+                .unwrap()
+                .get(key)
+                .cloned()
+                .ok_or_else(|| ArchiveStoreError::NotFound(key.to_owned()))?;
+            let (sha, _) = sha256_hex_and_b64(&bytes);
+            if bytes.len() as u64 != expected_size || sha != expected_sha256_hex {
+                return Err(ArchiveStoreError::IntegrityMismatch {
+                    key: key.to_owned(),
+                    expected: expected_sha256_hex.to_owned(),
+                    actual: sha,
+                });
+            }
+            Ok(VerifiedObject {
+                size_bytes: bytes.len() as u64,
+                sha256_hex: sha,
+            })
+        }
+
+        async fn get_object(&self, key: &str) -> Result<Vec<u8>, ArchiveStoreError> {
+            self.objects
+                .lock()
+                .unwrap()
+                .get(key)
+                .cloned()
+                .ok_or_else(|| ArchiveStoreError::NotFound(key.to_owned()))
+        }
+    }
+
+    async fn insert_event(conn: &impl ConnectionTrait, label: &[u8], ts: OffsetDateTime) {
+        let id = crate::hash::hash(label);
+        let did = format!("did:key:{}", hex::encode(id));
+        let _ = actor::ActiveModel {
+            id: Set(did.clone()),
+        }
+        .insert(conn)
+        .await;
+        read_audit_event::ActiveModel {
+            issued_at: Set(ts.to_offset(UtcOffset::UTC)),
+            id: Set(id),
+            invoker: Set(did),
+            space: Set(None),
+            abilities: Set(serde_json::json!([])),
+            serialization: Set(label.to_vec()),
+            serialization_format: Set(0),
+        }
+        .insert(conn)
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn postgres_archive_rotates_three_expired_weeks_catches_late_row_across_restart() {
+        let Some(pg) = PostgresTestSchema::new("pg_archive_rotation_three_weeks").await else {
+            return;
+        };
+        let conn = &pg.conn;
+
+        let w1_ts = OffsetDateTime::new_utc(
+            time::Date::from_calendar_date(2026, Month::November, 2).unwrap(),
+            time::Time::from_hms(12, 0, 0).unwrap(),
+        );
+        let w2_ts = w1_ts + Duration::days(7);
+        let w3_ts = w1_ts + Duration::days(14);
+        let cutoff = w3_ts + Duration::days(14);
+
+        ensure_weekly_partitions(conn, w3_ts, 2, 0).await.unwrap();
+        let w1 = iso_week_partition_for(w1_ts);
+        let w2 = iso_week_partition_for(w2_ts);
+        let w3 = iso_week_partition_for(w3_ts);
+
+        insert_event(conn, b"rot-w1-a", w1_ts).await;
+        insert_event(conn, b"rot-w2-a", w2_ts).await;
+        insert_event(conn, b"rot-w3-a", w3_ts).await;
+
+        let store = TestMemoryStore::default();
+        let provider = FixedKeyProvider::new([0x33u8; 32]);
+        let opts = PartitionArchiveOptions {
+            older_than: cutoff,
+            prefix: "read-audit/rot".into(),
+            max_partitions_per_sweep: 2,
+            drop_after_verify: false,
+            page_rows: 100,
+            ..Default::default()
+        };
+
+        // Sweep 1: verifies w1 and w2 (limit 2).
+        let r1 = archive_and_drop_expired_pg_partitions(conn, &store, &provider, None, &opts)
+            .await
+            .unwrap();
+        assert_eq!(r1.partitions_archived, 2);
+
+        let verified_names = || async {
+            read_audit_archive_manifest::Entity::find()
+                .filter(read_audit_archive_manifest::Column::SourceKind.eq("pg_partition"))
+                .filter(read_audit_archive_manifest::Column::Status.eq("verified"))
+                .all(conn)
+                .await
+                .unwrap()
+                .into_iter()
+                .filter_map(|m| m.partition_name)
+                .collect::<std::collections::BTreeSet<_>>()
+        };
+        let after_1 = verified_names().await;
+        assert!(after_1.contains(&w1.name));
+        assert!(after_1.contains(&w2.name));
+        assert!(!after_1.contains(&w3.name));
+
+        // Sweep 2 (after simulated restart—zero in-memory state): w3 must be
+        // prioritized ahead of already-verified w1/w2 so it is never starved.
+        let r2 = archive_and_drop_expired_pg_partitions(conn, &store, &provider, None, &opts)
+            .await
+            .unwrap();
+        assert_eq!(r2.partitions_archived, 2);
+        let after_2 = verified_names().await;
+        assert!(after_2.contains(&w3.name), "w3 was starved: {after_2:?}");
+
+        // Insert a late row into w3 and run bounded rotating sweeps across
+        // simulated restarts until w3 is revalidated and re-archived with 2 rows.
+        insert_event(conn, b"rot-w3-late", w3_ts + Duration::hours(1)).await;
+        let mut saw_refreshed_w3 = false;
+        for _ in 0..3 {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            archive_and_drop_expired_pg_partitions(conn, &store, &provider, None, &opts)
+                .await
+                .unwrap();
+            let w3_rows = read_audit_archive_manifest::Entity::find()
+                .filter(read_audit_archive_manifest::Column::SourceKind.eq("pg_partition"))
+                .filter(read_audit_archive_manifest::Column::PartitionName.eq(&w3.name))
+                .filter(read_audit_archive_manifest::Column::Status.eq("verified"))
+                .all(conn)
+                .await
+                .unwrap();
+            if w3_rows.iter().any(|m| m.row_count == 2) {
+                saw_refreshed_w3 = true;
+                break;
+            }
+        }
+        assert!(
+            saw_refreshed_w3,
+            "rotating revalidation did not re-archive late row in w3"
+        );
+    }
 }
