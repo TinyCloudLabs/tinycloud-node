@@ -14,6 +14,8 @@ known to be non-empty. It accepts one narrow shape and refuses everything else:
   precondition holds (`SELECT count(*) FROM <table> WHERE <column> IS NOT NULL` is 0) and
   `seaql_migrations` no longer lists it. An older binary refuses to start while that table
   lists a migration it does not ship, so the operator removes the row first (docs/releasing.md).
+  A precondition may name one `"allowed_value"`: rows whose column holds exactly that value do
+  not count, every other row does (`WHERE <column> IS DISTINCT FROM '<value>'`).
   `"requires_no_rows": null` is for data-free migrations, such as index-only ones: there is no
   precondition to query, and the `seaql_migrations` check still applies.
 
@@ -71,7 +73,8 @@ def load_allowlist(path):
                 or not isinstance(entry["reason"], str) or not entry["reason"].strip() or "\n" in entry["reason"]
                 or not isinstance(entry["proof_test"], str) or not TEST_NAME.fullmatch(entry["proof_test"])
                 or precondition is not None and (
-                    not isinstance(precondition, dict) or set(precondition) != {"table", "column"}
+                    not isinstance(precondition, dict)
+                    or set(precondition) not in ({"table", "column"}, {"table", "column", "allowed_value"})
                     or not all(isinstance(v, str) and IDENT.fullmatch(v) for v in precondition.values()))):
             raise bad
         entries[entry["name"]] = entry
@@ -143,8 +146,10 @@ def check_database(entries):
     for entry in entries:
         name, precondition = entry["name"], entry["requires_no_rows"]
         if precondition is not None:
+            counted = f"IS DISTINCT FROM '{precondition['allowed_value']}'" if "allowed_value" in precondition \
+                else "IS NOT NULL"
             statements.append(f"SELECT 'precondition', '{name}', count(*) FROM {precondition['table']} "
-                              f"WHERE {precondition['column']} IS NOT NULL;")
+                              f"WHERE {precondition['column']} {counted};")
             expected[("precondition", name)] = None
         statements.append(f"SELECT 'registered', '{name}', count(*) FROM seaql_migrations WHERE version = '{name}';")
         expected[("registered", name)] = None

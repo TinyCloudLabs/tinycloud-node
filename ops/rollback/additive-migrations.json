@@ -72,11 +72,12 @@
     {
       "name": "m20261226_000000_replication_peer",
       "sha256": "f1af23e2f45387027728b80a8a10c5598557e4d841092e66b2fcc9c5866a4535",
-      "reason": "Adds one new table, replication_peer, with no foreign key; a node from before it never reads it, and up() is re-runnable (IF NOT EXISTS). An older node does not know which peers were blocked, so rollback needs the table reviewed and emptied first (see docs/releasing.md).",
+      "reason": "Adds one new table, replication_peer, with no foreign key; a node from before it never reads it, and up() is re-runnable (IF NOT EXISTS). An older node knows neither blocked nor pending peers, so those rows are settled with the owner and removed before a rollback (see docs/releasing.md); active rows may stay.",
       "proof_test": "replication_peer_up_is_rerunnable_and_down_drops_the_table",
       "requires_no_rows": {
         "table": "replication_peer",
-        "column": "space"
+        "column": "status",
+        "allowed_value": "active"
       }
     }
   ]

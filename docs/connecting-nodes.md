@@ -106,7 +106,7 @@ runs on, with or without the setting.
   A fifth takes the place of the one of those 4 seen longest ago.
 - What a peer sends counts towards the owner's storage limit like the owner's
   own writes. When the limit is reached, replication into this node waits and
-  goes on once there is room.
+  goes on once the limit is raised.
 - Compute functions from a peer are stored within this node's own compute
   limits for the space. One that is over them is left out, and so are all of
   them where compute is off; everything else still arrives.

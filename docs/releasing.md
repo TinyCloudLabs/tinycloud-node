@@ -1409,39 +1409,42 @@ delegation, and emptied as those delegations are stored):
    migration finds the table (`IF NOT EXISTS`), changes nothing and records
    its row again.
 
+Run both `DELETE`s immediately before the dispatch, as above.
+
 For `m20261226_000000_replication_peer` (one new table, `replication_peer`,
 the nodes each space's owner connected or that registered here):
 
-1. Read-only check; the result must be `0`:
+1. Read-only check; the result must be `0`. Rows of `active` nodes may stay:
 
    ```sql
-   SELECT count(*) FROM replication_peer;
+   SELECT count(*) FROM replication_peer WHERE status <> 'active';
    ```
 
-   If it is not `0`, first list the nodes that are blocked or wait for the
-   owner. An older node knows neither, and serves any node with an active
-   hosting approval:
+   If it is not `0`, list the nodes that are blocked or wait for the owner. An
+   older node knows neither, and serves any node with an active hosting
+   approval:
 
    ```sql
    SELECT space, peer_did, host_did, status FROM replication_peer
    WHERE status <> 'active';
    ```
 
-   The owner of each listed space has to revoke the `tinycloud.space/host`
-   approval of those nodes before the rollback. Do not go on while one of
-   them is still active, unless the owner accepts that the node is served.
+   The owner of each listed space has to revoke, on this node, the
+   `tinycloud.space/host` approvals of that `peer_did` and `host_did`. Take the
+   node out of `replication.peers` and out of the owner's node registry record
+   too, if it is listed there. Do not go on before that, unless the owner
+   accepts that the node is served.
 
-   Then empty the table, with the role that owns it (on production the
-   `pscale_api_*` role the node connects as). Peers have to be connected again
-   after going forward:
+   Then remove those rows, with the role that owns the table (on production the
+   `pscale_api_*` role the node connects as):
 
    ```sql
-   DELETE FROM replication_peer;
+   DELETE FROM replication_peer WHERE status <> 'active';
    ```
 
-   The running node can take a registration after the `DELETE`. Repeat the
-   count right before the dispatch; if it is not `0`, start again from the
-   list.
+   A node can still register, and an owner can still block one, after the
+   `DELETE`. Repeat the count right before the dispatch; if it is not `0`,
+   start again from the list.
 
 2. Remove the migration's row. The table stays in place, has no foreign keys,
    and the older node never reads it:
@@ -1451,9 +1454,14 @@ the nodes each space's owner connected or that registered here):
    WHERE version = 'm20261226_000000_replication_peer';
    ```
 
-3. Dispatch the rollback below.
+3. Dispatch the rollback below. `Verify rollback database compatibility`
+   repeats both checks read-only and fails before any deployment if a blocked
+   or waiting node was added in between. Going forward again, the migration
+   finds the table (`IF NOT EXISTS`), changes nothing and records its row
+   again; the `active` nodes are still connected.
 
-Run both `DELETE`s immediately before the dispatch, as above.
+Run both `DELETE`s immediately before the dispatch. Connected nodes can keep
+running and need no change.
 
 For `m20261223_000000_retention_indexes` (three performance-only indexes, no
 table or column, no data precondition): remove the migration's row immediately
