@@ -222,6 +222,47 @@ must show that step's validity query output (the `SELECT` in its section), or
 the release waits. An out-of-band prerequisite listed only in a ticket or a
 note is not a gate.
 
+### Before a release rollback: run the migration guard first
+
+Do this before any `DELETE` or other database change made for a release
+rollback (`rollback_release=true`). Every rollback statement in the sections
+below applies only after the guard has accepted the target.
+
+Use a full clone, not a shallow one: the guard compares two commits and needs
+the git history of both. From the repo root, on current `main`:
+
+```sh
+git fetch --tags origin main
+git switch --detach origin/main
+python3 scripts/ci/rollback-migration-guard.py <target> <running>
+```
+
+- `<target>` is the commit of the release to roll back to, the same value as
+  `rollback_image_revision`. `git rev-parse 'vX.Y.Z^{commit}'` prints it.
+- `<running>` is the commit of the image that runs in production: the revision
+  in the `Deployment image:` line in the summary of the successful run that
+  deployed it.
+
+Both must be full 40-character commit hashes; a tag name or a short hash is
+refused. Without `--database` the command reads only the repository and needs
+no database access.
+
+- **Exit 0**: the target is accepted. Either the migration sources are
+  identical and no migration step is needed, or the output names the
+  migrations the target lacks. Only the steps for those migrations apply. Their
+  database checks run later, in the rollback workflow.
+- **Exit 1**: the target is refused, and the output gives the reason. Stop here
+  and run no `DELETE`. If the reason is `git could not compare the migration
+  sources`, a commit is missing from the clone: fetch it and run the command
+  again.
+
+Treat any other exit code like exit 1.
+
+The guard accepts only targets whose migration sources are identical or whose
+migration diff matches `ops/rollback/additive-migrations.json`. Targets earlier
+than 1.26.47 are not accepted, because existing migration files changed between
+1.26.46 and 1.26.47.
+
 ### Rollback plans: who owns the tables a release creates (TC-3755)
 
 A table created by a migration at boot is owned by the role the node connects
@@ -1204,6 +1245,10 @@ check, not a substitute for checking other stored-data compatibility. Before
 dispatch, verify the digest and OCI labels against the `Deployment image:` line
 in the summary of the successful run that deployed that release.
 
+Start with
+[the migration guard](#before-a-release-rollback-run-the-migration-guard-first).
+Continue below only when it exits 0.
+
 **Rolling back across an additive migration.** The workflow never writes to the
 database, so the `seaql_migrations` row is removed by the operator, as the
 database owner (`postgres`; see the table-ownership notes above), before the
@@ -1344,8 +1389,9 @@ authorization is still required for each dispatch. Keep
 `rollback_pre_n0=false` and `rollback_privacy_mode=unselected`; this does not
 use the captured 1.20.6 compose rollback.
 
-Example using the recorded 1.25.13 image, when it is an ancestor of the
-currently running release:
+The form of the command, shown with the recorded 1.25.13 image. It applies only
+when the image is an ancestor of the currently running release and the
+migration guard accepts it:
 
 ```sh
 gh workflow run docker.yml -R TinyCloudLabs/tinycloud-node --ref main \
