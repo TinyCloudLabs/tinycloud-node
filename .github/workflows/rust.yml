@@ -75,6 +75,13 @@ jobs:
     name: build (workspace)
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    env:
+      # This job proves that every target compiles and links; it runs none of
+      # them (the test job does, with debug info). Full debug info made the
+      # test binaries over 1 GB each, which took most of the job's time and
+      # filled the disk. Debug assertions stay on. Set for the whole job because
+      # rust-cache puts CARGO_* variables in its key.
+      CARGO_PROFILE_DEV_DEBUG: "0"
     steps:
     - name: Checkout TinyCloud repository
       uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -86,41 +93,14 @@ jobs:
     - name: Cache Rust dependencies
       uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6
       with:
-        shared-key: rust-1.97.1-dev-default
+        # Not shared with clippy: that job finishes first and saves a cache
+        # with check metadata only, so every dependency was compiled again here.
+        shared-key: rust-1.97.1-build-workspace
         workspaces: . -> target
         save-if: ${{ github.ref == 'refs/heads/main' }}
 
     - name: Add the wasm32 target
       run: rustup target add wasm32-unknown-unknown
-
-    # The debug build of every workspace target (about one hundred node test
-    # binaries at over 1 GB each) plus the wasm32 build fills the runner's
-    # free disk after the narrower cleanup. Drop the same preinstalled SDKs,
-    # tool caches, browsers, and package caches as the DuckDB test leg.
-    - name: Free runner disk for the workspace build
-      run: |
-        set -euo pipefail
-        df -h /
-        sudo rm -rf \
-          /usr/share/dotnet \
-          /usr/local/lib/android \
-          /opt/ghc \
-          /usr/local/.ghcup \
-          /opt/hostedtoolcache \
-          /usr/share/swift \
-          /usr/lib/jvm \
-          /usr/lib/google-cloud-sdk \
-          /opt/google \
-          /opt/microsoft \
-          /opt/az \
-          /usr/local/share/powershell \
-          /usr/local/share/chromium \
-          /usr/local/aws-cli \
-          /usr/local/aws-sam-cli \
-          /usr/local/lib/node_modules \
-          /home/linuxbrew \
-          /var/cache/apt
-        df -h /
 
     - name: Build the workspace
       run: cargo build --workspace --all-targets
@@ -133,8 +113,8 @@ jobs:
     - name: Build the wasm crates for wasm32-unknown-unknown
       run: |
         set -euo pipefail
-        df -h /
         cargo build -p tinycloud-sdk-wasm -p tinycloud-verifier-wasm --target wasm32-unknown-unknown
+        df -h /
 
   test:
     name: test (workspace, PostgreSQL-backed, ${{ matrix.group }})
