@@ -141,6 +141,7 @@
         "read_invocation_deleted": { "type": "integer", "min": 0, "max": 9007199254740991 },
         "delegation_ms": { "type": "integer", "min": 0, "max": 9007199254740991 },
         "delegation_deleted": { "type": "integer", "min": 0, "max": 9007199254740991 },
+        "delegation_set_aside": { "type": "integer", "min": 0, "max": 9007199254740991 },
         "hook_delivered_outcome": { "type": "enum", "values": ["ok", "failed", "skipped"] },
         "hook_dead_letter_outcome": { "type": "enum", "values": ["ok", "failed", "skipped"] },
         "signed_ticket_outcome": { "type": "enum", "values": ["ok", "failed", "skipped"] },

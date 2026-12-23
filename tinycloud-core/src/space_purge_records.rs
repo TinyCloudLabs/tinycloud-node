@@ -34,10 +34,12 @@ const DUE_SWEEP: &str = "SELECT purge_id FROM space_purge_job j WHERE phase='com
          ORDER BY next_attempt_at,purge_id LIMIT 1";
 pub const SWEEP_INTERVAL_SECONDS: i64 = 24 * 60 * 60;
 
+/// Takes the exclusive purge lock until the transaction ends (PostgreSQL).
+pub(crate) const LOCK_SQL: &str = "SELECT pg_advisory_xact_lock(1413698384,2871)";
+
 pub async fn lock<C: ConnectionTrait>(db: &C) -> Result<(), DbErr> {
     if db.get_database_backend() == DatabaseBackend::Postgres {
-        db.execute_unprepared("SELECT pg_advisory_xact_lock(1413698384,2871)")
-            .await?;
+        db.execute_unprepared(LOCK_SQL).await?;
     }
     Ok(())
 }
