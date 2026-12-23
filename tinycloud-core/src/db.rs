@@ -5,6 +5,9 @@ mod cacao_terminal_mode_tests;
 #[path = "db/epoch_append_tests.rs"]
 mod epoch_append_tests;
 #[cfg(test)]
+#[path = "db/host_grant_tests.rs"]
+mod host_grant_tests;
+#[cfg(test)]
 #[path = "db/preflight_tests.rs"]
 mod preflight_tests;
 #[cfg(test)]
@@ -4723,44 +4726,27 @@ where
         peer_did: &str,
     ) -> Result<bool, DbErr> {
         let now = OffsetDateTime::now_utc();
-        // Only this space's `tinycloud.space/host` grants to `peer_did`, in
-        // one joined query; the exact resource is checked below.
-        let candidates = delegation::Entity::find()
-            .find_also_related(abilities::Entity)
-            .filter(delegation::Column::Delegatee.eq(peer_did))
-            .filter(abilities::Column::Ability.eq("tinycloud.space/host"))
-            .filter(abilities::Column::Resource.starts_with(format!("{space}/space")))
-            .all(&self.conn)
-            .await?;
-        let mut checked = HashSet::new();
-        for (del, ability) in candidates {
-            let Some(ability) = ability else {
-                continue;
-            };
-            if del.not_before.is_some_and(|nb| now < nb) || del.expiry.is_some_and(|exp| exp <= now)
+        for id in crate::host_grant::candidates(
+            &self.conn,
+            self.encryption.as_ref(),
+            self.renewal_identity.as_ref(),
+            space,
+            peer_did,
+            now,
+        )
+        .await?
+        {
+            if crate::host_grant::authorizes_host(
+                &self.conn,
+                self.encryption.as_ref(),
+                self.renewal_identity.as_ref(),
+                space,
+                peer_did,
+                id,
+                now,
+            )
+            .await?
             {
-                continue;
-            }
-            let grants_host = ability.ability.as_ref().as_ref() == "tinycloud.space/host"
-                && matches!(
-                    &ability.resource,
-                    Resource::TinyCloud(r)
-                        if r.space() == space
-                            && r.service().as_str() == "space"
-                            && r.path().is_none()
-                );
-            if !grants_host || !checked.insert(del.id) {
-                continue;
-            }
-            let revoked = revocation::chain_revoked(&self.conn, &del.id, &del.id)
-                .await
-                .map_err(|e| match e {
-                    revocation::ChainTraversalError::Db(err) => err,
-                    revocation::ChainTraversalError::LimitExceeded => {
-                        DbErr::Custom("delegation chain traversal limit exceeded".to_string())
-                    }
-                })?;
-            if !revoked {
                 return Ok(true);
             }
         }
@@ -4782,6 +4768,9 @@ where
         // A compute binding root is stored like any delegation: its profile
         // fact is indexed, so it is refused as a parent or proof on this host
         // as on the host it was bound on.
+        if !crate::host_grant::may_replicate(&info) {
+            return Err(delegation::DelegationError::UnauthorizedDelegator(info.delegator).into());
+        }
         let delegation = Delegation::from_raw_bytes(info, raw_bytes.to_vec());
         let verified = PreVerified::replicated_delegation(&delegation).await?;
         let result = self

@@ -36,6 +36,9 @@ use crate::routes::compute::{
 };
 use crate::{BlockStage, TinyCloud};
 
+#[cfg(test)]
+mod log_page_tests;
+
 /// Largest blob a peer serves or pulls through replication.
 pub const MAX_REPLICATED_BLOB_BYTES: usize = 64 * 1024 * 1024;
 
@@ -69,6 +72,9 @@ const BLOB_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_PENDING_AUTH: usize = 64;
 /// Entries asked for per log page.
 const PAGE_LIMIT: u64 = 100;
+/// Largest log page answer a pull reads. A page past it is asked for again
+/// with fewer entries.
+const MAX_LOG_PAGE_BYTES: usize = 32 * 1024 * 1024;
 /// Longest wait between two retries of one pending `auth` entry.
 const MAX_PENDING_RETRY_DELAY_SECS: i64 = 600;
 
@@ -93,6 +99,37 @@ impl std::fmt::Display for BlobTooLarge {
 }
 
 impl std::error::Error for BlobTooLarge {}
+
+/// A log page answer larger than the pull reads.
+#[derive(Debug)]
+struct LogPageTooLarge;
+
+impl std::fmt::Display for LogPageTooLarge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "peer log page is larger than this node reads")
+    }
+}
+
+impl std::error::Error for LogPageTooLarge {}
+
+/// The body of `resp`, or [`LogPageTooLarge`] past `limit` bytes.
+async fn read_log_page_body(mut resp: reqwest::Response, limit: usize) -> Result<Vec<u8>> {
+    if resp.content_length().is_some_and(|len| len > limit as u64) {
+        return Err(LogPageTooLarge.into());
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .context("failed reading the peer log answer")?
+    {
+        if body.len().saturating_add(chunk.len()) > limit {
+            return Err(LogPageTooLarge.into());
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
 
 /// What applying a page's `auth` entries left to do.
 #[derive(Default)]
@@ -672,11 +709,19 @@ impl Replicator {
         total_skipped += retried.skipped;
 
         let mut restarted = false;
+        let mut page_limit = PAGE_LIMIT;
         loop {
-            let Some(log_page) = self
-                .fetch_log_page(space, peer_did, peer_url, cursor, PAGE_LIMIT)
-                .await?
-            else {
+            let page = match self
+                .fetch_log_page(space, peer_did, peer_url, cursor, page_limit)
+                .await
+            {
+                Err(err) if page_limit > 1 && err.is::<LogPageTooLarge>() => {
+                    page_limit = (page_limit / 10).max(1);
+                    continue;
+                }
+                page => page?,
+            };
+            let Some(log_page) = page else {
                 tracing::info!(
                     peer_did,
                     after_seq = cursor,
@@ -903,7 +948,7 @@ impl Replicator {
                 return Err(err);
             }
 
-            if stop || (log_page.entries.len() as u64) < PAGE_LIMIT {
+            if stop || (log_page.entries.len() as u64) < page_limit {
                 break;
             }
         }
@@ -951,10 +996,12 @@ impl Replicator {
         if !resp.status().is_success() {
             bail!("peer log HTTP {}", resp.status());
         }
-        let page = resp
-            .json()
-            .await
-            .context("invalid peer log JSON response")?;
+        let body = read_log_page_body(resp, MAX_LOG_PAGE_BYTES).await?;
+        let page: LogResponse =
+            serde_json::from_slice(&body).context("invalid peer log JSON response")?;
+        if page.entries.len() as u64 > limit {
+            bail!("peer log page has more than the {limit} entries asked for");
+        }
         Ok(Some(page))
     }
 

@@ -746,7 +746,7 @@ pub(crate) async fn preflight_terminal_ancestors<C: ConnectionTrait>(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn validate_capabilities<C: ConnectionTrait>(
+pub(crate) async fn validate_capabilities<C: ConnectionTrait>(
     db: &C,
     capabilities: &[util::Capability],
     invoker: &str,

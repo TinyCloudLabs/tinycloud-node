@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.26.55](https://github.com/TinyCloudLabs/tinycloud-node/compare/v1.26.54...v1.26.55) - 2026-12-23
+
+### Fixed
+
+- *(replication)* Updates how a peer's host delegation is looked up and limits the size of a log page
+
 ## [1.26.54](https://github.com/TinyCloudLabs/tinycloud-node/compare/v1.26.53...v1.26.54) - 2026-12-23
 
 ### Changed

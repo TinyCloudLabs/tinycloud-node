@@ -20,6 +20,7 @@ pub mod events;
 pub mod failure_diagnostic;
 pub mod hash;
 pub mod hlc;
+mod host_grant;
 pub mod host_log;
 pub mod keys;
 pub mod kv_erasure;
