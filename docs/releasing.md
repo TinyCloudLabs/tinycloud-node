@@ -1412,7 +1412,9 @@ delegation, and emptied as those delegations are stored):
 Run both `DELETE`s immediately before the dispatch, as above.
 
 For `m20261226_000000_replication_peer` (one new table, `replication_peer`,
-the nodes each space's owner connected or that registered here):
+the nodes each space's owner connected or that registered here), go back to
+1.26.59 or later. From that release on, nodes read each other's requests the
+same way.
 
 1. Read-only check; the result must be `0`. Rows of `active` nodes may stay:
 
@@ -1429,7 +1431,11 @@ the nodes each space's owner connected or that registered here):
    WHERE status <> 'active';
    ```
 
-   The owner of each listed space has to revoke, on this node, the
+   A `pending` node the owner is happy with can be accepted now, with
+   `POST /replication/spaces/<space>/peers/<peer_did>/approve`; its row then
+   stays.
+
+   For every other node, the owner of the space has to revoke, on this node, the
    `tinycloud.space/host` approvals of that `peer_did` and `host_did`. Take the
    node out of `replication.peers` and out of the owner's node registry record
    too, if it is listed there. Do not go on before that, unless the owner

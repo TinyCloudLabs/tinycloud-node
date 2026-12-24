@@ -476,11 +476,14 @@ impl Replicator {
         let space_str = space.to_string();
         let blocked = replication_peers::blocked(db, &space_str).await?;
         let allowed = !blocked.contains(plain_did(peer_did))
-            && (!address.recorded
-                || match replication_peers::get(db, &space_str, peer_did).await? {
+            && if address.recorded {
+                match replication_peers::get(db, &space_str, peer_did).await? {
                     Some(record) => self.may_pull_from(space, &record, &blocked).await,
                     None => false,
-                });
+                }
+            } else {
+                self.revoked_approval(space, peer_did).await.is_none()
+            };
         anyhow::ensure!(allowed, "the owner no longer allows this peer");
         Ok(())
     }

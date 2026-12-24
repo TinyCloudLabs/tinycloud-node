@@ -261,15 +261,47 @@ fn covers(
         && !delegation::model_has_profile(row, encryption)
 }
 
+/// The stored delegations that let `$1` host `$2`, the space's host resource,
+/// with everything they build on: the delegation made to `$1` itself, and
+/// those above it that grant nothing else in the space `$3` begins the
+/// resources of. The latter approve a key which passes hosting on, as
+/// [`ApprovalWalk`] finds them; one that grants more is a session of the owner.
+fn approves(peer_did: &str, space: &SpaceId, backend: DbBackend) -> SimpleExpr {
+    let (peer, resource, prefix) = match backend {
+        DbBackend::Postgres => ("$1", "$2", "$3"),
+        DbBackend::Sqlite | DbBackend::MySql => ("?", "?", "?"),
+    };
+    let prefix_len = space.to_string().chars().count() + 1;
+    Expr::cust_with_values(
+        format!(
+            "delegation.id IN (WITH RECURSIVE approval(id, own) AS (\
+             SELECT d.id, 1 FROM delegation d JOIN ability a ON a.delegation = d.id \
+             WHERE d.delegatee = {peer} AND a.ability = '{HOST_ABILITY}' \
+             AND a.resource = {resource} \
+             UNION SELECT p.parent, 0 FROM parent_delegation p \
+             JOIN approval c ON p.child = c.id) \
+             SELECT c.id FROM approval c WHERE c.own = 1 OR NOT EXISTS (\
+             SELECT 1 FROM ability a WHERE a.delegation = c.id \
+             AND a.ability <> '{HOST_ABILITY}' \
+             AND substr(a.resource, 1, {prefix_len}) = {prefix}))"
+        ),
+        [
+            peer_did.to_string(),
+            format!("{space}/space"),
+            format!("{space}/"),
+        ],
+    )
+}
+
 /// The signed revocations of the stored delegations that let `peer_did` host
 /// `space`, one for each, under any stored encoding; `None` when none of them
 /// was revoked.
 ///
-/// Only the approval of the peer counts, not a revocation further up its
-/// chain: signing out the session an approval was made with says nothing
-/// about the peer. Like a grant that is in force, the approval has to end at
-/// the space's owner. One that cannot be read in full counts as revoked, so
-/// the list can be empty.
+/// The approval of the peer counts, and that of a key which passed hosting on
+/// to it, as a node's key for the space does. Signing out the session an
+/// approval was made with says nothing about the peer. Like a grant that is
+/// in force, the approval has to end at the space's owner. One that cannot be
+/// read in full counts as revoked, so the list can be empty.
 pub(crate) async fn approval_revocations<C: ConnectionTrait>(
     db: &C,
     encryption: Option<&ColumnEncryption>,
@@ -279,7 +311,7 @@ pub(crate) async fn approval_revocations<C: ConnectionTrait>(
 ) -> Result<Option<Vec<Vec<u8>>>, DbErr> {
     let rows = delegation::Entity::find()
         .find_also_related(abilities::Entity)
-        .filter(delegation::Column::Delegatee.eq(peer_did))
+        .filter(approves(peer_did, space, db.get_database_backend()))
         .filter(abilities::Column::Ability.eq(HOST_ABILITY))
         .filter(abilities::Column::Resource.eq(format!("{space}/space")))
         .filter(revocation::unrevoked_condition().not())

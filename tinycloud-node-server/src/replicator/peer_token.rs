@@ -5,7 +5,6 @@
 //! node hands out for a space to its DID, has a parent and lasts for years,
 //! and is never taken for a request.
 use serde_json::{Map, Value};
-use time::OffsetDateTime;
 use tinycloud_auth::{
     authorization::TinyCloudInvocation, resource::SpaceId, share_email_evidence::did_key_public_key,
 };
@@ -13,8 +12,7 @@ use tinycloud_core::{
     did_resolution::verify_ucan_signature, host_grant::plain_did, host_log::HOST_LINK_NONCE,
 };
 
-/// Furthest ahead a token may expire. Nodes sign for a minute; the rest is
-/// for clocks that differ.
+/// Longest time a token may be valid for. Nodes sign for a minute.
 const MAX_LIFETIME_SECS: f64 = 5.0 * 60.0;
 
 /// A checked token from another node.
@@ -38,11 +36,12 @@ impl PeerToken {
         if payload.validate_time(None).is_err() {
             return Err("UCAN expired or not yet valid");
         }
-        let latest = OffsetDateTime::now_utc().unix_timestamp() as f64 + MAX_LIFETIME_SECS;
-        if payload.expiration.as_seconds() > latest {
-            return Err("UCAN is valid for too long");
-        }
-        if !payload.proof.is_empty() || payload.nonce.as_deref() == Some(HOST_LINK_NONCE) {
+        let short = payload.not_before.is_some_and(|start| {
+            let lifetime = payload.expiration.as_seconds() - start.as_seconds();
+            (0.0..=MAX_LIFETIME_SECS).contains(&lifetime)
+        });
+        if !short || !payload.proof.is_empty() || payload.nonce.as_deref() == Some(HOST_LINK_NONCE)
+        {
             return Err("UCAN is not a peer request");
         }
         verify_ucan_signature(&ucan)

@@ -13,7 +13,7 @@ use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
 use tempfile::TempDir;
 use time::OffsetDateTime;
-use tinycloud::config::Config;
+use tinycloud::config::{Config, StaticPeerConfig};
 use tinycloud_auth::{
     authorization::{HeaderEncode, TinyCloudDelegation, TinyCloudRevocation},
     cacaos::{
@@ -752,6 +752,39 @@ async fn a_link_admits_only_the_node_the_approved_key_names() -> Result<()> {
     a.stop().await;
     b.stop().await;
     c.stop().await;
+    Ok(())
+}
+
+/// Cancelling the approval of a node's key for the space ends what this node's
+/// own list allows, also when the node never registered here.
+#[tokio::test]
+async fn a_listed_node_stays_out_after_its_keys_approval_is_cancelled() -> Result<()> {
+    let b = Node::start(|_, _| {}).await?;
+    let listed = StaticPeerConfig {
+        did: b.did.clone(),
+        url: b.url.clone(),
+        spaces: vec!["*".to_string()],
+    };
+    let a = Node::start(|config, _| config.replication.peers = vec![listed]).await?;
+    let owner = Owner::new()?;
+    owner.host_on(&a).await?;
+    assert_eq!(a.serves(&owner, &b).await?, 200);
+
+    let host = [(owner.space_resource.as_str(), HOST)];
+    let space_key = JWK::generate_ed25519()?;
+    let (approval, cid) = sign(&owner.key, &did_and_vm(&space_key).0, &host, &[])?;
+    a.delegate(&approval).await?;
+    a.delegate(&sign_link(&space_key, &b.did, &host, cid)?)
+        .await?;
+    owner.cancel(&a, &cid).await?;
+    assert_eq!(a.serves(&owner, &b).await?, 403);
+    assert_eq!(a.count("replication_peer").await?, 0);
+
+    a.delegate(&owner.approval(&b)?.0).await?;
+    assert_eq!(a.serves(&owner, &b).await?, 200);
+
+    a.stop().await;
+    b.stop().await;
     Ok(())
 }
 

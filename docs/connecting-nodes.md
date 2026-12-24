@@ -82,6 +82,11 @@ request and every pull checks that approval, so the relation ends on each node
 as soon as the revocation reaches it. Post it to the node that stays. `block`
 on that node has the same effect there and can be undone.
 
+A node whose approval was revoked stays out until the owner approves it again,
+also when it is listed in `replication.peers` or in the owner's node registry
+record. Revoking the approval of the key a node hands out for the space counts
+for the node.
+
 ## Permissions
 
 The owner calls need `tinycloud.space/peers` on `<space>/space`, from the

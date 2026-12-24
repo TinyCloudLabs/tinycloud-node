@@ -42,6 +42,8 @@ struct Grant<'a> {
     /// Paths under the host resource, granted instead of it.
     paths: Vec<String>,
     facts: Option<Vec<serde_json::Value>>,
+    /// Whether it also grants reading the space's keys, as a session does.
+    reads: bool,
 }
 
 impl<'a> Grant<'a> {
@@ -55,6 +57,7 @@ impl<'a> Grant<'a> {
             expires: now() + 600,
             paths: Vec::new(),
             facts: None,
+            reads: false,
         }
     }
 
@@ -70,6 +73,13 @@ impl<'a> Grant<'a> {
                 resource.parse().unwrap(),
                 "tinycloud.space/host".parse().unwrap(),
                 [serde_json::from_value(self.caveats.clone()).unwrap()],
+            );
+        }
+        if self.reads {
+            caps.with_action(
+                format!("{}/kv", self.space).parse().unwrap(),
+                "tinycloud.kv/get".parse().unwrap(),
+                [serde_json::from_value(json!({})).unwrap()],
             );
         }
         let issuer = did(self.issuer);
@@ -848,12 +858,12 @@ async fn an_ended_approval_is_not_a_revoked_one() {
     store(&k.db, &expired.sign()).await;
     assert!(!is_approval_revoked(&k).await);
 
-    let parent = Grant::new(&k.owner, &did(&k.session), &k.space).sign();
+    let session = did(&k.session);
+    let mut parent = Grant::new(&k.owner, &session, &k.space);
+    parent.reads = true;
+    let parent = parent.sign();
     store(&k.db, &parent).await;
-    let mut child = Grant::new(&k.session, &k.peer, &k.space);
-    child.proof = vec![cid(&parent)];
-    child.expires = now() + 300;
-    let child = child.sign();
+    let child = link(&k, &k.session, cid(&parent));
     store(&k.db, &child).await;
     revoke(&k.db, &k.owner, &parent).await;
     assert!(!is_host(&k.db, &k.space, &k.peer).await);
@@ -861,6 +871,48 @@ async fn an_ended_approval_is_not_a_revoked_one() {
 
     revoke(&k.db, &k.session, &child).await;
     assert!(is_approval_revoked(&k).await);
+}
+
+/// An approval of the key that passed hosting on to the peer counts like one
+/// of the peer: taken back, the peer is out until the owner gives another.
+async fn revoking_an_approved_key_revokes_its_peer(k: Keys) {
+    let (key, key_did, parent) = approved_key(&k).await;
+    let approval = delegation::Entity::find_by_id(Hash::from(parent));
+    let approval = approval.one(&k.db.conn).await.unwrap().unwrap();
+    store(&k.db, &link(&k, &key, parent)).await;
+    assert!(is_host(&k.db, &k.space, &k.peer).await);
+    assert!(!is_approval_revoked(&k).await);
+    revoke(&k.db, &k.owner, &approval.serialization).await;
+    assert!(!is_host(&k.db, &k.space, &k.peer).await);
+    let signed = revocation::Entity::find().one(&k.db.conn).await.unwrap();
+    let signed = Some(vec![signed.unwrap().serialization]);
+    for peer in [&k.peer, &key_did] {
+        let revocations = k.db.revoked_host_approval(&k.space, peer).await.unwrap();
+        assert_eq!(revocations, signed);
+    }
+    let other = did(&JWK::generate_ed25519().unwrap());
+    let revocations = k.db.revoked_host_approval(&k.space, &other).await.unwrap();
+    assert!(revocations.is_none());
+
+    // Another approved key keeps the peer in.
+    let (second, _, parent) = approved_key(&k).await;
+    store(&k.db, &link(&k, &second, parent)).await;
+    assert!(is_host(&k.db, &k.space, &k.peer).await);
+    assert!(!is_approval_revoked(&k).await);
+}
+
+#[tokio::test]
+async fn a_revoked_approval_of_a_key_counts_for_its_peer() {
+    revoking_an_approved_key_revokes_its_peer(keys().await).await;
+}
+
+#[tokio::test]
+async fn postgres_a_revoked_approval_of_a_key_counts_for_its_peer() {
+    let test = "postgres_a_revoked_approval_of_a_key_counts_for_its_peer";
+    let Some(pg) = crate::test_support::PostgresTestSchema::new(test).await else {
+        return;
+    };
+    revoking_an_approved_key_revokes_its_peer(keys_on(pg.conn.clone()).await).await;
 }
 
 /// Only an approval that let the peer host the space can be taken back: not
