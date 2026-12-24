@@ -400,7 +400,7 @@ impl Replicator {
             .revoked_host_approval(space, peer_did)
             .await
             .unwrap_or_else(|_| {
-                tracing::warn!(space = %space, "could not read host approvals");
+                tracing::info!("could not read host approvals");
                 Some(Vec::new())
             })
     }
@@ -1034,7 +1034,7 @@ impl Replicator {
         }
         if resp.status() == reqwest::StatusCode::FORBIDDEN {
             let body = read_log_page_body(resp, MAX_REFUSAL_BYTES).await?;
-            self.apply_refusal(peer_did, &body).await?;
+            self.apply_refusal(&body).await?;
             bail!("peer log HTTP 403 Forbidden");
         }
         if !resp.status().is_success() {
@@ -1052,7 +1052,7 @@ impl Replicator {
     /// Apply the revocations a peer's refusal names: they ended this node's
     /// approval, and it gets no log entry with them any more. Each is checked
     /// like one from the log. An answer without any is an ordinary refusal.
-    async fn apply_refusal(&self, peer_did: &str, body: &[u8]) -> Result<()> {
+    async fn apply_refusal(&self, body: &[u8]) -> Result<()> {
         let Ok(refusal) = serde_json::from_slice::<RevokedResponse>(body) else {
             return Ok(());
         };
@@ -1067,10 +1067,8 @@ impl Replicator {
                 continue;
             }
             match tinycloud.apply_replicated_revocation(&bytes).await {
-                Ok(_) => tracing::info!(peer_did, "applied a revocation of this node's approval"),
-                Err(err) => {
-                    tracing::info!(peer_did, %err, "revocation in a peer's refusal not applied")
-                }
+                Ok(_) => tracing::info!("applied a revocation of this node's approval"),
+                Err(_) => tracing::info!("revocation in a peer's refusal not applied"),
             }
         }
         Ok(())
