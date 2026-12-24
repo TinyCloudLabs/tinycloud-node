@@ -10,7 +10,8 @@
 use crate::encryption::ColumnEncryption;
 use crate::hash::Hash;
 use crate::models::{
-    abilities, delegation, delegation_cid_alias, delegation_mode, revocation, session_retire,
+    abilities, delegation, delegation_cid_alias, delegation_mode, revocation, revocation_tombstone,
+    session_retire,
 };
 use crate::relationships::parent_delegations;
 use sea_orm::{
@@ -401,7 +402,7 @@ fn snapshot_branch<const N: usize>(kind: i32, fields: [SimpleExpr; N]) -> Select
     }
     // TC-3443: every branch ends with the delegation's first-seen time; only
     // the anchor and delegation rows carry one.
-    let first_seen_at: SimpleExpr = if matches!(kind, 1 | 4) {
+    let first_seen_at: SimpleExpr = if matches!(kind, 1 | 4 | 11) {
         Expr::col((delegation::Entity, delegation::Column::FirstSeenAt)).into()
     } else {
         Expr::cust("NULL")
@@ -493,14 +494,12 @@ fn snapshot_query_with_options(
     closure_query.union(UnionType::Distinct, recursive);
     let edges_cte = CommonTableExpression::new()
         .table_name(edges_name.clone())
-        .columns([child.clone(), parent.clone()])
         .query(closure_query)
         .to_owned();
 
     let edge_cap = MAX_CHAIN_TRAVERSAL_NODES * MAX_CHAIN_TRAVERSAL_NODES;
     let bounded_cte = CommonTableExpression::new()
         .table_name(bounded_name.clone())
-        .columns([child.clone(), parent.clone()])
         .query(
             Query::select()
                 .columns([
@@ -532,7 +531,6 @@ fn snapshot_query_with_options(
     );
     let nodes_cte = CommonTableExpression::new()
         .table_name(nodes_name.clone())
-        .column(id.clone())
         .query(node_query)
         .to_owned();
     // The authorization limit is 64 nodes. Keep one sentinel in the planner-
@@ -540,7 +538,6 @@ fn snapshot_query_with_options(
     // edge-bounded graph_nodes result, so truncation cannot authorize a chain.
     let lookup_cte = CommonTableExpression::new()
         .table_name(lookup_name.clone())
-        .column(id.clone())
         .query(
             Query::select()
                 .column((nodes_name.clone(), id.clone()))
@@ -872,13 +869,355 @@ fn snapshot_query_with_options(
     )
 }
 
+/// Result of the single lightweight Primary SQL validity query executed for a
+/// closure whose immutable nodes were resolved from `AuthGraphCache`.
+pub(crate) struct PrimaryValidity {
+    pub(crate) revoked: HashSet<Hash>,
+    pub(crate) first_seen_at: HashMap<Hash, Option<time::OffsetDateTime>>,
+    pub(crate) expiry: HashMap<Hash, Option<time::OffsetDateTime>>,
+    pub(crate) renewal_candidates: Vec<RenewalCandidate>,
+    pub(crate) retired: HashMap<String, (time::OffsetDateTime, time::OffsetDateTime)>,
+    pub(crate) present_spaces: HashSet<tinycloud_auth::resource::SpaceId>,
+    pub(crate) replayed: Option<bool>,
+}
+
+/// Build the single Primary SQL query validating every mutable table for a
+/// resolved immutable closure (no recursive graph CTE, no `serialization` blob
+/// reads, no `abilities` reads).
+fn validity_query_with_options(
+    nodes: &[Hash],
+    dids: &[String],
+    required_spaces: &[tinycloud_auth::resource::SpaceId],
+    include_renewals: bool,
+    replay: Option<Hash>,
+) -> WithQuery {
+    let lookup_name = Alias::new("lookup_nodes");
+    let id = Alias::new("id");
+    let null = || Expr::cust("NULL");
+    let node = |table: Alias| Expr::col((table, id.clone())).into();
+
+    let mut lookup_query = Query::select();
+    lookup_query.expr_as(Expr::val(nodes[0]), id.clone());
+    for node_id in nodes.iter().skip(1) {
+        lookup_query.union(
+            UnionType::Distinct,
+            Query::select().expr(Expr::val(*node_id)).to_owned(),
+        );
+    }
+    let lookup_cte = CommonTableExpression::new()
+        .table_name(lookup_name.clone())
+        .column(id.clone())
+        .query(lookup_query)
+        .to_owned();
+
+    // Zero-row type anchor matching `snapshot_query_with_options` so PostgreSQL
+    // and SQLite share exact column types without backend-specific casts.
+    let mut query = snapshot_branch(
+        4,
+        [
+            Expr::col((delegation::Entity, delegation::Column::Id)).into(),
+            Expr::col((
+                parent_delegations::Entity,
+                parent_delegations::Column::Parent,
+            ))
+            .into(),
+            Expr::col((delegation::Entity, delegation::Column::Delegator)).into(),
+            Expr::col((delegation::Entity, delegation::Column::Delegatee)).into(),
+            Expr::col((delegation::Entity, delegation::Column::Expiry)).into(),
+            Expr::col((delegation::Entity, delegation::Column::IssuedAt)).into(),
+            Expr::col((delegation::Entity, delegation::Column::NotBefore)).into(),
+            Expr::col((delegation::Entity, delegation::Column::Facts)).into(),
+            Expr::col((delegation::Entity, delegation::Column::Serialization)).into(),
+            Expr::col((delegation::Entity, delegation::Column::SerializationFormat)).into(),
+            Expr::col((abilities::Entity, abilities::Column::Resource)).into(),
+            Expr::col((abilities::Entity, abilities::Column::Ability)).into(),
+            Expr::col((abilities::Entity, abilities::Column::Caveats)).into(),
+        ],
+    );
+    query
+        .from(delegation::Entity)
+        .from(delegation_mode::Entity)
+        .from(parent_delegations::Entity)
+        .from(abilities::Entity)
+        .from(Alias::new("renewal_lease"))
+        .from(Alias::new("renewal_stamp"))
+        .and_where(Expr::cust("1 = 0"));
+
+    let revocation_fields = || {
+        let mut fields: [SimpleExpr; 13] = std::array::from_fn(|_| null());
+        fields[0] = node(lookup_name.clone());
+        fields
+    };
+    let mut direct_revocations = snapshot_branch(3, revocation_fields());
+    direct_revocations.from(revocation::Entity).join(
+        JoinType::InnerJoin,
+        lookup_name.clone(),
+        Expr::col((revocation::Entity, revocation::Column::Revoked))
+            .equals((lookup_name.clone(), id.clone())),
+    );
+    query.union(UnionType::All, direct_revocations);
+
+    let source = Alias::new("revocation_source_alias");
+    let target = Alias::new("revocation_target_alias");
+    let mut aliased_revocations = snapshot_branch(3, revocation_fields());
+    aliased_revocations
+        .from(lookup_name.clone())
+        .join_as(
+            JoinType::InnerJoin,
+            delegation_cid_alias::Entity,
+            source.clone(),
+            Expr::col((source.clone(), delegation_cid_alias::Column::Id))
+                .equals((lookup_name.clone(), id.clone())),
+        )
+        .join_as(
+            JoinType::InnerJoin,
+            delegation_cid_alias::Entity,
+            target.clone(),
+            Expr::col((source, delegation_cid_alias::Column::Canonical))
+                .equals((target.clone(), delegation_cid_alias::Column::Canonical)),
+        )
+        .join(
+            JoinType::InnerJoin,
+            revocation::Entity,
+            Expr::col((target, delegation_cid_alias::Column::Id))
+                .equals((revocation::Entity, revocation::Column::Revoked)),
+        );
+    query.union(UnionType::All, aliased_revocations);
+
+    let mut direct_tombstones = snapshot_branch(10, revocation_fields());
+    direct_tombstones.from(revocation_tombstone::Entity).join(
+        JoinType::InnerJoin,
+        lookup_name.clone(),
+        Expr::col((
+            revocation_tombstone::Entity,
+            revocation_tombstone::Column::DelegationCanonical,
+        ))
+        .equals((lookup_name.clone(), id.clone())),
+    );
+    query.union(UnionType::All, direct_tombstones);
+
+    let tomb_alias = Alias::new("tombstone_source_alias");
+    let mut aliased_tombstones = snapshot_branch(10, revocation_fields());
+    aliased_tombstones
+        .from(lookup_name.clone())
+        .join_as(
+            JoinType::InnerJoin,
+            delegation_cid_alias::Entity,
+            tomb_alias.clone(),
+            Expr::col((tomb_alias.clone(), delegation_cid_alias::Column::Id))
+                .equals((lookup_name.clone(), id.clone())),
+        )
+        .join(
+            JoinType::InnerJoin,
+            revocation_tombstone::Entity,
+            Expr::col((
+                revocation_tombstone::Entity,
+                revocation_tombstone::Column::DelegationCanonical,
+            ))
+            .equals((tomb_alias, delegation_cid_alias::Column::Canonical)),
+        );
+    query.union(UnionType::All, aliased_tombstones);
+
+    // Fetch mutable `first_seen_at` and `expiry` metadata from Primary so the
+    // immutable cache never serves stale retirement ordering or expiry state.
+    let mut metadata_fields = revocation_fields();
+    metadata_fields[4] = Expr::col((delegation::Entity, delegation::Column::Expiry)).into();
+    let mut metadata_rows = snapshot_branch(11, metadata_fields);
+    metadata_rows.from(delegation::Entity).join(
+        JoinType::InnerJoin,
+        lookup_name.clone(),
+        Expr::col((delegation::Entity, delegation::Column::Id))
+            .equals((lookup_name.clone(), id.clone())),
+    );
+    query.union(UnionType::All, metadata_rows);
+
+    if include_renewals {
+        let mut renewal_rows = renewal_rows_query();
+        renewal_rows.join(
+            JoinType::InnerJoin,
+            lookup_name.clone(),
+            Expr::col((
+                Alias::new("renewal_original_alias"),
+                delegation_cid_alias::Column::Id,
+            ))
+            .equals((lookup_name.clone(), id.clone())),
+        );
+        query.union(UnionType::All, renewal_rows);
+    }
+
+    if !dids.is_empty() {
+        let mut retired_rows = snapshot_branch(
+            6,
+            [
+                null(),
+                null(),
+                Expr::col((session_retire::Entity, session_retire::Column::Did)).into(),
+                null(),
+                Expr::col((session_retire::Entity, session_retire::Column::RetiredAt)).into(),
+                Expr::col((session_retire::Entity, session_retire::Column::ExpiresAt)).into(),
+                null(),
+                null(),
+                null(),
+                null(),
+                null(),
+                null(),
+                null(),
+            ],
+        );
+        retired_rows.from(session_retire::Entity).and_where(
+            Expr::col((session_retire::Entity, session_retire::Column::Did))
+                .is_in(dids.iter().cloned()),
+        );
+        query.union(UnionType::All, retired_rows);
+    }
+
+    if !required_spaces.is_empty() {
+        let mut space_rows = snapshot_branch(
+            8,
+            [
+                null(),
+                null(),
+                Expr::col((
+                    crate::models::space::Entity,
+                    crate::models::space::Column::Id,
+                ))
+                .into(),
+                null(),
+                null(),
+                null(),
+                null(),
+                null(),
+                null(),
+                null(),
+                null(),
+                null(),
+                null(),
+            ],
+        );
+        space_rows.from(crate::models::space::Entity).and_where(
+            Expr::col((
+                crate::models::space::Entity,
+                crate::models::space::Column::Id,
+            ))
+            .is_in(
+                required_spaces
+                    .iter()
+                    .cloned()
+                    .map(crate::types::SpaceIdWrap),
+            ),
+        );
+        query.union(UnionType::All, space_rows);
+    }
+
+    if let Some(replay) = replay {
+        let mut replay_rows = snapshot_branch(9, std::array::from_fn::<_, 13, _>(|_| null()));
+        replay_rows
+            .from(crate::models::invocation_replay::Entity)
+            .and_where(
+                Expr::col((
+                    crate::models::invocation_replay::Entity,
+                    crate::models::invocation_replay::Column::ContentHash,
+                ))
+                .eq(replay),
+            );
+        query.union(UnionType::All, replay_rows);
+    }
+
+    query.with(WithClause::new().cte(lookup_cte).to_owned())
+}
+
+/// Execute the single lightweight Primary SQL validity check for a cached
+/// immutable closure.
+pub(crate) async fn load_primary_validity<C: ConnectionTrait>(
+    db: &C,
+    nodes: &[Hash],
+    dids: &[String],
+    identity: Option<(&str, &str, u64, i64)>,
+    required_spaces: &[tinycloud_auth::resource::SpaceId],
+    replay: Option<Hash>,
+) -> Result<PrimaryValidity, ChainTraversalError> {
+    let mut replayed = replay.map(|_| false);
+    let mut revoked = HashSet::new();
+    let mut first_seen_at = HashMap::new();
+    let mut expiry = HashMap::new();
+    let mut renewal_candidates = Vec::new();
+    let mut retired = HashMap::new();
+    let mut present_spaces = HashSet::new();
+    if nodes.is_empty() {
+        return Ok(PrimaryValidity {
+            revoked,
+            first_seen_at,
+            expiry,
+            renewal_candidates,
+            retired,
+            present_spaces,
+            replayed,
+        });
+    }
+    let rows = db
+        .query_all(
+            db.get_database_backend()
+                .build(&validity_query_with_options(
+                    nodes,
+                    dids,
+                    required_spaces,
+                    identity.is_some(),
+                    replay,
+                )),
+        )
+        .await?;
+    for row in rows {
+        let kind: i32 = row.try_get("", "kind")?;
+        match kind {
+            3 | 10 => {
+                revoked.insert(row.try_get("", "node")?);
+            }
+            11 => {
+                let node_id: Hash = row.try_get("", "node")?;
+                first_seen_at.insert(node_id, row.try_get("", "first_seen_at")?);
+                expiry.insert(node_id, row.try_get("", "expiry")?);
+            }
+            5 => {
+                if let Some(identity) = identity {
+                    if let Some(candidate) = renewal_candidate(&row, identity)? {
+                        renewal_candidates.push(candidate);
+                    }
+                }
+            }
+            6 => {
+                retired.insert(
+                    row.try_get::<String>("", "delegator")?,
+                    (row.try_get("", "expiry")?, row.try_get("", "issued_at")?),
+                );
+            }
+            8 => {
+                let id: crate::types::SpaceIdWrap = row.try_get("", "delegator")?;
+                present_spaces.insert(id.0);
+            }
+            9 => {
+                replayed = Some(true);
+            }
+            _ => return Err(DbErr::Type("unknown validity check row".into()).into()),
+        }
+    }
+    Ok(PrimaryValidity {
+        revoked,
+        first_seen_at,
+        expiry,
+        renewal_candidates,
+        retired,
+        present_spaces,
+        replayed,
+    })
+}
+
 fn renewal_rows_query() -> SelectStatement {
     let null = || Expr::cust("NULL");
     let lease = Alias::new("renewal_lease");
     let stamp = Alias::new("renewal_stamp");
     let original_alias = Alias::new("renewal_original_alias");
     let renewal_revoked = Expr::cust(format!(
-        "EXISTS (WITH RECURSIVE lease_chain(id, depth) AS (SELECT renewal_lease.lease_cid, 0 UNION ALL SELECT p.parent, c.depth + 1 FROM parent_delegation p JOIN lease_chain c ON p.child = c.id WHERE c.depth < {MAX_CHAIN_TRAVERSAL_NODES}) SELECT 1 FROM lease_chain c JOIN revocation r ON r.revoked = c.id) OR EXISTS (WITH RECURSIVE lease_chain(id, depth) AS (SELECT renewal_lease.lease_cid, 0 UNION ALL SELECT p.parent, c.depth + 1 FROM parent_delegation p JOIN lease_chain c ON p.child = c.id WHERE c.depth < {MAX_CHAIN_TRAVERSAL_NODES}) SELECT 1 FROM lease_chain c JOIN delegation_cid_alias a ON a.id = c.id JOIN delegation_cid_alias other ON other.canonical = a.canonical JOIN revocation r ON r.revoked = other.id) OR EXISTS (WITH RECURSIVE lease_chain(id, depth) AS (SELECT renewal_lease.lease_cid, 0 UNION ALL SELECT p.parent, c.depth + 1 FROM parent_delegation p JOIN lease_chain c ON p.child = c.id WHERE c.depth < {MAX_CHAIN_TRAVERSAL_NODES}) SELECT 1 FROM lease_chain c JOIN parent_delegation p ON p.child = c.id WHERE c.depth = {MAX_CHAIN_TRAVERSAL_NODES})"
+        "EXISTS (WITH RECURSIVE \"lease_chain\"(\"id\", \"depth\") AS (SELECT renewal_lease.lease_cid, 0 UNION ALL SELECT p.parent, c.depth + 1 FROM parent_delegation p JOIN \"lease_chain\" c ON p.child = c.id WHERE c.depth < {MAX_CHAIN_TRAVERSAL_NODES}) SELECT 1 FROM \"lease_chain\" c JOIN revocation r ON r.revoked = c.id) OR EXISTS (WITH RECURSIVE \"lease_chain\"(\"id\", \"depth\") AS (SELECT renewal_lease.lease_cid, 0 UNION ALL SELECT p.parent, c.depth + 1 FROM parent_delegation p JOIN \"lease_chain\" c ON p.child = c.id WHERE c.depth < {MAX_CHAIN_TRAVERSAL_NODES}) SELECT 1 FROM \"lease_chain\" c JOIN delegation_cid_alias a ON a.id = c.id JOIN delegation_cid_alias other ON other.canonical = a.canonical JOIN revocation r ON r.revoked = other.id) OR EXISTS (WITH RECURSIVE \"lease_chain\"(\"id\", \"depth\") AS (SELECT renewal_lease.lease_cid, 0 UNION ALL SELECT p.parent, c.depth + 1 FROM parent_delegation p JOIN \"lease_chain\" c ON p.child = c.id WHERE c.depth < {MAX_CHAIN_TRAVERSAL_NODES}) SELECT 1 FROM \"lease_chain\" c JOIN parent_delegation p ON p.child = c.id WHERE c.depth = {MAX_CHAIN_TRAVERSAL_NODES})"
     ));
     let mut renewal_rows = snapshot_branch(
         5,
@@ -979,23 +1318,23 @@ fn sort_abilities(abilities: &mut HashMap<Hash, Vec<abilities::Model>>) {
         });
     }
 }
-struct RenewalCandidate {
-    node: Hash,
-    original: String,
-    lease: String,
-    stamp: String,
-    previous: String,
-    generation: u64,
-    end: i64,
-    signed_bytes: Vec<u8>,
-    signature: Vec<u8>,
-    did: String,
-    epoch: u64,
-    audience: [u8; 32],
-    now: i64,
-    period: i64,
-    lease_expiry: i64,
-    original_expiry: i64,
+pub(crate) struct RenewalCandidate {
+    pub(crate) node: Hash,
+    pub(crate) original: String,
+    pub(crate) lease: String,
+    pub(crate) stamp: String,
+    pub(crate) previous: String,
+    pub(crate) generation: u64,
+    pub(crate) end: i64,
+    pub(crate) signed_bytes: Vec<u8>,
+    pub(crate) signature: Vec<u8>,
+    pub(crate) did: String,
+    pub(crate) epoch: u64,
+    pub(crate) audience: [u8; 32],
+    pub(crate) now: i64,
+    pub(crate) period: i64,
+    pub(crate) lease_expiry: i64,
+    pub(crate) original_expiry: i64,
 }
 
 fn renewal_candidate(
@@ -1054,7 +1393,7 @@ fn renewal_candidate(
     }))
 }
 
-fn effective_ends(
+pub(crate) fn effective_ends(
     parents: &HashMap<Hash, Vec<Hash>>,
     delegations: &HashMap<Hash, delegation::Model>,
     revoked: &HashSet<Hash>,
@@ -1286,6 +1625,18 @@ impl PreflightGraph {
         })
     }
 
+    pub(crate) fn from_cached(
+        roots: &[Hash],
+        snapshot: AuthGraphSnapshot,
+        lock_aliases: HashMap<Hash, Hash>,
+    ) -> Self {
+        Self {
+            roots: normalized_roots(roots),
+            snapshot: std::sync::Arc::new(snapshot),
+            lock_aliases: std::sync::Arc::new(lock_aliases),
+        }
+    }
+
     pub(crate) fn snapshot(&self) -> &AuthGraphSnapshot {
         &self.snapshot
     }
@@ -1356,6 +1707,72 @@ pub(crate) struct AuthGraphSnapshot {
 }
 
 impl AuthGraphSnapshot {
+    pub(crate) fn empty() -> Self {
+        Self {
+            parents: HashMap::new(),
+            delegations: HashMap::new(),
+            abilities: HashMap::new(),
+            revoked: HashSet::new(),
+            renewal_effective_ends: HashMap::new(),
+            retired: HashMap::new(),
+            modes: HashMap::new(),
+            checked_spaces: HashSet::new(),
+            present_spaces: HashSet::new(),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn from_cached(
+        parents: HashMap<Hash, Vec<Hash>>,
+        delegations: HashMap<Hash, delegation::Model>,
+        abilities: HashMap<Hash, Vec<abilities::Model>>,
+        revoked: HashSet<Hash>,
+        renewal_effective_ends: HashMap<Hash, i64>,
+        retired: HashMap<String, (time::OffsetDateTime, time::OffsetDateTime)>,
+        modes: HashMap<Hash, delegation_mode::StoredDelegationMode>,
+        checked_spaces: HashSet<tinycloud_auth::resource::SpaceId>,
+        present_spaces: HashSet<tinycloud_auth::resource::SpaceId>,
+    ) -> Self {
+        Self {
+            parents,
+            delegations,
+            abilities,
+            revoked,
+            renewal_effective_ends,
+            retired,
+            modes,
+            checked_spaces,
+            present_spaces,
+        }
+    }
+
+    /// Extract immutable delegation nodes loaded in this snapshot for
+    /// populating `AuthGraphCache`.
+    pub(crate) fn to_cached_nodes(
+        &self,
+        lock_aliases: &HashMap<Hash, Hash>,
+    ) -> Vec<(Hash, crate::auth_graph_cache::CachedDelegationNode)> {
+        self.delegations
+            .iter()
+            .map(|(id, model)| {
+                let mode = self.modes.get(id).copied();
+                let abilities = self.abilities.get(id).cloned().unwrap_or_default();
+                let parents = self.parents.get(id).cloned().unwrap_or_default();
+                let lock_alias = lock_aliases.get(id).copied();
+                (
+                    *id,
+                    crate::auth_graph_cache::CachedDelegationNode::new(
+                        model.clone(),
+                        abilities,
+                        parents,
+                        lock_alias,
+                        mode,
+                    ),
+                )
+            })
+            .collect()
+    }
+
     /// Batch-load the authorization graph for the given proof roots on the
     /// supplied connection (the invocation transaction in production).
     pub(crate) async fn load<C: ConnectionTrait>(
@@ -1444,6 +1861,7 @@ impl AuthGraphSnapshot {
     /// [`Self::load_with_options`] that also reports, from the same round
     /// trip, whether an `invocation_replay` row keyed by `replay` exists.
     /// The flag is `None` when no statement ran (no roots).
+    #[allow(dead_code)]
     pub(crate) async fn load_with_replay<C: ConnectionTrait>(
         db: &C,
         roots: &[Hash],
@@ -1483,7 +1901,7 @@ impl AuthGraphSnapshot {
 
     /// The shared single round trip behind every load; with `replay`, also
     /// whether that replay row exists (`None` when no statement ran).
-    async fn load_rows<C: ConnectionTrait>(
+    pub(crate) async fn load_rows<C: ConnectionTrait>(
         db: &C,
         roots: &[Hash],
         identity: Option<(&str, &str, u64, i64)>,
@@ -3433,6 +3851,45 @@ mod tests {
             assert_eq!(snapshot.chain_ids_from(&leaf).len(), depth + 1);
             assert_eq!(legacy_queries, expected_legacy, "depth {depth}");
             assert_eq!(optimized_queries, 2, "depth {depth}");
+        }
+    }
+
+    #[test]
+    fn auth_graph_queries_classify_as_read_only() {
+        use sea_orm::sea_query::{PostgresQueryBuilder, SqliteQueryBuilder};
+        let node_a = crate::hash::hash(b"auth-graph-ro-node-a");
+        let node_b = crate::hash::hash(b"auth-graph-ro-node-b");
+        let replay = Some(crate::hash::hash(b"auth-graph-ro-replay"));
+        let dids = vec![
+            "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK".to_owned(),
+            "did:key:z6MkmM42vWWqGMnbvggW674x6T6N6R4r2y3oZ5Z5Z5Z5Z5Z5".to_owned(),
+        ];
+        let spaces: Vec<tinycloud_auth::resource::SpaceId> = vec![
+            "tinycloud:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK:default"
+                .parse()
+                .unwrap(),
+        ];
+        for nodes in [&[node_a][..], &[node_a, node_b][..]] {
+            for include_renewals in [true, false] {
+                let validity =
+                    validity_query_with_options(nodes, &dids, &spaces, include_renewals, replay);
+                let snapshot =
+                    snapshot_query_with_options(nodes, &spaces, include_renewals, replay);
+                for (name, query) in [("validity", &validity), ("snapshot", &snapshot)] {
+                    let (pg_sql, _) = query.build(PostgresQueryBuilder);
+                    assert!(
+                        crate::db_pool::is_read_only_statement(&pg_sql),
+                        "{name} (nodes={}, include_renewals={include_renewals}) postgres SQL not read-only: {pg_sql}",
+                        nodes.len()
+                    );
+                    let (sqlite_sql, _) = query.build(SqliteQueryBuilder);
+                    assert!(
+                        crate::db_pool::is_read_only_statement(&sqlite_sql),
+                        "{name} (nodes={}, include_renewals={include_renewals}) sqlite SQL not read-only: {sqlite_sql}",
+                        nodes.len()
+                    );
+                }
+            }
         }
     }
 }

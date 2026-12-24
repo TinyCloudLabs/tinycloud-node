@@ -12,14 +12,16 @@ use tinycloud_core::{
     db_retry::{retry_owner, Replay},
     encryption::RowBinding,
     registry_admission::RegistryError,
-    sea_orm::DbErr,
+    sea_orm::{ConnectionTrait, DbBackend, DbErr},
     ColumnEncryption,
 };
 
 type WebhookMac = Hmac<Sha256>;
 
 const PRIMARY_SECRET_KEY_ID: &str = "primary";
-const POLL_INTERVAL: Duration = Duration::from_secs(1);
+const IDLE_POLL_INTERVAL: Duration = Duration::from_secs(60);
+const ERROR_RETRY_INTERVAL: Duration = Duration::from_secs(5);
+const MIN_RETRY_SLEEP: Duration = Duration::from_millis(5);
 const DISPATCH_BATCH_SIZE: u64 = 32;
 /// Added to the callback timeout to size a delivery lease.
 const LEASE_MARGIN: Duration = Duration::from_secs(60);
@@ -45,6 +47,7 @@ pub struct WebhookDispatcher {
     max_attempts: i64,
     timeout: Duration,
     egress: Arc<EgressPolicy>,
+    notify: Arc<tokio::sync::Notify>,
 }
 
 impl WebhookDispatcher {
@@ -55,16 +58,26 @@ impl WebhookDispatcher {
         egress: Arc<EgressPolicy>,
     ) -> Result<Self> {
         config.validate().map_err(anyhow::Error::msg)?;
+        let notify = tinycloud.webhook_notify();
         Ok(Self {
             tinycloud,
             encryption,
             max_attempts: config.webhook_max_attempts.max(1) as i64,
             timeout: Duration::from_secs(config.webhook_timeout_seconds.max(1)),
             egress,
+            notify,
         })
     }
 
+    pub fn notify_handle(&self) -> Arc<tokio::sync::Notify> {
+        Arc::clone(&self.notify)
+    }
+
     pub async fn dispatch_due_once(&self) -> Result<()> {
+        self.dispatch_due_once_count().await.map(|_| ())
+    }
+
+    pub async fn dispatch_due_once_count(&self) -> Result<usize> {
         // TC-991: re-derived once per subscription per pass and never carried across passes,
         // so a revocation or expiry applies by the next pass. TC-2481: so is the space's
         // registry admission, so a delisting stops its deliveries by the next pass.
@@ -75,14 +88,28 @@ impl WebhookDispatcher {
         let lease = self.timeout + LEASE_MARGIN;
         let mut unsent = Vec::<Claim>::new();
         let mut claim_error = None;
+        let mut claimed_count = 0usize;
         for _ in 0..DISPATCH_BATCH_SIZE {
-            // The claim is a SELECT, a conditional UPDATE and a read-back. A
-            // second run takes a fresh token and only happens when the tracker
-            // shows the UPDATE cannot have committed (TC-2610).
+            // On PostgreSQL, claim runs as one autocommit FOR UPDATE SKIP LOCKED
+            // UPDATE ... RETURNING + hook_subscription join with no explicit
+            // transaction, and the lease_expires_at predicate prevents
+            // re-claiming if attempt 1 committed before a connection drop.
+            // SQLite keeps its multi-statement path on Replay::Never.
+            let replay = if self
+                .tinycloud
+                .connection()
+                .sea_orm_connection()
+                .get_database_backend()
+                == DbBackend::Postgres
+            {
+                Replay::IdempotentStatement
+            } else {
+                Replay::Never
+            };
             let (claimed, _) = retry_owner(
                 "webhook_claim_delivery",
                 self.tinycloud.connection().retry_policy(),
-                Replay::Never,
+                replay,
                 || self.tinycloud.claim_due_webhook_deliveries(1, lease),
                 |error: &DbErr| Some(error),
             )
@@ -97,6 +124,7 @@ impl WebhookDispatcher {
                     break;
                 }
             };
+            claimed_count += 1;
             let claim = Claim {
                 id: delivery.id.clone(),
                 token: delivery.lease_token.clone(),
@@ -130,7 +158,7 @@ impl WebhookDispatcher {
 
         match claim_error {
             Some(error) => Err(error),
-            None => Ok(()),
+            None => Ok(claimed_count),
         }
     }
 
@@ -436,20 +464,104 @@ impl WebhookDispatcher {
     }
 }
 
+fn wake_delay(next: tinycloud_core::db::NextWebhookWake, idle_poll: Duration) -> Duration {
+    match next {
+        tinycloud_core::db::NextWebhookWake::Idle => idle_poll,
+        tinycloud_core::db::NextWebhookWake::DueNow => Duration::ZERO,
+        tinycloud_core::db::NextWebhookWake::RetryAt(at) => {
+            let remaining = at - OffsetDateTime::now_utc();
+            if remaining <= TimeDuration::ZERO {
+                Duration::ZERO
+            } else {
+                remaining
+                    .try_into()
+                    .unwrap_or(idle_poll)
+                    .max(MIN_RETRY_SLEEP)
+                    .min(idle_poll)
+            }
+        }
+    }
+}
+
 pub fn spawn_webhook_dispatcher(dispatcher: WebhookDispatcher) {
     rocket::tokio::spawn(async move {
-        loop {
+        run_webhook_dispatcher_loop(dispatcher, IDLE_POLL_INTERVAL).await;
+    });
+}
+
+async fn run_webhook_dispatcher_loop(dispatcher: WebhookDispatcher, idle_poll: Duration) {
+    let notify = dispatcher.notify_handle();
+    let mut run_dispatch = true;
+    loop {
+        // Register and enable the notification future before querying Postgres so
+        // an enqueue committed during the pass or wake check cannot be missed.
+        let notified = notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+
+        let (sleep_for, interruptible) = if run_dispatch {
             let pass = crate::node_health::track(
                 crate::node_health::Job::WebhookDispatch,
-                dispatcher.dispatch_due_once(),
+                dispatcher.dispatch_due_once_count(),
             );
-            if pass.await.is_err() {
-                tracing::warn!("webhook dispatcher loop failed");
+            match pass.await {
+                Ok(claimed) if claimed as u64 >= DISPATCH_BATCH_SIZE => {
+                    run_dispatch = true;
+                    continue;
+                }
+                Ok(claimed) => match dispatcher.tinycloud.next_webhook_wake().await {
+                    Ok(tinycloud_core::db::NextWebhookWake::DueNow) if claimed == 0 => {
+                        (ERROR_RETRY_INTERVAL.min(idle_poll), true)
+                    }
+                    Ok(next) => (wake_delay(next, idle_poll), true),
+                    Err(_) => {
+                        tracing::warn!(stage = "next_wake", "webhook dispatcher loop failed");
+                        (ERROR_RETRY_INTERVAL.min(idle_poll), false)
+                    }
+                },
+                Err(_) => {
+                    tracing::warn!("webhook dispatcher loop failed");
+                    (ERROR_RETRY_INTERVAL.min(idle_poll), false)
+                }
             }
+        } else {
+            // Durable 60 s safety sweep runs one lightweight wake probe instead of
+            // polling at 1 Hz; claims only when rows are due.
+            let probe = crate::node_health::track(
+                crate::node_health::Job::WebhookDispatch,
+                dispatcher.tinycloud.next_webhook_wake(),
+            );
+            match probe.await {
+                Ok(tinycloud_core::db::NextWebhookWake::DueNow) => {
+                    run_dispatch = true;
+                    continue;
+                }
+                Ok(next) => (wake_delay(next, idle_poll), true),
+                Err(_) => {
+                    tracing::warn!(stage = "idle_probe", "webhook dispatcher loop failed");
+                    (ERROR_RETRY_INTERVAL.min(idle_poll), false)
+                }
+            }
+        };
 
-            rocket::tokio::time::sleep(POLL_INTERVAL).await;
+        if sleep_for.is_zero() {
+            run_dispatch = true;
+            continue;
         }
-    });
+        if interruptible {
+            tokio::select! {
+                _ = &mut notified => {
+                    run_dispatch = true;
+                }
+                _ = rocket::tokio::time::sleep(sleep_for) => {
+                    run_dispatch = sleep_for < idle_poll;
+                }
+            }
+        } else {
+            rocket::tokio::time::sleep(sleep_for).await;
+            run_dispatch = true;
+        }
+    }
 }
 
 fn retry_delay_for_attempt(attempt_number: i64) -> TimeDuration {
@@ -1576,3 +1688,6 @@ mod tests {
 
 #[cfg(test)]
 mod lease_tests;
+
+#[cfg(test)]
+mod pr3_tests;

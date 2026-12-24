@@ -198,7 +198,7 @@ pub(crate) async fn process<C: ConnectionTrait>(
         &[],
     )
     .await
-    .map(|(hash, _)| hash)
+    .map(|(hash, _, _)| hash)
 }
 
 #[allow(dead_code)]
@@ -222,6 +222,7 @@ pub(crate) async fn process_stamped<C: ConnectionTrait>(
         &[],
     )
     .await
+    .map(|(hash, inserted, _)| (hash, inserted))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -234,7 +235,7 @@ pub(crate) async fn process_stamped_with_witnesses<C: ConnectionTrait>(
     auth_graph: Option<&crate::auth_graph::AuthGraphSnapshot>,
     delegated_sql_caveats: bool,
     witness_audiences: &[String],
-) -> Result<(Hash, bool), Error> {
+) -> Result<(Hash, bool, bool), Error> {
     let (i, serialized) = (invocation.0, invocation.1);
     verify_invocation(&i.invocation).await?;
     for space in i.spaces() {
@@ -278,7 +279,7 @@ pub(crate) async fn process_internal<C: ConnectionTrait>(
 ) -> Result<Hash, Error> {
     process_internal_stamped(db, invocation, ops, &[], encryption)
         .await
-        .map(|(hash, _)| hash)
+        .map(|(hash, _, _)| hash)
 }
 
 pub(crate) async fn process_internal_stamped<C: ConnectionTrait>(
@@ -287,7 +288,7 @@ pub(crate) async fn process_internal_stamped<C: ConnectionTrait>(
     ops: Vec<VersionedOperation>,
     stamps: &[Option<KvOpStamp>],
     encryption: Option<&ColumnEncryption>,
-) -> Result<(Hash, bool), Error> {
+) -> Result<(Hash, bool, bool), Error> {
     let (i, serialized) = (invocation.0, invocation.1);
     for space in i.spaces() {
         crate::request_telemetry::observe_space(space);
@@ -335,7 +336,7 @@ pub(crate) async fn process_admitted<C: ConnectionTrait>(
         &[],
     )
     .await
-    .map(|(hash, _)| hash)
+    .map(|(hash, _, _)| hash)
 }
 
 #[allow(dead_code)]
@@ -359,6 +360,7 @@ pub(crate) async fn process_admitted_stamped<C: ConnectionTrait>(
         &[],
     )
     .await
+    .map(|(hash, inserted, _)| (hash, inserted))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -371,7 +373,7 @@ pub(crate) async fn process_admitted_stamped_with_witnesses<C: ConnectionTrait>(
     auth_graph: Option<&crate::auth_graph::AuthGraphSnapshot>,
     delegated_sql_caveats: bool,
     witness_audiences: &[String],
-) -> Result<(Hash, bool), Error> {
+) -> Result<(Hash, bool, bool), Error> {
     let (i, serialized) = (invocation.0, invocation.1);
     i.invocation
         .payload()
@@ -1252,7 +1254,7 @@ async fn save<C: ConnectionTrait>(
         encryption,
     )
     .await
-    .map(|(hash, _)| hash)
+    .map(|(hash, _, _)| hash)
 }
 
 async fn save_with_stamps<C: ConnectionTrait>(
@@ -1263,7 +1265,7 @@ async fn save_with_stamps<C: ConnectionTrait>(
     parameters: Vec<VersionedOperation>,
     stamps: &[Option<KvOpStamp>],
     encryption: Option<&ColumnEncryption>,
-) -> Result<(Hash, bool), Error> {
+) -> Result<(Hash, bool, bool), Error> {
     // Hash is always computed on plaintext (before encryption)
     let hash = crate::hash::hash(&serialization);
     let issued_at = time.unwrap_or_else(OffsetDateTime::now_utc);
@@ -1321,7 +1323,7 @@ async fn save_with_stamps<C: ConnectionTrait>(
         )
         .await?;
         if !inserted {
-            return Ok((hash, false));
+            return Ok((hash, false, false));
         }
         if !fuse_current_kv {
             for write in &writes {
@@ -1344,7 +1346,7 @@ async fn save_with_stamps<C: ConnectionTrait>(
         .exec(db)
         .await
         {
-            Err(DbErr::RecordNotInserted) => return Ok((hash, false)),
+            Err(DbErr::RecordNotInserted) => return Ok((hash, false, false)),
             r => {
                 r?;
             }
@@ -1536,9 +1538,11 @@ async fn save_with_stamps<C: ConnectionTrait>(
         }
     }
 
-    enqueue_kv_webhook_deliveries(db, hash, &invocation.invoker, issued_at, &parameters).await?;
+    let webhook_enqueued =
+        enqueue_kv_webhook_deliveries(db, hash, &invocation.invoker, issued_at, &parameters)
+            .await?;
 
-    Ok((hash, true))
+    Ok((hash, true, webhook_enqueued))
 }
 
 /// Most `kv/put` rows one fused insert statement carries.
@@ -1709,7 +1713,7 @@ pub(crate) async fn enqueue_kv_webhooks_after_fused<C: ConnectionTrait>(
     invoker: &str,
     issued_at: OffsetDateTime,
     parameters: &[VersionedOperation],
-) -> Result<(), DbErr> {
+) -> Result<bool, DbErr> {
     enqueue_kv_webhook_deliveries(db, hash, invoker, issued_at, parameters).await
 }
 
@@ -2499,12 +2503,13 @@ async fn enqueue_kv_webhook_deliveries<C: ConnectionTrait>(
     actor: &str,
     issued_at: OffsetDateTime,
     parameters: &[VersionedOperation],
-) -> Result<(), DbErr> {
+) -> Result<bool, DbErr> {
     let timestamp = issued_at
         .format(&Rfc3339)
         .expect("valid invocation timestamps should format as RFC3339");
     let mut cached_subscriptions = HashMap::<String, Vec<hook_subscription::Model>>::new();
     let mut event_indexes = HashMap::<String, u32>::new();
+    let mut enqueued = false;
 
     for parameter in parameters {
         let (space, key, ability, epoch) = match parameter {
@@ -2587,13 +2592,14 @@ async fn enqueue_kv_webhook_deliveries<C: ConnectionTrait>(
                 )
                 .exec(db)
                 .await?;
+            enqueued = true;
         }
 
         *event_index += 1;
     }
 
     let _ = invocation_hash;
-    Ok(())
+    Ok(enqueued)
 }
 
 #[cfg(test)]

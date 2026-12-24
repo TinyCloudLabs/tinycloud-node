@@ -478,6 +478,41 @@ pub async fn connect_database(tinycloud_config: &Config) -> Result<RecoveringCon
     )
 }
 
+/// The read-replica PostgreSQL pool for strictly non-authoritative background
+/// discovery and read-only admin stats. Returns `(primary.clone(), false)` when
+/// `database.read_url` is unset or the primary backend is not PostgreSQL.
+pub async fn connect_read_database(
+    tinycloud_config: &Config,
+    primary: &RecoveringConnection,
+) -> Result<(RecoveringConnection, bool)> {
+    let Some(read_url) = tinycloud_config.database.read_url.as_deref() else {
+        return Ok((primary.clone(), false));
+    };
+    let primary_url = tinycloud_config.storage.database();
+    if !(primary_url.starts_with("postgres://") || primary_url.starts_with("postgresql://")) {
+        return Ok((primary.clone(), false));
+    }
+    let mut connect_opts = ConnectOptions::from(read_url);
+    connect_opts
+        .max_connections(tinycloud_config.database.read_max_connections)
+        .idle_timeout(Duration::from_secs(
+            tinycloud_config.database.idle_timeout_secs,
+        ))
+        .max_lifetime(Duration::from_secs(
+            tinycloud_config.database.max_lifetime_secs,
+        ));
+    let pool = postgres_pool_with_recovery_named(
+        connect_opts,
+        tinycloud_config.database.tls.root_cert_path.as_deref(),
+        &tinycloud_config.database,
+        PoolRecovery::new(),
+        "read",
+        tinycloud_config.database.client_statement_timeout_ms,
+    )
+    .await?;
+    Ok((pool, true))
+}
+
 /// The reserved pool the read-audit drain commits on (TC-4512), or `None` when
 /// the audit shares the main pool: SQLite and MySQL (their audit batches share
 /// the writer lock, or have no pool recovery hook here) and
@@ -954,6 +989,7 @@ pub fn resolve_runtime_config(tinycloud_config: &Config) -> Result<Config> {
         };
     }
     resolved.database.validate().map_err(anyhow::Error::msg)?;
+    resolved.cache.validate().map_err(anyhow::Error::msg)?;
     resolved
         .compute
         .validate()
@@ -1046,6 +1082,9 @@ pub fn resolve_runtime_config(tinycloud_config: &Config) -> Result<Config> {
         .map_err(anyhow::Error::msg)?;
     resolved
         .validate_retention_read_audit_archive()
+        .map_err(anyhow::Error::msg)?;
+    resolved
+        .validate_invocation_replay()
         .map_err(anyhow::Error::msg)?;
     resolved
         .validate_sql_store_encryption()
@@ -1562,6 +1601,14 @@ async fn app_with_control_inner(
         Some((runtime, _)) => tinycloud.with_space_purge_fence(runtime.fence.clone()),
         None => tinycloud,
     };
+    let (read_database, has_separate_read_pool) =
+        connect_read_database(&tinycloud_config, &seed_conn).await?;
+    let tinycloud = tinycloud
+        .with_read_pool(read_database, has_separate_read_pool)
+        .with_auth_graph_cache(
+            tinycloud_config.cache.auth_graph_enabled,
+            tinycloud_config.cache.auth_graph_max_bytes,
+        );
     let tinycloud = match connect_read_audit_pool(&tinycloud_config).await? {
         Some(pool) => tinycloud.with_read_audit_pool(
             pool,
@@ -1601,6 +1648,9 @@ async fn app_with_control_inner(
     let node_public_keys = NodePublicKeys::derive_at_epoch(&key_setup, renewer_epoch);
     tinycloud.set_read_audit_wait(Duration::from_millis(
         tinycloud_config.database.read_audit_wait_ms,
+    ));
+    tinycloud.set_read_audit_linger(Duration::from_millis(
+        tinycloud_config.database.read_audit_linger_ms,
     ));
     // With `threshold_share_dir` set, the node is a threshold member and was
     // already made non-dumpable at the top of startup. The share directory
@@ -2141,7 +2191,8 @@ async fn app_with_control_inner(
     let quota_cache = QuotaCache::new(tinycloud_config.storage.limit, quota_url)
         .with_request_id_origins(&request_id_origins)
         .with_service_secret(std::env::var("TINYCLOUD_ADMIN_SECRET").ok());
-    let invocation_replay_cache = node_replay_cache(&tinycloud);
+    let invocation_replay_cache = node_replay_cache(&tinycloud)
+        .with_read_batch_config(tinycloud_config.invocation_replay.batch_config());
 
     let rate_limiter = RateLimiter::new(&tinycloud_config.public_spaces);
     let space_create_limiter =
@@ -2663,38 +2714,27 @@ fn build_rocket(inputs: RocketBuildInputs<'_>) -> Rocket<Build> {
             let shutdown = rocket.shutdown();
             Box::pin(async move {
                 tokio::spawn(async move {
-                    let period = renewal::scheduler_interval();
-                    if let Err(error) = node_health::track(
-                        node_health::Job::Renewal,
-                        Box::pin(renewal::scheduler_tick(&tinycloud, &secret)),
-                    )
-                    .await
-                    {
-                        ::tracing::warn!(
-                            event = "renewal_scheduler_tick_failed",
-                            code = renewal::tick_failure_code(&error),
-                            "internal renewal scheduler pass failed"
-                        );
-                    }
-                    let mut interval =
-                        tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+                    let mut period;
                     tokio::pin!(shutdown);
                     loop {
-                        tokio::select! {
-                            _ = interval.tick() => {
-                                if let Err(error) = node_health::track(
-                                    node_health::Job::Renewal,
-                                    Box::pin(renewal::scheduler_tick(&tinycloud, &secret)),
-                                )
-                                .await
-                                {
-                                    ::tracing::warn!(
-                                        event = "renewal_scheduler_tick_failed",
-                                        code = renewal::tick_failure_code(&error),
-                                        "internal renewal scheduler pass failed"
-                                    );
-                                }
+                        match node_health::track(
+                            node_health::Job::Renewal,
+                            Box::pin(renewal::scheduler_tick_next_wait(&tinycloud, &secret)),
+                        )
+                        .await
+                        {
+                            Ok(next_wait) => period = next_wait,
+                            Err(error) => {
+                                period = renewal::scheduler_interval();
+                                ::tracing::warn!(
+                                    event = "renewal_scheduler_tick_failed",
+                                    code = renewal::tick_failure_code(&error),
+                                    "internal renewal scheduler pass failed"
+                                );
                             }
+                        }
+                        tokio::select! {
+                            _ = tokio::time::sleep(period) => {}
                             _ = &mut shutdown => break,
                         }
                     }
@@ -2889,12 +2929,14 @@ fn build_rocket(inputs: RocketBuildInputs<'_>) -> Rocket<Build> {
     // and expired signed KV tickets every 5 minutes and stops on shutdown.
     let rocket = if tinycloud_config.retention.enabled {
         let retention_conn = seed_conn.clone();
+        let retention_read_conn = tinycloud.read_connection().clone();
         let retention_config = tinycloud_config.retention.clone();
         let archive_store = archive_store.clone();
         let archive_provider = archive_provider.clone();
         let archive_purge_fence = retention_purge_fence.clone();
         rocket.attach(AdHoc::on_liftoff("retention-sweeper", move |rocket| {
             let retention_conn = retention_conn.clone();
+            let retention_read_conn = retention_read_conn.clone();
             let retention_config = retention_config.clone();
             let archive_store = archive_store.clone();
             let archive_provider = archive_provider.clone();
@@ -2915,7 +2957,8 @@ fn build_rocket(inputs: RocketBuildInputs<'_>) -> Rocket<Build> {
                     }
                     node_health::track(
                         node_health::Job::Retention,
-                        run_retention_sweep_with_archive_and_cursor(
+                        run_retention_sweep_with_archive_and_read_pool(
+                            &retention_read_conn,
                             &retention_conn,
                             &retention_config,
                             store_ref,
@@ -2932,7 +2975,8 @@ fn build_rocket(inputs: RocketBuildInputs<'_>) -> Rocket<Build> {
                             _ = interval.tick() => {
                                 node_health::track(
                                     node_health::Job::Retention,
-                                    run_retention_sweep_with_archive_and_cursor(
+                                    run_retention_sweep_with_archive_and_read_pool(
+                                        &retention_read_conn,
                                         &retention_conn,
                                         &retention_config,
                                         store_ref,
@@ -3756,9 +3800,32 @@ async fn run_retention_sweep<
     .await
 }
 
+#[cfg(test)]
 async fn run_retention_sweep_with_cursor<
     C: tinycloud_core::sea_orm::ConnectionTrait + tinycloud_core::sea_orm::TransactionTrait,
 >(
+    conn: &C,
+    retention: &config::RetentionConfig,
+    read_invocation_scope: tinycloud_core::db::ReadInvocationPruneScope,
+    parent_edge_cursor: &mut Option<(tinycloud_core::hash::Hash, tinycloud_core::hash::Hash)>,
+    delegation_cursor: &mut tinycloud_core::db::DelegationPruneCursor,
+) -> bool {
+    run_retention_sweep_with_cursor_and_read_pool(
+        conn,
+        conn,
+        retention,
+        read_invocation_scope,
+        parent_edge_cursor,
+        delegation_cursor,
+    )
+    .await
+}
+
+async fn run_retention_sweep_with_cursor_and_read_pool<
+    R: tinycloud_core::sea_orm::ConnectionTrait,
+    C: tinycloud_core::sea_orm::ConnectionTrait + tinycloud_core::sea_orm::TransactionTrait,
+>(
+    read_conn: &R,
     conn: &C,
     retention: &config::RetentionConfig,
     read_invocation_scope: tinycloud_core::db::ReadInvocationPruneScope,
@@ -3907,7 +3974,8 @@ async fn run_retention_sweep_with_cursor<
         const EXPIRY_SKEW: time::Duration = time::Duration::seconds(60);
         let expired_before = now - time::Duration::days(days as i64);
         let started = tokio::time::Instant::now();
-        let result = tinycloud_core::db::prune_expired_delegations_with_cursor(
+        let result = tinycloud_core::db::prune_expired_delegations_with_cursor_and_read_pool(
+            read_conn,
             conn,
             expired_before,
             now,
@@ -4181,9 +4249,37 @@ fn retention_interval(period: std::time::Duration) -> tokio::time::Interval {
     interval
 }
 
+#[cfg(test)]
 async fn run_retention_sweep_with_archive_and_cursor<
     C: tinycloud_core::sea_orm::ConnectionTrait + tinycloud_core::sea_orm::TransactionTrait,
 >(
+    conn: &C,
+    retention: &config::RetentionConfig,
+    archive_store: Option<&dyn tinycloud_core::db::ReadAuditArchiveStore>,
+    archive_provider: Option<&dyn tinycloud_core::at_rest::DataKeyProvider>,
+    purge_fence: Option<&tinycloud_core::space_purge_fence::SpacePurgeFence>,
+    parent_edge_cursor: &mut Option<(tinycloud_core::hash::Hash, tinycloud_core::hash::Hash)>,
+    delegation_cursor: &mut tinycloud_core::db::DelegationPruneCursor,
+) -> bool {
+    run_retention_sweep_with_archive_and_read_pool(
+        conn,
+        conn,
+        retention,
+        archive_store,
+        archive_provider,
+        purge_fence,
+        parent_edge_cursor,
+        delegation_cursor,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_retention_sweep_with_archive_and_read_pool<
+    R: tinycloud_core::sea_orm::ConnectionTrait,
+    C: tinycloud_core::sea_orm::ConnectionTrait + tinycloud_core::sea_orm::TransactionTrait,
+>(
+    read_conn: &R,
     conn: &C,
     retention: &config::RetentionConfig,
     archive_store: Option<&dyn tinycloud_core::db::ReadAuditArchiveStore>,
@@ -4377,7 +4473,8 @@ async fn run_retention_sweep_with_archive_and_cursor<
     } else {
         tinycloud_core::db::ReadInvocationPruneScope::Unreferenced
     };
-    if !run_retention_sweep_with_cursor(
+    if !run_retention_sweep_with_cursor_and_read_pool(
+        read_conn,
         conn,
         retention,
         read_invocation_scope,
