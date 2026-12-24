@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.26.60](https://github.com/TinyCloudLabs/tinycloud-node/compare/v1.26.59...v1.26.60) - 2026-12-24
+
+### Changed
+
+- *(policy)* The authorization graph, delegation status and renewal read the state of a policy root from the root registry together with the `revocation` table. `/delegation/status` returns a null `effective_expiry` for a revoked root and for the grants under it. No migration and no new setting ([#953](https://github.com/TinyCloudLabs/tinycloud-node/pull/953))
+
 ## [1.26.59](https://github.com/TinyCloudLabs/tinycloud-node/compare/v1.26.58...v1.26.59) - 2026-12-24
 
 ### Changed
