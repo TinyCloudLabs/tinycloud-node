@@ -2950,7 +2950,9 @@ fn build_rocket(inputs: RocketBuildInputs<'_>) -> Rocket<Build> {
                     let provider_ref = archive_provider.as_deref();
                     let fence_ref = archive_purge_fence.as_deref();
                     let mut parent_edge_cursor = None;
-                    let mut delegation_cursor = Default::default();
+                    let mut delegation_cursor =
+                        tinycloud_core::db::DelegationPruneCursor::default()
+                            .keep_revoked_until_expiry(replication_enabled);
                     tokio::pin!(shutdown);
                     if !retention_start_delay(RETENTION_START_DELAY, &mut shutdown).await {
                         return;

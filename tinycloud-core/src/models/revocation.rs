@@ -805,7 +805,10 @@ pub(crate) async fn control_proof_decision_at_with_encryption<C: ConnectionTrait
 /// The persisted canonical identity of a delegation CID: its alias row's
 /// canonical hash, or the CID itself when it has no alias row (a canonical CID,
 /// or a graph row created directly by unit tests).
-async fn canonical_identity<C: ConnectionTrait>(db: &C, id: Hash) -> Result<Hash, DbErr> {
+pub(crate) async fn canonical_identity<C: ConnectionTrait>(
+    db: &C,
+    id: Hash,
+) -> Result<Hash, DbErr> {
     Ok(delegation_cid_alias::Entity::find_by_id(id)
         .one(db)
         .await?
