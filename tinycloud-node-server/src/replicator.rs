@@ -75,6 +75,10 @@ const PAGE_LIMIT: u64 = 100;
 /// Largest log page answer a pull reads. A page past it is asked for again
 /// with fewer entries.
 const MAX_LOG_PAGE_BYTES: usize = 32 * 1024 * 1024;
+/// Largest refusal of a log page a pull reads, and the revocations it applies
+/// from one.
+const MAX_REFUSAL_BYTES: usize = 1024 * 1024;
+const MAX_REFUSAL_REVOCATIONS: usize = 32;
 /// Longest wait between two retries of one pending `auth` entry.
 const MAX_PENDING_RETRY_DELAY_SECS: i64 = 600;
 
@@ -168,6 +172,14 @@ pub struct LogResponse {
     pub auth_objects: Vec<LogAuthObject>,
 }
 
+/// Refusal of a log page to a host whose approval the owner revoked: the
+/// signed revocations, so that host learns of them.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RevokedResponse {
+    pub revocations: Vec<String>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PeerSyncOutcome {
@@ -198,10 +210,12 @@ pub struct SyncSpaceReport {
 }
 
 /// Whether a requesting host may pull a space's log.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PeerAuthorization {
     Authorized,
     Denied,
+    /// The owner revoked the host's approval. Holds the signed revocations.
+    Revoked(Vec<Vec<u8>>),
     /// The answer needs a Registry v2 lookup and the requester spent its
     /// lookup budget.
     RateLimited,
@@ -376,8 +390,24 @@ impl Replicator {
         )
     }
 
+    /// The signed revocations when the owner of `space` revoked their
+    /// approval of `peer_did` as a host and gave no other. This wins over a
+    /// static peer entry and over the registry. An answer that cannot be read
+    /// counts as revoked.
+    async fn revoked_approval(&self, space: &SpaceId, peer_did: &str) -> Option<Vec<Vec<u8>>> {
+        self.inner
+            .tinycloud
+            .revoked_host_approval(space, peer_did)
+            .await
+            .unwrap_or_else(|_| {
+                tracing::info!("could not read host approvals");
+                Some(Vec::new())
+            })
+    }
+
     /// Check whether `peer_did` holds a host delegation for `space`, is a
-    /// static peer for it, or is registered for it in Registry v2.
+    /// static peer for it, or is registered for it in Registry v2. A peer
+    /// whose host delegation was revoked needs a new one.
     pub async fn is_authorized_peer_for_space(
         &self,
         space: &SpaceId,
@@ -391,6 +421,9 @@ impl Replicator {
             .unwrap_or(false)
         {
             return PeerAuthorization::Authorized;
+        }
+        if let Some(revocations) = self.revoked_approval(space, peer_did).await {
+            return PeerAuthorization::Revoked(revocations);
         }
         let space_str = space.to_string();
         if self
@@ -449,7 +482,13 @@ impl Replicator {
             }
         }
 
-        peers.into_iter().collect()
+        let mut discovered = Vec::with_capacity(peers.len());
+        for (did, url) in peers {
+            if self.revoked_approval(space, &did).await.is_none() {
+                discovered.push((did, url));
+            }
+        }
+        discovered
     }
 
     pub async fn sync_space_once(&self, space: &SpaceId) -> Result<SyncSpaceReport> {
@@ -993,6 +1032,11 @@ impl Replicator {
         if resp.status() == reqwest::StatusCode::GONE {
             return Ok(None);
         }
+        if resp.status() == reqwest::StatusCode::FORBIDDEN {
+            let body = read_log_page_body(resp, MAX_REFUSAL_BYTES).await?;
+            self.apply_refusal(&body).await?;
+            bail!("peer log HTTP 403 Forbidden");
+        }
         if !resp.status().is_success() {
             bail!("peer log HTTP {}", resp.status());
         }
@@ -1003,6 +1047,31 @@ impl Replicator {
             bail!("peer log page has more than the {limit} entries asked for");
         }
         Ok(Some(page))
+    }
+
+    /// Apply the revocations a peer's refusal names: they ended this node's
+    /// approval, and it gets no log entry with them any more. Each is checked
+    /// like one from the log. An answer without any is an ordinary refusal.
+    async fn apply_refusal(&self, body: &[u8]) -> Result<()> {
+        let Ok(refusal) = serde_json::from_slice::<RevokedResponse>(body) else {
+            return Ok(());
+        };
+        let tinycloud = &self.inner.tinycloud;
+        for raw in refusal.revocations.iter().take(MAX_REFUSAL_REVOCATIONS) {
+            let Ok(bytes) = base64::decode_config(raw, base64::URL_SAFE_NO_PAD) else {
+                continue;
+            };
+            let id = tinycloud_core::hash::hash(&bytes);
+            let stored = tinycloud.load_auth_object_bytes("revocation", id).await?;
+            if stored.is_some() {
+                continue;
+            }
+            match tinycloud.apply_replicated_revocation(&bytes).await {
+                Ok(_) => tracing::info!("applied a revocation of this node's approval"),
+                Err(_) => tracing::info!("revocation in a peer's refusal not applied"),
+            }
+        }
+        Ok(())
     }
 
     /// The first page of a log the peer started again for `space`, verified

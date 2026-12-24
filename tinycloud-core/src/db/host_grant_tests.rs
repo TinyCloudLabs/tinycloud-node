@@ -788,3 +788,91 @@ async fn a_policy_session_does_not_pass_on_hosting() {
     }
     assert!(is_host(&k.db, &k.space, &k.peer).await);
 }
+
+async fn is_approval_revoked(k: &Keys) -> bool {
+    k.db.revoked_host_approval(&k.space, &k.peer)
+        .await
+        .unwrap()
+        .is_some()
+}
+
+/// A peer whose approval the owner revoked stays out until a new approval.
+#[tokio::test]
+async fn a_revoked_approval_stands_until_a_new_one() {
+    let k = keys().await;
+    assert!(!is_approval_revoked(&k).await);
+    let grant = Grant::new(&k.owner, &k.peer, &k.space).sign();
+    store(&k.db, &grant).await;
+    assert!(!is_approval_revoked(&k).await);
+    revoke(&k.db, &k.owner, &grant).await;
+    // The answer carries the owner's revocation, also when the peer is named
+    // by its key URL.
+    let signed = revocation::Entity::find().one(&k.db.conn).await.unwrap();
+    let signed = Some(vec![signed.unwrap().serialization]);
+    let key_url = format!("{}#{}", k.peer, k.peer.rsplit(':').next().unwrap());
+    for peer in [&k.peer, &key_url] {
+        let revocations = k.db.revoked_host_approval(&k.space, peer).await.unwrap();
+        assert_eq!(revocations, signed);
+    }
+
+    let other_peer = did(&JWK::generate_ed25519().unwrap());
+    let other_space = space_of(&k.session);
+    for (space, peer) in [(&k.space, &other_peer), (&other_space, &k.peer)] {
+        let revocations = k.db.revoked_host_approval(space, peer).await.unwrap();
+        assert!(revocations.is_none());
+    }
+
+    store(&k.db, &Grant::new(&k.owner, &k.peer, &k.space).sign()).await;
+    assert!(!is_approval_revoked(&k).await);
+}
+
+/// An approval that only ran out, or whose session was signed out, was not
+/// taken back from the peer.
+#[tokio::test]
+async fn an_ended_approval_is_not_a_revoked_one() {
+    let k = keys().await;
+    let mut expired = Grant::new(&k.owner, &k.peer, &k.space);
+    expired.expires = now() - 5;
+    store(&k.db, &expired.sign()).await;
+    assert!(!is_approval_revoked(&k).await);
+
+    let parent = Grant::new(&k.owner, &did(&k.session), &k.space).sign();
+    store(&k.db, &parent).await;
+    let mut child = Grant::new(&k.session, &k.peer, &k.space);
+    child.proof = vec![cid(&parent)];
+    child.expires = now() + 300;
+    let child = child.sign();
+    store(&k.db, &child).await;
+    revoke(&k.db, &k.owner, &parent).await;
+    assert!(!is_host(&k.db, &k.space, &k.peer).await);
+    assert!(!is_approval_revoked(&k).await);
+
+    revoke(&k.db, &k.session, &child).await;
+    assert!(is_approval_revoked(&k).await);
+}
+
+/// Only an approval that let the peer host the space can be taken back: not
+/// a restricted grant, and not one that does not end at the space's owner.
+#[tokio::test]
+async fn revoking_a_grant_that_was_no_approval_changes_nothing() {
+    let k = keys().await;
+    let mut restricted = Grant::new(&k.owner, &k.peer, &k.space);
+    restricted.caveats = json!({"only": "sometimes"});
+    let restricted = restricted.sign();
+    store(&k.db, &restricted).await;
+    revoke(&k.db, &k.owner, &restricted).await;
+    assert!(!is_approval_revoked(&k).await);
+
+    let other = did(&k.session);
+    store(&k.db, &Grant::new(&k.owner, &other, &k.space).sign()).await;
+    let foreign = Grant::new(&k.owner, &k.peer, &k.space).sign();
+    store(&k.db, &foreign).await;
+    delegation::Entity::update_many()
+        .col_expr(delegation::Column::Delegator, Expr::value(other))
+        .filter(delegation::Column::Id.eq(crate::hash::hash(&foreign)))
+        .exec(&k.db.conn)
+        .await
+        .unwrap();
+    revoke(&k.db, &k.session, &foreign).await;
+    assert!(!is_approval_revoked(&k).await);
+}
