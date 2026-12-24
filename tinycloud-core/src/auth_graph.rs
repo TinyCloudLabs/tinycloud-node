@@ -1889,6 +1889,15 @@ impl AuthGraphSnapshot {
         ordered
     }
 
+    /// The latest signed start time of `start` and its ancestors: none of them
+    /// is in force before it. `None` when no delegation in the chain has one.
+    pub(crate) fn latest_start(&self, start: &Hash) -> Option<time::OffsetDateTime> {
+        self.chain_ids_from(start)
+            .iter()
+            .filter_map(|id| self.delegation(id)?.not_before)
+            .max()
+    }
+
     /// Whether a direct parent of `start` is revoked.
     pub(crate) fn has_revoked_parent(&self, start: &Hash) -> bool {
         self.parents

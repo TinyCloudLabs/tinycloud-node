@@ -2,6 +2,9 @@
 #[path = "db/cacao_terminal_mode_tests.rs"]
 mod cacao_terminal_mode_tests;
 #[cfg(test)]
+#[path = "db/chain_start_tests.rs"]
+mod chain_start_tests;
+#[cfg(test)]
 #[path = "db/epoch_append_tests.rs"]
 mod epoch_append_tests;
 #[cfg(test)]
@@ -1367,16 +1370,18 @@ where
     where
         C: ConnectionTrait,
     {
-        self.delegation_effective_expiry_on(&self.conn, target, verifier_now)
+        self.delegation_window_on(&self.conn, target, verifier_now)
             .await
+            .map(|(_, end)| end)
     }
 
-    async fn delegation_effective_expiry_on<D: ConnectionTrait>(
+    /// The latest signed start in the chain of `target`, and its effective end.
+    async fn delegation_window_on<D: ConnectionTrait>(
         &self,
         conn: &D,
         target: Hash,
         verifier_now: i64,
-    ) -> Result<Option<i64>, crate::renewal::RenewalStoreError> {
+    ) -> Result<(Option<OffsetDateTime>, Option<i64>), crate::renewal::RenewalStoreError> {
         let effective_root = crate::models::revocation::target_for_cid(conn, target)
             .await?
             .map_or(target, |delegation| delegation.id);
@@ -1403,7 +1408,10 @@ where
                 crate::renewal::RenewalStoreError::InvalidInput
             }
         })?;
-        Ok(snapshot.effective_expiry(&effective_root))
+        Ok((
+            snapshot.latest_start(&effective_root),
+            snapshot.effective_expiry(&effective_root),
+        ))
     }
 }
 
@@ -4466,9 +4474,7 @@ where
             tx.commit().await?;
             return Ok(None);
         };
-        let expiry = self
-            .delegation_effective_expiry_on(&tx, target, verifier_now)
-            .await?;
+        let (_, expiry) = self.delegation_window_on(&tx, target, verifier_now).await?;
         after_expiry.await;
         let history = crate::renewal::renewal_history(
             &tx,
@@ -4557,8 +4563,8 @@ where
 
         let now = OffsetDateTime::from_unix_timestamp(verifier_now)
             .map_err(|error| DbErr::Custom(error.to_string()))?;
-        let effective_expiry = self
-            .delegation_effective_expiry_on(conn, target, now.unix_timestamp())
+        let (latest_start, effective_expiry) = self
+            .delegation_window_on(conn, target, now.unix_timestamp())
             .await?;
         match effective_expiry {
             Some(end) if now.unix_timestamp() >= end => {
@@ -4567,11 +4573,7 @@ where
             Some(_) => {}
             None => return Ok(Some(DelegationStatus::Unavailable)),
         }
-        if delegation
-            .not_before
-            .map(|not_before| now < not_before)
-            .unwrap_or(false)
-        {
+        if latest_start.is_some_and(|start| now < start) {
             return Ok(Some(DelegationStatus::Unavailable));
         }
         Ok(Some(DelegationStatus::Active))
@@ -9804,6 +9806,24 @@ fn decode_stored_delegation(serialization: Vec<u8>) -> Result<Delegation, DbErr>
     Ok(SerializedEvent(info, serialization))
 }
 
+/// Those of `rows` inside their own signed time at `now` and not ahead of the
+/// latest start in their chain.
+async fn ids_in_force<C: ConnectionTrait>(
+    db: &C,
+    rows: &[delegation::Model],
+    now: OffsetDateTime,
+) -> Result<HashSet<Hash>, DbErr> {
+    let ids = rows
+        .iter()
+        .filter(|row| {
+            row.expiry.is_none_or(|end| end > now) && row.not_before.is_none_or(|n| n <= now)
+        })
+        .map(|row| row.id)
+        .collect::<Vec<_>>();
+    let waiting = revocation::with_ancestor_not_started(db, &ids, now).await?;
+    Ok(ids.into_iter().filter(|id| !waiting.contains(id)).collect())
+}
+
 async fn get_valid_delegations<C: ConnectionTrait, S: StorageSetup, K: Secrets>(
     db: &C,
     space_id: &SpaceId,
@@ -9822,14 +9842,14 @@ async fn get_valid_delegations<C: ConnectionTrait, S: StorageSetup, K: Secrets>(
             .into_iter()
             .unzip();
     let now = time::OffsetDateTime::now_utc();
+    let in_force = ids_in_force(db, &dels, now).await?;
     dels.into_iter()
         .zip(abilities)
         .filter_map(|(del, ability)| {
             // `delegations_touching_space` has already narrowed this to the
             // delegations whose resources fall in the space's prefix range;
             // the space check below is the exact filter over that superset.
-            if del.expiry.map(|e| e > now).unwrap_or(true)
-                && del.not_before.map(|n| n <= now).unwrap_or(true)
+            if in_force.contains(&del.id)
                 && ability.iter().any(|a| a.resource.space() == Some(space_id))
             {
                 let serialization = match crate::encryption::maybe_decrypt(
@@ -10804,6 +10824,7 @@ async fn get_filtered_delegations<C: ConnectionTrait, S: StorageSetup, K: Secret
             .into_iter()
             .unzip();
     let now = time::OffsetDateTime::now_utc();
+    let in_force = ids_in_force(db, &dels, now).await?;
 
     // Extract filter values
     let direction = filters.and_then(|f| f.direction.as_deref());
@@ -10814,9 +10835,7 @@ async fn get_filtered_delegations<C: ConnectionTrait, S: StorageSetup, K: Secret
         .zip(abilities)
         .filter_map(|(del, ability)| {
             // Time validity check
-            if !(del.expiry.map(|e| e > now).unwrap_or(true)
-                && del.not_before.map(|n| n <= now).unwrap_or(true))
-            {
+            if !in_force.contains(&del.id) {
                 return None;
             }
 
@@ -10905,6 +10924,12 @@ async fn get_delegation_chain<C: ConnectionTrait, S: StorageSetup, K: Secrets>(
     let mut chain = Vec::new();
     let mut current_hash = start_hash;
     let now = time::OffsetDateTime::now_utc();
+    if !revocation::with_ancestor_not_started(db, &[start_hash], now)
+        .await?
+        .is_empty()
+    {
+        return Ok(chain);
+    }
 
     // Traverse the chain following parent relationships
     loop {

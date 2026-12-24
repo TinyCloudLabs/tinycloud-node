@@ -771,7 +771,7 @@ export interface CreateDelegationParams {
 ## Delegation Chain Rules
 
 1. **Expiry**: Child delegation expiry must be <= parent delegation expiry
-2. **Not Before**: Child not_before must be >= parent not_before
+2. **Not Before**: A child may leave not_before out; if it has one, it must be >= parent not_before. A delegation is usable from the latest not_before in its chain, its own included. `/info` lists this as `delegation-inherited-start-v1`
 3. **DID Match**: Server matches `delegatee == delegator` exactly (DID string match)
 4. **Path Scope**: Child path must be within parent path scope
 5. **Actions**: Child actions must be subset of parent actions

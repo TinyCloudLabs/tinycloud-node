@@ -979,9 +979,9 @@ async fn validate_grant<C: ConnectionTrait>(
                     .or(parent.expiry);
                 if check_time
                     && (effective_expiry.is_some_and(|expiry| verifier_now >= expiry)
-                        || parent
-                            .not_before
-                            .is_some_and(|not_before| verifier_now < not_before))
+                        || graph
+                            .latest_start(&parent.id)
+                            .is_some_and(|start| verifier_now < start))
                 {
                     return Err(DelegationError::InvalidTime.into());
                 }
@@ -1044,10 +1044,12 @@ async fn validate_grant<C: ConnectionTrait>(
                         (Some(_), None) => false,
                         (Some(parent_end), Some(child_end)) => child_end <= parent_end,
                     };
-                    // not_before: child must become valid at or after parent (None = valid immediately)
+                    // not_before: a signed child start must be at or after the parent's
                     let not_before_valid = match (&p.not_before, &delegation.not_before) {
                         (None, _) => true, // parent valid immediately, any child not_before is valid
-                        (Some(_), None) => false, // parent has restriction but child claims immediate validity
+                        // The child follows the latest start in its chain, which
+                        // every use checks. A policy session signs its own start.
+                        (Some(_), None) => !policy_session,
                         (Some(pnbf), Some(dnbf)) => *dnbf >= *pnbf, // child must become valid at or after parent
                     };
 
@@ -1992,11 +1994,12 @@ fn validate_policy_descendant(
             return Err(PolicyDescendantError::ExpiryExceedsParent);
         }
     }
-    if let (Some(parent_not_before), Some(child_not_before)) = (parent.not_before, child.not_before)
+    // A policy descendant signs its own start.
+    if parent
+        .not_before
+        .is_some_and(|start| child.not_before.is_none_or(|child| child <= start))
     {
-        if child_not_before <= parent_not_before {
-            return Err(PolicyDescendantError::NotBeforePrecedesParent);
-        }
+        return Err(PolicyDescendantError::NotBeforePrecedesParent);
     }
     let TinyCloudDelegation::Ucan(ucan) = &child.delegation else {
         return Err(PolicyDescendantError::InvalidFact);
