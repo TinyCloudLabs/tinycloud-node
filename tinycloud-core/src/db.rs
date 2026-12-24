@@ -22606,13 +22606,14 @@ mod test {
         let after = |millis: i64| Some(now + time::Duration::milliseconds(millis));
         let id = |label: &str| crate::hash::hash(format!("tc4849-{label}").as_bytes());
         // `(label, signed end in ms, parents)`: ancestors, then listed grants.
-        let ancestors: [(&str, Option<i64>, &[&str]); 6] = [
+        let ancestors: [(&str, Option<i64>, &[&str]); 7] = [
             ("open", None, &[]),
             ("early", Some(60_000), &[]),
             ("early-fraction", Some(60_200), &[]),
             ("late", Some(600_000), &[]),
             ("late-under-early", Some(500_000), &["early"]),
             ("revoked-parent", Some(600_000), &[]),
+            ("revoked-policy-root", Some(600_000), &[]),
         ];
         // The last field is the expected listed end in ms.
         type Case = (
@@ -22622,7 +22623,7 @@ mod test {
             &'static str,
             Option<i64>,
         );
-        let cases: [Case; 13] = [
+        let cases: [Case; 16] = [
             ("own", Some(300_000), &[], "active", Some(300_000)),
             (
                 "own-first",
@@ -22698,7 +22699,30 @@ mod test {
                 "ancestor_revoked",
                 Some(300_000),
             ),
+            // Revoked in the root registry, without a `revocation` row.
+            (
+                "listed-policy-root",
+                Some(300_000),
+                &[],
+                "revoked",
+                Some(300_000),
+            ),
+            (
+                "under-policy-root",
+                Some(300_000),
+                &["revoked-policy-root"],
+                "revoked",
+                Some(300_000),
+            ),
+            (
+                "no-end-under-policy-root",
+                None,
+                &["revoked-policy-root"],
+                "revoked",
+                None,
+            ),
         ];
+        let policy_roots = ["revoked-policy-root", "listed-policy-root"];
         let rows = ancestors
             .iter()
             .map(|(label, end, parents)| (*label, *end, *parents, OTHER, OTHER))
@@ -22715,7 +22739,12 @@ mod test {
                 expiry: Set(end.and_then(after)),
                 issued_at: Set(Some(now - time::Duration::hours(1))),
                 not_before: Set(None),
-                facts: Set(None),
+                facts: Set(policy_roots.contains(&label).then(|| {
+                    crate::types::Facts(std::collections::BTreeMap::from([(
+                        "xyz.tinycloud.policy/root-profile".to_string(),
+                        serde_json::json!({ "role": "policy-authority" }),
+                    )]))
+                })),
                 serialization: Set(label.as_bytes().to_vec()),
                 serialization_format: Set(0),
                 first_seen_at: Default::default(),
@@ -22740,6 +22769,26 @@ mod test {
                 revoked: Set(id(label)),
                 serialization: Set(vec![1]),
                 revoked_at: Set(Some(now)),
+            }
+            .insert(&db.conn)
+            .await
+            .unwrap();
+        }
+
+        for label in policy_roots {
+            crate::models::policy_v3_root::ActiveModel {
+                root_cid: Set(id(label).to_cid(0x55).to_string()),
+                policy_cid: Set("policy".to_string()),
+                role: Set("policy-authority".to_string()),
+                authorization_bytes: Set(vec![1]),
+                status_checkpoint_bytes: Set(None),
+                previous_checkpoint_digest_hex: Set(None),
+                status_sequence: Set(0),
+                admission_epoch: Set(0),
+                status_checked_at: Set(None),
+                status_fresh_until: Set(None),
+                revoked_at: Set(Some("2026-12-24T00:00:00Z".to_string())),
+                revocation_bytes: Set(None),
             }
             .insert(&db.conn)
             .await
