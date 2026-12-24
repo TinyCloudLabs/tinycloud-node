@@ -548,7 +548,7 @@ async fn every_parent_has_to_have_started(db: Db) {
             }
         }
         // Two proofs on one request, one of them started.
-        let other = store(&db, &child(&[get.clone()], &[started], None)).await;
+        let other = store(&db, &child(std::slice::from_ref(&get), &[started], None)).await;
         let cap = capability(&get);
         let proofs = [cid(&other), cid(&unsigned)];
         for (now, accepted) in [(ahead - 1, false), (ahead, true)] {
