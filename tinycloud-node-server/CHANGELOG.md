@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.26.59](https://github.com/TinyCloudLabs/tinycloud-node/compare/v1.26.58...v1.26.59) - 2026-12-24
+
+### Changed
+
+- *(replication)* A request from another node is a token that node signs for itself, without a parent, and valid for at most 5 minutes from its start. Nodes already sign their requests this way, for one minute, so running nodes need no change ([#949](https://github.com/TinyCloudLabs/tinycloud-node/pull/949))
+
 ## [1.26.58](https://github.com/TinyCloudLabs/tinycloud-node/compare/v1.26.57...v1.26.58) - 2026-12-24
 
 ### Changed
