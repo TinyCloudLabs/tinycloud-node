@@ -5054,6 +5054,29 @@ where
         Ok(false)
     }
 
+    /// The signed revocations that ended `peer_did`'s approval as a host of
+    /// `space`. `None` when it was never revoked or another approval is
+    /// active.
+    pub async fn revoked_host_approval(
+        &self,
+        space: &SpaceId,
+        peer_did: &str,
+    ) -> Result<Option<Vec<Vec<u8>>>, DbErr> {
+        let peer_did = peer_did.split('#').next().unwrap_or(peer_did);
+        let revocations = crate::host_grant::approval_revocations(
+            &self.conn,
+            self.encryption.as_ref(),
+            space,
+            peer_did,
+            OffsetDateTime::now_utc(),
+        )
+        .await?;
+        if revocations.is_some() && self.has_active_host_delegation(space, peer_did).await? {
+            return Ok(None);
+        }
+        Ok(revocations)
+    }
+
     /// Apply a raw signed delegation pulled from a replication peer without
     /// re-originating a local `auth` log entry.
     pub async fn apply_replicated_delegation(

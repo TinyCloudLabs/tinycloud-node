@@ -9,7 +9,7 @@ use crate::{
     auth_graph::{AuthGraphSnapshot, ChainTraversalError},
     encryption::ColumnEncryption,
     hash::Hash,
-    models::{abilities, delegation, invocation},
+    models::{abilities, delegation, invocation, revocation},
     renewal::RenewalNodeIdentity,
     types::{Caveats, Resource},
     util::{Capability, DelegationInfo},
@@ -19,6 +19,7 @@ use sea_orm::{
     ColumnTrait, ConnectionTrait, DbBackend, DbErr, EntityTrait, Order, QueryFilter, QueryOrder,
     QuerySelect,
 };
+use std::collections::BTreeMap;
 use time::OffsetDateTime;
 use tinycloud_auth::{identity::did_principal_matches, resource::SpaceId};
 
@@ -177,6 +178,86 @@ fn covers(
         && is_host_resource(&ability.resource, space)
         && is_unrestricted(&ability.caveats)
         && !delegation::model_has_profile(row, encryption)
+}
+
+/// The signed revocations of the stored delegations that let `peer_did` host
+/// `space`, one for each, under any stored encoding; `None` when none of them
+/// was revoked.
+///
+/// Only the approval of the peer counts, not a revocation further up its
+/// chain: signing out the session an approval was made with says nothing
+/// about the peer. Like a grant that is in force, the approval has to end at
+/// the space's owner. One that cannot be read in full counts as revoked, so
+/// the list can be empty.
+pub(crate) async fn approval_revocations<C: ConnectionTrait>(
+    db: &C,
+    encryption: Option<&ColumnEncryption>,
+    space: &SpaceId,
+    peer_did: &str,
+    now: OffsetDateTime,
+) -> Result<Option<Vec<Vec<u8>>>, DbErr> {
+    let rows = delegation::Entity::find()
+        .find_also_related(abilities::Entity)
+        .filter(delegation::Column::Delegatee.eq(peer_did))
+        .filter(abilities::Column::Ability.eq(HOST_ABILITY))
+        .filter(abilities::Column::Resource.eq(format!("{space}/space")))
+        .filter(revocation::unrevoked_condition().not())
+        .order_by(
+            Expr::col((delegation::Entity, delegation::Column::Id)),
+            Order::Asc,
+        )
+        .limit(HOST_GRANT_PAGE_ROWS)
+        .all(db)
+        .await?;
+    let mut unread = rows.len() as u64 == HOST_GRANT_PAGE_ROWS;
+    let mut revoked = Vec::new();
+    let covers = |row: &delegation::Model, ability: &abilities::Model| {
+        covers(space, encryption, row, ability)
+    };
+    let owner = space.did().to_string();
+    let mut checked = 0;
+    for (row, ability) in &rows {
+        if !ability.as_ref().is_some_and(|ability| covers(row, ability)) {
+            continue;
+        }
+        if checked == MAX_HOST_GRANT_CHECKS {
+            unread = true;
+            break;
+        }
+        checked += 1;
+        let graph = match AuthGraphSnapshot::load_with_options(
+            db,
+            &[row.id],
+            None,
+            now.unix_timestamp(),
+            encryption,
+            &[],
+        )
+        .await
+        {
+            Ok(graph) => graph,
+            Err(ChainTraversalError::Db(error)) => return Err(error),
+            Err(ChainTraversalError::LimitExceeded) => {
+                unread = true;
+                continue;
+            }
+        };
+        if graph.has_covering_chain([row.id], covers, |row| {
+            did_principal_matches(&owner, &row.delegator)
+        }) {
+            revoked.push(row.id);
+        }
+    }
+    if revoked.is_empty() && !unread {
+        return Ok(None);
+    }
+    let mut revocations = BTreeMap::new();
+    for (id, row) in revocation::effective_rows(db, &revoked).await? {
+        revocations
+            .entry(Vec::<u8>::from(id))
+            .or_insert(row.serialization);
+    }
+    Ok(Some(revocations.into_values().collect()))
 }
 
 /// Whether nothing in the chain of `id` is revoked, out of time or signed

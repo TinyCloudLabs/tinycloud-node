@@ -25,8 +25,8 @@ use tokio_util::compat::FuturesAsyncReadCompatExt;
 
 use crate::auth_guards::STREAM_MAX_CHUNK_SIZE;
 use crate::replicator::{
-    HeadResponse, LogAuthObject, LogResponse, PeerAuthorization, Replicator, SyncSpaceReport,
-    MAX_REPLICATED_BLOB_BYTES,
+    HeadResponse, LogAuthObject, LogResponse, PeerAuthorization, Replicator, RevokedResponse,
+    SyncSpaceReport, MAX_REPLICATED_BLOB_BYTES,
 };
 use crate::routes::admin::AdminAuth;
 use crate::TinyCloud;
@@ -99,11 +99,39 @@ impl<'r> FromRequest<'r> for PeerHostAuth {
     }
 }
 
+type Refusal = (Status, &'static str);
+
+/// Why a peer gets no log page.
+#[derive(rocket::Responder)]
+pub enum LogRefusal {
+    Plain(Refusal),
+    /// The owner revoked the peer's approval. It gets the signed revocations
+    /// and nothing else of the space.
+    Revoked((Status, Json<RevokedResponse>)),
+}
+
+impl From<Refusal> for LogRefusal {
+    fn from(refusal: Refusal) -> Self {
+        Self::Plain(refusal)
+    }
+}
+
+impl From<LogRefusal> for Refusal {
+    fn from(refusal: LogRefusal) -> Self {
+        match refusal {
+            LogRefusal::Plain(refusal) => refusal,
+            LogRefusal::Revoked((status, _)) => (status, NOT_AUTHORIZED),
+        }
+    }
+}
+
+const NOT_AUTHORIZED: &str = "Peer is not authorized for this space";
+
 async fn authorize_peer_for_space(
     peer: &PeerHostAuth,
     space_str: &str,
     replicator: &Replicator,
-) -> Result<SpaceId, (Status, &'static str)> {
+) -> Result<SpaceId, LogRefusal> {
     let space: SpaceId = space_str
         .parse()
         .map_err(|_| (Status::BadRequest, "Invalid space ID"))?;
@@ -123,20 +151,30 @@ async fn authorize_peer_for_space(
         return Err((
             Status::Forbidden,
             "UCAN capability does not authorize host replication for requested space",
-        ));
+        )
+            .into());
     }
     match replicator
         .is_authorized_peer_for_space(&space, &peer.peer_did)
         .await
     {
         PeerAuthorization::Authorized => Ok(space),
-        PeerAuthorization::Denied => {
-            Err((Status::Forbidden, "Peer is not authorized for this space"))
+        PeerAuthorization::Denied => Err((Status::Forbidden, NOT_AUTHORIZED).into()),
+        PeerAuthorization::Revoked(revocations) => {
+            let revocations = revocations
+                .iter()
+                .map(|raw| base64::encode_config(raw, base64::URL_SAFE_NO_PAD))
+                .collect();
+            Err(LogRefusal::Revoked((
+                Status::Forbidden,
+                Json(RevokedResponse { revocations }),
+            )))
         }
         PeerAuthorization::RateLimited => Err((
             Status::TooManyRequests,
             "Too many peer lookups for this host; retry later",
-        )),
+        )
+            .into()),
     }
 }
 
@@ -160,7 +198,9 @@ pub async fn get_space_head(
 /// page comes with a head signed for its own last entry, so the puller can
 /// check the whole page before applying any of it. The signed delegation and
 /// revocation bytes its `auth` entries name are loaded from their tables and
-/// sent alongside. `410 Gone` when entries after `after_seq` were pruned.
+/// sent alongside. `410 Gone` when entries after `after_seq` were pruned. A
+/// peer whose approval the owner revoked gets `403` with the signed
+/// revocations ([`RevokedResponse`]) and no entry.
 #[rocket::get("/replication/spaces/<space>/log?<after_seq>&<limit>")]
 pub async fn get_space_log(
     peer: PeerHostAuth,
@@ -169,7 +209,7 @@ pub async fn get_space_log(
     limit: Option<u64>,
     tinycloud: &State<TinyCloud>,
     replicator: &State<Replicator>,
-) -> Result<Json<LogResponse>, (Status, &'static str)> {
+) -> Result<Json<LogResponse>, LogRefusal> {
     let space = authorize_peer_for_space(&peer, space, replicator).await?;
     let space_str = space.to_string();
     let signer = tinycloud.host_signer();
@@ -198,7 +238,8 @@ pub async fn get_space_log(
         return Err((
             Status::Gone,
             "Host log entries after this sequence were pruned",
-        ));
+        )
+            .into());
     }
 
     let head = match entries.last() {

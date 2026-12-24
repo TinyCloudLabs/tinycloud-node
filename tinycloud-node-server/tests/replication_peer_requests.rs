@@ -1,4 +1,4 @@
-//! Which requests a node accepts for replication.
+//! Which requests and which peers a node accepts for replication.
 use rocket::{
     figment::{providers::Serialized, Figment},
     http::{Header, Status},
@@ -7,7 +7,10 @@ use rocket::{
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use time::OffsetDateTime;
-use tinycloud::config::Config;
+use tinycloud::{
+    config::{Config, StaticPeerConfig},
+    replicator::Replicator,
+};
 use tinycloud_auth::{
     ipld_core::cid::Cid,
     resolver::DID_METHODS,
@@ -92,7 +95,7 @@ struct Node {
 }
 
 impl Node {
-    async fn new(seed: u8) -> Self {
+    async fn new(seed: u8, peers: Vec<StaticPeerConfig>) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let mut config = Config::default();
         config.storage.datadir = dir.path().into();
@@ -107,6 +110,7 @@ impl Node {
         .unwrap();
         config.replication.enabled = true;
         config.replication.poll_interval_ms = 3_600_000;
+        config.replication.peers = peers;
         let figment = Figment::from(rocket::Config {
             log_level: rocket::config::LogLevel::Off,
             ..rocket::Config::default()
@@ -133,14 +137,24 @@ impl Node {
     }
 
     async fn head(&self, space: &SpaceId, token: &str) -> (Status, String) {
+        self.get(space, "head", token).await
+    }
+
+    async fn get(&self, space: &SpaceId, page: &str, token: &str) -> (Status, String) {
         let response = self
             .client
-            .get(format!("/replication/spaces/{space}/head"))
+            .get(format!("/replication/spaces/{space}/{page}"))
             .header(Header::new("Authorization", format!("Bearer {token}")))
             .dispatch()
             .await;
         let status = response.status();
         (status, response.into_string().await.unwrap_or_default())
+    }
+
+    async fn peers(&self, space: &SpaceId) -> Vec<String> {
+        let replicator = self.client.rocket().state::<Replicator>().unwrap();
+        let peers = replicator.discover_peers(space).await;
+        peers.into_iter().map(|(did, _)| did).collect()
     }
 }
 
@@ -153,11 +167,11 @@ fn space_of(owner: &JWK) -> SpaceId {
     .unwrap()
 }
 
-/// The peer is approved for the space throughout, so only the form of a token
-/// decides below.
+/// The owner's session lets this node and itself host the space, so only the
+/// form of a token decides below.
 #[tokio::test]
 async fn a_peer_request_stands_alone_and_is_short() {
-    let node = Node::new(0xA1).await;
+    let node = Node::new(0xA1, vec![]).await;
     let owner = JWK::generate_ed25519().unwrap();
     let peer = JWK::generate_ed25519().unwrap();
     let peer_did = did(&peer);
@@ -165,6 +179,10 @@ async fn a_peer_request_stands_alone_and_is_short() {
 
     let (approval, approval_cid) = Token::host(&owner, &peer_did, &space).sign();
     node.post("/delegate", &approval).await;
+    let mut stored = Token::host(&peer, &node.did, &space);
+    stored.proof = vec![approval_cid];
+    let (stored, _) = stored.sign();
+    node.post("/delegate", &stored).await;
 
     let request = |start, end| {
         let mut token = Token::host(&peer, &node.did, &space);
@@ -176,27 +194,69 @@ async fn a_peer_request_stands_alone_and_is_short() {
     let (status, body) = node.head(&space, &request(Some(-5), 290)).await;
     assert_eq!(status, Status::Ok, "{body}");
 
-    // An approved node's own request, signed by the code that pulls.
-    let signer = HostSigner::from_seed([0xA2; 32]);
-    let (approval, _) = Token::host(&owner, signer.host_did(), &space).sign();
-    node.post("/delegate", &approval).await;
-    let pull = sign_peer_pull_ucan(&signer, &node.did, &space, 60).unwrap();
-    let (status, body) = node.head(&space, &pull).await;
-    assert_eq!(status, Status::Ok, "{body}");
-
-    let with_parent = |end| {
-        let mut token = Token::host(&peer, &node.did, &space);
-        (token.proof, token.end) = (vec![approval_cid], end);
-        token.sign().0
-    };
+    let mut with_parent = Token::host(&peer, &node.did, &space);
+    with_parent.proof = vec![approval_cid];
+    with_parent.end = 60;
     for (token, case) in [
-        (with_parent(60), "with a parent"),
-        (with_parent(600), "with a parent, long"),
-        (request(Some(-5), 600), "long"),
-        (request(Some(-600), 60), "started long ago"),
-        (request(None, 60), "without a start"),
+        (stored, "a stored grant"),
+        (with_parent.sign().0, "a short grant with a parent"),
+        (request(Some(-5), 600), "a long request"),
+        (request(Some(-600), 60), "a request signed long ago"),
+        (request(None, 60), "a request without a start"),
     ] {
         let (status, _) = node.head(&space, &token).await;
         assert_eq!(status, Status::Unauthorized, "{case}");
     }
+}
+
+/// The owner's word on a peer wins over this node's own list.
+#[tokio::test]
+async fn a_listed_peer_stays_out_after_its_approval_is_revoked() {
+    let signer = HostSigner::from_seed([0xB2; 32]);
+    let peer_did = signer.host_did().to_string();
+    let node = Node::new(
+        0xB1,
+        vec![StaticPeerConfig {
+            did: peer_did.clone(),
+            url: "http://127.0.0.1:9".to_string(),
+            spaces: vec!["*".to_string()],
+        }],
+    )
+    .await;
+    let owner = JWK::generate_ed25519().unwrap();
+    let space = space_of(&owner);
+    let request = || sign_peer_pull_ucan(&signer, &node.did, &space, 60).unwrap();
+
+    // Listed, and nothing said about it by the owner.
+    let (hosted, _) = Token::host(&owner, &node.did, &space).sign();
+    node.post("/delegate", &hosted).await;
+    assert_eq!(node.head(&space, &request()).await.0, Status::Ok);
+    assert_eq!(node.peers(&space).await, [peer_did.as_str()]);
+
+    let (approval, approval_cid) = Token::host(&owner, &peer_did, &space).sign();
+    node.post("/delegate", &approval).await;
+    assert_eq!(node.head(&space, &request()).await.0, Status::Ok);
+
+    let owner_did = did(&owner);
+    let mut revoke = Token::host(&owner, &owner_did, &space);
+    revoke.resource = format!("urn:cid:{approval_cid}");
+    revoke.ability = "tinycloud.delegation/revoke";
+    let (revocation, _) = revoke.sign();
+    node.post("/revoke", &revocation).await;
+    assert_eq!(node.head(&space, &request()).await.0, Status::Forbidden);
+    // The peer still learns why, and gets nothing else.
+    let (status, body) = node.get(&space, "log", &request()).await;
+    assert_eq!(status, Status::Forbidden);
+    let signed = base64::encode_config(&revocation, base64::URL_SAFE_NO_PAD);
+    let body: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(body, json!({ "revocations": [signed] }));
+    assert!(node.peers(&space).await.is_empty());
+    // Other spaces of the same peer are not affected.
+    let elsewhere = space_of(&JWK::generate_ed25519().unwrap());
+    assert_eq!(node.peers(&elsewhere).await, [peer_did.as_str()]);
+
+    let (again, _) = Token::host(&owner, &peer_did, &space).sign();
+    node.post("/delegate", &again).await;
+    assert_eq!(node.head(&space, &request()).await.0, Status::Ok);
+    assert_eq!(node.peers(&space).await, [peer_did.as_str()]);
 }
