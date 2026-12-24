@@ -86,6 +86,16 @@ impl Default for ReadReplayBatchConfig {
     }
 }
 
+impl ReadReplayBatchConfig {
+    /// Most rows one batch may hold. Every entry has the same size, so the
+    /// byte cap is a row cap.
+    fn max_rows(&self) -> usize {
+        self.max_batch_size
+            .min(self.max_batch_bytes / REPLAY_ENTRY_BYTES)
+            .max(1)
+    }
+}
+
 struct ReadReplayCommand {
     key: Hash,
     expires_at: OffsetDateTime,
@@ -442,11 +452,7 @@ async fn run_read_replay_batcher(
     active_flushes: Arc<AtomicUsize>,
     config: ReadReplayBatchConfig,
 ) {
-    // Every entry has the same size, so the byte cap is a row cap.
-    let max_batch = config
-        .max_batch_size
-        .min(config.max_batch_bytes / REPLAY_ENTRY_BYTES)
-        .max(1);
+    let max_batch = config.max_rows();
     loop {
         let mut rx = receiver.lock().await;
         let Some(first) = rx.recv().await else {
@@ -504,10 +510,11 @@ async fn run_read_replay_batcher(
 
         // Drop already-cancelled waiters before deduplicating so a dead caller
         // cannot consume a replay row or falsely reject a live retry.
+        // Their deadlines go with them, so they cannot fail the live callers.
         batch.retain(|cmd| !cmd.result.is_closed());
-        if batch.is_empty() {
+        let Some(batch_deadline) = batch.iter().map(|cmd| cmd.deadline).min() else {
             continue;
-        }
+        };
         if tokio::time::Instant::now() >= batch_deadline {
             // Never sent to Postgres yet, so retryable 503 is exact.
             for cmd in batch {
