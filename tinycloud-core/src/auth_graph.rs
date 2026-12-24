@@ -873,6 +873,7 @@ fn snapshot_query_with_options(
 /// closure whose immutable nodes were resolved from `AuthGraphCache`.
 pub(crate) struct PrimaryValidity {
     pub(crate) revoked: HashSet<Hash>,
+    pub(crate) live_policy_roots: HashSet<Hash>,
     pub(crate) first_seen_at: HashMap<Hash, Option<time::OffsetDateTime>>,
     pub(crate) expiry: HashMap<Hash, Option<time::OffsetDateTime>>,
     pub(crate) renewal_candidates: Vec<RenewalCandidate>,
@@ -1126,11 +1127,30 @@ fn validity_query_with_options(
     query.with(WithClause::new().cte(lookup_cte).to_owned())
 }
 
+/// Take the state of a closure's policy roots from the root registry: add the
+/// revoked ones to `revoked` and return the live ones. Reads nothing for a
+/// closure without a policy root.
+async fn read_policy_roots<C: ConnectionTrait>(
+    db: &C,
+    policy_roots: &[Hash],
+    revoked: &mut HashSet<Hash>,
+) -> Result<HashSet<Hash>, DbErr> {
+    let unknown = policy_roots
+        .iter()
+        .filter(|id| !revoked.contains(id))
+        .copied()
+        .collect::<Vec<_>>();
+    let states = revocation::policy_root_states(db, &unknown).await?;
+    revoked.extend(states.revoked);
+    Ok(states.live)
+}
+
 /// Execute the single lightweight Primary SQL validity check for a cached
-/// immutable closure.
+/// immutable closure, and read the registry state of its `policy_roots`.
 pub(crate) async fn load_primary_validity<C: ConnectionTrait>(
     db: &C,
     nodes: &[Hash],
+    policy_roots: &[Hash],
     dids: &[String],
     identity: Option<(&str, &str, u64, i64)>,
     required_spaces: &[tinycloud_auth::resource::SpaceId],
@@ -1146,6 +1166,7 @@ pub(crate) async fn load_primary_validity<C: ConnectionTrait>(
     if nodes.is_empty() {
         return Ok(PrimaryValidity {
             revoked,
+            live_policy_roots: HashSet::new(),
             first_seen_at,
             expiry,
             renewal_candidates,
@@ -1200,8 +1221,10 @@ pub(crate) async fn load_primary_validity<C: ConnectionTrait>(
             _ => return Err(DbErr::Type("unknown validity check row".into()).into()),
         }
     }
+    let live_policy_roots = read_policy_roots(db, policy_roots, &mut revoked).await?;
     Ok(PrimaryValidity {
         revoked,
+        live_policy_roots,
         first_seen_at,
         expiry,
         renewal_candidates,
@@ -1694,6 +1717,8 @@ pub(crate) struct AuthGraphSnapshot {
     delegations: HashMap<Hash, delegation::Model>,
     abilities: HashMap<Hash, Vec<abilities::Model>>,
     revoked: HashSet<Hash>,
+    /// The closure's policy roots with a live row in the root registry.
+    live_policy_roots: HashSet<Hash>,
     renewal_effective_ends: HashMap<Hash, i64>,
     /// TC-3443: retire time and row expiry of each retired DID among the
     /// closure's delegators and delegatees, expired rows included.
@@ -1713,6 +1738,7 @@ impl AuthGraphSnapshot {
             delegations: HashMap::new(),
             abilities: HashMap::new(),
             revoked: HashSet::new(),
+            live_policy_roots: HashSet::new(),
             renewal_effective_ends: HashMap::new(),
             retired: HashMap::new(),
             modes: HashMap::new(),
@@ -1738,12 +1764,23 @@ impl AuthGraphSnapshot {
             delegations,
             abilities,
             revoked,
+            live_policy_roots: HashSet::new(),
             renewal_effective_ends,
             retired,
             modes,
             checked_spaces,
             present_spaces,
         }
+    }
+
+    /// Set the policy roots read together with the revocations.
+    pub(crate) fn with_live_policy_roots(mut self, live: HashSet<Hash>) -> Self {
+        self.live_policy_roots = live;
+        self
+    }
+
+    pub(crate) fn is_live_policy_root(&self, id: &Hash) -> bool {
+        self.live_policy_roots.contains(id)
     }
 
     /// Extract immutable delegation nodes loaded in this snapshot for
@@ -1899,7 +1936,8 @@ impl AuthGraphSnapshot {
             .map(|(snapshot, lock_aliases, _)| (snapshot, lock_aliases))
     }
 
-    /// The shared single round trip behind every load; with `replay`, also
+    /// The shared single round trip behind every load, plus the registry read
+    /// for a closure with a policy root; with `replay`, also
     /// whether that replay row exists (`None` when no statement ran).
     pub(crate) async fn load_rows<C: ConnectionTrait>(
         db: &C,
@@ -1921,6 +1959,7 @@ impl AuthGraphSnapshot {
                     delegations: HashMap::new(),
                     abilities: HashMap::new(),
                     revoked: HashSet::new(),
+                    live_policy_roots: HashSet::new(),
                     renewal_effective_ends: HashMap::new(),
                     retired: HashMap::new(),
                     modes: HashMap::new(),
@@ -2058,6 +2097,13 @@ impl AuthGraphSnapshot {
             }
         }
 
+        let policy_roots = delegations
+            .values()
+            .filter(|row| delegation::has_policy_root_fact(row))
+            .map(|row| row.id)
+            .collect::<Vec<_>>();
+        let live_policy_roots = read_policy_roots(db, &policy_roots, &mut revoked).await?;
+
         let renewal_effective_ends =
             effective_ends(&parents, &delegations, &revoked, renewal_candidates);
         Ok((
@@ -2066,6 +2112,7 @@ impl AuthGraphSnapshot {
                 delegations,
                 abilities,
                 revoked,
+                live_policy_roots,
                 renewal_effective_ends,
                 retired,
                 modes,
@@ -2837,6 +2884,7 @@ mod tests {
                 delegations: HashMap::new(),
                 abilities: HashMap::new(),
                 revoked: HashSet::new(),
+                live_policy_roots: HashSet::new(),
                 renewal_effective_ends: HashMap::new(),
                 retired: HashMap::new(),
                 modes: HashMap::new(),
@@ -2912,6 +2960,7 @@ mod tests {
             delegations,
             abilities: ability_rows,
             revoked,
+            live_policy_roots: HashSet::new(),
             renewal_effective_ends: HashMap::new(),
             retired,
             modes,
