@@ -29,6 +29,9 @@ mod retention_prune;
 #[cfg(test)]
 #[path = "db/retention_prune_tests.rs"]
 mod retention_prune_tests;
+#[cfg(test)]
+#[path = "db/root_registry_tests.rs"]
+mod root_registry_tests;
 pub use retention_archive::{
     archive_and_drop_expired_pg_partitions, archive_and_prune_legacy_read_invocations,
     archive_and_prune_read_audit_event_batches, archive_manifest_status_counts,
@@ -2180,6 +2183,10 @@ where
         let chain_ids = revocation::ancestor_chain_ids_for_roots(&self.conn, &roots)
             .await
             .map_err(|error| DbErr::Custom(error.to_string()))?;
+        // The usual answer: one check of the chain against both stores.
+        if !revocation::any_revoked(&self.conn, &chain_ids).await? {
+            return Ok(None);
+        }
         let parents = parent_delegations::Entity::find()
             .filter(parent_delegations::Column::Child.is_in(roots.iter().copied()))
             .all(&self.conn)
@@ -2187,9 +2194,14 @@ where
             .into_iter()
             .map(|link| link.parent)
             .collect::<HashSet<_>>();
+        let revoked_policy_roots = revocation::policy_root_states(&self.conn, &chain_ids)
+            .await?
+            .revoked;
         let mut found = None;
         for id in chain_ids {
-            if !revocation::is_revoked(&self.conn, &id).await? {
+            if !revoked_policy_roots.contains(&id)
+                && !revocation::is_revoked(&self.conn, &id).await?
+            {
                 continue;
             }
             if roots.contains(&id) {
@@ -2201,7 +2213,9 @@ where
                 found = Some(RevocationCode::AncestorRevoked);
             }
         }
-        Ok(found)
+        // The reads above only choose the code. The chain is revoked by the
+        // check before them, also when a purge has deleted its rows since.
+        Ok(found.or(Some(RevocationCode::AncestorRevoked)))
     }
 
     /// Load and reparse a delegation from its exact signed Authorization
@@ -10239,6 +10253,21 @@ fn decode_stored_delegation(serialization: Vec<u8>) -> Result<Delegation, DbErr>
     Ok(SerializedEvent(info, serialization))
 }
 
+/// The policy roots among `rows` that the root registry holds as revoked: what
+/// [`revocation::unrevoked_condition`] is for the `revocation` table. Reads
+/// nothing when no row is a policy root.
+async fn revoked_policy_roots_among<C: ConnectionTrait>(
+    db: &C,
+    rows: &[delegation::Model],
+) -> Result<HashSet<Hash>, DbErr> {
+    let roots = rows
+        .iter()
+        .filter(|row| delegation::has_policy_root_fact(row))
+        .map(|row| row.id)
+        .collect::<Vec<_>>();
+    Ok(revocation::policy_root_states(db, &roots).await?.revoked)
+}
+
 /// Those of `rows` inside their own signed time at `now` and not ahead of the
 /// latest start in their chain.
 async fn ids_in_force<C: ConnectionTrait>(
@@ -10275,9 +10304,11 @@ async fn get_valid_delegations<C: ConnectionTrait, S: StorageSetup, K: Secrets>(
             .into_iter()
             .unzip();
     let now = time::OffsetDateTime::now_utc();
+    let revoked = revoked_policy_roots_among(db, &dels).await?;
     let in_force = ids_in_force(db, &dels, now).await?;
     dels.into_iter()
         .zip(abilities)
+        .filter(|(del, _)| !revoked.contains(&del.id))
         .filter_map(|(del, ability)| {
             // `delegations_touching_space` has already narrowed this to the
             // delegations whose resources fall in the space's prefix range;
@@ -10775,17 +10806,15 @@ impl AccountAncestorState {
         })
     }
 
-    /// The end a query record shows: the resolver's effective end when renewal
-    /// moved it past the signed `expiry`, else the signed `expiry` itself. An
-    /// ancestor cap never shortens it, and a grant without a resolved end
-    /// (revoked, or an unverifiable renewal chain) keeps the signed one.
+    /// The end a query record shows: the resolver's effective end, as in
+    /// `/delegation/status`. A grant without one (it or an ancestor is
+    /// revoked, or its renewal chain is unverifiable) keeps the signed
+    /// `expiry`; its `status` says that it is not usable.
     fn listed_end(&self, id: Hash, expiry: Option<OffsetDateTime>) -> Option<OffsetDateTime> {
-        let signed = expiry?;
-        self.effective_ends
-            .get(&id)
-            .filter(|end| **end > signed.unix_timestamp())
-            .and_then(|end| OffsetDateTime::from_unix_timestamp(*end).ok())
-            .or(Some(signed))
+        crate::models::delegation::parent_end_for_child(
+            self.effective_ends.get(&id).copied(),
+            expiry,
+        )
     }
 }
 
@@ -11257,6 +11286,7 @@ async fn get_filtered_delegations<C: ConnectionTrait, S: StorageSetup, K: Secret
             .into_iter()
             .unzip();
     let now = time::OffsetDateTime::now_utc();
+    let revoked = revoked_policy_roots_among(db, &dels).await?;
     let in_force = ids_in_force(db, &dels, now).await?;
 
     // Extract filter values
@@ -11266,6 +11296,7 @@ async fn get_filtered_delegations<C: ConnectionTrait, S: StorageSetup, K: Secret
 
     dels.into_iter()
         .zip(abilities)
+        .filter(|(del, _)| !revoked.contains(&del.id))
         .filter_map(|(del, ability)| {
             // Time validity check
             if !in_force.contains(&del.id) {
@@ -11378,6 +11409,12 @@ async fn get_delegation_chain<C: ConnectionTrait, S: StorageSetup, K: Secrets>(
         }
 
         let (del, ability) = del_with_abilities.into_iter().next().unwrap();
+        if !revoked_policy_roots_among(db, std::slice::from_ref(&del))
+            .await?
+            .is_empty()
+        {
+            break;
+        }
 
         // Time validity check
         if !(del.expiry.map(|e| e > now).unwrap_or(true)
@@ -22516,10 +22553,10 @@ mod test {
         }
     }
 
-    /// TC-4848: a record's end moves only when renewal carried the resolved
-    /// end past the signed one.
+    /// TC-4848, TC-4849: a record's end is the resolved one, later or earlier
+    /// than the signed end, and the signed one when none is resolved.
     #[test]
-    fn listed_end_follows_only_a_renewed_end() {
+    fn listed_end_follows_the_resolved_end() {
         let at = |seconds| OffsetDateTime::from_unix_timestamp(seconds).unwrap();
         let id = crate::hash::hash(b"tc4848-grant");
         let state = |end: Option<i64>| AccountAncestorState {
@@ -22533,9 +22570,10 @@ mod test {
         for (case, resolved, expiry, expected) in [
             ("renewed", Some(1_500), signed, Some(at(1_500))),
             ("never renewed", Some(1_000), signed, signed),
-            ("capped by an ancestor", Some(700), signed, signed),
+            ("capped by an ancestor", Some(700), signed, Some(at(700))),
             ("revoked or unverifiable", None, signed, signed),
-            ("no signed end", Some(1_500), None, None),
+            ("only an ancestor ends", Some(1_500), None, Some(at(1_500))),
+            ("no end at all", Some(i64::MAX), None, None),
             ("no representable end", Some(i64::MAX), signed, signed),
         ] {
             assert_eq!(state(resolved).listed_end(id, expiry), expected, "{case}");
@@ -22543,6 +22581,228 @@ mod test {
         // A fractional signed end is not mistaken for a renewal.
         let fractional = Some(at(1_000) + time::Duration::milliseconds(500));
         assert_eq!(state(Some(1_000)).listed_end(id, fractional), fractional);
+    }
+
+    /// TC-4849: every direction of the list shows the end that
+    /// `/delegation/status` computes, for each shape of the ancestor graph.
+    #[tokio::test]
+    async fn listed_end_equals_status_for_every_ancestor_shape() {
+        use sea_orm::{ActiveModelTrait, ActiveValue::Set};
+
+        const OTHER: &str = "did:example:tc4849-other";
+        const ISSUER: &str = "did:example:tc4849-issuer";
+        const HOLDER: &str = "did:example:tc4849-holder";
+        let db = get_db().await.unwrap();
+        for did in [OTHER, ISSUER, HOLDER] {
+            actor::ActiveModel {
+                id: Set(did.to_string()),
+            }
+            .insert(&db.conn)
+            .await
+            .unwrap();
+        }
+        let now = OffsetDateTime::from_unix_timestamp(OffsetDateTime::now_utc().unix_timestamp())
+            .unwrap();
+        let after = |millis: i64| Some(now + time::Duration::milliseconds(millis));
+        let id = |label: &str| crate::hash::hash(format!("tc4849-{label}").as_bytes());
+        // `(label, signed end in ms, parents)`: ancestors, then listed grants.
+        let ancestors: [(&str, Option<i64>, &[&str]); 6] = [
+            ("open", None, &[]),
+            ("early", Some(60_000), &[]),
+            ("early-fraction", Some(60_200), &[]),
+            ("late", Some(600_000), &[]),
+            ("late-under-early", Some(500_000), &["early"]),
+            ("revoked-parent", Some(600_000), &[]),
+        ];
+        // The last field is the expected listed end in ms.
+        type Case = (
+            &'static str,
+            Option<i64>,
+            &'static [&'static str],
+            &'static str,
+            Option<i64>,
+        );
+        let cases: [Case; 13] = [
+            ("own", Some(300_000), &[], "active", Some(300_000)),
+            (
+                "own-first",
+                Some(300_000),
+                &["late"],
+                "active",
+                Some(300_000),
+            ),
+            (
+                "parent-first",
+                Some(300_000),
+                &["early"],
+                "active",
+                Some(60_000),
+            ),
+            (
+                "earliest-of-several",
+                Some(300_000),
+                &["late", "early", "open"],
+                "active",
+                Some(60_000),
+            ),
+            (
+                "grandparent-first",
+                Some(300_000),
+                &["late-under-early"],
+                "active",
+                Some(60_000),
+            ),
+            (
+                "no-end-under-early",
+                None,
+                &["early"],
+                "active",
+                Some(60_000),
+            ),
+            (
+                "no-end-under-grandparent",
+                None,
+                &["late-under-early"],
+                "active",
+                Some(60_000),
+            ),
+            ("no-end-under-open", None, &["open"], "active", None),
+            ("no-end", None, &[], "active", None),
+            // The same second as the parent's end is the grant's own end.
+            (
+                "same-second",
+                Some(60_500),
+                &["early-fraction"],
+                "active",
+                Some(60_500),
+            ),
+            // Without a current end the signed one stays.
+            (
+                "revoked",
+                Some(300_000),
+                &["early"],
+                "revoked",
+                Some(300_000),
+            ),
+            (
+                "under-revoked",
+                Some(300_000),
+                &["revoked-parent"],
+                "ancestor_revoked",
+                Some(300_000),
+            ),
+            (
+                "one-parent-revoked",
+                Some(300_000),
+                &["early", "revoked-parent"],
+                "ancestor_revoked",
+                Some(300_000),
+            ),
+        ];
+        let rows = ancestors
+            .iter()
+            .map(|(label, end, parents)| (*label, *end, *parents, OTHER, OTHER))
+            .chain(
+                cases
+                    .iter()
+                    .map(|(label, end, parents, _, _)| (*label, *end, *parents, ISSUER, HOLDER)),
+            );
+        for (label, end, parents, delegator, delegatee) in rows {
+            delegation::ActiveModel {
+                id: Set(id(label)),
+                delegator: Set(delegator.to_string()),
+                delegatee: Set(delegatee.to_string()),
+                expiry: Set(end.and_then(after)),
+                issued_at: Set(Some(now - time::Duration::hours(1))),
+                not_before: Set(None),
+                facts: Set(None),
+                serialization: Set(label.as_bytes().to_vec()),
+                serialization_format: Set(0),
+                first_seen_at: Default::default(),
+            }
+            .insert(&db.conn)
+            .await
+            .unwrap();
+            for parent in parents {
+                parent_delegations::ActiveModel {
+                    parent: Set(id(parent)),
+                    child: Set(id(label)),
+                }
+                .insert(&db.conn)
+                .await
+                .unwrap();
+            }
+        }
+        for label in ["revoked", "revoked-parent"] {
+            revocation::ActiveModel {
+                id: Set(id(&format!("{label}-revocation"))),
+                revoker: Set(ISSUER.to_string()),
+                revoked: Set(id(label)),
+                serialization: Set(vec![1]),
+                revoked_at: Set(Some(now)),
+            }
+            .insert(&db.conn)
+            .await
+            .unwrap();
+        }
+
+        let page = |account: &'static str, direction| {
+            let conn = &db.conn;
+            async move {
+                let query = DelegationQuery {
+                    direction,
+                    ..Default::default()
+                };
+                let actors = HashSet::from([account.to_string()]);
+                account_delegations_page_with_renewal(conn, &actors, &query, now, None)
+                    .await
+                    .unwrap()
+            }
+        };
+        for (direction, page) in [
+            (
+                "issued",
+                issued_delegations_page(&db.conn, ISSUER, &issued_query(50, None))
+                    .await
+                    .unwrap(),
+            ),
+            (
+                "granted",
+                page(ISSUER, DelegationQueryDirection::Granted).await,
+            ),
+            (
+                "received",
+                page(HOLDER, DelegationQueryDirection::Received).await,
+            ),
+        ] {
+            assert_eq!(page.items.len(), cases.len(), "{direction}");
+            for (label, _, _, status, expected) in &cases {
+                let cid = id(label).to_cid(0x55).to_string();
+                let record = page.items.iter().find(|item| item.cid == cid).unwrap();
+                assert_eq!(record.status, *status, "{direction}: {label}");
+                assert_eq!(
+                    record.expires_at,
+                    expected.and_then(after),
+                    "{direction}: {label}"
+                );
+                let current = db
+                    .delegation_effective_expiry(id(label), now.unix_timestamp())
+                    .await
+                    .unwrap();
+                if *status == "active" {
+                    // `i64::MAX` is the resolver's "no end".
+                    assert_eq!(
+                        record
+                            .expires_at
+                            .map_or(i64::MAX, |end| end.unix_timestamp()),
+                        current.unwrap(),
+                        "{direction}: {label}"
+                    );
+                } else {
+                    assert_eq!(current, None, "{direction}: {label}");
+                }
+            }
+        }
     }
 }
 

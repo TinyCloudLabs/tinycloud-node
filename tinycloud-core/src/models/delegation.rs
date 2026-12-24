@@ -644,8 +644,9 @@ fn check_app_id_domain_binding(delegation: &util::DelegationInfo) -> Result<(), 
 /// signed expiry, use the signed expiry at full precision instead. Otherwise
 /// a child expiring at the parent's exact instant, or anywhere in its last
 /// partial second, would be refused. A renewed end (later than that second)
-/// or an ancestor's cap (earlier) is used as it is.
-fn parent_end_for_child(
+/// or an ancestor's cap (earlier) is used as it is. `/delegation/query` lists
+/// a delegation's end by the same rule.
+pub(crate) fn parent_end_for_child(
     effective_end: Option<i64>,
     signed_expiry: Option<OffsetDateTime>,
 ) -> Option<OffsetDateTime> {
@@ -1852,7 +1853,12 @@ pub(crate) fn is_policy_root(delegation: &TinyCloudDelegation) -> bool {
     if facts.len() != 1 {
         return false;
     }
-    let Some(object) = facts[0].as_object() else {
+    is_policy_root_profile(&facts[0])
+}
+
+/// Whether `fact` is a complete policy root profile.
+fn is_policy_root_profile(fact: &serde_json::Value) -> bool {
+    let Some(object) = fact.as_object() else {
         return false;
     };
     let Some(role) = object.get("role").and_then(serde_json::Value::as_str) else {
@@ -1895,6 +1901,25 @@ pub(crate) fn is_policy_root(delegation: &TinyCloudDelegation) -> bool {
 
 const POLICY_ROOT_FACT_KEY: &str = "xyz.tinycloud.policy/root-profile";
 const POLICY_SESSION_FACT_KEY: &str = "xyz.tinycloud.policy/session-fact";
+
+/// Whether a stored row's fact index names it a policy root. Its revocation
+/// state is held by the root registry (`policy_v3_root`).
+pub(crate) fn has_policy_root_fact(row: &Model) -> bool {
+    row.facts
+        .as_ref()
+        .is_some_and(|facts| facts.0.contains_key(POLICY_ROOT_FACT_KEY))
+}
+
+/// Whether a stored row's fact index holds a complete policy root profile, as
+/// [`is_policy_root`] reads it from the signed delegation. The index also
+/// holds a fact that names only a policy role; such a row is an ordinary
+/// delegation.
+pub(crate) fn has_policy_root_profile(row: &Model) -> bool {
+    row.facts
+        .as_ref()
+        .and_then(|facts| facts.0.get(POLICY_ROOT_FACT_KEY))
+        .is_some_and(is_policy_root_profile)
+}
 
 /// UCAN fact key naming a compute binding root profile. A delegation carrying
 /// it authorizes one compute binding on the node it was bound on; it is never

@@ -4879,7 +4879,7 @@ fn profile_depth(delegation: &TinyCloudDelegation) -> Option<u64> {
     })
 }
 
-fn is_policy_root(delegation: &TinyCloudDelegation) -> bool {
+pub(crate) fn is_policy_root(delegation: &TinyCloudDelegation) -> bool {
     let TinyCloudDelegation::Ucan(ucan) = delegation else {
         return false;
     };
@@ -13467,6 +13467,10 @@ mod secret_keys_tests;
 #[cfg(test)]
 #[path = "policy_v3/root_revocation_tests.rs"]
 mod root_revocation_tests;
+
+#[cfg(test)]
+#[path = "policy_v3/root_registry_state_tests.rs"]
+mod root_registry_state_tests;
 
 #[cfg(test)]
 #[path = "policy_v3/root_revocation_purge_tests.rs"]

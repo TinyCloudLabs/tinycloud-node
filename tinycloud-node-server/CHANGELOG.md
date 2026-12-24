@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.26.60](https://github.com/TinyCloudLabs/tinycloud-node/compare/v1.26.59...v1.26.60) - 2026-12-24
+
+### Changed
+
+- *(policy)* The authorization graph, delegation status and renewal read the state of a policy root from the root registry together with the `revocation` table. `/delegation/status` returns a null `effective_expiry` for a revoked root and for the grants under it. No migration and no new setting ([#953](https://github.com/TinyCloudLabs/tinycloud-node/pull/953))
+
+## [1.26.59](https://github.com/TinyCloudLabs/tinycloud-node/compare/v1.26.58...v1.26.59) - 2026-12-24
+
+### Changed
+
+- *(replication)* A request from another node is a token that node signs for itself, without a parent, and valid for at most 5 minutes from its start. Nodes already sign their requests this way, for one minute, so running nodes need no change ([#949](https://github.com/TinyCloudLabs/tinycloud-node/pull/949))
+
+## [1.26.58](https://github.com/TinyCloudLabs/tinycloud-node/compare/v1.26.57...v1.26.58) - 2026-12-24
+
+### Changed
+
+- *(performance)* Replay records and read audit events are written in adaptive batches: at once when no write is in flight, together when requests arrive in a burst. Webhook deliveries start right after the commit, with a 60 s sweep as a fallback, and the renewal scheduler reads its leases in pages ([#930](https://github.com/TinyCloudLabs/tinycloud-node/pull/930))
+- *(cache)* `cache.auth_graph_enabled`, on by default, keeps immutable delegation graph entries in memory (64 MiB by default). Every request still checks revocation, renewal, session and space state in the primary database ([#930](https://github.com/TinyCloudLabs/tinycloud-node/pull/930))
+- *(database)* `TINYCLOUD_DATABASE__READ_URL` and `database.read_max_connections` (default 2) are an optional read pool for background discovery and read-only admin statistics. Without a URL these reads use the primary pool, as before ([#930](https://github.com/TinyCloudLabs/tinycloud-node/pull/930))
+
 ## [1.26.57](https://github.com/TinyCloudLabs/tinycloud-node/compare/v1.26.56...v1.26.57) - 2026-12-24
 
 ### Fixed
