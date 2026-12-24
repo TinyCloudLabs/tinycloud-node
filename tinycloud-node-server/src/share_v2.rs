@@ -18,12 +18,9 @@ use rocket::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::{
-    collections::BTreeSet,
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc,
-    },
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
 };
 use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 use tokio::io::AsyncReadExt;
@@ -75,7 +72,6 @@ const POLICY_DOMAIN: &str = "xyz.tinycloud.share/policy/v2\0";
 const ENFORCEMENT_DOMAIN: &str = "xyz.tinycloud.share/policy-enforcement/v2\0";
 const REGISTRATION_DOMAIN: &str = "xyz.tinycloud.share/policy-registration/v2\0";
 const MAX_POLICY_BYTES: usize = 2 * 1024 * 1024;
-const MAX_GRAPH_NODES: usize = 64;
 
 fn legacy_v2_creation_open() -> bool {
     OffsetDateTime::now_utc()
@@ -1313,6 +1309,7 @@ async fn verify_owner_delegation(
     verify_delegation_signature(&delegation).await?;
     let info = DelegationInfo::try_from(delegation).map_err(|_| ())?;
     if crate::compute::is_compute_binding_root(&info)
+        || crate::policy_v3::is_policy_root(&info.delegation)
         || matches!(
             info.delegation_mode,
             DelegationMode::Terminal | DelegationMode::Invalid
@@ -1428,30 +1425,16 @@ fn raw_blake3_cid(bytes: &[u8]) -> String {
     tinycloud_core::hash::hash(bytes).to_cid(0x55).to_string()
 }
 
+/// Whether `root` or an ancestor is revoked, by the `revocation` table or, for
+/// a policy root, by the root registry. A chain past the traversal budget
+/// (`revocation::MAX_CHAIN_TRAVERSAL_NODES`) is an error.
 async fn revocation_in_ancestry<C: ConnectionTrait>(
     db: &C,
     root: tinycloud_core::hash::Hash,
 ) -> Result<bool, ()> {
-    let mut frontier = vec![root];
-    let mut visited = BTreeSet::new();
-    while let Some(current) = frontier.pop() {
-        if !visited.insert(current) {
-            continue;
-        }
-        if visited.len() > MAX_GRAPH_NODES {
-            return Err(());
-        }
-        if revocation::is_revoked(db, &current).await.map_err(|_| ())? {
-            return Ok(true);
-        }
-        let parents = parent_delegations::Entity::find()
-            .filter(parent_delegations::Column::Child.eq(current))
-            .all(db)
-            .await
-            .map_err(|_| ())?;
-        frontier.extend(parents.into_iter().map(|parent| parent.parent));
-    }
-    Ok(false)
+    revocation::chain_revoked_from(db, &root, &[root])
+        .await
+        .map_err(|_| ())
 }
 
 fn verify_dag_cbor_enforcement(input: &EnforcementDelegationInput) -> Result<Value, ()> {
@@ -3482,6 +3465,8 @@ mod tests {
 
     #[path = "alias_revocation_tests.rs"]
     mod alias_revocation_tests;
+    #[path = "root_registry_state_tests.rs"]
+    mod root_registry_state_tests;
 
     #[test]
     fn policy_domain_matches_the_sdk_wire_contract() {

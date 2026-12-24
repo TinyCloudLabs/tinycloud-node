@@ -12,8 +12,10 @@
 //! and no `LISTEN`/`NOTIFY` invalidation bus. Every authorization check that
 //! resolves the closure from RAM executes one lightweight Primary SQL validity
 //! query (`auth_graph::load_primary_validity`) against all mutable tables for
-//! the resolved CID set and DID set, keeping decisions strictly linearizable
-//! across arbitrary stateless nodes with zero cross-node invalidation delay.
+//! the resolved CID set and DID set, and for a closure with a policy root also
+//! reads that root's row in the root registry (`policy_v3_root`), keeping
+//! decisions strictly linearizable across arbitrary stateless nodes with zero
+//! cross-node invalidation delay.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -364,7 +366,8 @@ impl AuthGraphCache {
     /// Resolve immutable graph nodes from RAM and validate every mutable table
     /// (`revocation`, `revocation_tombstone`, `session_retire`, `renewal_lease`
     /// plus `renewal_stamp`, `space`, and optional `invocation_replay`) via one
-    /// lightweight Primary SQL query.
+    /// lightweight Primary SQL query. The state of a policy root comes from
+    /// `policy_v3_root`, read at every check of a closure that has one.
     ///
     /// Returns `Ok(None)` on cache miss (caller falls back to
     /// `AuthGraphSnapshot::load_rows` and populates immutable entries).
@@ -394,9 +397,22 @@ impl AuthGraphCache {
         }
         let dids: Vec<String> = did_set.into_iter().map(str::to_owned).collect();
 
-        let validity =
-            load_primary_validity(primary_db, &nodes, &dids, identity, required_spaces, replay)
-                .await?;
+        let policy_roots = resolved
+            .values()
+            .filter(|cached| delegation::has_policy_root_fact(&cached.model))
+            .map(|cached| cached.model.id)
+            .collect::<Vec<_>>();
+
+        let validity = load_primary_validity(
+            primary_db,
+            &nodes,
+            &policy_roots,
+            &dids,
+            identity,
+            required_spaces,
+            replay,
+        )
+        .await?;
         self.validity_checks.fetch_add(1, Ordering::Relaxed);
 
         let mut parents = HashMap::with_capacity(resolved.len());
@@ -451,7 +467,8 @@ impl AuthGraphCache {
             modes,
             checked_spaces,
             validity.present_spaces,
-        );
+        )
+        .with_live_policy_roots(validity.live_policy_roots);
         Ok(Some((snapshot, lock_aliases, validity.replayed)))
     }
 

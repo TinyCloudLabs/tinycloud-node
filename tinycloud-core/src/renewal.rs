@@ -801,7 +801,8 @@ const NON_PG_REVOKED_CHAINS_CHUNK: usize = 200;
 /// fail-closed chain-depth overflow) for a page of candidate hashes in one
 /// Primary SQL round trip on PostgreSQL (`UNNEST($1::bytea[])`), or chunked
 /// queries on non-PostgreSQL backends to stay well below SQLite's compound
-/// SELECT term limit.
+/// SELECT term limit. The state of the policy roots among the chains' ends
+/// comes from the root registry, by primary key.
 pub async fn revoked_chains_batch<C: ConnectionTrait>(
     primary: &C,
     ids: &[Hash],
@@ -832,16 +833,34 @@ pub async fn revoked_chains_batch<C: ConnectionTrait>(
            JOIN delegation_cid_alias a ON a.id = c.id \
            JOIN delegation_cid_alias twin ON twin.canonical = a.canonical \
          ) \
-         SELECT DISTINCT e.root AS revoked_root \
+         SELECT e.root AS root, e.id AS id, 1 AS revoked \
          FROM equivalent e \
          JOIN revocation r ON r.revoked = e.id \
          UNION \
-         SELECT DISTINCT c.root AS revoked_root \
+         SELECT c.root AS root, c.id AS id, 1 AS revoked \
          FROM chain c \
          JOIN parent_delegation p ON p.child = c.id \
-         WHERE c.depth = {max_nodes}"
+         WHERE c.depth = {max_nodes} \
+         UNION \
+         SELECT e.root AS root, e.id AS id, 0 AS revoked \
+         FROM equivalent e \
+         WHERE NOT EXISTS (SELECT 1 FROM parent_delegation p WHERE p.child = e.id)"
     );
     let mut revoked = HashSet::new();
+    // The parentless ends of each chain: those that are policy roots have
+    // their state in the root registry.
+    let mut ends: Vec<(Hash, Hash)> = Vec::new();
+    let mut collect = |rows: Vec<sea_orm::QueryResult>| -> Result<(), DbErr> {
+        for row in rows {
+            let root = Hash::try_from(row.try_get::<Vec<u8>>("", "root")?)?;
+            if row.try_get::<i32>("", "revoked")? != 0 {
+                revoked.insert(root);
+            } else {
+                ends.push((root, Hash::try_from(row.try_get::<Vec<u8>>("", "id")?)?));
+            }
+        }
+        Ok(())
+    };
     if backend == DatabaseBackend::Postgres {
         let sql = format!(
             "WITH RECURSIVE seed(root, id) AS ( \
@@ -857,15 +876,12 @@ pub async fn revoked_chains_batch<C: ConnectionTrait>(
                     .collect(),
             )),
         )];
-        let rows = primary
-            .query_all(Statement::from_sql_and_values(backend, sql, values))
-            .await?;
-        revoked.reserve(rows.len());
-        for row in rows {
-            let bytes: Vec<u8> = row.try_get("", "revoked_root")?;
-            revoked.insert(Hash::try_from(bytes).map_err(DbErr::from)?);
-        }
-        return Ok(revoked);
+        collect(
+            primary
+                .query_all(Statement::from_sql_and_values(backend, sql, values))
+                .await?,
+        )?;
+        unique.clear();
     }
     for chunk in unique.chunks(NON_PG_REVOKED_CHAINS_CHUNK) {
         let mut seed_sql = String::with_capacity(chunk.len() * 24 + 32);
@@ -878,14 +894,20 @@ pub async fn revoked_chains_batch<C: ConnectionTrait>(
             values.push(Value::Bytes(Some(Box::new(Vec::<u8>::from(*id)))));
         }
         let sql = format!("WITH RECURSIVE seed(root, id) AS ({seed_sql}), {query_body}");
-        let rows = primary
-            .query_all(Statement::from_sql_and_values(backend, sql, values))
-            .await?;
-        for row in rows {
-            let bytes: Vec<u8> = row.try_get("", "revoked_root")?;
-            revoked.insert(Hash::try_from(bytes).map_err(DbErr::from)?);
-        }
+        collect(
+            primary
+                .query_all(Statement::from_sql_and_values(backend, sql, values))
+                .await?,
+        )?;
     }
+    ends.retain(|(root, _)| !revoked.contains(root));
+    let revoked_roots =
+        crate::models::revocation::revoked_in_registry(primary, ends.iter().map(|(_, end)| *end))
+            .await?;
+    revoked.extend(
+        ends.into_iter()
+            .filter_map(|(root, end)| revoked_roots.contains(&end).then_some(root)),
+    );
     Ok(revoked)
 }
 
@@ -1785,16 +1807,29 @@ async fn lock_original<C: ConnectionTrait>(
 /// Whether `id` or an ancestor is revoked, also through another stored
 /// encoding of any of them (TC-4366): the twin encodings of an ECDSA
 /// delegation share one canonical alias, and revoking either revokes both.
-async fn is_revoked_chain<C: ConnectionTrait>(
+/// The registry holds the state of a policy root, which has no parent.
+pub(crate) async fn is_revoked_chain<C: ConnectionTrait>(
     db: &C,
     id: &Hash,
 ) -> Result<bool, RenewalStoreError> {
-    let row = db.query_one(Statement::from_sql_and_values(
+    let rows = db.query_all(Statement::from_sql_and_values(
         db.get_database_backend(),
-        "WITH RECURSIVE chain(id) AS (SELECT $1 UNION SELECT p.parent FROM parent_delegation p JOIN chain c ON p.child = c.id), equivalent(id) AS (SELECT id FROM chain UNION SELECT twin.id FROM chain c JOIN delegation_cid_alias a ON a.id = c.id JOIN delegation_cid_alias twin ON twin.canonical = a.canonical) SELECT 1 AS revoked FROM equivalent e JOIN revocation r ON r.revoked = e.id LIMIT 1",
+        "WITH RECURSIVE chain(id) AS (SELECT $1 UNION SELECT p.parent FROM parent_delegation p JOIN chain c ON p.child = c.id), equivalent(id) AS (SELECT id FROM chain UNION SELECT twin.id FROM chain c JOIN delegation_cid_alias a ON a.id = c.id JOIN delegation_cid_alias twin ON twin.canonical = a.canonical) SELECT e.id AS id, 1 AS revoked FROM equivalent e JOIN revocation r ON r.revoked = e.id UNION SELECT e.id AS id, 0 AS revoked FROM equivalent e WHERE NOT EXISTS (SELECT 1 FROM parent_delegation p WHERE p.child = e.id)",
         [Value::Bytes(Some(Box::new(Vec::<u8>::from(*id))))],
     )).await?;
-    Ok(row.is_some())
+    let mut parentless = Vec::with_capacity(rows.len());
+    for row in rows {
+        if row.try_get::<i32>("", "revoked")? != 0 {
+            return Ok(true);
+        }
+        let bytes: Vec<u8> = row.try_get("", "id")?;
+        parentless.push(Hash::try_from(bytes).map_err(DbErr::from)?);
+    }
+    Ok(
+        !crate::models::revocation::revoked_in_registry(db, parentless)
+            .await?
+            .is_empty(),
+    )
 }
 
 fn is_unique_violation(error: &DbErr) -> bool {
