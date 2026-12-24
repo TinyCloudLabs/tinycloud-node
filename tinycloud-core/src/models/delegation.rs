@@ -1048,7 +1048,8 @@ async fn validate_grant<C: ConnectionTrait>(
                     let not_before_valid = match (&p.not_before, &delegation.not_before) {
                         (None, _) => true, // parent valid immediately, any child not_before is valid
                         // The child follows the latest start in its chain, which
-                        // every use checks. A policy session signs its own start.
+                        // every use checks. A policy session, or a descendant
+                        // of one, signs its own start.
                         (Some(_), None) => !policy_session,
                         (Some(pnbf), Some(dnbf)) => *dnbf >= *pnbf, // child must become valid at or after parent
                     };
@@ -1994,12 +1995,11 @@ fn validate_policy_descendant(
             return Err(PolicyDescendantError::ExpiryExceedsParent);
         }
     }
-    // A policy descendant signs its own start.
-    if parent
-        .not_before
-        .is_some_and(|start| child.not_before.is_none_or(|child| child <= start))
+    if let (Some(parent_not_before), Some(child_not_before)) = (parent.not_before, child.not_before)
     {
-        return Err(PolicyDescendantError::NotBeforePrecedesParent);
+        if child_not_before <= parent_not_before {
+            return Err(PolicyDescendantError::NotBeforePrecedesParent);
+        }
     }
     let TinyCloudDelegation::Ucan(ucan) = &child.delegation else {
         return Err(PolicyDescendantError::InvalidFact);
