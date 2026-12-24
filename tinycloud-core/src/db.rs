@@ -29,15 +29,16 @@ mod retention_prune_tests;
 pub use retention_archive::{
     archive_and_drop_expired_pg_partitions, archive_and_prune_legacy_read_invocations,
     archive_and_prune_read_audit_event_batches, archive_manifest_status_counts,
-    open_and_verify_part_bundle, validate_archive_key, validate_archive_prefix, ArchiveKeyScope,
-    ArchiveKeySlot, ArchiveStoreError, ArchivedAbility, ArchivedReadAuditRow, BatchArchiveOptions,
-    BatchArchiveReport, PartitionArchiveOptions, PartitionArchiveReport, PartitionIndexPart,
-    ReadAuditArchiveManifest, ReadAuditArchiveStore, ReadAuditPartitionIndex,
-    RetentionArchiveError, VerifiedObject, DEFAULT_MAX_PART_ROWS,
-    DEFAULT_MAX_PART_UNCOMPRESSED_BYTES,
+    decrypt_read_audit_serialization, open_and_verify_part_bundle, validate_archive_key,
+    validate_archive_prefix, ArchiveKeyScope, ArchiveKeySlot, ArchiveStoreError, ArchivedAbility,
+    ArchivedReadAuditRow, BatchArchiveOptions, BatchArchiveReport, PartitionArchiveOptions,
+    PartitionArchiveReport, PartitionIndexPart, ReadAuditArchiveManifest, ReadAuditArchiveStore,
+    ReadAuditPartitionIndex, ReadAuditSerializationError, RetentionArchiveError, VerifiedObject,
+    DEFAULT_MAX_PART_ROWS, DEFAULT_MAX_PART_UNCOMPRESSED_BYTES,
 };
 pub use retention_prune::{
     prune_expired_delegations, prune_expired_delegations_with_cursor,
+    prune_expired_delegations_with_cursor_and_read_pool, prune_expired_delegations_with_read_pool,
     prune_expired_read_invocations, prune_expired_read_invocations_with,
     DiscoveryCursor as DelegationPruneCursor, ReadInvocationPruneScope,
 };
@@ -457,10 +458,24 @@ impl ChildSeekCache {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NextWebhookWake {
+    /// At least one delivery is due and unleased right now.
+    DueNow,
+    /// No delivery is due now; earliest retry or lease expiry is at this time.
+    RetryAt(OffsetDateTime),
+    /// No pending or retrying deliveries exist.
+    Idle,
+}
+
 #[derive(Debug, Clone)]
 pub struct SpaceDatabase<C, B, S> {
     conn: C,
+    read_conn: RecoveringConnection,
+    has_separate_read_pool: bool,
     candidate_conn: RecoveringConnection,
+    webhook_notify: Arc<tokio::sync::Notify>,
+    auth_graph_cache: Arc<crate::auth_graph_cache::AuthGraphCache>,
     child_seeks: Arc<ChildSeekCache>,
     storage: B,
     secrets: S,
@@ -579,6 +594,12 @@ pub struct Commit {
     pub seq: i64,
     pub committed_events: Vec<Hash>,
     pub consumed_epochs: Vec<Hash>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct TransactOutcome {
+    pub(crate) result: TransactResult,
+    pub(crate) webhook_enqueued: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -942,6 +963,7 @@ async fn verify_invocation_authorization<C: ConnectionTrait>(
 /// by the rest of the same request (see [`Preflight`]). The same round trip
 /// checks which of `spaces` are hosted, which spares the pre-upload hosting
 /// COUNT on backends whose registration statement does not check it (R3).
+#[allow(dead_code)]
 async fn invocation_preflight_graph<C: ConnectionTrait>(
     conn: &C,
     roots: &[Hash],
@@ -1256,7 +1278,14 @@ where
             }
         }
         Ok(Self {
+            read_conn: pool.clone(),
+            has_separate_read_pool: false,
             candidate_conn: pool,
+            webhook_notify: Arc::new(tokio::sync::Notify::new()),
+            auth_graph_cache: Arc::new(crate::auth_graph_cache::AuthGraphCache::new(
+                true,
+                crate::auth_graph_cache::DEFAULT_AUTH_GRAPH_MAX_BYTES,
+            )),
             child_seeks: Arc::default(),
             conn,
             storage,
@@ -1581,6 +1610,54 @@ impl<C, B, K> SpaceDatabase<C, B, K> {
 }
 
 impl<C, B, K> SpaceDatabase<C, B, K> {
+    /// Use `read_conn` (e.g. a PostgreSQL read replica pool) for strictly
+    /// non-authoritative background discovery and read-only admin stats.
+    /// Never used for auth, revocations, KV, quota, or cache fills.
+    pub fn with_read_pool(
+        mut self,
+        read_conn: RecoveringConnection,
+        has_separate_read_pool: bool,
+    ) -> Self {
+        self.read_conn = read_conn;
+        self.has_separate_read_pool = has_separate_read_pool;
+        self
+    }
+
+    /// Pool used for strictly non-authoritative background discovery and
+    /// read-only admin stats. Defaults to the primary pool when unset.
+    pub fn read_connection(&self) -> &RecoveringConnection {
+        &self.read_conn
+    }
+
+    /// True when `read_connection()` points at a separate replica pool.
+    pub fn has_separate_read_pool(&self) -> bool {
+        self.has_separate_read_pool
+    }
+
+    /// Handle signaled whenever webhook deliveries are committed so the
+    /// dispatcher wakes immediately without 1 Hz polling.
+    pub fn webhook_notify(&self) -> Arc<tokio::sync::Notify> {
+        Arc::clone(&self.webhook_notify)
+    }
+
+    /// Configure the bounded, sharded immutable-only authorization graph LRU cache.
+    pub fn with_auth_graph_cache(mut self, enabled: bool, max_bytes: usize) -> Self {
+        self.auth_graph_cache = Arc::new(crate::auth_graph_cache::AuthGraphCache::new(
+            enabled, max_bytes,
+        ));
+        self
+    }
+
+    pub fn auth_graph_cache_stats(&self) -> crate::auth_graph_cache::AuthGraphCacheStats {
+        self.auth_graph_cache.stats()
+    }
+
+    /// Set the adaptive coalescing cap for `Partitioned` read-audit batches
+    /// (applied only when another flush is already in flight).
+    pub fn set_read_audit_linger(&self, linger: std::time::Duration) {
+        self.read_audit.set_linger(linger);
+    }
+
     pub fn with_space_purge_fence(
         mut self,
         fence: Arc<crate::space_purge_fence::SpacePurgeFence>,
@@ -2001,15 +2078,62 @@ where
         let mut spaces = invocation_info.spaces().cloned().collect::<Vec<_>>();
         spaces.sort_unstable();
         spaces.dedup();
-        let graph = invocation_preflight_graph(
-            &self.conn,
-            &roots,
-            self.renewal_identity.as_ref(),
-            now,
-            self.encryption.as_ref(),
-            &spaces,
-        )
-        .await?;
+        let graph = match self
+            .auth_graph_cache
+            .try_load_preflight_with_primary_validity(
+                &self.conn,
+                &roots,
+                self.renewal_identity.as_ref().map(|identity| {
+                    (
+                        identity.stable_node_did.as_str(),
+                        identity.renewer_did.as_str(),
+                        identity.epoch,
+                        now.unix_timestamp(),
+                    )
+                }),
+                &spaces,
+            )
+            .await
+            .map_err(|error| match error {
+                crate::auth_graph::ChainTraversalError::Db(error) => invocation::Error::Db(error),
+                crate::auth_graph::ChainTraversalError::LimitExceeded => {
+                    invocation::InvocationError::ChainTraversalLimitExceeded.into()
+                }
+            })? {
+            Some(graph) => graph,
+            None => {
+                let identity = self.renewal_identity.as_ref().map(|identity| {
+                    (
+                        identity.stable_node_did.as_str(),
+                        identity.renewer_did.as_str(),
+                        identity.epoch,
+                        now.unix_timestamp(),
+                    )
+                });
+                let (snapshot, lock_aliases, _) = crate::auth_graph::AuthGraphSnapshot::load_rows(
+                    &self.conn,
+                    &roots,
+                    identity,
+                    self.encryption.as_ref(),
+                    &spaces,
+                    None,
+                )
+                .await
+                .map_err(|error| match error {
+                    crate::auth_graph::ChainTraversalError::Db(error) => {
+                        invocation::Error::Db(error)
+                    }
+                    crate::auth_graph::ChainTraversalError::LimitExceeded => {
+                        invocation::InvocationError::ChainTraversalLimitExceeded.into()
+                    }
+                })?;
+                if self.auth_graph_cache.enabled() {
+                    self.auth_graph_cache
+                        .insert_nodes(snapshot.to_cached_nodes(&lock_aliases));
+                }
+                crate::auth_graph::PreflightGraph::from_cached(&roots, snapshot, lock_aliases)
+            }
+        };
         invocation::authorize_admitted_with_witnesses(
             &self.conn,
             invocation_info,
@@ -2119,11 +2243,22 @@ where
             .collect())
     }
 
+    /// Replica-safe variant of [`Self::list_space_ids`] for `GET /admin/usage`.
+    pub async fn list_space_ids_for_usage(&self) -> Result<Vec<SpaceId>, DbErr> {
+        Ok(space::Entity::find()
+            .all(&self.read_conn)
+            .await?
+            .into_iter()
+            .map(|s| s.id.0)
+            .collect())
+    }
+
     /// The distinct owner addresses that hold data beyond the automatic
     /// `account` space (TC-1482), from a single aggregate statement. See
-    /// [`crate::data_owners`] for exactly what is counted.
+    /// [`crate::data_owners`] for exactly what is counted. Routed to the
+    /// read pool when configured because this endpoint is read-only stats.
     pub async fn data_owners(&self) -> Result<Vec<String>, crate::data_owners::DataOwnersError> {
-        crate::data_owners::collect(&self.conn).await
+        crate::data_owners::collect(&self.read_conn).await
     }
 
     /// Return lifecycle-complete delegations related to the authenticated account.
@@ -2191,6 +2326,75 @@ where
         let lease_now = webhook_lease_timestamp(now);
         let lease_expires_at = webhook_lease_timestamp(now + lease);
         let token = uuid::Uuid::new_v4().to_string();
+
+        if self.conn.get_database_backend() == DbBackend::Postgres {
+            // Single-step ordered claim using FOR UPDATE SKIP LOCKED + RETURNING
+            // joined with hook_subscription; timestamps compare as timestamptz
+            // so mixed fractional-second RFC3339 values order accurately.
+            let rows = self
+                .conn
+                .query_all(Statement::from_sql_and_values(
+                    DbBackend::Postgres,
+                    "WITH claimed AS ( \
+                         SELECT hd.id \
+                         FROM hook_delivery hd \
+                         WHERE hd.status IN ($1, $2) \
+                           AND (hd.next_attempt_at IS NULL OR hd.next_attempt_at::timestamptz <= $3::timestamptz) \
+                           AND (hd.lease_expires_at IS NULL OR hd.lease_expires_at::timestamptz <= $3::timestamptz) \
+                         ORDER BY hd.created_at ASC, hd.attempts ASC \
+                         LIMIT $4 \
+                         FOR UPDATE OF hd SKIP LOCKED \
+                     ), \
+                     updated AS ( \
+                         UPDATE hook_delivery hd \
+                         SET lease_token = $5, lease_expires_at = $6 \
+                         FROM claimed \
+                         WHERE hd.id = claimed.id \
+                         RETURNING hd.id, hd.subscription_id, hd.event_id, hd.payload_json, \
+                                   hd.attempts, hd.created_at \
+                     ) \
+                     SELECT u.id, u.subscription_id, u.event_id, u.payload_json, u.attempts, \
+                            hs.callback_url, hs.encrypted_secret, hs.encrypted_secret_format, \
+                            hs.encrypted_headers, hs.encrypted_headers_format, hs.secret_key_id, \
+                            hs.active AS subscription_active, hs.subscriber_did, hs.space_id, \
+                            hs.target_service, hs.path_prefix \
+                     FROM updated u \
+                     INNER JOIN hook_subscription hs ON hs.id = u.subscription_id \
+                     ORDER BY u.created_at ASC, u.attempts ASC",
+                    [
+                        HOOK_DELIVERY_STATUS_PENDING.into(),
+                        HOOK_DELIVERY_STATUS_RETRYING.into(),
+                        now_text.into(),
+                        (limit as i64).into(),
+                        token.clone().into(),
+                        lease_expires_at.into(),
+                    ],
+                ))
+                .await?;
+            let mut claimed = Vec::with_capacity(rows.len());
+            for row in rows {
+                claimed.push(PendingWebhookDelivery {
+                    id: row.try_get("", "id")?,
+                    subscription_id: row.try_get("", "subscription_id")?,
+                    event_id: row.try_get("", "event_id")?,
+                    payload_json: row.try_get("", "payload_json")?,
+                    attempts: row.try_get("", "attempts")?,
+                    callback_url: row.try_get("", "callback_url")?,
+                    encrypted_secret: row.try_get("", "encrypted_secret")?,
+                    encrypted_secret_format: row.try_get("", "encrypted_secret_format")?,
+                    encrypted_headers: row.try_get("", "encrypted_headers")?,
+                    encrypted_headers_format: row.try_get("", "encrypted_headers_format")?,
+                    secret_key_id: row.try_get("", "secret_key_id")?,
+                    subscription_active: row.try_get("", "subscription_active")?,
+                    subscriber_did: row.try_get("", "subscriber_did")?,
+                    space_id: row.try_get("", "space_id")?,
+                    target_service: row.try_get("", "target_service")?,
+                    path_prefix: row.try_get("", "path_prefix")?,
+                    lease_token: token.clone(),
+                });
+            }
+            return Ok(claimed);
+        }
 
         // The `A_id` alias keeps this poll's SQL prefix, which the PostgreSQL
         // round-trip budget test classifies as background dispatcher traffic.
@@ -2441,9 +2645,102 @@ where
             Err(DbErr::RecordNotInserted) => {}
             result => {
                 result?;
+                self.webhook_notify.notify_one();
             }
         }
         Ok(())
+    }
+
+    /// Compute when the webhook dispatcher next needs to wake up from the
+    /// durable `hook_delivery` table. PostgreSQL evaluates timestamps as
+    /// `timestamptz` so mixed fractional-second RFC3339 precision and offsets
+    /// compare accurately; SQLite normalizes with exact `OffsetDateTime` parsing.
+    pub async fn next_webhook_wake(&self) -> Result<NextWebhookWake, DbErr> {
+        let now = OffsetDateTime::now_utc();
+        if self.conn.get_database_backend() == DbBackend::Postgres {
+            let now_text = now
+                .format(&Rfc3339)
+                .expect("current timestamps should format as RFC3339");
+            let row = self
+                .conn
+                .query_one(Statement::from_sql_and_values(
+                    DbBackend::Postgres,
+                    "SELECT \
+                         COALESCE(BOOL_OR( \
+                             (next_attempt_at IS NULL OR next_attempt_at::timestamptz <= $1::timestamptz) \
+                             AND (lease_expires_at IS NULL OR lease_expires_at::timestamptz <= $1::timestamptz) \
+                         ), FALSE) AS due_now, \
+                         MIN(CASE \
+                             WHEN (next_attempt_at IS NULL OR next_attempt_at::timestamptz <= $1::timestamptz) \
+                                  AND (lease_expires_at IS NULL OR lease_expires_at::timestamptz <= $1::timestamptz) THEN NULL \
+                             WHEN next_attempt_at IS NULL OR next_attempt_at::timestamptz <= $1::timestamptz THEN lease_expires_at::timestamptz \
+                             ELSE next_attempt_at::timestamptz \
+                         END) AS next_wake \
+                     FROM hook_delivery \
+                     WHERE status IN ($2, $3)",
+                    [
+                        now_text.into(),
+                        HOOK_DELIVERY_STATUS_PENDING.into(),
+                        HOOK_DELIVERY_STATUS_RETRYING.into(),
+                    ],
+                ))
+                .await?;
+            let Some(row) = row else {
+                return Ok(NextWebhookWake::Idle);
+            };
+            if row.try_get::<bool>("", "due_now")? {
+                return Ok(NextWebhookWake::DueNow);
+            }
+            let Some(next_wake) = row.try_get::<Option<OffsetDateTime>>("", "next_wake")? else {
+                return Ok(NextWebhookWake::Idle);
+            };
+            return Ok(if next_wake <= now {
+                NextWebhookWake::DueNow
+            } else {
+                NextWebhookWake::RetryAt(next_wake)
+            });
+        }
+
+        let rows = self
+            .conn
+            .query_all(Statement::from_sql_and_values(
+                self.conn.get_database_backend(),
+                "SELECT next_attempt_at, lease_expires_at \
+                 FROM hook_delivery \
+                 WHERE status IN ($1, $2)",
+                [
+                    HOOK_DELIVERY_STATUS_PENDING.into(),
+                    HOOK_DELIVERY_STATUS_RETRYING.into(),
+                ],
+            ))
+            .await?;
+        let mut earliest: Option<OffsetDateTime> = None;
+        for row in rows {
+            let next_attempt_at = row
+                .try_get::<Option<String>>("", "next_attempt_at")?
+                .and_then(|s| OffsetDateTime::parse(&s, &Rfc3339).ok());
+            let lease_expires_at = row
+                .try_get::<Option<String>>("", "lease_expires_at")?
+                .and_then(|s| OffsetDateTime::parse(&s, &Rfc3339).ok());
+            let attempt_due = next_attempt_at.is_none_or(|t| t <= now);
+            let lease_free = lease_expires_at.is_none_or(|t| t <= now);
+            if attempt_due && lease_free {
+                return Ok(NextWebhookWake::DueNow);
+            }
+            let candidate = if attempt_due {
+                lease_expires_at
+            } else {
+                next_attempt_at
+            };
+            if let Some(at) = candidate {
+                earliest = Some(earliest.map_or(at, |cur| cur.min(at)));
+            }
+        }
+        Ok(match earliest {
+            Some(at) if at <= now => NextWebhookWake::DueNow,
+            Some(at) => NextWebhookWake::RetryAt(at),
+            None => NextWebhookWake::Idle,
+        })
     }
 
     pub async fn list_active_hook_subscriptions(
@@ -3631,7 +3928,7 @@ where
             None
         };
 
-        let result = transact_verified_with_witnesses(
+        let (outcome, _) = transact_verified_with_witnesses_inner(
             &tx,
             &self.storage,
             &self.secrets,
@@ -3647,6 +3944,7 @@ where
             registry_spaces.as_ref(),
             host_log_ctx,
             &self.witness_audiences,
+            None,
         )
         .await?;
 
@@ -3658,8 +3956,11 @@ where
             start.elapsed(),
         );
         commit_result?;
+        if outcome.webhook_enqueued {
+            self.webhook_notify.notify_one();
+        }
 
-        Ok(result)
+        Ok(outcome.result)
     }
 
     /// Commit a KV edit after a separate policy authority transaction has
@@ -5566,6 +5867,7 @@ where
         );
         let authz_start = Instant::now();
         let closure_start = Instant::now();
+        let is_non_kv_mutation = kv_mutation_keys(&invocation).is_empty();
         // A write's route loaded this closure for its first authorization;
         // the lock keys and modes come from that load when it was for exactly
         // these roots (an edge or alias never changes once stored). The
@@ -5579,7 +5881,13 @@ where
         } else {
             None
         };
-        let closure = match shared {
+        let cached = if shared.is_none() && is_non_kv_mutation {
+            self.auth_graph_cache
+                .try_load_closure_with_modes(&guard_roots)
+        } else {
+            None
+        };
+        let closure = match shared.or(cached) {
             Some(closure) => closure,
             None => {
                 crate::auth_graph::load_chain_lock_ids_and_modes(&self.conn, &guard_roots).await
@@ -6039,7 +6347,7 @@ where
                 InvokeMode::Public => Event::Invocation(Box::new(invocation), ops),
             };
             let finish_ctx = (!blobs.is_empty()).then_some((blobs.as_slice(), attempt_id.as_str()));
-            let (commit, candidates_finished) = transact_with_host_log_and_finish(
+            let (outcome, candidates_finished) = transact_with_host_log_notify_and_finish(
                 &tx,
                 &self.storage,
                 &self.secrets,
@@ -6071,7 +6379,7 @@ where
             tx_body_timer.observe_ok();
             // commit tx if all side effects worked
             tx.commit().await?;
-            Ok((commit, pending))
+            Ok((outcome, pending))
         })
         .await;
         if result.is_err() && !blobs.is_empty() {
@@ -6088,7 +6396,11 @@ where
                 );
             }
         }
-        let (commit, pending) = result?;
+        let (outcome, pending) = result?;
+        if outcome.webhook_enqueued {
+            self.webhook_notify.notify_one();
+        }
+        let commit = outcome.result;
         // TC-2986: the reads run after COMMIT, holding no transaction and no
         // write lock; the shared chain guards stay, as on the read-only path.
         drop(kv_object_guards);
@@ -6471,28 +6783,68 @@ where
         // replay row is looked up in the graph's own round trip; the spend in
         // the read audit below still decides concurrent first uses.
         let replay = options.replay.as_ref().map(|replay| replay.content_hash);
-        let (auth_graph, replayed) = crate::auth_graph::AuthGraphSnapshot::load_with_replay(
-            &self.conn,
-            &roots,
-            self.renewal_identity.as_ref(),
-            now.unix_timestamp(),
-            self.encryption.as_ref(),
-            if lifecycle.is_none() {
-                &requested_spaces_vec
-            } else {
-                &[]
-            },
-            replay,
-        )
-        .await
-        .map_err(|error| {
-            TxError::<B, K>::from(match error {
-                crate::auth_graph::ChainTraversalError::Db(error) => invocation::Error::Db(error),
-                crate::auth_graph::ChainTraversalError::LimitExceeded => {
-                    invocation::InvocationError::ChainTraversalLimitExceeded.into()
+        let required_spaces: &[SpaceId] = if lifecycle.is_none() {
+            &requested_spaces_vec
+        } else {
+            &[]
+        };
+        let identity = self.renewal_identity.as_ref().map(|identity| {
+            (
+                identity.stable_node_did.as_str(),
+                identity.renewer_did.as_str(),
+                identity.epoch,
+                now.unix_timestamp(),
+            )
+        });
+        let (auth_graph, replayed) = match self
+            .auth_graph_cache
+            .try_load_snapshot_with_primary_validity(
+                &self.conn,
+                &roots,
+                identity,
+                required_spaces,
+                replay,
+            )
+            .await
+            .map_err(|error| {
+                TxError::<B, K>::from(match error {
+                    crate::auth_graph::ChainTraversalError::Db(error) => {
+                        invocation::Error::Db(error)
+                    }
+                    crate::auth_graph::ChainTraversalError::LimitExceeded => {
+                        invocation::InvocationError::ChainTraversalLimitExceeded.into()
+                    }
+                })
+            })? {
+            Some((snapshot, _, replayed)) => (snapshot, replayed),
+            None => {
+                let (snapshot, lock_aliases, replayed) =
+                    crate::auth_graph::AuthGraphSnapshot::load_rows(
+                        &self.conn,
+                        &roots,
+                        identity,
+                        self.encryption.as_ref(),
+                        required_spaces,
+                        replay,
+                    )
+                    .await
+                    .map_err(|error| {
+                        TxError::<B, K>::from(match error {
+                            crate::auth_graph::ChainTraversalError::Db(error) => {
+                                invocation::Error::Db(error)
+                            }
+                            crate::auth_graph::ChainTraversalError::LimitExceeded => {
+                                invocation::InvocationError::ChainTraversalLimitExceeded.into()
+                            }
+                        })
+                    })?;
+                if self.auth_graph_cache.enabled() {
+                    self.auth_graph_cache
+                        .insert_nodes(snapshot.to_cached_nodes(&lock_aliases));
                 }
-            })
-        })?;
+                (snapshot, replayed)
+            }
+        };
         let replayed = match (replayed, replay) {
             (Some(replayed), _) => replayed,
             (None, Some(replay)) => invocation_replay::Entity::find_by_id(replay)
@@ -7596,7 +7948,7 @@ pub(crate) async fn transact<S: StorageSetup, K: Secrets>(
 type FinishBlobs<'a> = (&'a [(SpaceId, Hash, i64)], &'a str);
 
 #[allow(clippy::too_many_arguments)]
-async fn transact_with_host_log_and_finish<S: StorageSetup, K: Secrets>(
+async fn transact_with_host_log_notify_and_finish<S: StorageSetup, K: Secrets>(
     db: &DatabaseTransaction,
     store_setup: &S,
     secrets: &K,
@@ -7611,8 +7963,8 @@ async fn transact_with_host_log_and_finish<S: StorageSetup, K: Secrets>(
     registry_spaces: Option<&HashSet<SpaceId>>,
     host_log_ctx: Option<(&crate::hlc::HlcClock, &crate::host_log::HostSigner)>,
     finish_blobs: Option<FinishBlobs<'_>>,
-) -> Result<(TransactResult, bool), TxError<S, K>> {
-    transact_verified_inner(
+) -> Result<(TransactOutcome, bool), TxError<S, K>> {
+    transact_verified_with_witnesses_inner(
         db,
         store_setup,
         secrets,
@@ -7633,11 +7985,81 @@ async fn transact_with_host_log_and_finish<S: StorageSetup, K: Secrets>(
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn transact_with_host_log_notify<S: StorageSetup, K: Secrets>(
+    db: &DatabaseTransaction,
+    store_setup: &S,
+    secrets: &K,
+    node_identity: Option<&crate::renewal::RenewalNodeIdentity>,
+    events: Vec<Event>,
+    encryption: Option<&ColumnEncryption>,
+    auth_graph: Option<&crate::auth_graph::AuthGraphSnapshot>,
+    sequence_locks_held: &[SpaceId],
+    delegated_sql_caveats: bool,
+    named_keys: bool,
+    fence: Option<&crate::space_purge_fence::SpacePurgeFence>,
+    registry_spaces: Option<&HashSet<SpaceId>>,
+    host_log_ctx: Option<(&crate::hlc::HlcClock, &crate::host_log::HostSigner)>,
+) -> Result<TransactOutcome, TxError<S, K>> {
+    transact_with_host_log_notify_and_finish(
+        db,
+        store_setup,
+        secrets,
+        node_identity,
+        events,
+        encryption,
+        auth_graph,
+        sequence_locks_held,
+        delegated_sql_caveats,
+        named_keys,
+        fence,
+        registry_spaces,
+        host_log_ctx,
+        None,
+    )
+    .await
+    .map(|(outcome, _)| outcome)
+}
+
+#[allow(dead_code, clippy::too_many_arguments)]
+pub(crate) async fn transact_with_host_log<S: StorageSetup, K: Secrets>(
+    db: &DatabaseTransaction,
+    store_setup: &S,
+    secrets: &K,
+    node_identity: Option<&crate::renewal::RenewalNodeIdentity>,
+    events: Vec<Event>,
+    encryption: Option<&ColumnEncryption>,
+    auth_graph: Option<&crate::auth_graph::AuthGraphSnapshot>,
+    sequence_locks_held: &[SpaceId],
+    delegated_sql_caveats: bool,
+    named_keys: bool,
+    fence: Option<&crate::space_purge_fence::SpacePurgeFence>,
+    registry_spaces: Option<&HashSet<SpaceId>>,
+    host_log_ctx: Option<(&crate::hlc::HlcClock, &crate::host_log::HostSigner)>,
+) -> Result<TransactResult, TxError<S, K>> {
+    transact_with_host_log_notify(
+        db,
+        store_setup,
+        secrets,
+        node_identity,
+        events,
+        encryption,
+        auth_graph,
+        sequence_locks_held,
+        delegated_sql_caveats,
+        named_keys,
+        fence,
+        registry_spaces,
+        host_log_ctx,
+    )
+    .await
+    .map(|outcome| outcome.result)
+}
+
 /// As [`transact`]. The signatures `verified` holds were checked before the
 /// transaction (TC-2986); inside it, those events have only their time
 /// window checked.
-#[cfg(test)]
-#[allow(clippy::too_many_arguments)]
+#[allow(dead_code, clippy::too_many_arguments)]
 pub(crate) async fn transact_verified<S: StorageSetup, K: Secrets>(
     db: &DatabaseTransaction,
     store_setup: &S,
@@ -7692,7 +8114,7 @@ pub(crate) async fn transact_verified_with_witnesses<S: StorageSetup, K: Secrets
     host_log_ctx: Option<(&crate::hlc::HlcClock, &crate::host_log::HostSigner)>,
     witness_audiences: &[String],
 ) -> Result<TransactResult, TxError<S, K>> {
-    transact_verified_inner(
+    transact_verified_with_witnesses_inner(
         db,
         store_setup,
         secrets,
@@ -7711,11 +8133,11 @@ pub(crate) async fn transact_verified_with_witnesses<S: StorageSetup, K: Secrets
         None,
     )
     .await
-    .map(|(result, _)| result)
+    .map(|(outcome, _)| outcome.result)
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn transact_verified_inner<S: StorageSetup, K: Secrets>(
+async fn transact_verified_with_witnesses_inner<S: StorageSetup, K: Secrets>(
     db: &DatabaseTransaction,
     store_setup: &S,
     secrets: &K,
@@ -7732,7 +8154,7 @@ async fn transact_verified_inner<S: StorageSetup, K: Secrets>(
     host_log_ctx: Option<(&crate::hlc::HlcClock, &crate::host_log::HostSigner)>,
     witness_audiences: &[String],
     finish_blobs: Option<FinishBlobs<'_>>,
-) -> Result<(TransactResult, bool), TxError<S, K>> {
+) -> Result<(TransactOutcome, bool), TxError<S, K>> {
     // for each event, get the hash and the relevent space(s)
     let event_hashes = events
         .into_iter()
@@ -8134,6 +8556,7 @@ async fn transact_verified_inner<S: StorageSetup, K: Secrets>(
         };
         let mut candidates_finished = false;
         let mut fused_invocation_done = false;
+        let mut webhook_enqueued = false;
         let mut pending_host_logs: Vec<(String, &'static str, crate::hlc::HlcStamp, String)> =
             Vec::new();
         let now_ms = crate::hlc::now_ms();
@@ -8282,7 +8705,7 @@ async fn transact_verified_inner<S: StorageSetup, K: Secrets>(
                 }
                 crate::epoch_head::advance(db, &heads, forked).await?;
                 if inv_inserted {
-                    invocation::enqueue_kv_webhooks_after_fused(
+                    webhook_enqueued |= invocation::enqueue_kv_webhooks_after_fused(
                         db,
                         payload.hash,
                         &payload.invoker,
@@ -8445,7 +8868,7 @@ async fn transact_verified_inner<S: StorageSetup, K: Secrets>(
                             &ops,
                             &space_order,
                         )?;
-                        let (_, inserted) = invocation::process_stamped_with_witnesses(
+                        let (_, inserted, enqueued) = invocation::process_stamped_with_witnesses(
                             db,
                             *i,
                             ops.into_iter()
@@ -8465,6 +8888,7 @@ async fn transact_verified_inner<S: StorageSetup, K: Secrets>(
                         )
                         .await?;
                         if inserted {
+                            webhook_enqueued |= enqueued;
                             pending_host_logs.extend(receipts);
                         }
                     }
@@ -8478,7 +8902,7 @@ async fn transact_verified_inner<S: StorageSetup, K: Secrets>(
                             &ops,
                             &space_order,
                         )?;
-                        let (_, inserted) = invocation::process_internal_stamped(
+                        let (_, inserted, enqueued) = invocation::process_internal_stamped(
                             db,
                             *i,
                             ops.into_iter()
@@ -8495,6 +8919,7 @@ async fn transact_verified_inner<S: StorageSetup, K: Secrets>(
                         )
                         .await?;
                         if inserted {
+                            webhook_enqueued |= enqueued;
                             pending_host_logs.extend(receipts);
                         }
                     }
@@ -8508,26 +8933,28 @@ async fn transact_verified_inner<S: StorageSetup, K: Secrets>(
                             &ops,
                             &space_order,
                         )?;
-                        let (_, inserted) = invocation::process_admitted_stamped_with_witnesses(
-                            db,
-                            *i,
-                            ops.into_iter()
-                                .map(|op| {
-                                    let v = space_order
-                                        .get(op.space())
-                                        .and_then(|(s, e, _, h)| Some((s, e, h.get(&hash)?)))
-                                        .unwrap();
-                                    op.version(*v.0, *v.1, *v.2)
-                                })
-                                .collect(),
-                            &stamps,
-                            encryption,
-                            auth_graph,
-                            delegated_sql_caveats,
-                            witness_audiences,
-                        )
-                        .await?;
+                        let (_, inserted, enqueued) =
+                            invocation::process_admitted_stamped_with_witnesses(
+                                db,
+                                *i,
+                                ops.into_iter()
+                                    .map(|op| {
+                                        let v = space_order
+                                            .get(op.space())
+                                            .and_then(|(s, e, _, h)| Some((s, e, h.get(&hash)?)))
+                                            .unwrap();
+                                        op.version(*v.0, *v.1, *v.2)
+                                    })
+                                    .collect(),
+                                &stamps,
+                                encryption,
+                                auth_graph,
+                                delegated_sql_caveats,
+                                witness_audiences,
+                            )
+                            .await?;
                         if inserted {
+                            webhook_enqueued |= enqueued;
                             pending_host_logs.extend(receipts);
                         }
                     }
@@ -8609,24 +9036,27 @@ async fn transact_verified_inner<S: StorageSetup, K: Secrets>(
         }
 
         Ok((
-            TransactResult {
-                commits: space_order
-                    .into_iter()
-                    .map(|(o, (seq, rev, consumed_epochs, h))| {
-                        (
-                            o,
-                            Commit {
-                                seq,
-                                rev,
-                                consumed_epochs,
-                                committed_events: h.keys().cloned().collect(),
-                            },
-                        )
-                    })
-                    .collect(),
-                skipped_spaces,
-                delegation_cids,
-                proof_abilities: None,
+            TransactOutcome {
+                result: TransactResult {
+                    commits: space_order
+                        .into_iter()
+                        .map(|(o, (seq, rev, consumed_epochs, h))| {
+                            (
+                                o,
+                                Commit {
+                                    seq,
+                                    rev,
+                                    consumed_epochs,
+                                    committed_events: h.keys().cloned().collect(),
+                                },
+                            )
+                        })
+                        .collect(),
+                    skipped_spaces,
+                    delegation_cids,
+                    proof_abilities: None,
+                },
+                webhook_enqueued,
             },
             candidates_finished,
         ))
@@ -8692,11 +9122,14 @@ async fn transact_verified_inner<S: StorageSetup, K: Secrets>(
         }
 
         Ok((
-            TransactResult {
-                commits: HashMap::new(),
-                skipped_spaces,
-                delegation_cids,
-                proof_abilities: None,
+            TransactOutcome {
+                result: TransactResult {
+                    commits: HashMap::new(),
+                    skipped_spaces,
+                    delegation_cids,
+                    proof_abilities: None,
+                },
+                webhook_enqueued: false,
             },
             false,
         ))

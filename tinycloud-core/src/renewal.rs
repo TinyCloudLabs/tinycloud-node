@@ -593,6 +593,302 @@ async fn lease_for_original_at<C: ConnectionTrait>(
     }
     Ok(selected)
 }
+/// Default bounded page size for paged renewal-scheduler discovery.
+pub const DEFAULT_RENEWAL_PAGE_SIZE: u64 = 256;
+
+/// Keyset cursor for [`active_lease_candidates_page`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RenewalCandidateCursor {
+    pub lease_expiry: OffsetDateTime,
+    pub original_canonical: Vec<u8>,
+    pub lease_cid: Vec<u8>,
+}
+
+/// Candidate lease returned by [`active_lease_candidates_page`] along with the
+/// latest `renewal_stamp.new_end` observed on the discovery connection.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RenewalLeaseCandidate {
+    pub record: LeaseRecord,
+    pub original_hash: Hash,
+    pub lease_hash: Hash,
+    pub original_expiry: i64,
+    pub latest_stamp_end: Option<i64>,
+}
+
+/// Lists one keyset-bounded page of active leases for `identity`, including
+/// `MAX(renewal_stamp.new_end)` so the scheduler only queries Primary for
+/// leases that are due (or lack a stamp hint).
+pub async fn active_lease_candidates_page<C: ConnectionTrait>(
+    db: &C,
+    identity: &RenewalNodeIdentity,
+    after: Option<&RenewalCandidateCursor>,
+    limit: u64,
+) -> Result<(Vec<RenewalLeaseCandidate>, Option<RenewalCandidateCursor>), RenewalStoreError> {
+    if limit == 0 {
+        return Ok((Vec::new(), None));
+    }
+    let backend = db.get_database_backend();
+    let verifier_now = verifier_now().unix_timestamp();
+    let now = db_datetime(verifier_now)?;
+    let epoch = i64::try_from(identity.epoch).map_err(|_| RenewalStoreError::InvalidInput)?;
+    let (sql, values) = match after {
+        None => (
+            "SELECT l.original_canonical, l.lease_cid, l.grantor, l.renewer_did, l.renewer_epoch, \
+                    l.lease_expiry, l.original_expiry, l.period_seconds, l.state, l.generation, \
+                    (SELECT MAX(s.new_end) FROM renewal_stamp s \
+                     WHERE s.original_canonical = l.original_canonical \
+                       AND s.lease_cid = l.lease_cid \
+                       AND s.renewer_epoch = l.renewer_epoch) AS latest_stamp_end \
+             FROM renewal_lease l \
+             WHERE l.state = 'active' AND l.renewer_did = $1 AND l.renewer_epoch = $2 AND l.lease_expiry > $3 \
+             ORDER BY l.lease_expiry, l.original_canonical, l.lease_cid \
+             LIMIT $4",
+            vec![
+                Value::String(Some(Box::new(identity.renewer_did.clone()))),
+                Value::BigInt(Some(epoch)),
+                Value::TimeDateTime(Some(Box::new(now))),
+                Value::BigUnsigned(Some(limit)),
+            ],
+        ),
+        Some(cursor) => (
+            "SELECT l.original_canonical, l.lease_cid, l.grantor, l.renewer_did, l.renewer_epoch, \
+                    l.lease_expiry, l.original_expiry, l.period_seconds, l.state, l.generation, \
+                    (SELECT MAX(s.new_end) FROM renewal_stamp s \
+                     WHERE s.original_canonical = l.original_canonical \
+                       AND s.lease_cid = l.lease_cid \
+                       AND s.renewer_epoch = l.renewer_epoch) AS latest_stamp_end \
+             FROM renewal_lease l \
+             WHERE l.state = 'active' AND l.renewer_did = $1 AND l.renewer_epoch = $2 AND l.lease_expiry > $3 \
+               AND (l.lease_expiry, l.original_canonical, l.lease_cid) > ($4, $5, $6) \
+             ORDER BY l.lease_expiry, l.original_canonical, l.lease_cid \
+             LIMIT $7",
+            vec![
+                Value::String(Some(Box::new(identity.renewer_did.clone()))),
+                Value::BigInt(Some(epoch)),
+                Value::TimeDateTime(Some(Box::new(now))),
+                Value::TimeDateTime(Some(Box::new(db_datetime(cursor.lease_expiry.unix_timestamp())?))),
+                Value::Bytes(Some(Box::new(cursor.original_canonical.clone()))),
+                Value::Bytes(Some(Box::new(cursor.lease_cid.clone()))),
+                Value::BigUnsigned(Some(limit)),
+            ],
+        ),
+    };
+    let rows = db
+        .query_all(Statement::from_sql_and_values(backend, sql, values))
+        .await?;
+    let mut candidates = Vec::with_capacity(rows.len());
+    let mut next_cursor = None;
+    let is_full = rows.len() as u64 >= limit;
+    for row in rows {
+        let original_bytes: Vec<u8> = row.try_get("", "original_canonical")?;
+        let lease_bytes: Vec<u8> = row.try_get("", "lease_cid")?;
+        let expiry: OffsetDateTime = row.try_get("", "lease_expiry")?;
+        let original_expiry: OffsetDateTime = row.try_get("", "original_expiry")?;
+        let latest_stamp_end: Option<OffsetDateTime> = row.try_get("", "latest_stamp_end")?;
+        let original_hash = Hash::try_from(original_bytes.clone()).map_err(DbErr::from)?;
+        let lease_hash = Hash::try_from(lease_bytes.clone()).map_err(DbErr::from)?;
+        next_cursor = Some(RenewalCandidateCursor {
+            lease_expiry: expiry,
+            original_canonical: original_bytes,
+            lease_cid: lease_bytes,
+        });
+        candidates.push(RenewalLeaseCandidate {
+            record: LeaseRecord {
+                original_cid: original_hash.to_cid(0x55).to_string(),
+                lease_cid: lease_hash.to_cid(0x55).to_string(),
+                grantor: row.try_get("", "grantor")?,
+                renewer_did: row.try_get("", "renewer_did")?,
+                renewer_epoch: row.try_get::<i64>("", "renewer_epoch")? as u64,
+                lease_expiry: expiry.unix_timestamp(),
+                period_seconds: row.try_get::<i64>("", "period_seconds")? as u64,
+                state: row.try_get("", "state")?,
+                generation: row.try_get::<i64>("", "generation")? as u64,
+            },
+            original_hash,
+            lease_hash,
+            original_expiry: original_expiry.unix_timestamp(),
+            latest_stamp_end: latest_stamp_end.map(OffsetDateTime::unix_timestamp),
+        });
+    }
+    if !is_full {
+        next_cursor = None;
+    }
+    Ok((candidates, next_cursor))
+}
+
+/// Primary deadline sweep returning active leases for `identity` whose
+/// `COALESCE(MAX(renewal_stamp.new_end), original_expiry)` falls within
+/// `now + horizon_secs` (covering `<600s` leases even if a read replica lags).
+pub async fn active_due_candidates_on_primary<C: ConnectionTrait>(
+    primary: &C,
+    identity: &RenewalNodeIdentity,
+    now_secs: i64,
+    horizon_secs: u64,
+    limit: u64,
+) -> Result<Vec<RenewalLeaseCandidate>, RenewalStoreError> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let backend = primary.get_database_backend();
+    let now = db_datetime(now_secs)?;
+    let horizon = db_datetime(now_secs.saturating_add(horizon_secs.min(i64::MAX as u64) as i64))?;
+    let epoch = i64::try_from(identity.epoch).map_err(|_| RenewalStoreError::InvalidInput)?;
+    let sql =
+        "SELECT l.original_canonical, l.lease_cid, l.grantor, l.renewer_did, l.renewer_epoch, \
+                      l.lease_expiry, l.original_expiry, l.period_seconds, l.state, l.generation, \
+                      (SELECT MAX(s.new_end) FROM renewal_stamp s \
+                       WHERE s.original_canonical = l.original_canonical \
+                         AND s.lease_cid = l.lease_cid \
+                         AND s.renewer_epoch = l.renewer_epoch) AS latest_stamp_end \
+               FROM renewal_lease l \
+               WHERE l.state = 'active' AND l.renewer_did = $1 AND l.renewer_epoch = $2 \
+                 AND l.lease_expiry > $3 \
+                 AND COALESCE( \
+                       (SELECT MAX(s.new_end) FROM renewal_stamp s \
+                        WHERE s.original_canonical = l.original_canonical \
+                          AND s.lease_cid = l.lease_cid \
+                          AND s.renewer_epoch = l.renewer_epoch), \
+                       l.original_expiry \
+                     ) <= $4 \
+               ORDER BY l.lease_expiry, l.original_canonical, l.lease_cid \
+               LIMIT $5";
+    let rows = primary
+        .query_all(Statement::from_sql_and_values(
+            backend,
+            sql,
+            [
+                Value::String(Some(Box::new(identity.renewer_did.clone()))),
+                Value::BigInt(Some(epoch)),
+                Value::TimeDateTime(Some(Box::new(now))),
+                Value::TimeDateTime(Some(Box::new(horizon))),
+                Value::BigUnsigned(Some(limit)),
+            ],
+        ))
+        .await?;
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        let original_bytes: Vec<u8> = row.try_get("", "original_canonical")?;
+        let lease_bytes: Vec<u8> = row.try_get("", "lease_cid")?;
+        let expiry: OffsetDateTime = row.try_get("", "lease_expiry")?;
+        let original_expiry: OffsetDateTime = row.try_get("", "original_expiry")?;
+        let latest_stamp_end: Option<OffsetDateTime> = row.try_get("", "latest_stamp_end")?;
+        let original_hash = Hash::try_from(original_bytes).map_err(DbErr::from)?;
+        let lease_hash = Hash::try_from(lease_bytes).map_err(DbErr::from)?;
+        out.push(RenewalLeaseCandidate {
+            record: LeaseRecord {
+                original_cid: original_hash.to_cid(0x55).to_string(),
+                lease_cid: lease_hash.to_cid(0x55).to_string(),
+                grantor: row.try_get("", "grantor")?,
+                renewer_did: row.try_get("", "renewer_did")?,
+                renewer_epoch: row.try_get::<i64>("", "renewer_epoch")? as u64,
+                lease_expiry: expiry.unix_timestamp(),
+                period_seconds: row.try_get::<i64>("", "period_seconds")? as u64,
+                state: row.try_get("", "state")?,
+                generation: row.try_get::<i64>("", "generation")? as u64,
+            },
+            original_hash,
+            lease_hash,
+            original_expiry: original_expiry.unix_timestamp(),
+            latest_stamp_end: latest_stamp_end.map(OffsetDateTime::unix_timestamp),
+        });
+    }
+    Ok(out)
+}
+
+const NON_PG_REVOKED_CHAINS_CHUNK: usize = 200;
+
+/// Batch-check revocation chains (including `delegation_cid_alias` twins and
+/// fail-closed chain-depth overflow) for a page of candidate hashes in one
+/// Primary SQL round trip on PostgreSQL (`UNNEST($1::bytea[])`), or chunked
+/// queries on non-PostgreSQL backends to stay well below SQLite's compound
+/// SELECT term limit.
+pub async fn revoked_chains_batch<C: ConnectionTrait>(
+    primary: &C,
+    ids: &[Hash],
+) -> Result<std::collections::HashSet<Hash>, RenewalStoreError> {
+    use std::collections::HashSet;
+    let mut unique: Vec<Hash> = ids.to_vec();
+    unique.sort_unstable_by(|a, b| a.as_ref().cmp(b.as_ref()));
+    unique.dedup();
+    if unique.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let backend = primary.get_database_backend();
+    let max_nodes = crate::models::revocation::MAX_CHAIN_TRAVERSAL_NODES;
+    let query_body = format!(
+        "chain(root, id, depth) AS ( \
+           SELECT root, id, 0 FROM seed \
+           UNION \
+           SELECT c.root, p.parent, c.depth + 1 \
+           FROM parent_delegation p \
+           JOIN chain c ON p.child = c.id \
+           WHERE c.depth < {max_nodes} \
+         ), \
+         equivalent(root, id) AS ( \
+           SELECT root, id FROM chain \
+           UNION \
+           SELECT c.root, twin.id \
+           FROM chain c \
+           JOIN delegation_cid_alias a ON a.id = c.id \
+           JOIN delegation_cid_alias twin ON twin.canonical = a.canonical \
+         ) \
+         SELECT DISTINCT e.root AS revoked_root \
+         FROM equivalent e \
+         JOIN revocation r ON r.revoked = e.id \
+         UNION \
+         SELECT DISTINCT c.root AS revoked_root \
+         FROM chain c \
+         JOIN parent_delegation p ON p.child = c.id \
+         WHERE c.depth = {max_nodes}"
+    );
+    let mut revoked = HashSet::new();
+    if backend == DatabaseBackend::Postgres {
+        let sql = format!(
+            "WITH RECURSIVE seed(root, id) AS ( \
+               SELECT v AS root, v AS id FROM UNNEST($1::bytea[]) AS t(v) \
+             ), {query_body}"
+        );
+        let values = vec![Value::Array(
+            sea_orm::sea_query::ArrayType::Bytes,
+            Some(Box::new(
+                unique
+                    .iter()
+                    .map(|id| Value::Bytes(Some(Box::new(Vec::<u8>::from(*id)))))
+                    .collect(),
+            )),
+        )];
+        let rows = primary
+            .query_all(Statement::from_sql_and_values(backend, sql, values))
+            .await?;
+        revoked.reserve(rows.len());
+        for row in rows {
+            let bytes: Vec<u8> = row.try_get("", "revoked_root")?;
+            revoked.insert(Hash::try_from(bytes).map_err(DbErr::from)?);
+        }
+        return Ok(revoked);
+    }
+    for chunk in unique.chunks(NON_PG_REVOKED_CHAINS_CHUNK) {
+        let mut seed_sql = String::with_capacity(chunk.len() * 24 + 32);
+        let mut values = Vec::with_capacity(chunk.len());
+        for (idx, id) in chunk.iter().enumerate() {
+            if idx > 0 {
+                seed_sql.push_str(" UNION ");
+            }
+            seed_sql.push_str(&format!("SELECT ${} AS root, ${} AS id", idx + 1, idx + 1));
+            values.push(Value::Bytes(Some(Box::new(Vec::<u8>::from(*id)))));
+        }
+        let sql = format!("WITH RECURSIVE seed(root, id) AS ({seed_sql}), {query_body}");
+        let rows = primary
+            .query_all(Statement::from_sql_and_values(backend, sql, values))
+            .await?;
+        for row in rows {
+            let bytes: Vec<u8> = row.try_get("", "revoked_root")?;
+            revoked.insert(Hash::try_from(bytes).map_err(DbErr::from)?);
+        }
+    }
+    Ok(revoked)
+}
+
 /// Lists active leases for the identity captured during node startup.
 pub async fn active_leases_for_current_epoch<C: ConnectionTrait>(
     db: &C,
@@ -3175,5 +3471,59 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn revoked_chains_batch_chunks_above_sqlite_compound_select_limit() {
+        let db = Database::connect("sqlite::memory:").await.unwrap();
+        crate::migrations::Migrator::up(&db, None).await.unwrap();
+        db.execute_unprepared(
+            "INSERT INTO actor (id) VALUES ('did:key:owner'), ('did:key:holder')",
+        )
+        .await
+        .unwrap();
+
+        let total = 540usize;
+        let mut ids = Vec::with_capacity(total);
+        for i in 0..total {
+            let id = hash(format!("sqlite-batch-del-{i}").as_bytes());
+            db.execute(Statement::from_sql_and_values(
+                DatabaseBackend::Sqlite,
+                "INSERT INTO delegation (id, delegator, delegatee, serialization, serialization_format) \
+                 VALUES ($1,'did:key:owner','did:key:holder',$2,0)",
+                [
+                    Value::Bytes(Some(Box::new(Vec::<u8>::from(id)))),
+                    Value::Bytes(Some(Box::new(Vec::new()))),
+                ],
+            ))
+            .await
+            .unwrap();
+            ids.push(id);
+        }
+
+        // Revoke one hash in each of the 3 chunks (chunk size = 200).
+        let expected_revoked: std::collections::HashSet<Hash> = [10usize, 250usize, 520usize]
+            .into_iter()
+            .map(|idx| ids[idx])
+            .collect();
+        for (n, target) in expected_revoked.iter().enumerate() {
+            db.execute(Statement::from_sql_and_values(
+                DatabaseBackend::Sqlite,
+                "INSERT INTO revocation (id, revoker, revoked, serialization, revoked_at) \
+                 VALUES ($1,'did:key:owner',$2,$3,NULL)",
+                [
+                    Value::Bytes(Some(Box::new(Vec::<u8>::from(hash(
+                        format!("sqlite-batch-rev-{n}").as_bytes(),
+                    ))))),
+                    Value::Bytes(Some(Box::new(Vec::<u8>::from(*target)))),
+                    Value::Bytes(Some(Box::new(vec![1]))),
+                ],
+            ))
+            .await
+            .unwrap();
+        }
+
+        let got = revoked_chains_batch(&db, &ids).await.unwrap();
+        assert_eq!(got, expected_revoked);
     }
 }

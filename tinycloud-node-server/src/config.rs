@@ -37,7 +37,11 @@ pub struct Config {
     #[serde(default)]
     pub database: DatabaseConfig,
     #[serde(default)]
+    pub cache: CacheConfig,
+    #[serde(default)]
     pub invocation: InvocationConfig,
+    #[serde(default)]
+    pub invocation_replay: InvocationReplayConfig,
     pub spaces: SpacesConfig,
     #[serde(default)]
     pub hooks: HooksConfig,
@@ -234,9 +238,24 @@ impl Config {
             if self.database.tls != default {
                 ::tracing::info!("database.tls is ignored: the node database is not PostgreSQL");
             }
+            if let Some(read_url) = self.database.read_url.as_deref() {
+                if read_url.trim().is_empty() || !is_postgres_database(read_url) {
+                    return Err("database.read_url must be a PostgreSQL URL");
+                }
+                ::tracing::info!(
+                    "database.read_url is ignored: the node database is not PostgreSQL"
+                );
+            }
             return Ok(());
         }
-        self.database.tls.validate_for_postgres(database)
+        self.database.tls.validate_for_postgres(database)?;
+        if let Some(read_url) = self.database.read_url.as_deref() {
+            if read_url.trim().is_empty() || !is_postgres_database(read_url) {
+                return Err("database.read_url must be a PostgreSQL URL");
+            }
+            self.database.tls.validate_for_postgres(read_url)?;
+        }
+        Ok(())
     }
 
     /// Space lifecycle is on when `host_id` and `purge_ledger_keys` are both
@@ -332,6 +351,11 @@ impl Config {
             ),
             _ => Ok(()),
         }
+    }
+
+    /// Validate Postgres adaptive batched read-only invocation replay settings.
+    pub fn validate_invocation_replay(&self) -> Result<(), String> {
+        self.invocation_replay.validate()
     }
 
     /// Fail closed unless at-rest encryption is configured before `[sql_store]` uploads run,
@@ -2847,12 +2871,49 @@ pub struct Telemetry {
     pub enabled: bool,
 }
 
+/// `[global.cache]`: bounded sharded LRU cache for immutable content-addressed
+/// authorization graph nodes only. Env form:
+/// `TINYCLOUD_CACHE__AUTH_GRAPH_ENABLED`, `TINYCLOUD_CACHE__AUTH_GRAPH_MAX_BYTES`.
+#[derive(Serialize, Deserialize, Debug, Clone, Hash, PartialEq, Eq)]
+#[serde(default)]
+pub struct CacheConfig {
+    pub auth_graph_enabled: bool,
+    pub auth_graph_max_bytes: usize,
+}
+
+impl Default for CacheConfig {
+    fn default() -> Self {
+        Self {
+            auth_graph_enabled: true,
+            auth_graph_max_bytes: tinycloud_core::DEFAULT_AUTH_GRAPH_MAX_BYTES,
+        }
+    }
+}
+
+impl CacheConfig {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if self.auth_graph_enabled && self.auth_graph_max_bytes == 0 {
+            return Err("cache.auth_graph_max_bytes must be > 0");
+        }
+        Ok(())
+    }
+}
+
 /// Capability-database connection tuning. Env-overridable through the same
 /// Figment mechanism as the other sections; the canonical env form is
 /// `TINYCLOUD_DATABASE__MAX_CONNECTIONS` (the double-underscore provider is the
 /// one that preserves the underscore inside the leaf key).
-#[derive(Serialize, Deserialize, Debug, Clone, Hash, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, Hash, PartialEq, Eq)]
 pub struct DatabaseConfig {
+    /// Optional PostgreSQL read-replica URL (`TINYCLOUD_DATABASE__READ_URL`)
+    /// used strictly for non-authoritative background discovery and read-only
+    /// admin stats. When unset, those callers reuse the primary pool. Redacted
+    /// in `Debug` output and never serialized.
+    #[serde(default, skip_serializing)]
+    pub read_url: Option<String>,
+    /// Maximum connections in the PostgreSQL read-replica pool (default `2`).
+    #[serde(default = "default_database_read_max_connections")]
+    pub read_max_connections: u32,
     /// Maximum connections in the PostgreSQL capability-database pool. The
     /// SQLite path uses its own fixed pool and ignores this value.
     #[serde(default = "default_database_max_connections")]
@@ -2957,12 +3018,57 @@ pub struct DatabaseConfig {
     /// pool. PostgreSQL only; SQLite audit batches share the writer lock.
     #[serde(default = "default_database_read_audit_connections")]
     pub read_audit_connections: u32,
+    /// Maximum adaptive coalescing window in milliseconds for `Partitioned`
+    /// read-audit batches when another flush is already in flight (default
+    /// `15`). Flushes immediately (0 ms) when idle.
+    #[serde(default = "default_database_read_audit_linger_ms")]
+    pub read_audit_linger_ms: u64,
     /// The node-side TLS policy for the PostgreSQL connections (`[database.tls]`,
     /// env `TINYCLOUD_DATABASE__TLS__SSLMODE` and
     /// `TINYCLOUD_DATABASE__TLS__ROOT_CERT_PATH`). Applies to the main and the
     /// read-audit pools. See [`DatabaseTlsConfig`].
     #[serde(default)]
     pub tls: DatabaseTlsConfig,
+}
+
+impl std::fmt::Debug for DatabaseConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DatabaseConfig")
+            .field("read_url", &self.read_url.as_ref().map(|_| "<redacted>"))
+            .field("read_max_connections", &self.read_max_connections)
+            .field("max_connections", &self.max_connections)
+            .field("write_fence", &self.write_fence)
+            .field("idle_timeout_secs", &self.idle_timeout_secs)
+            .field("max_lifetime_secs", &self.max_lifetime_secs)
+            .field("statement_timeout_mode", &self.statement_timeout_mode)
+            .field("statement_timeout_ms", &self.statement_timeout_ms)
+            .field(
+                "client_statement_timeout_ms",
+                &self.client_statement_timeout_ms,
+            )
+            .field(
+                "read_audit_statement_timeout_ms",
+                &self.read_audit_statement_timeout_ms,
+            )
+            .field(
+                "idle_in_transaction_timeout_ms",
+                &self.idle_in_transaction_timeout_ms,
+            )
+            .field("tcp_keepalive", &self.tcp_keepalive)
+            .field("tcp_keepalive_idle_secs", &self.tcp_keepalive_idle_secs)
+            .field(
+                "tcp_keepalive_interval_secs",
+                &self.tcp_keepalive_interval_secs,
+            )
+            .field("tcp_keepalive_retries", &self.tcp_keepalive_retries)
+            .field("tcp_user_timeout_ms", &self.tcp_user_timeout_ms)
+            .field("retry_window_ms", &self.retry_window_ms)
+            .field("read_audit_wait_ms", &self.read_audit_wait_ms)
+            .field("read_audit_connections", &self.read_audit_connections)
+            .field("read_audit_linger_ms", &self.read_audit_linger_ms)
+            .field("tls", &self.tls)
+            .finish()
+    }
 }
 
 /// `[database.tls]`: the node-side TLS policy for its PostgreSQL connections.
@@ -3186,13 +3292,23 @@ fn default_database_read_audit_wait_ms() -> u64 {
     tinycloud_core::DEFAULT_READ_AUDIT_WAIT.as_millis() as u64
 }
 
+fn default_database_read_max_connections() -> u32 {
+    2
+}
+
 fn default_database_read_audit_connections() -> u32 {
     4
+}
+
+fn default_database_read_audit_linger_ms() -> u64 {
+    tinycloud_core::DEFAULT_READ_AUDIT_LINGER.as_millis() as u64
 }
 
 impl Default for DatabaseConfig {
     fn default() -> Self {
         Self {
+            read_url: None,
+            read_max_connections: default_database_read_max_connections(),
             max_connections: default_database_max_connections(),
             write_fence: false,
             idle_timeout_secs: default_database_idle_timeout_secs(),
@@ -3210,6 +3326,7 @@ impl Default for DatabaseConfig {
             retry_window_ms: default_database_retry_window_ms(),
             read_audit_wait_ms: default_database_read_audit_wait_ms(),
             read_audit_connections: default_database_read_audit_connections(),
+            read_audit_linger_ms: default_database_read_audit_linger_ms(),
             tls: DatabaseTlsConfig::default(),
         }
     }
@@ -3225,8 +3342,14 @@ impl DatabaseConfig {
         if self.read_audit_wait_ms == 0 {
             return Err("database.read_audit_wait_ms must be greater than zero");
         }
+        if self.read_max_connections == 0 || self.read_max_connections > 64 {
+            return Err("database.read_max_connections must be between 1 and 64");
+        }
         if self.read_audit_connections > 16 {
             return Err("database.read_audit_connections must be at most 16");
+        }
+        if self.read_audit_linger_ms > 500 {
+            return Err("database.read_audit_linger_ms must be at most 500");
         }
         if self.client_statement_timeout_ms != 0
             && self.statement_timeout_mode != StatementTimeoutMode::Off
@@ -3353,6 +3476,68 @@ impl Default for InvocationConfig {
             max_lifetime_secs: default_invocation_max_lifetime_secs(),
             deadline_ms: default_invocation_deadline_ms(),
         }
+    }
+}
+
+/// Multi-node-safe adaptive zero-idle batched Postgres read-only replay
+/// settings (`[invocation_replay]`).
+#[derive(Serialize, Deserialize, Debug, Clone, Hash, PartialEq, Eq)]
+pub struct InvocationReplayConfig {
+    /// Maximum coalescing window (ms) while another flush is in flight
+    /// (default `5`; max `50`). When idle, flushes run immediately (0 ms).
+    #[serde(default = "default_read_replay_batch_linger_ms")]
+    pub read_batch_linger_ms: u64,
+    /// Maximum rows coalesced into one stabilized `UNNEST` INSERT
+    /// (default `64`; valid range `1..=512`).
+    #[serde(default = "default_read_replay_max_batch_size")]
+    pub read_batch_max_size: usize,
+    /// Maximum approximate bytes coalesced into one replay batch (default `65536`).
+    #[serde(default = "default_read_replay_max_batch_bytes")]
+    pub read_batch_max_bytes: usize,
+}
+
+fn default_read_replay_batch_linger_ms() -> u64 {
+    crate::invocation_replay::DEFAULT_READ_REPLAY_BATCH_LINGER_MS
+}
+
+fn default_read_replay_max_batch_size() -> usize {
+    crate::invocation_replay::DEFAULT_READ_REPLAY_MAX_BATCH_SIZE
+}
+
+fn default_read_replay_max_batch_bytes() -> usize {
+    crate::invocation_replay::DEFAULT_READ_REPLAY_MAX_BATCH_BYTES
+}
+
+impl Default for InvocationReplayConfig {
+    fn default() -> Self {
+        Self {
+            read_batch_linger_ms: default_read_replay_batch_linger_ms(),
+            read_batch_max_size: default_read_replay_max_batch_size(),
+            read_batch_max_bytes: default_read_replay_max_batch_bytes(),
+        }
+    }
+}
+
+impl InvocationReplayConfig {
+    pub fn batch_config(&self) -> crate::invocation_replay::ReadReplayBatchConfig {
+        crate::invocation_replay::ReadReplayBatchConfig {
+            linger: std::time::Duration::from_millis(self.read_batch_linger_ms),
+            max_batch_size: self.read_batch_max_size,
+            max_batch_bytes: self.read_batch_max_bytes,
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        if self.read_batch_linger_ms > 50 {
+            return Err("invocation_replay.read_batch_linger_ms must be at most 50".into());
+        }
+        if self.read_batch_max_size == 0 || self.read_batch_max_size > 512 {
+            return Err("invocation_replay.read_batch_max_size must be between 1 and 512".into());
+        }
+        if self.read_batch_max_bytes < 64 {
+            return Err("invocation_replay.read_batch_max_bytes must be at least 64".into());
+        }
+        Ok(())
     }
 }
 
@@ -5982,5 +6167,58 @@ encryption_key = "{key}"
         assert!(crate::resolve_runtime_config(&config).is_ok());
         config.kv_erasure.mode = KvErasureMode::DryRun;
         crate::resolve_runtime_config(&config).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod pr3_tests {
+    use super::*;
+
+    #[test]
+    fn database_read_url_redaction_default_pool_and_tls_validation() {
+        let mut config = Config::default();
+        assert!(config.database.read_url.is_none());
+        assert_eq!(config.database.read_max_connections, 2);
+        assert!(config.cache.auth_graph_enabled);
+        assert_eq!(config.cache.auth_graph_max_bytes, 64 * 1024 * 1024);
+
+        let secret = "super-secret-replica-password";
+        config.database.read_url = Some(format!(
+            "postgresql://reader:{secret}@replica.example/tinycloud?sslmode=verify-full"
+        ));
+        let debug = format!("{:?}", config.database);
+        assert!(!debug.contains(secret), "{debug}");
+        assert!(debug.contains("<redacted>"), "{debug}");
+        let json = serde_json::to_string(&config.database).unwrap();
+        assert!(!json.contains(secret), "{json}");
+        assert!(!json.contains("read_url"), "{json}");
+
+        config.storage.database =
+            Some("postgresql://node@primary.example/tinycloud?sslmode=verify-full".into());
+        config.database.tls.sslmode = "verify-full".into();
+        config.database.read_url = Some("   ".into());
+        assert!(config.resolve_database_tls().is_err());
+        config.database.read_url = Some("mysql://reader@replica.example/tinycloud".into());
+        assert!(config.resolve_database_tls().is_err());
+        config.database.read_url = Some("postgresql://reader@replica.example/tinycloud".into());
+        assert!(config.resolve_database_tls().is_err());
+        config.database.read_url =
+            Some("postgresql://reader@replica.example/tinycloud?sslmode=verify-full".into());
+        assert!(config.resolve_database_tls().is_ok());
+
+        config.database.read_max_connections = 0;
+        assert!(config.database.validate().is_err());
+        config.database.read_max_connections = 65;
+        assert!(config.database.validate().is_err());
+        config.database.read_max_connections = 2;
+        assert!(config.database.validate().is_ok());
+
+        config.invocation_replay.read_batch_linger_ms = 51;
+        assert!(config.validate_invocation_replay().is_err());
+        config.invocation_replay.read_batch_linger_ms = 5;
+        config.invocation_replay.read_batch_max_size = 0;
+        assert!(config.validate_invocation_replay().is_err());
+        config.invocation_replay.read_batch_max_size = 64;
+        assert!(config.validate_invocation_replay().is_ok());
     }
 }

@@ -1,6 +1,7 @@
 pub mod admission;
 pub mod at_rest;
 pub(crate) mod auth_graph;
+pub mod auth_graph_cache;
 pub mod compute_aliases;
 pub mod compute_bindings;
 pub mod data_owners;
@@ -55,6 +56,9 @@ pub mod write_hooks;
 
 pub use admission::{AdmissionError, AdmittedInput, AdmittedInvocation};
 pub use auth_graph::PreflightGraph;
+pub use auth_graph_cache::{
+    AuthGraphCache, AuthGraphCacheStats, AUTH_GRAPH_CACHE_SHARDS, DEFAULT_AUTH_GRAPH_MAX_BYTES,
+};
 pub use db::{
     kv_mixes_writes_and_reads, kv_mutation_keys, Commit, DelegationStatus, InvocationOutcome,
     KvBatchReadItem, KvBatchReadValue, KvInvokeOptions, KvPrecondition, KvValueDetails,
@@ -65,7 +69,11 @@ pub use db_pool::RecoveringConnection;
 pub use encryption::{ColumnEncryption, RowBinding};
 pub use hlc::{HlcClock, HlcDriftError, HlcStamp, MAX_FUTURE_DRIFT_MS};
 pub use libp2p;
-pub use read_audit::{ReadAuditError, ReadAuditHealth, DEFAULT_READ_AUDIT_WAIT};
+pub use read_audit::{
+    compress_read_audit_serialization, decompress_read_audit_serialization,
+    decrypt_read_audit_serialization, ReadAuditError, ReadAuditHealth, ReadAuditSerializationError,
+    DEFAULT_READ_AUDIT_LINGER, DEFAULT_READ_AUDIT_WAIT, READ_AUDIT_GZIP_MAGIC,
+};
 pub use read_audit_partition::ReadAuditStorageMode;
 pub use sea_orm;
 pub use sea_orm_migration;
