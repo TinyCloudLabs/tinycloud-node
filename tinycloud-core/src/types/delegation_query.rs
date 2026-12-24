@@ -183,6 +183,7 @@ pub struct AccountDelegationRecord {
     pub issued_at: Option<OffsetDateTime>,
     #[serde(with = "time::serde::rfc3339::option")]
     pub not_before: Option<OffsetDateTime>,
+    /// The signed end, or the current end of a grant that renewal carried past it.
     #[serde(with = "time::serde::rfc3339::option")]
     pub expires_at: Option<OffsetDateTime>,
     pub status: String,

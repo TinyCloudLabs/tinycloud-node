@@ -580,6 +580,18 @@ secret = "{}"
         } else {
             (owner.clone(), None)
         };
+        self.renewable_from(issuer, parent_cid, resource).await
+    }
+
+    /// The original and lease of [`Self::renewable`], signed by `issuer` under
+    /// an already registered parent, if any.
+    async fn renewable_from(
+        &self,
+        issuer: JWK,
+        parent_cid: Option<String>,
+        resource: &str,
+    ) -> Result<Renewable> {
+        let now = self.now;
         let holder = JWK::generate_ed25519()?;
         let holder_did = key_did(&holder)?;
         let original = match &parent_cid {
@@ -816,11 +828,16 @@ async fn issued_query_page(h: &Harness, signer: &JWK) -> Result<Value> {
         h.now - 1,
         h.now + 3600,
     )?;
+    query_page(h, auth, "issued").await
+}
+
+/// POST `/delegation/query` for one `direction`, authorized by `auth`.
+async fn query_page(h: &Harness, auth: String, direction: &str) -> Result<Value> {
     let response = h
         .client
         .post(format!("{}/delegation/query", h.base))
         .header("Authorization", auth)
-        .json(&json!({"direction": "issued"}))
+        .json(&json!({"direction": direction}))
         .send()
         .await?;
     let code = response.status();
@@ -1016,8 +1033,8 @@ async fn revoke_after_original_expiry(database: Option<&str>) -> Result<()> {
     Ok(())
 }
 
-/// The query's JSON key sets are exactly main's: no new field, and `expiresAt`
-/// stays the signed expiry of a renewed grant.
+/// The query's JSON key sets are unchanged: no new field, and `expiresAt`
+/// carries the renewed end of a renewed grant (TC-4848).
 async fn query_json_key_sets(database: Option<&str>) -> Result<()> {
     let h = Harness::start(database).await?;
     let (owner, target, _) = new_renewable(&h).await?;
@@ -1064,13 +1081,9 @@ async fn query_json_key_sets(database: Option<&str>) -> Result<()> {
         keys(record) == sorted(&active_keys),
         "active record keys changed: {record}"
     );
-    let signed_expiry = time::OffsetDateTime::from_unix_timestamp(h.now + 120)?;
     ensure!(
-        time::OffsetDateTime::parse(
-            record["expiresAt"].as_str().context("expiresAt")?,
-            &time::format_description::well_known::Rfc3339
-        )? == signed_expiry,
-        "expiresAt is not the signed expiry: {record}"
+        listed_end(record)? == h.now + 240,
+        "expiresAt is not the renewed end: {record}"
     );
     h.revoke(&target.issuer, &target.cid).await?;
     let page = issued_query_page(&h, &owner).await?;
@@ -1084,11 +1097,188 @@ async fn query_json_key_sets(database: Option<&str>) -> Result<()> {
     Ok(())
 }
 
+/// A query record's `expiresAt` in Unix seconds.
+fn listed_end(record: &Value) -> Result<i64> {
+    Ok(time::OffsetDateTime::parse(
+        record["expiresAt"].as_str().context("expiresAt")?,
+        &time::format_description::well_known::Rfc3339,
+    )?
+    .unix_timestamp())
+}
+
+/// A `did:pkh` account: `granted` queries answer only for one.
+struct Wallet {
+    key: JWK,
+    did: String,
+}
+
+impl Wallet {
+    fn new() -> Result<Self> {
+        let mut key = JWK::generate_secp256k1();
+        key.algorithm = Some(Algorithm::ES256KR);
+        let did = DID_METHODS
+            .generate(&key, "pkh:eip155")
+            .context("wallet DID")?
+            .to_string();
+        Ok(Self { key, did })
+    }
+
+    fn resource(&self, path: &str) -> String {
+        format!(
+            "tinycloud:{}:{path}",
+            self.did.strip_prefix("did:").unwrap()
+        )
+    }
+
+    /// `(resource, ability)` pairs signed for `audience` until `end`.
+    fn token(
+        &self,
+        audience: &str,
+        grants: &[(&str, &str)],
+        start: i64,
+        end: i64,
+    ) -> Result<String> {
+        let mut caps = Capabilities::<Value>::new();
+        for (resource, ability) in grants {
+            caps.with_action(resource.parse()?, ability.parse()?, [BTreeMap::new()]);
+        }
+        Ok(Payload::<Value> {
+            issuer: format!("{}#blockchainAccountId", self.did).parse()?,
+            audience: audience.parse()?,
+            not_before: Some(NumericDate::try_from_seconds(start as f64)?),
+            expiration: NumericDate::try_from_seconds(end as f64)?,
+            nonce: Some(uuid::Uuid::new_v4().to_string()),
+            facts: None,
+            proof: vec![],
+            attenuation: caps,
+        }
+        .sign(Algorithm::ES256KR, &self.key)?
+        .encode()?)
+    }
+}
+
+/// TC-4848: `expiresAt` in both the `issued` and the `granted` page is the
+/// renewed end while renewal holds a grant open, and the signed end otherwise.
+async fn query_lists_renewed_end(database: Option<&str>) -> Result<()> {
+    let h = Harness::start(database).await?;
+    let wallet = Wallet::new()?;
+    let session = JWK::generate_ed25519()?;
+    let kv = wallet.resource("scheduler/kv/test");
+    let list = wallet.resource("account/delegation");
+    // The wallet's session key issues the grants, so the same rows are
+    // `issued` for the key and `granted` for the wallet's account.
+    let parent = wallet.token(
+        &key_did(&session)?,
+        &[
+            (&kv, "tinycloud.kv/get"),
+            (&list, "tinycloud.delegation/list"),
+        ],
+        h.now - 1,
+        h.now + 3600,
+    )?;
+    let parent = h.register(parent).await?;
+    let renewed = h
+        .renewable_from(session.clone(), Some(parent.clone()), &kv)
+        .await?;
+    let revoked = h
+        .renewable_from(session.clone(), Some(parent.clone()), &kv)
+        .await?;
+    // The same signed end, without a lease.
+    let control = token_with_proof(
+        &session,
+        &key_did(&renewed.holder)?,
+        &kv,
+        "tinycloud.kv/get",
+        h.now - 1,
+        h.now + 120,
+        &parent,
+    )?;
+    let control = h.register(control).await?;
+
+    // Each `(cid, status, end)` must read the same in both directions.
+    let check = |step: &'static str, expected: [(String, &'static str, i64); 3]| {
+        let (h, wallet, session, list) = (&h, &wallet, &session, &list);
+        async move {
+            let auth = wallet.token(
+                &h.secret.node_did(),
+                &[(list, "tinycloud.delegation/list")],
+                h.now - 1,
+                h.now + 3600,
+            )?;
+            for (direction, page) in [
+                ("issued", issued_query_page(h, session).await?),
+                ("granted", query_page(h, auth, "granted").await?),
+            ] {
+                for (cid, status, end) in &expected {
+                    let record = query_record(&page, cid)?;
+                    ensure!(
+                        record["status"] == *status && listed_end(record)? == h.now + end,
+                        "{step}, {direction}: expected {status} until now + {end}, now is {}: {record}",
+                        h.now
+                    );
+                }
+            }
+            anyhow::Ok(())
+        }
+    };
+    let rows = |renewed_row: (&'static str, i64),
+                revoked_row: (&'static str, i64),
+                control_row: (&'static str, i64)| {
+        [
+            (renewed.cid.clone(), renewed_row.0, renewed_row.1),
+            (revoked.cid.clone(), revoked_row.0, revoked_row.1),
+            (control.clone(), control_row.0, control_row.1),
+        ]
+    };
+
+    check(
+        "before renewal",
+        rows(("active", 120), ("active", 120), ("active", 120)),
+    )
+    .await?;
+    for (step, at, count, end, control_status) in [
+        ("first stamp", 75, 1, 196, "active"),
+        ("second stamp", 150, 2, 240, "expired"),
+    ] {
+        for target in [&renewed, &revoked] {
+            let status = await_stamps(&h, target, h.now + at, count).await?;
+            ensure!(
+                status["effective_expiry"] == h.now + end,
+                "{step}: {status}"
+            );
+        }
+        check(
+            step,
+            rows(("active", end), ("active", end), (control_status, 120)),
+        )
+        .await?;
+    }
+    h.revoke(&revoked.issuer, &revoked.cid).await?;
+    check(
+        "revoked while renewed",
+        rows(("active", 240), ("revoked", 120), ("expired", 120)),
+    )
+    .await?;
+    advance(&h.clock, h.now + 241)?;
+    check(
+        "after the lease end",
+        rows(("expired", 120), ("revoked", 120), ("expired", 120)),
+    )
+    .await?;
+    h.revoke(&renewed.issuer, &renewed.cid).await?;
+    check(
+        "revoked after the lease end",
+        rows(("revoked", 120), ("revoked", 120), ("expired", 120)),
+    )
+    .await
+}
+
 #[derive(Clone, Copy, Debug)]
 enum QueryCase {
     Parity,
     RevokeAfterOriginalExpiry,
     KeySets,
+    ListedEnd,
 }
 
 async fn query_case(database: Option<&str>, case: QueryCase) -> Result<()> {
@@ -1096,6 +1286,7 @@ async fn query_case(database: Option<&str>, case: QueryCase) -> Result<()> {
         QueryCase::Parity => query_status_parity(database).await,
         QueryCase::RevokeAfterOriginalExpiry => revoke_after_original_expiry(database).await,
         QueryCase::KeySets => query_json_key_sets(database).await,
+        QueryCase::ListedEnd => query_lists_renewed_end(database).await,
     }
 }
 
@@ -1160,6 +1351,15 @@ async fn delegation_query_json_key_sets_unchanged_for_renewed_grant() -> Result<
     query_case_all(
         "delegation_query_json_key_sets_unchanged_for_renewed_grant",
         QueryCase::KeySets,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn delegation_query_lists_the_renewed_end_in_both_directions() -> Result<()> {
+    query_case_all(
+        "delegation_query_lists_the_renewed_end_in_both_directions",
+        QueryCase::ListedEnd,
     )
     .await
 }
