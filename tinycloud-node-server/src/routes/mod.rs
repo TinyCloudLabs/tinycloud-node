@@ -2548,6 +2548,10 @@ async fn invoke_impl(
                 invocation_replay_cache
                     .check_and_insert_invoker_nonce(admitted.invocation(), 60)
                     .await?;
+            } else if crate::invocation_replay::is_read_only_invocation(admitted.invocation()) {
+                invocation_replay_cache
+                    .check_and_insert_read(&admitted, config.invocation.max_lifetime_secs)
+                    .await?;
             } else {
                 invocation_replay_cache
                     .check_and_insert(&admitted, config.invocation.max_lifetime_secs)
@@ -2604,6 +2608,10 @@ async fn invoke_impl(
             if policy_session_invocation {
                 invocation_replay_cache
                     .check_and_insert_invoker_nonce(admitted.invocation(), 60)
+                    .await?;
+            } else if crate::invocation_replay::is_read_only_invocation(admitted.invocation()) {
+                invocation_replay_cache
+                    .check_and_insert_read(&admitted, config.invocation.max_lifetime_secs)
                     .await?;
             } else {
                 invocation_replay_cache
@@ -2668,6 +2676,10 @@ async fn invoke_impl(
                 if policy_session_invocation {
                     invocation_replay_cache
                         .check_and_insert_invoker_nonce(admitted.invocation(), 60)
+                        .await?;
+                } else if crate::invocation_replay::is_read_only_invocation(admitted.invocation()) {
+                    invocation_replay_cache
+                        .check_and_insert_read(&admitted, config.invocation.max_lifetime_secs)
                         .await?;
                 } else {
                     invocation_replay_cache
@@ -2874,9 +2886,11 @@ async fn invoke_impl(
         // SQLite a read spends it in its read-audit transaction (R3, TC-321),
         // so it waits for the shared writer lock once instead of twice;
         // elsewhere it spends the row up front.
+        let batch_read_replay = !policy_session_invocation
+            && tinycloud.sqlite_writer_lock().is_none()
+            && crate::invocation_replay::is_read_only_invocation(admitted.invocation());
         let write_spends_replay = !tinycloud_core::kv_mutation_keys(admitted.invocation()).is_empty();
-        let core_spends_replay =
-            write_spends_replay || tinycloud.sqlite_writer_lock().is_some();
+        let core_spends_replay = write_spends_replay || tinycloud.sqlite_writer_lock().is_some();
         if core_spends_replay {
             let reservation = if policy_session_invocation {
                 InvocationReplayCache::invoker_nonce_reservation(admitted.invocation(), 60)?
@@ -2887,6 +2901,10 @@ async fn invoke_impl(
         } else if policy_session_invocation {
             invocation_replay_cache
                 .check_and_insert_invoker_nonce(admitted.invocation(), 60)
+                .await?;
+        } else if batch_read_replay {
+            invocation_replay_cache
+                .check_and_insert_read(&admitted, config.invocation.max_lifetime_secs)
                 .await?;
         } else {
             invocation_replay_cache

@@ -1006,10 +1006,16 @@ async fn mark_partition_manifests_dropped<C: ConnectionTrait>(
     Ok(())
 }
 
+pub use crate::read_audit::{decrypt_read_audit_serialization, ReadAuditSerializationError};
+
 /// Decrypt and verify an encrypted `.jsonl.gz.tce1` archive part bundle against its manifest
 /// and the caller's known live space identifiers.
 ///
 /// Missing or purged spaces fail with [`DataKeyError::SpacePurged`] (or [`DataKeyError::UnknownKey`]).
+/// Each returned row preserves `serialization_b64` and `serialization_format` verbatim so
+/// already-archived uncompressed rows stay byte-compatible; call
+/// [`decrypt_read_audit_serialization`] to decrypt and transparently unwrap `TCGZ\x01`-prefixed
+/// pre-encryption-compressed `read_audit_event` payloads.
 pub async fn open_and_verify_part_bundle(
     encrypted_bytes: &[u8],
     manifest: &ReadAuditArchiveManifest,

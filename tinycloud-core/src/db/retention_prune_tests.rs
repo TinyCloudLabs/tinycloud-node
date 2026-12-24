@@ -4798,3 +4798,46 @@ async fn postgres_retention_prune_combined_recheck_applies_every_guard() {
         cases.iter().filter(|(_, _, approved)| *approved).count()
     );
 }
+
+/// The read pool only suggests rows. A row it still shows as expired is kept
+/// when the primary has it live, a row it has not received yet waits for a
+/// later sweep, and a failing read pool moves discovery to the primary.
+#[tokio::test]
+async fn retention_prune_with_a_separate_read_pool_decides_on_the_primary_sqlite() {
+    let primary = fresh_sqlite_db().await;
+    let replica = fresh_sqlite_db().await;
+    let f = prune_fixture(&primary, 0xb1).await;
+    let _ = prune_fixture(&replica, 0xb1).await;
+
+    let expired = seed_expired_families(&primary, &f, b"read-pool", 3).await;
+    seed_expired_families(&replica, &f, b"read-pool", 3).await;
+    let live = f.delegation(&primary, b"read-pool-live", f.future).await;
+    f.delegation(&replica, b"read-pool-live", f.old).await;
+    let missing = f.delegation(&primary, b"read-pool-missing", f.old).await;
+
+    let sweep = || {
+        prune_expired_delegations_with_read_pool(
+            &replica,
+            &primary,
+            f.cutoff,
+            f.now,
+            Duration::seconds(60),
+            10,
+            5,
+        )
+    };
+    assert_eq!(sweep().await.unwrap(), 3);
+    assert_eq!(remaining(&primary, &expired).await, 0);
+    assert!(exists(&primary, live).await);
+    assert!(exists(&primary, missing).await);
+    // The read pool itself is never written to.
+    assert_eq!(remaining(&replica, &expired).await, 3);
+
+    replica
+        .execute_unprepared("ALTER TABLE delegation RENAME TO delegation_unavailable")
+        .await
+        .unwrap();
+    assert_eq!(sweep().await.unwrap(), 1);
+    assert!(!exists(&primary, missing).await);
+    assert!(exists(&primary, live).await);
+}

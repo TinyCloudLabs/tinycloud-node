@@ -31,6 +31,19 @@ use crate::replicator::{
 use crate::routes::admin::AdminAuth;
 use crate::TinyCloud;
 
+/// Longest time a peer request may be valid for. Nodes sign for a minute.
+const MAX_PEER_REQUEST_SECS: f64 = 5.0 * 60.0;
+
+/// Whether `ucan` has the form of a request a node signs for itself: no
+/// parent, and valid for a short time only.
+fn is_peer_request(ucan: &TinyCloudInvocation) -> bool {
+    let payload = ucan.payload();
+    payload.proof.is_empty()
+        && payload.not_before.is_some_and(|start| {
+            payload.expiration.as_seconds() - start.as_seconds() <= MAX_PEER_REQUEST_SECS
+        })
+}
+
 /// Authenticated peer host identity extracted from an Ed25519 `did:key` UCAN
 /// addressed to this node.
 pub struct PeerHostAuth {
@@ -75,6 +88,9 @@ impl<'r> FromRequest<'r> for PeerHostAuth {
         }
         if ucan.payload().validate_time(None).is_err() {
             return Outcome::Error((Status::Unauthorized, "UCAN expired or not yet valid"));
+        }
+        if !is_peer_request(&ucan) {
+            return Outcome::Error((Status::Unauthorized, "UCAN is not a peer request"));
         }
         if verify_ucan_signature(&ucan).await.is_err() {
             return Outcome::Error((Status::Unauthorized, "Invalid UCAN signature"));
