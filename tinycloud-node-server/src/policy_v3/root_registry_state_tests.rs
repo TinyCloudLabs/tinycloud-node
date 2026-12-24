@@ -9,6 +9,7 @@
 
 use super::test_harness::*;
 use super::*;
+use rocket::futures::future::LocalBoxFuture;
 use rocket::http::{ContentType, Header};
 use rocket::local::asynchronous::{Client, LocalRequest};
 use serde_json::json;
@@ -151,85 +152,99 @@ struct Rig {
     ledgers: tempfile::TempDir,
 }
 
+// The setup is boxed: a debug build keeps nested futures on the stack, and a
+// test thread has 2 MiB.
 impl Rig {
     /// A policy that may be shared on, with a live S0, D1 and D2.
-    async fn shared_on(backend: Backend, node: Node, test: &str) -> anyhow::Result<Option<Self>> {
-        let ledgers = tempfile::tempdir()?;
-        let Some(h) = Harness::new_with(
-            backend,
-            Shape::PkhSession,
-            test,
-            configure(node, &ledgers, 0),
-        )
-        .await?
-        else {
-            return Ok(None);
-        };
-        h.grant_owner(Window::until(now() + Duration::days(2)))
-            .await?;
-        let policy = h.register_ok(policy_window()).await?;
-        let mut rig = Self::with_session(h, node, policy, ledgers).await?;
-        for name in ["D1", "D2"] {
-            let parent = rig.chain.last().unwrap().clone();
-            let child = rig.share(&parent, name, parent.expiry - 1).await?;
-            rig.chain.push(child);
-        }
-        rig.make_urls().await?;
-        Ok(Some(rig))
+    fn shared_on(
+        backend: Backend,
+        node: Node,
+        test: &str,
+    ) -> LocalBoxFuture<'_, anyhow::Result<Option<Self>>> {
+        Box::pin(async move {
+            let ledgers = tempfile::tempdir()?;
+            let Some(h) = Harness::new_with(
+                backend,
+                Shape::PkhSession,
+                test,
+                configure(node, &ledgers, 0),
+            )
+            .await?
+            else {
+                return Ok(None);
+            };
+            h.grant_owner(Window::until(now() + Duration::days(2)))
+                .await?;
+            let policy = h.register_ok(policy_window()).await?;
+            let mut rig = Self::with_session(h, node, policy, ledgers).await?;
+            for name in ["D1", "D2"] {
+                let parent = rig.chain.last().unwrap().clone();
+                let child = rig.share(&parent, name, parent.expiry - 1).await?;
+                rig.chain.push(child);
+            }
+            rig.make_urls().await?;
+            Ok(Some(rig))
+        })
     }
 
     /// A Share policy bound to one key path; the owner's grants cover it.
-    async fn key_bound(backend: Backend, node: Node, test: &str) -> anyhow::Result<Option<Self>> {
-        let ledgers = tempfile::tempdir()?;
-        let Some(mut h) = Harness::new_with(
-            backend,
-            Shape::PkhSession,
-            test,
-            configure(node, &ledgers, 0),
-        )
-        .await?
-        else {
-            return Ok(None);
-        };
-        h.network = h.default_network();
-        let leaf = format!("{}/{KEY_PATH}", h.network);
-        let service = h.client.rocket().state::<EncryptionService>().unwrap();
-        let network = service
-            .create_one_of_one_network(CreateNetworkRequest {
-                name: "default".into(),
-                owner_did: h.space_owner.did().into(),
-                threshold: Threshold::one_of_one(),
-            })
-            .await?;
-        let public_key = service
-            .public_key(&KeyLocation::new(&network.network_id, KEY_PATH)?)
+    fn key_bound(
+        backend: Backend,
+        node: Node,
+        test: &str,
+    ) -> LocalBoxFuture<'_, anyhow::Result<Option<Self>>> {
+        Box::pin(async move {
+            let ledgers = tempfile::tempdir()?;
+            let Some(mut h) = Harness::new_with(
+                backend,
+                Shape::PkhSession,
+                test,
+                configure(node, &ledgers, 0),
+            )
             .await?
-            .public_encryption_key;
-        let digest = hex::encode(Sha256::digest(&wrap_to_public_key(
-            &public_key,
-            &[0xCD; 32],
-        )?));
-        let mut grants = h.owner_grants();
-        grants[2].0 = leaf.clone();
-        h.grant_owner_with(&grants, Window::until(now() + Duration::days(2)))
-            .await?;
-        let (status, body, policy) = h
-            .register_with(policy_window(), |policy| {
-                policy["contentSource"]["shareId"] = json!("root-state");
-                policy["contentSource"]["mode"] = json!("mutable");
-                policy["contentSource"]["encryptionKeyPath"] = json!(KEY_PATH);
-                policy["contentSource"]["encryptedSymmetricKeyDigestHex"] = json!(digest);
-                policy["contentSource"]
-                    .as_object_mut()
-                    .unwrap()
-                    .remove("initialCiphertextDigestHex");
-                policy["capabilityCeiling"][1]["resource"] = json!(leaf);
-            })
-            .await?;
-        anyhow::ensure!(status == Status::Ok, "register: {status} {body}");
-        let mut rig = Self::with_session(h, node, policy, ledgers).await?;
-        rig.make_urls().await?;
-        Ok(Some(rig))
+            else {
+                return Ok(None);
+            };
+            h.network = h.default_network();
+            let leaf = format!("{}/{KEY_PATH}", h.network);
+            let service = h.client.rocket().state::<EncryptionService>().unwrap();
+            let network = service
+                .create_one_of_one_network(CreateNetworkRequest {
+                    name: "default".into(),
+                    owner_did: h.space_owner.did().into(),
+                    threshold: Threshold::one_of_one(),
+                })
+                .await?;
+            let public_key = service
+                .public_key(&KeyLocation::new(&network.network_id, KEY_PATH)?)
+                .await?
+                .public_encryption_key;
+            let digest = hex::encode(Sha256::digest(&wrap_to_public_key(
+                &public_key,
+                &[0xCD; 32],
+            )?));
+            let mut grants = h.owner_grants();
+            grants[2].0 = leaf.clone();
+            h.grant_owner_with(&grants, Window::until(now() + Duration::days(2)))
+                .await?;
+            let (status, body, policy) = h
+                .register_with(policy_window(), |policy| {
+                    policy["contentSource"]["shareId"] = json!("root-state");
+                    policy["contentSource"]["mode"] = json!("mutable");
+                    policy["contentSource"]["encryptionKeyPath"] = json!(KEY_PATH);
+                    policy["contentSource"]["encryptedSymmetricKeyDigestHex"] = json!(digest);
+                    policy["contentSource"]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("initialCiphertextDigestHex");
+                    policy["capabilityCeiling"][1]["resource"] = json!(leaf);
+                })
+                .await?;
+            anyhow::ensure!(status == Status::Ok, "register: {status} {body}");
+            let mut rig = Self::with_session(h, node, policy, ledgers).await?;
+            rig.make_urls().await?;
+            Ok(Some(rig))
+        })
     }
 
     async fn with_session(
@@ -761,8 +776,8 @@ macro_rules! cases {
     ($($name:ident: $body:ident($($arg:expr),*);)*) => {$(
         mod $name {
             use super::*;
-            async fn run(backend: Backend) -> anyhow::Result<()> {
-                $body(backend, $($arg),*).await
+            fn run(backend: Backend) -> LocalBoxFuture<'static, anyhow::Result<()>> {
+                Box::pin($body(backend, $($arg),*))
             }
             on_both_backends!(run);
         }
