@@ -644,8 +644,9 @@ fn check_app_id_domain_binding(delegation: &util::DelegationInfo) -> Result<(), 
 /// signed expiry, use the signed expiry at full precision instead. Otherwise
 /// a child expiring at the parent's exact instant, or anywhere in its last
 /// partial second, would be refused. A renewed end (later than that second)
-/// or an ancestor's cap (earlier) is used as it is.
-fn parent_end_for_child(
+/// or an ancestor's cap (earlier) is used as it is. `/delegation/query` lists
+/// a delegation's end by the same rule.
+pub(crate) fn parent_end_for_child(
     effective_end: Option<i64>,
     signed_expiry: Option<OffsetDateTime>,
 ) -> Option<OffsetDateTime> {

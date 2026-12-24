@@ -455,9 +455,14 @@ struct Harness {
 
 impl Harness {
     async fn start(database: Option<&str>) -> Result<Self> {
+        Self::start_behind(database, 0).await
+    }
+
+    /// [`Self::start`] with the test clock `lag` seconds behind the real one.
+    async fn start_behind(database: Option<&str>, lag: i64) -> Result<Self> {
         let dir = tempfile::tempdir()?;
         let clock = dir.path().join("clock");
-        let now = time::OffsetDateTime::now_utc().unix_timestamp();
+        let now = time::OffsetDateTime::now_utc().unix_timestamp() - lag;
         advance(&clock, now)?;
         let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
         let port = listener.local_addr()?.port();
@@ -1273,12 +1278,167 @@ async fn query_lists_renewed_end(database: Option<&str>) -> Result<()> {
     .await
 }
 
+/// `/delegation/status` of `cid`, asked by a party's key.
+async fn status_as(h: &Harness, party: &JWK, cid: &str) -> Result<Value> {
+    let auth = token(
+        party,
+        &h.secret.node_did(),
+        &format!("urn:cid:{cid}"),
+        "tinycloud.delegation/status",
+        h.now - 1,
+        h.now + 3600,
+    )?;
+    let response = h
+        .client
+        .post(format!("{}/delegation/status", h.base))
+        .header("Authorization", auth)
+        .json(&json!({"cid": cid}))
+        .send()
+        .await?;
+    let code = response.status();
+    let body = response.text().await?;
+    ensure!(code.is_success(), "status {code}: {body}");
+    Ok(serde_json::from_str(&body)?)
+}
+
+/// TC-4849: a child and a grandchild signed under a renewed parent list the
+/// end `/delegation/status` reports, in every direction, also after the
+/// parent's lease is revoked and its end moves back.
+async fn query_lists_end_under_renewed_parent(database: Option<&str>) -> Result<()> {
+    // `/delegate` reads the real clock, so the stamp must be due by it too
+    // before a child is held to the parent's renewed end.
+    let h = Harness::start_behind(database, 75).await?;
+    let wallet = Wallet::new()?;
+    let session = JWK::generate_ed25519()?;
+    let kv = wallet.resource("scheduler/kv/test");
+    let list = wallet.resource("account/delegation");
+    let root = wallet.token(
+        &key_did(&session)?,
+        &[
+            (&kv, "tinycloud.kv/get"),
+            (&list, "tinycloud.delegation/list"),
+        ],
+        h.now - 1,
+        h.now + 3600,
+    )?;
+    let root = h.register(root).await?;
+    let parent = h.renewable_from(session.clone(), Some(root), &kv).await?;
+    let renewed = await_stamps(&h, &parent, h.now + 75, 1).await?;
+    ensure!(
+        renewed["effective_expiry"] == h.now + 196,
+        "parent not renewed: {renewed}"
+    );
+    // The parent's holder grants back to the wallet's session key, which
+    // grants on: the account `received` the child and `granted` the grandchild.
+    let child = token_with_proof(
+        &parent.holder,
+        &key_did(&session)?,
+        &kv,
+        "tinycloud.kv/get",
+        h.now - 1,
+        h.now + 190,
+        &parent.cid,
+    )?;
+    let child = h.register(child).await?;
+    let grandchild = token_with_proof(
+        &session,
+        &key_did(&JWK::generate_ed25519()?)?,
+        &kv,
+        "tinycloud.kv/get",
+        h.now - 1,
+        h.now + 185,
+        &child,
+    )?;
+    let grandchild = h.register(grandchild).await?;
+
+    // Expects `(list status, status, listed end)` for the child, then the
+    // grandchild; `/delegation/status` has no end for a revoked chain.
+    let check = |step: &'static str, expected: [(&'static str, &'static str, i64); 2]| {
+        let (h, wallet, session, list) = (&h, &wallet, &session, &list);
+        let (parent, child, grandchild) = (&parent, &child, &grandchild);
+        async move {
+            let account = |direction: &'static str| async move {
+                let auth = wallet.token(
+                    &h.secret.node_did(),
+                    &[(list, "tinycloud.delegation/list")],
+                    h.now - 1,
+                    h.now + 3600,
+                )?;
+                query_page(h, auth, direction).await
+            };
+            for (cid, direction, page, (listed, status, end)) in [
+                (
+                    child,
+                    "issued",
+                    issued_query_page(h, &parent.holder).await?,
+                    expected[0],
+                ),
+                (child, "received", account("received").await?, expected[0]),
+                (
+                    grandchild,
+                    "issued",
+                    issued_query_page(h, session).await?,
+                    expected[1],
+                ),
+                (
+                    grandchild,
+                    "granted",
+                    account("granted").await?,
+                    expected[1],
+                ),
+            ] {
+                let record = query_record(&page, cid)?;
+                ensure!(
+                    record["status"] == listed && listed_end(record)? == h.now + end,
+                    "{step}, {direction}: expected {listed} until now + {end}, now is {}: {record}",
+                    h.now
+                );
+                let reported = status_as(h, session, cid).await?;
+                let current = (status != "revoked").then_some(h.now + end);
+                ensure!(
+                    reported["status"] == status && reported["effective_expiry"] == json!(current),
+                    "{step}, {direction}: expected {status} until {current:?}: {reported}"
+                );
+            }
+            anyhow::Ok(())
+        }
+    };
+
+    check(
+        "parent renewed",
+        [("active", "active", 190), ("active", "active", 185)],
+    )
+    .await?;
+    h.revoke(&parent.issuer, &parent.lease_cid).await?;
+    check(
+        "lease revoked",
+        [("active", "active", 120), ("active", "active", 120)],
+    )
+    .await?;
+    advance(&h.clock, h.now + 121)?;
+    check(
+        "after the parent's signed end",
+        [("expired", "expired", 120), ("expired", "expired", 120)],
+    )
+    .await?;
+    h.revoke(&parent.issuer, &parent.cid).await?;
+    check(
+        "parent revoked",
+        [
+            ("ancestor_revoked", "revoked", 190),
+            ("ancestor_revoked", "revoked", 185),
+        ],
+    )
+    .await
+}
+
 #[derive(Clone, Copy, Debug)]
 enum QueryCase {
     Parity,
     RevokeAfterOriginalExpiry,
     KeySets,
     ListedEnd,
+    ListedEndUnderParent,
 }
 
 async fn query_case(database: Option<&str>, case: QueryCase) -> Result<()> {
@@ -1287,6 +1447,7 @@ async fn query_case(database: Option<&str>, case: QueryCase) -> Result<()> {
         QueryCase::RevokeAfterOriginalExpiry => revoke_after_original_expiry(database).await,
         QueryCase::KeySets => query_json_key_sets(database).await,
         QueryCase::ListedEnd => query_lists_renewed_end(database).await,
+        QueryCase::ListedEndUnderParent => query_lists_end_under_renewed_parent(database).await,
     }
 }
 
@@ -1360,6 +1521,15 @@ async fn delegation_query_lists_the_renewed_end_in_both_directions() -> Result<(
     query_case_all(
         "delegation_query_lists_the_renewed_end_in_both_directions",
         QueryCase::ListedEnd,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn delegation_query_lists_the_end_status_reports_under_a_renewed_parent() -> Result<()> {
+    query_case_all(
+        "delegation_query_lists_the_end_status_reports_under_a_renewed_parent",
+        QueryCase::ListedEndUnderParent,
     )
     .await
 }
