@@ -10321,6 +10321,19 @@ impl AccountAncestorState {
             revoked_ancestor_cid: None,
         })
     }
+
+    /// The end a query record shows: the resolver's effective end when renewal
+    /// moved it past the signed `expiry`, else the signed `expiry` itself. An
+    /// ancestor cap never shortens it, and a grant without a resolved end
+    /// (revoked, or an unverifiable renewal chain) keeps the signed one.
+    fn listed_end(&self, id: Hash, expiry: Option<OffsetDateTime>) -> Option<OffsetDateTime> {
+        let signed = expiry?;
+        self.effective_ends
+            .get(&id)
+            .filter(|end| **end > signed.unix_timestamp())
+            .and_then(|end| OffsetDateTime::from_unix_timestamp(*end).ok())
+            .or(Some(signed))
+    }
 }
 
 /// Read the account's four-column relationship list once, then hydrate only
@@ -10652,7 +10665,7 @@ fn build_account_record(
             .collect(),
         issued_at: delegation.issued_at,
         not_before: delegation.not_before,
-        expires_at: delegation.expiry,
+        expires_at: ancestor_state.listed_end(delegation.id, delegation.expiry),
         status: lifecycle.status.to_string(),
         revoked_at: lifecycle
             .direct_revocation
@@ -22043,6 +22056,35 @@ mod test {
         ] {
             assert_eq!(state.lifecycle(id, now).unwrap().status, expected);
         }
+    }
+
+    /// TC-4848: a record's end moves only when renewal carried the resolved
+    /// end past the signed one.
+    #[test]
+    fn listed_end_follows_only_a_renewed_end() {
+        let at = |seconds| OffsetDateTime::from_unix_timestamp(seconds).unwrap();
+        let id = crate::hash::hash(b"tc4848-grant");
+        let state = |end: Option<i64>| AccountAncestorState {
+            parents: HashMap::new(),
+            delegations: HashMap::new(),
+            revocations: HashMap::new(),
+            policy_revocations: HashSet::new(),
+            effective_ends: end.map(|end| (id, end)).into_iter().collect(),
+        };
+        let signed = Some(at(1_000));
+        for (case, resolved, expiry, expected) in [
+            ("renewed", Some(1_500), signed, Some(at(1_500))),
+            ("never renewed", Some(1_000), signed, signed),
+            ("capped by an ancestor", Some(700), signed, signed),
+            ("revoked or unverifiable", None, signed, signed),
+            ("no signed end", Some(1_500), None, None),
+            ("no representable end", Some(i64::MAX), signed, signed),
+        ] {
+            assert_eq!(state(resolved).listed_end(id, expiry), expected, "{case}");
+        }
+        // A fractional signed end is not mistaken for a renewal.
+        let fractional = Some(at(1_000) + time::Duration::milliseconds(500));
+        assert_eq!(state(Some(1_000)).listed_end(id, fractional), fractional);
     }
 }
 
