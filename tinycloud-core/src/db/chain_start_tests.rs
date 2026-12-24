@@ -393,6 +393,78 @@ async fn a_binding_issuer_waits_for_its_chain(db: Db) {
     }
 }
 
+/// An owner-signed binding root may cite parents. It is registered before they
+/// have started, here and from a peer, and is relied on from the latest start
+/// over their chains, as one signed by the last holder is.
+async fn an_owner_signed_binding_root_waits_for_its_cited_parents(db: Db) {
+    for (starts, latest) in CHAINS {
+        let chain = Chain::store(&db, starts).await;
+        let open = Chain::store(&db, &[PAST]).await;
+        let start = chain.base + latest;
+        let owner = &chain.keys[0];
+        let caps = uses(&chain.space);
+        let root = |signer: &JWK, proof: &[Hash]| {
+            sign(signer, &did(&new_key()), &caps, proof, None, chain.end)
+        };
+        let by_owner = root(owner, &chain.ids[chain.ids.len() - 1..]);
+        for (name, token) in [
+            ("owner", by_owner.clone()),
+            (
+                "owner, started parent first",
+                root(owner, &[open.leaf(), chain.leaf()]),
+            ),
+            (
+                "owner, started parent last",
+                root(owner, &[chain.leaf(), open.leaf()]),
+            ),
+            (
+                "last holder",
+                root(chain.keys.last().unwrap(), &[chain.leaf()]),
+            ),
+        ] {
+            let root = Delegation::from_header_ser::<TinyCloudDelegation>(&token).unwrap();
+            for (now, held) in [
+                (chain.base, false),
+                (start - 1, false),
+                (start, true),
+                (start + 1, true),
+            ] {
+                let result = delegation::issuer_holds_grant_at(
+                    &db.conn,
+                    &root.0,
+                    false,
+                    false,
+                    None,
+                    None,
+                    at(now),
+                )
+                .await;
+                let expected = if held {
+                    Ok(())
+                } else {
+                    Err(named(DelegationError::InvalidTime))
+                };
+                let result = result.map_err(|error| match error {
+                    delegation::Error::InvalidDelegation(error) => named(error),
+                    error => panic!("{error}"),
+                });
+                assert_eq!(result, expected, "{starts:?} {name} {}", now - start);
+            }
+        }
+
+        let taken = register(&db, &by_owner).await.unwrap();
+        assert_eq!(stored_start(&db, taken).await, None);
+        store(&db, &root(owner, &[chain.leaf()])).await;
+
+        // By the clock, as the compute routes ask.
+        let root = Delegation::from_header_ser::<TinyCloudDelegation>(&by_owner).unwrap();
+        let holds = || delegation::issuer_holds_grant(&db.conn, &root.0, false, false, None, None);
+        assert!(holds().await.is_err(), "{starts:?}");
+        begin(&db, &chain).await;
+        holds().await.unwrap();
+    }
+}
+
 /// A policy session and what it hands on sign their own start.
 async fn a_policy_profile_signs_its_start(db: Db) {
     let chain = Chain::store(&db, &[PAST]).await;
@@ -1381,6 +1453,7 @@ rules! {
     a_chain_that_has_not_started_takes_no_child as sqlite_a_chain_that_has_not_started_takes_no_child,
     an_inherited_start_holds_over_an_earlier_signed_one as sqlite_an_inherited_start_holds_over_an_earlier_signed_one,
     a_binding_issuer_waits_for_its_chain as sqlite_a_binding_issuer_waits_for_its_chain,
+    an_owner_signed_binding_root_waits_for_its_cited_parents as sqlite_an_owner_signed_binding_root_waits_for_its_cited_parents,
     a_policy_profile_signs_its_start as sqlite_a_policy_profile_signs_its_start,
     every_use_waits_for_the_latest_start as sqlite_every_use_waits_for_the_latest_start,
     every_parent_has_to_have_started as sqlite_every_parent_has_to_have_started,
