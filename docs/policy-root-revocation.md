@@ -53,7 +53,7 @@ gets `403 root-revocation-issuer-invalid`.
 Confirm on the CID you revoked, with `POST /delegation/status`, or with the
 owner listing where the node offers it. The status reads both the generic
 revocation record and the policy root record, so a root revoked over either
-route, and its descendants, report `revoked`.
+route, and its descendants, report `revoked` with a null `effective_expiry`.
 
 On `/invoke`, `/delegate`, `/signed/kv`, the encryption network and key routes
 (including decrypt) and the hooks routes, a `401` refusal caused by a revocation

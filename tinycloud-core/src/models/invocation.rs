@@ -960,6 +960,13 @@ pub(crate) async fn validate_capabilities<C: ConnectionTrait>(
                 })
                 .collect();
 
+            // A policy root is authority only while the root registry holds it
+            // live, whoever signed it. A delegation that cites parents is not
+            // a policy root.
+            let is_policy_root = |row: &delegation::Model| {
+                graph.is_parentless(&row.id) && delegation::has_policy_root_profile(row)
+            };
+
             // W1 caveat-aware containment at the invocation boundary
             // (audit P0 finding 1): each invocation capability must be
             // supported by a parent ability AND any chain-level caveat must
@@ -971,19 +978,24 @@ pub(crate) async fn validate_capabilities<C: ConnectionTrait>(
             for id in root_ids.iter().flat_map(|id| graph.chain_ids_from(id)) {
                 if graph.is_parentless(&id)
                     && graph.delegation(&id).is_some_and(|row| {
-                        dependant_caps
-                            .iter()
-                            .any(|cap| !is_root_authority(cap, &row.delegator))
+                        is_policy_root(row)
+                            || dependant_caps
+                                .iter()
+                                .any(|cap| !is_root_authority(cap, &row.delegator))
                     })
                 {
                     terminal_ids.insert(id);
                 }
             }
-            let registered_policy_roots = if terminal_ids.is_empty() {
-                std::collections::HashSet::new()
-            } else {
-                Box::pin(live_policy_roots(db, terminal_ids)).await?
-            };
+            // The graph holds the live policy roots it read with the
+            // revocations; only another terminal is looked up here.
+            let (known, unknown) = terminal_ids
+                .into_iter()
+                .partition::<std::collections::HashSet<_>, _>(|id| graph.is_live_policy_root(id));
+            let mut registered_policy_roots = known;
+            if !unknown.is_empty() {
+                registered_policy_roots.extend(Box::pin(live_policy_roots(db, unknown)).await?);
+            }
             for c in &dependant_caps {
                 // TC-119: ability containment is registry-aware. A parent
                 // ability supports the invoked ability when it is equal OR a
@@ -1081,8 +1093,8 @@ pub(crate) async fn validate_capabilities<C: ConnectionTrait>(
                     parents.iter().map(|(parent, _)| parent.id),
                     covers,
                     |row| {
-                        is_root_authority(c, &row.delegator)
-                            || registered_policy_roots.contains(&row.id.to_cid(0x55).to_string())
+                        (!is_policy_root(row) && is_root_authority(c, &row.delegator))
+                            || registered_policy_roots.contains(&row.id)
                     },
                 );
                 if !valid_chain {
@@ -1098,28 +1110,20 @@ pub(crate) async fn validate_capabilities<C: ConnectionTrait>(
     }
 }
 
-/// The CIDs of the live registered policy roots among `roots`: each has its
-/// own registry row, and no stored encoding of it has a revoked row
-/// (TC-4366). Its own function and boxed at the call site: the sea-orm select
-/// held across this await is 1.7 KB that every `validate_capabilities`
-/// caller's future (and, unoptimized, every poll frame up to the request
-/// handler) would otherwise carry.
+/// The live registered policy roots among `roots`: each has its own registry
+/// row, and no stored encoding of it has a revoked row (TC-4366). Its own
+/// function and boxed at the call site: the sea-orm select held across this
+/// await is 1.7 KB that every `validate_capabilities` caller's future (and,
+/// unoptimized, every poll frame up to the request handler) would otherwise
+/// carry.
 async fn live_policy_roots<C: ConnectionTrait>(
     db: &C,
     roots: std::collections::HashSet<Hash>,
-) -> Result<std::collections::HashSet<String>, DbErr> {
-    let rows =
-        crate::models::revocation::policy_root_rows(db, &roots.into_iter().collect::<Vec<_>>())
-            .await?;
-    let revoked = rows
-        .iter()
-        .filter_map(|(id, _, revoked)| revoked.then_some(*id))
-        .collect::<std::collections::HashSet<_>>();
-    Ok(rows
-        .into_iter()
-        .filter(|(id, cid, _)| !revoked.contains(id) && *cid == id.to_cid(0x55).to_string())
-        .map(|(_, cid, _)| cid)
-        .collect())
+) -> Result<std::collections::HashSet<Hash>, DbErr> {
+    let roots = roots.into_iter().collect::<Vec<_>>();
+    Ok(crate::models::revocation::policy_root_states(db, &roots)
+        .await?
+        .live)
 }
 
 /// W1 (audit P0 finding 1): same containment helper as the delegation path,
@@ -2606,6 +2610,9 @@ async fn enqueue_kv_webhook_deliveries<C: ConnectionTrait>(
 mod fused_save_tests;
 
 #[cfg(test)]
+mod policy_root_terminal_tests;
+
+#[cfg(test)]
 mod tests {
     #[tokio::test]
     async fn did_web_refusal_precedes_resolution() {
@@ -3461,8 +3468,8 @@ mod tests {
                 assert!(matches!(
                     verify_and_authorize(db, &invocation, now).await,
                     Err(Error::InvalidInvocation(
-                        InvocationError::UnauthorizedAction(_, _)
-                    ))
+                        InvocationError::DelegationRevoked(cid)
+                    )) if cid == root_cid.to_string()
                 ));
             }
             policy_v3_root::Entity::update_many()

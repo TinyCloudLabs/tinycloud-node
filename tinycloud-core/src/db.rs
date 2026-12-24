@@ -26,6 +26,9 @@ mod retention_prune;
 #[cfg(test)]
 #[path = "db/retention_prune_tests.rs"]
 mod retention_prune_tests;
+#[cfg(test)]
+#[path = "db/root_registry_tests.rs"]
+mod root_registry_tests;
 pub use retention_archive::{
     archive_and_drop_expired_pg_partitions, archive_and_prune_legacy_read_invocations,
     archive_and_prune_read_audit_event_batches, archive_manifest_status_counts,
@@ -2172,6 +2175,10 @@ where
         let chain_ids = revocation::ancestor_chain_ids_for_roots(&self.conn, &roots)
             .await
             .map_err(|error| DbErr::Custom(error.to_string()))?;
+        // The usual answer: one check of the chain against both stores.
+        if !revocation::any_revoked(&self.conn, &chain_ids).await? {
+            return Ok(None);
+        }
         let parents = parent_delegations::Entity::find()
             .filter(parent_delegations::Column::Child.is_in(roots.iter().copied()))
             .all(&self.conn)
@@ -2179,9 +2186,14 @@ where
             .into_iter()
             .map(|link| link.parent)
             .collect::<HashSet<_>>();
+        let revoked_policy_roots = revocation::policy_root_states(&self.conn, &chain_ids)
+            .await?
+            .revoked;
         let mut found = None;
         for id in chain_ids {
-            if !revocation::is_revoked(&self.conn, &id).await? {
+            if !revoked_policy_roots.contains(&id)
+                && !revocation::is_revoked(&self.conn, &id).await?
+            {
                 continue;
             }
             if roots.contains(&id) {
@@ -2193,7 +2205,9 @@ where
                 found = Some(RevocationCode::AncestorRevoked);
             }
         }
-        Ok(found)
+        // The reads above only choose the code. The chain is revoked by the
+        // check before them, also when a purge has deleted its rows since.
+        Ok(found.or(Some(RevocationCode::AncestorRevoked)))
     }
 
     /// Load and reparse a delegation from its exact signed Authorization
@@ -10237,6 +10251,21 @@ fn decode_stored_delegation(serialization: Vec<u8>) -> Result<Delegation, DbErr>
     Ok(SerializedEvent(info, serialization))
 }
 
+/// The policy roots among `rows` that the root registry holds as revoked: what
+/// [`revocation::unrevoked_condition`] is for the `revocation` table. Reads
+/// nothing when no row is a policy root.
+async fn revoked_policy_roots_among<C: ConnectionTrait>(
+    db: &C,
+    rows: &[delegation::Model],
+) -> Result<HashSet<Hash>, DbErr> {
+    let roots = rows
+        .iter()
+        .filter(|row| delegation::has_policy_root_fact(row))
+        .map(|row| row.id)
+        .collect::<Vec<_>>();
+    Ok(revocation::policy_root_states(db, &roots).await?.revoked)
+}
+
 async fn get_valid_delegations<C: ConnectionTrait, S: StorageSetup, K: Secrets>(
     db: &C,
     space_id: &SpaceId,
@@ -10255,8 +10284,10 @@ async fn get_valid_delegations<C: ConnectionTrait, S: StorageSetup, K: Secrets>(
             .into_iter()
             .unzip();
     let now = time::OffsetDateTime::now_utc();
+    let revoked = revoked_policy_roots_among(db, &dels).await?;
     dels.into_iter()
         .zip(abilities)
+        .filter(|(del, _)| !revoked.contains(&del.id))
         .filter_map(|(del, ability)| {
             // `delegations_touching_space` has already narrowed this to the
             // delegations whose resources fall in the space's prefix range;
@@ -11237,6 +11268,7 @@ async fn get_filtered_delegations<C: ConnectionTrait, S: StorageSetup, K: Secret
             .into_iter()
             .unzip();
     let now = time::OffsetDateTime::now_utc();
+    let revoked = revoked_policy_roots_among(db, &dels).await?;
 
     // Extract filter values
     let direction = filters.and_then(|f| f.direction.as_deref());
@@ -11245,6 +11277,7 @@ async fn get_filtered_delegations<C: ConnectionTrait, S: StorageSetup, K: Secret
 
     dels.into_iter()
         .zip(abilities)
+        .filter(|(del, _)| !revoked.contains(&del.id))
         .filter_map(|(del, ability)| {
             // Time validity check
             if !(del.expiry.map(|e| e > now).unwrap_or(true)
@@ -11353,6 +11386,12 @@ async fn get_delegation_chain<C: ConnectionTrait, S: StorageSetup, K: Secrets>(
         }
 
         let (del, ability) = del_with_abilities.into_iter().next().unwrap();
+        if !revoked_policy_roots_among(db, std::slice::from_ref(&del))
+            .await?
+            .is_empty()
+        {
+            break;
+        }
 
         // Time validity check
         if !(del.expiry.map(|e| e > now).unwrap_or(true)

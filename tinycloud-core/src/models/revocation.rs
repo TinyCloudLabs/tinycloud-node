@@ -199,7 +199,10 @@ pub(crate) async fn effective_rows<C: ConnectionTrait>(
         .collect()
 }
 
-/// Whether this delegation or any persisted equivalent CID has been revoked.
+/// Whether this delegation or any persisted equivalent CID has a row in the
+/// `revocation` table. The state of a registered Policy/v3 root is held by the
+/// root registry instead: see [`policy_root_states`], or [`any_revoked`] for
+/// both stores.
 ///
 /// Use the caller's transaction for an admission-time recheck; signed targets
 /// and stored delegation IDs are never rewritten.
@@ -295,7 +298,7 @@ pub async fn chain_revoked_from<C: ConnectionTrait>(
 
 /// `SELECT 1 WHERE EXISTS(generic) OR EXISTS(policy root)` over `ids`, after
 /// one read of their stored encodings.
-async fn any_revoked<C: ConnectionTrait>(db: &C, ids: &[Hash]) -> Result<bool, DbErr> {
+pub(crate) async fn any_revoked<C: ConnectionTrait>(db: &C, ids: &[Hash]) -> Result<bool, DbErr> {
     use delegation_cid_alias::{Column as AliasColumn, Entity as AliasEntity};
     let encodings = stored_encodings(db, ids).await?;
     let canonical = Query::select()
@@ -331,11 +334,7 @@ async fn any_revoked<C: ConnectionTrait>(db: &C, ids: &[Hash]) -> Result<bool, D
                     .map(|(_, encoding)| encoding.to_cid(0x55).to_string()),
             ),
         )
-        .cond_where(
-            Condition::any()
-                .add(Expr::col(policy_v3_root::Column::RevokedAt).is_not_null())
-                .add(Expr::col(policy_v3_root::Column::RevocationBytes).is_not_null()),
-        )
+        .cond_where(registry_revoked_condition())
         .to_owned();
     let statement = Query::select()
         .expr(Expr::value(1))
@@ -345,6 +344,74 @@ async fn any_revoked<C: ConnectionTrait>(db: &C, ids: &[Hash]) -> Result<bool, D
         .query_one(db.get_database_backend().build(&statement))
         .await?
         .is_some())
+}
+
+/// A `policy_v3_root` row that is revoked.
+fn registry_revoked_condition() -> Condition {
+    Condition::any()
+        .add(Expr::col(policy_v3_root::Column::RevokedAt).is_not_null())
+        .add(Expr::col(policy_v3_root::Column::RevocationBytes).is_not_null())
+}
+
+/// Root CIDs matched by one registry statement, below every backend's limit
+/// on bound values.
+const REGISTRY_READ_CHUNK: usize = 500;
+
+/// Those of `ids` that the root registry holds as revoked under exactly this
+/// CID, by primary key.
+pub(crate) async fn revoked_in_registry<C: ConnectionTrait>(
+    db: &C,
+    ids: impl IntoIterator<Item = Hash>,
+) -> Result<HashSet<Hash>, DbErr> {
+    let by_cid = ids
+        .into_iter()
+        .map(|id| (id.to_cid(0x55).to_string(), id))
+        .collect::<std::collections::HashMap<_, _>>();
+    let cids = by_cid.keys().collect::<Vec<_>>();
+    let mut revoked = HashSet::new();
+    for chunk in cids.chunks(REGISTRY_READ_CHUNK) {
+        let rows = policy_v3_root::Entity::find()
+            .select_only()
+            .column(policy_v3_root::Column::RootCid)
+            .filter(policy_v3_root::Column::RootCid.is_in(chunk.iter().map(|cid| cid.as_str())))
+            .filter(registry_revoked_condition())
+            .into_tuple::<String>()
+            .all(db)
+            .await?;
+        revoked.extend(rows.iter().filter_map(|cid| by_cid.get(cid).copied()));
+    }
+    Ok(revoked)
+}
+
+/// The state of the policy roots among some ids by the root registry.
+#[derive(Default)]
+pub(crate) struct PolicyRootStates {
+    /// A stored encoding of the root has a revoked row (TC-4366).
+    pub(crate) revoked: HashSet<Hash>,
+    /// The root has its own row and no stored encoding has a revoked one.
+    pub(crate) live: HashSet<Hash>,
+}
+
+/// The registry state of `ids`: one alias read and one registry read, or no
+/// statement without `ids`. A caller that has the rows passes only those with
+/// the policy root fact ([`delegation::has_policy_root_fact`]), so other
+/// chains cost nothing.
+pub(crate) async fn policy_root_states<C: ConnectionTrait>(
+    db: &C,
+    ids: &[Hash],
+) -> Result<PolicyRootStates, DbErr> {
+    let mut states = PolicyRootStates::default();
+    for chunk in ids.chunks(REGISTRY_READ_CHUNK) {
+        for (id, cid, revoked) in policy_root_rows(db, chunk).await? {
+            if revoked {
+                states.revoked.insert(id);
+            } else if cid == id.to_cid(0x55).to_string() {
+                states.live.insert(id);
+            }
+        }
+    }
+    states.live.retain(|id| !states.revoked.contains(id));
+    Ok(states)
 }
 
 /// Each of `ids` paired with itself and with every other stored encoding of
@@ -759,10 +826,8 @@ pub(crate) async fn control_proof_decision_at_with_encryption<C: ConnectionTrait
         Err(ChainTraversalError::Db(error)) => return Err(error),
         Err(ChainTraversalError::LimitExceeded) => return Ok(ControlProofDecision::Denied),
     };
-    for node in chain_nodes {
-        if is_revoked(db, &node).await? {
-            return Ok(ControlProofDecision::Denied);
-        }
+    if any_revoked(db, &chain_nodes).await? {
+        return Ok(ControlProofDecision::Denied);
     }
 
     let target_canonical = canonical_identity(db, *target).await?;
@@ -911,17 +976,16 @@ async fn issuing_chain_revoked<C: ConnectionTrait>(
     db: &C,
     delegation: &delegation::Model,
 ) -> Result<bool, DbErr> {
-    let chain = match ancestor_chain_ids(db, &delegation.id).await {
+    let mut chain = match ancestor_chain_ids(db, &delegation.id).await {
         Ok(chain) => chain,
         Err(ChainTraversalError::Db(error)) => return Err(error),
         Err(ChainTraversalError::LimitExceeded) => return Ok(true),
     };
-    for node in chain {
-        if node != delegation.id && is_revoked(db, &node).await? {
-            return Ok(true);
-        }
+    chain.retain(|node| *node != delegation.id);
+    if chain.is_empty() {
+        return Ok(false);
     }
-    Ok(false)
+    any_revoked(db, &chain).await
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -1677,6 +1741,130 @@ mod tests {
         insert_delegation_between(&db, target, "did:key:session", "did:key:owner").await;
         insert_revocation_of(&db, hash(b"revocation-of-chain-target"), target).await;
         assert!(chain_revoked_from(&db, &target, &[]).await.unwrap());
+    }
+
+    /// Set the registry row of `root`: by time, by signed bytes, or live.
+    async fn set_registry_state<C: ConnectionTrait>(
+        db: &C,
+        root: Hash,
+        revoked_at: Option<&str>,
+        revocation_bytes: Option<&[u8]>,
+    ) {
+        policy_v3_root::Entity::delete_by_id(root.to_cid(0x55).to_string())
+            .exec(db)
+            .await
+            .unwrap();
+        policy_v3_root::ActiveModel {
+            root_cid: Set(root.to_cid(0x55).to_string()),
+            policy_cid: Set("policy".to_string()),
+            role: Set("policy-authority".to_string()),
+            authorization_bytes: Set(vec![1]),
+            status_checkpoint_bytes: Set(None),
+            previous_checkpoint_digest_hex: Set(None),
+            status_sequence: Set(0),
+            admission_epoch: Set(0),
+            status_checked_at: Set(None),
+            status_fresh_until: Set(None),
+            revoked_at: Set(revoked_at.map(str::to_owned)),
+            revocation_bytes: Set(revocation_bytes.map(<[u8]>::to_vec)),
+        }
+        .insert(db)
+        .await
+        .unwrap();
+    }
+
+    // The control proof check and the issuing chain check take the state of a
+    // policy root from the root registry, under every stored encoding.
+    async fn assert_control_checks_follow_the_registry<C: ConnectionTrait>(db: &C) {
+        for did in ["did:key:owner", "did:key:session", "did:key:recipient"] {
+            insert_actor(db, did).await;
+        }
+        let root = hash(b"registry-root");
+        let twin = hash(b"registry-root-twin");
+        let proof = hash(b"registry-proof");
+        let target = hash(b"registry-target");
+        insert_delegation_between(db, root, "did:key:owner", "did:key:owner").await;
+        insert_delegation_between(db, twin, "did:key:owner", "did:key:owner").await;
+        insert_delegation_between(db, proof, "did:key:owner", "did:key:session").await;
+        insert_delegation_between(db, target, "did:key:session", "did:key:recipient").await;
+        insert_link(db, proof, root).await;
+        insert_link(db, target, proof).await;
+        for encoding in [root, twin] {
+            delegation_cid_alias::ActiveModel {
+                id: Set(encoding),
+                canonical: Set(root),
+                encrypted: Set(false),
+            }
+            .insert(db)
+            .await
+            .unwrap();
+            set_registry_state(db, encoding, None, None).await;
+        }
+        let mut rows = Vec::new();
+        for id in [root, proof, target] {
+            rows.push(
+                delegation::Entity::find_by_id(id)
+                    .one(db)
+                    .await
+                    .unwrap()
+                    .unwrap(),
+            );
+        }
+        let denied = || async {
+            let decision = control_proof_decision_at_with_encryption(
+                db,
+                "did:key:session",
+                &[proof.to_cid(0x55)],
+                ControlAction::Revoke,
+                &target,
+                OffsetDateTime::now_utc(),
+                None,
+            )
+            .await
+            .unwrap();
+            matches!(decision, ControlProofDecision::Denied)
+        };
+        let issuing_chains = || async {
+            let mut revoked = Vec::new();
+            for row in &rows {
+                revoked.push(issuing_chain_revoked(db, row).await.unwrap());
+            }
+            revoked
+        };
+
+        let time = Some("2026-01-01T00:00:00Z");
+        for (encoding, at, bytes) in [
+            (root, time, None),
+            (root, None, Some([2_u8].as_slice())),
+            (twin, time, Some([2_u8].as_slice())),
+        ] {
+            assert!(!denied().await);
+            assert_eq!(issuing_chains().await, [false, false, false]);
+            set_registry_state(db, encoding, at, bytes).await;
+            assert!(denied().await);
+            // The issuing chain of the root itself is empty.
+            assert_eq!(issuing_chains().await, [false, true, true]);
+            set_registry_state(db, encoding, None, None).await;
+        }
+        assert!(!denied().await);
+        assert_eq!(issuing_chains().await, [false, false, false]);
+    }
+
+    #[tokio::test]
+    async fn control_checks_follow_the_registry_state() {
+        assert_control_checks_follow_the_registry(&database().await).await;
+    }
+
+    #[tokio::test]
+    async fn postgres_control_checks_follow_the_registry_state() {
+        let Some(fixture) = crate::test_support::PostgresTestSchema::new(
+            "postgres_control_checks_follow_the_registry_state",
+        )
+        .await
+        else {
+            return;
+        };
+        assert_control_checks_follow_the_registry(&fixture.conn).await;
     }
 
     #[tokio::test]

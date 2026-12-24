@@ -114,6 +114,7 @@ impl TestDatabase {
 
 /// A principal that signs delegations, invocations and revocations.
 #[allow(clippy::large_enum_variant)]
+#[derive(Clone)]
 pub(super) enum Signer {
     Key {
         keypair: tinycloud_core::libp2p::identity::ed25519::Keypair,
