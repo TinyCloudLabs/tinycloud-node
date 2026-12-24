@@ -15,6 +15,7 @@ use serde::{de, Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::BTreeMap;
 use std::fmt;
 use time::OffsetDateTime;
+use tinycloud_auth::ipld_core::cid::Cid;
 use tinycloud_auth::resource::{Path, SpaceId};
 use tinycloud_auth::share_email_evidence::did_key_public_key;
 
@@ -1288,6 +1289,145 @@ pub fn sign_peer_pull_ucan(
     space: &SpaceId,
     ttl_seconds: i64,
 ) -> Result<String, String> {
+    sign_peer_ucan(
+        signer,
+        audience_did,
+        space,
+        PEER_PULL_ABILITY,
+        ttl_seconds,
+        None,
+    )
+}
+
+/// The ability a token needs to read a space's log and blobs from a peer.
+pub const PEER_PULL_ABILITY: &str = "tinycloud.space/host";
+/// The ability of a registration token. It reads nothing.
+pub const PEER_REGISTER_ABILITY: &str = "tinycloud.peer/register";
+/// The ability of the token that answers a registration. It reads nothing.
+pub const PEER_ANSWER_ABILITY: &str = "tinycloud.peer/answer";
+/// `type` of the fact in a registration token.
+pub const PEER_REGISTRATION_FACT: &str = "tinycloud.peer.register/v1";
+/// `type` of the fact in the token that answers a registration.
+pub const PEER_ANSWER_FACT: &str = "tinycloud.peer.answer/v1";
+
+/// The token a node registers with at `audience_did` for `space`. Its fact
+/// carries the address the node can be reached at (`url`) and the address it
+/// sends the registration to (`to`), which must be the audience's own.
+pub fn sign_peer_registration_ucan(
+    signer: &HostSigner,
+    audience_did: &str,
+    space: &SpaceId,
+    url: Option<&str>,
+    to: &str,
+    ttl_seconds: i64,
+) -> Result<String, String> {
+    let fact = serde_json::json!({ "type": PEER_REGISTRATION_FACT, "url": url, "to": to });
+    sign_peer_ucan(
+        signer,
+        audience_did,
+        space,
+        PEER_REGISTER_ABILITY,
+        ttl_seconds,
+        Some(vec![fact]),
+    )
+}
+
+/// The token a node answers a registration with. Its fact names that
+/// registration by the digest of its token, so it answers no other one.
+pub fn sign_peer_answer_ucan(
+    signer: &HostSigner,
+    audience_did: &str,
+    space: &SpaceId,
+    registration: &str,
+    status: &str,
+    ttl_seconds: i64,
+) -> Result<String, String> {
+    let fact = serde_json::json!({
+        "type": PEER_ANSWER_FACT,
+        "registration": peer_registration_digest(registration),
+        "status": status,
+    });
+    sign_peer_ucan(
+        signer,
+        audience_did,
+        space,
+        PEER_ANSWER_ABILITY,
+        ttl_seconds,
+        Some(vec![fact]),
+    )
+}
+
+/// How [`sign_peer_answer_ucan`] names a registration token.
+pub fn peer_registration_digest(token: &str) -> String {
+    hex::encode(blake3_bytes(token.as_bytes()))
+}
+
+/// The nonce of every host link, so that signing the same link again gives
+/// the same bytes. A link is a stored grant, never a request.
+pub const HOST_LINK_NONCE: &str = "tinycloud.host.link/v1";
+/// End of a link whose approval has none (2100-01-01); UCANs need one.
+const HOST_LINK_NO_EXPIRY: i64 = 4_102_444_800;
+
+/// Pass the owner's approval for a node's per-space key on to the node's own
+/// DID. The SDK has an owner approve the key a node hands out for that space
+/// (`/peer/generate/<space>`), while peers know the node by its own DID;
+/// `space_key` signs that both are the same node. `approval` is the CID of
+/// the owner's approval, and revoking that ends the link too.
+pub fn sign_host_link_ucan(
+    space_key: &HostSigner,
+    node_did: &str,
+    space: &SpaceId,
+    approval: Cid,
+    not_before: Option<i64>,
+    expiry: Option<i64>,
+) -> Result<String, String> {
+    sign_host_ucan(
+        space_key,
+        node_did,
+        space,
+        PEER_PULL_ABILITY,
+        not_before,
+        expiry.unwrap_or(HOST_LINK_NO_EXPIRY),
+        HOST_LINK_NONCE.to_string(),
+        None,
+        vec![approval],
+    )
+}
+
+fn sign_peer_ucan(
+    signer: &HostSigner,
+    audience_did: &str,
+    space: &SpaceId,
+    ability: &str,
+    ttl_seconds: i64,
+    facts: Option<Vec<serde_json::Value>>,
+) -> Result<String, String> {
+    let now = OffsetDateTime::now_utc().unix_timestamp();
+    sign_host_ucan(
+        signer,
+        audience_did,
+        space,
+        ability,
+        Some(now - 5),
+        now + ttl_seconds.max(10),
+        format!("{now}-{}", uuid::Uuid::new_v4()),
+        facts,
+        Vec::new(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn sign_host_ucan(
+    signer: &HostSigner,
+    audience_did: &str,
+    space: &SpaceId,
+    ability: &str,
+    not_before: Option<i64>,
+    expiration: i64,
+    nonce: String,
+    facts: Option<Vec<serde_json::Value>>,
+    proof: Vec<Cid>,
+) -> Result<String, String> {
     use tinycloud_auth::{
         siwe_recap::Ability,
         ssi::{
@@ -1298,13 +1438,12 @@ pub fn sign_peer_pull_ucan(
         ucan_capabilities_object::Capabilities,
     };
 
-    let now = OffsetDateTime::now_utc().unix_timestamp();
     let mut capabilities = Capabilities::<serde_json::Value>::new();
     capabilities.with_action(
         format!("{space}/space")
             .parse()
             .map_err(|e| format!("invalid peer pull resource: {e}"))?,
-        "tinycloud.space/host"
+        ability
             .parse::<Ability>()
             .map_err(|e| format!("invalid peer pull ability: {e}"))?,
         [BTreeMap::<String, serde_json::Value>::new()],
@@ -1318,14 +1457,14 @@ pub fn sign_peer_pull_ucan(
         audience: audience_did
             .parse()
             .map_err(|e| format!("invalid peer pull audience: {e}"))?,
-        not_before: Some(
-            NumericDate::try_from_seconds((now - 5) as f64).map_err(|e| e.to_string())?,
-        ),
-        expiration: NumericDate::try_from_seconds((now + ttl_seconds.max(10)) as f64)
+        not_before: not_before
+            .map(|start| NumericDate::try_from_seconds(start as f64))
+            .transpose()
             .map_err(|e| e.to_string())?,
-        nonce: Some(format!("{now}-{}", uuid::Uuid::new_v4())),
-        facts: None,
-        proof: Vec::new(),
+        expiration: NumericDate::try_from_seconds(expiration as f64).map_err(|e| e.to_string())?,
+        nonce: Some(nonce),
+        facts,
+        proof,
         attenuation: capabilities,
     };
     let jwk = JWK::from(Params::OKP(OctetParams {

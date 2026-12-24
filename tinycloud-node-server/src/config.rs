@@ -149,6 +149,18 @@ pub struct ReplicationConfig {
     /// Days a revocation stays kept while its delegation has not arrived;
     /// the hourly prune deletes older ones. `0` is read as `1`.
     pub pending_revocation_max_age_days: u64,
+    /// The address other nodes reach this one at. Other nodes can only
+    /// register here when it is set and they use this address. This node
+    /// sends it when it registers as a peer; without it, it can pull from the
+    /// peer, but the peer cannot pull from it.
+    pub public_url: Option<String>,
+    /// A node that shows up with the owner's approval to host a space waits
+    /// until the owner accepts it here as well. Off: that approval is enough.
+    pub require_peer_approval: bool,
+    /// Let peers use private and loopback addresses, and plain `http` to
+    /// them. For nodes on one home or office network; a node that hosts
+    /// spaces for other people should leave it off.
+    pub allow_private_peer_addresses: bool,
 }
 
 impl Default for ReplicationConfig {
@@ -162,6 +174,9 @@ impl Default for ReplicationConfig {
             pending_auth_max_attempts: 24,
             keep_pending_revocations: true,
             pending_revocation_max_age_days: 30,
+            public_url: None,
+            require_peer_approval: false,
+            allow_private_peer_addresses: false,
         }
     }
 }

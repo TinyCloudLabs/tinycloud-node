@@ -87,6 +87,7 @@ pub mod m20261223_000000_retention_indexes;
 pub mod m20261224_000000_retention_and_renewal_indexes;
 pub mod m20261224_010000_storage_hygiene_and_autovacuum;
 pub mod m20261225_000000_kv_write_epoch_seq_index;
+pub mod m20261226_000000_replication_peer;
 
 pub struct Migrator;
 
@@ -172,6 +173,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20261224_000000_retention_and_renewal_indexes::Migration),
             Box::new(m20261224_010000_storage_hygiene_and_autovacuum::Migration),
             Box::new(m20261225_000000_kv_write_epoch_seq_index::Migration),
+            Box::new(m20261226_000000_replication_peer::Migration),
             Box::new(m20261210_000000_sql_store_freeze::Migration),
             Box::new(m20261211_000000_invocation_issued_at_index::Migration),
             Box::new(m20261211_010000_consolidate_epoch_order_and_ability_pks::Migration),

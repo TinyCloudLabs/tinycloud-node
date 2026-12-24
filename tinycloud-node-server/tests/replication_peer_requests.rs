@@ -191,8 +191,10 @@ async fn a_peer_request_stands_alone_and_is_short() {
     };
     let (status, body) = node.head(&space, &request(Some(-5), 60)).await;
     assert_eq!(status, Status::Ok, "{body}");
-    let (status, body) = node.head(&space, &request(Some(-5), 290)).await;
-    assert_eq!(status, Status::Ok, "{body}");
+    for page in ["head", "log"] {
+        let (status, body) = node.get(&space, page, &request(Some(-5), 295)).await;
+        assert_eq!(status, Status::Ok, "{page}: {body}");
+    }
 
     let mut with_parent = Token::host(&peer, &node.did, &space);
     with_parent.proof = vec![approval_cid];
@@ -200,12 +202,15 @@ async fn a_peer_request_stands_alone_and_is_short() {
     for (token, case) in [
         (stored, "a stored grant"),
         (with_parent.sign().0, "a short grant with a parent"),
+        (request(Some(-5), 296), "a request a second too long"),
         (request(Some(-5), 600), "a long request"),
         (request(Some(-600), 60), "a request signed long ago"),
         (request(None, 60), "a request without a start"),
     ] {
-        let (status, _) = node.head(&space, &token).await;
-        assert_eq!(status, Status::Unauthorized, "{case}");
+        for page in ["head", "log"] {
+            let (status, _) = node.get(&space, page, &token).await;
+            assert_eq!(status, Status::Unauthorized, "{page}: {case}");
+        }
     }
 }
 

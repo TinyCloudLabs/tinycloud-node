@@ -1354,6 +1354,37 @@ class RollbackMigrationGuardTests(unittest.TestCase):
             self.assertRefused(build_guard_repo(directory, added=names), f"precondition for {KEM_MIGRATION} does not hold",
                                allowlist=listed, db={"precondition": {KEM_MIGRATION: 1}}, reads_database=True)
 
+    def test_allowed_value_counts_every_other_row(self):
+        from unittest import mock
+        guard = self.load_guard()
+        precondition = {"table": "replication_peer", "column": "status", "allowed_value": "active"}
+        listed = self.allowlist_with((KEM_MIGRATION,), {KEM_MIGRATION: precondition})
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "allowlist.json"; path.write_bytes(listed)
+            entry = guard.load_allowlist(path)[KEM_MIGRATION]
+        answer = subprocess.CompletedProcess(
+            [], 0, stdout=f"precondition|{KEM_MIGRATION}|0\nregistered|{KEM_MIGRATION}|0\n", stderr="")
+        with mock.patch.dict(guard.os.environ, {"ROLLBACK_DATABASE_URL": "postgres://db.invalid/prod"}), \
+                mock.patch.object(guard.subprocess, "run", return_value=answer) as run:
+            guard.check_database([entry])
+        self.assertIn("count(*) FROM replication_peer WHERE status IS DISTINCT FROM 'active';", run.call_args.kwargs["input"])
+        with tempfile.TemporaryDirectory() as directory:
+            self.assertRefused(build_guard_repo(directory), "does not hold", allowlist=listed,
+                               db={"precondition": {KEM_MIGRATION: 1}}, reads_database=True)
+
+    def test_malformed_allowed_value_is_refused(self):
+        for value in (None, "", 1, True, [], "active' OR '1'='1", "two words"):
+            listed = self.allowlist_with((KEM_MIGRATION,), {KEM_MIGRATION: {
+                "table": "replication_peer", "column": "status", "allowed_value": value}})
+            with self.subTest(json.dumps(value)), tempfile.TemporaryDirectory() as directory:
+                self.assertRefused(build_guard_repo(directory), "allowlist is malformed", allowlist=listed)
+
+    def test_replication_peer_rollback_refuses_every_status_but_active(self):
+        entry = self.load_guard().load_allowlist(ROOT / "ops/rollback/additive-migrations.json")[
+            "m20261226_000000_replication_peer"]
+        self.assertEqual(entry["requires_no_rows"],
+                         {"table": "replication_peer", "column": "status", "allowed_value": "active"})
+
     def test_missing_or_malformed_precondition_is_refused(self):
         good = json.loads(allowlist_json((KEM_MIGRATION,)))
         entry = good["migrations"][0]

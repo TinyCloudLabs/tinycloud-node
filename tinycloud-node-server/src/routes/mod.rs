@@ -571,6 +571,9 @@ fn build_info(
     {
         features.push("kv-host-replication-v1");
     }
+    if config.replication.enabled {
+        features.push(crate::replicator::peers::PEER_REGISTRATION_FEATURE);
+    }
     let mut compute = crate::compute::info(&config.compute);
     if let Some(ref mut c) = compute {
         features.push(crate::compute::FEATURE);

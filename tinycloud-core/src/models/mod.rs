@@ -52,6 +52,7 @@ pub mod policy_v3_session;
 pub mod read_audit_archive_manifest;
 pub mod read_audit_archived_invocation;
 pub mod read_audit_event;
+pub mod replication_peer;
 pub mod revocation;
 pub mod revocation_tombstone;
 pub mod session_retire;

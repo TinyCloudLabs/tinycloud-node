@@ -17,9 +17,9 @@ use crate::{
 use sea_orm::{
     sea_query::{Expr, NullOrdering, SimpleExpr},
     ColumnTrait, ConnectionTrait, DbBackend, DbErr, EntityTrait, Order, QueryFilter, QueryOrder,
-    QuerySelect,
+    QuerySelect, QueryTrait,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use time::OffsetDateTime;
 use tinycloud_auth::{identity::did_principal_matches, resource::SpaceId};
 
@@ -73,10 +73,17 @@ pub(crate) fn may_replicate(info: &DelegationInfo) -> bool {
 
 /// Whether nothing in the chain of the selected ability's delegation has
 /// ended at `now`: revoked under any stored encoding, or outside its time.
+/// Nor does the chain pass through one of the `excluded` DIDs.
 ///
-/// A start or end within the current second passes: the full check decides. The chain starts at the ability row, so only the
-/// host delegations of the space are walked.
-fn chain_has_not_ended(backend: DbBackend, renewals: bool, now: OffsetDateTime) -> SimpleExpr {
+/// A start or end within the current second passes: the full check decides.
+/// The chain starts at the ability row, so only the host delegations of the
+/// space are walked.
+fn chain_has_not_ended(
+    backend: DbBackend,
+    renewals: bool,
+    excluded: &HashSet<String>,
+    now: OffsetDateTime,
+) -> SimpleExpr {
     let seconds = |column: &str| match backend {
         DbBackend::Postgres => format!("EXTRACT(EPOCH FROM {column})"),
         // Stored as text, with the offset it was signed with.
@@ -97,40 +104,80 @@ fn chain_has_not_ended(backend: DbBackend, renewals: bool, now: OffsetDateTime) 
     } else {
         String::new()
     };
-    Expr::cust(format!(
+    let passes_excluded = if excluded.is_empty() {
+        String::new()
+    } else {
+        // As `plain_did`.
+        let holder = match backend {
+            DbBackend::Postgres => "split_part(d.delegatee, '#', 1)",
+            DbBackend::Sqlite => "substr(d.delegatee, 1, instr(d.delegatee || '#', '#') - 1)",
+            DbBackend::MySql => "SUBSTRING_INDEX(d.delegatee, '#', 1)",
+        };
+        let values: Vec<String> = (1..=excluded.len())
+            .map(|position| match backend {
+                DbBackend::Postgres => format!("${position}"),
+                DbBackend::Sqlite | DbBackend::MySql => "?".to_string(),
+            })
+            .collect();
+        format!(" OR {holder} IN ({})", values.join(", "))
+    };
+    let filter = format!(
         "NOT EXISTS (WITH RECURSIVE host_chain(id) AS (SELECT ability.delegation \
          UNION SELECT p.parent FROM parent_delegation p JOIN host_chain c ON p.child = c.id) \
          SELECT 1 FROM host_chain c JOIN delegation d ON d.id = c.id \
-         WHERE {start} >= {now} + 1 OR ({end} < {now}{not_renewed}) \
+         WHERE {start} >= {now} + 1 OR ({end} < {now}{not_renewed}){passes_excluded} \
          OR EXISTS (SELECT 1 FROM revocation r WHERE r.revoked = d.id) \
          OR EXISTS (SELECT 1 FROM delegation_cid_alias a \
          JOIN delegation_cid_alias o ON o.canonical = a.canonical \
          JOIN revocation r ON r.revoked = o.id WHERE a.id = d.id))"
-    ))
+    );
+    Expr::cust_with_values(filter, excluded.iter().map(String::as_str))
 }
 
 /// The stored delegations that may let `peer_did` host `space` at `now`, to
-/// be checked with [`authorizes_host`]: at most [`MAX_HOST_GRANT_CHECKS`],
-/// those stored last first. One that has ended anywhere in its chain, or that
-/// its own row rules out, is not among them.
-pub(crate) async fn candidates<C: ConnectionTrait>(
+/// be checked with [`active_grant`]: at most [`MAX_HOST_GRANT_CHECKS`] after
+/// the first `skip`. Those without a parent, which only the owner can sign,
+/// come first, then those stored last. One that has ended anywhere in its
+/// chain, that passes through an `excluded` DID, or that its own row rules
+/// out, is not among them. With `passed_on` only those with a parent are.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn candidates_without<C: ConnectionTrait>(
     db: &C,
     encryption: Option<&ColumnEncryption>,
     renewal_identity: Option<&RenewalNodeIdentity>,
     space: &SpaceId,
     peer_did: &str,
+    excluded: &HashSet<String>,
+    skip: usize,
+    passed_on: bool,
     now: OffsetDateTime,
 ) -> Result<Vec<Hash>, DbErr> {
-    let query = delegation::Entity::find()
-        .find_also_related(abilities::Entity)
+    const HAS_PARENT: &str =
+        "EXISTS (SELECT 1 FROM parent_delegation p WHERE p.child = delegation.id)";
+    let hosting = || {
+        abilities::Column::Ability
+            .eq(HOST_ABILITY)
+            .and(abilities::Column::Resource.eq(format!("{space}/space")))
+    };
+    // The chains are walked once for all pages.
+    let ids: Vec<Hash> = delegation::Entity::find()
+        .inner_join(abilities::Entity)
+        .select_only()
+        .column(delegation::Column::Id)
+        .filter(hosting())
         .filter(delegation::Column::Delegatee.eq(peer_did))
-        .filter(abilities::Column::Ability.eq(HOST_ABILITY))
-        .filter(abilities::Column::Resource.eq(format!("{space}/space")))
         .filter(chain_has_not_ended(
             db.get_database_backend(),
             renewal_identity.is_some(),
+            excluded,
             now,
         ))
+        .apply_if(passed_on.then_some(HAS_PARENT), |query, has_parent| {
+            query.filter(Expr::cust(has_parent))
+        })
+        .order_by_asc(Expr::cust(format!(
+            "CASE WHEN {HAS_PARENT} THEN 1 ELSE 0 END"
+        )))
         .order_by_with_nulls(
             delegation::Column::FirstSeenAt,
             Order::Desc,
@@ -140,30 +187,64 @@ pub(crate) async fn candidates<C: ConnectionTrait>(
             Expr::col((delegation::Entity, delegation::Column::Id)),
             Order::Asc,
         )
-        .limit(HOST_GRANT_PAGE_ROWS);
+        .limit(HOST_GRANT_PAGE_ROWS * MAX_HOST_GRANT_PAGES)
+        .into_tuple()
+        .all(db)
+        .await?;
     let mut found = Vec::new();
-    for page in 0..MAX_HOST_GRANT_PAGES {
-        let rows = query
-            .clone()
-            .offset(page * HOST_GRANT_PAGE_ROWS)
+    let mut skipped = 0;
+    for page in ids.chunks(HOST_GRANT_PAGE_ROWS as usize) {
+        let usable: HashSet<Hash> = delegation::Entity::find()
+            .find_also_related(abilities::Entity)
+            .filter(hosting())
+            .filter(delegation::Column::Id.is_in(page.iter().copied()))
             .all(db)
-            .await?;
-        let last = (rows.len() as u64) < HOST_GRANT_PAGE_ROWS;
-        for (row, ability) in rows {
-            if ability.is_some_and(|ability| covers(space, encryption, &row, &ability))
-                && !found.contains(&row.id)
-            {
-                found.push(row.id);
-                if found.len() == MAX_HOST_GRANT_CHECKS {
-                    return Ok(found);
-                }
+            .await?
+            .into_iter()
+            .filter(|(row, ability)| {
+                ability
+                    .as_ref()
+                    .is_some_and(|ability| covers(space, encryption, row, ability))
+            })
+            .map(|(row, _)| row.id)
+            .collect();
+        for id in page.iter().filter(|id| usable.contains(id)) {
+            if skipped < skip {
+                skipped += 1;
+                continue;
             }
-        }
-        if last {
-            break;
+            found.push(*id);
+            if found.len() == MAX_HOST_GRANT_CHECKS {
+                return Ok(found);
+            }
         }
     }
     Ok(found)
+}
+
+/// [`candidates_without`] with nothing excluded or skipped.
+#[cfg(test)]
+pub(crate) async fn candidates<C: ConnectionTrait>(
+    db: &C,
+    encryption: Option<&ColumnEncryption>,
+    renewal_identity: Option<&RenewalNodeIdentity>,
+    space: &SpaceId,
+    peer_did: &str,
+    now: OffsetDateTime,
+) -> Result<Vec<Hash>, DbErr> {
+    let excluded = HashSet::new();
+    candidates_without(
+        db,
+        encryption,
+        renewal_identity,
+        space,
+        peer_did,
+        &excluded,
+        0,
+        false,
+        now,
+    )
+    .await
 }
 
 /// Whether `row`, through `ability`, passes on hosting `space` as an ordinary
@@ -180,15 +261,47 @@ fn covers(
         && !delegation::model_has_profile(row, encryption)
 }
 
+/// The stored delegations that let `$1` host `$2`, the space's host resource,
+/// with everything they build on: the delegation made to `$1` itself, and
+/// those above it that grant nothing else in the space `$3` begins the
+/// resources of. The latter approve a key which passes hosting on, as
+/// [`ApprovalWalk`] finds them; one that grants more is a session of the owner.
+fn approves(peer_did: &str, space: &SpaceId, backend: DbBackend) -> SimpleExpr {
+    let (peer, resource, prefix) = match backend {
+        DbBackend::Postgres => ("$1", "$2", "$3"),
+        DbBackend::Sqlite | DbBackend::MySql => ("?", "?", "?"),
+    };
+    let prefix_len = space.to_string().chars().count() + 1;
+    Expr::cust_with_values(
+        format!(
+            "delegation.id IN (WITH RECURSIVE approval(id, own) AS (\
+             SELECT d.id, 1 FROM delegation d JOIN ability a ON a.delegation = d.id \
+             WHERE d.delegatee = {peer} AND a.ability = '{HOST_ABILITY}' \
+             AND a.resource = {resource} \
+             UNION SELECT p.parent, 0 FROM parent_delegation p \
+             JOIN approval c ON p.child = c.id) \
+             SELECT c.id FROM approval c WHERE c.own = 1 OR NOT EXISTS (\
+             SELECT 1 FROM ability a WHERE a.delegation = c.id \
+             AND a.ability <> '{HOST_ABILITY}' \
+             AND substr(a.resource, 1, {prefix_len}) = {prefix}))"
+        ),
+        [
+            peer_did.to_string(),
+            format!("{space}/space"),
+            format!("{space}/"),
+        ],
+    )
+}
+
 /// The signed revocations of the stored delegations that let `peer_did` host
 /// `space`, one for each, under any stored encoding; `None` when none of them
 /// was revoked.
 ///
-/// Only the approval of the peer counts, not a revocation further up its
-/// chain: signing out the session an approval was made with says nothing
-/// about the peer. Like a grant that is in force, the approval has to end at
-/// the space's owner. One that cannot be read in full counts as revoked, so
-/// the list can be empty.
+/// The approval of the peer counts, and that of a key which passed hosting on
+/// to it, as a node's key for the space does. Signing out the session an
+/// approval was made with says nothing about the peer. Like a grant that is
+/// in force, the approval has to end at the space's owner. One that cannot be
+/// read in full counts as revoked, so the list can be empty.
 pub(crate) async fn approval_revocations<C: ConnectionTrait>(
     db: &C,
     encryption: Option<&ColumnEncryption>,
@@ -198,7 +311,7 @@ pub(crate) async fn approval_revocations<C: ConnectionTrait>(
 ) -> Result<Option<Vec<Vec<u8>>>, DbErr> {
     let rows = delegation::Entity::find()
         .find_also_related(abilities::Entity)
-        .filter(delegation::Column::Delegatee.eq(peer_did))
+        .filter(approves(peer_did, space, db.get_database_backend()))
         .filter(abilities::Column::Ability.eq(HOST_ABILITY))
         .filter(abilities::Column::Resource.eq(format!("{space}/space")))
         .filter(revocation::unrevoked_condition().not())
@@ -286,7 +399,120 @@ fn in_force(graph: &AuthGraphSnapshot, id: Hash, now: OffsetDateTime) -> bool {
         })
 }
 
-/// Whether the stored delegation `id` lets `peer_did` host `space` at `now`.
+/// Whether a delegation from the log a peer keeps for `space` may be stored
+/// as far as its spaces go: that log is no source for anything else.
+pub(crate) fn belongs_to(info: &DelegationInfo, space: &SpaceId) -> bool {
+    info.capabilities
+        .iter()
+        .any(|cap| cap.resource.space() == Some(space))
+}
+
+/// An active grant that lets a node host a space.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HostGrant {
+    pub id: Hash,
+    /// The DIDs the owner approved as a host, one for each way the permission
+    /// reaches the node: the node itself, or the key it hands out for the
+    /// space. Never empty.
+    pub approved: Vec<String>,
+    /// Every DID the permission passes through below the owner, sessions of
+    /// the owner included.
+    pub chain: Vec<String>,
+}
+
+impl HostGrant {
+    pub fn approved_did(&self) -> &str {
+        self.approved.first().map_or("", String::as_str)
+    }
+}
+
+/// A DID without the fragment some tokens add.
+pub fn plain_did(did: &str) -> &str {
+    did.split('#').next().unwrap_or(did)
+}
+
+/// Every delegatee from `id` upwards.
+fn delegatees(graph: &AuthGraphSnapshot, id: Hash) -> Vec<String> {
+    let mut dids: Vec<String> = Vec::new();
+    for id in graph.chain_ids_from(&id) {
+        if let Some(row) = graph.delegation(&id) {
+            let did = plain_did(&row.delegatee);
+            if !dids.iter().any(|known| known == did) {
+                dids.push(did.to_string());
+            }
+        }
+    }
+    dids
+}
+
+/// How the owner's permission to host reaches one delegation.
+#[derive(Clone, Default)]
+struct Approved {
+    /// The holders of the first delegations that grant hosting only.
+    dids: BTreeSet<String>,
+    /// Whether it also arrives through delegations that all grant more, as
+    /// the owner's own sessions do.
+    by_owner: bool,
+}
+
+/// Walks a loaded chain up to the space's owner, through delegations that
+/// pass hosting on, each signed by the holder of the one before.
+struct ApprovalWalk<'a> {
+    graph: &'a AuthGraphSnapshot,
+    space: &'a SpaceId,
+    encryption: Option<&'a ColumnEncryption>,
+    owner: String,
+    done: HashMap<Hash, Approved>,
+}
+
+impl ApprovalWalk<'_> {
+    fn visit(&mut self, id: Hash) -> Approved {
+        if let Some(known) = self.done.get(&id) {
+            return known.clone();
+        }
+        // A cycle ends here with nothing.
+        self.done.insert(id, Approved::default());
+        let Some(row) = self.graph.delegation(&id) else {
+            return Approved::default();
+        };
+        let abilities = self.graph.abilities(&id);
+        if !abilities
+            .iter()
+            .any(|ability| covers(self.space, self.encryption, row, ability))
+        {
+            return Approved::default();
+        }
+        let mut found = Approved::default();
+        if did_principal_matches(&self.owner, &row.delegator) {
+            found.by_owner = true;
+        } else {
+            for parent in self.graph.parents(&id).to_vec() {
+                let linked = self
+                    .graph
+                    .delegation(&parent)
+                    .is_some_and(|parent| did_principal_matches(&parent.delegatee, &row.delegator));
+                if linked {
+                    let above = self.visit(parent);
+                    found.dids.extend(above.dids);
+                    found.by_owner |= above.by_owner;
+                }
+            }
+        }
+        let hosting_only = abilities
+            .iter()
+            .filter(|ability| ability.resource.space() == Some(self.space))
+            .all(|ability| ability.ability.as_ref().as_ref() == HOST_ABILITY);
+        if found.by_owner && hosting_only {
+            found.by_owner = false;
+            found.dids.insert(plain_did(&row.delegatee).to_string());
+        }
+        self.done.insert(id, found.clone());
+        found
+    }
+}
+
+/// Whether [`active_grant`] finds one.
+#[cfg(test)]
 pub(crate) async fn authorizes_host<C: ConnectionTrait>(
     db: &C,
     encryption: Option<&ColumnEncryption>,
@@ -296,6 +522,22 @@ pub(crate) async fn authorizes_host<C: ConnectionTrait>(
     id: Hash,
     now: OffsetDateTime,
 ) -> Result<bool, DbErr> {
+    active_grant(db, encryption, renewal_identity, space, peer_did, id, now)
+        .await
+        .map(|grant| grant.is_some())
+}
+
+/// The grant the stored delegation `id` gives `peer_did` to host `space` at
+/// `now`, if it does.
+pub(crate) async fn active_grant<C: ConnectionTrait>(
+    db: &C,
+    encryption: Option<&ColumnEncryption>,
+    renewal_identity: Option<&RenewalNodeIdentity>,
+    space: &SpaceId,
+    peer_did: &str,
+    id: Hash,
+    now: OffsetDateTime,
+) -> Result<Option<HostGrant>, DbErr> {
     let graph = match AuthGraphSnapshot::load_with_options(
         db,
         &[id],
@@ -308,22 +550,31 @@ pub(crate) async fn authorizes_host<C: ConnectionTrait>(
     {
         Ok(graph) => graph,
         Err(ChainTraversalError::Db(error)) => return Err(error),
-        Err(ChainTraversalError::LimitExceeded) => return Ok(false),
+        Err(ChainTraversalError::LimitExceeded) => return Ok(None),
     };
     let named = graph
         .delegation(&id)
         .is_some_and(|leaf| did_principal_matches(&leaf.delegatee, peer_did));
     if !named || !in_force(&graph, id, now) {
-        return Ok(false);
+        return Ok(None);
     }
     let covers = |row: &delegation::Model, ability: &abilities::Model| {
         covers(space, encryption, row, ability)
     };
-    let owner = space.did().to_string();
-    if !graph.has_covering_chain([id], covers, |row| {
-        did_principal_matches(&owner, &row.delegator)
-    }) {
-        return Ok(false);
+    let mut walk = ApprovalWalk {
+        graph: &graph,
+        space,
+        encryption,
+        owner: space.did().to_string(),
+        done: HashMap::new(),
+    };
+    let mut approved = walk.visit(id);
+    if approved.by_owner {
+        // The owner, or a session of the owner, named the peer itself.
+        approved.dids.insert(plain_did(peer_did).to_string());
+    }
+    if approved.dids.is_empty() {
+        return Ok(None);
     }
 
     // Asked for with the leaf's own caveats, which carry no restriction: `{}`
@@ -335,7 +586,7 @@ pub(crate) async fn authorizes_host<C: ConnectionTrait>(
             .find(|ability| covers(row, ability))
             .map(|ability| ability.caveats.clone())
     }) else {
-        return Ok(false);
+        return Ok(None);
     };
     let capability = Capability {
         resource: Resource::TinyCloud(space.clone().to_resource(
@@ -362,8 +613,12 @@ pub(crate) async fn authorizes_host<C: ConnectionTrait>(
     )
     .await
     {
-        Ok(()) => Ok(true),
+        Ok(()) => Ok(Some(HostGrant {
+            id,
+            approved: approved.dids.into_iter().collect(),
+            chain: delegatees(&graph, id),
+        })),
         Err(invocation::Error::Db(error)) => Err(error),
-        Err(invocation::Error::InvalidInvocation(_)) => Ok(false),
+        Err(invocation::Error::InvalidInvocation(_)) => Ok(None),
     }
 }

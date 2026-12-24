@@ -222,6 +222,8 @@ fn generation_of(generations: &Generations, key: &str) -> u64 {
         .unwrap_or(0)
 }
 
+/// A clone shares its limits with the original.
+#[derive(Clone)]
 pub struct QuotaCache {
     /// Admin-set overrides (`PUT /admin/quota/<space>`). Checked before the
     /// quota service and never expired. NOTE: these are in-memory only and

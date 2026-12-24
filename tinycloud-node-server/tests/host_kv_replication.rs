@@ -2726,3 +2726,102 @@ async fn replicated_compute_entry_with_a_wrong_artifact_is_not_stored() -> Resul
     stop_node(node_b).await;
     Ok(())
 }
+
+/// A peer that registered stores no more compute artifacts here than the
+/// space's users may deploy, and none where compute is off.
+#[tokio::test]
+async fn compute_from_a_registered_peer_stays_within_the_nodes_limits() -> Result<()> {
+    use tinycloud_core::host_log::sign_peer_registration_ucan;
+    let secret_b = [0xE8u8; 32];
+    let (port_a, port_b, port_off) = (reserve_port(), reserve_port(), reserve_port());
+    let wasm = present_guest();
+    // A valid module of its own: the same one with a custom section.
+    let named = |name: &[u8]| {
+        let mut bytes = wasm.clone();
+        bytes.extend([0, name.len() as u8 + 1, name.len() as u8]);
+        bytes.extend(name);
+        bytes
+    };
+    let (first, large, second) = (named(b"one"), named(&[b'x'; 100]), named(b"two"));
+    let most = large.len() as u64 - 1;
+    let receiver = |secret, port, compute: bool| {
+        start_real_node_with(secret, port, vec![], move |config| {
+            config.replication.allow_private_peer_addresses = true;
+            config.replication.public_url = Some(format!("http://127.0.0.1:{port}"));
+            config.compute.enabled = compute;
+            config.compute.profile = tinycloud_compute::NodeProfile::Local;
+            config.compute.network_isolation =
+                Some(tinycloud_compute::worker::NetworkIsolation::BestEffort);
+            config.compute.max_artifacts_per_space = Some(1);
+            config.compute.local.max_artifact_bytes = Some(most);
+        })
+    };
+    let node_a = receiver([0xE7u8; 32], port_a, true).await?;
+    let node_off = receiver([0xE9u8; 32], port_off, false).await?;
+    let node_b = start_compute_node(secret_b, port_b, vec![]).await?;
+    let client = reqwest::Client::new();
+
+    let owner = JWK::generate_ed25519()?;
+    let (owner_did, _) = did_and_vm(&owner);
+    let space: SpaceId = format!(
+        "tinycloud:{}:limits",
+        owner_did.strip_prefix("did:").unwrap()
+    )
+    .parse()?;
+    let host = [(&*format!("{space}/space"), "tinycloud.space/host")];
+    let mut approvals = Vec::new();
+    for node in [&node_a, &node_off, &node_b] {
+        let (approval, _) = sign_delegation(&owner, &node.node_did, &host, &[])?;
+        post_delegation(&client, node, &approval).await?;
+        approvals.push(approval);
+    }
+    // B lets both read its log.
+    for approval in &approvals[..2] {
+        post_delegation(&client, &node_b, approval).await?;
+    }
+    let mut last = 0;
+    for (binding, bytes) in [("large", &large), ("first", &first), ("second", &second)] {
+        let cid = tinycloud_compute::FunctionCid::of(bytes);
+        store_artifact_row(&node_b, &space, &cid, bytes).await?;
+        let size = bytes.len() as i64;
+        last = inject_compute_entry(&node_b, secret_b, &owner, &space, binding, &cid, size).await?;
+    }
+
+    for node in [&node_a, &node_off] {
+        let token = sign_peer_registration_ucan(
+            &host_signer(secret_b),
+            &node.node_did,
+            &space,
+            Some(&node_b.base_url),
+            &node.base_url,
+            60,
+        )
+        .map_err(anyhow::Error::msg)?;
+        let approval = base64::encode_config(&approvals[2], base64::URL_SAFE_NO_PAD);
+        let response = client
+            .post(format!(
+                "{}/replication/spaces/{space}/peers/register",
+                node.base_url
+            ))
+            .bearer_auth(token)
+            .json(&json!({ "approval": { "owner": approval } }))
+            .send()
+            .await?;
+        assert_eq!(response.status(), 200, "{}", response.text().await?);
+        wait_until(Duration::from_secs(20), || async {
+            Ok(read_peer_cursor(&node.db_url, &space, &node_b.node_did).await? == Some(last))
+        })
+        .await?;
+    }
+    for (binding, stored) in [("large", false), ("first", true), ("second", false)] {
+        let at_a = stored_binding(&node_a.db_url, &space, binding).await?;
+        assert_eq!(at_a.is_some(), stored, "{binding}");
+        let at_off = stored_binding(&node_off.db_url, &space, binding).await?;
+        assert!(at_off.is_none(), "{binding}");
+    }
+
+    for node in [node_a, node_off, node_b] {
+        stop_node(node).await;
+    }
+    Ok(())
+}
