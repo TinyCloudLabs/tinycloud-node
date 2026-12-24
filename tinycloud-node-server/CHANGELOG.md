@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.26.57](https://github.com/TinyCloudLabs/tinycloud-node/compare/v1.26.56...v1.26.57) - 2026-12-24
+
+### Fixed
+
+- *(delegation)* `POST /delegation/query` lists a renewed grant with its current renewed end: `expiresAt` is the same time as `effective_expiry` in `/delegation/status`. Every other grant lists its signed end as before, and response keys, status and order are unchanged ([#944](https://github.com/TinyCloudLabs/tinycloud-node/pull/944))
+
 ## [1.26.56](https://github.com/TinyCloudLabs/tinycloud-node/compare/v1.26.55...v1.26.56) - 2026-12-23
 
 ### Changed
