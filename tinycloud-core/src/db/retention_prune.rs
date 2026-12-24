@@ -489,6 +489,8 @@ pub(super) struct ApprovedFamily {
     /// Ids of the revocations of any family hash.
     revocations: Vec<Hash>,
     first_revoked_at: Option<OffsetDateTime>,
+    /// Every member is past its expiry and grace, with no renewal running.
+    ended: bool,
 }
 
 impl ApprovedFamily {
@@ -531,6 +533,8 @@ pub struct DiscoveryCursor {
     set_aside: HashMap<Hash, RestartedBranches>,
     /// Families set aside in the current or last sweep.
     set_aside_in_sweep: u64,
+    /// See [`Self::keep_revoked_until_expiry`].
+    keep_revoked: bool,
 }
 
 /// The branches that started from the front since a family was set aside.
@@ -541,6 +545,16 @@ struct RestartedBranches {
 }
 
 impl DiscoveryCursor {
+    /// With `keep`, a revoked delegation and its revocation are only pruned
+    /// once the delegation has also expired past grace. A replicating host
+    /// serves the revocation to its peers from its log: a peer that has not
+    /// read it yet would keep the delegation active until it expires. One
+    /// without an expiry is then never pruned.
+    pub fn keep_revoked_until_expiry(mut self, keep: bool) -> Self {
+        self.keep_revoked = keep;
+        self
+    }
+
     /// Whether this sweep has read everything there is to read.
     fn exhausted(&self) -> bool {
         self.ids_done && self.expired_done
@@ -1214,9 +1228,8 @@ impl GuardFacts {
         let has_active_lease = leases
             .iter()
             .any(|l| l.state != "revoked" && l.lease_expiry >= expired_before);
-        let eligible =
-            revoked_past_grace || (expired_past_grace && !has_active_stamp && !has_active_lease);
-        if !eligible {
+        let ended = expired_past_grace && !has_active_stamp && !has_active_lease;
+        if !revoked_past_grace && !ended {
             return None;
         }
 
@@ -1235,6 +1248,7 @@ impl GuardFacts {
             effective_expiry,
             first_revoked_at: revocations.iter().filter_map(|r| r.revoked_at).min(),
             revocations: revocations.iter().map(|r| r.id).collect(),
+            ended,
             family,
         })
     }
@@ -1716,6 +1730,7 @@ async fn select_batch_with_revoked<C: ConnectionTrait>(
             evaluate_families(conn, families, expired_before)
                 .await?
                 .into_iter()
+                .filter(|item| item.ended || !cursor.keep_revoked)
                 .map(Some)
                 .collect();
         let mut family_of = HashMap::new();
@@ -2042,7 +2057,8 @@ async fn prune_family_group_in(
 /// 2. Expired past `expired_before` with no `renewal_stamp.new_end >=
 ///    expired_before` and no non-revoked `renewal_lease.lease_expiry >=
 ///    expired_before` (matching any family hash on `original_canonical` /
-///    `lease_cid`); or revoked past grace (`revoked_at < expired_before`).
+///    `lease_cid`); or revoked past grace (`revoked_at < expired_before`),
+///    unless [`DiscoveryCursor::keep_revoked_until_expiry`] is set.
 ///    Revoked families whose effective expiry (the latest of the stored
 ///    expiry, stamp `new_end` and lease expiry) is unset or at least `now -
 ///    max_expiry_skew` get revocation tombstones carrying that effective
@@ -2250,7 +2266,9 @@ pub(super) async fn prune_expired_delegations_paced_from_with_read_pool<
     let tombstone_floor = now - max_expiry_skew;
     let page_rows = discovery_page_rows(batch_rows);
     let mut use_primary = false;
-    let revoked_candidates = if read_conn.get_database_backend() == DbBackend::Postgres {
+    let revoked_candidates = if read_conn.get_database_backend() == DbBackend::Postgres
+        && !cursor.keep_revoked
+    {
         match load_revoked_delegation_candidates(read_conn, expired_before).await {
             Ok(candidates) => candidates,
             Err(error) => {

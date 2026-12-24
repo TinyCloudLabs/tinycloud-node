@@ -3765,6 +3765,47 @@ async fn sweep_from<C: ConnectionTrait + TransactionTrait>(
     .unwrap()
 }
 
+/// A cursor that keeps revoked delegations until they expire deletes only the
+/// expired one of two revoked delegations; the default cursor deletes both.
+async fn assert_revoked_kept_until_expiry<C: ConnectionTrait + TransactionTrait>(conn: &C) {
+    let f = prune_fixture(conn, 0x9a).await;
+    let expired = f.delegation(conn, b"revoked-expired", f.old).await;
+    let running = f.delegation(conn, b"revoked-running", f.future).await;
+    insert_revocation(conn, b"revoke-expired", &f.owner, expired, f.old).await;
+    let revocation = insert_revocation(conn, b"revoke-running", &f.owner, running, f.old).await;
+
+    let pacing = super::retention_prune::PrunePacing::default();
+    let mut keep =
+        super::retention_prune::DiscoveryCursor::default().keep_revoked_until_expiry(true);
+    assert_eq!(sweep_from(conn, &f, pacing, &mut keep).await, 1);
+    assert_eq!(sweep_from(conn, &f, pacing, &mut keep).await, 0);
+    assert!(!exists(conn, expired).await);
+    assert!(exists(conn, running).await);
+    assert!(revocation::Entity::find_by_id(revocation)
+        .one(conn)
+        .await
+        .unwrap()
+        .is_some());
+
+    let mut default = super::retention_prune::DiscoveryCursor::default();
+    assert_eq!(sweep_from(conn, &f, pacing, &mut default).await, 1);
+    assert!(!exists(conn, running).await);
+}
+
+#[tokio::test]
+async fn retention_prune_can_keep_revoked_until_expiry_sqlite_and_pg() {
+    let sqlite = fresh_sqlite_db().await;
+    assert_revoked_kept_until_expiry(&sqlite).await;
+    if let Some(pg) = crate::test_support::PostgresTestDatabase::migrated_through(
+        "retention_prune_can_keep_revoked_until_expiry",
+        None,
+    )
+    .await
+    {
+        assert_revoked_kept_until_expiry(&pg.conn).await;
+    }
+}
+
 #[tokio::test]
 async fn retention_prune_sweeps_continue_from_the_cursor_sqlite_and_pg() {
     let sqlite = fresh_sqlite_db().await;

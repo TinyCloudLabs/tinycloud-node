@@ -46,6 +46,9 @@ pub use retention_prune::{
 #[path = "db/pending_revocation_tests.rs"]
 mod pending_revocation_tests;
 #[cfg(test)]
+#[path = "db/revocation_replication_tests.rs"]
+mod revocation_replication_tests;
+#[cfg(test)]
 #[path = "db/session_retire_tests.rs"]
 mod session_retire_tests;
 #[cfg(test)]
@@ -5135,7 +5138,10 @@ where
                 crate::telemetry::PendingRevocationOutcome::TargetRefused,
                 removed,
             ),
-            Err(err) => tracing::info!(%err, "kept revocations of a refused delegation stay"),
+            Err(error) => tracing::info!(
+                error_class = crate::db_pool::transient_error_class(&error).unwrap_or("database"),
+                "kept revocations of a refused delegation stay"
+            ),
         }
     }
 
@@ -7742,12 +7748,8 @@ async fn sequence_spaces<C: ConnectionTrait>(
         for target in revoked {
             stored.push(stored_revocation_target(db, target).await?);
         }
-        for row in event_order::Entity::find()
-            .filter(event_order::Column::Event.is_in(stored))
-            .all(db)
-            .await?
-        {
-            spaces.insert(row.space.0);
+        for (_, space) in revoked_delegation_spaces(db, &stored).await? {
+            spaces.insert(space);
         }
     }
     Ok(spaces.into_iter().collect())
@@ -7761,6 +7763,92 @@ async fn stored_revocation_target<C: ConnectionTrait>(db: &C, target: Hash) -> R
         .await?
         .map(|delegation| delegation.id)
         .unwrap_or(target))
+}
+
+/// The local spaces a revocation of each stored delegation in `targets`
+/// belongs to: those the delegation is sequenced in, and those it names. A
+/// delegation registered before this host had one of its spaces is not
+/// sequenced there, but its revocation still has to reach the space's log. A
+/// space this host does not have is left out.
+async fn revoked_delegation_spaces<C: ConnectionTrait>(
+    db: &C,
+    targets: &[Hash],
+) -> Result<HashSet<(Hash, SpaceId)>, DbErr> {
+    let mut found: HashSet<(Hash, SpaceId)> = event_order::Entity::find()
+        .filter(event_order::Column::Event.is_in(targets.iter().copied()))
+        .all(db)
+        .await?
+        .into_iter()
+        .map(|row| (row.event, row.space.0))
+        .collect();
+    let named: HashSet<(Hash, SpaceId)> = abilities::Entity::find()
+        .filter(abilities::Column::Delegation.is_in(targets.iter().copied()))
+        .all(db)
+        .await?
+        .into_iter()
+        .filter_map(|row| Some((row.delegation, row.resource.space()?.clone())))
+        .filter(|pair| !found.contains(pair))
+        .collect();
+    if named.is_empty() {
+        return Ok(found);
+    }
+    let wanted: HashSet<SpaceId> = named.iter().map(|(_, space)| space.clone()).collect();
+    let local: HashSet<SpaceId> = space::Entity::find()
+        .filter(space::Column::Id.is_in(wanted.into_iter().map(SpaceIdWrap)))
+        .all(db)
+        .await?
+        .into_iter()
+        .map(|row| row.id.0)
+        .collect();
+    found.extend(named.into_iter().filter(|(_, space)| local.contains(space)));
+    Ok(found)
+}
+
+/// The signed delegations another host may be missing when it applies a new
+/// revocation of the stored delegation `target`, each before those that build
+/// on it: `target` itself when it is stored under other bytes than its
+/// canonical ones, which another host may hold instead, and the control grants
+/// in `proofs` with their parents, since a grant on one exact delegation
+/// belongs to no space's log.
+async fn revocation_basis<C: ConnectionTrait>(
+    db: &C,
+    target: Hash,
+    proofs: &[Hash],
+) -> Result<Vec<Hash>, DbErr> {
+    let mut basis = Vec::new();
+    if !proofs.is_empty() {
+        basis = match revocation::ancestor_chain_ids_for_roots(db, proofs).await {
+            Ok(chain) => chain,
+            Err(revocation::ChainTraversalError::Db(error)) => return Err(error),
+            Err(revocation::ChainTraversalError::LimitExceeded) => proofs.to_vec(),
+        };
+    }
+    if revocation::canonical_identity(db, target).await? != target {
+        basis.retain(|record| *record != target);
+        basis.push(target);
+    }
+    basis.reverse();
+    Ok(basis)
+}
+
+/// A `host_log` entry naming one signed delegation or revocation.
+fn auth_log_entry(
+    clock: &crate::hlc::HlcClock,
+    now_ms: i64,
+    space: &SpaceId,
+    auth_kind: &str,
+    hash: &Hash,
+) -> Result<(String, &'static str, crate::hlc::HlcStamp, String), DbErr> {
+    let space = space.to_string();
+    let op_hash = crate::host_log::compute_auth_op_hash(&space, auth_kind, hash);
+    let stamp = clock.tick(now_ms, op_hash);
+    let payload = serde_json::to_string(&crate::host_log::AuthLogPayload {
+        auth_kind: auth_kind.to_string(),
+        object_id_hex: hex::encode(Vec::<u8>::from(*hash)),
+        cid: hash.to_cid(0x55).to_string(),
+    })
+    .map_err(|error| DbErr::Custom(error.to_string()))?;
+    Ok((space, crate::host_log::HOST_LOG_KIND_AUTH, stamp, payload))
 }
 
 /// Content hashes of signed delegations and revocations whose signatures
@@ -7868,13 +7956,11 @@ async fn event_spaces<'a, C: ConnectionTrait>(
     // there is nothing to look up: on SQLite a read that opens the
     // transaction's snapshot ahead of its first write turns a concurrent
     // writer's commit into SQLITE_BUSY_SNAPSHOT (517) instead of a busy wait.
-    let revoked_events = if revoked.is_empty() {
-        Vec::new()
+    let revoked_spaces = if revoked.is_empty() {
+        HashSet::new()
     } else {
-        event_order::Entity::find()
-            .filter(event_order::Column::Event.is_in(revoked.iter().map(|(_, stored)| *stored)))
-            .all(db)
-            .await?
+        let stored: Vec<Hash> = revoked.iter().map(|(_, stored)| *stored).collect();
+        revoked_delegation_spaces(db, &stored).await?
     };
     for e in ev {
         match &e.1 {
@@ -7916,9 +8002,9 @@ async fn event_spaces<'a, C: ConnectionTrait>(
                 else {
                     continue;
                 };
-                for revoked in &revoked_events {
-                    if stored == revoked.event {
-                        let entry = spaces.entry(revoked.space.0.clone()).or_default();
+                for (target, space) in &revoked_spaces {
+                    if stored == *target {
+                        let entry = spaces.entry(space.clone()).or_default();
                         if !entry.iter().any(|(h, _)| h == &e.0) {
                             entry.push(e);
                         }
@@ -8853,31 +8939,14 @@ async fn transact_verified_with_witnesses_inner<S: StorageSetup, K: Secrets>(
                                 .map(|(space, _)| space)
                                 .collect();
                             affected.sort_by_key(|s| s.to_string());
-                            if !affected.is_empty() {
-                                let object_id_hex = hex::encode(Vec::<u8>::from(hash));
-                                let cid = hash.to_cid(0x55).to_string();
-                                for space in affected {
-                                    let space_str = space.to_string();
-                                    let op_hash = crate::host_log::compute_auth_op_hash(
-                                        &space_str,
-                                        "delegation",
-                                        &hash,
-                                    );
-                                    let stamp = clock.tick(now_ms, op_hash);
-                                    let payload = crate::host_log::AuthLogPayload {
-                                        auth_kind: "delegation".to_string(),
-                                        object_id_hex: object_id_hex.clone(),
-                                        cid: cid.clone(),
-                                    };
-                                    let payload_json = serde_json::to_string(&payload)
-                                        .map_err(|e| DbErr::Custom(e.to_string()))?;
-                                    pending_host_logs.push((
-                                        space_str,
-                                        crate::host_log::HOST_LOG_KIND_AUTH,
-                                        stamp,
-                                        payload_json,
-                                    ));
-                                }
+                            for space in affected {
+                                pending_host_logs.push(auth_log_entry(
+                                    clock,
+                                    now_ms,
+                                    space,
+                                    "delegation",
+                                    &hash,
+                                )?);
                             }
                         }
                     }
@@ -8987,6 +9056,9 @@ async fn transact_verified_with_witnesses_inner<S: StorageSetup, K: Secrets>(
                                 .one(db)
                                 .await?
                                 .is_none();
+                        let target = Hash::from(r.0.revoked);
+                        let proofs: Vec<Hash> =
+                            r.0.parents.iter().copied().map(Hash::from).collect();
                         if verified.is_replicated(&hash) {
                             revocation::process_replicated(db, *r).await?;
                         } else {
@@ -9005,30 +9077,21 @@ async fn transact_verified_with_witnesses_inner<S: StorageSetup, K: Secrets>(
                                     .map(|(space, _)| space)
                                     .collect();
                                 affected.sort_by_key(|s| s.to_string());
-                                if !affected.is_empty() {
-                                    let object_id_hex = hex::encode(Vec::<u8>::from(hash));
-                                    let cid = hash.to_cid(0x55).to_string();
-                                    for space in affected {
-                                        let space_str = space.to_string();
-                                        let op_hash = crate::host_log::compute_auth_op_hash(
-                                            &space_str,
-                                            "revocation",
-                                            &hash,
-                                        );
-                                        let stamp = clock.tick(now_ms, op_hash);
-                                        let payload = crate::host_log::AuthLogPayload {
-                                            auth_kind: "revocation".to_string(),
-                                            object_id_hex: object_id_hex.clone(),
-                                            cid: cid.clone(),
-                                        };
-                                        let payload_json = serde_json::to_string(&payload)
-                                            .map_err(|e| DbErr::Custom(e.to_string()))?;
-                                        pending_host_logs.push((
-                                            space_str,
-                                            crate::host_log::HOST_LOG_KIND_AUTH,
-                                            stamp,
-                                            payload_json,
-                                        ));
+                                let basis = if affected.is_empty() {
+                                    Vec::new()
+                                } else {
+                                    let target = stored_revocation_target(db, target).await?;
+                                    revocation_basis(db, target, &proofs).await?
+                                };
+                                for space in affected {
+                                    for (kind, record) in basis
+                                        .iter()
+                                        .map(|record| ("delegation", record))
+                                        .chain(std::iter::once(("revocation", &hash)))
+                                    {
+                                        pending_host_logs.push(auth_log_entry(
+                                            clock, now_ms, space, kind, record,
+                                        )?);
                                     }
                                 }
                             }
