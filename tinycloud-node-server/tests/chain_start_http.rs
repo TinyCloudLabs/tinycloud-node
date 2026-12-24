@@ -1,5 +1,6 @@
 //! Real HTTP handlers and databases: a delegation is usable from the latest
-//! start in its chain, at every entrypoint.
+//! start in its chain, at every entrypoint, with the cache of stored
+//! delegations off and on.
 // test-ruling: TC-4850 chain_start_http.rs new test only (2026-12-24)
 mod common;
 #[allow(dead_code)]
@@ -8,6 +9,7 @@ mod setup;
 
 use anyhow::{ensure, Context, Result};
 use rocket::{
+    figment::{providers::Serialized, Figment},
     http::{ContentType, Header, Status},
     local::asynchronous::Client,
 };
@@ -268,8 +270,28 @@ async fn set_start(client: &Client, id: Hash, start: Option<i64>) -> Result<()> 
     Ok(())
 }
 
-async fn exercise(url: Option<&str>) -> Result<()> {
-    let (client, _dir) = setup::node(url).await;
+/// `setup::node` with the cache of stored delegations off or on.
+async fn node(url: &str, cache: bool) -> Result<(Client, tempfile::TempDir)> {
+    let dir = tempfile::tempdir()?;
+    let mut config = tinycloud::config::Config::default();
+    config.storage.datadir = dir.path().into();
+    config.storage.database = Some(url.into());
+    config.cache.auth_graph_enabled = cache;
+    config.keys = serde_json::from_value(json!({
+        "type": "static",
+        "secret": base64::encode_config([0x42; 32], base64::URL_SAFE_NO_PAD),
+    }))?;
+    let figment = Figment::from(rocket::Config {
+        log_level: rocket::config::LogLevel::Off,
+        ..Default::default()
+    })
+    .merge(Serialized::defaults(&config));
+    let client = Client::tracked(tinycloud::app(&figment).await?).await?;
+    Ok((client, dir))
+}
+
+async fn exercise(url: &str, cache: bool) -> Result<()> {
+    let (client, _dir) = node(url, cache).await?;
     let db = client.rocket().state::<tinycloud::TinyCloud>().unwrap();
     let node = db.renewal_identity().unwrap().stable_node_did.clone();
     let info = client.get("/info").dispatch().await.into_string().await;
@@ -508,6 +530,16 @@ async fn exercise(url: Option<&str>) -> Result<()> {
     requests.check(holder, true, "started").await?;
     requests.check(direct, true, "started, two levels").await?;
 
+    if cache {
+        return exercise_cached(&requests, &caps).await;
+    }
+    // A stored start does not change, so the cache keeps it. Only a node
+    // without one sees a start that is moved by hand.
+    let stats = db.auth_graph_cache_stats();
+    ensure!(
+        !stats.enabled && stats.hits + stats.misses == 0,
+        "{stats:?}"
+    );
     let ahead = now() + 10 * MINUTE;
     for (name, id, stored) in [
         ("owner's grant ahead", session, Some(base)),
@@ -544,17 +576,111 @@ async fn exercise(url: Option<&str>) -> Result<()> {
     Ok(())
 }
 
+/// Chains with a start a few seconds ahead, stored as from a peer. Every
+/// request is refused before the start, with the chain read from the database
+/// and then from the cache, and served from the same cache after it.
+async fn exercise_cached(requests: &Requests<'_>, caps: &[(String, &str)]) -> Result<()> {
+    let client = requests.client;
+    let db = client.rocket().state::<tinycloud::TinyCloud>().unwrap();
+    let did = |seed| setup::key_for_seed(seed).1;
+    let past = now() - MINUTE;
+    let start = now() + 20;
+    let end = past + 50 * MINUTE;
+    let store = |token: String| async move {
+        let event =
+            tinycloud_core::events::Delegation::from_header_ser::<TinyCloudDelegation>(&token)
+                .map_err(|error| anyhow::anyhow!("{error:?}"))?;
+        db.apply_replicated_delegation(event.serialized_bytes())
+            .await
+            .map_err(|error| anyhow::anyhow!("{error}"))?;
+        anyhow::Ok(hash(event.serialized_bytes()))
+    };
+    let mut chains = Vec::new();
+    for (name, top, middle, own) in [
+        ("owner's grant ahead", start, None, None),
+        ("middle grant ahead", past, Some(start), None),
+        ("own start ahead", past, None, Some(start)),
+        (
+            "own start before the inherited one",
+            start,
+            None,
+            Some(past),
+        ),
+    ] {
+        let session = store(owner_grant(&did(SESSION), caps, top)?).await?;
+        let grant = |seed, audience: u8, proof, start| {
+            ucan(seed, &did(audience), caps, Some(proof), start, end, vec![])
+        };
+        let middle = store(grant(SESSION, MIDDLE, session, middle)?).await?;
+        let holder = store(grant(MIDDLE, HOLDER, middle, own)?).await?;
+        chains.push((name, holder));
+    }
+
+    for pass in ["cold", "warm"] {
+        let before = db.auth_graph_cache_stats();
+        for (name, holder) in &chains {
+            requests
+                .check(*holder, false, &format!("{name}, {pass}"))
+                .await?;
+        }
+        let after = db.auth_graph_cache_stats();
+        ensure!(after.hits > before.hits, "{pass}: {before:?} {after:?}");
+        ensure!(
+            (after.misses > before.misses) == (pass == "cold"),
+            "{pass}: {before:?} {after:?}"
+        );
+    }
+    ensure!(now() < start, "the start came before the last refusal");
+
+    while now() < start {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let before = db.auth_graph_cache_stats();
+    for (name, holder) in &chains {
+        requests
+            .check(*holder, true, &format!("{name}, started"))
+            .await?;
+    }
+    let after = db.auth_graph_cache_stats();
+    ensure!(
+        after.hits > before.hits && after.misses == before.misses,
+        "started: {before:?} {after:?}"
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn sqlite_chain_start_reaches_every_http_entrypoint() -> Result<()> {
+    sqlite(false).await
+}
+
+#[tokio::test]
+async fn sqlite_cached_chain_start_reaches_every_http_entrypoint() -> Result<()> {
+    sqlite(true).await
+}
+
+async fn sqlite(cache: bool) -> Result<()> {
     let dir = tempfile::tempdir()?;
     let url = format!("sqlite:{}?mode=rwc", dir.path().join("start.db").display());
-    exercise(Some(&url)).await
+    exercise(&url, cache).await
 }
 
 #[tokio::test]
 async fn postgres_chain_start_reaches_every_http_entrypoint() -> Result<()> {
-    let Some(url) = common::postgres_test_url("postgres_chain_start_reaches_every_http_entrypoint")
-    else {
+    postgres("postgres_chain_start_reaches_every_http_entrypoint", false).await
+}
+
+#[tokio::test]
+async fn postgres_cached_chain_start_reaches_every_http_entrypoint() -> Result<()> {
+    postgres(
+        "postgres_cached_chain_start_reaches_every_http_entrypoint",
+        true,
+    )
+    .await
+}
+
+async fn postgres(test: &str, cache: bool) -> Result<()> {
+    let Some(url) = common::postgres_test_url(test) else {
         return Ok(());
     };
     use tinycloud_core::sea_orm::{Database, DatabaseBackend};
@@ -570,7 +696,7 @@ async fn postgres_chain_start_reaches_every_http_entrypoint() -> Result<()> {
     scoped
         .query_pairs_mut()
         .append_pair("options", &format!("-c search_path={schema}"));
-    let result = exercise(Some(scoped.as_str())).await;
+    let result = exercise(scoped.as_str(), cache).await;
     admin
         .execute_unprepared(&format!("DROP SCHEMA {schema} CASCADE"))
         .await?;

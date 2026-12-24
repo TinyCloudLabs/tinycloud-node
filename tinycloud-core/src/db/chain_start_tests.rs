@@ -947,6 +947,409 @@ async fn a_renewal_brings_no_start_forward(db: Db) {
     }
 }
 
+// Use through the cache of stored delegations.
+
+/// How a request finds its chain.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Cache {
+    /// The cache is off: the chain is read from the database.
+    Off,
+    /// The cache is on and has not seen the chain.
+    Cold,
+    /// The cache is on and has seen the chain, maybe before it started.
+    Warm,
+}
+
+/// One database, opened with the cache off and with it on.
+struct Caches {
+    off: Db,
+    on: Db,
+}
+
+impl Caches {
+    fn new(db: &Db) -> Self {
+        let bytes = crate::DEFAULT_AUTH_GRAPH_MAX_BYTES;
+        Self {
+            off: db.clone().with_auth_graph_cache(false, bytes),
+            on: db.clone().with_auth_graph_cache(true, bytes),
+        }
+    }
+
+    /// Make `call` with the cache as `cache` says, and check that the chain
+    /// came from where it should.
+    async fn with<'a, T, F>(&'a self, cache: Cache, call: impl FnOnce(&'a Db) -> F) -> T
+    where
+        F: std::future::Future<Output = T>,
+    {
+        let db = match cache {
+            Cache::Off => &self.off,
+            Cache::Cold | Cache::Warm => &self.on,
+        };
+        if cache == Cache::Cold {
+            db.auth_graph_cache.clear();
+        }
+        let before = db.auth_graph_cache_stats();
+        let result = call(db).await;
+        let after = db.auth_graph_cache_stats();
+        // A read also asks the cache for the locks of the chain, so it can
+        // miss twice.
+        assert_eq!(
+            (after.hits - before.hits, after.misses > before.misses),
+            match cache {
+                Cache::Off => (0, false),
+                Cache::Cold => (0, true),
+                Cache::Warm => (1, false),
+            },
+            "{cache:?}"
+        );
+        assert_eq!(after.entries > 0, cache != Cache::Off, "{cache:?}");
+        result
+    }
+
+    /// Whether `request` is authorized at `now`, as the routes ask it.
+    async fn allows(&self, cache: Cache, request: &crate::AdmittedInvocation, now: i64) -> bool {
+        self.with(cache, |db| db.authorize_admitted(request, at(now)))
+            .await
+            .is_ok()
+    }
+
+    /// `request` is refused before `start` and authorized from it, wherever
+    /// its chain is read. The cache is filled once before the start and once
+    /// after it, and asked on both sides each time.
+    async fn starts_at(
+        &self,
+        request: &crate::AdmittedInvocation,
+        refused: &[i64],
+        start: i64,
+        context: &str,
+    ) {
+        let mut times: Vec<(i64, bool)> = refused.iter().map(|now| (*now, false)).collect();
+        times.extend([(start - 1, false), (start, true), (start + 1, true)]);
+        for (now, accepted) in &times {
+            for cache in [Cache::Off, Cache::Cold] {
+                assert_eq!(
+                    self.allows(cache, request, *now).await,
+                    *accepted,
+                    "{context}: {cache:?} at {} from the start",
+                    now - start
+                );
+            }
+        }
+        for filled in [times[0].0, start + 1] {
+            self.allows(Cache::Cold, request, filled).await;
+            for (now, accepted) in times.iter().chain(times.iter().rev()) {
+                assert_eq!(
+                    self.allows(Cache::Warm, request, *now).await,
+                    *accepted,
+                    "{context}: filled at {}, asked at {} from the start",
+                    filled - start,
+                    now - start
+                );
+            }
+        }
+    }
+}
+
+/// A request signed by `holder` under `proof`, open for longer than any start
+/// in these tests.
+fn request(holder: &JWK, use_: &(String, &'static str), proof: &[Hash], end: i64) -> Invocation {
+    let token = sign(
+        holder,
+        "did:web:node.example",
+        std::slice::from_ref(use_),
+        proof,
+        None,
+        end,
+    );
+    Invocation::from_header_ser::<TinyCloudInvocation>(&token).unwrap()
+}
+
+async fn admitted(
+    holder: &JWK,
+    use_: &(String, &'static str),
+    proof: &[Hash],
+    end: i64,
+) -> crate::AdmittedInvocation {
+    crate::AdmittedInvocation::admit(request(holder, use_, proof, end), 24 * 60 * 60)
+        .await
+        .unwrap_or_else(|error| panic!("{error:?}"))
+}
+
+async fn a_cached_chain_waits_for_the_latest_start(db: Db) {
+    let caches = Caches::new(&db);
+    for (starts, latest) in CHAINS {
+        let chain = Chain::store(&db, starts).await;
+        for use_ in uses(&chain.space) {
+            let request = admitted(
+                chain.keys.last().unwrap(),
+                &use_,
+                &[chain.leaf()],
+                chain.end,
+            )
+            .await;
+            caches
+                .starts_at(
+                    &request,
+                    &[chain.base],
+                    chain.base + latest,
+                    &format!("{starts:?} {use_:?}"),
+                )
+                .await;
+        }
+    }
+}
+
+async fn every_cached_parent_has_to_have_started(db: Db) {
+    let caches = Caches::new(&db);
+    let owner = new_key();
+    let space = space_of(&owner);
+    let (middle, holder, last) = (new_key(), new_key(), new_key());
+    let base = seconds_now();
+    let end = base + 60 * MINUTE;
+    let get = (format!("{space}/kv/docs"), "tinycloud.kv/get");
+    let put = (format!("{space}/kv/docs"), "tinycloud.kv/put");
+    let both = [get.clone(), put.clone()];
+    let (sooner, later) = (base + 5 * MINUTE, base + 10 * MINUTE);
+    let mut parents = Vec::new();
+    for (use_, start) in [
+        (&get, Some(base - 10 * MINUTE)),
+        (&get, Some(sooner)),
+        (&put, Some(later)),
+        (&put, None),
+    ] {
+        let use_ = std::slice::from_ref(use_);
+        let token = sign(&owner, &did(&middle), use_, &[], start, end);
+        parents.push(store(&db, &token).await);
+    }
+    let [started, soon, late, open] = parents[..] else {
+        unreachable!()
+    };
+    let child = |caps: &[(String, &'static str)], proof: &[Hash]| {
+        sign(&middle, &did(&holder), caps, proof, None, end)
+    };
+
+    // The latest parent counts, in either order, next to one without a start,
+    // and one level further down.
+    for (parents, start) in [
+        (vec![started, late], later),
+        (vec![late, started, open], later),
+        (vec![soon, open], sooner),
+        (vec![soon, late], later),
+        (vec![late, soon, open, started], later),
+    ] {
+        let id = store(&db, &child(&both, &parents)).await;
+        let below = sign(&holder, &did(&last), &both, &[id], None, end);
+        let below = store(&db, &below).await;
+        for (user, id) in [(&holder, id), (&last, below)] {
+            for use_ in &both {
+                let request = admitted(user, use_, &[id], end).await;
+                caches
+                    .starts_at(&request, &[base], start, &format!("{use_:?}"))
+                    .await;
+            }
+        }
+    }
+
+    // Two proofs on one request, one of them started. The cache first holds
+    // only the started one, so the request still reads the other.
+    let begun = store(&db, &child(std::slice::from_ref(&get), &[started])).await;
+    let waiting = store(&db, &child(&both, &[started, late])).await;
+    let one = admitted(&holder, &get, &[begun], end).await;
+    let two = admitted(&holder, &get, &[begun, waiting], end).await;
+    caches.starts_at(&two, &[base], later, "two proofs").await;
+    assert!(caches.allows(Cache::Cold, &one, base).await);
+    let filled = caches.on.auth_graph_cache_stats();
+    let allowed = caches.on.authorize_admitted(&two, at(later - 1)).await;
+    assert!(allowed.is_err());
+    let after = caches.on.auth_graph_cache_stats();
+    assert_eq!((filled.hits, filled.misses + 1), (after.hits, after.misses));
+    for (now, accepted) in [(later - 1, false), (later, true)] {
+        assert_eq!(caches.allows(Cache::Warm, &two, now).await, accepted);
+        // The started one alone does not wait for the other.
+        assert!(caches.allows(Cache::Warm, &one, now).await);
+    }
+}
+
+/// The cache keeps the start of a chain across a renewal below it: the new
+/// end is seen at once, and the start above it still holds.
+async fn a_renewal_brings_no_cached_start_forward(db: Db) {
+    let base = seconds_now();
+    let (owner, first, second, third, last) =
+        (new_key(), new_key(), new_key(), new_key(), new_key());
+    let space = space_of(&owner);
+    let caps = uses(&space);
+    let accept = |token: String| {
+        let db = &db;
+        async move { register(db, &token).await.unwrap() }
+    };
+    let end = base + 40 * MINUTE;
+    let top = accept(sign(&owner, &did(&first), &caps, &[], None, end)).await;
+    // The signed end is before the start, so only a renewed chain reaches it.
+    let signed_end = base + 5 * MINUTE;
+    let parent_start = Some(base - 25 * MINUTE);
+    let parent = sign(
+        &first,
+        &did(&second),
+        &caps,
+        &[top],
+        parent_start,
+        signed_end,
+    );
+    let parent = accept(parent).await;
+    let child_start = Some(base - 20 * MINUTE);
+    let child = sign(
+        &second,
+        &did(&third),
+        &caps,
+        &[parent],
+        child_start,
+        signed_end,
+    );
+    let child = accept(child).await;
+    let below = sign(&third, &did(&last), &caps, &[child], None, signed_end);
+    let below = accept(below).await;
+    let parent_lease = register_lease(&db, &first, parent).await.unwrap();
+    let child_lease = register_lease(&db, &second, child).await.unwrap();
+
+    // The start is set by hand, for a lease is taken only under a chain that
+    // has started. A stored start does not change, so the cache is new.
+    let start = base + 10 * MINUTE;
+    set_start(&db, top, Some(start)).await;
+    let caches = Caches::new(&db);
+    let mut requests = Vec::new();
+    for (holder, id) in [(&second, parent), (&third, child)] {
+        requests.push(admitted(holder, &caps[0], &[id], end).await);
+    }
+    for request in &requests {
+        for cache in [Cache::Off, Cache::Cold, Cache::Warm] {
+            for now in [base, signed_end - 1, start - 1, start] {
+                assert!(!caches.allows(cache, request, now).await, "{cache:?}");
+            }
+        }
+    }
+
+    // Renewed while the cache holds the chain with its start.
+    set_start(&db, top, None).await;
+    assert!(stamp(&db, parent, parent_lease).await.unwrap() > start);
+    assert!(stamp(&db, child, child_lease).await.unwrap() > start);
+    set_start(&db, top, Some(start)).await;
+    for (now, accepted) in [
+        (base, false),
+        (signed_end + 1, false),
+        (start - 1, false),
+        (start, true),
+        (start + 1, true),
+    ] {
+        // The child was read last, so its whole chain is in the cache.
+        for request in &requests {
+            assert_eq!(
+                caches.allows(Cache::Warm, request, now).await,
+                accepted,
+                "{} from the start",
+                now - start
+            );
+        }
+    }
+    for request in &requests {
+        caches
+            .starts_at(request, &[base, signed_end + 1], start, "renewed")
+            .await;
+    }
+    // What is below keeps the end it signed, which is before the start.
+    let ended = admitted(&last, &caps[0], &[below], end).await;
+    for cache in [Cache::Off, Cache::Cold, Cache::Warm] {
+        for now in [base, start - 1, start] {
+            assert!(!caches.allows(cache, &ended, now).await, "{cache:?}");
+        }
+    }
+}
+
+/// A read takes its time from the clock: it is refused until the start comes,
+/// and then served from the cache that was filled before.
+async fn a_cached_read_is_served_from_the_start(db: Db) {
+    use crate::storage::memory::MemoryStaging;
+    let caches = Caches::new(&db);
+    for starts in [&[true, false, false][..], &[false, true, false]] {
+        let base = seconds_now();
+        let start = base + 4;
+        let starts: Vec<_> = starts.iter().map(|ahead| ahead.then_some(4)).collect();
+        let chain = Chain::store(&db, &starts).await;
+        let use_ = (format!("{}/kv/docs", chain.space), "tinycloud.kv/get");
+        let read = |cache| {
+            let (caches, chain, use_) = (&caches, &chain, &use_);
+            async move {
+                let holder = chain.keys.last().unwrap();
+                let request = request(holder, use_, &[chain.leaf()], chain.base + 5 * MINUTE);
+                let from = seconds_now();
+                let served = caches
+                    .with(cache, |db| {
+                        db.invoke::<MemoryStaging>(request, HashMap::new())
+                    })
+                    .await
+                    .map(|_| ())
+                    .map_err(|error| error.to_string());
+                (from, served, seconds_now())
+            }
+        };
+        let mut refused = [0; 3];
+        let mut served = false;
+        read(Cache::Cold).await.1.unwrap_err();
+        while !served {
+            // Warm comes first: what it reads was filled in the turn before.
+            for (n, cache) in [Cache::Warm, Cache::Cold, Cache::Off]
+                .into_iter()
+                .enumerate()
+            {
+                let (from, result, to) = read(cache).await;
+                if to < start {
+                    assert!(result.is_err(), "{cache:?} before the start");
+                    refused[n] += 1;
+                } else if from >= start {
+                    assert_eq!(result, Ok(()), "{cache:?} after the start");
+                    served = true;
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        assert!(refused.iter().all(|count| *count > 0), "{refused:?}");
+    }
+}
+
+async fn peer_sync_of_a_cached_chain_waits_for_the_latest_start(db: Db) {
+    let caches = Caches::new(&db);
+    for (starts, latest) in CHAINS {
+        let chain = Chain::store(&db, starts).await;
+        let use_ = (format!("{}/kv/docs", chain.space), "tinycloud.kv/retain");
+        let holder = chain.keys.last().unwrap();
+        let request = admitted(holder, &use_, &[chain.leaf()], chain.end).await;
+        caches.allows(Cache::Cold, &request, chain.base).await;
+        let (graph, _, _) = caches
+            .with(Cache::Warm, |db| {
+                db.auth_graph_cache.try_load_snapshot_with_primary_validity(
+                    &db.conn,
+                    std::slice::from_ref(chain.ids.last().unwrap()),
+                    None,
+                    &[],
+                    None,
+                )
+            })
+            .await
+            .unwrap_or_else(|_| panic!("the graph loads"))
+            .unwrap();
+        let start = chain.base + latest;
+        assert_eq!(
+            authority_window(&graph, &[chain.leaf()]),
+            (Some(at(start)), Some(at(chain.end))),
+            "{starts:?}"
+        );
+        let resource: Resource = use_.0.parse().unwrap();
+        let retained =
+            |now| retention_until(&graph, &chain.leaf(), &chain.holder(), &resource, at(now));
+        assert_eq!(retained(start - 1), Err(KvSyncRetentionError::NotYetValid));
+        assert_eq!(retained(start), Ok(Some(at(chain.end))), "{starts:?}");
+    }
+}
+
 macro_rules! rules {
     ($($rule:ident as $sqlite:ident,)*) => {
         $(
@@ -989,4 +1392,9 @@ rules! {
     peer_sync_waits_for_the_latest_start as sqlite_peer_sync_waits_for_the_latest_start,
     a_child_without_a_start_is_not_renewed as sqlite_a_child_without_a_start_is_not_renewed,
     a_renewal_brings_no_start_forward as sqlite_a_renewal_brings_no_start_forward,
+    a_cached_chain_waits_for_the_latest_start as sqlite_a_cached_chain_waits_for_the_latest_start,
+    every_cached_parent_has_to_have_started as sqlite_every_cached_parent_has_to_have_started,
+    a_renewal_brings_no_cached_start_forward as sqlite_a_renewal_brings_no_cached_start_forward,
+    a_cached_read_is_served_from_the_start as sqlite_a_cached_read_is_served_from_the_start,
+    peer_sync_of_a_cached_chain_waits_for_the_latest_start as sqlite_peer_sync_of_a_cached_chain_waits_for_the_latest_start,
 }
