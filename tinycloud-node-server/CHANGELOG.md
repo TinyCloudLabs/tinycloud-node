@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.26.61](https://github.com/TinyCloudLabs/tinycloud-node/compare/v1.26.60...v1.26.61) - 2026-12-25
+
+### Added
+
+- *(delegation)* A child delegation may leave `not_before` out when its parent has one, and is then usable from the latest `not_before` in its chain. `/info` lists the feature `delegation-inherited-start-v1`. No migration and no new setting ([#947](https://github.com/TinyCloudLabs/tinycloud-node/pull/947))
+
+### Changed
+
+- *(delegation)* `expiresAt` in `POST /delegation/query` is the current end of a grant, the same time as `effective_expiry` in `/delegation/status`. A grant without an `effective_expiry` lists its signed end as before ([#946](https://github.com/TinyCloudLabs/tinycloud-node/pull/946))
+
 ## [1.26.60](https://github.com/TinyCloudLabs/tinycloud-node/compare/v1.26.59...v1.26.60) - 2026-12-24
 
 ### Changed
