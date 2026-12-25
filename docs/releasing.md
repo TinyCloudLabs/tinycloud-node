@@ -966,6 +966,11 @@ its branch policy before any workflow that names it runs.
      hook tickets and stream opens use the current effective end (renewal
      stamps included); without it a renewed grant's hooks stop at its signed
      expiry.
+     A release that includes TC-4850 also reports
+     `delegation-inherited-start-v1`: a child delegation may leave out its
+     `not_before` under a parent that has one; without it `POST /delegate`
+     answers 401 to such a child. Upgrade every host of a space before
+     clients rely on it.
    - Every PostgreSQL connection got its TCP keepalive options (TC-1054,
      1.20.5 on). The production logs are private, so this is read from
      `/info`, which carries two counts (no hosts or errors):

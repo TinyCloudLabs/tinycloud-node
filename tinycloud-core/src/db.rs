@@ -2,6 +2,9 @@
 #[path = "db/cacao_terminal_mode_tests.rs"]
 mod cacao_terminal_mode_tests;
 #[cfg(test)]
+#[path = "db/chain_start_tests.rs"]
+mod chain_start_tests;
+#[cfg(test)]
 #[path = "db/epoch_append_tests.rs"]
 mod epoch_append_tests;
 #[cfg(test)]
@@ -1399,16 +1402,18 @@ where
     where
         C: ConnectionTrait,
     {
-        self.delegation_effective_expiry_on(&self.conn, target, verifier_now)
+        self.delegation_window_on(&self.conn, target, verifier_now)
             .await
+            .map(|(_, end)| end)
     }
 
-    async fn delegation_effective_expiry_on<D: ConnectionTrait>(
+    /// The latest signed start in the chain of `target`, and its effective end.
+    async fn delegation_window_on<D: ConnectionTrait>(
         &self,
         conn: &D,
         target: Hash,
         verifier_now: i64,
-    ) -> Result<Option<i64>, crate::renewal::RenewalStoreError> {
+    ) -> Result<(Option<OffsetDateTime>, Option<i64>), crate::renewal::RenewalStoreError> {
         let effective_root = crate::models::revocation::target_for_cid(conn, target)
             .await?
             .map_or(target, |delegation| delegation.id);
@@ -1435,7 +1440,10 @@ where
                 crate::renewal::RenewalStoreError::InvalidInput
             }
         })?;
-        Ok(snapshot.effective_expiry(&effective_root))
+        Ok((
+            snapshot.latest_start(&effective_root),
+            snapshot.effective_expiry(&effective_root),
+        ))
     }
 }
 
@@ -4781,9 +4789,7 @@ where
             tx.commit().await?;
             return Ok(None);
         };
-        let expiry = self
-            .delegation_effective_expiry_on(&tx, target, verifier_now)
-            .await?;
+        let (_, expiry) = self.delegation_window_on(&tx, target, verifier_now).await?;
         after_expiry.await;
         let history = crate::renewal::renewal_history(
             &tx,
@@ -4872,8 +4878,8 @@ where
 
         let now = OffsetDateTime::from_unix_timestamp(verifier_now)
             .map_err(|error| DbErr::Custom(error.to_string()))?;
-        let effective_expiry = self
-            .delegation_effective_expiry_on(conn, target, now.unix_timestamp())
+        let (latest_start, effective_expiry) = self
+            .delegation_window_on(conn, target, now.unix_timestamp())
             .await?;
         match effective_expiry {
             Some(end) if now.unix_timestamp() >= end => {
@@ -4882,11 +4888,7 @@ where
             Some(_) => {}
             None => return Ok(Some(DelegationStatus::Unavailable)),
         }
-        if delegation
-            .not_before
-            .map(|not_before| now < not_before)
-            .unwrap_or(false)
-        {
+        if latest_start.is_some_and(|start| now < start) {
             return Ok(Some(DelegationStatus::Unavailable));
         }
         Ok(Some(DelegationStatus::Active))
@@ -10266,6 +10268,24 @@ async fn revoked_policy_roots_among<C: ConnectionTrait>(
     Ok(revocation::policy_root_states(db, &roots).await?.revoked)
 }
 
+/// Those of `rows` inside their own signed time at `now` and not ahead of the
+/// latest start in their chain.
+async fn ids_in_force<C: ConnectionTrait>(
+    db: &C,
+    rows: &[delegation::Model],
+    now: OffsetDateTime,
+) -> Result<HashSet<Hash>, DbErr> {
+    let ids = rows
+        .iter()
+        .filter(|row| {
+            row.expiry.is_none_or(|end| end > now) && row.not_before.is_none_or(|n| n <= now)
+        })
+        .map(|row| row.id)
+        .collect::<Vec<_>>();
+    let waiting = revocation::with_ancestor_not_started(db, &ids, now).await?;
+    Ok(ids.into_iter().filter(|id| !waiting.contains(id)).collect())
+}
+
 async fn get_valid_delegations<C: ConnectionTrait, S: StorageSetup, K: Secrets>(
     db: &C,
     space_id: &SpaceId,
@@ -10285,6 +10305,7 @@ async fn get_valid_delegations<C: ConnectionTrait, S: StorageSetup, K: Secrets>(
             .unzip();
     let now = time::OffsetDateTime::now_utc();
     let revoked = revoked_policy_roots_among(db, &dels).await?;
+    let in_force = ids_in_force(db, &dels, now).await?;
     dels.into_iter()
         .zip(abilities)
         .filter(|(del, _)| !revoked.contains(&del.id))
@@ -10292,8 +10313,7 @@ async fn get_valid_delegations<C: ConnectionTrait, S: StorageSetup, K: Secrets>(
             // `delegations_touching_space` has already narrowed this to the
             // delegations whose resources fall in the space's prefix range;
             // the space check below is the exact filter over that superset.
-            if del.expiry.map(|e| e > now).unwrap_or(true)
-                && del.not_before.map(|n| n <= now).unwrap_or(true)
+            if in_force.contains(&del.id)
                 && ability.iter().any(|a| a.resource.space() == Some(space_id))
             {
                 let serialization = match crate::encryption::maybe_decrypt(
@@ -11267,6 +11287,7 @@ async fn get_filtered_delegations<C: ConnectionTrait, S: StorageSetup, K: Secret
             .unzip();
     let now = time::OffsetDateTime::now_utc();
     let revoked = revoked_policy_roots_among(db, &dels).await?;
+    let in_force = ids_in_force(db, &dels, now).await?;
 
     // Extract filter values
     let direction = filters.and_then(|f| f.direction.as_deref());
@@ -11278,9 +11299,7 @@ async fn get_filtered_delegations<C: ConnectionTrait, S: StorageSetup, K: Secret
         .filter(|(del, _)| !revoked.contains(&del.id))
         .filter_map(|(del, ability)| {
             // Time validity check
-            if !(del.expiry.map(|e| e > now).unwrap_or(true)
-                && del.not_before.map(|n| n <= now).unwrap_or(true))
-            {
+            if !in_force.contains(&del.id) {
                 return None;
             }
 
@@ -11369,6 +11388,12 @@ async fn get_delegation_chain<C: ConnectionTrait, S: StorageSetup, K: Secrets>(
     let mut chain = Vec::new();
     let mut current_hash = start_hash;
     let now = time::OffsetDateTime::now_utc();
+    if !revocation::with_ancestor_not_started(db, &[start_hash], now)
+        .await?
+        .is_empty()
+    {
+        return Ok(chain);
+    }
 
     // Traverse the chain following parent relationships
     loop {
@@ -22581,13 +22606,14 @@ mod test {
         let after = |millis: i64| Some(now + time::Duration::milliseconds(millis));
         let id = |label: &str| crate::hash::hash(format!("tc4849-{label}").as_bytes());
         // `(label, signed end in ms, parents)`: ancestors, then listed grants.
-        let ancestors: [(&str, Option<i64>, &[&str]); 6] = [
+        let ancestors: [(&str, Option<i64>, &[&str]); 7] = [
             ("open", None, &[]),
             ("early", Some(60_000), &[]),
             ("early-fraction", Some(60_200), &[]),
             ("late", Some(600_000), &[]),
             ("late-under-early", Some(500_000), &["early"]),
             ("revoked-parent", Some(600_000), &[]),
+            ("revoked-policy-root", Some(600_000), &[]),
         ];
         // The last field is the expected listed end in ms.
         type Case = (
@@ -22597,7 +22623,7 @@ mod test {
             &'static str,
             Option<i64>,
         );
-        let cases: [Case; 13] = [
+        let cases: [Case; 16] = [
             ("own", Some(300_000), &[], "active", Some(300_000)),
             (
                 "own-first",
@@ -22673,7 +22699,30 @@ mod test {
                 "ancestor_revoked",
                 Some(300_000),
             ),
+            // Revoked in the root registry, without a `revocation` row.
+            (
+                "listed-policy-root",
+                Some(300_000),
+                &[],
+                "revoked",
+                Some(300_000),
+            ),
+            (
+                "under-policy-root",
+                Some(300_000),
+                &["revoked-policy-root"],
+                "revoked",
+                Some(300_000),
+            ),
+            (
+                "no-end-under-policy-root",
+                None,
+                &["revoked-policy-root"],
+                "revoked",
+                None,
+            ),
         ];
+        let policy_roots = ["revoked-policy-root", "listed-policy-root"];
         let rows = ancestors
             .iter()
             .map(|(label, end, parents)| (*label, *end, *parents, OTHER, OTHER))
@@ -22690,7 +22739,12 @@ mod test {
                 expiry: Set(end.and_then(after)),
                 issued_at: Set(Some(now - time::Duration::hours(1))),
                 not_before: Set(None),
-                facts: Set(None),
+                facts: Set(policy_roots.contains(&label).then(|| {
+                    crate::types::Facts(std::collections::BTreeMap::from([(
+                        "xyz.tinycloud.policy/root-profile".to_string(),
+                        serde_json::json!({ "role": "policy-authority" }),
+                    )]))
+                })),
                 serialization: Set(label.as_bytes().to_vec()),
                 serialization_format: Set(0),
                 first_seen_at: Default::default(),
@@ -22715,6 +22769,26 @@ mod test {
                 revoked: Set(id(label)),
                 serialization: Set(vec![1]),
                 revoked_at: Set(Some(now)),
+            }
+            .insert(&db.conn)
+            .await
+            .unwrap();
+        }
+
+        for label in policy_roots {
+            crate::models::policy_v3_root::ActiveModel {
+                root_cid: Set(id(label).to_cid(0x55).to_string()),
+                policy_cid: Set("policy".to_string()),
+                role: Set("policy-authority".to_string()),
+                authorization_bytes: Set(vec![1]),
+                status_checkpoint_bytes: Set(None),
+                previous_checkpoint_digest_hex: Set(None),
+                status_sequence: Set(0),
+                admission_epoch: Set(0),
+                status_checked_at: Set(None),
+                status_fresh_until: Set(None),
+                revoked_at: Set(Some("2026-12-24T00:00:00Z".to_string())),
+                revocation_bytes: Set(None),
             }
             .insert(&db.conn)
             .await

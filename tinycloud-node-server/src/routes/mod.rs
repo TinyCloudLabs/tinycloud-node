@@ -555,6 +555,9 @@ fn build_info(
         "kv-sync-v1",
         "kv-sync-root",
         "delegation-issued-query-v1",
+        // A child delegation may leave its start out under a parent that has
+        // one; it follows the latest start in its chain.
+        "delegation-inherited-start-v1",
     ]);
     #[cfg(feature = "dstack")]
     features.push("tee");

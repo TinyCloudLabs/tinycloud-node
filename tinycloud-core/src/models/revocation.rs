@@ -8,7 +8,7 @@ use sea_orm::{
     sea_query::{Alias, Expr, JoinType, OnConflict, Query, SimpleExpr, UnionType},
     ConnectionTrait, FromQueryResult, QueryOrder, QuerySelect,
 };
-use sea_orm::{Condition, Statement};
+use sea_orm::{Condition, DbBackend, Statement};
 use std::collections::HashSet;
 use time::OffsetDateTime;
 use tinycloud_auth::{
@@ -265,6 +265,47 @@ pub(crate) async fn chain_revoked<C: ConnectionTrait>(
     ids.sort_by(|left, right| left.as_ref().cmp(right.as_ref()));
     ids.dedup();
     Ok(any_revoked(db, &ids).await?)
+}
+
+/// Those of `ids` that have an ancestor whose signed start is after `now`.
+/// A delegation is in force from the latest start in its chain, whether or
+/// not it signs one itself; its own start is for the caller to check.
+pub(crate) async fn with_ancestor_not_started<C: ConnectionTrait>(
+    db: &C,
+    ids: &[Hash],
+    now: OffsetDateTime,
+) -> Result<HashSet<Hash>, DbErr> {
+    let backend = db.get_database_backend();
+    let mut found = HashSet::new();
+    for ids in ids.chunks(500) {
+        let marks = (1..=ids.len())
+            .map(|n| match backend {
+                DbBackend::MySql => "?".to_string(),
+                DbBackend::Postgres | DbBackend::Sqlite => format!("${n}"),
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        let rows = db
+            .query_all(Statement::from_sql_and_values(
+                backend,
+                format!(
+                    "WITH RECURSIVE start_chain(leaf, id) AS (SELECT p.child, p.parent \
+                     FROM parent_delegation p WHERE p.child IN ({marks}) \
+                     UNION SELECT c.leaf, p.parent FROM parent_delegation p \
+                     JOIN start_chain c ON p.child = c.id) \
+                     SELECT c.leaf AS leaf, d.not_before AS not_before FROM start_chain c \
+                     JOIN delegation d ON d.id = c.id WHERE d.not_before IS NOT NULL"
+                ),
+                ids.iter().copied().map(sea_orm::Value::from),
+            ))
+            .await?;
+        for row in rows {
+            if row.try_get::<OffsetDateTime>("", "not_before")? > now {
+                found.insert(row.try_get::<Hash>("", "leaf")?);
+            }
+        }
+    }
+    Ok(found)
 }
 
 /// [`chain_revoked`] for a delegation that may not be stored yet: whether
@@ -827,6 +868,12 @@ pub(crate) async fn control_proof_decision_at_with_encryption<C: ConnectionTrait
         Err(ChainTraversalError::LimitExceeded) => return Ok(ControlProofDecision::Denied),
     };
     if any_revoked(db, &chain_nodes).await? {
+        return Ok(ControlProofDecision::Denied);
+    }
+    if !with_ancestor_not_started(db, &[proof_id], now)
+        .await?
+        .is_empty()
+    {
         return Ok(ControlProofDecision::Denied);
     }
 

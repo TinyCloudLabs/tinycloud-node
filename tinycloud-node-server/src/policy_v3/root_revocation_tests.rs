@@ -524,14 +524,20 @@ async fn renewed_child_query_agrees_with_json_root_revocation(
         "child was not renewed: {status}"
     );
     let root = &admitted.policy.policy_root_cid;
+    // The root is never renewed, so its live end is its signed one.
+    let live = h.delegation_status(&h.owner, root).await?;
+    let root_end = live["effective_expiry"].as_i64().unwrap();
     let (status, body) = h.revoke_root_json(&h.owner, root, POLICY_AUTHORITY).await?;
     assert_eq!(status, Status::Ok, "{body}");
-    for (issuer, viewer, cid) in [
-        (&h.owner, &h.owner, root),
-        (&h.holder, &admitted.reader, &child),
+    // A revoked grant has no current end: the list shows its signed one.
+    let child_end = signed_end.unix_timestamp();
+    for (issuer, viewer, cid, signed) in [
+        (&h.owner, &h.owner, root, root_end),
+        (&h.holder, &admitted.reader, &child, child_end),
     ] {
         let status = h.delegation_status(viewer, cid).await?;
         assert_eq!(status["status"], "revoked", "{status}");
+        assert!(status["effective_expiry"].is_null(), "{status}");
         let authorization = issuer.delegate(
             &h.node_did(),
             &[(
@@ -561,6 +567,11 @@ async fn renewed_child_query_agrees_with_json_root_revocation(
             .find(|row| row["cid"] == *cid)
             .unwrap();
         assert_eq!(row["status"], status["status"], "{page}");
+        let listed = OffsetDateTime::parse(
+            row["expiresAt"].as_str().unwrap(),
+            &time::format_description::well_known::Rfc3339,
+        )?;
+        assert_eq!(listed.unix_timestamp(), signed, "{page}");
     }
     Ok(())
 }

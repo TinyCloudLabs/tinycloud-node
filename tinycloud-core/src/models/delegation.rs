@@ -754,7 +754,7 @@ async fn validate_with_checked_witnesses<C: ConnectionTrait>(
         named_keys,
         renewal_identity,
         encryption,
-        check_time,
+        GrantCheck::Registration { check_time },
         witness_audiences,
     )
     .await
@@ -764,7 +764,9 @@ async fn validate_with_checked_witnesses<C: ConnectionTrait>(
 /// holds what it grants: the delegation rules a new registration is checked
 /// against (capability rules, cited parents present, unrevoked, within their
 /// windows and containing every capability with its caveats), at the current
-/// time. A policy root or session is never a compute binding root.
+/// time. It holds from the latest start over the chains of the cited parents,
+/// also when the issuer holds root authority. A policy root or session is
+/// never a compute binding root.
 pub async fn issuer_holds_grant<C: ConnectionTrait>(
     db: &C,
     delegation: &util::DelegationInfo,
@@ -772,6 +774,28 @@ pub async fn issuer_holds_grant<C: ConnectionTrait>(
     named_keys: bool,
     renewal_identity: Option<(&str, &str, u64)>,
     encryption: Option<&ColumnEncryption>,
+) -> Result<(), Error> {
+    issuer_holds_grant_at(
+        db,
+        delegation,
+        delegated_sql_caveats,
+        named_keys,
+        renewal_identity,
+        encryption,
+        OffsetDateTime::now_utc(),
+    )
+    .await
+}
+
+/// [`issuer_holds_grant`] at `now`.
+pub(crate) async fn issuer_holds_grant_at<C: ConnectionTrait>(
+    db: &C,
+    delegation: &util::DelegationInfo,
+    delegated_sql_caveats: bool,
+    named_keys: bool,
+    renewal_identity: Option<(&str, &str, u64)>,
+    encryption: Option<&ColumnEncryption>,
+    now: OffsetDateTime,
 ) -> Result<(), Error> {
     if is_policy_root(&delegation.delegation) || is_policy_session(&delegation.delegation) {
         return Err(DelegationError::UnauthorizedDelegator(delegation.delegator.clone()).into());
@@ -786,10 +810,35 @@ pub async fn issuer_holds_grant<C: ConnectionTrait>(
         named_keys,
         renewal_identity,
         encryption,
-        true,
+        GrantCheck::Use { now },
         &[],
     )
     .await
+}
+
+/// What [`validate_grant`] is asked about.
+#[derive(Clone, Copy)]
+enum GrantCheck {
+    /// Taking a delegation in. `check_time` is off for one from a peer.
+    Registration { check_time: bool },
+    /// Relying on a stored delegation at `now`.
+    Use { now: OffsetDateTime },
+}
+
+impl GrantCheck {
+    fn checks_time(self) -> bool {
+        match self {
+            Self::Registration { check_time } => check_time,
+            Self::Use { .. } => true,
+        }
+    }
+
+    fn now(self) -> OffsetDateTime {
+        match self {
+            Self::Registration { .. } => OffsetDateTime::now_utc(),
+            Self::Use { now } => now,
+        }
+    }
 }
 
 /// The rules on what `delegation` grants and on the parents it cites.
@@ -801,7 +850,7 @@ async fn validate_grant<C: ConnectionTrait>(
     named_keys: bool,
     renewal_identity: Option<(&str, &str, u64)>,
     encryption: Option<&ColumnEncryption>,
-    check_time: bool,
+    check: GrantCheck,
     witness_audiences: &[String],
 ) -> Result<(), Error> {
     refuse_renewal_lease_parents(db, delegation).await?;
@@ -850,6 +899,17 @@ async fn validate_grant<C: ConnectionTrait>(
             {
                 return Err(DelegationError::ComputeRootNonTransferable.into());
             }
+            // Registration takes the delegation before its cited parents have
+            // started; a use waits for the latest start over their chains.
+            if let GrantCheck::Use { now } = check {
+                if parent_ids
+                    .iter()
+                    .filter_map(|id| graph.latest_start(id))
+                    .any(|start| now < start)
+                {
+                    return Err(DelegationError::InvalidTime.into());
+                }
+            }
             Ok(())
         }
         // Policy roots are owner-signed control-plane roots.  They are
@@ -889,7 +949,7 @@ async fn validate_grant<C: ConnectionTrait>(
             // Load one graph snapshot for all signed proofs, retaining proof order below.
             let parent_ids: Vec<Hash> =
                 delegation.parents.iter().copied().map(Hash::from).collect();
-            let verifier_now = OffsetDateTime::now_utc().unix_timestamp();
+            let verifier_now = check.now().unix_timestamp();
             let loaded_graph;
             let graph = if let Some((stable_node_did, renewer_did, epoch)) = renewal_identity {
                 loaded_graph = crate::auth_graph::AuthGraphSnapshot::load_with_renewal_identity_and_encryption(
@@ -955,7 +1015,7 @@ async fn validate_grant<C: ConnectionTrait>(
             // A revoked grant cannot authorize new descendants. Check both
             // the directly cited parents and their transitive ancestors on
             // every registration so revocation takes effect immediately.
-            let verifier_now = OffsetDateTime::now_utc();
+            let verifier_now = check.now();
             for parent in &all_parents {
                 if graph.is_revoked(&parent.id) {
                     return Err(
@@ -978,11 +1038,11 @@ async fn validate_grant<C: ConnectionTrait>(
                     .effective_expiry(&parent.id)
                     .and_then(|expiry| OffsetDateTime::from_unix_timestamp(expiry).ok())
                     .or(parent.expiry);
-                if check_time
+                if check.checks_time()
                     && (effective_expiry.is_some_and(|expiry| verifier_now >= expiry)
-                        || parent
-                            .not_before
-                            .is_some_and(|not_before| verifier_now < not_before))
+                        || graph
+                            .latest_start(&parent.id)
+                            .is_some_and(|start| verifier_now < start))
                 {
                     return Err(DelegationError::InvalidTime.into());
                 }
@@ -1045,10 +1105,13 @@ async fn validate_grant<C: ConnectionTrait>(
                         (Some(_), None) => false,
                         (Some(parent_end), Some(child_end)) => child_end <= parent_end,
                     };
-                    // not_before: child must become valid at or after parent (None = valid immediately)
+                    // not_before: a signed child start must be at or after the parent's
                     let not_before_valid = match (&p.not_before, &delegation.not_before) {
                         (None, _) => true, // parent valid immediately, any child not_before is valid
-                        (Some(_), None) => false, // parent has restriction but child claims immediate validity
+                        // The child follows the latest start in its chain, which
+                        // every use checks. A policy session, or a descendant
+                        // of one, signs its own start.
+                        (Some(_), None) => !policy_session,
                         (Some(pnbf), Some(dnbf)) => *dnbf >= *pnbf, // child must become valid at or after parent
                     };
 
