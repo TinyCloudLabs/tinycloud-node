@@ -113,35 +113,16 @@ sudo bash deploy/personal-node/pi-install.sh &&
 
 Check health, version, and a known value from your client. For a backup without an update, just start the service again.
 
-To restore, use an empty data directory location on the mounted USB disk. On a different Pi, follow the disk and install steps, but skip key generation and startup. On the same Pi, stop TinyCloud first. Keep the failed live tree aside; do not start an old version against it. Writes made after the snapshot are not in the restored copy.
-
-```sh
-backup=/mnt/backup/tinycloud.REPLACE_WITH_SNAPSHOT
-sudo systemctl stop tinycloud-personal.service &&
-  mountpoint -q /srv/tinycloud && sudo test ! -e /srv/tinycloud/data.before-restore &&
-  sudo mv -T /srv/tinycloud/data /srv/tinycloud/data.before-restore
-```
-
-On a fresh Pi, leave the empty directory aside the same way. Choose a different unused name if `data.before-restore` already exists. Then restore with the passphrase you saved. Use a guide checkout that pins the version recorded in the backup if your current checkout no longer pins it.
-
-```sh
-mountpoint -q /srv/tinycloud && sudo test ! -e /srv/tinycloud/data &&
-  sudo bash deploy/personal-node/pi-install.sh "$(cat "$backup/version")" &&
-  sudo tar -C /srv/tinycloud -xzf "$backup/data.tar.gz" &&
-  sudo install -m 0644 "$backup/tinycloud.toml" /etc/tinycloud-node/tinycloud.toml
-```
+To restore on a different Pi, follow the disk and install steps, but skip key generation and startup. On either Pi, use a checkout that pins the version recorded in the backup. Make room on the USB disk for the restored data alongside any existing data. Stop clients before running this single command and enter your saved GPG passphrase when prompted:
 
 ```bash
-# Run this block in Bash; do not start if decryption or wrapping fails.
-set -o pipefail
-gpg --no-symkey-cache --pinentry-mode loopback --decrypt "$backup/node-key.gpg" |
-  sudo systemd-creds encrypt --with-key=host --name=node-key - /etc/tinycloud-node/restored-key.cred &&
-  sudo mv -T /etc/tinycloud-node/restored-key.cred /etc/tinycloud-node/node-key.cred &&
-  sudo systemctl enable --now tinycloud-personal.service
+bash deploy/personal-node/pi-restore.sh /mnt/backup/tinycloud.REPLACE_WITH_SNAPSHOT
 ```
 
-Check health, version and a known value before clients resume. For a move, do not run both copies at once.
+The script stops TinyCloud and disables start at boot, checks the mounted UUID against `/etc/fstab`, and stages the data, config, and credential. It starts and re-enables the service only after all three are in place. It prints the recovery directories holding any parked `data.before-restore`, prior config, encrypted `node-key.cred.before-restore`, and previous version. If restore fails, leave the service stopped and fix the reported error before retrying. Do not start an older binary against the parked tree unless it is the matching version.
+
+Check health, version and a known value before clients resume. Writes made after the snapshot are not in the restored copy. For a move, do not run both copies at once.
 
 ## What was tested
 
-The [`pi-arm64` CI job](../../.github/workflows/personal-node.yml) rehearses the pinned binary install, missing-key and missing-disk startup, signed KV across a systemd restart, and upgrade from 1.22.0 with rollback from the offline backup. It uses an ext4 loop disk on an Ubuntu ARM runner, not USB hardware. QEMU user-mode also ran the 1.26.61 write–restart–read with a 16 KiB page-size option and Debian glibc 2.36. That does not prove behavior on a native 16 KiB kernel. No physical Pi, USB power loss, or boot with an unset clock has been tested here.
+The [`pi-arm64` CI job](../../.github/workflows/personal-node.yml) rehearses the pinned binary install, missing-key and missing-disk startup, signed KV across a systemd restart, and upgrade from 1.22.0 with rollback using the restore command above. It also checks that a bad archive or encrypted key backup leaves the service stopped and the original data and credential in place. It uses an ext4 loop disk on an Ubuntu ARM runner, not USB hardware. QEMU user-mode also ran the 1.26.61 write–restart–read with a 16 KiB page-size option and Debian glibc 2.36. That does not prove behavior on a native 16 KiB kernel. No physical Pi, USB power loss, or boot with an unset clock has been tested here.

@@ -33,8 +33,7 @@ gpg_backup() {
     3< <(printf '%s\n' "$passphrase")
 }
 install_version() { sudo bash "$here/pi-install.sh" "$@"; }
-start() {
-  sudo systemctl start "$unit"
+await_version() {
   for _ in {1..120}; do
     if curl -fs --max-time 1 "$url/healthz" >/dev/null; then
       curl -fsS "$url/version" | jq -e --arg version "$1" '.version == $version' >/dev/null
@@ -43,6 +42,10 @@ start() {
     sleep 0.5
   done
   fail 'The ARM node did not become healthy'
+}
+start() {
+  sudo systemctl start "$unit"
+  await_version "$1"
 }
 probe() { printf '%s\n' "$owner" | timeout 30 node "$here/pi-probe.cjs" "$1" "$url"; }
 node_did() { curl -fsS "$url/.well-known/tinycloud/node-keys" | jq -er .nodeDid; }
@@ -105,23 +108,55 @@ start "$previous_version"
 probe seed
 identity=$(node_did)
 sudo systemctl stop "$unit"
-sudo tar -C "$disk" -czf "$work/data.tar.gz" data
-readlink "$root/current" > "$work/version"
+snapshot="$work/snapshot"
+mkdir "$snapshot"
+sudo tar -C "$disk" -czf "$snapshot/data.tar.gz" data
+readlink "$root/current" > "$snapshot/version"
+cp "$config/tinycloud.toml" "$snapshot/"
 sudo systemd-creds decrypt --name=node-key "$config/node-key.cred" - |
-  gpg_backup --symmetric --cipher-algo AES256 --output "$work/node-key.gpg"
+  gpg_backup --symmetric --cipher-algo AES256 --output "$snapshot/node-key.gpg"
 
 install_version
 start "$current_version"
 probe verify
 [[ "$(node_did)" == "$identity" ]]
-sudo systemctl stop "$unit"
-sudo mv -- "$disk/data" "$disk/upgraded"
-sudo tar -C "$disk" -xzf "$work/data.tar.gz"
-gpg_backup --decrypt "$work/node-key.gpg" |
-  sudo systemd-creds encrypt --with-key=host --name=node-key - "$config/restored-key.cred"
-sudo mv -T -- "$config/restored-key.cred" "$config/node-key.cred"
-sudo ln -sfnT "$(<"$work/version")" "$root/current"
-start "$previous_version"
+sudo touch "$disk/data/only-in-live-tree"
+sudo cp "$config/node-key.cred" "$work/prior.cred"
+
+# Feed GPG a passphrase from a pipe on CI, without changing the guide's command.
+printf '%s\n' batch 'passphrase-fd 3' > "$GNUPGHOME/gpg.conf"
+restore() {
+  bash "$here/pi-restore.sh" "$1" 3< <(printf '%s\n' "$passphrase")
+}
+reject_restore() {
+  if restore "$1"; then fail 'An invalid snapshot restored successfully'; fi
+  [[ "$(systemctl show -p ActiveState --value "$unit")" == inactive ]]
+  [[ "$(systemctl is-enabled "$unit")" == disabled ]]
+  sudo test -f "$disk/data/only-in-live-tree"
+  sudo cmp -s "$work/prior.cred" "$config/node-key.cred"
+}
+
+broken="$work/broken"
+mkdir "$broken"
+ln -s "$snapshot/"{version,tinycloud.toml,node-key.gpg} "$broken/"
+printf '%s\n' 'not a tar archive' > "$broken/data.tar.gz"
+reject_restore "$broken"
+printf '%s\n' 'Invalid data archive left the service stopped and its live data and key intact'
+
+start "$current_version"
+ln -sfn "$snapshot/data.tar.gz" "$broken/data.tar.gz"
+rm -- "$broken/node-key.gpg"
+printf '%s\n' 'not a GPG message' > "$broken/node-key.gpg"
+reject_restore "$broken"
+printf '%s\n' 'Invalid key backup left the service stopped and its live data and key intact'
+
+restore "$snapshot"
+await_version "$previous_version"
 probe verify
 [[ "$(node_did)" == "$identity" ]]
+sudo test ! -e "$disk/data/only-in-live-tree"
+parked=$(sudo find "$disk" -name only-in-live-tree -print -quit)
+[[ "$parked" == "$disk"/restore.*/data.before-restore/only-in-live-tree ]]
+prior_credential=$(sudo find "$config" -name node-key.cred.before-restore -print -quit)
+sudo cmp -s "$work/prior.cred" "$prior_credential"
 printf '%s\n' 'ARM systemd lifecycle passed: install, missing key and disk, restart, upgrade, rollback from backup'
