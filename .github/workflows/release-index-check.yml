@@ -1,0 +1,30 @@
+name: Production Index Check
+
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: production-index-check
+  cancel-in-progress: false
+
+jobs:
+  check-indexes:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    environment: production
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Check release index inventory against migrations
+        run: python3 scripts/ci/test-release-index-inventory.py
+      - name: Install release index check client
+        run: |
+          python3 -m venv "$RUNNER_TEMP/release-index-check"
+          "$RUNNER_TEMP/release-index-check/bin/python" -m pip install --only-binary=:all: -r scripts/ci/release-index-client.txt
+      - name: Verify release indexes
+        env:
+          INDEX_CHECK_DATABASE_URL: ${{ secrets.PROD_TINYCLOUD_DATABASE_URL }}
+        run: bash scripts/ci/run-release-index-check.sh
