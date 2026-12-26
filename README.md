@@ -223,9 +223,9 @@ With telemetry enabled, backend time-to-first-byte is recorded under the `server
 
 ## Quickstart
 
-For a self-hosted HTTPS deployment with persistent data, unique identity,
-backup/restore, and a verified upgrade path, follow the
-[personal-node guide](deploy/personal-node/README.md). The source-checkout
+For a personal server with persistent data, backup and updates, follow the
+[personal-node guide](deploy/personal-node/README.md) for a Raspberry Pi 4
+or an x86-64 Linux server. The source-checkout
 example below is for local development only. It deliberately requires a unique
 key: the shipped configuration no longer contains a usable key.
 
