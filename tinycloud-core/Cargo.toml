@@ -53,7 +53,7 @@ serde_json.workspace = true
 serde_ipld_dagcbor = "0.3"
 ucan-capabilities-object.workspace = true
 multihash-derive = "0.9"
-rusqlite.workspace = true
+rusqlite = { workspace = true, features = ["blob"] }
 libc = "0.2"
 sqlparser.workspace = true
 tracing.workspace = true
