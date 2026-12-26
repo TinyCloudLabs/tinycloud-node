@@ -208,6 +208,16 @@ fn upstream_addr(url: &str) -> SocketAddr {
 
 impl Fixture {
     async fn new(name: &'static str, url: &str, via: Option<SocketAddr>) -> Self {
+        Self::tuned(name, url, via, |_| {}).await
+    }
+
+    /// [`Fixture::new`] with `tune` applied to the default configuration.
+    async fn tuned(
+        name: &'static str,
+        url: &str,
+        via: Option<SocketAddr>,
+        tune: impl FnOnce(&mut Config),
+    ) -> Self {
         init_tracing();
         let slot = server_slot().await;
         let admin = Database::connect(ConnectOptions::new(url.to_owned()))
@@ -229,6 +239,7 @@ impl Fixture {
         let mut config = Config::default();
         config.storage.database = Some(pool_url(url, &application_name, &schema, via));
         config.database.max_connections = MAX_CONNECTIONS;
+        tune(&mut config);
         let conn = tinycloud::connect_database(&config)
             .await
             .expect("production pool connects");
@@ -2006,5 +2017,103 @@ async fn postgres_delegate_is_not_retried_after_its_transaction_began() {
         1,
         "the delegation committed, once"
     );
+    fixture.drop_schema().await;
+}
+
+/// TC-4642: `max_lifetime_secs` replaces every session of the pool, and with
+/// it the session's settings. A KV put is stored exactly when it is reported
+/// as stored.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn postgres_max_lifetime_replaces_every_session() {
+    const LIFETIME: Duration = Duration::from_secs(5);
+    let Some(url) = postgres_url("postgres_max_lifetime_replaces_every_session") else {
+        return;
+    };
+    let mut fixture = Fixture::tuned("lifetime", &url, None, |config| {
+        config.database.max_lifetime_secs = LIFETIME.as_secs();
+    })
+    .await;
+
+    // Only fresh sessions in the pool, each with a setting of its own.
+    let pool = fixture
+        .conn
+        .sea_orm_connection()
+        .get_postgres_connection_pool()
+        .clone();
+    let mut warmed = Vec::new();
+    while let Some(conn) = pool.try_acquire() {
+        warmed.push(conn);
+    }
+    for conn in warmed {
+        conn.close().await.unwrap();
+    }
+    let mut held = Vec::new();
+    let mut sessions = BTreeSet::new();
+    for _ in 0..MAX_CONNECTIONS {
+        let mut conn = pool.acquire().await.unwrap();
+        tinycloud_core::sea_orm::sqlx::query("SET default_transaction_read_only = on")
+            .execute(&mut *conn)
+            .await
+            .unwrap();
+        sessions.insert(
+            tinycloud_core::sea_orm::sqlx::query_scalar::<_, i32>("SELECT pg_backend_pid()")
+                .fetch_one(&mut *conn)
+                .await
+                .unwrap(),
+        );
+        held.push(conn);
+    }
+    drop(held);
+    let opened = std::time::Instant::now();
+
+    let mut attempts = 0;
+    let stored = loop {
+        let key = format!("lifetime/{attempts}");
+        if fixture.put(&key).await.is_ok() {
+            break key;
+        }
+        attempts += 1;
+        assert!(
+            opened.elapsed() < Duration::from_secs(60),
+            "no put was stored on a new session"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    assert!(attempts > 0, "the session's own setting applies to it");
+    while fixture
+        .backends()
+        .await
+        .iter()
+        .any(|(pid, _)| sessions.contains(pid))
+    {
+        assert!(
+            opened.elapsed() < Duration::from_secs(60),
+            "a session outlived its lifetime"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let writes = |filter: String| {
+        Statement::from_string(
+            DbBackend::Postgres,
+            format!(
+                "SELECT count(*) AS n FROM {}.kv_write WHERE {filter}",
+                fixture.schema
+            ),
+        )
+    };
+    for (filter, expected) in [
+        (format!("key = '{stored}'"), 1),
+        (format!("key LIKE 'lifetime/%' AND key <> '{stored}'"), 0),
+    ] {
+        let rows = fixture
+            .admin
+            .query_one(writes(filter.clone()))
+            .await
+            .unwrap()
+            .unwrap()
+            .try_get::<i64>("", "n")
+            .unwrap();
+        assert_eq!(rows, expected, "{filter}");
+    }
     fixture.drop_schema().await;
 }

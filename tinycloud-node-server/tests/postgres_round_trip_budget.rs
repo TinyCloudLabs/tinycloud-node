@@ -50,10 +50,12 @@
 //!   recognised by its statement text, together with the release ping that
 //!   follows it on the same connection: the webhook dispatcher's 1 Hz
 //!   due-delivery poll, which `app_with_control` always spawns and no setting
-//!   disables; the invocation-replay cleanup at liftoff and every 60 s; and
-//!   the legacy-artifact scan of the SQL fence, which reruns only once its 1 s
-//!   cache has expired, so whether a given SQL call pays it depends on wall
-//!   time.
+//!   disables; the invocation-replay cleanup at liftoff and every 60 s; the
+//!   artifact part collector's scan of all owners at liftoff and every 10 s,
+//!   when SQL artifacts are stored in chunks (a request's own collection names
+//!   its owner or database, and is counted); and the legacy-artifact scan of
+//!   the SQL fence, which reruns only once its 1 s cache has expired, so
+//!   whether a given SQL call pays it depends on wall time.
 //!
 //! The counts are deterministic without sleeping for them: every request is
 //! measured between two barriers that wait until every pooled connection is
@@ -202,6 +204,20 @@ const BUDGETS: [(&str, u64); 8] = [
     ("kv put 1 blob 2 keys", 15),
 ];
 
+/// TC-4642: the flows whose SQL artifacts change with
+/// `storage.sql.chunked_artifacts` on. A save then reserves, uploads, seals
+/// and publishes its checkpoint or WAL as parts, instead of one UPDATE of the
+/// `database_artifact` row.
+const CHUNKED_BUDGETS: [(&str, u64); 2] = [("sign-in", 45), ("sql write", 22)];
+
+/// Settings of the chunked run, on top of `start_node`'s.
+const CHUNKED_SQL: &str = r#"
+[storage.sql]
+chunked_artifacts = true
+chunked_artifact_max_bytes = "64 MiB"
+chunked_account_max_bytes = "256 MiB"
+"#;
+
 /// Full sign-in plus put plus get rounds run before the measured one.
 const WARM_UP_ROUNDS: u8 = 3;
 
@@ -309,6 +325,10 @@ fn background(sql: &str) -> Option<&'static str> {
         && sql.contains(r#"NOT EXISTS(SELECT $3 FROM "database_legacy_artifact""#)
     {
         Some("legacy-artifact scan (1 s cache)")
+    } else if sql.starts_with(
+        "SELECT owner,service,space,name,part_id FROM artifact_part p WHERE state<>'published'",
+    ) {
+        Some("artifact part collector")
     } else {
         None
     }
@@ -911,8 +931,12 @@ fn expect_ok(what: &str, (status, body): (Status, String)) -> Result<String> {
     Ok(body)
 }
 
-/// Sign in, write the bootstrap marker, read it back.
-async fn round(node: &Node, account: &Account, out: &mut Vec<Measured>) -> Result<()> {
+/// Sign in, then write one row to the account's SQL database.
+async fn measured_sign_in(
+    node: &Node,
+    account: &Account,
+    out: &mut Vec<Measured>,
+) -> Result<Session> {
     let client = &node.client;
     let now = time::OffsetDateTime::now_utc();
     let issued_at: TimeStamp = now.into();
@@ -1071,7 +1095,13 @@ async fn round(node: &Node, account: &Account, out: &mut Vec<Measured>) -> Resul
         )
         .await?,
     )?;
+    Ok(session)
+}
 
+/// Sign in, write the bootstrap marker, read it back.
+async fn round(node: &Node, account: &Account, out: &mut Vec<Measured>) -> Result<()> {
+    let session = measured_sign_in(node, account, out).await?;
+    let client = &node.client;
     expect_ok(
         "kv put",
         node.measure(
@@ -1476,6 +1506,17 @@ async fn start_node(
     cut: Cut,
     max_connections: Option<u32>,
 ) -> Result<(Node, tempfile::TempDir)> {
+    start_node_with(url, schema, cut, max_connections, "").await
+}
+
+/// [`start_node`] with `settings` (TOML) on top of its own.
+async fn start_node_with(
+    url: &str,
+    schema: &str,
+    cut: Cut,
+    max_connections: Option<u32>,
+    settings: &str,
+) -> Result<(Node, tempfile::TempDir)> {
     let wire = Wire::default();
     let proxy = start_proxy(upstream(url)?, wire.clone(), cut).await?;
     let datadir = tempfile::TempDir::new()?;
@@ -1506,7 +1547,8 @@ enabled = false
     }
     let figment = rocket::Config::figment()
         .merge(Serialized::defaults(tinycloud::config::Config::default()))
-        .merge(Toml::string(&overlay));
+        .merge(Toml::string(&overlay))
+        .merge(Toml::string(settings));
     let config = figment.extract::<tinycloud::config::Config>()?;
     let node = Node {
         client: Client::tracked(tinycloud::app_with_control(&figment, &config, None).await?)
@@ -1516,21 +1558,29 @@ enabled = false
     Ok((node, datadir))
 }
 
-async fn run(url: &str, schema: &str) -> Result<Vec<Measured>> {
-    let (node, _datadir) = start_node(url, schema, Cut::default(), Some(POOL_SIZE)).await?;
+/// The measured flows of a fourth account, after three warm-up rounds: every
+/// flow of [`round`], or, with `chunked_sql`, only [`measured_sign_in`]'s, the
+/// ones that write SQL artifacts.
+async fn run(url: &str, schema: &str, chunked_sql: bool) -> Result<Vec<Measured>> {
+    let settings = if chunked_sql { CHUNKED_SQL } else { "" };
+    let (node, _datadir) =
+        start_node_with(url, schema, Cut::default(), Some(POOL_SIZE), settings).await?;
 
     let result = async {
         node.open_pool(POOL_SIZE).await?;
-        let mut warm_up = Vec::new();
-        for seed in 1..=WARM_UP_ROUNDS {
-            round(&node, &Account::new(seed)?, &mut warm_up)
-                .await
-                .with_context(|| format!("warm-up round {seed}"))?;
-        }
         let mut measured = Vec::new();
-        round(&node, &Account::new(WARM_UP_ROUNDS + 1)?, &mut measured)
-            .await
-            .context("measured round")?;
+        for seed in 1..=WARM_UP_ROUNDS + 1 {
+            measured.clear();
+            let account = Account::new(seed)?;
+            if chunked_sql {
+                measured_sign_in(&node, &account, &mut measured)
+                    .await
+                    .map(drop)
+            } else {
+                round(&node, &account, &mut measured).await
+            }
+            .with_context(|| format!("round {seed}"))?;
+        }
         Ok(measured)
     }
     .await;
@@ -1542,7 +1592,22 @@ async fn run(url: &str, schema: &str) -> Result<Vec<Measured>> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn postgres_round_trip_budget() {
-    let Some(url) = postgres_test_url("postgres_round_trip_budget") else {
+    check_budgets("postgres_round_trip_budget", false, &BUDGETS).await;
+}
+
+/// TC-4642: a sign-in and an SQL write with SQL artifacts stored in chunks.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn postgres_round_trip_budget_with_chunked_sql() {
+    check_budgets(
+        "postgres_round_trip_budget_with_chunked_sql",
+        true,
+        &CHUNKED_BUDGETS,
+    )
+    .await;
+}
+
+async fn check_budgets(test: &str, chunked_sql: bool, budgets: &[(&str, u64)]) {
+    let Some(url) = postgres_test_url(test) else {
         return;
     };
     let admin = Database::connect(url.as_str())
@@ -1560,7 +1625,7 @@ async fn postgres_round_trip_budget() {
         ))
         .await
         .expect("create the isolated schema");
-    let result = run(&url, &schema).await;
+    let result = run(&url, &schema, chunked_sql).await;
     admin
         .execute(Statement::from_string(
             DbBackend::Postgres,
@@ -1574,7 +1639,7 @@ async fn postgres_round_trip_budget() {
         "TC-951 PostgreSQL round trips per flow; statement-cache and excluded round trips are not budgeted\n",
     );
     let mut violations = Vec::new();
-    for (flow, budget) in BUDGETS {
+    for &(flow, budget) in budgets {
         let mut total = Counts::default();
         let mut detail = String::new();
         for request in measured.iter().filter(|m| m.flow == flow) {

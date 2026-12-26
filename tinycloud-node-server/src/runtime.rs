@@ -629,7 +629,7 @@ mod tests {
             ),
             (
                 210,
-                1800,
+                7_200,
                 tinycloud_core::db_pool::StatementTimeoutMode::Session,
                 30_000,
                 10_000

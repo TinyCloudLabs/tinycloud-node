@@ -2932,9 +2932,11 @@ pub struct DatabaseConfig {
     /// 15 s keep middlebox state alive meanwhile. PostgreSQL and MySQL only.
     #[serde(default = "default_database_idle_timeout_secs")]
     pub idle_timeout_secs: u64,
-    /// Close a pooled connection this long after it was opened (TC-1054);
-    /// PlanetScale asks for at most 24 h, and PSBouncer's `server_lifetime`
-    /// is 3600 s. PostgreSQL and MySQL only.
+    /// Close a pooled connection this long after it was opened (TC-1054).
+    /// Statements are prepared per connection, one more round trip the first
+    /// time each runs, so a longer lifetime saves round trips on statements
+    /// that run rarely (TC-4642). PlanetScale asks for at most 24 h.
+    /// PostgreSQL and MySQL only.
     #[serde(default = "default_database_max_lifetime_secs")]
     pub max_lifetime_secs: u64,
     /// How PostgreSQL's `statement_timeout` is applied (TC-1054): `session`
@@ -3246,7 +3248,7 @@ fn default_true() -> bool {
 }
 
 fn default_database_max_lifetime_secs() -> u64 {
-    1800
+    7_200
 }
 
 fn default_database_statement_timeout_ms() -> u64 {
