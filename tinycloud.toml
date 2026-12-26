@@ -64,7 +64,7 @@ cors = true
     ## Env: TINYCLOUD_DATABASE__<NAME>, e.g. TINYCLOUD_DATABASE__STATEMENT_TIMEOUT_MS
     # max_connections = 100
     # idle_timeout_secs = 210
-    # max_lifetime_secs = 21600
+    # max_lifetime_secs = 7200
     # tcp_keepalive = true
     # tcp_keepalive_idle_secs = 15
     # tcp_keepalive_interval_secs = 5

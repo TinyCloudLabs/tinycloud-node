@@ -2933,12 +2933,10 @@ pub struct DatabaseConfig {
     #[serde(default = "default_database_idle_timeout_secs")]
     pub idle_timeout_secs: u64,
     /// Close a pooled connection this long after it was opened (TC-1054).
-    /// A new connection prepares each statement again, one more round trip
-    /// the first time it runs, so a short lifetime is paid for by the
-    /// statements that run rarely (TC-4642). It is also how long a session
-    /// can outlive a change it does not notice, such as a new password or a
-    /// primary that turned read-only without closing it. PlanetScale asks for
-    /// at most 24 h. PostgreSQL and MySQL only.
+    /// Statements are prepared per connection, one more round trip the first
+    /// time each runs, so a longer lifetime saves round trips on statements
+    /// that run rarely (TC-4642). PlanetScale asks for at most 24 h.
+    /// PostgreSQL and MySQL only.
     #[serde(default = "default_database_max_lifetime_secs")]
     pub max_lifetime_secs: u64,
     /// How PostgreSQL's `statement_timeout` is applied (TC-1054): `session`
@@ -3250,7 +3248,7 @@ fn default_true() -> bool {
 }
 
 fn default_database_max_lifetime_secs() -> u64 {
-    21_600
+    7_200
 }
 
 fn default_database_statement_timeout_ms() -> u64 {

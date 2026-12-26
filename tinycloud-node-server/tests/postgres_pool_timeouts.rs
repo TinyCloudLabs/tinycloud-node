@@ -606,11 +606,10 @@ async fn postgres_idle_in_transaction_timeout_ends_an_abandoned_transaction() {
     schema.drop().await;
 }
 
-/// TC-4642: a connection now serves for hours, so what one request does to it
-/// must not reach the next. Refused statements, rolled-back and abandoned
-/// transactions and statement timeouts leave the same session usable: no open
-/// transaction, no row, the pool's settings, and no more prepared statements
-/// than one round of them needs.
+/// TC-4642: a connection is clean after every request. Refused statements,
+/// rolled-back and abandoned transactions and statement timeouts leave the
+/// same session usable: no open transaction, no row, the pool's settings, and
+/// no more prepared statements than one round of them needs.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn postgres_failures_leave_a_long_lived_connection_clean() {
     let Some(url) = postgres_url("postgres_failures_leave_a_long_lived_connection_clean") else {

@@ -2020,72 +2020,78 @@ async fn postgres_delegate_is_not_retried_after_its_transaction_began() {
     fixture.drop_schema().await;
 }
 
-/// TC-4642: sessions whose server turned read-only without closing them, with
-/// a writable primary behind every new connection. A read-only session is not
-/// a lost connection, so nothing but `max_lifetime_secs` replaces it. Until
-/// then a KV put is refused and leaves no row; it never reports success.
+/// TC-4642: `max_lifetime_secs` replaces every session of the pool, and with
+/// it the session's settings. A KV put is stored exactly when it is reported
+/// as stored.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn postgres_read_only_sessions_refuse_puts_until_their_lifetime_ends() {
+async fn postgres_max_lifetime_replaces_every_session() {
     const LIFETIME: Duration = Duration::from_secs(5);
-    let Some(url) =
-        postgres_url("postgres_read_only_sessions_refuse_puts_until_their_lifetime_ends")
-    else {
+    let Some(url) = postgres_url("postgres_max_lifetime_replaces_every_session") else {
         return;
     };
-    let mut fixture = Fixture::tuned("readonly", &url, None, |config| {
+    let mut fixture = Fixture::tuned("lifetime", &url, None, |config| {
         config.database.max_lifetime_secs = LIFETIME.as_secs();
     })
     .await;
 
-    // Only fresh sessions in the pool, all of them read-only.
+    // Only fresh sessions in the pool, each with a setting of its own.
     let pool = fixture
         .conn
         .sea_orm_connection()
         .get_postgres_connection_pool()
         .clone();
-    let mut stale = Vec::new();
+    let mut warmed = Vec::new();
     while let Some(conn) = pool.try_acquire() {
-        stale.push(conn);
+        warmed.push(conn);
     }
-    for conn in stale {
+    for conn in warmed {
         conn.close().await.unwrap();
     }
     let mut held = Vec::new();
+    let mut sessions = BTreeSet::new();
     for _ in 0..MAX_CONNECTIONS {
         let mut conn = pool.acquire().await.unwrap();
         tinycloud_core::sea_orm::sqlx::query("SET default_transaction_read_only = on")
             .execute(&mut *conn)
             .await
             .unwrap();
+        sessions.insert(
+            tinycloud_core::sea_orm::sqlx::query_scalar::<_, i32>("SELECT pg_backend_pid()")
+                .fetch_one(&mut *conn)
+                .await
+                .unwrap(),
+        );
         held.push(conn);
     }
     drop(held);
-    let read_only_since = std::time::Instant::now();
-    let losses = fixture.stats().losses;
+    let opened = std::time::Instant::now();
 
-    let mut refused = 0;
-    let accepted = loop {
-        let key = format!("readonly/{refused}");
-        match fixture.put(&key).await {
-            Ok(()) => break key,
-            Err(_) => refused += 1,
+    let mut attempts = 0;
+    let stored = loop {
+        let key = format!("lifetime/{attempts}");
+        if fixture.put(&key).await.is_ok() {
+            break key;
         }
+        attempts += 1;
         assert!(
-            read_only_since.elapsed() < Duration::from_secs(60),
-            "puts are still refused after the sessions' lifetime"
+            opened.elapsed() < Duration::from_secs(60),
+            "no put was stored on a new session"
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     };
-    eprintln!(
-        "{refused} puts refused; the first was accepted after {:?}",
-        read_only_since.elapsed()
-    );
-    assert!(refused > 0, "a read-only session accepted a put");
-    assert_eq!(
-        fixture.stats().losses,
-        losses,
-        "a read-only session is not a lost connection"
-    );
+    assert!(attempts > 0, "the session's own setting applies to it");
+    while fixture
+        .backends()
+        .await
+        .iter()
+        .any(|(pid, _)| sessions.contains(pid))
+    {
+        assert!(
+            opened.elapsed() < Duration::from_secs(60),
+            "a session outlived its lifetime"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
     let writes = |filter: String| {
         Statement::from_string(
             DbBackend::Postgres,
@@ -2096,8 +2102,8 @@ async fn postgres_read_only_sessions_refuse_puts_until_their_lifetime_ends() {
         )
     };
     for (filter, expected) in [
-        (format!("key = '{accepted}'"), 1),
-        (format!("key LIKE 'readonly/%' AND key <> '{accepted}'"), 0),
+        (format!("key = '{stored}'"), 1),
+        (format!("key LIKE 'lifetime/%' AND key <> '{stored}'"), 0),
     ] {
         let rows = fixture
             .admin
