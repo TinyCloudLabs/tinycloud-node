@@ -3995,6 +3995,286 @@ mod tests {
         }
     }
 
+    /// Reserves a part of `size` bytes for a new database and stores `chunks`,
+    /// whatever their lengths.
+    async fn staged_part(
+        conn: &sea_orm::DatabaseConnection,
+        space: &str,
+        name: &str,
+        part: &str,
+        size: i64,
+        encoding: Option<i16>,
+        chunks: &[usize],
+    ) {
+        let key = || -> Vec<Value> { vec!["sql".into(), space.into(), name.into(), part.into()] };
+        let mut values = key();
+        values.extend([
+            size.into(),
+            ((size as usize).div_ceil(CHUNK_BYTES) as i32).into(),
+            encoding.into(),
+        ]);
+        let reserved = conn
+            .query_one(statement(
+                "SELECT artifact_reserve_part($1,$2,$3,$4,artifact_owner($2),$5,$6,NULL,NULL,false,$7::smallint) AS admitted",
+                values,
+            ))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(reserved.try_get::<bool>("", "admitted").unwrap());
+        for (ordinal, len) in chunks.iter().enumerate() {
+            let mut values = key();
+            values.extend([(ordinal as i32).into(), vec![7u8; *len].into()]);
+            let stored = conn.execute(statement(INSERT_CHUNK, values)).await.unwrap();
+            assert_eq!(stored.rows_affected(), 1);
+        }
+    }
+
+    /// TC-4642: a part is sealed only when its stored bytes are exactly the
+    /// reserved ones, neither fewer nor more, by both statements that seal.
+    #[tokio::test]
+    async fn postgres_chunked_part_seals_only_with_the_reserved_bytes() {
+        let Some(fixture) = crate::test_support::PostgresTestSchema::new(
+            "postgres_chunked_part_seals_only_with_the_reserved_bytes",
+        )
+        .await
+        else {
+            return;
+        };
+        let conn = &fixture.conn;
+        SeaOrmDatabaseArtifactRepository::new(conn.clone())
+            .with_chunk_limits(Some(ChunkLimits {
+                artifact_bytes: 8 * CHUNK_BYTES as u64,
+                account_bytes: 64 * CHUNK_BYTES as u64,
+            }))
+            .configure_chunked_storage()
+            .await
+            .unwrap();
+        let space = "tinycloud:pkh:eip155:1:0x0000000000000000000000000000000000000001:seal";
+        conn.execute(statement(
+            "INSERT INTO artifact_account(owner) VALUES(artifact_owner($1))",
+            vec![space.into()],
+        ))
+        .await
+        .unwrap();
+        // One sealed chunk of 64 plaintext bytes stores 64 + 64 + 16.
+        for (encoding, reserved) in [(None, 64usize), (Some(SEALED_PART), 144)] {
+            for (len, seals) in [
+                (reserved - 1, false),
+                (reserved + 1, false),
+                (reserved, true),
+            ] {
+                let part = format!("one-{encoding:?}-{len}");
+                staged_part(conn, space, &part, &part, 64, encoding, &[]).await;
+                let sealed = conn
+                    .execute(statement(
+                        INSERT_ONLY_CHUNK_AND_SEAL,
+                        vec![
+                            "sql".into(),
+                            space.into(),
+                            part.clone().into(),
+                            part.clone().into(),
+                            vec![7u8; len].into(),
+                            "hash".into(),
+                        ],
+                    ))
+                    .await
+                    .unwrap();
+                assert_eq!(sealed.rows_affected(), u64::from(seals), "{part}");
+            }
+        }
+        for (last, seals) in [(4, false), (6, false), (5, true)] {
+            let part = format!("two-{last}");
+            staged_part(
+                conn,
+                space,
+                &part,
+                &part,
+                CHUNK_BYTES as i64 + 5,
+                None,
+                &[CHUNK_BYTES, last],
+            )
+            .await;
+            let sealed = conn
+                .execute(statement(
+                    SEAL_PART_STATE,
+                    vec![
+                        "sql".into(),
+                        space.into(),
+                        part.clone().into(),
+                        part.clone().into(),
+                        "hash".into(),
+                    ],
+                ))
+                .await
+                .unwrap();
+            assert_eq!(sealed.rows_affected(), u64::from(seals), "{part}");
+        }
+    }
+
+    /// TC-4642: a save whose publish finds another writer's database changes
+    /// nothing of it, and keeps the marks of the WAL stored there.
+    #[tokio::test]
+    async fn postgres_chunked_publish_after_another_writer_keeps_its_wal_marks() {
+        let Some(fixture) = crate::test_support::PostgresTestSchema::new(
+            "postgres_chunked_publish_after_another_writer_keeps_its_wal_marks",
+        )
+        .await
+        else {
+            return;
+        };
+        let space = "tinycloud:pkh:eip155:1:0x0000000000000000000000000000000000000001:kept-marks";
+        let winner = SeaOrmDatabaseArtifactRepository::new(fixture.conn.clone()).with_chunk_limits(
+            Some(ChunkLimits {
+                artifact_bytes: 1024,
+                account_bytes: 8192,
+            }),
+        );
+        winner.configure_chunked_storage().await.unwrap();
+        // Two first saves of one database; the other one waits to publish.
+        let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(2));
+        let mut other = winner.clone();
+        other.chunk_publish_barrier = Some(barrier.clone());
+        let mut upload = tokio::spawn(async move {
+            other
+                .save_snapshot(
+                    "sql",
+                    space,
+                    "main",
+                    snapshot(&[9; 40]),
+                    ArtifactExpectation::Absent,
+                )
+                .await
+        });
+        await_staged(
+            &fixture,
+            "SELECT 1 AS ready FROM artifact_part WHERE state='sealed'",
+            &mut upload,
+        )
+        .await;
+        let first = winner
+            .save_snapshot(
+                "sql",
+                space,
+                "main",
+                snapshot(&[1; 128]),
+                ArtifactExpectation::Absent,
+            )
+            .await
+            .unwrap();
+        let stored = winner
+            .save_wal_snapshot("sql", space, "main", snapshot(&[2; 64]), derived(&first))
+            .await
+            .unwrap();
+        fixture
+            .conn
+            .execute(statement(
+                "INSERT INTO sql_wal_mark(service,space,name,revision,checkpoint_content_hash,wal_end_bytes,wal_prefix_sha256) VALUES('sql',$1,'main',$2,$3,64,$4)",
+                vec![
+                    space.into(),
+                    stored.revision.into(),
+                    stored.checkpoint_content_hash.clone().into(),
+                    "ab".repeat(32).into(),
+                ],
+            ))
+            .await
+            .unwrap();
+
+        barrier.wait().await;
+        let outcome = upload.await.unwrap();
+        assert!(
+            matches!(outcome, Err(DatabaseArtifactError::StaleLineage)),
+            "{outcome:?}"
+        );
+        let marks = fixture
+            .conn
+            .query_one(statement(
+                "SELECT count(*) AS marks FROM sql_wal_mark WHERE space=$1",
+                vec![space.into()],
+            ))
+            .await
+            .unwrap()
+            .unwrap()
+            .try_get::<i64>("", "marks")
+            .unwrap();
+        assert_eq!(marks, 1);
+        let (meta, content) = read_parts(&winner, space).await.unwrap();
+        assert_eq!(meta, stored);
+        assert_eq!(content.checkpoint, vec![1; 128]);
+        assert_eq!(content.wal.unwrap(), vec![2; 64]);
+    }
+
+    /// TC-4642: one pass frees every unused part of its scope, chunk by
+    /// chunk, and no part outside it.
+    #[tokio::test]
+    async fn postgres_chunked_free_pass_ends_only_when_its_scope_is_free() {
+        let Some(fixture) = crate::test_support::PostgresTestSchema::new(
+            "postgres_chunked_free_pass_ends_only_when_its_scope_is_free",
+        )
+        .await
+        else {
+            return;
+        };
+        let conn = &fixture.conn;
+        let repo = SeaOrmDatabaseArtifactRepository::new(conn.clone()).with_chunk_limits(Some(
+            ChunkLimits {
+                artifact_bytes: 8 * CHUNK_BYTES as u64,
+                account_bytes: 64 * CHUNK_BYTES as u64,
+            },
+        ));
+        repo.configure_chunked_storage().await.unwrap();
+        let space = "tinycloud:pkh:eip155:1:0x0000000000000000000000000000000000000001:free";
+        let owner = space.parse::<SpaceId>().unwrap().did().to_string();
+        conn.execute(statement(
+            "INSERT INTO artifact_account(owner) VALUES($1)",
+            vec![owner.clone().into()],
+        ))
+        .await
+        .unwrap();
+        for name in ["main", "other"] {
+            // The part of one chunk is the older one, so that a pass has to go
+            // on after a part that is done and after a chunk of one that is not.
+            let one = format!("{name}-one");
+            staged_part(conn, space, name, &one, 64, None, &[64]).await;
+            let three = format!("{name}-three");
+            let size = 2 * CHUNK_BYTES + 5;
+            let chunks = [CHUNK_BYTES, CHUNK_BYTES, 5];
+            staged_part(conn, space, name, &three, size as i64, None, &chunks).await;
+        }
+        conn.execute_unprepared(
+            "UPDATE artifact_part SET lease_until=clock_timestamp()-CASE WHEN chunk_count=1 THEN interval '2 minutes' ELSE interval '1 minute' END",
+        )
+        .await
+        .unwrap();
+        let left = || async {
+            conn.query_all(statement(
+                "SELECT part_id FROM artifact_part ORDER BY 1",
+                vec![],
+            ))
+            .await
+            .unwrap()
+            .iter()
+            .map(|row| row.try_get::<String>("", "part_id").unwrap())
+            .collect::<Vec<_>>()
+        };
+        let soon = || tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+        assert_eq!(left().await.len(), 4);
+        repo.reap_owned_parts(
+            &DATABASE_REAP_NEXT,
+            vec!["sql".into(), space.into(), "main".into()],
+            64,
+            soon(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(left().await, ["other-one", "other-three"]);
+        repo.reap_owned_parts(&OWNER_REAP_NEXT, vec![owner.into()], 64, soon())
+            .await
+            .unwrap();
+        assert!(left().await.is_empty());
+        assert_eq!(ledger(&fixture).await, (0, 0));
+    }
+
     /// TC-4642: two nodes save over the same revision at once. One publishes,
     /// the other is refused, and only the winner's bytes stay charged.
     #[tokio::test]
