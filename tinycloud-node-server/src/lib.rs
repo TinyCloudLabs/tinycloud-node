@@ -2188,7 +2188,18 @@ async fn app_with_control_inner(
 
     // Billing shares TINYCLOUD_ADMIN_SECRET with the node (it calls the
     // node's admin API with it) and accepts it on quota fetches (TC-627).
+    // On the deletion ledger's volume, which a deployment keeps across
+    // container replacement, in a directory of its own. Not in the SQL
+    // directory: that may hold space folders only.
+    let remembered_limits = tinycloud_config
+        .encryption_network
+        .deletion_ledger_path
+        .as_deref()
+        .and_then(Path::parent)
+        .map_or_else(|| tinycloud_config.storage.content_dir(), Path::to_path_buf)
+        .join("storage-limits");
     let quota_cache = QuotaCache::new(tinycloud_config.storage.limit, quota_url)
+        .with_remembered_limits(&remembered_limits)
         .with_request_id_origins(&request_id_origins)
         .with_service_secret(std::env::var("TINYCLOUD_ADMIN_SECRET").ok());
     let invocation_replay_cache = node_replay_cache(&tinycloud)

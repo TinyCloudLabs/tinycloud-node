@@ -114,6 +114,41 @@ so the service bearer is sent only on the configured billing request. A `3xx`
 answer uses the existing quota fallback policy, with the existing 3-second total
 and 2-second connect deadlines.
 
+The node remembers successful per-space limit lookups across restarts. A write
+that fits the remembered limit need not wait for billing; a write that would
+be refused waits for the current answer instead, so an upgrade is not refused
+on an old limit. While that answer is pending, a lowered limit has the same
+short stale-value window as the running node's background refresh. Admin
+overrides still come first.
+
+If billing cannot be reached after a restart, the last known limit remains in
+force. A write refused only on that unconfirmed value answers `503` with
+`Retry-After: 1` and a body beginning `unavailable_retryable:`, not a storage-full
+error. Nothing was saved; retry with a new signed invocation. The node keeps
+asking billing, one such retry at a time, 2 seconds after a failed lookup.
+Without a remembered value, the configured default (including no limit) still
+applies on failure as before.
+
+Remembered limits are kept in a checksummed `storage-limits/limits` file beside
+the configured deletion ledger, or under the data directory when no ledger is
+configured. The file contains only SHA-256 space hashes, byte limits and times,
+not readable identities or account information. At most 100,000 entries are
+kept (4,800,032 bytes; twice that during an atomic replacement), with the oldest
+dropped first. Entries older than 7 days are ignored and removed on the next
+background write. This covers weekly-used spaces without keeping abandoned
+entries indefinitely. The file is updated in the background at most once per
+minute, only with successful lookup results, and not below 64 MiB free disk
+space. Missing or unreadable files fall back to a normal first lookup; file
+errors never fail a save or startup. A crash may lose up to a minute of newly
+learned limits.
+
+Space erasure must call `QuotaCache::forget_space`: it drains running lookups,
+clears the in-memory limit and override, and removes the disk entry before
+returning success. The caller prevents new lookups while erasing the space
+and retries an error. Reopening an erased space works normally. The file is
+not part of deletion-ledger backups. An older binary ignores it; rollback
+requires no migration or file conversion.
+
 ### Admin stats (`GET /admin/stats`)
 
 Read-only list of the wallet addresses that hold data on this node, for the

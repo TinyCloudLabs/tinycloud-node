@@ -27,7 +27,7 @@ use crate::{
     hooks::{HookRuntime, WriteEvent},
     invocation_replay::InvocationReplayCache,
     quota::{
-        QuotaCache, SpaceStorage, StorageRejection, StorageRejectionKind, StorageUsage,
+        QuotaCache, SpaceStorage, StorageRejection, StorageRejectionKind, StorageUsage, WriteLimit,
         MANAGE_STORAGE_URL,
     },
     routes::public::is_public_space,
@@ -63,7 +63,9 @@ use tinycloud_core::{
     request_cancel,
     sea_orm::{ColumnTrait, DbErr, EntityTrait, QueryFilter},
     space_purge_fence::SpaceProbe,
-    sql::{CaveatArm, SqlAuthority, SqlCaveats, SqlError, SqlRequest, SqlService},
+    sql::{
+        CaveatArm, SqlAuthority, SqlCaveats, SqlError, SqlExecutionResult, SqlRequest, SqlService,
+    },
     storage::{HashBuffer, ImmutableReadStore, ImmutableStaging, StorageSetup},
     types::{Ability, DelegationQuery, DelegationQueryPage, Metadata, Resource},
     util::{Capability, DelegationInfo, InvocationInfo, RevocationInfo},
@@ -1396,6 +1398,11 @@ fn metadata_header<'a>(metadata: &'a Metadata, name: &str) -> Option<&'a str> {
         .map(|(_, value)| value.as_str())
 }
 
+/// The size of the request body, if the client declared it.
+fn content_length(metadata: &Metadata) -> Option<u64> {
+    metadata_header(metadata, "content-length")?.parse().ok()
+}
+
 fn take_metadata_header(metadata: &mut Metadata, name: &str) -> Option<String> {
     let key = metadata
         .0
@@ -2035,6 +2042,8 @@ fn field_metadata(field: &multer::Field<'_>) -> Metadata {
 struct StorageCheck {
     used: u64,
     limit: u64,
+    /// See [`WriteLimit::confirmed`].
+    confirmed: bool,
 }
 
 impl StorageCheck {
@@ -2044,7 +2053,10 @@ impl StorageCheck {
     }
 
     fn reject(self, kind: StorageRejectionKind, space: &SpaceId) -> StorageRejection {
-        StorageRejection::new(kind, space, self.used, self.limit)
+        StorageRejection {
+            unconfirmed: !self.confirmed,
+            ..StorageRejection::new(kind, space, self.used, self.limit)
+        }
     }
 }
 
@@ -2065,13 +2077,47 @@ async fn effective_storage_limit(
 }
 
 /// Usage against limit, or `None` when the space has no limit.
+///
+/// After a restart the limit may be the one known before it, which only admits
+/// writes: if `size`, the most room this write needs, does not fit in it or is
+/// unknown (`None`), this waits for the quota service.
 async fn storage_check(
     space: &SpaceId,
+    size: Option<u64>,
     tinycloud: &State<TinyCloud>,
     config: &State<Config>,
     quota_cache: &State<QuotaCache>,
 ) -> Result<Option<StorageCheck>, (Status, String)> {
-    let Some(limit) = effective_storage_limit(space, config, quota_cache).await else {
+    // The one place a write's limit lookup starts.
+    let limit = if is_public_space(space) {
+        WriteLimit::confirmed(Some(config.public_spaces.storage_limit))
+    } else {
+        quota_cache.limit_for_write(space).await
+    };
+    let check = storage_against(limit, space, tinycloud).await?;
+    let fits = |left| size.is_some_and(|size| size <= left);
+    if check.is_none_or(|check| check.confirmed || check.remaining().is_some_and(fits)) {
+        return Ok(check);
+    }
+    answered_storage_check(space, tinycloud, quota_cache).await
+}
+
+/// [`storage_check`] of a space with a quota, after asking the quota service.
+/// Not `confirmed` if that failed.
+async fn answered_storage_check(
+    space: &SpaceId,
+    tinycloud: &State<TinyCloud>,
+    quota_cache: &State<QuotaCache>,
+) -> Result<Option<StorageCheck>, (Status, String)> {
+    storage_against(quota_cache.answered_limit(space).await, space, tinycloud).await
+}
+
+async fn storage_against(
+    WriteLimit { limit, confirmed }: WriteLimit,
+    space: &SpaceId,
+    tinycloud: &State<TinyCloud>,
+) -> Result<Option<StorageCheck>, (Status, String)> {
+    let Some(limit) = limit else {
         return Ok(None);
     };
     // A hosted space the block store has no entry for (after a restart, an
@@ -2082,7 +2128,11 @@ async fn storage_check(
         .await
         .map_err(store_internal_error)?
         .ok_or_else(|| (Status::NotFound, "space not found".to_string()))?;
-    Ok(Some(StorageCheck { used, limit }))
+    Ok(Some(StorageCheck {
+        used,
+        limit: limit.as_u64(),
+        confirmed,
+    }))
 }
 
 /// The owner usage read for `space`. A space that has stored nothing yet
@@ -2128,14 +2178,16 @@ fn space_info_target(invocation: &InvocationInfo) -> Option<SpaceId> {
 }
 
 /// Refuse with 402 when the space is already full; otherwise return the
-/// bytes left together with the usage they were derived from.
+/// bytes left together with the usage they were derived from. `size` is as in
+/// [`storage_check`].
 async fn staged_batch_remaining(
     space: &SpaceId,
+    size: Option<u64>,
     tinycloud: &State<TinyCloud>,
     config: &State<Config>,
     quota_cache: &State<QuotaCache>,
 ) -> Result<Option<(u64, StorageCheck)>, InvokeError> {
-    let Some(check) = storage_check(space, tinycloud, config, quota_cache).await? else {
+    let Some(check) = storage_check(space, size, tinycloud, config, quota_cache).await? else {
         return Ok(None);
     };
     match check.remaining() {
@@ -2206,7 +2258,8 @@ async fn build_batch_kv_inputs(
         .values()
         .next()
         .expect("non-empty KV batch inputs have a target space");
-    let mut remaining = staged_batch_remaining(space, tinycloud, config, quota_cache).await?;
+    let size = content_length(&headers.0);
+    let mut remaining = staged_batch_remaining(space, size, tinycloud, config, quota_cache).await?;
     let decode_start = Instant::now();
     let result: Result<KvInputMap, InvokeError> = async {
         while let Some(field) = multipart.next_field().await.map_err(multipart_error)? {
@@ -2796,7 +2849,8 @@ async fn invoke_impl(
                     let open_data = open_upload_body(d).compat();
 
                     // Public spaces use their storage cap, others the per-space quota.
-                    let budget = staged_batch_remaining(space, tinycloud, config, quota_cache).await?;
+                    let size = content_length(&headers.0);
+                    let budget = staged_batch_remaining(space, size, tinycloud, config, quota_cache).await?;
                     let copy_result = if let Some((remaining, check)) = budget {
                         let decode_start = Instant::now();
                         let result = copy_upload(LimitedReader::new(open_data, remaining), &mut stage)
@@ -3202,6 +3256,17 @@ async fn invoke_impl(
     // Every storage rejection carries the owner's account totals when billing
     // has supplied them, whichever path refused the write.
     match result {
+        // Refused only because the quota service cannot be asked: nothing was
+        // applied, and the write may be allowed once it can.
+        Err(InvokeError::Storage(rejection)) if rejection.unconfirmed => {
+            quota_cache.refused_unconfirmed(&rejection.space);
+            Err(InvokeError::Text(
+                Status::ServiceUnavailable,
+                format!(
+                    "{UNAVAILABLE_RETRYABLE}: the storage limit cannot be confirmed right now; nothing was saved, retry the request"
+                ),
+            ))
+        }
         Err(InvokeError::Storage(mut rejection)) => {
             rejection.account = quota_cache.account_usage(&rejection.space).await;
             Err(InvokeError::Storage(rejection))
@@ -3558,13 +3623,13 @@ async fn handle_sql_invoke(
     // One read, as before: it now also carries the budget a write may still
     // use, so the service can refuse an overshooting write before COMMIT
     // instead of one write late (TC-1491). No extra database round trip.
-    let storage = if grows_content {
-        storage_check(space, tinycloud, config, quota_cache).await?
+    let mut storage = if grows_content {
+        // How much a statement grows the database shows only when it runs, so
+        // any room left will do; a refusal is reconsidered below.
+        storage_check(space, Some(1), tinycloud, config, quota_cache).await?
     } else {
         None
     };
-    let full_space = storage.filter(|check| check.remaining().is_none());
-    let remaining_budget = storage.and_then(StorageCheck::remaining);
     let execute_start = Instant::now();
     if publication_command
         .as_ref()
@@ -3578,31 +3643,42 @@ async fn handle_sql_invoke(
     }
     let execute_result = if let Some(command) = publication_command {
         meeting_publication::execute(tinycloud, sql_service, space, command).await
-    } else if full_space.is_some() {
-        sql_service
-            .execute_without_growth_authorized(
-                space,
-                &db_name,
-                sql_request,
-                exec_caveats,
-                authority,
-            )
-            .await
-    } else if let Some(remaining) = remaining_budget {
-        sql_service
-            .execute_with_budget_authorized(
-                space,
-                &db_name,
-                sql_request,
-                exec_caveats,
-                authority,
-                remaining,
-            )
-            .await
     } else {
-        sql_service
-            .execute_authorized(space, &db_name, sql_request, exec_caveats, authority)
-            .await
+        let again = storage
+            .filter(|check| !check.confirmed)
+            .map(|_| (sql_request.clone(), exec_caveats.clone(), authority.clone()));
+        let result = execute_sql_within(
+            storage,
+            sql_service,
+            space,
+            &db_name,
+            sql_request,
+            exec_caveats,
+            authority,
+        )
+        .await;
+        match (result, again) {
+            // Refused, and rolled back, on a limit from before the restart: the
+            // quota service's answer decides.
+            (Err(SqlError::StorageWouldGrow), Some((request, caveats, authority))) => {
+                storage = answered_storage_check(space, tinycloud, quota_cache).await?;
+                if storage.is_none_or(|check| check.confirmed) {
+                    execute_sql_within(
+                        storage,
+                        sql_service,
+                        space,
+                        &db_name,
+                        request,
+                        caveats,
+                        authority,
+                    )
+                    .await
+                } else {
+                    Err(SqlError::StorageWouldGrow)
+                }
+            }
+            (result, _) => result,
+        }
     };
     crate::prometheus::observe_span(
         "server.sql.execute",
@@ -3658,6 +3734,35 @@ async fn handle_sql_invoke(
         .map_err(|e| (Status::InternalServerError, e.to_string()))?;
 
     Ok(DataOut::One(InvOut(InvocationOutcome::SqlResult(json))))
+}
+
+/// Run a SQL request within the room `storage` leaves; `None` = no limit.
+async fn execute_sql_within(
+    storage: Option<StorageCheck>,
+    sql_service: &SqlService,
+    space: &SpaceId,
+    db_name: &str,
+    request: SqlRequest,
+    caveats: Option<SqlCaveats>,
+    authority: SqlAuthority,
+) -> Result<SqlExecutionResult, SqlError> {
+    match storage.map(StorageCheck::remaining) {
+        None => {
+            sql_service
+                .execute_authorized(space, db_name, request, caveats, authority)
+                .await
+        }
+        Some(None) => {
+            sql_service
+                .execute_without_growth_authorized(space, db_name, request, caveats, authority)
+                .await
+        }
+        Some(Some(left)) => {
+            sql_service
+                .execute_with_budget_authorized(space, db_name, request, caveats, authority, left)
+                .await
+        }
+    }
 }
 
 fn require_sql_admin_for_request(
@@ -4444,7 +4549,7 @@ async fn handle_duckdb_invoke(
     if ability == "tinycloud.duckdb/import" {
         // Import always grows the database artifact — gate before reading
         // the (up to 95 MiB) body. Same 402 semantics as the KV/SQL paths.
-        staged_batch_remaining(space, tinycloud, config, quota_cache).await?;
+        staged_batch_remaining(space, Some(1), tinycloud, config, quota_cache).await?;
 
         let body_bytes = match data {
             DataIn::One(d) => {
@@ -4516,7 +4621,8 @@ async fn handle_duckdb_invoke(
     }
 
     let full_space = if duckdb_request_grows_storage(&duckdb_request, &caveats, ability) {
-        storage_check(space, tinycloud, config, quota_cache)
+        // Only whether the space is full matters here.
+        storage_check(space, Some(1), tinycloud, config, quota_cache)
             .await?
             .filter(|check| check.remaining().is_none())
     } else {
@@ -5111,6 +5217,7 @@ mod tests {
     mod key_delete;
     mod kv_value_details_visibility;
     mod operation_retry;
+    mod quota_restart;
     mod revocation_codes;
     mod revocation_scope;
     mod space_purge_privacy;
