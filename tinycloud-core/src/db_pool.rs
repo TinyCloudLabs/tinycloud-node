@@ -278,6 +278,19 @@ impl RecoveringConnection {
         result
     }
 
+    /// Read one row with a trusted, internally generated SQLite SELECT.
+    /// Artifact length checks use a SQLite built-in outside the generic
+    /// retry classifier's allowlist.
+    #[cfg(feature = "sqlite")]
+    pub(crate) async fn query_one_sqlite_read(
+        &self,
+        stmt: Statement,
+    ) -> Result<Option<QueryResult>, DbErr> {
+        debug_assert_eq!(self.conn.get_database_backend(), DatabaseBackend::Sqlite);
+        self.run("query", "select", true, || self.conn.query_one(stmt))
+            .await
+    }
+
     /// Pre-upload authorization and orphan registration share one connection.
     /// Reserve SQLite's database writer before authorization reads, just like
     /// the other write paths: a separate collector connection must not commit

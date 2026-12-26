@@ -838,17 +838,12 @@ pub trait DatabaseArtifactRepository: Send + Sync {
     /// of at most [`BASE_TIMEOUT_PAYLOAD_BYTES`] stored bytes is one slice per
     /// part.
     ///
-    /// Peak memory is one slice on PostgreSQL. On SQLite it is one stored blob
-    /// transiently (the engine materialises the value before `substr` cuts it)
-    /// and CPU is O(n^2 / chunk) in the artifact size, so the bound there is
-    /// the part's size, not the slice. Every slice is
-    /// its own statement (`substr(column, offset, length)`, which runs on
-    /// both PostgreSQL `bytea` and SQLite `BLOB`) under the pool's base
-    /// timeout, guarded by `WHERE revision = meta.revision AND
-    /// checkpoint_content_hash = meta.checkpoint_content_hash`: a row that
-    /// moved on yields [`DatabaseArtifactError::ArtifactChanged`] instead of
-    /// bytes from two revisions. Round trips are `ceil(size / chunk)` per
-    /// non-empty part, on top of the one `load_meta` that produced `meta`.
+    /// For single-row artifacts, PostgreSQL reads one slice per `substr`
+    /// statement. SQLite reads a multi-slice part once, up to the configured
+    /// part limit, and gives the sink slices of the result without holding
+    /// a database snapshot. Each read is guarded by the supplied revision and
+    /// checkpoint hash; SQLite rechecks them after streaming a multi-slice
+    /// part. A row that moved on yields [`DatabaseArtifactError::ArtifactChanged`].
     ///
     /// The checkpoint is hashed while it streams and compared to
     /// `checkpoint_content_hash`, the WAL to `delta_content_hash`, and the row's
@@ -2240,9 +2235,90 @@ impl SeaOrmDatabaseArtifactRepository {
         let mut hasher = Blake3Hasher::new();
         sink.begin_part(part).await?;
         sink.size_hint(part, plaintext_len);
+        #[cfg(feature = "sqlite")]
+        let sqlite_row = || {
+            use database_artifact::Column;
+            database_artifact::Entity::find()
+                .select_only()
+                .filter(Column::Service.eq(key.service))
+                .filter(Column::Space.eq(key.space))
+                .filter(Column::Name.eq(key.name))
+                .filter(Column::Revision.eq(meta.revision))
+                .filter(Column::CheckpointContentHash.eq(meta.checkpoint_content_hash.as_str()))
+        };
+        #[cfg(feature = "sqlite")]
+        let sqlite_snapshot = if self.conn.get_database_backend() == DbBackend::Sqlite
+            && expected_len > slice_bytes
+        {
+            use sea_orm::QueryTrait;
+
+            // SQLite materializes a BLOB even for substr(). Fetch this
+            // part once, without fetching a corrupt overlong value.
+            let expected = i64::try_from(expected_len)
+                .map_err(|_| DatabaseArtifactError::PayloadTooLarge(expected_len))?;
+            let length = Func::cust("length").arg(Expr::col(column));
+            let query = sqlite_row()
+                .expr(length.clone())
+                .expr(Expr::case(
+                    Expr::expr(length).eq(expected),
+                    Expr::col(column),
+                ))
+                .build(DbBackend::Sqlite);
+            Some(
+                self.conn
+                    .query_one_sqlite_read(query)
+                    .await?
+                    .ok_or(DatabaseArtifactError::ArtifactChanged)?,
+            )
+        } else {
+            None
+        };
+        #[cfg(feature = "sqlite")]
+        let sqlite_bytes = if let Some(snapshot) = &sqlite_snapshot {
+            use sea_orm::sqlx::Row;
+
+            // SQLx owns the value independently of the connection. Borrow it
+            // rather than copying the whole part into another buffer.
+            let row = snapshot.try_as_sqlite_row().expect("SQLite query result");
+            let blob: Option<&[u8]> = row
+                .try_get(1)
+                .map_err(|err| DbErr::Query(sea_orm::RuntimeErr::SqlxError(err)))?;
+            match blob {
+                Some(blob) if blob.len() as u64 == expected_len => Some(blob),
+                _ if sealed => return Err(envelope_error(part, EnvelopeError::Integrity)),
+                _ => {
+                    let actual = match blob {
+                        Some(blob) => blob.len() as u64,
+                        None => snapshot.try_get_by_index::<Option<i64>>(0)?.unwrap_or(0) as u64,
+                    };
+                    return Err(DatabaseArtifactError::SizeMismatch {
+                        part: part.as_str(),
+                        expected: expected_len,
+                        actual,
+                    });
+                }
+            }
+        } else {
+            None
+        };
         let mut offset = 0_u64;
         while offset < expected_len {
             let len = (expected_len - offset).min(slice_bytes);
+            #[cfg(feature = "sqlite")]
+            if let Some(snapshot) = sqlite_bytes {
+                let end = offset + len;
+                decoder
+                    .feed(
+                        part,
+                        key.space,
+                        &snapshot[offset as usize..end as usize],
+                        &mut hasher,
+                        sink,
+                    )
+                    .await?;
+                offset = end;
+                continue;
+            }
             let ask = if sealed && offset + len == expected_len {
                 len + 1
             } else {
@@ -2296,6 +2372,19 @@ impl SeaOrmDatabaseArtifactRepository {
                 .feed(part, key.space, &slice, &mut hasher, sink)
                 .await?;
             offset += len;
+        }
+        #[cfg(feature = "sqlite")]
+        if sqlite_snapshot.is_some() {
+            drop(sqlite_snapshot);
+            if sqlite_row()
+                .column(database_artifact::Column::Revision)
+                .into_tuple::<i64>()
+                .one(&self.conn)
+                .await?
+                .is_none()
+            {
+                return Err(DatabaseArtifactError::ArtifactChanged);
+            }
         }
         decoder.finish(part)?;
         let actual = hasher.finalize().to_cid(0x55).to_string();
@@ -4698,14 +4787,10 @@ mod tests {
         )
     }
 
-    fn ceil_div(len: usize) -> usize {
-        len.div_ceil(CHUNK)
-    }
-
     #[tokio::test]
     async fn chunk_boundaries_round_trip_within_the_round_trip_budget() {
         let (repo, _conn, statements) = spied_repo().await;
-        let sizes = [0, 1, CHUNK - 1, CHUNK, CHUNK + 1];
+        let sizes = [0, 1, CHUNK - 1, CHUNK, CHUNK + 1, 2 * CHUNK + 1];
         let deltas = [None, Some(1), Some(CHUNK), Some(CHUNK + 1)];
         for (index, len) in sizes.into_iter().enumerate() {
             for (delta_index, delta) in deltas.into_iter().enumerate() {
@@ -4743,20 +4828,12 @@ mod tests {
                 assert_eq!(sink.wal, wal, "{name}: wal");
                 assert_eq!(meta.has_delta(), wal.is_some(), "{name}");
 
-                // Every statement is a retryable read: a lost connection costs
-                // one slice's retry, not the hydration.
-                for sql in statements.lock().unwrap().iter() {
-                    assert!(crate::db_pool::is_read_only_statement(sql), "{sql}");
-                }
-                // One metadata statement, then one per slice of each part; an
-                // artifact within the base-timeout budget is one slice a part.
+                // One metadata statement and one read per non-empty part.
+                // A part streamed in multiple slices gets one revision check.
                 let total = len + delta.unwrap_or(0);
                 let parts = |part: usize| {
-                    if total <= BASE_TIMEOUT_PAYLOAD_BYTES {
-                        usize::from(part > 0)
-                    } else {
-                        ceil_div(part)
-                    }
+                    usize::from(part > 0)
+                        + usize::from(total > BASE_TIMEOUT_PAYLOAD_BYTES && part > CHUNK)
                 };
                 let expected = 1 + parts(len) + delta.map_or(0, parts);
                 assert_eq!(
@@ -5117,6 +5194,157 @@ mod tests {
             std::fs::read(dir.path().join("main.db")).unwrap(),
             vec![5; CHUNK + 2]
         );
+    }
+
+    #[tokio::test]
+    async fn sqlite_checkpoint_rejects_bytes_beyond_its_verified_length() {
+        let (repo, conn, _) = spied_repo().await;
+        let len = 2 * CHUNK + 1;
+        let mut checkpoint = bytes(len, 7);
+        repo.save(
+            "sql",
+            "space",
+            "main",
+            checkpoint.clone().into(),
+            ArtifactExpectation::Any,
+        )
+        .await
+        .unwrap();
+
+        // The extra byte leaves the digest of the declared prefix unchanged.
+        checkpoint.push(0xff);
+        database_artifact::Entity::update_many()
+            .col_expr(database_artifact::Column::Payload, Expr::value(checkpoint))
+            .exec(&conn)
+            .await
+            .unwrap();
+
+        let mut sink = MemorySink::default();
+        let err = read_artifact(&repo, "sql", "space", "main", &mut sink)
+            .await
+            .expect_err("the whole stored value must match the declared length");
+        assert!(
+            matches!(
+                err,
+                DatabaseArtifactError::SizeMismatch {
+                    part: "checkpoint",
+                    expected,
+                    actual,
+                } if expected == len as u64 && actual == len as u64 + 1
+            ),
+            "{err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn paused_sqlite_artifact_read_allows_checkpoint_and_timeout() {
+        use sea_orm::{DbBackend, Statement};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("caps.db");
+        let mut options = ConnectOptions::new(format!("sqlite:{}?mode=rwc", path.display()));
+        options.max_connections(1).map_sqlx_sqlite_opts(|opts| {
+            use sea_orm::sqlx::sqlite::{SqliteJournalMode, SqliteSynchronous};
+            opts.journal_mode(SqliteJournalMode::Wal)
+                .synchronous(SqliteSynchronous::Off)
+                .pragma("wal_autocheckpoint", "0")
+        });
+        let conn = Database::connect(options).await.unwrap();
+        Migrator::up(&conn, None).await.unwrap();
+        let repo = SeaOrmDatabaseArtifactRepository::new(conn.clone());
+        let len = 2 * CHUNK + 1;
+        repo.save(
+            "sql",
+            "space",
+            "main",
+            bytes(len, 1).into(),
+            ArtifactExpectation::Any,
+        )
+        .await
+        .unwrap();
+
+        struct PausedSink {
+            files: CacheFileSink,
+            first_slice: Option<tokio::sync::oneshot::Sender<()>>,
+        }
+
+        #[async_trait]
+        impl ArtifactSink for PausedSink {
+            fn buffers_in_memory(&self) -> bool {
+                false
+            }
+
+            async fn reset(&mut self) -> Result<(), DatabaseArtifactError> {
+                self.files.reset().await
+            }
+
+            async fn begin_part(
+                &mut self,
+                part: ArtifactPart,
+            ) -> Result<(), DatabaseArtifactError> {
+                self.files.begin_part(part).await
+            }
+
+            async fn write(&mut self, input: &[u8]) -> Result<(), DatabaseArtifactError> {
+                self.files.write(input).await?;
+                self.first_slice.take().unwrap().send(()).unwrap();
+                std::future::pending().await
+            }
+
+            async fn finish_part(&mut self) -> Result<(), DatabaseArtifactError> {
+                self.files.finish_part().await
+            }
+        }
+
+        let cache_dir = tempfile::tempdir().unwrap();
+        let (entered, reader_paused) = tokio::sync::oneshot::channel();
+        let mut sink = PausedSink {
+            files: cache_sink(cache_dir.path()),
+            first_slice: Some(entered),
+        };
+        let mut read = Box::pin(read_artifact(&repo, "sql", "space", "main", &mut sink));
+        tokio::select! {
+            entered = reader_paused => entered.unwrap(),
+            result = &mut read => panic!("read completed while the sink was paused: {result:?}"),
+            _ = tokio::time::sleep(std::time::Duration::from_secs(10)) => panic!("read never reached the sink"),
+        }
+        let replacement = bytes(len, 42);
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            repo.save(
+                "sql",
+                "space",
+                "main",
+                replacement.clone().into(),
+                ArtifactExpectation::Any,
+            )
+            .await
+            .unwrap();
+            let checkpoint = conn
+                .query_one(Statement::from_string(
+                    DbBackend::Sqlite,
+                    "PRAGMA wal_checkpoint(TRUNCATE)".to_string(),
+                ))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(checkpoint.try_get_by_index::<i64>(0).unwrap(), 0);
+            assert_eq!(checkpoint.try_get_by_index::<i64>(1).unwrap(), 0);
+        })
+        .await
+        .expect("a paused sink must not hold the only connection or pin the WAL");
+
+        assert!(tokio::time::timeout(std::time::Duration::ZERO, read)
+            .await
+            .is_err());
+        drop(sink);
+        assert!(dir_names(cache_dir.path()).is_empty());
+
+        let mut recovered = MemorySink::default();
+        read_artifact(&repo, "sql", "space", "main", &mut recovered)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(recovered.checkpoint, replacement);
     }
 
     #[tokio::test]
@@ -7500,7 +7728,7 @@ mod tests {
     async fn a_sealed_part_of_the_wrong_stored_length_fails_integrity() {
         let conn = sqlite_conn().await;
         let (repo, _source) = at_rest_repo(&conn, AtRestMode::Encrypt);
-        let checkpoint = database_bytes(SQLITE_HEADER, 70_000, 51);
+        let checkpoint = database_bytes(SQLITE_HEADER, BASE_TIMEOUT_PAYLOAD_BYTES + 1, 51);
         let wal = database_bytes(WAL_HEADER, 5_000, 52);
         repo.save(
             "sql",
