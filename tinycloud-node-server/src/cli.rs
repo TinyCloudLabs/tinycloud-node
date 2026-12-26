@@ -15,7 +15,7 @@ use crate::{
             AuthArgs, EnableArgs, LinkStatusReport, RevokeArgs, StartUrlArgs, WaitAuthArgs,
         },
     },
-    node_control::{paths::Profile, service},
+    node_control::{key_provider::AdoptSelector, paths::Profile, service},
     runtime,
     tunnel::commands::{TunnelEnableArgs, TunnelStatusReport},
 };
@@ -259,6 +259,28 @@ enum KeyCommand {
     /// Restore a `node key backup` bundle into the key provider: the node
     /// identity and the at-rest root it carries. Run with the node stopped.
     Restore(RestoreArgs),
+    /// Move local encrypted node keys into macOS Keychain (per-node iCloud
+    /// recovery slot). Run with the node stopped.
+    MigrateKeychain(JsonArgs),
+    /// List per-node recovery keys stored in macOS Keychain for this app.
+    ListIcloud(JsonArgs),
+    /// Adopt an existing macOS Keychain recovery key into this clean node
+    /// directory ("Move my node to this Mac"). Run with the node stopped.
+    AdoptIcloud(AdoptIcloudArgs),
+}
+
+#[derive(Debug, Args, Default)]
+struct AdoptIcloudArgs {
+    /// Node DID of the synced recovery slot to adopt.
+    #[arg(long = "node-did")]
+    node_did: Option<String>,
+
+    /// Per-node recovery slot ID to adopt.
+    #[arg(long = "node-id")]
+    node_id: Option<String>,
+
+    #[command(flatten)]
+    json: JsonArgs,
 }
 
 #[derive(Debug, Args)]
@@ -705,6 +727,28 @@ fn run_key(command: KeyCommand) -> Result<()> {
             let result = service::node_key_restore(&args.bundle, &passphrase, args.force)?;
             emit_json(&result, args.json.json)
         }
+        KeyCommand::MigrateKeychain(args) => {
+            let result = service::node_key_migrate_keychain()?;
+            if args.json {
+                emit_json(&result, true)
+            } else {
+                println!("{}", result.message);
+                println!("{}", result.backup_tip);
+                Ok(())
+            }
+        }
+        KeyCommand::ListIcloud(args) => {
+            let result = service::node_key_list_icloud()?;
+            emit_json(&result, args.json)
+        }
+        KeyCommand::AdoptIcloud(args) => {
+            let selector = AdoptSelector {
+                node_id: args.node_id,
+                node_did: args.node_did,
+            };
+            let result = service::node_key_adopt_icloud(&selector)?;
+            emit_json(&result, args.json.json)
+        }
     }
 }
 
@@ -924,5 +968,45 @@ fn load_passphrase(passphrase_file: Option<PathBuf>) -> Result<Vec<u8>> {
             }
             Ok(passphrase.into_bytes())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[::core::prelude::v1::test]
+    fn key_migrate_keychain_parses_without_force_and_rejects_force() {
+        let parsed = Cli::try_parse_from([
+            "tinycloud-node",
+            "node",
+            "key",
+            "migrate-keychain",
+            "--json",
+        ]);
+        assert!(parsed.is_ok());
+
+        let with_force = Cli::try_parse_from([
+            "tinycloud-node",
+            "node",
+            "key",
+            "migrate-keychain",
+            "--force",
+        ]);
+        assert!(with_force.is_err());
+
+        let list = Cli::try_parse_from(["tinycloud-node", "node", "key", "list-icloud", "--json"]);
+        assert!(list.is_ok());
+
+        let adopt = Cli::try_parse_from([
+            "tinycloud-node",
+            "node",
+            "key",
+            "adopt-icloud",
+            "--node-did",
+            "did:key:z6Mktest",
+            "--json",
+        ]);
+        assert!(adopt.is_ok());
     }
 }
