@@ -2,6 +2,7 @@
 
 ## [Unreleased]
 - Production deploys: a rollback is refused when its target is below the lowest version named by the running release in `ops/rollback/lowest-version.json`, whether or not the migrations differ. A running release without that file sets no limit. The value can only go up. Details: `docs/releasing.md`, "Lowest version for a rollback".
+- Local block storage uses up to four directory walks for the exact startup inventory. The node still finishes counting stored bytes and identifying abandoned uploads before it serves requests. No setting or storage format changes.
 - Host replication: a request from another node must be a token that node signed for itself, without a parent, and valid for at most 5 minutes from its start. Nodes already sign their requests this way, for one minute, so running nodes need no change.
 - Host replication: a stored KV value or deletion without a clock stamp is ordered against writes from other hosts by the time this host saved it. If the times are equal, the usual counter and hash order decides.
 - KV: `/invoke` reads and writes return `503` with `Retry-After` for block-storage failures that the node treats as temporary, so clients can try again. Other block-storage failures return `500`.
