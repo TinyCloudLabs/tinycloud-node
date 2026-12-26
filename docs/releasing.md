@@ -226,35 +226,64 @@ note is not a gate.
 
 Do this before any `DELETE` or other database change made for a release
 rollback (`rollback_release=true`). Every rollback statement in the sections
-below applies only after the guard has accepted the target.
+below applies only after both checks here have accepted the target. The workflow
+repeats them, but only after the migration rows are gone, and it knows only the
+release running now.
 
-Use a full clone, not a shallow one: the guard compares two commits and needs
-the git history of both. From the repo root, on current `main`:
+Use a full clone, not a shallow one, from the repo root on current `main`:
 
 ```sh
 git fetch --tags origin main
 git switch --detach origin/main
+```
+
+**Look-up 1, `<running>`: the image that runs now.** From the compose Phala
+holds, not from the last run. Needs the Phala CLI signed in:
+
+```sh
+IMAGE="$(bash scripts/ci/phala-cvm-json.sh tinycloud-node |
+  jq -r '.compose_file.docker_compose_file // .docker_compose_file' |
+  grep -oE '^ *image: ghcr.io/tinycloudlabs/tinycloud-node@sha256:[0-9a-f]{64}' | cut -d: -f2-)"
+docker buildx imagetools inspect $IMAGE --format '{{ index .Image.Config.Labels "org.opencontainers.image.revision" }}'
+```
+
+**Look-up 2, `<newest>`: the newest release that may have written data.** Every
+release whose run reached the Phala step, red runs included (last 30 runs, takes
+about a minute). Take the commit in the **last line**, the highest version:
+
+```sh
+R=TinyCloudLabs/tinycloud-node
+gh api "repos/$R/actions/workflows/docker.yml/runs?event=workflow_dispatch&per_page=30" --jq '.workflow_runs[].id' |
+while read -r run; do
+  gh api "repos/$R/actions/runs/$run/jobs?filter=all&per_page=100" --jq '.jobs[] | select(.name == "deploy-phala")
+    | select(any(.steps[]; .name == "Deploy to Phala Cloud" and .conclusion != "skipped")) | .id' || echo "of-run-$run"
+done | while read -r job; do
+  gh run view -R "$R" --job "$job" --log | grep -oE 'revision [0-9a-f]{40}, version [0-9.]+' || echo "UNREADABLE job $job"
+done | sort -u | sort -k4V
+```
+
+**Stop, and change nothing in the database,** if a look-up prints an error,
+`UNREADABLE` or no commit, or if `<running>` is not in the second list. The
+release owner then decides how to go on.
+
+**Then check the target,** version `X.Y.Z` at commit `<target>`
+(`git rev-parse 'vX.Y.Z^{commit}'`, the same value as `rollback_image_revision`):
+
+```sh
+python3 scripts/ci/lowest-rollback-version.py rollback X.Y.Z <newest>
 python3 scripts/ci/rollback-migration-guard.py <target> <running>
 ```
 
-- `<target>` is the commit of the release to roll back to, the same value as
-  `rollback_image_revision`. `git rev-parse 'vX.Y.Z^{commit}'` prints it.
-- `<running>` is the commit of the image that runs in production: the revision
-  in the `Deployment image:` line in the summary of the successful run that
-  deployed it.
+All commits are full 40-character hashes. Without `--database` both checks read
+only the repository and need no database access.
 
-Both must be full 40-character commit hashes; a tag name or a short hash is
-refused. Without `--database` the command reads only the repository and needs
-no database access.
-
-- **Exit 0**: the target is accepted. Either the migration sources are
+- **Exit 0** from both: the target is accepted. Either the migration sources are
   identical and no migration step is needed, or the output names the
   migrations the target lacks. Only the steps for those migrations apply. Their
   database checks run later, in the rollback workflow.
-- **Exit 1**: the target is refused, and the output gives the reason. Stop here
-  and run no `DELETE`. If the reason is `git could not compare the migration
-  sources`, a commit is missing from the clone: fetch it and run the command
-  again.
+- **Exit 1** from either: the target is refused, and the output gives the
+  reason. Stop here and run no `DELETE`. If the reason starts with `git could
+  not`, a commit is missing from the clone: fetch it and run the command again.
 
 Treat any other exit code like exit 1.
 
@@ -262,6 +291,38 @@ The guard accepts only targets whose migration sources are identical or whose
 migration diff matches `ops/rollback/additive-migrations.json`. Targets earlier
 than 1.26.47 are not accepted, because existing migration files changed between
 1.26.46 and 1.26.47.
+
+### Lowest version for a rollback
+
+`ops/rollback/lowest-version.json` names the lowest version a running release
+may go back to, with a one-line reason. Every rollback in `docker.yml` reads it
+from the **running** revision, not from the target or from `main`, and stops
+before the deploy when the target is below it, whether or not the migrations
+differ. A running release without the file (1.26.62 and earlier) sets no limit;
+a malformed file or an unknown running revision is refused. The way on from a
+refusal is a newer release. The check covers `docker.yml` only: a deploy made
+directly at Phala, in its console or with its command line, is not covered.
+
+The running revision is the label of the image in the compose Phala holds for
+the CVM, never an answer of the live node, so a rollback also works while the
+node is down. If Phala does not answer, nothing is deployed: every deploy goes
+through Phala, so dispatch again once its API answers.
+
+**After a rollback**, the limit of the newest release that has run still
+applies, but the workflow reads only the release now running, whose limit may
+be lower or missing. That is why
+[look-up 2](#before-a-release-rollback-run-the-migration-guard-first) comes
+before going back further.
+
+The release after which older servers no longer start raises the value, in its
+release PR, even when it has no migration. Keep the reason to this plain form:
+`Older versions cannot read data written by this release`. CI refuses a value
+that goes down, disappears, or is above the version in
+`tinycloud-node-server/Cargo.toml`. Setting it to the version being released
+means that release cannot be rolled back.
+
+A deploy that fails is not rolled back automatically: the run ends red and an
+operator dispatches the next step, which passes the same check.
 
 ### Rollback plans: who owns the tables a release creates (TC-3755)
 
@@ -1163,7 +1224,8 @@ Before any CVM mutation the workflow requires:
   [A compose-only change on the running image](#a-compose-only-change-on-the-running-image)).
   The same ancestry rule makes the 12c same-image command refuse an image older
   than the running revision once 1.21.0 is live, so it cannot downgrade across
-  migrations. The captured pre-N0 rollback is the only intentional downgrade route.
+  migrations. The [audited rollback](#audited-rollback-to-a-prior-n0-release) is
+  the only downgrade route.
 
 Sealed preflight, `BETTERSTACK_SOURCE_TOKEN` sealing with the
 `allowed_envs` sync, and the general quota reconciliation run as on every
@@ -1177,9 +1239,8 @@ git show main:docker-compose.dstack-postgres.yaml \
   | sha256sum
 ```
 
-Rolling this release back means a database snapshot restore (a separate
-decision) plus the [captured pre-N0 rollback](#tc-1302-captured-pre-n0-rollback)
-to 1.20.6 with Sam's explicit privacy mode.
+To go back from a release, use the
+[audited rollback](#audited-rollback-to-a-prior-n0-release).
 
 ## What each deploy publishes (TC-3839)
 
@@ -1297,8 +1358,8 @@ dispatch, verify the digest and OCI labels against the `Deployment image:` line
 in the summary of the successful run that deployed that release.
 
 Start with
-[the migration guard](#before-a-release-rollback-run-the-migration-guard-first).
-Continue below only when it exits 0.
+[the lowest version check and the migration guard](#before-a-release-rollback-run-the-migration-guard-first).
+Continue below, and delete no migration row, until both exit 0.
 
 **Rolling back across an additive migration.** The workflow never writes to the
 database, so the `seaql_migrations` row is removed by the operator, as the
@@ -1471,6 +1532,11 @@ gh workflow run docker.yml -R TinyCloudLabs/tinycloud-node --ref main \
 
 ### Emergency same-image recovery (12c)
 
+> **History, no longer works. Do not use this in an emergency.** 1.20.6 does not
+> start on a database that later releases have migrated, and the workflow
+> refuses it. Use the [audited rollback](#audited-rollback-to-a-prior-n0-release)
+> or deploy a newer release.
+
 After the combined workflow is reviewed/landed and a named operator has fresh
 values authorization, this is the single copy-paste recovery command. It uses
 the **current main compose**, whether the exact pre-N0 template or the exact
@@ -1518,6 +1584,12 @@ that pin it stay valid. If the node comes back under a new DID, follow
 before the node serves account setup or renewals.
 
 ### TC-1302 captured pre-N0 rollback
+
+> **History, no longer works. Do not use this in an emergency.** 1.20.6 does not
+> start on a database that later releases have migrated, and the workflow
+> refuses it once the running release names a lowest version. Use the
+> [audited rollback](#audited-rollback-to-a-prior-n0-release) or deploy a newer
+> release.
 
 This is a compose rollback, not merely a node digest selection. The source
 `ops/rollback/pre-n0-compose.yaml` is byte-identical to Amos's capture:

@@ -197,6 +197,9 @@ Missing quota authorization or unknown authority fails before compose, CVM or wh
 
 #### Current-compose same-image promotion or recovery
 
+> **History, no longer works. Do not use this in an emergency.** See
+> [Audited rollback to a prior N0 release](../releasing.md#audited-rollback-to-a-prior-n0-release).
+
 After the combined workflow is reviewed/landed, a named operator is approved and fresh quota-values authorization exists, the canonical command is:
 
 ```sh
@@ -213,6 +216,9 @@ gh workflow run docker.yml -R TinyCloudLabs/tinycloud-node --ref main \
 This is not a captured compose rollback and does not automatically install the sidecar: it uses the current main compose, whether approved pre-N0 or exact reviewed N0 bytes. Served/OCI identity remains **1.20.6-dstack / e18578ff9162986ddd813259c60f73866e3e60d1**; it is not an unrelated checkout crate version.
 
 #### Captured pre-N0 rollback: explicit privacy choice
+
+> **History, no longer works. Do not use this in an emergency.** See
+> [Audited rollback to a prior N0 release](../releasing.md#audited-rollback-to-a-prior-n0-release).
 
 The reviewed repository source is `ops/rollback/pre-n0-compose.yaml`, byte-identical to the captured raw hash `df239749ca0a9c09893a855ae2a8abb94090b8556515ad002105c58ac91f4c91`. Fixed-path/hash validation rejects other paths, symlinks and source drift. Selecting the same node digest alone is **not** this compose rollback.
 

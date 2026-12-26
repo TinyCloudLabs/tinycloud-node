@@ -9,7 +9,7 @@ recorded on 2026-11-22; re-read it before applying.
 
 | Gate | Where | Fails closed on |
 | --- | --- | --- |
-| `test (workspace, PostgreSQL-backed)` | `rust.yml` `test-gate` | any test leg not `success` |
+| `test (workspace, PostgreSQL-backed)` | `rust.yml` `test-gate` | any test leg not `success`, or a lowest rollback version that was lowered, removed or set above the crate version |
 | `capabilities` | `rust.yml` | generated capability artifacts, Policy/v3 probe contract, main-only deploy guard |
 | `gitleaks` | `security.yml` | a secret in the PR's commits (PR), or anywhere in the history reachable from the pushed commit that is not in `.gitleaksignore` (main; unmerged branches are covered by their own PR scans) |
 | `cargo-deny (workspace)` | `security.yml` | a RustSec advisory, banned version or unknown source not baselined in `deny.toml` |

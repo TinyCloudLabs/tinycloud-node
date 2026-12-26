@@ -139,6 +139,11 @@ elif name=='git':
     if os.environ.get('TEST_GUARD_FIXTURE') and (args[0] in ('diff','ls-tree') or (args[0]=='show' and not args[1].endswith('Cargo.toml'))):
         # Real git over a real fixture repository: the rollback migration guard reads actual diffs.
         sys.exit(subprocess.run([os.environ['TEST_REAL_GIT'],'-C',os.environ['TEST_GUARD_FIXTURE'],*args]).returncode)
+    elif args[0]=='ls-tree':
+        # The running revision's lowest rollback version; an empty listing means it has no such file.
+        assert args[1:]==[os.environ['RUNNING_REVISION'],'--','ops/rollback/lowest-version.json']
+        if os.environ['TEST_LOWEST']: print('100644 blob '+'0'*40+'\tops/rollback/lowest-version.json')
+    elif args==['show',os.environ.get('RUNNING_REVISION','')+':ops/rollback/lowest-version.json']: print(os.environ['TEST_LOWEST'])
     elif args==['rev-parse','HEAD']: print('f'*40)
     elif args[:2]==['merge-base','--is-ancestor'] and len(args)==4:
         order=json.loads(os.environ['TEST_ORDER'])
@@ -309,6 +314,14 @@ def build_guard_repo(directory, *, added=(KEM_MIGRATION,), listed=None, mutate=N
 
 
 
+# The lowest version a running release may go back to (scripts/ci/lowest-rollback-version.py).
+LOWEST_SCRIPT = ROOT / "scripts/ci/lowest-rollback-version.py"
+
+
+def lowest_json(version, **changes):
+    return json.dumps({"schema": 1, "lowest_version": version, "reason": "Older releases read other files.", **changes})
+
+
 class SafeResult(unittest.TextTestResult):
     def _exc_info_to_string(self, error, test):
         text = super()._exc_info_to_string(error, test)
@@ -320,7 +333,7 @@ class SafeResult(unittest.TextTestResult):
 class RecoveryTests(unittest.TestCase):
     def run_deploy(self, compose=CURRENT, changes=None, *, fail_at="", artifact_error="", authority="node-override",
                    missing_billing=False, missing_authorization=False, approved_privacy="", event="workflow_dispatch", stats_token=None,
-                   allowed_stats=False, migration_diff=False, guard_fixture=None,
+                   allowed_stats=False, migration_diff=False, guard_fixture=None, lowest="",
                    running_image="",  # test-ruling: TC-3765 scripts/ci/test-deploy-recovery.py additive running_image kwarg + new test only (2026-11-22)
                    ref="refs/heads/main", oci_label=None, oci_revision=None, build_digest="", releases=RELEASED, running=REVISION, order=None):
         inputs = {"deploy_phala": "true", "authorize_quota_values": "true", "image_version": "1.20.6",
@@ -344,6 +357,7 @@ class RecoveryTests(unittest.TestCase):
             (root / "scripts/ci").mkdir(parents=True)
             (root / "scripts/ci/reconcile-quota.py").write_bytes((ROOT / "scripts/ci/reconcile-quota.py").read_bytes())
             (root / "scripts/ci/rollback-migration-guard.py").write_bytes((ROOT / "scripts/ci/rollback-migration-guard.py").read_bytes())
+            (root / "scripts/ci/lowest-rollback-version.py").write_bytes(LOWEST_SCRIPT.read_bytes())
             (root / "scripts/ci/wait-node-version.sh").write_bytes((ROOT / "scripts/ci/wait-node-version.sh").read_bytes())
             (root / "ops/rollback").mkdir(parents=True)
             for filename, content in (("pre-n0-compose.yaml", PRE_N0), ("pre-n0-stop-local-logs.yaml", STOP_LOGS),
@@ -386,7 +400,7 @@ class RecoveryTests(unittest.TestCase):
                         "QUOTA_BILLING_URL": BILLING_URL, "PHALA_ENV_TINYCLOUD_QUOTA_URL": BILLING_URL, "TEST_RELEASES": json.dumps(releases),
                         "TEST_GUARD_MESSAGE": GUARD_MESSAGE, "TEST_READY_TIMEOUT": PHALA_READY_TIMEOUT,
                         "NODE_READY_EXTRA_WAIT_SECONDS": NODE_READY_EXTRA_WAIT_SECONDS,
-                        "TEST_ORDER": json.dumps(order or ORDER),
+                        "TEST_ORDER": json.dumps(order or ORDER), "TEST_LOWEST": lowest,
                         "TEST_MIGRATION_DIFF": str(migration_diff).lower(), "TEST_DB": json.dumps((guard_fixture or {}).get("db", {})),
                         "TEST_DB_FAIL": str((guard_fixture or {}).get("db_fail", False)).lower(),
                         "ROLLBACK_DATABASE_URL": "postgres://node:" + canary + "@db.invalid/prod",
@@ -763,6 +777,49 @@ class RecoveryTests(unittest.TestCase):
                 self.assertIn(message, refused["logs"])
                 self.assertIn("db-read", refused["events"])
                 self.assertNotIn("cvm-deploy", refused["events"])
+
+    def test_every_rollback_path_stops_below_the_lowest_version_of_the_running_release(self):
+        reason = "Incident: restore the last known-good node release"
+        audited = {"rollback_release": "true", "rollback_reason": reason}
+        releases = {"1.20.6": (REVISION, "1.20.6"), "1.21.0": (RELEASE_REVISION, "1.21.0")}
+        captured = {"rollback_pre_n0": "true", "rollback_privacy_mode": "keep-json-file"}
+        paths = (("audited release", audited, {"releases": releases, "running": RELEASE_REVISION}),
+                 ("captured pre-N0", captured, {"approved_privacy": "keep-json-file", "running": RELEASE_REVISION}),
+                 ("same-image recovery", {}, {"running": REVISION}))
+        for name, changes, kwargs in paths:
+            for lowest, ok, message in (("", True, "sets no lowest version"),
+                                        (lowest_json("1.20.6"), True, "is not below 1.20.6"),
+                                        (lowest_json("1.3.10"), True, "is not below 1.3.10"),
+                                        (lowest_json("1.20.10"), False, "Rollback stopped: 1.20.6 is below 1.20.10"),
+                                        ("{", False, "unparseable"),
+                                        (lowest_json("1.20"), False, "not of the form X.Y.Z")):
+                with self.subTest(name, lowest=lowest):
+                    result = self.run_deploy(N0, changes, lowest=lowest, **kwargs)
+                    self.assertEqual(result["success"], ok, result["logs"])
+                    self.assertIn(message, result["logs"])
+                    self.assertEqual("cvm-deploy" in result["events"], ok)
+                    if not ok:
+                        self.assertEqual(result["compose"], N0)
+            # allow_non_descendant skips reading the running revision; it is no way past the check.
+            with self.subTest(name, running="unknown"):
+                result = self.run_deploy(N0, {**changes, "allow_non_descendant": "true"}, **{**kwargs, "running": ""})
+                self.assertFalse(result["success"], result["logs"])
+                self.assertIn("allow_non_descendant=true" if name == "audited release" else
+                              "dispatch again without allow_non_descendant", result["logs"])
+                self.assertNotIn("cvm-deploy", result["events"])
+
+    def test_a_rollback_needs_nothing_from_the_live_node_before_the_deploy(self):
+        releases = {"1.20.6": (REVISION, "1.20.6"), "1.21.0": (RELEASE_REVISION, "1.21.0")}
+        result = self.run_deploy(N0, {"rollback_release": "true", "rollback_reason": "Incident: the node does not answer"},
+                                 fail_at="health", lowest=lowest_json("1.20.6"), releases=releases, running=RELEASE_REVISION)
+        self.assertIn("cvm-deploy", result["events"], result["logs"])
+        before = set(result["events"][:result["events"].index("cvm-deploy")])
+        self.assertFalse(before & {"node-healthz", "version-health", "ingress-health", "policy-probe",
+                                   "quota-inventory", "quota-readback", "quota-put"}, before)
+
+    def test_the_lowest_version_never_blocks_a_newer_release(self):
+        result = self.run_deploy(N0, RELEASE, lowest="{")
+        self.assertTrue(result["success"], result["logs"])
 
     def test_same_image_recovery_refuses_an_older_image_than_running(self):
         for compose in (PRE_N0_TEMPLATE, N0):
@@ -1386,6 +1443,165 @@ class RollbackMigrationGuardTests(unittest.TestCase):
                              f"{name} changed: re-review it and update ops/rollback/additive-migrations.json")
             self.assertIn(f"fn {entry['proof_test']}(", source.decode(), f"{name}: proof test is missing")
             self.assertIn(f"Box::new({name}::Migration),", registry)
+
+
+# Phala, GHCR and the live node as the ancestry guard sees them; every call to the node is recorded and fails.
+RUNNING_STUB = r'''#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+name, args = Path(sys.argv[0]).name, sys.argv[1:]
+if name == 'phala':
+    assert args == ['cvms', 'get', 'tinycloud-node', '--json']
+    if os.environ['PHALA_ANSWER'] == 'fail': sys.exit(1)
+    print(os.environ['PHALA_ANSWER'])
+elif name == 'docker':
+    if args[0] == 'image': print(os.environ['IMAGE_REVISION'])
+elif name == 'curl':
+    Path(os.environ['CURL_CALLED']).touch(); sys.exit(7)
+'''
+
+
+class LowestRollbackVersionTests(unittest.TestCase):
+    """scripts/ci/lowest-rollback-version.py against real git history."""
+    VALUE = "ops/rollback/lowest-version.json"
+
+    def running_revision(self, answer, image_revision):
+        """Run the workflow's own ancestry guard in self.repo; return (exit code, output, RUNNING_REVISION, node called)."""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for name in ("phala", "docker", "curl", "sleep"):
+                (root / name).write_text(RUNNING_STUB); (root / name).chmod(0o700)
+            (self.repo / "scripts/ci").mkdir(parents=True, exist_ok=True)
+            for name in ("phala-cvm-json.sh", "resolve-running-revision.sh"):
+                shutil.copy(ROOT / "scripts/ci" / name, self.repo / "scripts/ci" / name)
+            (root / "env").touch()
+            env = {"PATH": f"{root}:/usr/bin:/bin", "GITHUB_ENV": str(root / "env"), "GITHUB_SHA": self.git("rev-parse", "HEAD"),
+                   "ALLOW_NON_DESCENDANT": "false", "PHALA_ANSWER": answer, "IMAGE_REVISION": image_revision,
+                   "CURL_CALLED": str(root / "called"), "TMPDIR": directory}
+            result = subprocess.run(["bash", "--noprofile", "--norc", "-e", "-c", shell_for_step("Guard production ancestry")],
+                                    cwd=self.repo, env=env, capture_output=True, text=True)
+            exported = dict(line.split("=", 1) for line in (root / "env").read_text().splitlines())
+            return result.returncode, result.stdout + result.stderr, exported.get("RUNNING_REVISION"), (root / "called").exists()
+
+    def test_the_running_release_is_read_from_phala_while_the_node_is_down(self):
+        running = self.commit(lowest_json("1.26.47"))
+        self.commit(lowest_json("1.26.60"))
+        image = "ghcr.io/tinycloudlabs/tinycloud-node@sha256:" + "b" * 64
+        answer = json.dumps({"os": {}, "status": "stopped", "compose_file": {"docker_compose_file": f"services:\n  n:\n    image: {image}\n"}})
+        code, output, revision, called = self.running_revision(answer, running)
+        self.assertEqual((code, revision, called), (0, running, False), output)
+        self.check(True, "is not below 1.26.47", "rollback", "1.26.50", revision)
+        self.check(False, "Rollback stopped: 1.26.46 is below 1.26.47", "rollback", "1.26.46", revision)
+
+    def test_nothing_is_deployed_when_phala_does_not_answer(self):
+        running = self.commit(lowest_json("1.26.47"))
+        for answer in ("fail", "", "<html>busy</html>", '{"error": "unavailable"}'):
+            with self.subTest(answer):
+                code, output, revision, called = self.running_revision(answer, running)
+                self.assertEqual((code, revision, called), (1, None, False), output)
+                self.assertIn("Nothing was deployed; every deploy goes through Phala, so dispatch again once its API answers", output)
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory(); self.addCleanup(directory.cleanup)
+        self.repo = Path(directory.name)
+        self.git("init", "-q")
+        (self.repo / "tinycloud-node-server").mkdir(); (self.repo / "ops/rollback").mkdir(parents=True)
+
+    def git(self, *args):
+        return subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false",
+                               "-C", str(self.repo), *args], check=True, capture_output=True, text=True).stdout.strip()
+
+    def commit(self, content, crate="1.26.63", *, link=False):
+        path = self.repo / self.VALUE
+        path.unlink(missing_ok=True)
+        if link: path.symlink_to("elsewhere.json")
+        elif content is not None: path.write_bytes(content if isinstance(content, bytes) else content.encode())
+        (self.repo / "tinycloud-node-server/Cargo.toml").write_text(f'[package]\nname = "tinycloud-node"\nversion = "{crate}"\n')
+        self.git("add", "-A"); self.git("commit", "-q", "--allow-empty", "-m", "c")
+        return self.git("rev-parse", "HEAD")
+
+    def check(self, ok, message, *args):
+        result = subprocess.run([sys.executable, str(LOWEST_SCRIPT), *args], cwd=self.repo, capture_output=True, text=True)
+        self.assertEqual((result.returncode, result.stderr), (0 if ok else 1, ""), result.stdout)
+        self.assertIn(message, result.stdout)
+        self.assertEqual(len(result.stdout.splitlines()), 1)
+
+    def test_versions_compare_numerically(self):
+        running = self.commit(lowest_json("1.26.47"))
+        for target, ok in (("1.26.47", True), ("1.26.100", True), ("1.100.0", True), ("2.0.0", True),
+                           ("1.26.46", False), ("1.26.9", False), ("1.9.99", False), ("0.99.99", False)):
+            with self.subTest(target):
+                self.check(ok, "is not below 1.26.47" if ok else f"Rollback stopped: {target} is below 1.26.47", "rollback", target, running)
+
+    def test_the_value_comes_from_the_running_revision_not_the_checkout(self):
+        without = self.commit(None)
+        running = self.commit(lowest_json("1.26.47"))
+        self.commit(lowest_json("1.26.60"))
+        self.check(True, "sets no lowest version", "rollback", "1.0.0", without)
+        self.check(True, "is not below 1.26.47", "rollback", "1.26.50", running)
+
+    def test_odd_files_versions_and_revisions_are_refused(self):
+        for content in ("", "{", "[]", "null", b"\xff", lowest_json("1.26.47", schema=2), lowest_json("1.26.47", schema=True),
+                        lowest_json("1.26.47", extra=1), lowest_json("1.26.47", reason=""), lowest_json("1.26.47", reason="two\nlines"),
+                        json.dumps({"schema": 1, "lowest_version": "1.26.47"}),
+                        lowest_json("1.26.60").replace("{", '{"lowest_version": "1.26.47", '),
+                        lowest_json("1.26.47").replace("{", '{"lowest_version": "1.26.47", '),
+                        *(lowest_json(version) for version in ("1.26", "v1.26.47", "1.26.47-rc1", "1.26.047", " 1.26.47", "1.26.47\n",
+                                                               "1.26.\u0664\u0667", "", None, 1.26, ["1.26.47"]))):
+            with self.subTest(content=content):
+                self.check(False, "::error::", "rollback", "1.26.62", self.commit(content))
+        self.check(False, "not a regular file", "rollback", "1.26.62", self.commit(None, link=True))
+        running = self.commit(lowest_json("1.26.47"))
+        for target in ("1.26", "v1.26.62", "", "1.26.62-dstack"):
+            with self.subTest(target=target):
+                self.check(False, "not of the form X.Y.Z", "rollback", target, running)
+        for revision, message in (("", "not known"), ("HEAD", "not known"), (running[:12], "not known"), ("f" * 40, "git could not read")):
+            with self.subTest(revision=revision):
+                self.check(False, message, "rollback", "1.26.62", revision)
+
+    def test_every_refused_rollback_says_that_nothing_was_deployed_and_the_way_on(self):
+        for name, running, way_on in (("below", self.commit(lowest_json("1.26.63")), "deploy a newer release instead"),
+                                      ("broken file", self.commit("{"), "deploy a newer release instead"),
+                                      ("unknown", "", "dispatch again without allow_non_descendant")):
+            with self.subTest(name):
+                self.check(False, f"Nothing was deployed; {way_on}", "rollback", "1.26.62", running)
+
+    def test_every_entry_of_a_merge_queue_group_is_checked(self):
+        def group(*values):
+            base = self.commit(lowest_json("1.26.47"))
+            return base, [self.commit(None if value is None else lowest_json(value)) for value in values]
+        for name, values, bad, message in (
+                ("only raised", ("1.26.47", "1.26.50", "1.26.63"), None, "the lowest version is 1.26.63"),
+                ("lowered, then untouched", ("1.26.40", "1.26.40", "1.26.40"), 0, "must not go down from 1.26.47 to 1.26.40"),
+                ("raised, lowered, raised again", ("1.26.60", "1.26.50", "1.26.61"), 1, "must not go down from 1.26.60 to 1.26.50"),
+                ("removed, then restored", (None, "1.26.47"), 0, "must not be removed"),
+                ("too high, then corrected", ("1.26.64", "1.26.64", "1.26.63"), 0, "above the version being released")):
+            with self.subTest(name):
+                base, entries = group(*values)
+                self.check(bad is None, message if bad is None else f"commit {entries[bad][:12]}: ", "change", base, entries[-1])
+                if bad is not None: self.check(False, message, "change", base, entries[-1])
+        base, entries = group("1.26.50")
+        self.check(False, "git could not read", "change", entries[0], base)
+
+    def test_a_change_only_raises_the_value_and_not_above_the_crate_version(self):
+        for name, before, after, ok, message in (
+                ("first value", None, "1.26.47", True, "lowest version is 1.26.47"),
+                ("never set", None, None, True, "no lowest version"),
+                ("unchanged", "1.26.47", "1.26.47", True, "lowest version is 1.26.47"),
+                ("raised", "1.26.9", "1.26.47", True, "lowest version is 1.26.47"),
+                ("raised to the release", "1.26.47", "1.26.63", True, "lowest version is 1.26.63"),
+                ("above the release", "1.26.47", "1.26.64", False, "above the version being released, 1.26.63"),
+                ("first value above the release", None, "1.27.0", False, "above the version being released, 1.26.63"),
+                ("lowered", "1.26.47", "1.26.9", False, "must not go down from 1.26.47 to 1.26.9"),
+                ("removed", "1.26.47", None, False, "must not be removed")):
+            with self.subTest(name):
+                base, head = (self.commit(None if value is None else lowest_json(value)) for value in (before, after))
+                self.check(ok, message, "change", base, head)
+        base = self.commit(lowest_json("1.26.47"))
+        self.check(False, "malformed", "change", base, self.commit(lowest_json("1.26.47", reason=1)))
+        base = self.commit(lowest_json("1.26.47"))
+        self.check(False, "not a full commit hash", "change", base, "HEAD")
+        self.check(False, "not of the form X.Y.Z", "change", base, self.commit(lowest_json("1.26.47"), crate="next"))
 
 
 # The real sync.mjs from the workflow, run by node against a fake @phala/cloud whose CVM state is a JSON file.
