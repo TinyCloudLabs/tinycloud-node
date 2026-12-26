@@ -1,0 +1,72 @@
+name: Storage settings check
+
+# Manual, read-only: four storage settings calls. The output, errors included,
+# is only kept encrypted; the log stays empty. Run from main, then deleted.
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  check:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    environment: production
+    timeout-minutes: 5
+    steps:
+      - name: Read settings and encrypt the result
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.PROD_TINYCLOUD_AWS_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.PROD_TINYCLOUD_AWS_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: ${{ secrets.PROD_TINYCLOUD_AWS_REGION }}
+          S3_BUCKET: ${{ secrets.PROD_TINYCLOUD_S3_BUCKET }}
+          S3_ENDPOINT: ${{ secrets.PROD_TINYCLOUD_S3_ENDPOINT }}
+          # One request per call, no retries.
+          AWS_MAX_ATTEMPTS: 1
+        shell: bash
+        run: |
+          set -euo pipefail
+          exec >/dev/null 2>&1
+          umask 077
+          cd "$RUNNER_TEMP"
+
+          cat > recipient.pem <<'PEM'
+          -----BEGIN CERTIFICATE-----
+          MIIBdzCCAR2gAwIBAgIUMPE0SA7+vWvvFJSVaMho9DjpCdcwCgYIKoZIzj0EAwIw
+          ETEPMA0GA1UEAwwGcmVzdWx0MB4XDTI2MTIyNjA2NTgyOFoXDTI3MDEyNTA2NTgy
+          OFowETEPMA0GA1UEAwwGcmVzdWx0MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE
+          jb+4doHc8T3jxj+mUgTGSGe5cTWVZW39Txaz+b8M0L162bTwnLp2FX3cseY4Ofow
+          7jS1oTIVrrJttML9njE2pqNTMFEwHQYDVR0OBBYEFEGymGf8EXGDC0EdbdqQWV6X
+          2JPIMB8GA1UdIwQYMBaAFEGymGf8EXGDC0EdbdqQWV6X2JPIMA8GA1UdEwEB/wQF
+          MAMBAf8wCgYIKoZIzj0EAwIDSAAwRQIgBJE6sbIJ4k8xemyH+cpJ7BFJj3r9MWOQ
+          0ji5To9cmAsCIQD+ostFz9n6bWHFCO6ZRwppUPCwppGBPs+xQKtUGXe7vQ==
+          -----END CERTIFICATE-----
+          PEM
+
+          for call in get-bucket-versioning get-object-lock-configuration \
+            get-bucket-lifecycle-configuration get-bucket-replication; do
+            echo "== $call"
+            status=0
+            timeout -s KILL 30 aws s3api "$call" --bucket "$S3_BUCKET" \
+              --endpoint-url "$S3_ENDPOINT" --output json 2>&1 || status=$?
+            echo "== exit $status"
+          done > plain
+          echo "== end" >> plain
+
+          # Same size and same duration for every result.
+          truncate -s 4M plain
+          while [ "$SECONDS" -lt 130 ]; do sleep 1; done
+
+          openssl cms -encrypt -binary -aes-256-gcm -outform DER \
+            -in plain -out result.cms -recip recipient.pem -keyopt ecdh_kdf_md:sha256
+          rm plain
+
+      # Runs only if the step above succeeded, encryption included.
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: result
+          path: ${{ runner.temp }}/result.cms
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
