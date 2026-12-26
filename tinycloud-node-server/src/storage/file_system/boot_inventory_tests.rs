@@ -145,19 +145,84 @@ async fn boot_inventory_refuses_an_unreadable_leaf() {
 
 #[tokio::test]
 #[cfg(unix)]
-async fn boot_inventory_does_not_follow_the_sealed_directory_link() {
+async fn boot_inventory_counts_a_linked_sealed_root() {
+    use tinycloud_core::at_rest::ciphertext_len;
+
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().join("blocks");
+    let sealed = root.join("v1");
+    let tag = sealed.join("tag");
+    fs::create_dir_all(&tag).unwrap();
+    file_at(&tag, "object", ciphertext_len(73).unwrap());
+    file_at(&tag, ".tc-stage-torn", 19);
+    let (bytes, stages) = reference_leaf(&tag, true);
+    let target = fixture.path().join("sealed");
+    // Move the tree behind a link without changing the configured path.
+    fs::rename(&sealed, &target).unwrap();
+    std::os::unix::fs::symlink(&target, &sealed).unwrap();
+
+    let store = FileSystemConfig::new(&root).open().await.unwrap();
+    let space = "tinycloud:key:test:sealed".parse().unwrap();
+    assert_eq!(store.sizes.get_size(&space, Some("tag")).await, Some(bytes));
+    assert_eq!(*store.boot_stages.lock().await, stages);
+}
+
+#[tokio::test]
+#[cfg(unix)]
+async fn boot_inventory_treats_a_dangling_sealed_root_as_missing() {
     let root = tempfile::tempdir().unwrap();
-    let target = tempfile::tempdir().unwrap();
-    let tag = target.path().join("tag");
-    fs::create_dir(&tag).unwrap();
-    file_at(&tag, ".tc-stage-outside", 89);
-    std::os::unix::fs::symlink(target.path(), root.path().join(SEALED_DIR)).unwrap();
+    let plain = root.path().join("key:test/plain");
+    fs::create_dir_all(&plain).unwrap();
+    file_at(&plain, ".tc-stage-torn", 19);
+    std::os::unix::fs::symlink("missing", root.path().join("v1")).unwrap();
 
     let store = FileSystemConfig::new(root.path()).open().await.unwrap();
-    assert!(
-        store.boot_stages.lock().await.is_empty(),
-        "the inventory followed v1/ outside the store"
+    let space = "tinycloud:key:test:plain".parse().unwrap();
+    assert_eq!(store.sizes.get_size(&space, Some("tag")).await, Some(19));
+    assert_eq!(
+        *store.boot_stages.lock().await,
+        reference_leaf(&plain, false).1
     );
+}
+
+#[tokio::test]
+async fn boot_inventory_refuses_a_sealed_root_that_is_a_file() {
+    let root = tempfile::tempdir().unwrap();
+    file_at(root.path(), "v1", 19);
+    let expected = fs::read_dir(root.path().join("v1")).unwrap_err().kind();
+    let error = FileSystemConfig::new(root.path()).open().await.unwrap_err();
+    assert_eq!(error.kind(), expected);
+}
+
+#[tokio::test]
+#[cfg(unix)]
+async fn boot_inventory_refuses_a_sealed_root_link_loop() {
+    let root = tempfile::tempdir().unwrap();
+    let sealed = root.path().join("v1");
+    std::os::unix::fs::symlink("v1", &sealed).unwrap();
+    let expected = fs::read_dir(&sealed).unwrap_err();
+    let error = FileSystemConfig::new(root.path()).open().await.unwrap_err();
+    assert_eq!(error.raw_os_error(), expected.raw_os_error());
+}
+
+#[tokio::test]
+#[cfg(unix)]
+async fn boot_inventory_reports_a_legacy_error_before_a_sealed_root_error() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = tempfile::tempdir().unwrap();
+    let leaf = root.path().join("key:test/plain");
+    fs::create_dir_all(&leaf).unwrap();
+    fs::create_dir(root.path().join("key:test/empty")).unwrap();
+    file_at(root.path(), "v1", 19);
+    let permissions = fs::metadata(&leaf).unwrap().permissions();
+    fs::set_permissions(&leaf, fs::Permissions::from_mode(0o000)).unwrap();
+    let inaccessible = fs::read_dir(&leaf).is_err(); // root may bypass permissions
+    let result = FileSystemConfig::new(root.path()).open().await;
+    fs::set_permissions(&leaf, permissions).unwrap();
+    if inaccessible {
+        assert_eq!(result.unwrap_err().kind(), ErrorKind::PermissionDenied);
+    }
 }
 
 #[tokio::test]
@@ -275,6 +340,29 @@ fn boot_inventory_bounds_walks_and_joins_them_before_returning_an_error() {
 }
 
 #[test]
+fn boot_inventory_reports_the_first_walk_error_in_listing_order() {
+    use std::{sync::mpsc, time::Duration};
+
+    let (release, wait) = mpsc::channel();
+    let wait = SyncMutex::new(wait);
+    let error = walk_inventory(vec![0, 1], |index| match index {
+        0 => {
+            wait.lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap();
+            Err::<(), _>(IoError::new(ErrorKind::PermissionDenied, "first leaf"))
+        }
+        _ => {
+            release.send(()).unwrap();
+            Err(IoError::new(ErrorKind::NotFound, "second leaf"))
+        }
+    })
+    .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::PermissionDenied);
+}
+
+#[test]
 fn boot_inventory_warns_once_with_only_the_number_of_skipped_spaces() {
     #[derive(Clone, Default)]
     struct Capture(Arc<std::sync::Mutex<Vec<u8>>>);
@@ -299,7 +387,9 @@ fn boot_inventory_warns_once_with_only_the_number_of_skipped_spaces() {
         .with_ansi(false)
         .with_writer(move || copy.clone())
         .finish();
-    tracing::subscriber::with_default(subscriber, || scan_inventory(root.path())).unwrap();
+    file_at(root.path(), "v1", 19);
+    let result = tracing::subscriber::with_default(subscriber, || scan_inventory(root.path()));
+    assert!(result.is_err());
 
     let log = log.0.lock().unwrap();
     let text = std::str::from_utf8(&log).unwrap();
