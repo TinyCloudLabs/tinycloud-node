@@ -1622,7 +1622,9 @@ pub async fn put_binding(
         existing_binding.as_ref(),
         compute_compute_binding_op_hash(&space_key, binding_id, &root_cid, &updated_at),
     );
-    let (stamp_l, stamp_c, stamp_h) = stamp.to_db_tuple();
+    let (stamp_l, stamp_c, stamp_h) = stamp
+        .to_db_tuple()
+        .map_err(|e| database_failure(Service::Other, &e, false, e.to_string()))?;
     let binding_model = compute_binding::ActiveModel {
         space_id: Set(space_key.clone()),
         binding_id: Set(binding_id.to_string()),
@@ -2847,7 +2849,7 @@ pub(crate) async fn store_replicated_binding(
     wasm_bytes: Option<Vec<u8>>,
 ) -> Result<ReplicatedBindingOutcome, DbErr> {
     let owner_did = binding.root.0.delegator.clone();
-    let (stamp_l, stamp_c, stamp_h) = stamp.to_db_tuple();
+    let (stamp_l, stamp_c, stamp_h) = stamp.to_db_tuple()?;
     let space_key = space.to_string();
     let writer_lock = tinycloud.sqlite_writer_lock();
     let _writer_guard = match writer_lock.as_ref() {

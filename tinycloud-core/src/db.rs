@@ -5255,6 +5255,7 @@ where
         };
         use sha2::{Digest as _, Sha256};
 
+        let (db_l, db_c, db_h) = entry.stamp.to_db_tuple()?;
         if entry.stamp.l > now_ms.saturating_add(crate::hlc::MAX_FUTURE_DRIFT_MS) {
             return Ok(ApplyOutcome::DeferredClockAhead);
         }
@@ -5366,7 +5367,6 @@ where
             crate::hlc::HlcStamp::from_db_cols(row.stamp_l, row.stamp_c, row.stamp_h.as_deref())
         });
         let won_lww = existing_stamp.is_none_or(|prev| entry.stamp > prev);
-        let (db_l, db_c, db_h) = entry.stamp.to_db_tuple();
 
         let (write_seq, write_epoch) = if won_lww {
             let (mut max_seqs, mut heads) =
@@ -8624,7 +8624,7 @@ async fn transact_verified_with_witnesses_inner<S: StorageSetup, K: Secrets>(
                 &stamps,
                 encryption,
                 now,
-            ) {
+            )? {
                 if is_public {
                     invocation::verify_invocation(&inv_ref.0.invocation).await?;
                 } else if is_admitted {

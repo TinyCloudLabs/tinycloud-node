@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.26.62](https://github.com/TinyCloudLabs/tinycloud-node/compare/v1.26.61...v1.26.62) - 2026-12-26
+
+### Fixed
+
+- *(replication)* The clock that orders writes moves on to the next millisecond when its counter reaches its limit. No migration and no new setting
+
 ## [1.26.61](https://github.com/TinyCloudLabs/tinycloud-node/compare/v1.26.60...v1.26.61) - 2026-12-25
 
 ### Added
