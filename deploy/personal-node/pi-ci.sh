@@ -34,14 +34,11 @@ gpg_backup() {
 }
 install_version() { sudo bash "$here/pi-install.sh" "$@"; }
 await_version() {
-  for _ in {1..120}; do
-    if curl -fs --max-time 1 "$url/healthz" >/dev/null; then
-      curl -fsS "$url/version" | jq -e --arg version "$1" '.version == $version' >/dev/null
-      return
-    fi
-    sleep 0.5
-  done
-  fail 'The ARM node did not become healthy'
+  # $1 is expanded by the timed child shell.
+  # shellcheck disable=SC2016
+  timeout 180s sh -c 'until curl -fs --max-time 2 "$1/healthz" >/dev/null; do sleep 1; done' sh "$url" ||
+    fail 'The ARM node did not become healthy'
+  curl -fsS "$url/version" | jq -e --arg version "$1" '.version == $version' >/dev/null
 }
 start() {
   sudo systemctl start "$unit"
@@ -52,7 +49,7 @@ node_did() { curl -fsS "$url/.well-known/tinycloud/node-keys" | jq -er .nodeDid;
 
 sudo useradd --system --no-create-home --shell /usr/sbin/nologin tinycloud-node
 sudo install -d -m 0755 "$disk"
-sudo install -D -m 0644 "$here/tinycloud.toml" "$config/tinycloud.toml"
+sudo install -D -m 0644 "$here/pi.toml" "$config/tinycloud.toml"
 sudo install -D -m 0755 "$here/pi-serve.sh" /usr/local/libexec/tinycloud-pi-serve
 sudo install -D -m 0644 "$here/$unit" "/etc/systemd/system/$unit"
 install_version
@@ -81,7 +78,7 @@ status=0
 timeout 60 sudo systemctl start "$unit" || status=$?
 [[ "$status" == 1 ]] || fail "Expected startup to fail without the disk, got exit $status"
 ! mountpoint -q "$disk" || fail 'The test disk unexpectedly mounted'
-[[ -z "$(sudo find "$disk/data" -mindepth 1 -print -quit)" ]] || fail 'The node wrote under the unmounted disk'
+[[ -z "$(sudo find "$disk/data" -mindepth 1 -print -quit)" ]] || fail 'The node created staging or data under the unmounted disk'
 ! sudo systemctl is-active --quiet "$unit" || fail 'The service is active without its disk'
 sudo rmdir "$disk/data"
 printf '%s\n' 'An absent USB mount prevented startup without creating a fallback store'
@@ -93,7 +90,11 @@ sudo mount "$disk"
 sudo install -d -m 0700 -o tinycloud-node -g tinycloud-node "$disk/data"
 start "$current_version"
 sudo systemctl is-active --quiet systemd-time-wait-sync.service
+staging="$disk/data/staging"
+[[ "$(sudo stat -c '%U:%a' "$staging")" == tinycloud-node:700 ]]
+[[ "$(sudo findmnt -no UUID --target "$staging")" == "$uuid" ]]
 probe seed
+probe upload
 identity=$(node_did)
 sudo systemctl restart "$unit"
 start "$current_version"

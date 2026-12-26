@@ -1,6 +1,8 @@
 # Run TinyCloud on a Raspberry Pi 4
 
-Use Raspberry Pi OS Lite **64-bit**, a Pi 4 with 4 GB RAM, and a USB 3 SSD or a separately powered USB disk. Boot from the SD card; put the whole TinyCloud data directory on the USB disk. This uses the published ARM Linux binary under systemd, not Docker or `tinycloud setup`. The current container image runs on x86-64 only.
+Use Raspberry Pi OS Lite **64-bit**, a Pi 4 with **4 GB RAM**, and a **USB 3 SSD formatted as ext4**. Boot from the SD card and keep the whole TinyCloud data directory on the SSD. This guide uses the published **ARM64 tarball** under systemd; the current container image runs on x86-64 only. These recommendations are based on server measurements under simulated Pi limits, not on a physical Pi.
+
+Shut the Pi down cleanly with `sudo poweroff` before cutting power. A UPS is recommended.
 
 ## 1. Prepare the OS and disk
 
@@ -46,7 +48,7 @@ sudo useradd --system --no-create-home --shell /usr/sbin/nologin tinycloud-node
 mountpoint -q /srv/tinycloud &&
   sudo install -d -m 0700 -o tinycloud-node -g tinycloud-node /srv/tinycloud/data
 sudo bash deploy/personal-node/pi-install.sh
-sudo install -D -m 0644 deploy/personal-node/tinycloud.toml /etc/tinycloud-node/tinycloud.toml
+sudo install -D -m 0644 deploy/personal-node/pi.toml /etc/tinycloud-node/tinycloud.toml
 sudo install -D -m 0755 deploy/personal-node/pi-serve.sh /usr/local/libexec/tinycloud-pi-serve
 sudo install -D -m 0644 deploy/personal-node/tinycloud-personal.service /etc/systemd/system/tinycloud-personal.service
 ```
@@ -61,20 +63,22 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now --no-block tinycloud-personal.service
 ```
 
-On boot, systemd waits for the USB mount and for time synchronization before starting TinyCloud. A Pi 4 without a real-time clock needs reachable NTP; signed requests depend on time. If the disk was absent at boot, reconnect it, run `sudo mount /srv/tinycloud`, then `sudo systemctl start --no-block tinycloud-personal.service`. Use `sudo poweroff` before unplugging the Pi or disk. After a power cut, check disk, time and service before assuming the store is back.
+On boot, systemd waits for the USB mount and for time synchronization before starting TinyCloud. A Pi 4 without a real-time clock needs reachable NTP; signed requests depend on time. If the disk was absent at boot, reconnect it, run `sudo mount /srv/tinycloud`, then `sudo systemctl start --no-block tinycloud-personal.service`.
+
+Once the disk is mounted and the clock is set, allow up to three minutes for the health check.
 
 ```sh
 findmnt --mountpoint /srv/tinycloud
 timedatectl status
 systemctl status tinycloud-personal.service --no-pager
-curl -fsS http://127.0.0.1:8000/healthz
+timeout 180s sh -c 'until curl -fs --max-time 2 http://127.0.0.1:8000/healthz; do sleep 1; done'
 curl -fsS http://127.0.0.1:8000/version
 sudo journalctl -u tinycloud-personal.service -b -n 50 --no-pager
 df -h /srv/tinycloud
 free -h
 ```
 
-**Pi tuning (Lydia):** settings for 4 GB and large disks belong here after measurement; this guide does not change server performance defaults.
+[`pi.toml`](pi.toml) sets `staging = "FileSystem"` under `[global.storage]`. The service sets `TMPDIR` to `/srv/tinycloud/data/staging` and creates it as `tinycloud-node` with mode `0700`, only after the mount check. Leave free space on the SSD for uploads and backups. App SQL stays at `synchronous = "full"`, and the service sets no memory limit.
 
 ## 3. Connect from another device
 
@@ -125,4 +129,4 @@ Check health, version and a known value before clients resume. Writes made after
 
 ## What was tested
 
-The [`pi-arm64` CI job](../../.github/workflows/personal-node.yml) rehearses the pinned binary install, missing-key and missing-disk startup, signed KV across a systemd restart, and upgrade from 1.22.0 with rollback using the restore command above. It also checks that a bad archive or encrypted key backup leaves the service stopped and the original data and credential in place. It uses an ext4 loop disk on an Ubuntu ARM runner, not USB hardware. QEMU user-mode also ran the 1.26.61 write–restart–read with a 16 KiB page-size option and Debian glibc 2.36. That does not prove behavior on a native 16 KiB kernel. No physical Pi, USB power loss, or boot with an unset clock has been tested here.
+The [`pi-arm64` CI job](../../.github/workflows/personal-node.yml) rehearses the pinned binary install, a signed upload with filesystem staging, signed KV across a systemd restart, and upgrade from 1.22.0 with rollback. It checks that a missing key or disk prevents startup, that no staging directory appears without the disk, and that an invalid restore leaves the service stopped with its original data and credential. It uses an ext4 loop disk on an Ubuntu ARM runner, not USB hardware. QEMU user-mode also ran the 1.26.61 write–restart–read with a 16 KiB page-size option and Debian glibc 2.36. That does not prove behavior on a native 16 KiB kernel. No physical Pi or boot with an unset clock has been tested here.

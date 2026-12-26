@@ -11,8 +11,11 @@ WorkingDirectory=/srv/tinycloud/data
 UMask=0077
 Environment=TINYCLOUD_STORAGE__DATADIR=/srv/tinycloud/data
 Environment=ROCKET_ADDRESS=127.0.0.1
+Environment=TMPDIR=/srv/tinycloud/data/staging
 LoadCredentialEncrypted=node-key:/etc/tinycloud-node/node-key.cred
+ExecStartPre=/usr/bin/install -d -m 0700 /srv/tinycloud/data/staging
 ExecStart=/usr/local/libexec/tinycloud-pi-serve
+TimeoutStartSec=3min
 Restart=on-failure
 RestartSec=5s
 NoNewPrivileges=yes
