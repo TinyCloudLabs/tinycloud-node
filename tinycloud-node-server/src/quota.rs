@@ -379,16 +379,16 @@ impl QuotaCache {
 
     /// As [`Self::get_limit`], also saying whether the limit is confirmed.
     pub async fn answered_limit(&self, space_id: &SpaceId) -> WriteLimit {
-        self.resolve(space_id, true).await
+        self.resolve_storage_limit(space_id, true).await
     }
 
     /// As [`Self::answered_limit`], but without waiting when a limit from
     /// before the restart is known: the lookup then runs alongside the write.
     pub async fn limit_for_write(&self, space_id: &SpaceId) -> WriteLimit {
-        self.resolve(space_id, false).await
+        self.resolve_storage_limit(space_id, false).await
     }
 
-    async fn resolve(&self, space_id: &SpaceId, wait: bool) -> WriteLimit {
+    async fn resolve_storage_limit(&self, space_id: &SpaceId, wait: bool) -> WriteLimit {
         tinycloud_core::request_telemetry::observe_space(space_id);
         let key = space_id.to_string();
 
