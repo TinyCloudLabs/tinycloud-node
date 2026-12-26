@@ -6,10 +6,10 @@ use rocket::Request;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 use tinycloud_auth::resource::SpaceId;
-use tokio::sync::{watch, RwLock};
+use tokio::sync::{watch, Notify, RwLock, Semaphore};
 
 mod remembered;
 #[cfg(test)]
@@ -190,13 +190,14 @@ const FRESH_TTL: Duration = Duration::from_secs(60);
 /// After a failed fetch with no known value, wait this long before retrying
 /// so an unavailable quota service is not hammered once per write.
 const FAILURE_BACKOFF: Duration = Duration::from_secs(30);
-/// Budget for the single blocking fetch on first sight of a space. Writes to
-/// already-seen spaces never wait on the quota service (stale-while-revalidate),
-/// so this is the worst-case latency the quota system can add to a write.
+/// The longest a write waits for the quota service in all, and the longest one
+/// lookup takes once it is sent. Writes to spaces with a known limit that they
+/// fit in never wait (stale-while-revalidate).
 const FETCH_TIMEOUT: Duration = Duration::from_secs(3);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 /// While writes are refused on an unconfirmed limit, the node keeps asking the
-/// quota service: one lookup at a time, this long after one that failed.
+/// quota service: about one space per interval until it answers, then about all
+/// of them at once, within [`BACKGROUND_LOOKUPS`].
 const RETRY_INTERVAL: Duration = Duration::from_secs(2);
 /// At most one log line per interval about such refusals; it carries how many
 /// were left out since the last one.
@@ -224,8 +225,9 @@ pub struct WriteLimit {
     /// `None` = no limit.
     pub limit: Option<ByteUnit>,
     /// False for a limit from before a restart that the quota service has not
-    /// answered for yet. A write that fits it is admitted; before refusing
-    /// one, ask [`QuotaCache::answered_limit`].
+    /// answered for yet, and for the answer to a lookup that began before the
+    /// write arrived. A write that fits it is admitted; before refusing one,
+    /// ask [`SaveLimit::answer`].
     pub confirmed: bool,
 }
 
@@ -249,18 +251,96 @@ fn should_spawn_refresh(
         || (!stale && fetched_at_elapsed >= FRESH_TTL)
 }
 
-/// A global invalidation generation needs no permanent per-space bookkeeping.
-/// An unrelated invalidation may discard a fetch too; its next read refetches.
-type Generations = Arc<std::sync::atomic::AtomicU64>;
+/// What a lookup learned; no `limit` = it failed.
+#[derive(Clone, Copy)]
+struct Answer {
+    asked_at: Instant,
+    limit: Option<u64>,
+}
 
-fn generation_of(generations: &Generations, _key: &str) -> u64 {
-    generations.load(std::sync::atomic::Ordering::SeqCst)
+/// A lookup that is running or waiting for its turn.
+#[derive(Clone)]
+struct Lookup {
+    answer: watch::Receiver<Option<Answer>>,
+    /// Told when a write waits for it: it then no longer queues behind the
+    /// lookups nobody waits for.
+    awaited: Arc<Notify>,
+}
+
+impl Lookup {
+    /// It panicked: it ended without leaving [`LookupState::Running`].
+    fn died(&self) -> bool {
+        self.answer.has_changed().is_err()
+    }
+}
+
+enum LookupState {
+    Idle,
+    /// Only this lookup may record its answer, so replacing the state is what
+    /// invalidates it, and nothing else.
+    Running(Lookup),
+    /// [`QuotaCache::forget_space`] ran: whoever still uses this space's limit
+    /// stores nothing about it any more. Later users share a new one.
+    Forgotten,
+}
+
+type ActiveSpaces = Arc<std::sync::Mutex<HashMap<String, Weak<ActiveSpace>>>>;
+
+/// What the writes and the lookup using one space's limit right now share. It
+/// goes with the last of them, so nothing is kept for every space ever seen.
+struct ActiveSpace {
+    key: String,
+    lookup: std::sync::Mutex<LookupState>,
+    active: ActiveSpaces,
+}
+
+impl ActiveSpace {
+    fn lookup(&self) -> std::sync::MutexGuard<'_, LookupState> {
+        self.lookup.lock().expect("quota lookup lock")
+    }
+
+    fn running(&self) -> Option<Lookup> {
+        match &*self.lookup() {
+            LookupState::Running(lookup) if !lookup.died() => Some(lookup.clone()),
+            _ => None,
+        }
+    }
+
+    fn is_forgotten(&self) -> bool {
+        matches!(*self.lookup(), LookupState::Forgotten)
+    }
+}
+
+impl Drop for ActiveSpace {
+    fn drop(&mut self) {
+        if let Ok(mut active) = self.active.lock() {
+            // Unless another one has taken its place.
+            if active.get(&self.key).is_some_and(|s| s.strong_count() == 0) {
+                active.remove(&self.key);
+            }
+        }
+    }
 }
 
 /// Remote entries kept in memory, separate from the compact on-disk bound.
+/// Lookups wait for their turn for at most this many spaces.
 const MAX_REMOTE_ENTRIES: usize = 10_000;
-/// Simultaneous lookups, including cold ones after a restart.
-const MAX_LOOKUPS: usize = 16;
+/// Simultaneous lookups that no write waits for, such as those that confirm
+/// the remembered limits after a restart.
+const BACKGROUND_LOOKUPS: usize = 16;
+/// Simultaneous further lookups that a write waits for.
+const AWAITED_LOOKUPS: usize = 64;
+
+/// The limit as one write sees it; see [`QuotaCache::save_limit`].
+pub struct SaveLimit<'a> {
+    cache: &'a QuotaCache,
+    space: Arc<ActiveSpace>,
+    /// Only a lookup that began after this may refuse the write, so that a
+    /// limit raised before it counts. `None` = any will do.
+    arrived: Option<Instant>,
+    /// When it stops waiting for the quota service; set by the first wait.
+    deadline: Option<tokio::time::Instant>,
+}
 
 /// A clone shares its limits with the original.
 #[derive(Clone)]
@@ -272,19 +352,15 @@ pub struct QuotaCache {
     overrides: Arc<RwLock<HashMap<String, u64>>>,
     /// Values learned from the quota service, with freshness metadata.
     remote: Arc<RwLock<HashMap<String, RemoteEntry>>>,
-    /// Per-space invalidation generation, bumped by `remove_limit`. A fetch
-    /// captures it when it starts and its result is discarded if it changed.
-    generations: Generations,
-    /// Spaces with a lookup in flight (dedupe guard). The receiver yields the
-    /// limit it learned, `None` if it failed.
-    inflight: Arc<std::sync::Mutex<HashMap<String, watch::Receiver<Option<u64>>>>>,
+    /// The spaces whose limit is being used or looked up right now.
+    active: ActiveSpaces,
     /// The limits known before this start.
     remembered: Option<Arc<RememberedLimits>>,
-    lookup_slots: Arc<tokio::sync::Semaphore>,
+    background_lookups: Arc<Semaphore>,
+    awaited_lookups: Arc<Semaphore>,
     /// Spaces [`Self::refused_unconfirmed`] is asking the quota service about.
+    /// A task does so while there are any.
     retrying: Arc<std::sync::Mutex<HashSet<String>>>,
-    /// Held by the one retry that may run; whether the last one failed.
-    retry_turn: Arc<tokio::sync::Mutex<bool>>,
     /// When refusals were last logged, and how many were not since.
     refusals: Arc<std::sync::Mutex<(Option<Instant>, u64)>>,
     default_limit: Option<ByteUnit>,
@@ -309,12 +385,11 @@ impl QuotaCache {
         Self {
             overrides: Arc::new(RwLock::new(HashMap::new())),
             remote: Arc::new(RwLock::new(HashMap::new())),
-            generations: Generations::default(),
-            inflight: Arc::default(),
+            active: Arc::default(),
             remembered: None,
-            lookup_slots: Arc::new(tokio::sync::Semaphore::new(MAX_LOOKUPS)),
+            background_lookups: Arc::new(Semaphore::new(BACKGROUND_LOOKUPS)),
+            awaited_lookups: Arc::new(Semaphore::new(AWAITED_LOOKUPS)),
             retrying: Arc::default(),
-            retry_turn: Arc::new(tokio::sync::Mutex::new(true)),
             refusals: Arc::default(),
             default_limit,
             quota_url,
@@ -333,12 +408,9 @@ impl QuotaCache {
 
     /// Keep the limits the quota service gives in a file in `dir`, a directory
     /// of its own, so that the first write to a space after a restart need not
-    /// wait for it.
+    /// wait for it. Without a quota service, the file is only cleaned up.
     pub fn with_remembered_limits(mut self, dir: &Path) -> Self {
-        self.remembered = self
-            .quota_url
-            .is_some()
-            .then(|| RememberedLimits::open(dir));
+        self.remembered = Some(RememberedLimits::open(dir));
         self
     }
 
@@ -372,37 +444,58 @@ impl QuotaCache {
     /// must not deny writes). The first call for a space after a start waits
     /// for one bounded (`FETCH_TIMEOUT`) fetch, shared by concurrent callers,
     /// so paid limits above the env default apply from the first byte. Writes
-    /// avoid that wait through [`Self::limit_for_write`].
+    /// avoid that wait through [`Self::save_limit`].
     pub async fn get_limit(&self, space_id: &SpaceId) -> Option<ByteUnit> {
-        self.answered_limit(space_id).await.limit
+        let mut reader = SaveLimit {
+            arrived: None,
+            ..self.save_limit(space_id)
+        };
+        let known = reader.limit().await;
+        if known.confirmed {
+            return known.limit;
+        }
+        reader.answer().await.unwrap_or(known).limit
     }
 
-    /// As [`Self::get_limit`], also saying whether the limit is confirmed.
-    pub async fn answered_limit(&self, space_id: &SpaceId) -> WriteLimit {
-        self.resolve_storage_limit(space_id, true).await
-    }
-
-    /// As [`Self::answered_limit`], but without waiting when a limit from
-    /// before the restart is known: the lookup then runs alongside the write.
-    pub async fn limit_for_write(&self, space_id: &SpaceId) -> WriteLimit {
-        self.resolve_storage_limit(space_id, false).await
-    }
-
-    async fn resolve_storage_limit(&self, space_id: &SpaceId, wait: bool) -> WriteLimit {
+    /// The limit for one write. Call it when the write arrives; it looks
+    /// nothing up yet.
+    pub fn save_limit(&self, space_id: &SpaceId) -> SaveLimit<'_> {
         tinycloud_core::request_telemetry::observe_space(space_id);
-        let key = space_id.to_string();
-
-        {
-            let overrides = self.overrides.read().await;
-            if let Some(&limit) = overrides.get(&key) {
-                return WriteLimit::confirmed(Some(ByteUnit::Byte(limit)));
-            }
+        SaveLimit {
+            cache: self,
+            space: self.active_space(space_id.to_string()),
+            arrived: Some(Instant::now()),
+            deadline: None,
         }
+    }
 
-        if self.quota_url.is_none() || self.client.is_none() {
-            return WriteLimit::confirmed(self.default_limit);
+    fn active_space(&self, key: String) -> Arc<ActiveSpace> {
+        let mut active = self.active.lock().expect("active spaces lock");
+        if let Some(space) = active.get(&key).and_then(Weak::upgrade) {
+            return space;
         }
+        let space = Arc::new(ActiveSpace {
+            key: key.clone(),
+            lookup: std::sync::Mutex::new(LookupState::Idle),
+            active: self.active.clone(),
+        });
+        active.insert(key, Arc::downgrade(&space));
+        space
+    }
 
+    /// The limit that needs no quota service: an admin override, or the env
+    /// default if no service is configured.
+    async fn configured_limit(&self, key: &str) -> Option<WriteLimit> {
+        if let Some(&limit) = self.overrides.read().await.get(key) {
+            return Some(WriteLimit::confirmed(Some(ByteUnit::Byte(limit))));
+        }
+        (self.quota_url.is_none() || self.client.is_none())
+            .then(|| WriteLimit::confirmed(self.default_limit))
+    }
+
+    /// The limit known without waiting; a lookup starts if one is due. `None`
+    /// = nothing is known about this space.
+    async fn known_limit(&self, space: &Arc<ActiveSpace>) -> Option<WriteLimit> {
         // Borrow account metadata: a warm save needs no cloned plan string.
         let read = |entry: &RemoteEntry| {
             (
@@ -413,74 +506,56 @@ impl QuotaCache {
                 entry.unconfirmed,
             )
         };
-        let mut entry = self.remote.read().await.get(&key).map(read);
+        let mut entry = self.remote.read().await.get(&space.key).map(read);
         if entry.is_none() {
-            entry = self.recall(&key).await.as_ref().map(read);
+            entry = self.recall(space).await.as_ref().map(read);
         }
-        let Some((limit, fetched_at, stale, last_failure, unconfirmed)) = entry else {
-            let learned = self.fetch_and_record(&key).await.map(ByteUnit::Byte);
-            return WriteLimit::confirmed(learned.or(self.default_limit));
-        };
-        let Some(known) = limit.map(ByteUnit::Byte) else {
+        let (limit, fetched_at, stale, last_failure, unconfirmed) = entry?;
+        let Some(limit) = limit else {
             if fetched_at.elapsed() >= FAILURE_BACKOFF {
-                self.spawn_refresh(key);
+                self.look_up(space);
             }
-            return WriteLimit::confirmed(self.default_limit);
+            return Some(WriteLimit::confirmed(self.default_limit));
         };
         if should_spawn_refresh(
             stale,
             fetched_at.elapsed(),
             last_failure.map(|failure| failure.elapsed()),
         ) {
-            if wait && unconfirmed {
-                return self.lookup_answer(&key).await;
-            } else if self.spawn_refresh(key.clone()).is_none() && unconfirmed {
-                // A restart never sends more than MAX_LOOKUPS at once. If
-                // all slots are held, wait rather than serve an unconfirmed
-                // value without a lookup running for it.
-                return self.lookup_answer(&key).await;
-            }
+            self.look_up(space);
         }
-        WriteLimit {
-            limit: Some(known),
+        Some(WriteLimit {
+            limit: Some(ByteUnit::Byte(limit)),
             confirmed: !unconfirmed,
-        }
-    }
-
-    async fn lookup_answer(&self, key: &str) -> WriteLimit {
-        if let Some(limit) = self.fetch_and_record(key).await {
-            return WriteLimit::confirmed(Some(ByteUnit::Byte(limit)));
-        }
-        // The failure policy lives in record_fetch, not in this caller's
-        // pre-fetch snapshot: dropping an unconfirmed entry there restores
-        // the default here too.
-        let remote = self.remote.read().await;
-        let entry = remote.get(key);
-        WriteLimit {
-            limit: entry
-                .and_then(|e| e.quota.as_ref())
-                .map(|quota| ByteUnit::Byte(quota.limit_bytes))
-                .or(self.default_limit),
-            confirmed: entry.is_none_or(|entry| !entry.unconfirmed),
-        }
+        })
     }
 
     /// Cache the limit known before this start, if any, as a stale one.
-    async fn recall(&self, key: &str) -> Option<RemoteEntry> {
-        let limit_bytes = self.remembered.as_ref()?.get(key).await?;
+    async fn recall(&self, space: &ActiveSpace) -> Option<RemoteEntry> {
+        let remembered = self.remembered.as_ref()?;
+        remembered.loaded().await;
+        // Read under this lock, so that `forget_space` is either not yet
+        // through with this space or seen here.
         let mut remote = self.remote.write().await;
-        bound_remote(&mut remote, key);
-        let entry = remote.entry(key.to_string()).or_insert(RemoteEntry {
+        if space.is_forgotten() {
+            return None;
+        }
+        if let Some(entry) = remote.get(&space.key) {
+            return Some(entry.clone());
+        }
+        let entry = RemoteEntry {
             quota: Some(RemoteQuota {
-                limit_bytes,
+                limit_bytes: remembered.get(&space.key).await?,
                 account: None,
             }),
             fetched_at: Instant::now(),
             stale: true,
             last_failure: None,
             unconfirmed: true,
-        });
-        Some(entry.clone())
+        };
+        bound_remote(&mut remote, &space.key);
+        remote.insert(space.key.clone(), entry.clone());
+        Some(entry)
     }
 
     /// Report a write refused on an unconfirmed limit: count it in the log,
@@ -500,73 +575,76 @@ impl QuotaCache {
                 );
             }
         }
-        let key = space_id.to_string();
         let mut retrying = self.retrying.lock().expect("quota retrying lock");
-        if !retrying.insert(key.clone()) {
+        if retrying.len() >= MAX_REMOTE_ENTRIES {
             return;
         }
-        let cache = self.clone();
-        tokio::spawn(async move {
-            loop {
-                let mut failing = cache.retry_turn.lock().await;
-                if *failing {
-                    tokio::time::sleep(RETRY_INTERVAL).await;
-                }
-                let Some(mut lookup) = cache.lookup_if_unconfirmed(&key).await else {
-                    break;
-                };
-                *failing = lookup.changed().await.is_err() || lookup.borrow().is_none();
-            }
-            let mut retrying = cache.retrying.lock().expect("quota retrying lock");
-            retrying.remove(&key);
-        });
+        let asking = !retrying.is_empty();
+        retrying.insert(space_id.to_string());
+        if !asking {
+            tokio::spawn(self.clone().confirm_refused());
+        }
     }
 
-    /// Under the `remote` lock, so that [`Self::forget_space`] either sees the
-    /// lookup or has already removed the entry.
-    async fn lookup_if_unconfirmed(&self, key: &str) -> Option<watch::Receiver<Option<u64>>> {
+    /// Ask the quota service about the spaces in `retrying` until it has
+    /// answered for each.
+    async fn confirm_refused(self) {
+        let mut answering = false;
+        for round in 0_usize.. {
+            if !answering {
+                tokio::time::sleep(RETRY_INTERVAL).await;
+            }
+            let mut spaces = self.still_unconfirmed().await;
+            if spaces.is_empty() {
+                return;
+            }
+            if !answering {
+                // In turn, so that one space it fails for does not hide that
+                // it answers for the others.
+                spaces = vec![spaces.swap_remove(round % spaces.len())];
+            }
+            let lookups: Vec<_> = spaces.iter().filter_map(|s| self.look_up(s)).collect();
+            answering = false;
+            for mut lookup in lookups {
+                let answer = lookup.answer.wait_for(Option::is_some).await;
+                answering |= answer.is_ok_and(|a| a.is_some_and(|a| a.limit.is_some()));
+            }
+        }
+    }
+
+    /// Drop the spaces from `retrying` that need no lookup any more. When none
+    /// is left, [`Self::confirm_refused`] ends and the next refusal starts it.
+    async fn still_unconfirmed(&self) -> Vec<Arc<ActiveSpace>> {
+        // Under this lock, so that `forget_space` sees the spaces returned.
         let remote = self.remote.read().await;
-        remote.get(key).filter(|entry| entry.unconfirmed)?;
-        self.spawn_refresh(key.to_string())
+        let mut retrying = self.retrying.lock().expect("quota retrying lock");
+        retrying.retain(|key| remote.get(key).is_some_and(|entry| entry.unconfirmed));
+        retrying
+            .iter()
+            .map(|key| self.active_space(key.clone()))
+            .collect()
     }
 
     /// Erase what is known about a space: its remembered limit on disk, its
-    /// limit in memory and its admin override. Waits for a running lookup
-    /// (`FETCH_TIMEOUT` at most), so that it cannot bring the entry back; the
+    /// limit in memory and its admin override. Writes and lookups that began
+    /// before cannot bring any of it back, whatever they learn later; the
     /// caller prevents new ones. `Ok` when there is nothing to erase. On `Err`
     /// the limit may still be on disk: call again.
     pub async fn forget_space(&self, space_id: &SpaceId) -> std::io::Result<()> {
         let key = space_id.to_string();
-        loop {
-            if let Some(mut lookup) = self.running_lookup(&key) {
-                if lookup.changed().await.is_err() {
-                    // It ended without cleaning up after itself.
-                    self.inflight
-                        .lock()
-                        .expect("quota inflight lock")
-                        .remove(&key);
-                }
-                continue;
-            }
+        {
             let mut remote = self.remote.write().await;
-            if self.running_lookup(&key).is_none() {
-                remote.remove(&key);
-                // Also discard a cold lookup already waiting for a slot.
-                self.generations
-                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                break;
+            let before = self.active.lock().expect("active spaces lock").remove(&key);
+            if let Some(space) = before.and_then(|space| space.upgrade()) {
+                *space.lookup() = LookupState::Forgotten;
             }
+            remote.remove(&key);
         }
         self.overrides.write().await.remove(&key);
         match &self.remembered {
             Some(remembered) => remembered.forget(&key).await,
             None => Ok(()),
         }
-    }
-
-    fn running_lookup(&self, key: &str) -> Option<watch::Receiver<Option<u64>>> {
-        let inflight = self.inflight.lock().expect("quota inflight lock");
-        inflight.get(key).cloned()
     }
 
     /// The account totals billing last reported for this space's owner, if
@@ -580,68 +658,77 @@ impl QuotaCache {
             .and_then(|q| q.account.clone())
     }
 
-    /// Wait for a lookup of this space, the one in flight or a new one.
-    /// `None` = it failed.
-    async fn fetch_and_record(&self, key: &str) -> Option<u64> {
-        let generation = generation_of(&self.generations, key);
-        let mut lookup = match self.spawn_refresh(key.to_string()) {
-            Some(lookup) => lookup,
-            None => {
-                let slot = self.lookup_slots.clone().acquire_owned().await.ok()?;
-                self.start_lookup(key.to_string(), slot, generation)?
-            }
-        };
-        lookup.changed().await.ok()?;
-        let limit = *lookup.borrow();
-        limit
-    }
-
-    /// Look a space's limit up in the background and record the outcome,
-    /// deduplicating concurrent lookups for the same space.
-    fn spawn_refresh(&self, key: String) -> Option<watch::Receiver<Option<u64>>> {
-        if let Some(lookup) = self.running_lookup(&key) {
-            return Some(lookup);
-        }
-        let slot = self.lookup_slots.clone().try_acquire_owned().ok()?;
-        let generation = generation_of(&self.generations, &key);
-        self.start_lookup(key, slot, generation)
-    }
-
-    fn start_lookup(
-        &self,
-        key: String,
-        slot: tokio::sync::OwnedSemaphorePermit,
-        generation: u64,
-    ) -> Option<watch::Receiver<Option<u64>>> {
+    /// Look a space's limit up in the background and record the outcome, or
+    /// return the lookup already under way for it. `None` if there can be none.
+    fn look_up(&self, space: &Arc<ActiveSpace>) -> Option<Lookup> {
         let (client, url) = (self.client.clone()?, self.quota_url.clone()?);
-        let (answer, lookup) = watch::channel(None);
+        let (answered, answer) = watch::channel(None);
+        let lookup = Lookup {
+            answer,
+            awaited: Arc::default(),
+        };
         {
-            let mut inflight = self.inflight.lock().expect("quota inflight lock");
-            if let Some(running) = inflight.get(&key) {
-                return Some(running.clone());
+            let mut state = space.lookup();
+            match &*state {
+                LookupState::Forgotten => return None,
+                LookupState::Running(running) if !running.died() => return Some(running.clone()),
+                _ => {}
             }
-            inflight.insert(key.clone(), lookup.clone());
+            if self.active.lock().expect("active spaces lock").len() > MAX_REMOTE_ENTRIES {
+                return None;
+            }
+            *state = LookupState::Running(lookup.clone());
         }
-        let remote = self.remote.clone();
-        let generations = self.generations.clone();
-        let inflight = self.inflight.clone();
-        let remembered = self.remembered.clone();
-        let secret = self.service_secret.clone();
         // Correlate the deferred HTTP fetch without retaining the request's DB
         // counters: a cache refresh is not synchronous request DB work.
         let request_id = self.propagated_request_id();
+        let (cache, space, mine) = (self.clone(), space.clone(), lookup.clone());
         tokio::spawn(async move {
-            let _slot = slot;
-            let fetched = fetch_remote(&client, &url, secret.as_deref(), &key, request_id).await;
-            let limit = fetched.as_ref().map(|q| q.limit_bytes);
-            let recorded = record_fetch(&remote, &generations, &key, generation, fetched).await;
-            if let (true, Some(limit), Some(remembered)) = (recorded, limit, remembered) {
-                remembered.put(&key, limit).await;
-            }
-            inflight.lock().expect("quota inflight lock").remove(&key);
-            answer.send_replace(limit);
+            let _slot = tokio::select! {
+                slot = cache.background_lookups.acquire() => slot,
+                slot = async {
+                    mine.awaited.notified().await;
+                    cache.awaited_lookups.acquire().await
+                } => slot,
+            };
+            let asked_at = Instant::now();
+            let secret = cache.service_secret.as_deref();
+            let fetched = fetch_remote(&client, &url, secret, &space.key, request_id).await;
+            let limit = fetched.as_ref().map(|quota| quota.limit_bytes);
+            cache.record(&space, &mine, asked_at, fetched).await;
+            answered.send_replace(Some(Answer { asked_at, limit }));
         });
         Some(lookup)
+    }
+
+    /// Record what `lookup` learned, in memory and to be remembered, unless it
+    /// was invalidated since it began.
+    async fn record(
+        &self,
+        space: &ActiveSpace,
+        lookup: &Lookup,
+        asked_at: Instant,
+        fetched: Option<RemoteQuota>,
+    ) {
+        if let Some(remembered) = &self.remembered {
+            remembered.loaded().await;
+        }
+        // Held until all is stored: invalidating takes it too.
+        let mut remote = self.remote.write().await;
+        {
+            let mut state = space.lookup();
+            match &*state {
+                LookupState::Running(it) if it.answer.same_channel(&lookup.answer) => {
+                    *state = LookupState::Idle;
+                }
+                _ => return,
+            }
+        }
+        let limit = fetched.as_ref().map(|quota| quota.limit_bytes);
+        record_fetch(&mut remote, &space.key, asked_at, fetched);
+        if let (Some(limit), Some(remembered)) = (limit, &self.remembered) {
+            remembered.put(&space.key, limit).await;
+        }
     }
 
     /// Set an admin override. In-memory only: overrides are lost on restart.
@@ -658,10 +745,17 @@ impl QuotaCache {
         let key = space_id.to_string();
         let had_override = self.overrides.write().await.remove(&key).is_some();
         let mut remote = self.remote.write().await;
-        // Bumped under the remote write lock so `record_fetch` observes the
-        // new generation before it can install an older fetch's result.
-        self.generations
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        // Under the remote write lock, so that a running lookup of this space
+        // cannot install an answer from before the change.
+        let space = self
+            .active
+            .lock()
+            .expect("active spaces lock")
+            .get(&key)
+            .cloned();
+        if let Some(space) = space.and_then(|space| space.upgrade()) {
+            *space.lookup() = LookupState::Idle;
+        }
         let had_remote = match remote.get_mut(&key) {
             Some(entry) => {
                 entry.stale = true;
@@ -780,36 +874,82 @@ async fn fetch_remote(
     }
 }
 
+impl SaveLimit<'_> {
+    /// The limit to check the write against. Waits only if none is known.
+    pub async fn limit(&mut self) -> WriteLimit {
+        if let Some(limit) = self.cache.configured_limit(&self.space.key).await {
+            return limit;
+        }
+        if let Some(limit) = self.cache.known_limit(&self.space).await {
+            return limit;
+        }
+        if let Some(limit) = self.answer().await {
+            return limit;
+        }
+        if self.space.is_forgotten() {
+            // The space was erased under this write: have it retried.
+            return WriteLimit {
+                limit: Some(ByteUnit::Byte(0)),
+                confirmed: false,
+            };
+        }
+        WriteLimit::confirmed(self.cache.default_limit)
+    }
+
+    /// What the quota service says, for a write that the limit it has, not
+    /// `confirmed`, would refuse. If this is not `confirmed` either and still
+    /// refuses it, ask again. `None` = no answer: it failed lately, or this
+    /// write has waited [`FETCH_TIMEOUT`] in all.
+    pub async fn answer(&mut self) -> Option<WriteLimit> {
+        let mut backing_off = false;
+        if let Some(entry) = self.cache.remote.read().await.get(&self.space.key) {
+            let answered = !entry.stale && !entry.unconfirmed;
+            if let (true, Some(quota)) = (answered, &entry.quota) {
+                if Some(entry.fetched_at) >= self.arrived {
+                    return Some(WriteLimit::confirmed(Some(quota.limit_bytes.into())));
+                }
+            }
+            let failure = entry.last_failure.map(|failure| failure.elapsed());
+            backing_off = failure.is_some_and(|elapsed| elapsed < FAILURE_BACKOFF);
+        }
+        let mut lookup = if backing_off {
+            self.space.running()?
+        } else {
+            self.cache.look_up(&self.space)?
+        };
+        lookup.awaited.notify_one();
+        let deadline = *self
+            .deadline
+            .get_or_insert_with(|| tokio::time::Instant::now() + FETCH_TIMEOUT);
+        let answer = lookup.answer.wait_for(Option::is_some);
+        let answer = (*tokio::time::timeout_at(deadline, answer).await.ok()?.ok()?)?;
+        Some(WriteLimit {
+            limit: Some(answer.limit?.into()),
+            confirmed: Some(answer.asked_at) >= self.arrived,
+        })
+    }
+}
+
 /// Record a fetch outcome. A failure never erases a previously known limit:
 /// the old value stays (marked refreshed-at-now, still stale) so writes keep
 /// using the last-known limit rather than snapping to the env default.
-///
-/// `generation` is the invalidation generation captured when the fetch
-/// started; if `remove_limit` has run since, the outcome is discarded so the
-/// invalidation's stale mark survives and the next read refetches. Returns
-/// whether it was recorded.
-async fn record_fetch(
-    remote: &Arc<RwLock<HashMap<String, RemoteEntry>>>,
-    generations: &Generations,
+fn record_fetch(
+    remote: &mut HashMap<String, RemoteEntry>,
     key: &str,
-    generation: u64,
+    asked_at: Instant,
     fetched: Option<RemoteQuota>,
-) -> bool {
-    let mut guard = remote.write().await;
-    if generation_of(generations, key) != generation {
-        return false;
-    }
+) {
     let entry = match fetched {
         Some(quota) => RemoteEntry {
             quota: Some(quota),
-            fetched_at: Instant::now(),
+            fetched_at: asked_at,
             stale: false,
             last_failure: None,
             unconfirmed: false,
         },
         // This also keeps a limit from before the restart. To fall back to the
         // env default there instead, drop `unconfirmed` entries here.
-        None => match guard.remove(key).filter(|e| e.quota.is_some()) {
+        None => match remote.remove(key).filter(|e| e.quota.is_some()) {
             Some(previous) => RemoteEntry {
                 fetched_at: Instant::now(),
                 stale: true,
@@ -825,9 +965,8 @@ async fn record_fetch(
             },
         },
     };
-    bound_remote(&mut guard, key);
-    guard.insert(key.to_string(), entry);
-    true
+    bound_remote(remote, key);
+    remote.insert(key.to_string(), entry);
 }
 
 /// Evict a tenth at a time, longest untouched first, to amortize selection.
@@ -1063,7 +1202,7 @@ mod test {
         let sid = space(1);
         let key = sid.to_string();
         cache.seed_remote(&key, Some(500), false).await;
-        record_fetch(&cache.remote, &cache.generations, &key, 0, None).await;
+        record_fetch(&mut *cache.remote.write().await, &key, Instant::now(), None);
 
         assert_eq!(cache.get_limit(&sid).await, Some(ByteUnit::Byte(500)));
         assert!(
@@ -1169,7 +1308,7 @@ mod test {
         let key = sid.to_string();
         cache.seed_remote(&key, Some(500), false).await;
         // Simulate a refresh failing after a value was known.
-        record_fetch(&cache.remote, &cache.generations, &key, 0, None).await;
+        record_fetch(&mut *cache.remote.write().await, &key, Instant::now(), None);
         assert_eq!(cache.remote_entry(&key).await, Some((Some(500), true)));
         assert_eq!(cache.get_limit(&sid).await, Some(ByteUnit::Byte(500)));
     }
@@ -1216,15 +1355,14 @@ mod test {
         let key = sid.to_string();
         cache.seed_remote(&key, Some(300), true).await;
 
-        let refreshing = cache.clone();
-        let refresh_key = key.clone();
-        let fetch = tokio::spawn(async move { refreshing.fetch_and_record(&refresh_key).await });
+        let mut fetch = cache.look_up(&cache.active_space(key.clone())).unwrap();
         accepted_rx.await.expect("fetch reached the server");
 
         // Invalidate while the fetch is pending, then let the fetch finish.
         assert!(cache.remove_limit(&sid).await);
         release_tx.send(()).ok();
-        fetch.await.expect("fetch task");
+        let answer = fetch.answer.wait_for(Option::is_some).await;
+        assert_eq!(answer.expect("fetch task").unwrap().limit, Some(500));
         server.await.expect("server task");
 
         // The late 500 must not replace the entry or clear its stale mark.
@@ -1233,24 +1371,17 @@ mod test {
 
     #[tokio::test]
     async fn fetch_started_after_removal_is_recorded() {
-        let cache = QuotaCache::new(Some(ByteUnit::Byte(100)), Some(DEAD_URL.into()));
+        let (url, _, release, server) =
+            restart_tests::held_service(r#"{"storage_limit_bytes":700}"#, 200).await;
+        let cache = QuotaCache::new(Some(ByteUnit::Byte(100)), Some(url));
         let sid = space(1);
         let key = sid.to_string();
         cache.seed_remote(&key, Some(300), false).await;
         cache.remove_limit(&sid).await;
-        let generation = generation_of(&cache.generations, &key);
-        let quota = RemoteQuota {
-            limit_bytes: 700,
-            account: None,
-        };
-        record_fetch(
-            &cache.remote,
-            &cache.generations,
-            &key,
-            generation,
-            Some(quota),
-        )
-        .await;
+        release.send(()).unwrap();
+        let mut fetch = cache.look_up(&cache.active_space(key.clone())).unwrap();
+        fetch.answer.wait_for(Option::is_some).await.unwrap();
+        server.await.unwrap();
         assert_eq!(cache.remote_entry(&key).await, Some((Some(700), false)));
     }
 

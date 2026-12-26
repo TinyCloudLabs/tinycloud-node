@@ -1,5 +1,7 @@
 use super::*;
-use crate::quota::restart_tests::{held_service, remember_for};
+use crate::quota::restart_tests::{
+    answered_limit, held_service, limit_for_write, remember_for, Billing, Reply,
+};
 use rocket::http::{ContentType, Header};
 use rocket::local::asynchronous::Client;
 
@@ -97,7 +99,7 @@ async fn kv_remembered_limit_admits_but_never_refuses_on_its_own() -> Result<()>
         // as a returned number, but by a second write through /invoke.
         if name == "ordinary" {
             let quota = client.rocket().state::<QuotaCache>().unwrap();
-            quota.answered_limit(&sid).await;
+            answered_limit(quota, &sid).await;
             assert_eq!(quota.get_limit(&sid).await.map(|l| l.as_u64()), Some(1));
             let refused = client
                 .post("/invoke")
@@ -165,7 +167,7 @@ async fn kv_a_failed_confirmation_is_retryable_and_the_node_keeps_asking() -> Re
     let quota = client.rocket().state::<QuotaCache>().unwrap();
     timeout(Duration::from_secs(5), async {
         loop {
-            if quota.limit_for_write(&sid).await.confirmed {
+            if limit_for_write(quota, &sid).await.confirmed {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -259,5 +261,44 @@ async fn ordinary_concurrent_first_saves_to_one_space_share_a_lookup() -> Result
         );
     }
     server.await?;
+    Ok(())
+}
+
+/// The space is not full, but this body is larger than what the old limit
+/// leaves: that too must ask before it refuses. Then an upgrade that lands
+/// while a lookup is under way counts for the save that follows it.
+#[tokio::test]
+async fn kv_a_body_too_big_for_the_old_limit_waits_for_an_answer_as_new_as_the_save() -> Result<()>
+{
+    let (setup, _dirs) = kv_setup("body-size").await?;
+    let sid = setup.space.clone();
+    let old = setup.used + 5;
+    let auth = |n| sql_invocation_header(&setup, "tinycloud.kv/put", n);
+    let (before, after) = (auth("before")?, auth("after")?);
+    let billing = Billing::new(Reply::Limit(old), 1500).await;
+    let dir = TempDir::new()?;
+    let quota = QuotaCache::new(None, Some(billing.url.clone())).with_remembered_limits(dir.path());
+    remember_for(&quota, &sid, old).await;
+    let client = Client::tracked(metered_sql_rocket_with_quota(setup, quota)).await?;
+    let save = |auth| {
+        client
+            .post("/invoke")
+            .header(Header::new("Authorization", auth))
+            .header(Header::new("Content-Length", "12"))
+            .body("allowed data")
+            .dispatch()
+    };
+    let (before, after) = tokio::join!(save(before), async {
+        billing.asked(1).await;
+        billing.now(Reply::Limit(u64::MAX), 0);
+        save(after).await
+    });
+    assert_eq!(before.status(), Status::PayloadTooLarge);
+    assert_eq!(
+        after.status(),
+        Status::Ok,
+        "{:?}",
+        after.into_string().await
+    );
     Ok(())
 }

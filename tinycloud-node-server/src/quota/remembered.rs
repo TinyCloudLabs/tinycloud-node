@@ -19,14 +19,16 @@ use tinycloud_core::sql::durability::{FreeSpace, StatvfsFreeSpace};
 
 const FILE_NAME: &str = "limits";
 /// Spaces kept in the file; beyond it the oldest entries go first. The file
-/// is at most 4.8 MB, twice that while it is being replaced.
-const MAX_ENTRIES: usize = 100_000;
+/// is at most 480,032 bytes, twice that while it is being replaced.
+const MAX_ENTRIES: usize = 10_000;
 /// An entry older than this is ignored and removed.
 const MAX_AGE_SECS: u64 = 7 * DAY_SECS;
 const DAY_SECS: u64 = 24 * 60 * 60;
-const WRITE_INTERVAL: Duration = Duration::from_secs(60);
-/// The file is not written when less than this is free: the filesystem may
-/// hold data that matters, such as the deletion ledger.
+/// How often the file is brought up to date, if anything changed, and removed
+/// if the disk has become too full for it.
+const UPDATE_INTERVAL: Duration = Duration::from_secs(10);
+/// With less than this free there is no file: the filesystem may hold data
+/// that matters, such as the deletion ledger.
 const MIN_FREE_BYTES: u64 = 64 * 1024 * 1024;
 const CHECKSUM_LEN: usize = 32;
 const RECORD_LEN: usize = 48;
@@ -56,7 +58,7 @@ pub(super) struct RememberedLimits {
 
 impl RememberedLimits {
     /// Read the file in `dir`, a directory of its own, and keep it up to date
-    /// in the background, at most one write per [`WRITE_INTERVAL`].
+    /// in the background, at most one write per [`UPDATE_INTERVAL`].
     pub(super) fn open(dir: &Path) -> Arc<Self> {
         Self::open_with(dir, Box::new(StatvfsFreeSpace))
     }
@@ -77,10 +79,7 @@ impl RememberedLimits {
         let reader = limits.clone();
         tokio::task::spawn_blocking(move || {
             let path = &reader.path;
-            if let Some(dir) = path.parent() {
-                let _ = std::fs::create_dir_all(dir);
-                let _ = remove_unfinished_writes(dir);
-            }
+            let _ = remove_unfinished_writes(reader.dir());
             let (entries, dirty) = match read(path) {
                 Ok(entries) => (entries, false),
                 Err(error) if error.kind() == io::ErrorKind::NotFound => (HashMap::new(), false),
@@ -92,14 +91,16 @@ impl RememberedLimits {
         let writer = Arc::downgrade(&limits);
         tokio::spawn(async move {
             loop {
-                tokio::time::sleep(WRITE_INTERVAL).await;
-                let Some(limits) = writer.upgrade() else {
-                    return;
-                };
-                limits.loaded().await;
-                if limits.run(|limits| limits.write()).await.is_err() {
-                    tracing::debug!("storage limits not kept for the next start; will retry");
+                {
+                    let Some(limits) = writer.upgrade() else {
+                        return;
+                    };
+                    limits.loaded().await;
+                    if limits.run(|limits| limits.update()).await.is_err() {
+                        tracing::debug!("remembered storage limits not updated; will retry");
+                    }
                 }
+                tokio::time::sleep(UPDATE_INTERVAL).await;
             }
         });
         limits
@@ -163,57 +164,53 @@ impl RememberedLimits {
             }
         }
         let writing = self.writing();
-        if let Some(dir) = self.path.parent() {
-            remove_unfinished_writes(dir)?;
-        }
-        if self.write_locked(&writing).is_ok() {
-            return Ok(());
-        }
-        // No room for a new file. Giving up the old one needs none, and the
-        // next background write brings the other spaces back.
-        match std::fs::remove_file(&self.path) {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-            Err(error) => Err(error),
-            Ok(()) => match self.path.parent() {
-                Some(dir) => crate::private_file::sync_dir(dir).map_err(io::Error::other),
-                None => Ok(()),
-            },
-        }
+        // One may hold the space even if the file does not.
+        remove_unfinished_writes(self.dir())?;
+        self.update_locked(&writing)
     }
 
     #[cfg(test)]
     pub(super) async fn flush_for_test(self: &Arc<Self>) -> io::Result<()> {
         self.loaded().await;
-        self.run(|limits| limits.write()).await
+        self.run(|limits| limits.update()).await
     }
 
-    /// Bring the file up to date, dropping expired and surplus entries.
-    fn write(&self) -> io::Result<()> {
-        self.write_locked(&self.writing())
+    /// Bring the file up to date, dropping expired and surplus entries. On `Ok`
+    /// it holds what is in memory, or there is none: no room for it, or it could
+    /// not be replaced. A file that is out of date is worth less than its space.
+    fn update(&self) -> io::Result<()> {
+        self.update_locked(&self.writing())
     }
 
-    fn write_locked(&self, _writing: &MutexGuard<'_, ()>) -> io::Result<()> {
+    fn update_locked(&self, _writing: &MutexGuard<'_, ()>) -> io::Result<()> {
         let records = {
             let mut state = self.state();
             state.prune(unix_now());
-            if !std::mem::take(&mut state.dirty) {
-                return Ok(());
-            }
-            encode(&state.entries)
+            std::mem::take(&mut state.dirty).then(|| encode(&state.entries))
         };
-        let written = self.replace_file(&records);
-        if written.is_err() {
-            self.state().dirty = true;
+        if self.has_room() {
+            match records {
+                None => return Ok(()),
+                Some(records) if self.replace_file(&records).is_ok() => return Ok(()),
+                Some(_) => {}
+            }
         }
-        written
+        self.state().dirty = true;
+        self.remove_file()
+    }
+
+    fn has_room(&self) -> bool {
+        // The directory is created by the first write.
+        let free = match (self.disk.free_bytes(self.dir()), self.dir().parent()) {
+            (Err(_), Some(parent)) => self.disk.free_bytes(parent),
+            (free, _) => free,
+        };
+        free.is_ok_and(|free| free >= MIN_FREE_BYTES)
     }
 
     fn replace_file(&self, records: &[u8]) -> io::Result<()> {
-        let dir = self.path.parent().unwrap_or(Path::new("."));
-        remove_unfinished_writes(dir)?;
-        if self.disk.free_bytes(dir)? < MIN_FREE_BYTES {
-            return Err(io::Error::other("too little free disk space"));
-        }
+        std::fs::create_dir_all(self.dir())?;
+        remove_unfinished_writes(self.dir())?;
         crate::private_file::write_private_file_atomic_with(&self.path, |file| {
             file.write_all(&Sha256::digest(records))?;
             file.write_all(records)
@@ -221,7 +218,22 @@ impl RememberedLimits {
         .map_err(io::Error::other)
     }
 
-    async fn loaded(&self) {
+    fn remove_file(&self) -> io::Result<()> {
+        remove_unfinished_writes(self.dir())?;
+        match std::fs::remove_file(&self.path) {
+            Ok(()) => crate::private_file::sync_dir(self.dir()).map_err(io::Error::other),
+            Err(error) if certainly_absent(&error, self.dir()) => Ok(()),
+            // Not the file this module writes: it holds no entry.
+            Err(_) if std::fs::symlink_metadata(&self.path).is_ok_and(|it| it.is_dir()) => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn dir(&self) -> &Path {
+        self.path.parent().unwrap_or(Path::new("."))
+    }
+
+    pub(super) async fn loaded(&self) {
         let mut ready = self.ready.clone();
         let _ = ready.wait_for(|loaded| *loaded).await;
     }
@@ -319,13 +331,23 @@ fn read(path: &Path) -> io::Result<HashMap<SpaceHash, Entry>> {
         .collect())
 }
 
+/// Whether an error says that there is no file in `dir`. A link that leads
+/// nowhere may lead somewhere again later.
+fn certainly_absent(error: &io::Error, dir: &Path) -> bool {
+    match error.kind() {
+        io::ErrorKind::NotADirectory => true,
+        io::ErrorKind::NotFound => !dir.is_symlink() || dir.exists(),
+        _ => false,
+    }
+}
+
 /// A crash during a write leaves its temp file, which takes room and may hold
 /// a space that has been forgotten since.
 fn remove_unfinished_writes(dir: &Path) -> io::Result<()> {
     let prefix = format!(".{FILE_NAME}.tmp-");
     let files = match std::fs::read_dir(dir) {
         Ok(files) => files,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) if certainly_absent(&error, dir) => return Ok(()),
         Err(error) => return Err(error),
     };
     for file in files {
@@ -502,7 +524,7 @@ mod tests {
         limits.put("b", 2).await;
         let background = {
             let limits = limits.clone();
-            tokio::spawn(async move { limits.run(|limits| limits.write()).await })
+            tokio::spawn(async move { limits.run(|limits| limits.update()).await })
         };
         arrival.await.unwrap(); // The old snapshot is held under the write lock.
         let forgetting = {
@@ -525,50 +547,91 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn without_disk_headroom_nothing_is_written_but_a_space_can_be_forgotten() {
+    async fn a_disk_that_fills_up_gets_the_room_of_the_file_back() {
         let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE_NAME);
+        let soon_expired = unix_now() - MAX_AGE_SECS + 1;
+        write_file(
+            dir.path(),
+            &[("a", 1, unix_now()), ("old", 2, soon_expired)],
+        );
         let free = Arc::new(AtomicU64::new(MIN_FREE_BYTES));
         let limits = RememberedLimits::open_with(dir.path(), Box::new(Disk(free.clone())));
-        limits.put("a", 1).await;
-        limits.put("b", 2).await;
-        limits.flush_for_test().await.unwrap();
+        limits.loaded().await;
+        assert!(path.exists());
         free.store(MIN_FREE_BYTES - 1, Ordering::SeqCst);
-        limits.put("c", 3).await;
-        assert!(limits.flush_for_test().await.is_err());
-        assert!(!on_disk(dir.path(), "c"));
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        // One step of the background task, with nothing new to write.
+        let _ = limits.flush_for_test().await;
+        assert!(!path.exists(), "and with it the expired entry");
         assert_eq!(
-            limits.get("c").await,
-            Some(3),
+            limits.get("a").await,
+            Some(1),
             "still known to this process"
         );
+        limits.put("b", 2).await;
         limits.forget("a").await.unwrap();
-        assert!(!on_disk(dir.path(), "a"));
+        assert!(!path.exists());
         free.store(MIN_FREE_BYTES, Ordering::SeqCst);
         limits.flush_for_test().await.unwrap();
-        assert!(!on_disk(dir.path(), "a"));
-        assert!(on_disk(dir.path(), "b") && on_disk(dir.path(), "c"));
+        assert!(on_disk(dir.path(), "b"));
+        assert!(!on_disk(dir.path(), "a") && !on_disk(dir.path(), "old"));
+    }
+
+    /// The same without anyone asking for it.
+    #[tokio::test]
+    async fn the_background_task_removes_the_file_from_a_full_disk_within_seconds() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE_NAME);
+        write_file(dir.path(), &[("a", 1, unix_now())]);
+        let free = Arc::new(AtomicU64::new(MIN_FREE_BYTES));
+        let _limits = RememberedLimits::open_with(dir.path(), Box::new(Disk(free.clone())));
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(path.exists());
+        free.store(MIN_FREE_BYTES - 1, Ordering::SeqCst);
+        let filled = std::time::Instant::now();
+        while path.exists() {
+            assert!(filled.elapsed() < Duration::from_secs(20));
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
     }
 
     #[tokio::test]
-    async fn a_file_that_can_be_neither_replaced_nor_removed_fails_forgetting() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join(FILE_NAME);
-        std::fs::create_dir(&path).unwrap();
-        let limits = RememberedLimits::open(dir.path());
-        limits.put("a", 1).await;
-        assert!(limits.flush_for_test().await.is_err());
-        assert_eq!(limits.get("a").await, Some(1));
-        assert!(limits.forget("a").await.is_err(), "the caller must retry");
-        std::fs::remove_dir(&path).unwrap();
-        limits.forget("a").await.unwrap();
-        assert!(!on_disk(dir.path(), "a"));
+    async fn what_cannot_be_removed_fails_forgetting_unless_it_can_hold_no_entry() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("storage-limits");
+        let forget = || async { RememberedLimits::open(&dir).forget("a").await };
+        std::fs::write(&dir, "a file where the directory should be").unwrap();
+        forget().await.unwrap();
+        std::fs::remove_file(&dir).unwrap();
+        forget().await.unwrap();
+        assert!(!dir.exists(), "nothing to keep, nothing created");
+
+        std::fs::create_dir_all(dir.join(FILE_NAME)).unwrap();
+        forget().await.unwrap();
+        std::fs::remove_dir(dir.join(FILE_NAME)).unwrap();
+
+        // A leftover that cannot be removed; the caller must retry.
+        let stuck = dir.join(format!(".{FILE_NAME}.tmp-1-0"));
+        std::fs::create_dir(&stuck).unwrap();
+        assert!(forget().await.is_err());
+        std::fs::remove_dir(&stuck).unwrap();
+        forget().await.unwrap();
+
+        // The file may be where the link leads, once that is there again.
+        #[cfg(unix)]
+        {
+            std::fs::remove_dir_all(&dir).unwrap();
+            std::os::unix::fs::symlink(root.path().join("elsewhere"), &dir).unwrap();
+            assert!(forget().await.is_err());
+        }
     }
 
     /// `TINYCLOUD_TEST_SMALL_DISK` names an empty directory on a filesystem of
     /// its own of at most 1 MiB, e.g. a tmpfs.
     #[tokio::test]
     #[ignore = "needs a small filesystem in TINYCLOUD_TEST_SMALL_DISK"]
-    async fn a_really_full_disk_is_survived_and_leaves_no_partial_file() {
+    async fn a_really_full_disk_is_survived_and_gets_the_room_back() {
         let root = PathBuf::from(std::env::var("TINYCLOUD_TEST_SMALL_DISK").unwrap());
         let dir = root.join("storage-limits");
         // Past the headroom check, so that the writes themselves fail.
@@ -582,22 +645,17 @@ mod tests {
         for n in 0..1000_u64 {
             limits.put(&n.to_string(), n).await;
         }
-        let normal = RememberedLimits::open(&dir);
-        normal.put("new", 1).await;
-        assert!(normal.flush_for_test().await.is_err());
-        let error = limits.flush_for_test().await.unwrap_err();
-        assert!(error.to_string().contains("write"), "{error}");
-        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "no temp file");
-        assert!(on_disk(&dir, "a"), "the old file is intact");
-        assert_eq!(
-            RememberedLimits::open_with(&dir, roomy()).get("a").await,
-            Some(1)
-        );
+        // The write fails, and the file it was to replace makes room for others.
+        limits.flush_for_test().await.unwrap();
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+        filler.write_all(&[0; 1]).unwrap();
+        assert_eq!(limits.get("a").await, Some(1));
         limits.forget("a").await.unwrap();
-        assert!(!on_disk(&dir, "a"));
+        while filler.write_all(&[0; 1]).is_ok() {}
+        limits.forget("1").await.unwrap();
         drop(filler);
         std::fs::remove_file(root.join("filler")).unwrap();
         limits.flush_for_test().await.unwrap();
-        assert!(on_disk(&dir, "999") && !on_disk(&dir, "a"));
+        assert!(on_disk(&dir, "999") && !on_disk(&dir, "a") && !on_disk(&dir, "1"));
     }
 }
