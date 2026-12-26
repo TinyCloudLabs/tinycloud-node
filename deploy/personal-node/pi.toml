@@ -1,0 +1,17 @@
+[global]
+log_level = "normal"
+port = 8000
+
+[global.storage]
+datadir = "/srv/tinycloud/data"
+staging = "FileSystem"
+
+[global.storage.blocks]
+type = "Local"
+
+[global.storage.sql]
+synchronous = "full"
+
+[global.keys]
+type = "Static"
+# The service loads the secret from its encrypted systemd credential.
