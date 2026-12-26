@@ -3828,11 +3828,9 @@ mod tests {
                 artifact_bytes: 64 << 20,
                 account_bytes: 256 << 20,
             }));
-        SeaOrmDatabaseArtifactRepository::new(fixture.conn.clone())
-            .with_chunk_limits(repo.chunk_limits)
-            .configure_chunked_storage()
-            .await
-            .unwrap();
+        let collector = SeaOrmDatabaseArtifactRepository::new(fixture.conn.clone())
+            .with_chunk_limits(repo.chunk_limits);
+        collector.configure_chunked_storage().await.unwrap();
         let space = "tinycloud:pkh:eip155:1:0x0000000000000000000000000000000000000001:trips";
         let taken = || std::mem::take(&mut *steps.lock().unwrap());
 
@@ -3859,6 +3857,11 @@ mod tests {
                 .unwrap();
             assert_eq!(taken(), expected);
             expected = vec!["state", "reserve", "chunk and seal", "publish", "free"];
+            // The next save finds nothing left over from this one.
+            collector
+                .reap_unused_parts_after_lock_timeouts(16)
+                .await
+                .unwrap();
         }
         // Three chunks over a one-chunk checkpoint and its WAL.
         repo.save_snapshot(
@@ -3915,6 +3918,9 @@ mod tests {
         {
             meta = repo
                 .save_wal_snapshot("sql", space, "main", snapshot(&[2; 64]), derived(&meta))
+                .await
+                .unwrap();
+            repo.reap_unused_parts_after_lock_timeouts(16)
                 .await
                 .unwrap();
             // A thread with its own runtime and connections that parks for
@@ -3976,6 +3982,9 @@ mod tests {
                 .unwrap();
             meta = repo
                 .save_wal_snapshot("sql", space, "main", snapshot(&[4; 48]), derived(&stored))
+                .await
+                .unwrap();
+            repo.reap_unused_parts_after_lock_timeouts(16)
                 .await
                 .unwrap();
             assert_eq!(ledger(&fixture).await, (128 + 48, 0), "after {last}");
@@ -4048,7 +4057,8 @@ mod tests {
             let (stored, content) = read_parts(&left, space).await.unwrap();
             assert_eq!(stored, won);
             assert_eq!(content.wal.unwrap(), wal, "round {round}");
-            // A refused upload that had reserved frees its part by itself.
+            // A refused upload that had reserved frees its part by itself, and
+            // the collector what neither save freed within its time.
             let bound = tokio::time::Instant::now() + STAGE_BOUND;
             while ledger(&fixture).await != (128 + wal.len() as i64, 0) {
                 assert!(
@@ -4056,6 +4066,7 @@ mod tests {
                     "round {round}: {:?}",
                     ledger(&fixture).await
                 );
+                let _ = left.reap_unused_parts(16).await;
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }
             meta = won;
