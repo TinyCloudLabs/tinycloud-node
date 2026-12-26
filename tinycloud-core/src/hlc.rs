@@ -1,3 +1,4 @@
+use sea_orm::DbErr;
 use serde::{de, Deserialize, Deserializer, Serialize, Serializer};
 use std::cmp::Ordering;
 use std::sync::Mutex;
@@ -5,6 +6,13 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Maximum future physical-clock offset accepted from a peer HLC stamp (10 seconds).
 pub const MAX_FUTURE_DRIFT_MS: i64 = 10_000;
+
+/// Largest HLC counter; the `stamp_c` columns are signed 32-bit integers.
+pub const MAX_COUNTER: u32 = i32::MAX as u32;
+
+/// Largest counter [`HlcClock`] hands out before it moves to the next
+/// millisecond. Below [`MAX_COUNTER`], to leave headroom for later stamps.
+const MAX_CLOCK_COUNTER: u32 = 1 << 30;
 
 /// Deterministic total-order Hybrid Logical Clock stamp `(l, c, h)`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -17,12 +25,11 @@ pub struct HlcStamp {
 
 impl HlcStamp {
     /// Convert to `(stamp_l, stamp_c, stamp_h)` columns for database persistence.
-    pub fn to_db_tuple(&self) -> (i64, i32, Vec<u8>) {
-        (
-            self.l,
-            i32::try_from(self.c).unwrap_or(i32::MAX),
-            self.h.to_vec(),
-        )
+    /// A counter above [`MAX_COUNTER`] is an error.
+    pub fn to_db_tuple(&self) -> Result<(i64, i32, Vec<u8>), DbErr> {
+        let c = i32::try_from(self.c)
+            .map_err(|_| DbErr::Custom(format!("HLC counter {} is out of range", self.c)))?;
+        Ok((self.l, c, self.h.to_vec()))
     }
 
     /// Reconstruct from nullable database columns.
@@ -77,15 +84,21 @@ mod hex_bytes_32 {
     }
 }
 
-/// Error returned when a remote stamp exceeds [`MAX_FUTURE_DRIFT_MS`] ahead of local wall clock.
+/// Why [`HlcClock::merge`] refused a remote stamp.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
-#[error(
-    "remote HLC timestamp {remote_l} exceeds local clock {now_ms} by more than {max_drift_ms} ms"
-)]
-pub struct HlcDriftError {
-    pub remote_l: i64,
-    pub now_ms: i64,
-    pub max_drift_ms: i64,
+pub enum HlcMergeError {
+    /// The stamp is more than [`MAX_FUTURE_DRIFT_MS`] ahead of the local wall clock.
+    #[error(
+        "remote HLC timestamp {remote_l} exceeds local clock {now_ms} by more than {max_drift_ms} ms"
+    )]
+    Drift {
+        remote_l: i64,
+        now_ms: i64,
+        max_drift_ms: i64,
+    },
+    /// The counter is above [`MAX_COUNTER`].
+    #[error("remote HLC counter {remote_c} is out of range")]
+    CounterOutOfRange { remote_c: u32 },
 }
 
 /// Process-local Hybrid Logical Clock safe for concurrent commits.
@@ -120,10 +133,8 @@ impl HlcClock {
         let (prev_l, prev_c) = *guard;
         let (l, c) = if now_ms > prev_l {
             (now_ms, 0)
-        } else if let Some(next_c) = prev_c.checked_add(1) {
-            (prev_l, next_c)
         } else {
-            (prev_l.saturating_add(1), 0)
+            increment_or_advance(prev_l, prev_c)
         };
         *guard = (l, c);
         HlcStamp {
@@ -133,10 +144,14 @@ impl HlcClock {
         }
     }
 
-    /// Incorporate a peer's `(remote_l, remote_c)` unless it exceeds `MAX_FUTURE_DRIFT_MS`.
-    pub fn merge(&self, now_ms: i64, remote_l: i64, remote_c: u32) -> Result<(), HlcDriftError> {
+    /// Incorporate a peer's `(remote_l, remote_c)` unless it exceeds
+    /// `MAX_FUTURE_DRIFT_MS` or `MAX_COUNTER`.
+    pub fn merge(&self, now_ms: i64, remote_l: i64, remote_c: u32) -> Result<(), HlcMergeError> {
+        if remote_c > MAX_COUNTER {
+            return Err(HlcMergeError::CounterOutOfRange { remote_c });
+        }
         if remote_l > now_ms.saturating_add(MAX_FUTURE_DRIFT_MS) {
-            return Err(HlcDriftError {
+            return Err(HlcMergeError::Drift {
                 remote_l,
                 now_ms,
                 max_drift_ms: MAX_FUTURE_DRIFT_MS,
@@ -168,8 +183,8 @@ impl HlcClock {
 }
 
 fn increment_or_advance(l: i64, c: u32) -> (i64, u32) {
-    if let Some(next_c) = c.checked_add(1) {
-        (l, next_c)
+    if c < MAX_CLOCK_COUNTER {
+        (l, c + 1)
     } else {
         (l.saturating_add(1), 0)
     }
@@ -276,10 +291,74 @@ mod tests {
         let err = clock
             .merge(10_000, 10_000 + MAX_FUTURE_DRIFT_MS + 1, 99)
             .expect_err("beyond MAX_FUTURE_DRIFT_MS must fail");
-        assert_eq!(err.remote_l, 20_001);
-        assert_eq!(err.now_ms, 10_000);
-        assert_eq!(err.max_drift_ms, MAX_FUTURE_DRIFT_MS);
+        assert_eq!(
+            err,
+            HlcMergeError::Drift {
+                remote_l: 20_001,
+                now_ms: 10_000,
+                max_drift_ms: MAX_FUTURE_DRIFT_MS,
+            }
+        );
         assert_eq!(clock.peek(), before);
+    }
+
+    /// Whatever counter the clock starts from, its stamps keep increasing and
+    /// their counters stay within the limit.
+    #[test]
+    fn local_ticks_move_to_the_next_millisecond_at_the_counter_limit() {
+        for start in [
+            MAX_CLOCK_COUNTER - 1,
+            MAX_CLOCK_COUNTER,
+            MAX_COUNTER - 1,
+            MAX_COUNTER,
+            u32::MAX,
+        ] {
+            let clock = HlcClock::new();
+            clock.seed_at_least(5_000, start);
+            let mut last = (5_000, start);
+            for _ in 0..4 {
+                let stamp = clock.tick(4_000, [0x01; 32]);
+                assert!((stamp.l, stamp.c) > last, "{stamp:?} after {last:?}");
+                assert!(stamp.c <= MAX_CLOCK_COUNTER);
+                last = (stamp.l, stamp.c);
+            }
+            assert_eq!(last.0, 5_001, "started at counter {start}");
+        }
+    }
+
+    #[test]
+    fn merge_takes_the_largest_counter_and_refuses_one_above_it() {
+        let clock = HlcClock::new();
+        let _ = clock.tick(1_000, [0x01; 32]);
+        let before = clock.peek();
+        for remote_c in [MAX_COUNTER + 1, u32::MAX] {
+            assert_eq!(
+                clock.merge(1_000, 5_000, remote_c),
+                Err(HlcMergeError::CounterOutOfRange { remote_c })
+            );
+            assert_eq!(clock.peek(), before);
+        }
+
+        clock.merge(1_000, 5_000, MAX_COUNTER).unwrap();
+        let after = clock.tick(1_000, [0x02; 32]);
+        assert!((after.l, after.c) > (5_000, MAX_COUNTER));
+        assert!(after.c <= MAX_CLOCK_COUNTER);
+    }
+
+    #[test]
+    fn a_stamp_converts_to_columns_up_to_the_largest_counter() {
+        let stamp = |c| HlcStamp {
+            l: 7,
+            c,
+            h: [0x03; 32],
+        };
+        let (l, c, h) = stamp(MAX_COUNTER).to_db_tuple().unwrap();
+        assert_eq!(
+            HlcStamp::from_db_cols(Some(l), Some(c), Some(&h)),
+            Some(stamp(MAX_COUNTER))
+        );
+        assert!(stamp(MAX_COUNTER + 1).to_db_tuple().is_err());
+        assert!(stamp(u32::MAX).to_db_tuple().is_err());
     }
 
     #[test]

@@ -1291,7 +1291,7 @@ async fn save_with_stamps<C: ConnectionTrait>(
     // the leading `kv/put` writes are one statement.
     let mut fused_writes = 0;
     if db.get_database_backend() == DatabaseBackend::Postgres {
-        let writes = leading_kv_writes(&parameters, stamps, hash);
+        let writes = leading_kv_writes(&parameters, stamps, hash)?;
         let fuse_current_kv = can_fuse_current_kv(&parameters, &writes);
         let abilities: Vec<invoked_abilities::Model> = invocation
             .capabilities
@@ -1409,6 +1409,7 @@ async fn save_with_stamps<C: ConnectionTrait>(
                 epoch,
                 epoch_seq,
             } => {
+                let (stamp_l, stamp_c, stamp_h) = stamp_columns(op_stamp)?;
                 let write = kv_write::Model {
                     invocation: hash,
                     key: key.clone().into(),
@@ -1420,9 +1421,9 @@ async fn save_with_stamps<C: ConnectionTrait>(
                     seq: *seq,
                     epoch: *epoch,
                     epoch_seq: *epoch_seq,
-                    stamp_l: op_stamp.map(|s| s.stamp.l),
-                    stamp_c: op_stamp.map(|s| i32::try_from(s.stamp.c).unwrap_or(i32::MAX)),
-                    stamp_h: op_stamp.map(|s| s.stamp.h.to_vec()),
+                    stamp_l,
+                    stamp_c,
+                    stamp_h,
                     origin_host: op_stamp.map(|s| s.origin_host.clone()),
                 };
                 kv_write::Entity::insert(kv_write::ActiveModel::from(write.clone()))
@@ -1554,11 +1555,22 @@ const MAX_FUSED_KV_WRITES: usize = 2_000;
 /// Most `kv/del` rows one batched delete CTE carries.
 const MAX_FUSED_KV_DELETES: usize = 2_000;
 
+/// The nullable stamp columns of a KV row.
+type StampColumns = (Option<i64>, Option<i32>, Option<Vec<u8>>);
+
+fn stamp_columns(stamp: Option<&KvOpStamp>) -> Result<StampColumns, DbErr> {
+    let Some(stamp) = stamp else {
+        return Ok((None, None, None));
+    };
+    let (l, c, h) = stamp.stamp.to_db_tuple()?;
+    Ok((Some(l), Some(c), Some(h)))
+}
+
 fn leading_kv_writes(
     parameters: &[VersionedOperation],
     stamps: &[Option<KvOpStamp>],
     hash: Hash,
-) -> Vec<kv_write::Model> {
+) -> Result<Vec<kv_write::Model>, DbErr> {
     parameters
         .iter()
         .enumerate()
@@ -1575,22 +1587,24 @@ fn leading_kv_writes(
                 epoch_seq,
             } => {
                 let op_stamp = stamps.get(idx).and_then(|s| s.as_ref());
-                Some(kv_write::Model {
-                    invocation: hash,
-                    key: key.clone().into(),
-                    value: *value,
-                    generation: *generation,
-                    space: space.clone().into(),
-                    metadata: metadata.clone(),
-                    size: Some(*size),
-                    seq: *seq,
-                    epoch: *epoch,
-                    epoch_seq: *epoch_seq,
-                    stamp_l: op_stamp.map(|s| s.stamp.l),
-                    stamp_c: op_stamp.map(|s| i32::try_from(s.stamp.c).unwrap_or(i32::MAX)),
-                    stamp_h: op_stamp.map(|s| s.stamp.h.to_vec()),
-                    origin_host: op_stamp.map(|s| s.origin_host.clone()),
-                })
+                Some(
+                    stamp_columns(op_stamp).map(|(stamp_l, stamp_c, stamp_h)| kv_write::Model {
+                        invocation: hash,
+                        key: key.clone().into(),
+                        value: *value,
+                        generation: *generation,
+                        space: space.clone().into(),
+                        metadata: metadata.clone(),
+                        size: Some(*size),
+                        seq: *seq,
+                        epoch: *epoch,
+                        epoch_seq: *epoch_seq,
+                        stamp_l,
+                        stamp_c,
+                        stamp_h,
+                        origin_host: op_stamp.map(|s| s.origin_host.clone()),
+                    }),
+                )
             }
             VersionedOperation::KvDelete { .. } => None,
         })
@@ -1648,23 +1662,23 @@ pub(crate) fn prepare_fused_invocation(
     stamps: &[Option<KvOpStamp>],
     encryption: Option<&ColumnEncryption>,
     time: OffsetDateTime,
-) -> Option<FusedInvocationPayload> {
+) -> Result<Option<FusedInvocationPayload>, DbErr> {
     if parameters.len() > MAX_FUSED_KV_WRITES {
-        return None;
+        return Ok(None);
     }
     if parameters
         .iter()
         .any(|p| matches!(p, VersionedOperation::KvDelete { .. }))
     {
-        return None;
+        return Ok(None);
     }
     let hash = crate::hash::hash(serialization);
-    let writes = leading_kv_writes(parameters, stamps, hash);
+    let writes = leading_kv_writes(parameters, stamps, hash)?;
     if writes.len() != parameters.len() {
-        return None;
+        return Ok(None);
     }
     if !writes.is_empty() && !can_fuse_current_kv(parameters, &writes) {
-        return None;
+        return Ok(None);
     }
     let stored_serialization = crate::encryption::maybe_encrypt(
         encryption,
@@ -1693,7 +1707,7 @@ pub(crate) fn prepare_fused_invocation(
             parent: (*p).into(),
         })
         .collect();
-    Some(FusedInvocationPayload {
+    Ok(Some(FusedInvocationPayload {
         hash,
         invoker: invoker.clone(),
         issued_at: time,
@@ -1708,7 +1722,7 @@ pub(crate) fn prepare_fused_invocation(
         abilities,
         parents,
         writes,
-    })
+    }))
 }
 
 pub(crate) async fn enqueue_kv_webhooks_after_fused<C: ConnectionTrait>(
@@ -2105,7 +2119,7 @@ async fn batch_kv_deletes_postgres<C: ConnectionTrait>(
         }
         match stamps.get(idx).and_then(|s| s.as_ref()) {
             Some(op_stamp) => {
-                let (sl, sc, sh) = op_stamp.stamp.to_db_tuple();
+                let (sl, sc, sh) = op_stamp.stamp.to_db_tuple()?;
                 has_stamps.push(true.into());
                 stamp_ls.push(sl.into());
                 stamp_cs.push(sc.into());
@@ -2444,7 +2458,7 @@ async fn delete_current_kv_if_invocation_with_stamp<C: ConnectionTrait>(
         .col_expr(current_kv::Column::Epoch, Expr::value(epoch))
         .col_expr(current_kv::Column::EpochSeq, Expr::value(epoch_seq));
     if let Some(op_stamp) = stamp {
-        let (sl, sc, sh) = op_stamp.stamp.to_db_tuple();
+        let (sl, sc, sh) = op_stamp.stamp.to_db_tuple()?;
         update_adv = update_adv
             .col_expr(current_kv::Column::StampL, Expr::value(sl))
             .col_expr(current_kv::Column::StampC, Expr::value(sc))
@@ -2465,7 +2479,7 @@ async fn delete_current_kv_if_invocation_with_stamp<C: ConnectionTrait>(
         let mut update_same = current_kv::Entity::update_many()
             .col_expr(current_kv::Column::Deleted, Expr::value(true));
         if let Some(op_stamp) = stamp {
-            let (sl, sc, sh) = op_stamp.stamp.to_db_tuple();
+            let (sl, sc, sh) = op_stamp.stamp.to_db_tuple()?;
             update_same = update_same
                 .col_expr(current_kv::Column::StampL, Expr::value(sl))
                 .col_expr(current_kv::Column::StampC, Expr::value(sc))

@@ -67,7 +67,7 @@ pub use db::{
 };
 pub use db_pool::RecoveringConnection;
 pub use encryption::{ColumnEncryption, RowBinding};
-pub use hlc::{HlcClock, HlcDriftError, HlcStamp, MAX_FUTURE_DRIFT_MS};
+pub use hlc::{HlcClock, HlcMergeError, HlcStamp, MAX_COUNTER, MAX_FUTURE_DRIFT_MS};
 pub use libp2p;
 pub use read_audit::{
     compress_read_audit_serialization, decompress_read_audit_serialization,
