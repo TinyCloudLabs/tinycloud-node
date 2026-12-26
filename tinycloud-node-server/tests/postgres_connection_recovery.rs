@@ -208,6 +208,16 @@ fn upstream_addr(url: &str) -> SocketAddr {
 
 impl Fixture {
     async fn new(name: &'static str, url: &str, via: Option<SocketAddr>) -> Self {
+        Self::tuned(name, url, via, |_| {}).await
+    }
+
+    /// [`Fixture::new`] with `tune` applied to the default configuration.
+    async fn tuned(
+        name: &'static str,
+        url: &str,
+        via: Option<SocketAddr>,
+        tune: impl FnOnce(&mut Config),
+    ) -> Self {
         init_tracing();
         let slot = server_slot().await;
         let admin = Database::connect(ConnectOptions::new(url.to_owned()))
@@ -229,6 +239,7 @@ impl Fixture {
         let mut config = Config::default();
         config.storage.database = Some(pool_url(url, &application_name, &schema, via));
         config.database.max_connections = MAX_CONNECTIONS;
+        tune(&mut config);
         let conn = tinycloud::connect_database(&config)
             .await
             .expect("production pool connects");
@@ -2006,5 +2017,97 @@ async fn postgres_delegate_is_not_retried_after_its_transaction_began() {
         1,
         "the delegation committed, once"
     );
+    fixture.drop_schema().await;
+}
+
+/// TC-4642: sessions whose server turned read-only without closing them, with
+/// a writable primary behind every new connection. A read-only session is not
+/// a lost connection, so nothing but `max_lifetime_secs` replaces it. Until
+/// then a KV put is refused and leaves no row; it never reports success.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn postgres_read_only_sessions_refuse_puts_until_their_lifetime_ends() {
+    const LIFETIME: Duration = Duration::from_secs(5);
+    let Some(url) =
+        postgres_url("postgres_read_only_sessions_refuse_puts_until_their_lifetime_ends")
+    else {
+        return;
+    };
+    let mut fixture = Fixture::tuned("readonly", &url, None, |config| {
+        config.database.max_lifetime_secs = LIFETIME.as_secs();
+    })
+    .await;
+
+    // Only fresh sessions in the pool, all of them read-only.
+    let pool = fixture
+        .conn
+        .sea_orm_connection()
+        .get_postgres_connection_pool()
+        .clone();
+    let mut stale = Vec::new();
+    while let Some(conn) = pool.try_acquire() {
+        stale.push(conn);
+    }
+    for conn in stale {
+        conn.close().await.unwrap();
+    }
+    let mut held = Vec::new();
+    for _ in 0..MAX_CONNECTIONS {
+        let mut conn = pool.acquire().await.unwrap();
+        tinycloud_core::sea_orm::sqlx::query("SET default_transaction_read_only = on")
+            .execute(&mut *conn)
+            .await
+            .unwrap();
+        held.push(conn);
+    }
+    drop(held);
+    let read_only_since = std::time::Instant::now();
+    let losses = fixture.stats().losses;
+
+    let mut refused = 0;
+    let accepted = loop {
+        let key = format!("readonly/{refused}");
+        match fixture.put(&key).await {
+            Ok(()) => break key,
+            Err(_) => refused += 1,
+        }
+        assert!(
+            read_only_since.elapsed() < Duration::from_secs(60),
+            "puts are still refused after the sessions' lifetime"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    eprintln!(
+        "{refused} puts refused; the first was accepted after {:?}",
+        read_only_since.elapsed()
+    );
+    assert!(refused > 0, "a read-only session accepted a put");
+    assert_eq!(
+        fixture.stats().losses,
+        losses,
+        "a read-only session is not a lost connection"
+    );
+    let writes = |filter: String| {
+        Statement::from_string(
+            DbBackend::Postgres,
+            format!(
+                "SELECT count(*) AS n FROM {}.kv_write WHERE {filter}",
+                fixture.schema
+            ),
+        )
+    };
+    for (filter, expected) in [
+        (format!("key = '{accepted}'"), 1),
+        (format!("key LIKE 'readonly/%' AND key <> '{accepted}'"), 0),
+    ] {
+        let rows = fixture
+            .admin
+            .query_one(writes(filter.clone()))
+            .await
+            .unwrap()
+            .unwrap()
+            .try_get::<i64>("", "n")
+            .unwrap();
+        assert_eq!(rows, expected, "{filter}");
+    }
     fixture.drop_schema().await;
 }
