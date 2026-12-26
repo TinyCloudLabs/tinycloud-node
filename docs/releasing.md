@@ -237,34 +237,34 @@ git fetch --tags origin main
 git switch --detach origin/main
 ```
 
-**Look-up 1, `<running>`: the image that runs now.** From the compose Phala
-holds, not from the last run. Needs the Phala CLI signed in:
+**Look-up 1, `<running>`: the image Phala is configured to run.** In the Phala
+console, open the `tinycloud-node` CVM's current compose. Inspect the node image
+in GHCR by its pinned digest and take its `org.opencontainers.image.revision`
+label. Do not use a tag or the last successful run.
 
-```sh
-IMAGE="$(bash scripts/ci/phala-cvm-json.sh tinycloud-node |
-  jq -r '.compose_file.docker_compose_file // .docker_compose_file' |
-  grep -oE '^ *image: ghcr.io/tinycloudlabs/tinycloud-node@sha256:[0-9a-f]{64}' | cut -d: -f2-)"
-docker buildx imagetools inspect $IMAGE --format '{{ index .Image.Config.Labels "org.opencontainers.image.revision" }}'
-```
+**Look-up 2, `<newest>`: the highest release that may have written to this
+database.** Start at the database's creation or at a verified checkpoint that
+records the highest possible writer through that point. Account for all
+deploys from there to now, including direct Phala deploys and all workflow
+attempts. For workflow attempts, check Actions → Docker Container →
+`deploy-phala` → `Deploy to Phala Cloud` against the Phala deployment records.
+Include an image if the deploy could have installed it, even if the run later
+failed or was cancelled. `Deployment image:` only shows what was selected.
+A recent window is not a complete history, even if it includes `<running>`.
+Do not use output from a failed fetch, even if it contains a matching line.
 
-**Look-up 2, `<newest>`: the newest release that may have written data.** Every
-release whose run reached the Phala step, red runs included (last 30 runs, takes
-about a minute). Take the commit in the **last line**, the highest version:
+Use the revision of the highest version (compare the numbers, not the dates)
+from the verified history. Alternatively, document a conservative upper bound
+with evidence covering the same period. For example, records that establish
+which release digests could have reached this database through any deploy path
+bound what could have written to it. Use the highest release in that set,
+including the checkpoint's bound if there is one, and verify that its rollback
+floor is no lower than any other candidate's. Record the period, evidence and
+chosen revision in the rollback notes.
 
-```sh
-R=TinyCloudLabs/tinycloud-node
-gh api "repos/$R/actions/workflows/docker.yml/runs?event=workflow_dispatch&per_page=30" --jq '.workflow_runs[].id' |
-while read -r run; do
-  gh api "repos/$R/actions/runs/$run/jobs?filter=all&per_page=100" --jq '.jobs[] | select(.name == "deploy-phala")
-    | select(any(.steps[]; .name == "Deploy to Phala Cloud" and .conclusion != "skipped")) | .id' || echo "of-run-$run"
-done | while read -r job; do
-  gh run view -R "$R" --job "$job" --log | grep -oE 'revision [0-9a-f]{40}, version [0-9.]+' || echo "UNREADABLE job $job"
-done | sort -u | sort -k4V
-```
-
-**Stop, and change nothing in the database,** if a look-up prints an error,
-`UNREADABLE` or no commit, or if `<running>` is not in the second list. The
-release owner then decides how to go on.
+**Stop before editing the database and escalate to the release owner** if the
+pinned revision is uncertain, or if gaps, missing logs or ambiguous attempts
+leave you without a verified history or an evidenced upper bound.
 
 **Then check the target,** version `X.Y.Z` at commit `<target>`
 (`git rev-parse 'vX.Y.Z^{commit}'`, the same value as `rollback_image_revision`):
