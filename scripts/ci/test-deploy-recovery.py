@@ -171,6 +171,11 @@ elif name=='psql':
     if os.environ.get('TEST_DB_FAIL')=='true': print('connection to '+dsn+' failed', file=sys.stderr); sys.exit(2)
     db=json.loads(os.environ['TEST_DB'])
     for kind,migration in re.findall(r"SELECT '(precondition|registered)', '([a-z0-9_]+)', count", sql): print(kind+'|'+migration+'|'+str(db.get(kind,{}).get(migration,0)))
+elif name=='python':
+    assert args==['scripts/ci/check-release-indexes.py']
+    phase='after' if 'ingress-health' in json.loads(state.read_text())['events'] else 'before'
+    event('release-index-check-'+phase)
+    sys.exit(1 if os.environ['FAIL_AT']=='index-'+phase else 0)
 elif name=='node':
     names=[line.split('=',1)[0] for line in Path('.phala-prod.env').read_text().splitlines()]
     assert 'BETTERSTACK_SOURCE_TOKEN' in names and 'QUOTA_BILLING_ADMIN_SECRET' not in names
@@ -355,6 +360,11 @@ class RecoveryTests(unittest.TestCase):
             (root / "tinycloud-node-server/Cargo.toml").write_text('version = "1.20.7"\n')
             (root / "phala-env-sync").mkdir()
             (root / "scripts/ci").mkdir(parents=True)
+            client = root / "release-index-check/bin/python"
+            client.parent.mkdir(parents=True)
+            client.write_text(CLI)
+            client.chmod(0o700)
+            shutil.copyfile(ROOT / "scripts/ci/run-release-index-check.sh", root / "scripts/ci/run-release-index-check.sh")
             (root / "scripts/ci/reconcile-quota.py").write_bytes((ROOT / "scripts/ci/reconcile-quota.py").read_bytes())
             (root / "scripts/ci/rollback-migration-guard.py").write_bytes((ROOT / "scripts/ci/rollback-migration-guard.py").read_bytes())
             (root / "scripts/ci/lowest-rollback-version.py").write_bytes(LOWEST_SCRIPT.read_bytes())
@@ -421,9 +431,10 @@ class RecoveryTests(unittest.TestCase):
             logs = ""
             names = ["Validate image version against Cargo.toml", "Preflight quota authority", "Validate and pin deployment image",
                      "Verify rollback database compatibility",
-                     "Preflight sealed runtime configuration", "Prepare allowed_envs synchronization", "Deploy to Phala Cloud",
+                     "Preflight sealed runtime configuration", "Prepare allowed_envs synchronization",
+                     "Verify release indexes before deploy", "Deploy to Phala Cloud",
                      "Verify deployed version", "Verify deployed ingress health", "Restore storage quota overrides",
-                     "Verify deployed Policy/v3 routes", "Report unverified storage overrides"]
+                     "Verify deployed Policy/v3 routes", "Report unverified storage overrides", "Verify release indexes after deploy"]
             names.sort(key=lambda name: SOURCE.index("      - name: " + name + "\n"))
             for name in names:
                 script = shell_for_step(name)
@@ -999,6 +1010,24 @@ class RecoveryTests(unittest.TestCase):
         self.assertLess(events.index("ingress-health"), events.index("quota-inventory"))
         self.assertLess(events.index("quota-inventory"), events.index("quota-put"))
         self.assertLess(events.index("quota-readback"), events.index("policy-probe"))
+
+    def test_index_check_failure_before_deploy_stops_cvm_mutation(self):
+        result = self.run_deploy(fail_at="index-before")
+        self.assertFalse(result["success"])
+        self.assertIn("release-index-check-before", result["events"])
+        self.assertNotIn("cvm-deploy", result["events"])
+        self.assertNotIn("release-index-check-after", result["events"])
+        self.assertIn("::error::Release index check did not pass.", result["logs"])
+
+    def test_index_check_failure_after_health_reports_failure_without_rolling_back(self):
+        result = self.run_deploy(fail_at="index-after")
+        self.assertFalse(result["success"])
+        events = result["events"]
+        self.assertEqual(events.count("cvm-deploy"), 1)
+        self.assertLess(events.index("release-index-check-before"), events.index("cvm-deploy"))
+        self.assertLess(events.index("ingress-health"), events.index("release-index-check-after"))
+        self.assertLess(events.index("quota-readback"), events.index("release-index-check-after"))
+        self.assertIn("::error::Release index check did not pass.", result["logs"])
 
     def test_partial_restart_or_quota_failure_is_loudly_unverified(self):
         for failure in ("deploy", "sync", "health", "quota"):
