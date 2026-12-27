@@ -677,7 +677,7 @@ jobs:
           IMAGE_DIGEST: ${{ steps.build.outputs.digest }}
         run: echo "ghcr.io/tinycloudlabs/tinycloud-node-ingress@${IMAGE_DIGEST}" >> "$GITHUB_STEP_SUMMARY"
   deploy-phala:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     needs: [version-guard, build, build-dstack]
     # TC-971: production-environment policy admits main and v* tags. Deploy
     # secrets, including PROD_TINYCLOUD_ADMIN_SECRET, live there only.
@@ -1408,8 +1408,8 @@ jobs:
 
       - name: Install release index check client
         run: |
-          python3 -m venv "$RUNNER_TEMP/release-index-check"
-          "$RUNNER_TEMP/release-index-check/bin/python" -m pip install --only-binary=:all: -r scripts/ci/release-index-client.txt
+          python3.12 -m venv "$RUNNER_TEMP/release-index-check"
+          "$RUNNER_TEMP/release-index-check/bin/python" -m pip install --require-hashes --no-deps --only-binary=:all: -r scripts/ci/release-index-client.txt
 
       - name: Verify release indexes before deploy
         env:

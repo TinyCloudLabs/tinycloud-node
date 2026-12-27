@@ -378,14 +378,17 @@ For emergency inspection, run the workflow's
 ```sql
 BEGIN READ ONLY;
 SET LOCAL statement_timeout = '5s';
+SELECT pg_catalog.pg_is_in_recovery();
 \i scripts/ci/release-indexes.sql
 ROLLBACK;
 ```
 
-Expect six performance rows and three Part 2B rows, with every validity,
-readiness, and liveness flag `t` and every `expected_definition` flag `t`.
-`NULL` flags indicate a missing index. For a `no`, consult the corresponding
-section below. Add new out-of-band release indexes to `release-indexes.sql`.
+`pg_is_in_recovery` must be `f` (the primary). Expect six performance rows
+and three Part 2B rows, with every validity, readiness, liveness, and
+`expected_definition` flag `t`. The definition check includes key order and,
+where specified, collation and partial predicates. `NULL` validity flags
+indicate a missing index. For a `no`, consult the corresponding section below.
+Add new out-of-band release indexes to `release-indexes.sql`.
 
 The Part 2B query uses the current catalog names: `m20261211_010000` renames
 the pre-built unique indexes to `pk-epoch_order` and `pk-ability`, and leaves
