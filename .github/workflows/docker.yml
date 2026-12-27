@@ -182,6 +182,8 @@ jobs:
         run: bash scripts/ci/test-resolve-running-revision.sh
       - name: Test the node ready wait after a deploy
         run: bash scripts/ci/test-wait-node-version.sh
+      - name: Check release index inventory against migrations
+        run: python3 scripts/ci/test-release-index-inventory.py
 
       - name: Validate image version against Cargo.toml
         id: check
@@ -675,7 +677,7 @@ jobs:
           IMAGE_DIGEST: ${{ steps.build.outputs.digest }}
         run: echo "ghcr.io/tinycloudlabs/tinycloud-node-ingress@${IMAGE_DIGEST}" >> "$GITHUB_STEP_SUMMARY"
   deploy-phala:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     needs: [version-guard, build, build-dstack]
     # TC-971: production-environment policy admits main and v* tags. Deploy
     # secrets, including PROD_TINYCLOUD_ADMIN_SECRET, live there only.
@@ -1403,6 +1405,28 @@ jobs:
           }
           JS
 
+      - name: Report release index check exemption
+        if: ${{ inputs.rollback_release || inputs.rollback_pre_n0 }}
+        run: |
+          echo '::notice::Release index checks skipped for an explicit rollback. Existing rollback checks still apply.'
+
+      - name: Install release index check client
+        if: ${{ !inputs.rollback_release && !inputs.rollback_pre_n0 }}
+        env:
+          RELEASE_INDEX_REVISION: ${{ steps.pin.outputs.revision }}
+        run: |
+          python3 scripts/ci/prepare-deploy-index-check.py
+          python3.12 -m venv "$RUNNER_TEMP/release-index-check"
+          "$RUNNER_TEMP/release-index-check/bin/python" -m pip install --require-hashes --no-deps --only-binary=:all: -r scripts/ci/release-index-client.txt
+
+      - name: Verify release indexes before deploy
+        if: ${{ !inputs.rollback_release && !inputs.rollback_pre_n0 }}
+        env:
+          INDEX_CHECK_DATABASE_URL: ${{ secrets.PROD_TINYCLOUD_DATABASE_URL }}
+        run: |
+          cd "$RUNNER_TEMP/deploy-index-check"
+          bash "$GITHUB_WORKSPACE/scripts/ci/run-release-index-check.sh"
+
       - name: Deploy to Phala Cloud
         id: deploy
         env:
@@ -1927,6 +1951,14 @@ jobs:
           echo "::error::${MESSAGE}"
           printf '%s\n' "${MESSAGE}" >> "$GITHUB_STEP_SUMMARY"
           exit 1
+
+      - name: Verify release indexes after deploy
+        if: ${{ !cancelled() && !inputs.rollback_release && !inputs.rollback_pre_n0 && steps.ingress_check.outcome == 'success' }}
+        env:
+          INDEX_CHECK_DATABASE_URL: ${{ secrets.PROD_TINYCLOUD_DATABASE_URL }}
+        run: |
+          cd "$RUNNER_TEMP/deploy-index-check"
+          bash "$GITHUB_WORKSPACE/scripts/ci/run-release-index-check.sh"
 
   # TC-1176: the 2026-10-14 read hang began ~40 min after a promote. After any
   # Phala deploy attempt (including rollbacks and failed verifications, which

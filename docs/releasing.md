@@ -216,11 +216,10 @@ configuration. Do not use a binary-only rollback on the converted database.
 
 ### Gate: out-of-band steps before a node release (TC-2062)
 
-Before a node release whose `docs/releasing.md` lists an out-of-band step (an
-operator-built index, or a database plan or size change), the release record
-must show that step's validity query output (the `SELECT` in its section), or
-the release waits. An out-of-band prerequisite listed only in a ticket or a
-note is not a gate.
+The production workflow checks the [out-of-band indexes](#verify-out-of-band-indexes-before-and-after-deploy-tc-2062)
+before and after ordinary production deploys. For other out-of-band steps
+listed here, such as a database plan or size change, record the validity query
+output in the release record before deploying.
 
 ### Before a release rollback: run the migration guard first
 
@@ -365,33 +364,53 @@ So, for any release whose migrations create tables:
 
 ### Verify out-of-band indexes before and after deploy (TC-2062)
 
-On every node deploy, verify both sets of operator-built indexes on the PlanetScale primary:
+`docker.yml` checks the release indexes on the PlanetScale primary before
+deploying to Phala. The workflow takes the catalog rows from the pinned
+image's revision, including for an existing digest, a compose-only deploy
+of the running image, or an OS move. For 1.26.62 it uses the catalog recorded
+by #965. An image without a supported catalog cannot pass this check.
 
-1. Performance-only indexes (missing indexes log one event each and keep queries slower until created):
+The same inventory is checked in the last deploy step once the new version is
+healthy, after quota reconciliation and the provenance steps. A failed
+pre-deploy check stops deployment. A failed post-deploy check fails the run
+without rolling back or suppressing the Write Probe. Both index checks are
+skipped for explicit `rollback_release` or `rollback_pre_n0` dispatches;
+the existing rollback checks still apply.
+
+Each index is reported as `yes` or `no`. For a check of the current `main`
+catalog without a build or deploy, use **Actions → Production Index Check →
+Run workflow** on `main`.
+
+For emergency inspection, run the workflow's
+[two catalog queries](../scripts/ci/release-indexes.sql) from an authenticated
+`psql` session at the repository root:
 
 ```sql
-SELECT c.relname, i.indisvalid, i.indisready, i.indislive FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid WHERE c.relname IN ('idx_current_kv_space_deleted_key_c','idx_kv_write_space_value','idx_kv_delete_deleted_invocation','idx_delegation_expiry_id','idx_revocation_revoked_at','idx_kv_write_epoch_seq');
+BEGIN READ ONLY;
+SET LOCAL statement_timeout = '5s';
+SELECT pg_catalog.pg_is_in_recovery();
+\i scripts/ci/release-indexes.sql
+ROLLBACK;
 ```
 
-Expect **six rows, every flag `t`**. A missing row, or any `f`, is fixed with the statement in that index's own section below before the next deploy.
+`pg_is_in_recovery` must be `f` (the primary). Expect six performance rows
+and three Part 2B rows, with every validity, readiness, liveness, and
+`expected_definition` flag `t`. The definition check includes key order and,
+where specified, collation and partial predicates. `NULL` validity flags
+indicate a missing index. For a `no`, consult the corresponding section below.
+Add new out-of-band release indexes to `release-indexes.sql`.
 
-2. Boot-required Part 2B indexes (`m20261211_000000_invocation_issued_at_index`, `m20261211_010000_consolidate_epoch_order_and_ability_pks`):
-
-- **Pre-deploy (before `m20261211_010000` has applied):** check the three pre-built indexes directly:
+The Part 2B query uses the current catalog names: `m20261211_010000` renames
+the pre-built unique indexes to `pk-epoch_order` and `pk-ability`, and leaves
+`idx_invocation_issued_at` unchanged. Only on a database **before** that
+migration, use this historical emergency query for the three pre-built indexes:
 
 ```sql
 SELECT c.relname, i.indisunique, i.indisvalid, i.indisready, i.indislive FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid WHERE c.relname IN ('idx_invocation_issued_at','idx_epoch_order_pk_space_parent_child','idx_ability_pk_delegation_ability_resource') ORDER BY c.relname;
 ```
 
-Expect **three rows, every validity/readiness/liveness flag `t`** (`indisunique = f` on `idx_invocation_issued_at`, `t` on the two unique indexes). Fix any missing or `f` index using the Part 2B section below **before deploying**.
-
-- **Post-deploy (after `m20261211_010000` has applied):** `ALTER TABLE ... ADD CONSTRAINT ... PRIMARY KEY USING INDEX` renames the backing indexes in `pg_class` to `pk-epoch_order` (columns `space, parent, child`) and `pk-ability` (columns `delegation, ability, resource`), while `idx_invocation_issued_at` keeps its name. Check all three post-swap rows instead of the pre-swap unique index names (do **not** recreate `idx_epoch_order_pk_*` or `idx_ability_pk_*` once `pk-epoch_order` and `pk-ability` are active on those key columns):
-
-```sql
-SELECT c.relname, pg_get_indexdef(i.indexrelid), i.indisunique, i.indisvalid, i.indisready, i.indislive FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid WHERE c.relname IN ('idx_invocation_issued_at','pk-epoch_order','pk-ability') ORDER BY c.relname;
-```
-
-Expect **three rows** (`idx_invocation_issued_at` with `indisunique = f`, `pk-epoch_order` on `(space, parent, child)` with `indisunique = t`, and `pk-ability` on `(delegation, ability, resource)` with `indisunique = t`, and all validity/readiness/liveness flags `t`). Add a row to the `IN (...)` list whenever a section here introduces another operator-built index.
+On that schema, expect three rows, with all validity/readiness/liveness flags
+`t`. Only the two pre-built primary-key indexes are unique.
 
 ### `idx_current_kv_space_deleted_key_c` (TC-1274, `m20261020_000000_current_kv_key_c_index`)
 
