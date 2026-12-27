@@ -316,9 +316,13 @@ fn boot_inventory_resolves_canonical_aliases_in_listing_order() {
         }
         let shared = dir.join("shared");
         fs::create_dir(&shared).unwrap();
-        file_at(&shared, ".tc-stage-first", 10 + i as u64);
         file_at(&shared, "blob", 20 + i as u64);
-        stages.insert(shared.join(".tc-stage-first"), 10 + i as u64);
+        for j in 0..73 {
+            let name = format!(".tc-stage-{j}");
+            let bytes = 10 + i as u64 + j;
+            file_at(&shared, &name, bytes);
+            stages.insert(shared.join(name), bytes);
+        }
     }
     let last = fs::read_dir(fixture.path())
         .unwrap()

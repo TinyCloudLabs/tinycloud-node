@@ -959,6 +959,7 @@ fn scan_inventory(root: &Path) -> Result<BootInventory, IoError> {
 }
 
 fn scan_legacy_inventory(root: &Path, inventory: &mut BootInventory) -> Result<(), IoError> {
+    let stages = SyncMutex::new(&mut inventory.stages);
     let mut skipped = 0_u64;
     walk_inventory(
         |visit| {
@@ -992,13 +993,9 @@ fn scan_legacy_inventory(root: &Path, inventory: &mut BootInventory) -> Result<(
             }
             Ok(())
         },
-        |(space, path)| {
-            let (size, stages) = inventory_leaf(&path, None)?;
-            Ok((space, size, stages))
-        },
-        |(space, size, stages)| {
+        |(space, path)| Ok((space, inventory_leaf(&path, None, &stages)?)),
+        |(space, size)| {
             inventory.spaces.insert(space, size);
-            inventory.stages.extend(stages);
         },
     )?;
     if skipped > 0 {
@@ -1021,6 +1018,7 @@ fn scan_sealed_inventory(path: &Path, inventory: &mut BootInventory) -> Result<(
     // Keep the existing global diagnostic cap; which malformed lengths are
     // sampled depends on the order in which the concurrent walks see them.
     let invalid = SyncMutex::new(super::sealed::InvalidLengthLog::default());
+    let stages = SyncMutex::new(&mut inventory.stages);
     walk_inventory(
         |visit| {
             for tag in tags {
@@ -1032,13 +1030,9 @@ fn scan_sealed_inventory(path: &Path, inventory: &mut BootInventory) -> Result<(
             }
             Ok(())
         },
-        |(tag, path)| {
-            let (size, stages) = inventory_leaf(&path, Some(&invalid))?;
-            Ok((tag, size, stages))
-        },
-        |(tag, size, stages)| {
+        |(tag, path)| Ok((tag, inventory_leaf(&path, Some(&invalid), &stages)?)),
+        |(tag, size)| {
             inventory.sealed.insert(tag, size);
-            inventory.stages.extend(stages);
         },
     )?;
     invalid.into_inner().unwrap().finish();
@@ -1121,15 +1115,13 @@ fn walk_inventory<T: Send, R: Send>(
     })
 }
 
-type BootStages = Vec<(PathBuf, u64)>;
-
 fn inventory_leaf(
     path: &Path,
     invalid: Option<&SyncMutex<super::sealed::InvalidLengthLog>>,
-) -> Result<(u64, BootStages), IoError> {
+    stages: &SyncMutex<&mut HashMap<PathBuf, u64>>,
+) -> Result<u64, IoError> {
     let sealed = invalid.is_some();
     let mut total = 0;
-    let mut stages = Vec::new();
     // A single stat from the listing supplies both the charge and the stage
     // entry. Legacy links contribute their own length, not their target's.
     for object in fs::read_dir(path)? {
@@ -1153,10 +1145,14 @@ fn inventory_leaf(
         };
         total = add_inventory_bytes(total, charged, sealed)?;
         if is_stage {
-            stages.push((object.path(), charged));
+            // Different leaves have distinct lexical paths, including when
+            // their parsed space IDs alias. Move each path straight into the
+            // private inventory; only leaf totals need the ordered fold.
+            let path = object.path();
+            stages.lock().unwrap().insert(path, charged);
         }
     }
-    Ok((total, stages))
+    Ok(total)
 }
 
 fn add_inventory_bytes(total: u64, charged: u64, sealed: bool) -> Result<u64, IoError> {
