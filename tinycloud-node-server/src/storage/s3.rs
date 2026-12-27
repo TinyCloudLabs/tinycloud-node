@@ -361,7 +361,7 @@ impl S3BlockStore {
             Err(SdkError::ServiceError(e)) if matches!(e.err(), HeadObjectError::NotFound(_)) => {
                 Ok(None)
             }
-            Err(e) => Err(S3Error::from(e).into()),
+            Err(e) => Err(S3StoreError::from_sdk(e)),
         }
     }
 
@@ -382,7 +382,7 @@ impl S3BlockStore {
             Err(SdkError::ServiceError(e)) if matches!(e.err(), GetObjectError::NoSuchKey(_)) => {
                 Ok(None)
             }
-            Err(e) => Err(S3Error::from(e).into()),
+            Err(e) => Err(S3StoreError::from_sdk(e)),
         }
     }
 
@@ -427,7 +427,7 @@ impl S3BlockStore {
             {
                 Ok(RangeGet::Changed)
             }
-            Err(error) => Err(S3Error::from(error).into()),
+            Err(error) => Err(S3StoreError::from_sdk(error)),
         }
     }
 
@@ -527,7 +527,7 @@ impl S3BlockStore {
             .send()
             .await;
         drop(guard);
-        upload.map_err(S3Error::from)?;
+        upload.map_err(S3StoreError::from_sdk)?;
         self.pending.lock().await.remove(&key);
         Ok(())
     }
@@ -940,6 +940,8 @@ pub enum S3StoreError {
     #[error(transparent)]
     S3(Box<S3Error>),
     #[error(transparent)]
+    TransientS3(Box<S3Error>),
+    #[error(transparent)]
     Io(#[from] IoError),
     #[error(transparent)]
     Bytestream(#[from] ByteStreamError),
@@ -949,6 +951,35 @@ pub enum S3StoreError {
     InvalidContentRange(String),
     #[error(transparent)]
     AtRest(#[from] sealed::AtRestStoreError),
+}
+
+impl S3StoreError {
+    // Capture retry evidence before converting to the erased S3 error.
+    pub(crate) fn from_sdk<E: ProvideErrorMetadata>(error: SdkError<E>) -> Self
+    where
+        S3Error: From<SdkError<E>>,
+    {
+        let transient = match &error {
+            SdkError::TimeoutError(_) => true,
+            SdkError::DispatchFailure(failure) => failure.is_timeout(),
+            SdkError::ServiceError(failure) => {
+                matches!(
+                    failure.err().code(),
+                    Some("InternalError" | "RequestTimeout" | "SlowDown" | "ServiceUnavailable")
+                ) || matches!(failure.raw().status().as_u16(), 429 | 502 | 503 | 504)
+            }
+            SdkError::ResponseError(failure) => {
+                matches!(failure.raw().status().as_u16(), 429 | 502 | 503 | 504)
+            }
+            _ => false,
+        };
+        let source = Box::new(S3Error::from(error));
+        if transient {
+            Self::TransientS3(source)
+        } else {
+            Self::S3(source)
+        }
+    }
 }
 
 impl From<S3Error> for S3StoreError {
