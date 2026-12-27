@@ -217,9 +217,9 @@ configuration. Do not use a binary-only rollback on the converted database.
 ### Gate: out-of-band steps before a node release (TC-2062)
 
 The production workflow checks the [out-of-band indexes](#verify-out-of-band-indexes-before-and-after-deploy-tc-2062)
-before and after each deploy. For other out-of-band steps listed here, such as a
-database plan or size change, record the validity query output in the release
-record before deploying.
+before and after ordinary production deploys. For other out-of-band steps
+listed here, such as a database plan or size change, record the validity query
+output in the release record before deploying.
 
 ### Before a release rollback: run the migration guard first
 
@@ -364,12 +364,22 @@ So, for any release whose migrations create tables:
 
 ### Verify out-of-band indexes before and after deploy (TC-2062)
 
-`docker.yml` checks the six performance indexes and three Part 2B indexes on
-the PlanetScale primary before deploying to Phala and again after the new
-version passes its health checks. A failed pre-deploy check stops deployment;
-a failed post-deploy check fails the run without rolling back. Each index is
-reported as `yes` or `no`. For a check without a build or deploy, use **Actions
-→ Production Index Check → Run workflow** on `main`.
+`docker.yml` checks the release indexes on the PlanetScale primary before
+deploying to Phala. The workflow takes the catalog rows from the pinned
+image's revision, including for an existing digest, a compose-only deploy
+of the running image, or an OS move. For 1.26.62 it uses the catalog recorded
+by #965. An image without a supported catalog cannot pass this check.
+
+The same inventory is checked in the last deploy step once the new version is
+healthy, after quota reconciliation and the provenance steps. A failed
+pre-deploy check stops deployment. A failed post-deploy check fails the run
+without rolling back or suppressing the Write Probe. Both index checks are
+skipped for explicit `rollback_release` or `rollback_pre_n0` dispatches;
+the existing rollback checks still apply.
+
+Each index is reported as `yes` or `no`. For a check of the current `main`
+catalog without a build or deploy, use **Actions → Production Index Check →
+Run workflow** on `main`.
 
 For emergency inspection, run the workflow's
 [two catalog queries](../scripts/ci/release-indexes.sql) from an authenticated

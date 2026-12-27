@@ -693,7 +693,6 @@ jobs:
       version: ${{ steps.pin.outputs.version }}
       revision: ${{ steps.pin.outputs.revision }}
       image_label: ${{ steps.pin.outputs.image_label }}
-      cvm_mutation_attempted: ${{ steps.deploy.outputs.cvm_mutation_attempted }}
     permissions:
       contents: read
       packages: read
@@ -1406,16 +1405,27 @@ jobs:
           }
           JS
 
-      - name: Install release index check client
+      - name: Report release index check exemption
+        if: ${{ inputs.rollback_release || inputs.rollback_pre_n0 }}
         run: |
+          echo '::notice::Release index checks skipped for an explicit rollback. Existing rollback checks still apply.'
+
+      - name: Install release index check client
+        if: ${{ !inputs.rollback_release && !inputs.rollback_pre_n0 }}
+        env:
+          RELEASE_INDEX_REVISION: ${{ steps.pin.outputs.revision }}
+        run: |
+          python3 scripts/ci/prepare-deploy-index-check.py
           python3.12 -m venv "$RUNNER_TEMP/release-index-check"
           "$RUNNER_TEMP/release-index-check/bin/python" -m pip install --require-hashes --no-deps --only-binary=:all: -r scripts/ci/release-index-client.txt
 
       - name: Verify release indexes before deploy
+        if: ${{ !inputs.rollback_release && !inputs.rollback_pre_n0 }}
         env:
           INDEX_CHECK_DATABASE_URL: ${{ secrets.PROD_TINYCLOUD_DATABASE_URL }}
         run: |
-          bash scripts/ci/run-release-index-check.sh
+          cd "$RUNNER_TEMP/deploy-index-check"
+          bash "$GITHUB_WORKSPACE/scripts/ci/run-release-index-check.sh"
 
       - name: Deploy to Phala Cloud
         id: deploy
@@ -1943,11 +1953,12 @@ jobs:
           exit 1
 
       - name: Verify release indexes after deploy
-        if: ${{ !cancelled() && steps.ingress_check.outcome == 'success' }}
+        if: ${{ !cancelled() && !inputs.rollback_release && !inputs.rollback_pre_n0 && steps.ingress_check.outcome == 'success' }}
         env:
           INDEX_CHECK_DATABASE_URL: ${{ secrets.PROD_TINYCLOUD_DATABASE_URL }}
         run: |
-          bash scripts/ci/run-release-index-check.sh
+          cd "$RUNNER_TEMP/deploy-index-check"
+          bash "$GITHUB_WORKSPACE/scripts/ci/run-release-index-check.sh"
 
   # TC-1176: the 2026-10-14 read hang began ~40 min after a promote. After any
   # Phala deploy attempt (including rollbacks and failed verifications, which
@@ -1958,7 +1969,7 @@ jobs:
   promote-watch:
     runs-on: ubuntu-latest
     needs: [deploy-phala]
-    if: ${{ !cancelled() && needs.deploy-phala.outputs.cvm_mutation_attempted == 'true' }}
+    if: ${{ always() && needs.deploy-phala.result != 'skipped' && needs.deploy-phala.result != 'cancelled' }}
     timeout-minutes: 5
     permissions:
       actions: write

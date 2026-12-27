@@ -136,6 +136,11 @@ if name=='docker':
     else: raise SystemExit('Unexpected Docker boundary')
 elif name=='git':
     releases=json.loads(os.environ['TEST_RELEASES'])
+    if args[0]=='show' and args[1].endswith(':scripts/ci/release-indexes.sql'):
+        catalog=json.loads(os.environ['TEST_INDEX_CATALOGS']).get(args[1].split(':',1)[0])
+        if catalog is None: sys.exit(128)
+        print(catalog, end='')
+        sys.exit(0)
     if os.environ.get('TEST_GUARD_FIXTURE') and (args[0] in ('diff','ls-tree') or (args[0]=='show' and not args[1].endswith('Cargo.toml'))):
         # Real git over a real fixture repository: the rollback migration guard reads actual diffs.
         sys.exit(subprocess.run([os.environ['TEST_REAL_GIT'],'-C',os.environ['TEST_GUARD_FIXTURE'],*args]).returncode)
@@ -171,11 +176,29 @@ elif name=='psql':
     if os.environ.get('TEST_DB_FAIL')=='true': print('connection to '+dsn+' failed', file=sys.stderr); sys.exit(2)
     db=json.loads(os.environ['TEST_DB'])
     for kind,migration in re.findall(r"SELECT '(precondition|registered)', '([a-z0-9_]+)', count", sql): print(kind+'|'+migration+'|'+str(db.get(kind,{}).get(migration,0)))
+elif name=='python3.12':
+    assert args==['-m','venv',str(Path(os.environ['RUNNER_TEMP'])/'release-index-check')]
+    assert 'INDEX_CHECK_DATABASE_URL' not in os.environ
+    event('index-client-venv')
+    sys.exit(1 if os.environ['FAIL_AT']=='index-install' else 0)
 elif name=='python':
+    if args[:2]==['-m','pip']:
+        assert args[2:]==['install','--require-hashes','--no-deps','--only-binary=:all:','-r','scripts/ci/release-index-client.txt']
+        assert 'INDEX_CHECK_DATABASE_URL' not in os.environ
+        event('index-client-install')
+        sys.exit(0)
     assert args==['scripts/ci/check-release-indexes.py']
     phase='after' if 'ingress-health' in json.loads(state.read_text())['events'] else 'before'
     event('release-index-check-'+phase)
-    sys.exit(1 if os.environ['FAIL_AT']=='index-'+phase else 0)
+    dsn=os.environ.get('INDEX_CHECK_DATABASE_URL')
+    if not dsn or os.environ['FAIL_AT']=='index-'+phase:
+        print('Database error from '+str(dsn),file=sys.stderr)
+        sys.exit(1)
+    sql=Path('scripts/ci/release-indexes.sql').read_text()
+    assert 'target_sql_must_not_run' not in sql
+    if "'idx_new_release_only'," in sql:
+        print('idx_new_release_only: no')
+        sys.exit(1)
 elif name=='node':
     names=[line.split('=',1)[0] for line in Path('.phala-prod.env').read_text().splitlines()]
     assert 'BETTERSTACK_SOURCE_TOKEN' in names and 'QUOTA_BILLING_ADMIN_SECRET' not in names
@@ -321,6 +344,7 @@ def build_guard_repo(directory, *, added=(KEM_MIGRATION,), listed=None, mutate=N
 
 # The lowest version a running release may go back to (scripts/ci/lowest-rollback-version.py).
 LOWEST_SCRIPT = ROOT / "scripts/ci/lowest-rollback-version.py"
+INDEX_CATALOG = (ROOT / "scripts/ci/release-indexes.sql").read_text()
 
 
 def lowest_json(version, **changes):
@@ -335,12 +359,39 @@ class SafeResult(unittest.TextTestResult):
         return text
 
 
+class IndexInventoryTests(unittest.TestCase):
+    def test_new_concurrent_index_recipes_cannot_pass_unlisted(self):
+        recipes = {
+            '//! CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS idx_test_release_drift ON t (id);':
+                "missing ['idx_test_release_drift']",
+            'format!("CREATE INDEX CONCURRENTLY IF NOT EXISTS {} ON t (id)", spec.name);':
+                "Cannot inventory concurrent index definition",
+            'let concurrent = if online { "CONCURRENTLY " } else { "" };\n'
+            'format!("CREATE INDEX {concurrent}IF NOT EXISTS {} ON {} (id)", spec.name, spec.table);':
+                "Cannot inventory formatted concurrent index definition",
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / MIGRATIONS_DIR).mkdir(parents=True)
+            (root / "scripts/ci").mkdir(parents=True)
+            checker = root / "scripts/ci/test-release-index-inventory.py"
+            shutil.copyfile(ROOT / "scripts/ci" / checker.name, checker)
+            (checker.parent / "release-indexes.sql").write_text(INDEX_CATALOG)
+            for recipe, error in recipes.items():
+                with self.subTest(error=error):
+                    (root / MIGRATIONS_DIR / "m20990101_000000_index_drift.rs").write_text(recipe)
+                    result = subprocess.run([sys.executable, str(checker)], capture_output=True, text=True)
+                    self.assertEqual(result.returncode, 1)
+                    self.assertIn(error, result.stderr)
+
+
 class RecoveryTests(unittest.TestCase):
     def run_deploy(self, compose=CURRENT, changes=None, *, fail_at="", artifact_error="", authority="node-override",
                    missing_billing=False, missing_authorization=False, approved_privacy="", event="workflow_dispatch", stats_token=None,
                    allowed_stats=False, migration_diff=False, guard_fixture=None, lowest="",
                    running_image="",  # test-ruling: TC-3765 scripts/ci/test-deploy-recovery.py additive running_image kwarg + new test only (2026-11-22)
-                   ref="refs/heads/main", oci_label=None, oci_revision=None, build_digest="", releases=RELEASED, running=REVISION, order=None):
+                   ref="refs/heads/main", oci_label=None, oci_revision=None, build_digest="", releases=RELEASED, running=REVISION,
+                   order=None, checkout_catalog=INDEX_CATALOG, index_catalogs=None, index_credential=True):
         inputs = {"deploy_phala": "true", "authorize_quota_values": "true", "image_version": "1.20.6",
                   "deploy_image_digest": DIGEST, "rollback_image_version": "1.20.6", "rollback_image_revision": REVISION,
                   "rollback_pre_n0": "false", "rollback_privacy_mode": "unselected", "rollback_release": "false",
@@ -351,9 +402,10 @@ class RecoveryTests(unittest.TestCase):
             inputs.pop("authorize_quota_values", None)
         canary = secrets.token_urlsafe(32)
         CANARIES.append(canary)
+        index_dsn = "postgres://catalog:" + canary + "@index-db.invalid/node" if index_credential else ""
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory); binaries = root / "bin"; binaries.mkdir()
-            for name in ("docker", "git", "node", "phala", "curl", "sleep", "psql"):
+            for name in ("docker", "git", "node", "phala", "curl", "sleep", "psql", "python3.12"):
                 binary = binaries / name; binary.write_text(CLI); binary.chmod(0o700)
             (root / "sitecustomize.py").write_text(HTTP)
             (root / "tinycloud-node-server").mkdir()
@@ -364,7 +416,9 @@ class RecoveryTests(unittest.TestCase):
             client.parent.mkdir(parents=True)
             client.write_text(CLI)
             client.chmod(0o700)
-            shutil.copyfile(ROOT / "scripts/ci/run-release-index-check.sh", root / "scripts/ci/run-release-index-check.sh")
+            for name in ("run-release-index-check.sh", "prepare-deploy-index-check.py", "check-release-indexes.py"):
+                shutil.copyfile(ROOT / "scripts/ci" / name, root / "scripts/ci" / name)
+            (root / "scripts/ci/release-indexes.sql").write_text(checkout_catalog)
             (root / "scripts/ci/reconcile-quota.py").write_bytes((ROOT / "scripts/ci/reconcile-quota.py").read_bytes())
             (root / "scripts/ci/rollback-migration-guard.py").write_bytes((ROOT / "scripts/ci/rollback-migration-guard.py").read_bytes())
             (root / "scripts/ci/lowest-rollback-version.py").write_bytes(LOWEST_SCRIPT.read_bytes())
@@ -394,6 +448,7 @@ class RecoveryTests(unittest.TestCase):
             env.update({"PHALA_OS_IMAGE": PHALA_OS_IMAGE,
                         "PATH": str(binaries) + ":" + str(Path(sys.executable).parent) + ":/usr/bin:/bin",
                         "PYTHONPATH": directory, "TMPDIR": directory, "RUNNER_TEMP": directory, "TEST_STATE": str(state),
+                        "GITHUB_WORKSPACE": directory,
                         "FAIL_AT": fail_at, "GITHUB_OUTPUT": str(output), "GITHUB_STEP_SUMMARY": str(summary),
                         "REGISTRY": "ghcr.io", "IMAGE_NAME": "tinycloudlabs/tinycloud-node", "BUILD_DIGEST": build_digest,
                         "EVENT_NAME": event, "GITHUB_REF": ref, "GITHUB_REF_TYPE": "branch", "GITHUB_REF_NAME": "main", "RELEASE_TAG": "",
@@ -414,7 +469,11 @@ class RecoveryTests(unittest.TestCase):
                         "TEST_MIGRATION_DIFF": str(migration_diff).lower(), "TEST_DB": json.dumps((guard_fixture or {}).get("db", {})),
                         "TEST_DB_FAIL": str((guard_fixture or {}).get("db_fail", False)).lower(),
                         "ROLLBACK_DATABASE_URL": "postgres://node:" + canary + "@db.invalid/prod",
-                        "TEST_REAL_GIT": shutil.which("git")})
+                        "TEST_REAL_GIT": shutil.which("git"),
+                        "TEST_INDEX_CATALOGS": json.dumps(index_catalogs if index_catalogs is not None else {
+                            env_revision: INDEX_CATALOG for env_revision in
+                            {oci_revision, inputs.get("rollback_image_revision"), "f" * 40} if env_revision
+                        })})
             if guard_fixture: env["TEST_GUARD_FIXTURE"] = str(guard_fixture["repo"])
             if running: env["RUNNING_REVISION"] = running
             if running_image: env["RUNNING_IMAGE"] = running_image
@@ -432,6 +491,7 @@ class RecoveryTests(unittest.TestCase):
             names = ["Validate image version against Cargo.toml", "Preflight quota authority", "Validate and pin deployment image",
                      "Verify rollback database compatibility",
                      "Preflight sealed runtime configuration", "Prepare allowed_envs synchronization",
+                     "Report release index check exemption", "Install release index check client",
                      "Verify release indexes before deploy", "Deploy to Phala Cloud",
                      "Verify deployed version", "Verify deployed ingress health", "Restore storage quota overrides",
                      "Verify deployed Policy/v3 routes", "Report unverified storage overrides", "Verify release indexes after deploy"]
@@ -445,14 +505,22 @@ class RecoveryTests(unittest.TestCase):
                 if not step_enabled(name, context):
                     if sid: context[f"steps.{sid}.outcome"] = "skipped"
                     continue
-                env.update({"EXPECTED": selected.get("version", inputs["image_version"]), "IMAGE_REVISION": selected.get("revision", REVISION)})
-                env.update(input_env_for_step(name, inputs))
-                result = subprocess.run(["bash", "--noprofile", "--norc", "-e", "-c", script], cwd=root, env=env, capture_output=True, text=True)
+                step_env = {**env, **input_env_for_step(name, inputs),
+                            "EXPECTED": selected.get("version", inputs["image_version"]),
+                            "IMAGE_REVISION": selected.get("revision", REVISION)}
+                block = SOURCE.split(f"      - name: {name}\n", 1)[1].split("\n      - name:", 1)[0].split("        run:", 1)[0]
+                if "RELEASE_INDEX_REVISION: ${{ steps.pin.outputs.revision }}" in block:
+                    step_env["RELEASE_INDEX_REVISION"] = selected.get("revision", "")
+                if "INDEX_CHECK_DATABASE_URL: ${{ secrets.PROD_TINYCLOUD_DATABASE_URL }}" in block:
+                    step_env["INDEX_CHECK_DATABASE_URL"] = index_dsn
+                result = subprocess.run(["bash", "--noprofile", "--norc", "-e", "-c", script], cwd=root,
+                                        env=step_env, capture_output=True, text=True)
                 logs += result.stdout + result.stderr
                 if sid: context[f"steps.{sid}.outcome"] = "success" if result.returncode == 0 else "failure"
                 if result.returncode != 0: context["job.success"] = False
             report = summary.read_text() if summary.exists() else ""
             self.assertNotIn(canary, logs + report, "Sealed canary leaked")
+            self.assertNotIn("index-db.invalid", logs + report, "Index database address leaked")
             self.assertFalse((root / ".phala-prod.env").exists(), "Sealed env was not cleaned")
             return {"success": context["job.success"], "events": json.loads(state.read_text())["events"],
                     "compose": compose_path.read_bytes(), "summary": report, "logs": logs,
@@ -557,12 +625,18 @@ class RecoveryTests(unittest.TestCase):
                 self.assertIn("whitelist-check", rollback["events"])
 
     def test_future_digest_gets_preflight_and_general_quota_restore(self):
-        result = self.run_deploy(PRE_N0_TEMPLATE, {"deploy_image_digest": "sha256:" + "a" * 64,
-             "image_version": "1.20.8", "rollback_image_version": "1.20.8", "rollback_image_revision": "a" * 40})
-        self.assertTrue(result["success"])
-        self.assertIn("sealed-preflight", result["events"])
-        self.assertEqual(result["events"].count("quota-put"), 2)
-        self.assertIn(b"@sha256:" + b"a" * 64, result["compose"])
+        for switch in ("false", "true"):
+            with self.subTest(switch_os_image=switch):
+                result = self.run_deploy(PRE_N0_TEMPLATE, {"deploy_image_digest": "sha256:" + "a" * 64,
+                    "image_version": "1.20.8", "rollback_image_version": "1.20.8", "rollback_image_revision": "a" * 40,
+                    "switch_os_image": switch})
+                self.assertTrue(result["success"])
+                events = result["events"]
+                self.assertIn("sealed-preflight", events)
+                self.assertEqual(events.count("quota-put"), 2)
+                self.assertLess(events.index("release-index-check-before"), events.index("cvm-deploy"))
+                self.assertLess(events.index("ingress-health"), events.index("release-index-check-after"))
+                self.assertIn(b"@sha256:" + b"a" * 64, result["compose"])
 
     def test_release_digest_substitutes_only_the_reviewed_n0_node_digest(self):
         # The reviewed template is N0 with its node digest normalized; the
@@ -632,6 +706,44 @@ class RecoveryTests(unittest.TestCase):
                 else:
                     self.assertNotIn("cvm-deploy", result["events"])
                     self.assertEqual(result["compose"], N0)
+
+    def test_config_only_deploy_checks_the_running_digest_catalog_not_newer_main(self):
+        newer = INDEX_CATALOG.replace(
+            "    ('idx_kv_write_epoch_seq',",
+            "    ('idx_new_release_only', 'kv_write', ARRAY['epoch'], NULL, NULL),\n"
+            "    ('idx_kv_write_epoch_seq',",
+        )
+        result = self.run_deploy(N0, RELEASE, releases=RELEASED, running=RELEASE_REVISION,
+                                 running_image="ghcr.io/tinycloudlabs/tinycloud-node@" + RELEASE_DIGEST,
+                                 checkout_catalog=newer,
+                                 index_catalogs={RELEASE_REVISION: INDEX_CATALOG + "\nSELECT 'target_sql_must_not_run';\n"})
+        self.assertTrue(result["success"], result["logs"])
+        self.assertLess(result["events"].index("release-index-check-before"), result["events"].index("cvm-deploy"))
+        self.assertLess(result["events"].index("cvm-deploy"), result["events"].index("release-index-check-after"))
+
+    def test_unknown_ordinary_catalog_stops_deploy_without_using_main(self):
+        malformed = INDEX_CATALOG.replace("NULL, NULL)", "NULL, (SELECT NULL))", 1)
+        for catalogs in ({}, {RELEASE_REVISION: malformed}):
+            with self.subTest(catalog_present=bool(catalogs)):
+                result = self.run_deploy(N0, RELEASE, releases=RELEASED, index_catalogs=catalogs)
+                self.assertFalse(result["success"])
+                self.assertNotIn("cvm-deploy", result["events"])
+                self.assertIn("No supported release index catalog", result["logs"])
+
+    def test_12662_catalog_uses_the_reviewed_fallback_not_main(self):
+        version = "1.26.62"
+        revision = "b584a8efc54b378aee63805c26d3ae5c80b5d78b"
+        reviewed = "a357ae89a6aaa39b269e32861e40e66e79a998ba"
+        result = self.run_deploy(
+            N0, {**RELEASE, "image_version": version, "rollback_image_version": version, "rollback_image_revision": revision},
+            releases={version: (revision, version)}, running=revision,
+            running_image="ghcr.io/tinycloudlabs/tinycloud-node@" + RELEASE_DIGEST, order=[revision],
+            index_catalogs={reviewed: INDEX_CATALOG},
+        )
+        self.assertTrue(result["success"], result["logs"])
+        self.assertIn(f"Release index catalog: {reviewed} (image revision {revision}).", result["logs"])
+        self.assertIn("release-index-check-before", result["events"])
+        self.assertIn("release-index-check-after", result["events"])
 
     def test_audited_n0_rollback_requires_reason_and_a_strictly_older_release(self):
         releases = {"1.20.6": (REVISION, "1.20.6"), "1.21.0": (RELEASE_REVISION, "1.21.0")}
@@ -927,8 +1039,11 @@ class RecoveryTests(unittest.TestCase):
                                         "rollback_image_version": "", "rollback_image_revision": ""},
                                  build_digest="sha256:" + "f" * 64)
         self.assertTrue(result["success"])
-        self.assertIn("sealed-preflight", result["events"])
-        self.assertEqual(result["events"].count("quota-put"), 2)
+        events = result["events"]
+        self.assertIn("sealed-preflight", events)
+        self.assertEqual(events.count("quota-put"), 2)
+        self.assertLess(events.index("release-index-check-before"), events.index("cvm-deploy"))
+        self.assertLess(events.index("ingress-health"), events.index("release-index-check-after"))
 
     def test_unreleased_digest_and_captured_rollback_are_not_substitutable(self):
         future = {"deploy_image_digest": "sha256:" + "a" * 64, "image_version": "1.20.8",
@@ -1011,6 +1126,34 @@ class RecoveryTests(unittest.TestCase):
         self.assertLess(events.index("quota-inventory"), events.index("quota-put"))
         self.assertLess(events.index("quota-readback"), events.index("policy-probe"))
 
+    def test_explicit_rollbacks_skip_the_new_client_catalog_and_checks(self):
+        for inputs, options in (
+            ({"rollback_release": "true", "rollback_reason": "Incident: restore the prior node release"},
+             {"running": RELEASE_REVISION, "releases": {"1.20.6": (REVISION, "1.20.6")}}),
+            ({"rollback_pre_n0": "true", "rollback_privacy_mode": "keep-json-file"},
+             {"approved_privacy": "keep-json-file"}),
+        ):
+            with self.subTest(inputs=inputs):
+                result = self.run_deploy(N0, inputs, **options, fail_at="index-install",
+                                         index_catalogs={}, index_credential=False)
+                self.assertTrue(result["success"], result["logs"])
+                self.assertEqual(result["events"].count("cvm-deploy"), 1)
+                self.assertFalse(any(event.startswith(("index-client-", "release-index-check-")) for event in result["events"]))
+                self.assertIn("Release index checks skipped for an explicit rollback", result["logs"])
+
+    def test_missing_index_credential_blocks_ordinary_deploy(self):
+        result = self.run_deploy(index_credential=False)
+        self.assertFalse(result["success"])
+        self.assertNotIn("cvm-deploy", result["events"])
+        self.assertIn("::error::Release index check did not pass.", result["logs"])
+
+    def test_index_client_requirements_are_explicit_and_hash_locked(self):
+        rows = (ROOT / "scripts/ci/release-index-client.txt").read_text().splitlines()
+        deps = [re.fullmatch(r"([a-z-]+)==[0-9.]+ --hash=sha256:[0-9a-f]{64}", row)
+                for row in rows if row and not row.startswith("#")]
+        self.assertTrue(all(deps))
+        self.assertCountEqual([row[1] for row in deps], ["psycopg", "psycopg-binary", "typing-extensions"])
+
     def test_index_check_failure_before_deploy_stops_cvm_mutation(self):
         result = self.run_deploy(fail_at="index-before")
         self.assertFalse(result["success"])
@@ -1091,11 +1234,27 @@ class RecoveryTests(unittest.TestCase):
     def test_quota_failure_does_not_skip_the_post_deploy_gates(self):
         # TC-4534: a failed quota verification must not skip the read-only gates (and so the signing
         # steps after them); the job still ends red and says the overrides are unverified.
-        result = self.run_deploy(N0, {"rollback_pre_n0": "true", "rollback_privacy_mode": "keep-json-file"},
-                                 fail_at="quota", approved_privacy="keep-json-file")
+        result = self.run_deploy(N0, fail_at="quota")
         self.assertFalse(result["success"])
         self.assertIn("policy-probe", result["events"])
+        self.assertIn("release-index-check-after", result["events"])
         self.assertIn("OVERRIDES UNVERIFIED", result["summary"])
+
+    def test_post_index_check_is_final_and_watch_accepts_failed_deploy_job(self):
+        deploy_job, watch = SOURCE.split("\n  promote-watch:\n", 1)
+        deploy_job = deploy_job.split("\n  deploy-phala:\n", 1)[1]
+        names = re.findall(r"^      - name: (.+)$", deploy_job, re.MULTILINE)
+        self.assertEqual(names[-1], "Verify release indexes after deploy")
+        for prior in ("Restore storage quota overrides", "Capture the deployed app-compose.json",
+                      "Sign provenance for the deployed app-compose.json", "Keep the deployed app-compose.json",
+                      "Verify the OS image after deploy"):
+            self.assertLess(names.index(prior), names.index("Verify release indexes after deploy"))
+        condition = re.search(r"^    if: \$\{\{ (.+) \}\}$", watch, re.MULTILINE)[1]
+        self.assertIn("always()", condition)
+        for status in ("success", "failure", "skipped", "cancelled"):
+            with self.subTest(status=status):
+                self.assertEqual(enabled(condition, {"job.success": status == "success", "needs.deploy-phala.result": status}),
+                                 status in ("success", "failure"))
 
     def test_provenance_runs_only_after_a_verified_deploy(self):
         def condition(name):

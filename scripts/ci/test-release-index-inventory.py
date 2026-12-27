@@ -26,13 +26,27 @@ def migration_index_names():
             for name, value in constants.items() if name.endswith("_PREBUILT_IDX")
         }
         yield from renamed.values()
-        for name, constant in re.findall(
-            r"CREATE\s+(?:UNIQUE\s+)?INDEX\s+CONCURRENTLY\s+(?:IF NOT EXISTS\s+)?"
-            r"(?:(idx_\w+)|\{([A-Z][A-Z_]+)\})\s+ON\s+",
-            migration,
+        # Match the generated form used by retention_and_renewal_indexes too.
+        # Its existing in-band builds are explicitly exempt above; new uses
+        # must provide an inventory the test can verify, not disappear.
+        if "CONCURRENTLY" in migration.upper() and re.search(
+            r"\bCREATE\s+(?:UNIQUE\s+)?INDEX\s*(?:\{[^{}\n]*\}\s*IF\s+NOT\s+EXISTS\b"
+            r"|\{\w*concurrent\w*\})",
+            migration, re.IGNORECASE,
         ):
-            name = name or constants[constant]
-            yield renamed.get(name, name)
+            raise SystemExit(f"Cannot inventory formatted concurrent index definition in {path.name}")
+        for recipe in re.finditer(
+            r"\bCREATE\s+(?:UNIQUE\s+)?INDEX\s+CONCURRENTLY\s+(?:IF\s+NOT\s+EXISTS\s+)?"
+            r"(\{[^{}\n]*\}|[^\s]+)\s+ON\b",
+            migration, re.IGNORECASE,
+        ):
+            token = recipe[1]
+            name = constants.get(token[1:-1], "") if token.startswith("{") else token
+            if re.fullmatch(r"idx_[a-z0-9_]+", name):
+                yield renamed.get(name, name)
+            elif migration[recipe.start() - 1:recipe.start()] == '"':
+                # Unknown executable SQL, not CREATE quoted in operator error text.
+                raise SystemExit(f"Cannot inventory concurrent index definition in {path.name}")
 
 
 def main():
