@@ -5125,6 +5125,156 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn sqlite_blob_slices_keep_the_selected_snapshot_until_delivery() {
+        use sea_orm::sqlx::sqlite::SqliteJournalMode;
+
+        async fn rowid(conn: &DatabaseConnection) -> i64 {
+            conn.query_one(Statement::from_string(
+                DbBackend::Sqlite,
+                "SELECT rowid FROM database_artifact",
+            ))
+            .await
+            .unwrap()
+            .unwrap()
+            .try_get_by_index(0)
+            .unwrap()
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut options = ConnectOptions::new(format!(
+            "sqlite:{}?mode=rwc",
+            dir.path().join("caps.db").display()
+        ));
+        options
+            .max_connections(2)
+            .map_sqlx_sqlite_opts(|opts| opts.journal_mode(SqliteJournalMode::Wal));
+        let conn = Database::connect(options).await.unwrap();
+        Migrator::up(&conn, None).await.unwrap();
+        let repo = SeaOrmDatabaseArtifactRepository::new(conn.clone());
+        let len = SQLITE_SLICE_READ_MAX_BYTES + CHUNK + 1;
+        let original = bytes(len, 1);
+        let last = (len - 1) / CHUNK;
+        let mut wrong_prefixes = Vec::new();
+
+        for slice in [0, last / 2, last] {
+            repo.save(
+                "sql",
+                "space",
+                "main",
+                original.clone().into(),
+                ArtifactExpectation::Any,
+            )
+            .await
+            .unwrap();
+            let meta = repo
+                .load_meta("sql", "space", "main")
+                .await
+                .unwrap()
+                .unwrap();
+            let writer_conn = conn.clone();
+            let runtime = tokio::runtime::Handle::current();
+            let hook: Box<dyn FnOnce() + Send> = Box::new(move || {
+                runtime.block_on(async {
+                    let before = rowid(&writer_conn).await;
+                    writer_conn
+                        .execute_unprepared("DELETE FROM database_artifact")
+                        .await
+                        .unwrap();
+                    let writer = SeaOrmDatabaseArtifactRepository::new(writer_conn.clone());
+                    writer
+                        .save(
+                            "sql",
+                            "space",
+                            "main",
+                            bytes(len, 2).into(),
+                            ArtifactExpectation::Any,
+                        )
+                        .await
+                        .unwrap();
+                    assert_eq!(
+                        rowid(&writer_conn).await,
+                        before,
+                        "the replacement reuses the rowid"
+                    );
+                });
+            });
+            let mut sink = MemorySink::default();
+            let result = sqlite::BEFORE_BLOB_OPEN
+                .scope(
+                    (slice * CHUNK, std::cell::RefCell::new(Some(hook))),
+                    repo.read_chunks("sql", "space", "main", &meta, &mut sink),
+                )
+                .await;
+            assert!(
+                matches!(result, Err(DatabaseArtifactError::ArtifactChanged)),
+                "slice {slice}: {result:?}"
+            );
+            let delivered = ((slice + 1) * CHUNK).min(len);
+            if sink.checkpoint != original[..delivered] {
+                wrong_prefixes.push(slice);
+            }
+        }
+        assert!(
+            wrong_prefixes.is_empty(),
+            "delivered bytes did not match the selected snapshot at slices {wrong_prefixes:?}"
+        );
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn sqlite_blob_read_delivers_nothing_for_an_older_wal_revision() {
+        let (repo, _conn, _) = spied_repo().await;
+        repo.save(
+            "sql",
+            "space",
+            "main",
+            bytes(SQLITE_SLICE_READ_MAX_BYTES + 1, 1).into(),
+            ArtifactExpectation::Any,
+        )
+        .await
+        .unwrap();
+        repo.save_delta(
+            "sql",
+            "space",
+            "main",
+            vec![2; 5].into(),
+            ArtifactExpectation::Any,
+        )
+        .await
+        .unwrap();
+        let meta = repo
+            .load_meta("sql", "space", "main")
+            .await
+            .unwrap()
+            .unwrap();
+        repo.save_delta(
+            "sql",
+            "space",
+            "main",
+            vec![3; 5].into(),
+            ArtifactExpectation::Any,
+        )
+        .await
+        .unwrap();
+
+        let mut sink = MemorySink::default();
+        let result = repo
+            .read_chunks("sql", "space", "main", &meta, &mut sink)
+            .await;
+        assert!(
+            sink.checkpoint.is_empty() && sink.wal.as_ref().is_none_or(Vec::is_empty),
+            "the stale attempt delivered {} checkpoint bytes and {} WAL bytes",
+            sink.checkpoint.len(),
+            sink.wal.as_ref().map_or(0, Vec::len)
+        );
+        assert!(
+            matches!(result, Err(DatabaseArtifactError::ArtifactChanged)),
+            "{result:?}"
+        );
+    }
+
     #[tokio::test]
     async fn a_row_that_keeps_changing_gives_up_after_the_retries() {
         let (repo, _conn, _) = spied_repo().await;

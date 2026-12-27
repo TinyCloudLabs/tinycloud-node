@@ -8,6 +8,16 @@ use super::{
 };
 use crate::db_pool::RecoveringConnection;
 
+/// A slice offset and what a test runs once at that slice, after the row
+/// lookup and before the BLOB is opened.
+#[cfg(test)]
+type BeforeBlobOpen = (usize, std::cell::RefCell<Option<Box<dyn FnOnce() + Send>>>);
+
+#[cfg(test)]
+tokio::task_local! {
+    pub(super) static BEFORE_BLOB_OPEN: BeforeBlobOpen;
+}
+
 pub(super) struct PartReader {
     row: Arc<PartRow>,
     buffer: Vec<u8>,
@@ -74,6 +84,11 @@ impl PartReader {
             .map_err(|_| DatabaseArtifactError::PayloadTooLarge(self.row.expected))?;
         let row = self.row.clone();
         let mut buffer = std::mem::take(&mut self.buffer);
+        #[cfg(test)]
+        let before_blob_open = BEFORE_BLOB_OPEN
+            .try_with(|(at, hook)| hook.borrow_mut().take_if(|_| *at == offset))
+            .ok()
+            .flatten();
         let slice = pool
             .sqlite_read(move |db| {
                 let _permit = permit;
@@ -96,6 +111,10 @@ impl PartReader {
                 };
                 if !is_blob {
                     return Ok(Slice::WrongLength(0));
+                }
+                #[cfg(test)]
+                if let Some(hook) = before_blob_open {
+                    hook();
                 }
                 // Look up the revision and open its rowid in the same snapshot.
                 // blob_open doesn't materialize the value. Read only the slice
