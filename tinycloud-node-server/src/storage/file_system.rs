@@ -942,6 +942,7 @@ impl StoreSize for FileSystemStore {
 /// The sealed-object directory under the store root: `v1/{space_tag}/{object}`.
 const SEALED_DIR: &str = "v1";
 const INVENTORY_WALKS: usize = 4;
+const INVENTORY_BATCH: usize = 64;
 
 #[derive(Default)]
 struct BootInventory {
@@ -958,51 +959,48 @@ fn scan_inventory(root: &Path) -> Result<BootInventory, IoError> {
 }
 
 fn scan_legacy_inventory(root: &Path, inventory: &mut BootInventory) -> Result<(), IoError> {
-    let mut jobs = Vec::new();
     let mut skipped = 0_u64;
-    let discovery = (|| -> Result<(), IoError> {
-        for owner in fs::read_dir(root)? {
-            let owner = owner?;
-            let metadata = owner.metadata()?;
-            let Ok(suffix) = owner.file_name().into_string() else {
-                continue;
-            };
-            if !metadata.is_dir() || suffix == SEALED_DIR {
-                continue;
-            }
-            let spaces = fs::read_dir(owner.path())?;
-            let did: DIDBuf = format!("did:{suffix}").parse().map_err(|_| {
-                IoError::new(ErrorKind::InvalidData, format!("Invalid DID: {suffix}"))
-            })?;
-            for entry in spaces {
-                let entry = entry?;
-                let (true, Ok(name)) =
-                    (entry.metadata()?.is_dir(), entry.file_name().into_string())
-                else {
+    walk_inventory(
+        |visit| {
+            for owner in fs::read_dir(root)? {
+                let owner = owner?;
+                let metadata = owner.metadata()?;
+                let Ok(suffix) = owner.file_name().into_string() else {
                     continue;
                 };
-                let Ok(name) = tinycloud_auth::resource::Name::try_from(name) else {
-                    skipped += 1;
+                if !metadata.is_dir() || suffix == SEALED_DIR {
                     continue;
-                };
-                let space = SpaceId::new(did.clone(), name).map_err(IoError::other)?;
-                jobs.push((space, entry.path()));
+                }
+                let spaces = fs::read_dir(owner.path())?;
+                let did: DIDBuf = format!("did:{suffix}").parse().map_err(|_| {
+                    IoError::new(ErrorKind::InvalidData, format!("Invalid DID: {suffix}"))
+                })?;
+                for entry in spaces {
+                    let entry = entry?;
+                    let (true, Ok(name)) =
+                        (entry.metadata()?.is_dir(), entry.file_name().into_string())
+                    else {
+                        continue;
+                    };
+                    let Ok(name) = tinycloud_auth::resource::Name::try_from(name) else {
+                        skipped += 1;
+                        continue;
+                    };
+                    let space = SpaceId::new(did.clone(), name).map_err(IoError::other)?;
+                    visit((space, entry.path()))?;
+                }
             }
-        }
-        Ok(())
-    })();
-
-    // A discovery error is after every discovered leaf in the sequential
-    // listing, so an error in any of those leaves takes precedence.
-    let results = walk_inventory(jobs, |(space, path)| {
-        let (size, stages) = inventory_leaf(&path, None)?;
-        Ok((space, size, stages))
-    })?;
-    discovery?;
-    for (space, size, stages) in results {
-        inventory.spaces.insert(space, size);
-        inventory.stages.extend(stages);
-    }
+            Ok(())
+        },
+        |(space, path)| {
+            let (size, stages) = inventory_leaf(&path, None)?;
+            Ok((space, size, stages))
+        },
+        |(space, size, stages)| {
+            inventory.spaces.insert(space, size);
+            inventory.stages.extend(stages);
+        },
+    )?;
     if skipped > 0 {
         tracing::warn!(
             skipped_space_directories = skipped,
@@ -1020,81 +1018,106 @@ fn scan_sealed_inventory(path: &Path, inventory: &mut BootInventory) -> Result<(
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error),
     };
-    let mut jobs = Vec::new();
-    let discovery = (|| -> Result<(), IoError> {
-        for tag in tags {
-            let tag = tag?;
-            if let (true, Ok(name)) = (tag.metadata()?.is_dir(), tag.file_name().into_string()) {
-                jobs.push((name, tag.path()));
-            }
-        }
-        Ok(())
-    })();
-
     // Keep the existing global diagnostic cap; which malformed lengths are
     // sampled depends on the order in which the concurrent walks see them.
     let invalid = SyncMutex::new(super::sealed::InvalidLengthLog::default());
-    let results = walk_inventory(jobs, |(tag, path)| {
-        let (size, stages) = inventory_leaf(&path, Some(&invalid))?;
-        Ok((tag, size, stages))
-    })?;
-    discovery?;
-    for (tag, size, stages) in results {
-        inventory.sealed.insert(tag, size);
-        inventory.stages.extend(stages);
-    }
+    walk_inventory(
+        |visit| {
+            for tag in tags {
+                let tag = tag?;
+                if let (true, Ok(name)) = (tag.metadata()?.is_dir(), tag.file_name().into_string())
+                {
+                    visit((name, tag.path()))?;
+                }
+            }
+            Ok(())
+        },
+        |(tag, path)| {
+            let (size, stages) = inventory_leaf(&path, Some(&invalid))?;
+            Ok((tag, size, stages))
+        },
+        |(tag, size, stages)| {
+            inventory.sealed.insert(tag, size);
+            inventory.stages.extend(stages);
+        },
+    )?;
     invalid.into_inner().unwrap().finish();
     Ok(())
 }
 
-/// Use the caller as one walk; don't start other threads for an empty or
-/// single-directory store. A worker creation error fails the scan. The scope
-/// joins all active walks even on error.
+/// Fold one bounded batch at a time in listing order. An empty or single-leaf
+/// scan needs no worker. The scoped pool exits before any error is returned.
 fn walk_inventory<T: Send, R: Send>(
-    jobs: Vec<T>,
+    discover: impl FnOnce(&mut dyn FnMut(T) -> Result<(), IoError>) -> Result<(), IoError>,
     walk: impl Fn(T) -> Result<R, IoError> + Sync,
-) -> Result<Vec<R>, IoError> {
-    let workers = jobs.len().min(INVENTORY_WALKS);
-    if workers <= 1 {
-        return jobs.into_iter().map(walk).collect();
-    }
-    let pending = SyncMutex::new(Some(jobs.into_iter().enumerate()));
-    let run = || {
-        let mut results = Vec::new();
-        loop {
-            let next = pending.lock().unwrap().as_mut().and_then(Iterator::next);
-            let Some((index, job)) = next else {
-                break;
-            };
-            let result = walk(job);
-            let failed = result.is_err();
-            results.push((index, result));
-            if failed {
-                // All earlier leaves have already been dispatched. Let those
-                // finish, but don't admit more leaves.
-                pending.lock().unwrap().take();
-                break;
-            }
+    mut fold: impl FnMut(R),
+) -> Result<(), IoError> {
+    use std::{
+        panic::{catch_unwind, AssertUnwindSafe},
+        sync::mpsc,
+    };
+
+    let (schedule, pending) = mpsc::sync_channel::<(usize, T)>(INVENTORY_BATCH);
+    let pending = SyncMutex::new(pending);
+    let (complete, results) = mpsc::sync_channel(INVENTORY_BATCH);
+    let attempt = |job| {
+        catch_unwind(AssertUnwindSafe(|| walk(job)))
+            .unwrap_or_else(|_| Err(IoError::other("inventory walk panicked")))
+    };
+    let run = || loop {
+        let next = pending.lock().unwrap().recv();
+        let Ok((index, job)) = next else { break };
+        if complete.send((index, attempt(job))).is_err() {
+            break;
         }
-        results
     };
     thread::scope(|scope| {
-        let mut handles = Vec::with_capacity(workers - 1);
-        for _ in 1..workers {
-            handles.push(thread::Builder::new().spawn_scoped(scope, run)?);
-        }
-        let mut results = run();
-        for handle in handles {
-            results.extend(
-                handle
-                    .join()
-                    .map_err(|_| IoError::other("inventory walk panicked"))?,
-            );
-        }
-        // Listing order decides both the first error and which entry wins
-        // when canonical owner aliases name the same legacy space.
-        results.sort_unstable_by_key(|(index, _)| *index);
-        results.into_iter().map(|(_, result)| result).collect()
+        // This sender goes away on every exit, including a failed worker
+        // creation, so the existing workers can join.
+        let schedule = schedule;
+        let mut batch = Vec::new();
+        let mut finished = Vec::new();
+        let mut workers = 0;
+        let mut flush = |batch: &mut Vec<T>| -> Result<(), IoError> {
+            let count = batch.len();
+            let jobs = batch.drain(..);
+            if count <= 1 {
+                for job in jobs {
+                    fold(attempt(job)?);
+                }
+                return Ok(());
+            }
+            while workers < count.min(INVENTORY_WALKS) {
+                thread::Builder::new().spawn_scoped(scope, run)?;
+                workers += 1;
+            }
+            // Both channels fit one full batch. No work for a later batch
+            // can be admitted before these results have been folded.
+            for job in jobs.enumerate() {
+                schedule
+                    .send(job)
+                    .map_err(|_| IoError::other("inventory work queue closed"))?;
+            }
+            for _ in 0..count {
+                finished.push(results.recv().map_err(IoError::other)?);
+            }
+            finished.sort_unstable_by_key(|(index, _)| *index);
+            for (_, result) in finished.drain(..) {
+                fold(result?);
+            }
+            Ok(())
+        };
+        let discovery = discover(&mut |job| {
+            batch.push(job);
+            if batch.len() == INVENTORY_BATCH {
+                flush(&mut batch)?;
+            }
+            Ok(())
+        });
+        // Even when discovery failed, an earlier leaf in its unfinished
+        // batch takes precedence over that discovery error.
+        flush(&mut batch)?;
+        discovery
     })
 }
 

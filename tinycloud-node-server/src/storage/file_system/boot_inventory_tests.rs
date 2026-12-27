@@ -274,6 +274,134 @@ async fn boot_inventory_lists_each_leaf_once() {
 }
 
 #[test]
+#[cfg(unix)]
+fn boot_inventory_counts_leaf_names_without_utf8() {
+    use std::os::unix::ffi::OsStrExt;
+    use tinycloud_core::at_rest::ciphertext_len;
+
+    let fixture = tempfile::tempdir().unwrap();
+    let name = std::ffi::OsStr::from_bytes(b".tc-stage-\xff");
+    let plain = fixture.path().join("key:test/legacy");
+    let sealed = fixture.path().join("v1/tag");
+    fs::create_dir_all(&plain).unwrap();
+    fs::create_dir_all(&sealed).unwrap();
+    fs::File::create(plain.join(name))
+        .unwrap()
+        .set_len(11)
+        .unwrap();
+    fs::File::create(sealed.join(name))
+        .unwrap()
+        .set_len(ciphertext_len(19).unwrap())
+        .unwrap();
+
+    let inventory = scan_inventory(fixture.path()).unwrap();
+    let space: SpaceId = "tinycloud:key:test:legacy".parse().unwrap();
+    assert_eq!(inventory.spaces.get(&space), Some(&11));
+    assert_eq!(inventory.sealed.get("tag"), Some(&19));
+    assert!(inventory.stages.is_empty());
+}
+
+#[test]
+fn boot_inventory_resolves_canonical_aliases_in_listing_order() {
+    let fixture = tempfile::tempdir().unwrap();
+    let owners = [
+        "pkh:eip155:1:0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "pkh:eip155:1:0xAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+    ];
+    let mut stages = HashMap::new();
+    for (i, owner) in owners.into_iter().enumerate() {
+        let dir = fixture.path().join(owner);
+        for n in 0..65 {
+            fs::create_dir_all(dir.join(format!("other-{n}"))).unwrap();
+        }
+        let shared = dir.join("shared");
+        fs::create_dir(&shared).unwrap();
+        file_at(&shared, ".tc-stage-first", 10 + i as u64);
+        file_at(&shared, "blob", 20 + i as u64);
+        stages.insert(shared.join(".tc-stage-first"), 10 + i as u64);
+    }
+    let last = fs::read_dir(fixture.path())
+        .unwrap()
+        .last()
+        .unwrap()
+        .unwrap()
+        .path();
+    let (expected, _) = reference_leaf(&last.join("shared"), false);
+    let shared: SpaceId = format!("tinycloud:{}:shared", owners[0]).parse().unwrap();
+    let inventory = scan_inventory(fixture.path()).unwrap();
+    assert_eq!(inventory.spaces.get(&shared), Some(&expected));
+    assert_eq!(inventory.stages, stages);
+}
+
+fn walk_test_inventory(
+    mut jobs: std::ops::Range<usize>,
+    walk: impl Fn(usize) -> Result<usize, IoError> + Sync,
+) -> Result<Vec<usize>, IoError> {
+    let mut results = Vec::new();
+    walk_inventory(
+        |visit| jobs.try_for_each(visit),
+        walk,
+        |item| results.push(item),
+    )?;
+    Ok(results)
+}
+
+#[test]
+fn boot_inventory_refuses_a_panicked_walk_after_all_walks_exit() {
+    use std::{
+        sync::{mpsc, Condvar, Mutex},
+        time::Duration,
+    };
+    let (starting, starts) = mpsc::channel();
+    let (panicking, panic_started) = mpsc::channel();
+    let (may_panic, wait_panic) = mpsc::channel();
+    let (complete, completed) = mpsc::channel();
+    let gate = Arc::new((Mutex::new(false), Condvar::new()));
+    let walk_gate = gate.clone();
+    let scanner = thread::spawn(move || {
+        let wait_panic = Mutex::new(wait_panic);
+        let result = walk_test_inventory(0..4, |i| {
+            starting.send(()).unwrap();
+            if i == 0 {
+                wait_panic
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap();
+                panicking.send(()).unwrap();
+                panic!("injected walk panic");
+            }
+            let (released, unblock) = &*walk_gate;
+            let _guard = unblock
+                .wait_timeout_while(
+                    released.lock().unwrap(),
+                    Duration::from_secs(5),
+                    |released| !*released,
+                )
+                .unwrap();
+            Ok(i)
+        });
+        complete.send(result).unwrap();
+    });
+    let concurrent = (0..4)
+        .take_while(|_| starts.recv_timeout(Duration::from_secs(5)).is_ok())
+        .count();
+    let _ = may_panic.send(());
+    let started = panic_started.recv_timeout(Duration::from_secs(5));
+    let early = completed.recv_timeout(Duration::from_millis(100));
+    *gate.0.lock().unwrap() = true;
+    gate.1.notify_all();
+    scanner.join().unwrap();
+    assert_eq!(concurrent, 4);
+    assert!(started.is_ok());
+    assert!(matches!(early, Err(mpsc::RecvTimeoutError::Timeout)));
+    assert_eq!(
+        completed.recv().unwrap().unwrap_err().to_string(),
+        "inventory walk panicked"
+    );
+}
+
+#[test]
 fn boot_inventory_refuses_byte_count_overflow() {
     for sealed in [false, true] {
         assert!(add_inventory_bytes(u64::MAX - 1, 2, sealed).is_err());
@@ -298,7 +426,7 @@ fn boot_inventory_bounds_walks_and_joins_them_before_returning_an_error() {
     let no_progress = Duration::from_millis(150);
     let walkers = thread::spawn(move || {
         let wait_error = Mutex::new(wait_error);
-        let result = walk_inventory((0..5).collect(), |i| {
+        let result = walk_test_inventory(0..5, |i| {
             let _ = active.send(i);
             if i == 0 {
                 wait_error
@@ -345,19 +473,38 @@ fn boot_inventory_reports_the_first_walk_error_in_listing_order() {
 
     let (release, wait) = mpsc::channel();
     let wait = SyncMutex::new(wait);
-    let error = walk_inventory(vec![0, 1], |index| match index {
+    let error = walk_test_inventory(0..2, |index| match index {
         0 => {
             wait.lock()
                 .unwrap()
                 .recv_timeout(Duration::from_secs(5))
                 .unwrap();
-            Err::<(), _>(IoError::new(ErrorKind::PermissionDenied, "first leaf"))
+            Err(IoError::new(ErrorKind::PermissionDenied, "first leaf"))
         }
         _ => {
             release.send(()).unwrap();
             Err(IoError::new(ErrorKind::NotFound, "second leaf"))
         }
     })
+    .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::PermissionDenied);
+}
+
+#[test]
+fn boot_inventory_reports_a_discovered_leaf_error_before_a_later_listing_error() {
+    let error = walk_inventory(
+        |visit| {
+            visit(())?;
+            Err(IoError::new(ErrorKind::NotFound, "listing error"))
+        },
+        |()| {
+            Err::<(), _>(IoError::new(
+                ErrorKind::PermissionDenied,
+                "earlier leaf error",
+            ))
+        },
+        |()| unreachable!(),
+    )
     .unwrap_err();
     assert_eq!(error.kind(), ErrorKind::PermissionDenied);
 }
