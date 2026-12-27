@@ -51,8 +51,9 @@ tier's output ceiling.
   the output (capped at the tier's output ceiling), the clock reads the
   invocation time, and there are no files, sockets or environment variables.
 - **Worker process**: each call runs in `tinycloud-node compute-worker`, a
-  fresh child process with an empty environment. On Linux it enters empty
-  user and network namespaces, sets `no_new_privs`, lowers its core and
+  fresh child process with an empty environment. On Linux it keeps only its
+  standard streams open, enters empty user and network namespaces, sets
+  `no_new_privs`, lowers its core and
   file-descriptor rlimits, and applies both a deny-all Landlock filesystem
   ruleset and a thread-synchronized seccomp-bpf syscall filter before spawning
   runtime threads. The parent kills it when the call's wall clock plus
@@ -77,6 +78,25 @@ direct space-owner invocation and an owner-signed binding root for custom code
 confirmations, checks that delegated `tinycloud.compute/bind` caveats are
 satisfied, and refuses restricted spaces (`secrets`, `biometrics`). A confirmation for
 any other function or schema is refused.
+
+A `tinycloud.compute/bind` grant with `allowCustomCode: false` accepts only
+bindings that match one of the node's templates. Any other binding is refused
+with `403 bind_caveat_violation`, even if the owner confirmed it.
+
+## How long a binding runs
+
+A binding runs until its root's signed end, while every grant above the root is
+valid, renewals included. Otherwise a call is refused:
+
+- `401 compute_binding_root_expired`: the root is outside its signed validity
+  window.
+- `401 compute_binding_root_revoked`: the root or a grant above it was revoked.
+- `403 compute_binding_authority_revoked`: a grant above the root has ended or
+  no longer covers what the root grants.
+
+To run the function again, bind it again with a new root: under valid grants,
+or signed by the space owner without citing a grant. Custom code always needs an
+owner-signed root.
 
 ## Routing and quotas
 
@@ -150,6 +170,18 @@ that host's log, and its replication peers pull it like other space data:
   the pull of that page, which stops at the entry and is retried; nothing
   from the entry is stored. If the artifact is gone from that host, or the
   entry's size is above the replication blob limit, the entry is skipped.
+- A peer applies its own per-space artifact limits
+  (`compute.max_artifacts_per_space`, `compute.max_space_artifact_bytes`) to
+  artifacts it fetches. An entry whose artifact does not fit is skipped, and later
+  entries still apply. Neither its artifact nor its binding is stored; its
+  root may already be in the peer's delegation graph. A peer that skips a
+  newer version of a binding keeps running the version it has. An artifact
+  the space already holds is not counted again. To make room, raise the
+  limit. The skipped entry is not pulled again then: bind again on the origin to log a
+  new version.
+- For a purged space, or while the fence state is unavailable, neither the
+  binding nor its artifact is stored and the page fails at that entry. The
+  page is retried on the next pull; a purged space is not pulled again.
 - The binding is stored under the same space alias, unless that alias is
   already taken on the peer, in which case it assigns a new one. A root CID
   already stored here for a different binding is left as it is and the entry
@@ -201,7 +233,8 @@ These parts stay on each host and are not replicated:
 - Artifacts deployed without a binding, and bindings stored before
   replication was enabled. Bind again (the same manifest is accepted) to
   write the binding to the host log.
-- Per-space artifact limits, which the host that admits a deploy enforces.
+- Per-space artifact limits. Each host applies its own, to deploys and to
+  artifacts it fetches from a peer.
 
 Every replication peer must run a node version that knows the `compute`
 host-log entry kind: an older peer stops pulling a space's log at the first
@@ -216,7 +249,28 @@ syscall filter before launching worker threads. With
 `network_isolation = "required"` the host and its container runtime must allow
 user/network namespacing; otherwise each call returns a setup error that names the isolation step.
 The worker's `IsolationReport` (`networkNamespace`, `noNewPrivs`, `rlimits`,
-`filesystemIsolated`, `landlock`) shows what each call applied.
+`filesystemIsolated`, `landlock`) shows what each call applied. `landlock` is
+`true` when the kernel supports Landlock. The seccomp-bpf filter denies opening
+files and sockets on every kernel.
+
+Docker's default seccomp profile refuses the namespaces. Run the container with
+[`deploy/seccomp/compute-worker.json`](../deploy/seccomp/compute-worker.json)
+to use `"required"`. It is Docker's default profile from
+[`moby/profiles/seccomp` v0.3.0](https://github.com/moby/profiles/blob/seccomp/v0.3.0/seccomp/default.json)
+plus one rule, `unshare(CLONE_NEWUSER | CLONE_NEWNET)`, and it needs no added
+capability. The rule is the last entry of `syscalls`; it can be added to
+another version's default profile, such as the one your engine ships:
+
+```sh
+docker run --security-opt seccomp=deploy/seccomp/compute-worker.json …
+```
+
+Compose takes the same path under `security_opt`. The host kernel must also let
+unprivileged processes create user namespaces.
+`scripts/ci/test-compute-container-isolation.py <image>` checks an image under
+both profiles. It runs the containers with `--security-opt apparmor=unconfined`;
+on a host with `kernel.apparmor_restrict_unprivileged_userns=1`, set it to 0
+first.
 
 ## Precompilation
 
@@ -295,4 +349,6 @@ credential-binding routes (`tinycloud.signing/*`):
 Read-only host calls accept JSON requests on `tinycloud_compute_v1::host_call`:
 `{"op":"kv-get","key":"..."}` (returns `{"valueBase64":"...","sizeBytes":N}`)
 and `{"op":"sql-query","database":"...","sql":"...","params":[...]}` (returns
-`{"columns":[...],"rows":[...],"rowCount":N}`).
+`{"columns":[...],"rows":[...],"rowCount":N}`). While the SQL identity fence
+is on, `sql-query` returns the internal error code (`7`), as SQL requests to
+`/invoke` answer `503`; `kv-get` is not affected.

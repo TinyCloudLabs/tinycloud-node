@@ -1,7 +1,7 @@
 //! HTTP routes for node-managed signing keys (`tinycloud.signing/*`),
 //! mounted only when `[compute] enabled = true`.
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
@@ -27,13 +27,14 @@ use tinycloud_core::policy_capability::{ability_matches, resolve_alias};
 use tinycloud_core::relationships::parent_delegations;
 use tinycloud_core::sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
 use tinycloud_core::signing_keys::{
-    caveats_are_empty,
+    authorizing_grants, caveats_are_empty,
     kb_jwt::{KbJwtError, RebindProofKind, RebindTimestampInput},
     parse as parse_signing_resource, parse_signing_scope_caveat, validate_canonical_https_origin,
-    QuotaCharge, SealError, SigningKeyDescriptor, SigningKeyLocation, SigningQuotaError,
-    SigningQuotaStore, SigningRebindRequest, SigningResource, SigningScopeCaveat, SigningService,
-    SigningServiceError, SIGNING_KB_JWT_ACTION, SIGNING_KEY_BLOCK_ACTION,
-    SIGNING_KEY_CREATE_ACTION, SIGNING_KEY_PURPOSE, SIGNING_KEY_UNBLOCK_ACTION,
+    ChainGrant, QuotaCharge, SealError, SigningKeyDescriptor, SigningKeyLocation,
+    SigningQuotaError, SigningQuotaStore, SigningRebindRequest, SigningResource,
+    SigningScopeCaveat, SigningService, SigningServiceError, SIGNING_KB_JWT_ACTION,
+    SIGNING_KEY_BLOCK_ACTION, SIGNING_KEY_CREATE_ACTION, SIGNING_KEY_PURPOSE,
+    SIGNING_KEY_UNBLOCK_ACTION,
 };
 use tinycloud_core::types::Resource;
 use tinycloud_core::util::InvocationInfo;
@@ -78,6 +79,9 @@ pub(crate) struct SigningChainInspection {
     pub session_caps: Vec<(String, String)>,
     pub effective_scope: Option<SigningScopeCaveat>,
     pub ancestor_charges: Vec<QuotaCharge>,
+    /// Canonical root audiences, matching the compute app identity. Roots
+    /// issued to the same app share one allocation across keys and bindings.
+    pub app_principals: BTreeSet<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -511,7 +515,8 @@ pub(crate) fn validate_signing_facts(
 
 /// Collects all `(ability, resource)` pairs across the invocation and its stored
 /// parent delegation graph closure, derives the intersected `SigningScopeCaveat`,
-/// and records every ancestor delegation grant's persistent quota charge.
+/// and records the persistent quota charge of every grant in it that passes the
+/// right to sign on to the invoker.
 pub(crate) async fn inspect_signing_chain(
     db: &RecoveringConnection,
     invocation: &InvocationInfo,
@@ -530,7 +535,6 @@ pub(crate) async fn inspect_signing_chain(
         .iter()
         .map(|cap| (cap.ability.to_string(), cap.resource.to_string()))
         .collect();
-    let mut ancestor_charges: Vec<QuotaCharge> = Vec::new();
 
     if invocation.parents.is_empty() {
         let mut scope: Option<SigningScopeCaveat> = None;
@@ -553,10 +557,13 @@ pub(crate) async fn inspect_signing_chain(
         return Ok(SigningChainInspection {
             session_caps,
             effective_scope: scope,
-            ancestor_charges,
+            ancestor_charges: Vec::new(),
+            app_principals: BTreeSet::new(),
         });
     }
 
+    let mut charges: Vec<(Hash, QuotaCharge)> = Vec::new();
+    let mut chain: HashMap<Hash, ChainGrant> = HashMap::new();
     let mut visited = BTreeSet::new();
     let mut queue: VecDeque<Hash> = invocation.parents.iter().copied().map(Hash::from).collect();
     let mut effective_scope: Option<SigningScopeCaveat> = None;
@@ -576,8 +583,11 @@ pub(crate) async fn inspect_signing_chain(
             .one(db)
             .await
             .map_err(|e| (Status::InternalServerError, e.to_string()))?;
-        let expires_at_unix = del_row.and_then(|d| d.expiry.map(|exp| exp.unix_timestamp()));
+        let expires_at_unix = del_row
+            .as_ref()
+            .and_then(|d| d.expiry.map(|exp| exp.unix_timestamp()));
         let cid_str = hex::encode(id.as_ref());
+        let mut signs = false;
 
         let ab_rows = abilities::Entity::find()
             .filter(abilities::Column::Delegation.eq(id))
@@ -592,11 +602,15 @@ pub(crate) async fn inspect_signing_chain(
             {
                 let parsed = parse_signing_scope_caveat(&row.caveats, witness_audiences)
                     .map_err(|e| (Status::Forbidden, format!("caveat_violation: {e}")))?;
-                ancestor_charges.push(QuotaCharge {
-                    quota_key: format!("grant:{cid_str}:{}", loc.key_urn()),
-                    max_invocations: parsed.max_invocations,
-                    expires_at_unix,
-                });
+                charges.push((
+                    id,
+                    QuotaCharge {
+                        quota_key: format!("grant:{cid_str}:{}", loc.key_urn()),
+                        max_invocations: parsed.max_invocations,
+                        expires_at_unix,
+                    },
+                ));
+                signs = true;
                 effective_scope = Some(match effective_scope {
                     None => parsed,
                     Some(prev) => prev
@@ -605,15 +619,39 @@ pub(crate) async fn inspect_signing_chain(
                 });
             }
         }
-        let parent_edges = parent_delegations::Entity::find()
+        let parents: Vec<Hash> = parent_delegations::Entity::find()
             .filter(parent_delegations::Column::Child.eq(id))
             .all(db)
             .await
-            .map_err(|e| (Status::InternalServerError, e.to_string()))?;
-        for edge in parent_edges {
-            queue.push_back(edge.parent);
+            .map_err(|e| (Status::InternalServerError, e.to_string()))?
+            .into_iter()
+            .map(|edge| edge.parent)
+            .collect();
+        queue.extend(&parents);
+        if let Some(row) = del_row {
+            chain.insert(
+                id,
+                ChainGrant {
+                    delegator: row.delegator,
+                    delegatee: row.delegatee,
+                    signs,
+                    parents,
+                },
+            );
         }
     }
+    let authorizing = authorizing_grants(
+        loc.owner_did(),
+        &invocation.invoker,
+        invocation.parents.iter().copied().map(Hash::from),
+        &chain,
+    )
+    .map_err(|e| (Status::Forbidden, format!("caveat_violation: {e}")))?;
+    let ancestor_charges = charges
+        .into_iter()
+        .filter(|(id, _)| authorizing.grants.contains(id))
+        .map(|(_, charge)| charge)
+        .collect();
 
     // Include active delegations held by this invoker across sibling chains so
     // session isolation applies uniformly across held abilities.
@@ -665,6 +703,7 @@ pub(crate) async fn inspect_signing_chain(
         session_caps,
         effective_scope,
         ancestor_charges,
+        app_principals: authorizing.app_principals,
     })
 }
 
@@ -1136,7 +1175,12 @@ pub async fn sign_kb_jwt_route(
 
     if !inspection.ancestor_charges.is_empty() {
         quota_store
-            .consume_all(loc.owner_did(), &inspection.ancestor_charges, now_secs)
+            .consume_all(
+                loc.owner_did(),
+                &inspection.app_principals,
+                &inspection.ancestor_charges,
+                now_secs,
+            )
             .await
             .map_err(map_quota_err)?;
     }

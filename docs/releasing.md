@@ -1353,6 +1353,36 @@ the current N0 compose, use the explicit audited rollback below. The same-image
 recovery command below is for the reviewed 1.20.6 image only and is refused
 once a later release is running.
 
+### Switching Compute off
+
+For a function that must stop at once: this stops every function on this node.
+A single function of the node's template registry is withdrawn by a normal release.
+
+1. Save `/info`. If `features` lists `compute-v1`, the node read the whole signing
+   deletion ledger at its last start; with compute on it does not start otherwise.
+2. In one PR, set `TINYCLOUD_COMPUTE__ENABLED` to `"false"` in
+   `docker-compose.dstack-postgres.yaml` and `scripts/ci/fixtures/tc959-n0-compose.yaml`,
+   and `n0_template_hash` (not `pre_n0_template_hash`) in `.github/workflows/docker.yml` to:
+
+   ```sh
+   sed -E "s|^(    image: ghcr\.io/tinycloudlabs/tinycloud-node@sha256:)[0-9a-f]{64}$|\1$(printf '%064d' 0)|" docker-compose.dstack-postgres.yaml | sha256sum
+   ```
+
+   `python3 scripts/ci/test-deploy-recovery.py` passes only with all three. Keep
+   `TINYCLOUD_COMPUTE__SIGNING_DELETION_LEDGER_PATH` and its file: the node reads
+   the ledger at every start and when it erases an owner, also with compute off.
+3. Merge and promote the running image, as above. `/info` then has no `compute`,
+   `compute-v1` or `signing-keys-v1`, and the same `nodeId`. The start logs no
+   `deletion_ledger_open_failed` or `deletion_ledger_replay_failed`.
+
+Compute and signing routes then answer `404`: no deploy, bind, call or signature,
+and no signing key can be created, blocked or deleted. KV, SQL, sign-in, grants,
+revocations, encryption and space deletion go on. Bindings, keys and counters stay
+stored. Other hosts of a space keep running its bindings.
+
+To switch on again, revert the PR and promote the same way. `/info` lists both
+features again, with the saved `nodeId` and `compute.receiptSignerDid`.
+
 ### Audited rollback to a prior N0 release
 
 Use this only when the earlier image is compatible with the production

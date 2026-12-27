@@ -1130,7 +1130,12 @@ pub async fn present_compute_credential(
         expires_at_unix: None,
     });
     quota_store
-        .consume_all(loc.owner_did(), &charges, node_now_secs)
+        .consume_all(
+            loc.owner_did(),
+            &inspection.app_principals,
+            &charges,
+            node_now_secs,
+        )
         .await
         .map_err(map_quota_err)?;
 
