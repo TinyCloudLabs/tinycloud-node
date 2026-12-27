@@ -14,6 +14,7 @@ use serde_json::{json, Value};
 use sha3::{Digest, Keccak256};
 use std::collections::{BTreeMap, HashMap};
 use tinycloud_auth::{
+    authorization::Cid,
     cacaos::{
         siwe::{encode_eip55, Message},
         siwe_cacao::Signature,
@@ -511,4 +512,320 @@ async fn retire_is_rate_limited_per_ip() -> Result<()> {
         "over the limit: {status} {body}"
     );
     Ok(())
+}
+
+/// A delegation `session` issued, its holder and its renewal, all registered.
+struct Renewed {
+    holder: Session,
+    lease: Cid,
+}
+
+fn cid_of(token: &str) -> Cid {
+    tinycloud_core::hash::hash(token.as_bytes()).to_cid(0x55)
+}
+
+/// A UCAN signed by `session`'s key with one ability on one resource.
+fn signed_by(
+    session: &Session,
+    audience: &str,
+    resource: &str,
+    ability: &str,
+    caveat: Value,
+    expires: i64,
+) -> Result<String> {
+    let mut caps = Capabilities::<Value>::new();
+    let caveat: BTreeMap<String, Value> = serde_json::from_value(caveat)?;
+    caps.with_action(resource.parse()?, ability.parse()?, [caveat]);
+    let payload = Payload::<Value> {
+        issuer: session.verification_method.parse()?,
+        audience: audience.parse()?,
+        not_before: Some(NumericDate::try_from_seconds((now() - 1) as f64)?),
+        expiration: NumericDate::try_from_seconds(expires as f64)?,
+        nonce: Some(format!("renewal-{}", rand::random::<u64>())),
+        facts: None,
+        proof: vec![],
+        attenuation: caps,
+    };
+    Ok(payload.sign(Algorithm::EdDSA, &session.jwk)?.encode()?)
+}
+
+fn lease_of(session: &Session, original: &Cid) -> Result<String> {
+    signed_by(
+        session,
+        &StaticSecret::new(SECRET.to_vec()).unwrap().renewal_did(),
+        &format!("urn:cid:{original}"),
+        "tinycloud.delegation/renew",
+        json!({}),
+        now() + 1800,
+    )
+}
+
+/// A `kv/get` delegation from `session` to a fresh key, which can be renewed.
+fn renewable(session: &Session) -> Result<(String, Session)> {
+    let jwk = JWK::generate_ed25519()?;
+    let did = DID_METHODS.generate(&jwk, "key")?.to_string();
+    let abilities = HashMap::from([(
+        "kv".parse::<Service>()?,
+        HashMap::from([(
+            "".parse::<Path>()?,
+            vec!["tinycloud.kv/get".parse::<Ability>()?],
+        )]),
+    )]);
+    let delegation = session.create_delegation(
+        &did,
+        &session.space_id,
+        abilities,
+        (now() + 600) as f64,
+        Some((now() - 1) as f64),
+    )?;
+    let mut holder = session.clone();
+    holder.delegation_cid = delegation.cid.parse()?;
+    holder.verification_method = format!("{did}#{}", did.rsplit(':').next().unwrap());
+    holder.jwk = jwk;
+    Ok((delegation.delegation, holder))
+}
+
+async fn renewed(client: &Client, session: &Session) -> Result<Renewed> {
+    let (original, holder) = renewable(session)?;
+    let lease = lease_of(session, &holder.delegation_cid)?;
+    for (name, delegation) in [("original", &original), ("renewal", &lease)] {
+        let (status, body) = post(client, "/delegate", delegation).await;
+        ensure!(status == Status::Ok, "{name}: {status} {body}");
+    }
+    Ok(Renewed {
+        holder,
+        lease: cid_of(&lease),
+    })
+}
+
+/// Ask for `action` on `renewed`'s renewal, signed by `session`. The status
+/// and either the state and generation, or the refusal's code.
+async fn control(
+    client: &Client,
+    session: &Session,
+    renewed: &Renewed,
+    action: &str,
+    generation: Option<u64>,
+) -> Result<(Status, Value)> {
+    let mut body = json!({ "version": 1, "leaseCid": renewed.lease.to_string() });
+    let mut caveat = json!({});
+    if let Some(generation) = generation {
+        body["expectedGeneration"] = json!(generation);
+        caveat["expectedGeneration"] = json!(generation);
+    }
+    let token = signed_by(
+        session,
+        &node_did(),
+        &format!("urn:cid:{}", renewed.lease),
+        &format!("tinycloud.delegation/{action}"),
+        caveat,
+        now() + 50,
+    )?;
+    let response = client
+        .post("/delegation/renewal/state")
+        .header(Header::new("Authorization", token))
+        .header(ContentType::JSON)
+        .body(body.to_string())
+        .dispatch()
+        .await;
+    let status = response.status();
+    let body: Value = response.into_json().await.context("JSON answer")?;
+    Ok(if status == Status::Ok {
+        (status, json!([body["state"], body["generation"]]))
+    } else {
+        ensure!(body["code"] == body["message"], "{body}");
+        (status, body["code"].clone())
+    })
+}
+
+/// The node's own renewal of `renewed`, as its scheduler asks for it.
+async fn renew(client: &Client, renewed: &Renewed) -> Result<i64> {
+    use tinycloud_auth::authorization::{make_invocation_from_uris, InvocationOptions};
+    use tinycloud_core::renewal::{StampIssue, RENEWER_KEY_CONTEXT};
+    let db = client.rocket().state::<tinycloud::TinyCloud>().unwrap();
+    let renewer = db.renewal_identity().unwrap().renewer_did.clone();
+    let seed = StaticSecret::new(SECRET.to_vec())
+        .unwrap()
+        .derive_key(RENEWER_KEY_CONTEXT);
+    let public = ed25519_dalek::SigningKey::from_bytes(&seed).verifying_key();
+    let key: JWK = serde_json::from_value(json!({
+        "kty": "OKP", "crv": "Ed25519", "alg": "EdDSA",
+        "x": base64::encode_config(public.to_bytes(), base64::URL_SAFE_NO_PAD),
+        "d": base64::encode_config(seed, base64::URL_SAFE_NO_PAD),
+    }))?;
+    let original = renewed.holder.delegation_cid;
+    let nonce = format!("stamp-{}", rand::random::<u64>());
+    let invocation = make_invocation_from_uris(
+        [(
+            format!("urn:cid:{original}").parse()?,
+            ["tinycloud.delegation/renew".parse()?],
+        )],
+        &renewed.lease,
+        &key,
+        &format!("{renewer}#{}", renewer.rsplit(':').next().unwrap()),
+        (now() + 50) as f64,
+        InvocationOptions {
+            nonce: Some(nonce.clone()),
+            proof: Some(vec![renewed.lease]),
+            ..Default::default()
+        },
+    )?;
+    let stamp = db
+        .issue_renewal_stamp(StampIssue {
+            invocation: invocation.try_into()?,
+            original_cid: original.to_string(),
+            lease_cid: renewed.lease.to_string(),
+            replay_hash: tinycloud_core::hash::hash(nonce.as_bytes()),
+            replay_expires_at: now() + 50,
+        })
+        .await?;
+    Ok(stamp.new_end)
+}
+
+/// A key pauses and resumes the renewals it registered. Once retired it can
+/// still stop them, and it cannot resume or register one.
+#[tokio::test]
+async fn a_retired_key_stops_its_renewals_and_resumes_none() -> Result<()> {
+    let (client, _dir) = node(100).await?;
+    let session = sign_in(&client, true).await?;
+    let other = session_root(
+        &JWK::generate_ed25519()?,
+        &session.space_id,
+        time::OffsetDateTime::now_utc() - time::Duration::minutes(1),
+        time::OffsetDateTime::now_utc() + time::Duration::hours(1),
+    )?;
+    let (status, body) = post(
+        &client,
+        "/delegate",
+        &authorization(&other.delegation_header)?,
+    )
+    .await;
+    ensure!(status == Status::Ok, "other session: {status} {body}");
+    let paused = renewed(&client, &session).await?;
+    let running = renewed(&client, &session).await?;
+    let others = renewed(&client, &other).await?;
+    let (unrenewed, unrenewed_holder) = renewable(&session)?;
+    let (status, body) = post(&client, "/delegate", &unrenewed).await;
+    ensure!(status == Status::Ok, "no renewal: {status} {body}");
+
+    let refused = (Status::Forbidden, json!("unauthorized_control"));
+    for (action, generation, state) in [
+        ("stop-renewal", 1, json!(["stopped", 2])),
+        ("enable-renewal", 2, json!(["active", 3])),
+        ("stop-renewal", 3, json!(["stopped", 4])),
+    ] {
+        let answer = control(&client, &session, &paused, action, Some(generation)).await?;
+        ensure!(answer == (Status::Ok, state), "{action}: {answer:?}");
+    }
+    let answer = control(&client, &other, &others, "stop-renewal", Some(1)).await?;
+    ensure!(answer == (Status::Ok, json!(["stopped", 2])), "{answer:?}");
+
+    let (status, body) = post(
+        &client,
+        "/session/retire",
+        &session_retire_token(&session, |_| ()),
+    )
+    .await;
+    ensure!(status == Status::Ok, "retire: {status} {body}");
+
+    // It resumes nothing, and a refusal changes nothing.
+    for _ in 0..2 {
+        let answer = control(&client, &session, &paused, "enable-renewal", Some(4)).await?;
+        ensure!(answer == refused, "resume: {answer:?}");
+    }
+    let answer = control(&client, &session, &paused, "status", None).await?;
+    ensure!(answer == (Status::Ok, json!(["stopped", 4])), "{answer:?}");
+    // It registers no new renewal.
+    let lease = lease_of(&session, &unrenewed_holder.delegation_cid)?;
+    let (status, body) = post(&client, "/delegate", &lease).await;
+    ensure!(
+        status == Status::Unauthorized && body.starts_with("session_retired: "),
+        "new renewal: {status} {body}"
+    );
+
+    // A renewal that was running goes on until it is stopped, which the key
+    // can still do.
+    let answer = control(&client, &session, &running, "status", None).await?;
+    ensure!(answer == (Status::Ok, json!(["active", 1])), "{answer:?}");
+    renew(&client, &running).await?;
+    let answer = control(&client, &session, &running, "stop-renewal", Some(1)).await?;
+    ensure!(answer == (Status::Ok, json!(["stopped", 2])), "{answer:?}");
+    ensure!(renew(&client, &running).await.is_err());
+    let answer = control(&client, &session, &running, "enable-renewal", Some(2)).await?;
+    ensure!(answer == refused, "resume: {answer:?}");
+    // The holders keep what they were given.
+    for renewed in [&paused, &running] {
+        let (status, body) = invoke(&client, &renewed.holder).await?;
+        ensure!(status == Status::NotFound, "holder: {status} {body}");
+    }
+
+    // Another session of the same owner is not affected.
+    let answer = control(&client, &other, &others, "enable-renewal", Some(2)).await?;
+    ensure!(answer == (Status::Ok, json!(["active", 3])), "{answer:?}");
+    Ok(())
+}
+
+/// A retire and a resume at the same time: one comes first, and afterwards
+/// the key resumes nothing.
+#[tokio::test]
+async fn a_retire_and_a_resume_at_the_same_time_are_ordered() -> Result<()> {
+    let (client, _dir) = node(100).await?;
+    for _ in 0..5 {
+        let session = sign_in_again(&client).await?;
+        let renewal = renewed(&client, &session).await?;
+        let answer = control(&client, &session, &renewal, "stop-renewal", Some(1)).await?;
+        ensure!(answer == (Status::Ok, json!(["stopped", 2])), "{answer:?}");
+        let retire = session_retire_token(&session, |_| ());
+        let (resumed, (status, body)) = tokio::join!(
+            control(&client, &session, &renewal, "enable-renewal", Some(2)),
+            post(&client, "/session/retire", &retire),
+        );
+        ensure!(status == Status::Ok, "retire: {status} {body}");
+        let resumed = resumed?;
+        let expected = if resumed == (Status::Ok, json!(["active", 3])) {
+            let stop = control(&client, &session, &renewal, "stop-renewal", Some(3)).await?;
+            ensure!(stop == (Status::Ok, json!(["stopped", 4])), "{stop:?}");
+            4
+        } else {
+            ensure!(
+                resumed == (Status::Forbidden, json!("unauthorized_control")),
+                "resume: {resumed:?}"
+            );
+            2
+        };
+        let answer = control(&client, &session, &renewal, "status", None).await?;
+        ensure!(
+            answer == (Status::Ok, json!(["stopped", expected])),
+            "{answer:?}"
+        );
+        let answer = control(
+            &client,
+            &session,
+            &renewal,
+            "enable-renewal",
+            Some(expected),
+        )
+        .await?;
+        ensure!(answer.0 == Status::Forbidden, "{answer:?}");
+    }
+    Ok(())
+}
+
+/// A new session of the fixture's owner, whose root is posted.
+async fn sign_in_again(client: &Client) -> Result<Session> {
+    let first = sign_in(client, false).await?;
+    let session = session_root(
+        &JWK::generate_ed25519()?,
+        &first.space_id,
+        time::OffsetDateTime::now_utc() - time::Duration::minutes(1),
+        time::OffsetDateTime::now_utc() + time::Duration::hours(1),
+    )?;
+    let (status, body) = post(
+        client,
+        "/delegate",
+        &authorization(&session.delegation_header)?,
+    )
+    .await;
+    ensure!(status == Status::Ok, "session: {status} {body}");
+    Ok(session)
 }

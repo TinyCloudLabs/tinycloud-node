@@ -214,6 +214,36 @@ fn ed25519_strong(key: &[u8]) -> bool {
         .is_some_and(|key| !key.is_weak())
 }
 
+/// The Ed25519 public key `did`, with or without a fragment, names under any of the methods
+/// the node verifies: one key has the same 32 bytes here however its DID is written. `None`
+/// for another key type, and for a DID [`check_verifiable`] refuses.
+pub(crate) fn ed25519_public_key(did: &str) -> Option<[u8; 32]> {
+    let did = did.split_once('#').map_or(did, |(did, _)| did);
+    let did = DID::new(did.as_bytes()).ok()?;
+    check_verifiable(did).ok()?;
+    let id = did.method_specific_id();
+    let key = match did.method_name() {
+        "key" => {
+            let (_, bytes) = tinycloud_auth::ipld_core::cid::multibase::decode(id).ok()?;
+            bytes.strip_prefix(&[0xed, 0x01])?.to_vec()
+        }
+        "jwk" => match serde_json::from_slice::<JWK>(&URL_SAFE_NO_PAD.decode(id).ok()?)
+            .ok()?
+            .params
+        {
+            Params::OKP(okp) => okp.public_key.0.clone(),
+            _ => return None,
+        },
+        _ => base58_decode(id.strip_prefix("solana:")?.split_once(':')?.1)?,
+    };
+    key.try_into().ok()
+}
+
+/// Whether `a` and `b` name one Ed25519 key, however each DID is written.
+pub(crate) fn same_ed25519_key(a: &str, b: &str) -> bool {
+    ed25519_public_key(a).is_some_and(|key| ed25519_public_key(b) == Some(key))
+}
+
 /// Refuse a DID the node cannot verify offline, counting and logging the refusal.
 fn check_did(did: &DID) -> Result<(), UcanVerifyError> {
     match check_verifiable(did) {
@@ -491,6 +521,37 @@ mod tests {
         for did in accepted {
             assert_eq!(verdict(&did).0, Ok(()), "{did}");
             assert!(check_holder(&did), "{did}");
+        }
+    }
+
+    #[test]
+    fn one_ed25519_key_is_the_same_under_every_method() {
+        let ed = JWK::generate_ed25519().unwrap();
+        let Params::OKP(okp) = &ed.params else {
+            panic!("not an Ed25519 key")
+        };
+        let key: [u8; 32] = okp.public_key.0.clone().try_into().unwrap();
+        for did in [
+            generated(&ed, "key"),
+            generated(&ed, "jwk"),
+            format!(
+                "did:pkh:solana:4sGjMW1sUnHzSxGspuhpqLDx6wiyjNtZ:{}",
+                address(&generated(&ed, "pkh:sol"))
+            ),
+        ] {
+            assert_eq!(ed25519_public_key(&did), Some(key), "{did}");
+            let url = format!("{did}#key-1");
+            assert_eq!(ed25519_public_key(&url), Some(key), "{url}");
+        }
+        let k1 = JWK::generate_secp256k1();
+        for did in [
+            generated(&k1, "key"),
+            generated(&k1, "jwk"),
+            generated(&k1, "pkh:eip155:1"),
+            "did:web:example.com".to_string(),
+            "not a did".to_string(),
+        ] {
+            assert_eq!(ed25519_public_key(&did), None, "{did}");
         }
     }
 

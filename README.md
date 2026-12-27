@@ -530,7 +530,8 @@ one IP answer `429`. From then on, the key can no longer use any delegated
 authority, a delegation it signs that this node had not stored before the
 retire is refused, and nothing it holds is renewed. These answer
 `401 session_retired: <reason>`. Authority the key holds as a root (a space
-or network it owns itself) is not delegated and is unaffected. Signed KV URL
+or network it owns itself) is not delegated and is unaffected. The key can still
+stop a renewal it registered. Signed KV URL
 tickets and open hook streams obtained before the retire keep working for up
 to 300 seconds after it.
 

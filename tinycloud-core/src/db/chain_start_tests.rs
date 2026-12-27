@@ -1171,19 +1171,28 @@ async fn a_host_grant_waits_for_the_latest_start(db: Db) {
     for (starts, latest) in CHAINS {
         let chain = Chain::store(&db, starts).await;
         let (peer, start) = (chain.holder(), chain.base + latest);
+        let own_keys = Default::default();
         for (now, accepted) in [(chain.base, false), (start - 1, false), (start, true)] {
             let holds = crate::host_grant::authorizes_host(
                 &db.conn,
                 None,
                 None,
                 &chain.space,
+                &own_keys,
                 &peer,
                 chain.leaf(),
                 at(now),
             );
             assert_eq!(holds.await.unwrap(), accepted, "{starts:?}");
-            let candidates =
-                crate::host_grant::candidates(&db.conn, None, None, &chain.space, &peer, at(now));
+            let candidates = crate::host_grant::candidates(
+                &db.conn,
+                None,
+                None,
+                &chain.space,
+                &own_keys,
+                &peer,
+                at(now),
+            );
             assert_eq!(
                 candidates.await.unwrap().contains(&chain.leaf()),
                 accepted,

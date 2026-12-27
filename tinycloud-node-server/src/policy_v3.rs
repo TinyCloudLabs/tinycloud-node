@@ -38,7 +38,8 @@ use tinycloud_core::{
     models::{
         abilities, compute_binding_root, delegation as delegation_model,
         invocation as invocation_model, policy_v3_challenge, policy_v3_registration,
-        policy_v3_root, policy_v3_session, revocation, share_invitation_authorization_jti, space,
+        policy_v3_root, policy_v3_session, revocation, session_retire,
+        share_invitation_authorization_jti, space,
     },
     relationships::parent_delegations,
     sea_orm::{
@@ -3412,6 +3413,11 @@ pub async fn mint(
     tinycloud_core::kv_sync::lock_space_sequences(&txn, &sequence_spaces)
         .await
         .map_err(db_error)?;
+    // The recipient's retire lock before any policy row, as a status renewal
+    // takes them. The account proof and the stored session need it too.
+    session_retire::lock_did(&txn, &challenge.recipient_did)
+        .await
+        .map_err(db_error)?;
     if let Some(proof) = account_owner_proof.as_ref() {
         validate_locked_account_owner(&txn, proof).await?;
     }
@@ -4327,6 +4333,13 @@ pub async fn status(
     tinycloud_core::space_purge_records::operation(&txn)
         .await
         .map_err(db_error)?;
+    // A key that signed out reads and revokes, but renews no more.
+    session_retire::lock_did(&txn, owner)
+        .await
+        .map_err(db_error)?;
+    if signed_out(&txn, owner).await? {
+        return Err((Status::Forbidden, "status-renewal-session-retired".into()));
+    }
     let updated = policy_v3_root::Entity::update_many()
         .col_expr(
             policy_v3_root::Column::StatusCheckpointBytes,
@@ -4429,6 +4442,7 @@ pub async fn get_status(
 pub async fn revoke_root(
     request: Json<RootRevocationRequest>,
     runtime: &State<PolicyV3Runtime>,
+    tinycloud: &State<crate::TinyCloud>,
 ) -> Result<Json<crate::routes::RevokeResponse>, (Status, String)> {
     let request = request.into_inner();
     let object = request
@@ -4477,6 +4491,15 @@ pub async fn revoke_root(
         &runtime.node_did,
         OffsetDateTime::now_utc(),
     )?;
+    // The root's signer or another node's enforcer.
+    let issuer = object.get("issuerDid").and_then(Value::as_str);
+    if tinycloud
+        .is_own_principal(issuer.unwrap_or_default(), root_event.0.spaces())
+        .await
+        .map_err(db_error)?
+    {
+        return Err((Status::Forbidden, "root-revocation-issuer-invalid".into()));
+    }
     let previous = root
         .status_checkpoint_bytes
         .as_deref()
@@ -6786,6 +6809,14 @@ async fn authenticate_account_owner(
             "credential-space-owner-binding-invalid".into(),
         ));
     }
+    // The holder is a session of the owner's.
+    if tinycloud
+        .is_own_principal(holder_did, std::iter::once(&credentials_space))
+        .await
+        .map_err(|error| (Status::InternalServerError, error.to_string()))?
+    {
+        return Err((Status::Forbidden, "account-holder-invalid".into()));
+    }
     let hosted_credentials_space = tinycloud_core::types::Resource::from(
         credentials_space
             .clone()
@@ -6824,6 +6855,7 @@ async fn authenticate_account_owner(
     if revocation::is_revoked(&runtime.conn, &row.id)
         .await
         .map_err(db_error)?
+        || signed_out(&runtime.conn, holder_did).await?
         || space::Entity::find_by_id(SpaceIdWrap(credentials_space.clone()))
             .one(&runtime.conn)
             .await
@@ -6842,6 +6874,18 @@ async fn authenticate_account_owner(
     })
 }
 
+/// Whether the session key `did` signed out (`POST /session/retire`).
+async fn signed_out<C: ConnectionTrait>(db: &C, did: &str) -> Result<bool, (Status, String)> {
+    Ok(
+        session_retire::live_retired_at(db, did, OffsetDateTime::now_utc())
+            .await
+            .map_err(db_error)?
+            .is_some(),
+    )
+}
+
+/// Checks `proof` again in the mint's `transaction`, which holds the retire
+/// lock of its holder.
 async fn validate_locked_account_owner(
     transaction: &DatabaseTransaction,
     proof: &AccountOwnerProof,
@@ -6860,6 +6904,7 @@ async fn validate_locked_account_owner(
         || revocation::is_revoked(transaction, &locked.id)
             .await
             .map_err(db_error)?
+        || signed_out(transaction, &proof.row.delegatee).await?
         || space::Entity::find_by_id(SpaceIdWrap(proof.space.clone()))
             .one(transaction)
             .await

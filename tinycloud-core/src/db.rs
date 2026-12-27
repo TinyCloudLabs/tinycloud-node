@@ -1377,6 +1377,20 @@ impl<C, B, K> SpaceDatabase<C, B, K>
 where
     K: Secrets,
 {
+    /// Whether `did` names this node's renewal key.
+    fn is_renewal_key(&self, did: &str) -> bool {
+        self.secrets
+            .renewal_seed()
+            .is_some_and(|seed| crate::renewal::is_renewal_key(seed, did))
+    }
+
+    fn local_principals(&self) -> LocalPrincipals<'_, K> {
+        LocalPrincipals {
+            secrets: &self.secrets,
+            identity: self.host_signer.verifying_key_bytes(),
+        }
+    }
+
     /// Counts and ages of the read-audit pipeline, for metrics and logs.
     pub fn read_audit_health(&self) -> crate::read_audit::ReadAuditHealth {
         self.read_audit.health()
@@ -1495,17 +1509,30 @@ impl<C, B, K> SpaceDatabase<C, B, K> {
     ) -> Result<crate::renewal::control::StateReceipt, crate::renewal::control::ControlError>
     where
         C: ConnectionTrait + TransactionTrait,
+        B: StorageSetup,
+        K: Secrets,
     {
-        let _guard = match &self.writer_lock {
-            Some(lock) => Some(lock.lock().await),
-            None => None,
-        };
         let identity =
             self.renewal_identity
                 .as_ref()
                 .ok_or(crate::renewal::control::ControlError(
                     "renewal_state_unavailable",
                 ))?;
+        if self
+            .is_own_principal(
+                &admitted.invocation().0.invoker,
+                admitted.invocation().0.spaces(),
+            )
+            .await?
+        {
+            return Err(crate::renewal::control::ControlError(
+                "unauthorized_control",
+            ));
+        }
+        let _guard = match &self.writer_lock {
+            Some(lock) => Some(lock.lock().await),
+            None => None,
+        };
         crate::renewal::control::execute(
             &self.conn,
             admitted,
@@ -2015,9 +2042,7 @@ where
     where
         K: Secrets,
     {
-        if self.secrets.renewal_seed().is_some_and(|seed| {
-            crate::renewal::renewal_identity_from_seed(seed).0 == invocation.invoker
-        }) {
+        if self.is_renewal_key(&invocation.invoker) {
             return Err(
                 crate::models::invocation::InvocationError::UnauthorizedInvoker(
                     invocation.invoker.clone(),
@@ -2070,9 +2095,7 @@ where
         K: Secrets,
     {
         let invocation_info = &invocation.invocation().0;
-        if self.secrets.renewal_seed().is_some_and(|seed| {
-            crate::renewal::renewal_identity_from_seed(seed).0 == invocation_info.invoker
-        }) {
+        if self.is_renewal_key(&invocation_info.invoker) {
             return Err(
                 crate::models::invocation::InvocationError::UnauthorizedInvoker(
                     invocation_info.invoker.clone(),
@@ -2294,7 +2317,12 @@ where
         &self,
         invocation: &crate::util::InvocationInfo,
         query: &DelegationQuery,
-    ) -> Result<DelegationQueryPage, AccountDelegationQueryError> {
+    ) -> Result<DelegationQueryPage, AccountDelegationQueryError>
+    where
+        C: TransactionTrait,
+        B: StorageSetup,
+        K: Secrets,
+    {
         let now = crate::renewal::verifier_now();
         verify_invocation_authorization(
             &self.conn,
@@ -2310,6 +2338,12 @@ where
             invocation::Error::Db(error) => AccountDelegationQueryError::Db(error),
             invocation::Error::InvalidInvocation(_) => AccountDelegationQueryError::Unauthorized,
         })?;
+        if self
+            .is_own_principal(&invocation.invoker, invocation.spaces())
+            .await?
+        {
+            return Err(AccountDelegationQueryError::Unauthorized);
+        }
         if matches!(query.direction, DelegationQueryDirection::Issued) {
             let invoker = issued_query_principal(invocation)
                 .ok_or(AccountDelegationQueryError::Unauthorized)?;
@@ -3929,12 +3963,34 @@ where
             .await
     }
 
+    /// Refuse a delegation that grants hosting and is issued with a key this
+    /// node derives itself. Each way a delegation is stored, from a client or
+    /// from a peer, starts with this, before it takes a lock.
+    async fn refuse_own_host_grants(&self, events: &[Event]) -> Result<(), TxError<B, K>> {
+        let identity = self.host_signer.verifying_key_bytes();
+        for event in events {
+            if let Event::Delegation(d) = event {
+                if crate::host_grant::is_issued_by_this_node(&self.secrets, identity, &d.0)
+                    .await
+                    .map_err(TxError::Secrets)?
+                {
+                    return Err(delegation::DelegationError::UnauthorizedDelegator(
+                        d.0.delegator.clone(),
+                    )
+                    .into());
+                }
+            }
+        }
+        Ok(())
+    }
+
     async fn transact_verified_with_host_log(
         &self,
         events: Vec<Event>,
         verified: &PreVerified,
         record_host_log: bool,
     ) -> Result<TransactResult, TxError<B, K>> {
+        self.refuse_own_host_grants(&events).await?;
         let registry_spaces = self.registry_registration_spaces(&events).await?;
         let spaces = sequence_spaces(&self.conn, &events).await?;
         let _sequence_guards = self.acquire_space_sequence_guards(&spaces).await;
@@ -3969,6 +4025,7 @@ where
             registry_spaces.as_ref(),
             host_log_ctx,
             &self.witness_audiences,
+            Some(&self.local_principals()),
             None,
         )
         .await?;
@@ -4167,9 +4224,7 @@ where
         delegation: Delegation,
         verified: &PreVerified,
     ) -> Result<TransactResult, TxError<B, K>> {
-        if self.secrets.renewal_seed().is_some_and(|seed| {
-            crate::renewal::renewal_identity_from_seed(seed).0 == delegation.0.delegator
-        }) {
+        if self.is_renewal_key(&delegation.0.delegator) {
             return Err(TxError::InvalidDelegation(
                 delegation::DelegationError::UnauthorizedDelegator(delegation.0.delegator.clone()),
             ));
@@ -4307,9 +4362,7 @@ where
         let mut all_verified = verified.clone();
         let mut in_batch_terminal: HashMap<Hash, bool> = HashMap::new();
         for delegation in delegations {
-            if self.secrets.renewal_seed().is_some_and(|seed| {
-                crate::renewal::renewal_identity_from_seed(seed).0 == delegation.0.delegator
-            }) {
+            if self.is_renewal_key(&delegation.0.delegator) {
                 return Err(TxError::InvalidDelegation(
                     delegation::DelegationError::UnauthorizedDelegator(
                         delegation.0.delegator.clone(),
@@ -4405,23 +4458,19 @@ where
         verified: &PreVerified,
         host_log: Option<(&crate::hlc::HlcClock, &crate::host_log::HostSigner)>,
     ) -> Result<TransactResult, TxError<B, K>> {
-        if let Some(seed) = self.secrets.renewal_seed() {
-            let renewer_did = crate::renewal::renewal_identity_from_seed(seed).0;
-            if let Some(delegation) = delegations
-                .iter()
-                .find(|item| item.0.delegator == renewer_did)
-            {
-                return Err(TxError::InvalidDelegation(
-                    delegation::DelegationError::UnauthorizedDelegator(
-                        delegation.0.delegator.clone(),
-                    ),
-                ));
-            }
+        if let Some(delegation) = delegations
+            .iter()
+            .find(|item| self.is_renewal_key(&item.0.delegator))
+        {
+            return Err(TxError::InvalidDelegation(
+                delegation::DelegationError::UnauthorizedDelegator(delegation.0.delegator.clone()),
+            ));
         }
         let events: Vec<_> = delegations
             .into_iter()
             .map(|delegation| Event::Delegation(Box::new(delegation)))
             .collect();
+        self.refuse_own_host_grants(&events).await?;
         let registry_spaces = self.registry_registration_spaces(&events).await?;
         transact_verified_with_witnesses(
             tx,
@@ -4439,6 +4488,7 @@ where
             registry_spaces.as_ref(),
             host_log,
             &self.witness_audiences,
+            Some(&self.local_principals()),
         )
         .await
     }
@@ -4450,6 +4500,127 @@ where
         delegation: &Delegation,
     ) -> Result<PreVerified, TxError<B, K>> {
         PreVerified::delegation(&self.conn, delegation, self.encryption.as_ref()).await
+    }
+
+    /// Whether `did` is one of this node's own keys: its identity, its
+    /// renewer, or the host key of one of `spaces`.
+    async fn is_own_did(
+        &self,
+        did: &str,
+        spaces: impl Iterator<Item = &SpaceId>,
+    ) -> Result<bool, DbErr> {
+        self.local_principals().matches(did, spaces).await
+    }
+
+    /// Whether `invocation` acts in `space` with one of this node's own keys:
+    /// one signed it, or issued or received a delegation in its chain. A chain
+    /// that is not complete here counts as one.
+    pub async fn acts_with_own_key(
+        &self,
+        invocation: &crate::util::InvocationInfo,
+        space: &SpaceId,
+    ) -> Result<bool, DbErr> {
+        if self
+            .is_own_did(&invocation.invoker, std::iter::once(space))
+            .await?
+        {
+            return Ok(true);
+        }
+        if invocation.parents.is_empty() {
+            return Ok(false);
+        }
+        let proofs: Vec<Hash> = invocation.parents.iter().copied().map(Hash::from).collect();
+        let graph = match invocation_authorization_graph(
+            &self.conn,
+            &proofs,
+            self.renewal_identity.as_ref(),
+            OffsetDateTime::now_utc(),
+            self.encryption.as_ref(),
+        )
+        .await
+        {
+            Ok(graph) => graph,
+            Err(invocation::Error::Db(error)) => return Err(error),
+            Err(invocation::Error::InvalidInvocation(_)) => return Ok(true),
+        };
+        for id in proofs.iter().flat_map(|proof| graph.chain_ids_from(proof)) {
+            let Some(link) = graph.delegation(&id) else {
+                return Ok(true);
+            };
+            for did in [&link.delegator, &link.delegatee] {
+                if self.is_own_did(did, std::iter::once(space)).await? {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    /// [`Self::is_own_did`] for who signed a request: a host key is looked for
+    /// in the spaces the request `named` and in those that granted hosting to
+    /// it.
+    pub async fn is_own_principal(
+        &self,
+        did: &str,
+        named: impl Iterator<Item = &SpaceId>,
+    ) -> Result<bool, DbErr> {
+        self.local_principals()
+            .contains(&self.conn, did, named)
+            .await
+    }
+
+    /// [`Self::is_own_principal`] for a request about one stored `grant`,
+    /// which names the spaces.
+    async fn is_own_party(&self, did: &str, grant: Hash) -> Result<bool, DbErr> {
+        self.local_principals()
+            .is_party(&self.conn, did, grant)
+            .await
+    }
+
+    /// Keep retire rows to session keys. Called at start, before anything is
+    /// served.
+    pub async fn clear_own_retires(&self) -> Result<u64, DbErr> {
+        use crate::models::session_retire;
+        let _writer = match &self.writer_lock {
+            Some(lock) => Some(lock.lock().await),
+            None => None,
+        };
+        let dids = || {
+            session_retire::Entity::find()
+                .select_only()
+                .column(session_retire::Column::Did)
+        };
+        let retired: Vec<String> = dids().into_tuple().all(&self.conn).await?;
+        if retired.is_empty() {
+            return Ok(0);
+        }
+        let granted: Vec<(String, Resource)> = abilities::Entity::find()
+            .inner_join(delegation::Entity)
+            .filter(delegation::Column::Delegatee.in_subquery(dids().into_query()))
+            .select_only()
+            .column(delegation::Column::Delegatee)
+            .column(abilities::Column::Resource)
+            .distinct()
+            .into_tuple()
+            .all(&self.conn)
+            .await?;
+        let mut spaces: HashMap<&str, HashSet<&SpaceId>> = HashMap::new();
+        for (did, resource) in &granted {
+            if let Some(space) = resource.space() {
+                spaces.entry(did).or_default().insert(space);
+            }
+        }
+        let mut cleared = 0;
+        for did in &retired {
+            let spaces = spaces.get(did.as_str()).into_iter().flatten().copied();
+            if self.is_own_did(did, spaces).await? {
+                cleared += session_retire::Entity::delete_by_id(did.clone())
+                    .exec(&self.conn)
+                    .await?
+                    .rows_affected;
+            }
+        }
+        Ok(cleared)
     }
 
     /// TC-3443: retire the session key `did` (a bare `did:key`) for `ttl`.
@@ -4508,13 +4679,13 @@ where
                 "delegation {index}: its delegatee is not the retiring key"
             )));
         }
+        let carried_spaces: Vec<SpaceId> = carried
+            .iter()
+            .flat_map(|delegation| delegation.0.spaces().cloned())
+            .collect();
         // As `delegate_verified`, before any lock: the signature, then, for
         // one not already stored, its time window and issuer's standing.
         let now = OffsetDateTime::now_utc();
-        let renewal_seed_did = self
-            .secrets
-            .renewal_seed()
-            .map(|seed| crate::renewal::renewal_identity_from_seed(seed).0);
         let mut verified = PreVerified::default();
         let mut to_store = Vec::new();
         let mut pending_end = None;
@@ -4544,7 +4715,7 @@ where
                 continue;
             }
             // As `delegate_batch_in_transaction_verified`.
-            if renewal_seed_did.as_ref() == Some(&delegation.0.delegator) {
+            if self.is_renewal_key(&delegation.0.delegator) {
                 return Err(refused(TxError::InvalidDelegation(
                     delegation::DelegationError::UnauthorizedDelegator(
                         delegation.0.delegator.clone(),
@@ -4556,6 +4727,13 @@ where
                 .as_ref()
                 .map(|identity| identity.renewer_did.as_str());
             if delegation::verify_time(&delegation.0.delegation).is_err() {
+                revocation::refuse_local_control_grant(
+                    &self.conn,
+                    &delegation.0,
+                    &self.local_principals(),
+                )
+                .await
+                .map_err(|error| refused(TxError::from(error)))?;
                 // Not valid yet: every check but the time window, then
                 // cover it without storing it.
                 delegation::precheck_standing_with_witnesses(
@@ -4606,6 +4784,9 @@ where
             .into_iter()
             .map(|(index, delegation)| (index, Event::Delegation(Box::new(delegation))))
             .unzip();
+        self.refuse_own_host_grants(&events)
+            .await
+            .map_err(|error| carried_refusal("delegations".to_owned(), error))?;
         let registry_spaces =
             self.registry_registration_spaces(&events)
                 .await
@@ -4643,6 +4824,22 @@ where
             .collect();
         crate::kv_sync::lock_space_sequences_not_held(&tx, held.iter(), &[]).await?;
         session_retire::lock_did(&tx, did).await?;
+        // The key's lock keeps the grants read here all it holds.
+        let granted: Vec<Resource> = abilities::Entity::find()
+            .inner_join(delegation::Entity)
+            .filter(delegation::Column::Delegatee.eq(did))
+            .select_only()
+            .column(abilities::Column::Resource)
+            .distinct()
+            .into_tuple()
+            .all(&tx)
+            .await?;
+        let spaces = granted.iter().filter_map(|resource| resource.space());
+        if self.is_own_did(did, spaces.chain(&carried_spaces)).await? {
+            return Err(SessionRetireError::Invalid(
+                "the issuer is not a session key".to_owned(),
+            ));
+        }
         for (index, (_, event)) in indexes.into_iter().zip(events) {
             transact_verified_with_witnesses(
                 &tx,
@@ -4660,6 +4857,7 @@ where
                 registry_spaces.as_ref(),
                 self.host_log_ctx(),
                 &self.witness_audiences,
+                Some(&self.local_principals()),
             )
             .await
             .map_err(|error| carried_refusal(format!("delegation {index}"), error))?;
@@ -4677,7 +4875,7 @@ where
         let verified = PreVerified::revocation(&revocation).await?;
         // TC-3000: and its time window, target and revoker, on the pool, so a
         // stranger's or an expired revocation takes no lock.
-        revocation::precheck(&self.conn, &revocation).await?;
+        revocation::precheck(&self.conn, &revocation, &self.local_principals()).await?;
         let mut roots = vec![Hash::from(revocation.0.revoked)];
         roots.extend(revocation.0.parents.iter().copied().map(Hash::from));
         let revocation_start = Instant::now();
@@ -4763,6 +4961,9 @@ where
         let Some(delegation) = revocation::target_for_cid(&self.conn, target).await? else {
             return Ok(None);
         };
+        if self.is_own_party(invoker, delegation.id).await? {
+            return Ok(None);
+        }
         let mut roots = vec![target];
         if delegation.id != target {
             roots.push(delegation.id);
@@ -5038,6 +5239,13 @@ where
             .map_err(TxStoreError::StoreWrite)
     }
 
+    /// Whether `did` names a key this node derives itself for hosting
+    /// `space`: its own identity or the space's host key.
+    pub async fn is_own_host_key(&self, space: &SpaceId, did: &str) -> Result<bool, K::Error> {
+        let identity = self.host_signer.verifying_key_bytes();
+        crate::host_grant::is_own_key(&self.secrets, identity, did, std::iter::once(space)).await
+    }
+
     /// Check whether `peer_did` currently holds an active, unrevoked `tinycloud.space/host`
     /// delegation for `space`.
     pub async fn has_active_host_delegation(
@@ -5046,11 +5254,19 @@ where
         peer_did: &str,
     ) -> Result<bool, DbErr> {
         let now = OffsetDateTime::now_utc();
+        let own_keys = crate::host_grant::OwnHostKeys::derive(
+            &self.secrets,
+            space,
+            self.host_signer.verifying_key_bytes(),
+        )
+        .await
+        .map_err(|error| DbErr::Custom(format!("host key of the space: {error}")))?;
         for id in crate::host_grant::candidates(
             &self.conn,
             self.encryption.as_ref(),
             self.renewal_identity.as_ref(),
             space,
+            &own_keys,
             peer_did,
             now,
         )
@@ -5061,6 +5277,7 @@ where
                 self.encryption.as_ref(),
                 self.renewal_identity.as_ref(),
                 space,
+                &own_keys,
                 peer_did,
                 id,
                 now,
@@ -5088,7 +5305,20 @@ where
         // A compute binding root is stored like any delegation: its profile
         // fact is indexed, so it is refused as a parent or proof on this host
         // as on the host it was bound on.
-        if !crate::host_grant::may_replicate(&info) {
+        // What this node signs itself, such as a policy session, it stores
+        // when it signs it. A stored copy of a peer's entry is not logged
+        // again, so none comes back from there.
+        let identity = self.host_signer.verifying_key_bytes();
+        if !crate::host_grant::may_replicate(&info)
+            || crate::host_grant::is_own_key(
+                &self.secrets,
+                identity,
+                &info.delegator,
+                info.spaces(),
+            )
+            .await
+            .map_err(TxError::Secrets)?
+        {
             return Err(delegation::DelegationError::UnauthorizedDelegator(info.delegator).into());
         }
         let delegation = Delegation::from_raw_bytes(info, raw_bytes.to_vec());
@@ -5174,6 +5404,12 @@ where
         let parsed = tinycloud_auth::authorization::TinyCloudRevocation::from_bytes(raw_bytes)?;
         let info = crate::util::RevocationInfo::try_from(parsed)
             .map_err(|e| TxError::InvalidReplicatedObject(format!("revocation payload: {e}")))?;
+        if self
+            .is_own_principal(&info.revoker, std::iter::empty())
+            .await?
+        {
+            return Err(revocation::RevocationError::OwnKey(info.revoker).into());
+        }
         let revocation = Revocation::from_raw_bytes(info, raw_bytes.to_vec());
         let verified = PreVerified::replicated_revocation(&revocation).await?;
         let kept = Revocation::from_raw_bytes(revocation.0.clone(), raw_bytes.to_vec());
@@ -5807,9 +6043,7 @@ where
         S: ImmutableStaging,
         S::Writable: 'static + Unpin,
     {
-        if self.secrets.renewal_seed().is_some_and(|seed| {
-            crate::renewal::renewal_identity_from_seed(seed).0 == invocation.0.invoker
-        }) {
+        if self.is_renewal_key(&invocation.0.invoker) {
             return Err(TxError::InvalidInvocation(
                 invocation::InvocationError::UnauthorizedInvoker(invocation.0.invoker),
             )
@@ -7972,6 +8206,77 @@ pub(crate) async fn transact<S: StorageSetup, K: Secrets>(
     .await
 }
 
+/// Local identities used for operations that require an owner or grant party.
+pub(crate) struct LocalPrincipals<'a, K> {
+    secrets: &'a K,
+    identity: [u8; 32],
+}
+
+impl<K: Secrets> LocalPrincipals<'_, K> {
+    async fn matches(
+        &self,
+        did: &str,
+        spaces: impl Iterator<Item = &SpaceId>,
+    ) -> Result<bool, DbErr> {
+        if self
+            .secrets
+            .renewal_seed()
+            .is_some_and(|seed| crate::renewal::is_renewal_key(seed, did))
+        {
+            return Ok(true);
+        }
+        crate::host_grant::is_own_key(self.secrets, self.identity, did, spaces)
+            .await
+            .map_err(|error| DbErr::Custom(format!("host key of the space: {error}")))
+    }
+
+    pub(crate) async fn contains(
+        &self,
+        db: &impl ConnectionTrait,
+        did: &str,
+        named: impl Iterator<Item = &SpaceId>,
+    ) -> Result<bool, DbErr> {
+        if self.matches(did, named).await? {
+            return Ok(true);
+        }
+        let Some(did_key) = crate::did_resolution::ed25519_public_key(did).and_then(|key| {
+            tinycloud_auth::share_email_evidence::ed25519_did_key_from_public_key(&key).ok()
+        }) else {
+            return Ok(false);
+        };
+        let hosted: Vec<Resource> = abilities::Entity::find()
+            .inner_join(delegation::Entity)
+            .filter(delegation::Column::Delegatee.eq(did_key))
+            .filter(abilities::Column::Ability.eq(crate::host_grant::HOST_ABILITY))
+            .select_only()
+            .column(abilities::Column::Resource)
+            .distinct()
+            .into_tuple()
+            .all(db)
+            .await?;
+        self.matches(did, hosted.iter().filter_map(Resource::space))
+            .await
+    }
+
+    pub(crate) async fn is_party(
+        &self,
+        db: &impl ConnectionTrait,
+        did: &str,
+        grant: Hash,
+    ) -> Result<bool, DbErr> {
+        let resources: Vec<Resource> = abilities::Entity::find()
+            .filter(abilities::Column::Delegation.eq(grant))
+            .select_only()
+            .column(abilities::Column::Resource)
+            .distinct()
+            .into_tuple()
+            .all(db)
+            .await?;
+        self.contains(db, did, resources.iter().filter_map(Resource::space))
+            .await
+    }
+}
+
 type FinishBlobs<'a> = (&'a [(SpaceId, Hash, i64)], &'a str);
 
 #[allow(clippy::too_many_arguments)]
@@ -8007,6 +8312,7 @@ async fn transact_with_host_log_notify_and_finish<S: StorageSetup, K: Secrets>(
         registry_spaces,
         host_log_ctx,
         &[],
+        None,
         finish_blobs,
     )
     .await
@@ -8119,6 +8425,7 @@ pub(crate) async fn transact_verified<S: StorageSetup, K: Secrets>(
         registry_spaces,
         host_log_ctx,
         &[],
+        None,
     )
     .await
 }
@@ -8140,6 +8447,7 @@ pub(crate) async fn transact_verified_with_witnesses<S: StorageSetup, K: Secrets
     registry_spaces: Option<&HashSet<SpaceId>>,
     host_log_ctx: Option<(&crate::hlc::HlcClock, &crate::host_log::HostSigner)>,
     witness_audiences: &[String],
+    local_principals: Option<&LocalPrincipals<'_, K>>,
 ) -> Result<TransactResult, TxError<S, K>> {
     transact_verified_with_witnesses_inner(
         db,
@@ -8157,6 +8465,7 @@ pub(crate) async fn transact_verified_with_witnesses<S: StorageSetup, K: Secrets
         registry_spaces,
         host_log_ctx,
         witness_audiences,
+        local_principals,
         None,
     )
     .await
@@ -8180,6 +8489,7 @@ async fn transact_verified_with_witnesses_inner<S: StorageSetup, K: Secrets>(
     registry_spaces: Option<&HashSet<SpaceId>>,
     host_log_ctx: Option<(&crate::hlc::HlcClock, &crate::host_log::HostSigner)>,
     witness_audiences: &[String],
+    local_principals: Option<&LocalPrincipals<'_, K>>,
     finish_blobs: Option<FinishBlobs<'_>>,
 ) -> Result<(TransactOutcome, bool), TxError<S, K>> {
     // for each event, get the hash and the relevent space(s)
@@ -8239,11 +8549,24 @@ async fn transact_verified_with_witnesses_inner<S: StorageSetup, K: Secrets>(
                 .iter()
                 .any(|lease| lease.content_hash() == *hash)
             {
-                delegation::save_owner_renewal_lease(db, d, encryption, verified.contains(hash))
-                    .await?
+                delegation::save_owner_renewal_lease(
+                    db,
+                    d,
+                    encryption,
+                    verified.contains(hash),
+                    local_principals,
+                )
+                .await?
             } else if verified.is_replicated(hash) {
-                delegation::process_replicated(db, d, encryption, delegated_sql_caveats, named_keys)
-                    .await?
+                delegation::process_replicated(
+                    db,
+                    d,
+                    encryption,
+                    delegated_sql_caveats,
+                    named_keys,
+                    local_principals,
+                )
+                .await?
             } else {
                 delegation::process_with_witnesses(
                     db,
@@ -8258,6 +8581,7 @@ async fn transact_verified_with_witnesses_inner<S: StorageSetup, K: Secrets>(
                         }),
                     verified.contains(hash),
                     witness_audiences,
+                    local_principals,
                 )
                 .await?
             };
@@ -8992,9 +9316,15 @@ async fn transact_verified_with_witnesses_inner<S: StorageSetup, K: Secrets>(
                                 .await?
                                 .is_none();
                         if verified.is_replicated(&hash) {
-                            revocation::process_replicated(db, *r).await?;
+                            revocation::process_replicated(db, *r, local_principals).await?;
                         } else {
-                            revocation::process_with(db, *r, verified.contains(&hash)).await?;
+                            revocation::process_with(
+                                db,
+                                *r,
+                                verified.contains(&hash),
+                                local_principals,
+                            )
+                            .await?;
                         }
                         for (space, (_, _, _, hashes)) in &space_order {
                             if hashes.contains_key(&hash) {
@@ -9129,9 +9459,15 @@ async fn transact_verified_with_witnesses_inner<S: StorageSetup, K: Secrets>(
                 }
                 Event::Revocation(r) => {
                     if verified.is_replicated(&hash) {
-                        revocation::process_replicated(db, *r).await?;
+                        revocation::process_replicated(db, *r, local_principals).await?;
                     } else {
-                        revocation::process_with(db, *r, verified.contains(&hash)).await?;
+                        revocation::process_with(
+                            db,
+                            *r,
+                            verified.contains(&hash),
+                            local_principals,
+                        )
+                        .await?;
                     }
                 }
             };

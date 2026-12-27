@@ -23,6 +23,18 @@ fn did(key: &JWK) -> String {
 }
 
 fn ucan(issuer: &JWK, audience: &str, resource: &str, ability: &str, proof: Vec<Cid>) -> String {
+    ucan_for(600, issuer, audience, resource, ability, proof)
+}
+
+/// As [`ucan`], ending `seconds` from now.
+fn ucan_for(
+    seconds: i64,
+    issuer: &JWK,
+    audience: &str,
+    resource: &str,
+    ability: &str,
+    proof: Vec<Cid>,
+) -> String {
     let mut caps = Capabilities::<serde_json::Value>::new();
     caps.with_action(
         resource.parse().unwrap(),
@@ -36,7 +48,7 @@ fn ucan(issuer: &JWK, audience: &str, resource: &str, ability: &str, proof: Vec<
         issuer: vm.parse().unwrap(),
         audience: audience.parse().unwrap(),
         not_before: Some(NumericDate::try_from_seconds((now - 60) as f64).unwrap()),
-        expiration: NumericDate::try_from_seconds((now + 600) as f64).unwrap(),
+        expiration: NumericDate::try_from_seconds((now + seconds) as f64).unwrap(),
         nonce: Some(format!("pending-{}", rand::random::<u64>())),
         facts: None,
         proof,
@@ -632,4 +644,41 @@ async fn postgres_a_keeper_delays_only_the_delegation_it_waits_for() {
         .expect("stored once the keeper is done")
         .unwrap();
     assert!(f.stored(&target).await);
+}
+
+/// A peer node ends a grant it issued with its own key; the revocation
+/// applies here when it is pulled.
+async fn a_peers_revocation_of_its_own_grant_applies(f: Fx) {
+    let peer = JWK::generate_ed25519().unwrap();
+    let to_peer = f.grant_to(&peer);
+    let from_peer = ucan_for(
+        300,
+        &peer,
+        &did(&JWK::generate_ed25519().unwrap()),
+        &f.docs(),
+        "tinycloud.kv/get",
+        vec![hash_of(&to_peer).to_cid(0x55)],
+    );
+    f.store(&to_peer).await;
+    f.store(&from_peer).await;
+    let applied =
+        f.db.apply_replicated_revocation(revoke(&peer, &from_peer, vec![]).as_bytes())
+            .await
+            .map_err(|error| error.to_string())
+            .unwrap();
+    assert!(matches!(applied, ReplicatedRevocation::Applied(_)));
+    assert_eq!(f.revocations_of(&from_peer).await, 1);
+    assert_eq!(f.revocations_of(&to_peer).await, 0);
+}
+
+#[tokio::test]
+async fn a_peers_revocation_of_its_own_grant_applies_on_sqlite() {
+    a_peers_revocation_of_its_own_grant_applies(Fx::sqlite().await).await;
+}
+
+#[tokio::test]
+async fn postgres_a_peers_revocation_of_its_own_grant_applies() {
+    if let Some(f) = Fx::postgres("postgres_a_peers_revocation_of_its_own_grant_applies").await {
+        a_peers_revocation_of_its_own_grant_applies(f).await;
+    }
 }
