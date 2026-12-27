@@ -54,7 +54,7 @@ on:
         type: boolean
         default: false
       rollback_pre_n0:
-        description: 'Deploy only the captured pre-N0 1.20.6 compose; requires an explicit Sam-approved rollback privacy mode.'
+        description: 'History, no longer works (docs/releasing.md): deploy the captured pre-N0 1.20.6 compose. Use rollback_release.'
         required: false
         type: boolean
         default: false
@@ -821,7 +821,7 @@ jobs:
           fi
           trap 'rm -f "${CVM_JSON}"' EXIT
           if ! bash scripts/ci/phala-cvm-json.sh tinycloud-node >"${CVM_JSON}"; then
-            echo "::error::Cannot determine the running production revision from Phala"
+            echo "::error::Cannot determine the running production revision from Phala. Nothing was deployed; every deploy goes through Phala, so dispatch again once its API answers"
             exit 1
           fi
 
@@ -857,25 +857,25 @@ jobs:
               print(images[0])
           PY
           )"; then
-            echo "::error::Cannot determine a unique pinned production image from Phala's current compose"
+            echo "::error::Cannot determine a unique pinned production image from Phala's current compose. Nothing was deployed; the compose at Phala must name one node image by digest"
             exit 1
           fi
           if [ -z "${RUNNING_IMAGE}" ]; then
-            echo "::error::Cannot determine a unique pinned production image from Phala's current compose"
+            echo "::error::Cannot determine a unique pinned production image from Phala's current compose. Nothing was deployed; the compose at Phala must name one node image by digest"
             exit 1
           fi
 
           if ! docker pull --platform linux/amd64 "${RUNNING_IMAGE}" >/dev/null 2>&1; then
-            echo "::error::Cannot inspect the running production image in GHCR"
+            echo "::error::Cannot inspect the running production image in GHCR. Nothing was deployed; dispatch again once GHCR answers"
             exit 1
           fi
           if ! RUNNING_REVISION="$(docker image inspect "${RUNNING_IMAGE}" --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}' 2>/dev/null)"; then
-            echo "::error::Cannot determine the running production revision from its image label"
+            echo "::error::Cannot determine the running production revision from its image label. Nothing was deployed; the label must name a commit in this repository"
             exit 1
           fi
           if ! [[ "${RUNNING_REVISION}" =~ ^[0-9a-f]{40}$ ]] \
             || ! git cat-file -e "${RUNNING_REVISION}^{commit}" 2>/dev/null; then
-            echo "::error::Cannot determine the running production revision from its image label"
+            echo "::error::Cannot determine the running production revision from its image label. Nothing was deployed; the label must name a commit in this repository"
             exit 1
           fi
           # A revision from before a history rewrite of main resolves to its
@@ -1033,12 +1033,25 @@ jobs:
               require_recorded_release()
               require_release_descends(os.environ['LABEL_REVISION'])
 
+          def require_lowest_version():
+              # Every path that can start an older image, with or without a migration difference:
+              # the running revision's own ops/rollback/lowest-version.json sets the limit.
+              check = subprocess.run(
+                  ['python3', 'scripts/ci/lowest-rollback-version.py', 'rollback',
+                   os.environ['LABEL_VERSION'].removesuffix('-dstack'), running],
+                  capture_output=True, text=True,
+              )
+              if check.returncode != 0:
+                  raise SystemExit(check.stdout.strip() or '::error::The lowest rollback version could not be checked')
+              print(check.stdout.strip())
+
           def require_rollback_release():
               require_recorded_release()
               revision = os.environ['LABEL_REVISION']
               if (not re.fullmatch(r'[0-9a-f]{40}', running) or revision == running
                       or not is_ancestor(revision, running)):
                   raise SystemExit('::error::Rollback target must be a strictly older released ancestor of the running image')
+              require_lowest_version()
               migration_diff = subprocess.run(
                   ['git', 'diff', '--quiet', revision, running, '--', 'tinycloud-core/src/migrations'],
                   capture_output=True,
@@ -1065,7 +1078,7 @@ jobs:
               # No cross-migration downgrade: the running production revision
               # must be the deployed image's revision or its ancestor.
               if running and not is_ancestor(running, revision):
-                  raise SystemExit('::error::Refusing to deploy an image older than the running production revision; use the captured pre-N0 rollback for an intentional rollback')
+                  raise SystemExit('::error::Refusing to deploy an image older than the running production revision; deploy a newer release, or use rollback_release=true for an intentional rollback')
 
           def require_release_descends(revision):
               if not re.fullmatch(r'[0-9a-f]{40}', running) or not is_ancestor(running, revision):
@@ -1100,6 +1113,7 @@ jobs:
                   raw = read_artifact('ops/rollback/pre-n0-stop-local-logs.yaml')
                   if hashlib.sha256(raw).hexdigest() != '315ceca54bf8bfefe2b395b4097fe38ed8ec847fa0688bc873220bd65efc99ec':
                       raise SystemExit('::error::Reviewed stop-future-logs artifact pin mismatch')
+              require_lowest_version()
               n0_configuration = False
           else:
               if mode != 'unselected':
@@ -1115,6 +1129,7 @@ jobs:
                   if not n0_configuration and digest not in (pre_n0_hash, pre_n0_template_hash):
                       raise SystemExit('::error::Same-image recovery requires the exact current pre-N0 or reviewed N0 compose')
                   require_not_older_than_running(os.environ['LABEL_REVISION'])
+                  require_lowest_version()
               elif n0_configuration:
                   require_release()
           content = raw.decode('utf-8')

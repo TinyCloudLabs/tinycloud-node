@@ -1,6 +1,7 @@
 # Changelog
 
 ## [Unreleased]
+- Production deploys: a rollback is refused when its target is below the lowest version named by the running release in `ops/rollback/lowest-version.json`, whether or not the migrations differ. A running release without that file sets no limit. The value can only go up. Details: `docs/releasing.md`, "Lowest version for a rollback".
 - Host replication: a request from another node must be a token that node signed for itself, without a parent, and valid for at most 5 minutes from its start. Nodes already sign their requests this way, for one minute, so running nodes need no change.
 - Policy/v3: the authorization graph, delegation status and renewal read the state of a policy root from the root registry together with the `revocation` table. `/delegation/status` returns a null `effective_expiry` for a revoked root and for the grants under it. In the authorization graph and the delegation listings, a chain without a policy root sends no extra statement. No migration, no new setting. Details: TC-4861.
 - `POST /delegation/query`: `expiresAt` is the current end of a grant, the same time as `effective_expiry` in `/delegation/status`: later than the signed end for a renewed grant, and earlier when an ancestor ends first. A grant that `/delegation/status` gives no `effective_expiry`, such as a revoked one or one under a revoked ancestor, lists its signed end as before. Response keys, status and order are unchanged. Details: TC-4848, TC-4849.
