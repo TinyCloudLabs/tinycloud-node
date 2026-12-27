@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use time::OffsetDateTime;
 use tinycloud_auth::identity::did_principal_matches;
 use tinycloud_auth::resource::{Path, SpaceId};
+use tinycloud_compute::ComputeConfig;
 use tinycloud_core::hash::Hash;
 use tinycloud_core::hlc::{now_ms, HlcStamp, MAX_FUTURE_DRIFT_MS};
 use tinycloud_core::host_log::{
@@ -254,6 +255,8 @@ struct ReplicatorInner {
     tinycloud: TinyCloud,
     staging: BlockStage,
     config: ReplicationConfig,
+    /// The limits on functions pulled into a space, as for uploads here.
+    compute: ComputeConfig,
     registry: Option<Arc<RegistryAdmission>>,
     client: reqwest::Client,
     space_locks: Mutex<HashMap<SpaceId, Arc<Mutex<()>>>>,
@@ -266,6 +269,7 @@ impl Replicator {
         tinycloud: TinyCloud,
         staging: BlockStage,
         config: ReplicationConfig,
+        compute: ComputeConfig,
     ) -> Result<Self> {
         let registry = if let Some(existing) = tinycloud.registry_admission() {
             Some(existing.clone())
@@ -296,6 +300,7 @@ impl Replicator {
                 tinycloud,
                 staging,
                 config,
+                compute,
                 registry,
                 client,
                 space_locks: Mutex::new(HashMap::new()),
@@ -1574,7 +1579,7 @@ enum ComputeEntryOutcome {
     /// The binding is stored, or this host already holds it or a later
     /// version.
     Applied,
-    /// The entry can never apply here; it is logged and passed over.
+    /// The entry does not apply here; it is logged and passed over.
     Skipped,
     /// The entry is stamped further ahead of this node's clock than
     /// `MAX_FUTURE_DRIFT_MS`; the cursor stops before it.
@@ -1584,9 +1589,11 @@ enum ComputeEntryOutcome {
 impl Replicator {
     /// Store the compute binding a peer's `compute` entry names, with its
     /// root and, when this host has none, its artifact. An entry that can
-    /// never apply here is skipped; a download or storage failure, or a root
-    /// whose parents have not arrived, is an error, and the page is pulled
-    /// again on a later pass.
+    /// never apply here, or whose artifact does not fit the space's limits,
+    /// is skipped; a download or storage failure, a root whose parents have
+    /// not arrived, or a space whose purge fence is on or unavailable, is an
+    /// error, and the page is pulled again on a later pass unless the space
+    /// was purged.
     async fn apply_compute_entry(
         &self,
         space: &SpaceId,
@@ -1674,6 +1681,7 @@ impl Replicator {
         let _operation = self.admit_space(space).await?;
         let outcome = store_replicated_binding(
             tinycloud,
+            &self.inner.compute,
             space,
             &payload,
             &binding,
@@ -1693,6 +1701,14 @@ impl Replicator {
                     peer_did,
                     entry.host_seq,
                     "binding root is stored here for another binding",
+                );
+                Ok(ComputeEntryOutcome::Skipped)
+            }
+            ReplicatedBindingOutcome::OverLimit => {
+                skip_compute_entry(
+                    peer_did,
+                    entry.host_seq,
+                    "function does not fit the space's limits on this host",
                 );
                 Ok(ComputeEntryOutcome::Skipped)
             }

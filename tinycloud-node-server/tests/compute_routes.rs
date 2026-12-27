@@ -12,10 +12,11 @@ use tinycloud::config::Config;
 use tinycloud::TinyCloud;
 use tinycloud_auth::ipld_core::cid::Cid;
 use tinycloud_compute::worker::NetworkIsolation;
-use tinycloud_compute::{FunctionCid, NodeDid, NodeProfile};
+use tinycloud_compute::{FunctionCid, HostCallError, NodeDid, NodeProfile};
+use tinycloud_core::database_migration;
 use tinycloud_core::models::{compute_artifact, compute_binding_root, delegation};
 use tinycloud_core::sea_orm::{
-    ActiveValue::Set, ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter,
+    ActiveValue::Set, ColumnTrait, ConnectionTrait, Database, EntityTrait, QueryFilter,
 };
 
 const OWNER_SEED: [u8; 32] = [0x11; 32];
@@ -952,6 +953,114 @@ async fn host_proxy_serves_kv_and_read_only_sql_and_blocks_mutations() {
     assert_eq!(q_resp.status(), Status::Ok);
     let q_json: Value = serde_json::from_str(&q_resp.into_string().await.unwrap()).unwrap();
     assert_eq!(q_json["rows"][0][0], json!(1));
+}
+
+/// A function's SQL read follows the SQL identity fence: it is refused while
+/// the durable or the configured fence is on and answers while both are off.
+/// Its KV reads do not depend on the fence.
+#[tokio::test]
+async fn function_sql_reads_follow_the_identity_fence() {
+    let shared = tempfile::tempdir().unwrap();
+    let boot = |write_fence: bool| {
+        let datadir = shared.path().to_path_buf();
+        boot_node_with(true, move |cfg| {
+            cfg.compute.signing_deletion_ledger_path =
+                Some(datadir.join("signing-deletions.jsonl"));
+            cfg.storage.datadir = datadir;
+            cfg.database.write_fence = write_fence;
+        })
+    };
+    let owner = Identity::from_seed(OWNER_SEED);
+    let space = owner.space_id("default");
+    let schema = json!({
+        "type": "object",
+        "required": ["kvErr", "kvMatched", "sqlErr", "sqlMatched", "writeErr", "unauthKvErr"],
+        "properties": {
+            "kvErr": { "type": "integer" },
+            "kvMatched": { "type": "boolean" },
+            "sqlErr": { "type": "integer" },
+            "sqlMatched": { "type": "boolean" },
+            "writeErr": { "type": "integer" },
+            "unauthKvErr": { "type": "integer" }
+        },
+        "additionalProperties": false
+    });
+    let output = |fenced: bool| {
+        json!({
+            "kvErr": 0,
+            "kvMatched": true,
+            "sqlErr": if fenced { HostCallError::InternalError.code() } else { 0 },
+            "sqlMatched": !fenced,
+            "writeErr": HostCallError::CaveatViolation.code(),
+            "unauthKvErr": HostCallError::CapabilityDenied.code(),
+        })
+    };
+
+    let (client, _dir, node_did) = boot(false).await;
+    host_space_with_kv_and_metrics(&client, &owner, &node_did, &space).await;
+    let (status, body, cid) =
+        deploy_artifact(&client, &owner, &node_did, &space, &wat_kv_sql_guest()).await;
+    assert_eq!(status, Status::Ok, "{body}");
+    let (status, body) = put_binding_req(
+        &client,
+        &owner,
+        &node_did,
+        &space,
+        "reader.v1",
+        cid,
+        &schema,
+        json!({
+            format!("{space}/kv/public"): { "tinycloud.kv/get": [{}] },
+            format!("{space}/sql/appdb"): { "tinycloud.sql/read": [{}] }
+        }),
+        json!({}),
+        false,
+        true,
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+    let path = body["invokePath"].as_str().unwrap().to_owned();
+
+    let conn = Database::connect(format!(
+        "sqlite://{}",
+        shared.path().join("caps.db").display()
+    ))
+    .await
+    .unwrap();
+    for fenced in [false, true, false] {
+        database_migration::set_fence(&conn, fenced).await.unwrap();
+        let (status, body) = invoke_path(
+            &client,
+            &owner,
+            &node_did,
+            &space,
+            "reader.v1",
+            &path,
+            vec![],
+            json!({}),
+        )
+        .await;
+        assert_eq!(status, Status::Ok, "{body}");
+        assert_eq!(body["output"], output(fenced), "durable fence {fenced}");
+    }
+    conn.close().await.unwrap();
+    drop(client);
+
+    // The same node started with `database.write_fence` on.
+    let (client, _dir, node_did) = boot(true).await;
+    let (status, body) = invoke_path(
+        &client,
+        &owner,
+        &node_did,
+        &space,
+        "reader.v1",
+        &path,
+        vec![],
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, Status::Ok, "{body}");
+    assert_eq!(body["output"], output(true), "configured fence");
 }
 
 #[tokio::test]
@@ -3169,4 +3278,112 @@ async fn encrypted_binding_root_is_refused_as_a_proof_without_its_index_rows() {
     assert!(body
         .to_string()
         .contains("compute-authority-root-non-transferable"));
+}
+
+/// `allowCustomCode: false` on a `tinycloud.compute/bind` grant covers every
+/// function that needs the owner's confirmation.
+#[tokio::test]
+async fn bind_caveat_against_custom_code_covers_unmatched_templates() {
+    let (client, _dir, node_did) = boot_node(true).await;
+    let owner = Identity::from_seed(OWNER_SEED);
+    let delegate = Identity::from_seed(CALLER_SEED);
+    let space = owner.space_id("default");
+    let binding_id = "template.v1";
+    let resource = format!("{space}/compute/bindings/{binding_id}");
+    let wasm = wat_fixed_json(r#"{"present":true}"#);
+    let (dep_status, _, cid) = deploy_artifact(&client, &owner, &node_did, &space, &wasm).await;
+    assert_eq!(dep_status, Status::Ok);
+    let schema = present_schema();
+    let schema_hash = schema_hash_hex(&schema);
+    let root = binding_root_token(
+        &owner,
+        &node_did,
+        &space,
+        binding_id,
+        &cid,
+        &schema_hash,
+        json!({ format!("{space}/kv/public"): { "tinycloud.kv/get": [{}] } }),
+    );
+
+    let bind = async |invoker: &Identity, caveats: Value, confirmed: bool| {
+        let now = now_secs();
+        let caps = json!({ resource.clone(): { "tinycloud.compute/bind": [caveats] } });
+        let nonce = || uuid::Uuid::new_v4().to_string();
+        let mut proof = vec![];
+        if invoker.did != owner.did {
+            let grant = owner.sign_ucan(
+                &invoker.did,
+                caps.clone(),
+                None,
+                vec![],
+                now - 10,
+                now + 600,
+                Some(&nonce()),
+            );
+            proof.push(post_delegation_cid(&client, grant).await);
+        }
+        let mut body = json!({
+            "manifest": {
+                "space": space,
+                "bindingId": binding_id,
+                "functionCid": cid,
+                "outputSchema": schema,
+                "provenance": { "kind": "template", "templateId": "unlisted.v1" },
+                "routing": { "mode": "pinned-primary", "primary": node_did },
+            },
+            "bindingRoot": root,
+        });
+        if confirmed {
+            body["confirmation"] = json!({
+                "functionCid": cid,
+                "outputSchemaHashHex": schema_hash,
+                "confirmedBy": owner.did,
+            });
+        }
+        let auth = invoker.sign_ucan(
+            &node_did,
+            caps,
+            None,
+            proof,
+            now - 10,
+            now + 300,
+            Some(&nonce()),
+        );
+        let resp = client
+            .put(format!("/{resource}"))
+            .header(Header::new("Authorization", auth))
+            .header(ContentType::JSON)
+            .body(body.to_string())
+            .dispatch()
+            .await;
+        let status = resp.status();
+        let body: Value = serde_json::from_str(&resp.into_string().await.unwrap()).unwrap();
+        (status, body["error"].as_str().map(str::to_owned))
+    };
+
+    let refused = |error: &str| Some(error.to_owned());
+    let no_custom_code = json!({ "allowCustomCode": false });
+    let results = [
+        // Without the caveat a delegate is told that the owner must confirm.
+        bind(&delegate, json!({}), false).await,
+        bind(&delegate, no_custom_code.clone(), false).await,
+        bind(&delegate, no_custom_code.clone(), true).await,
+        // An invocation that carries the caveat is held to it even when the
+        // owner confirms the function; without it the binding is made.
+        bind(&owner, no_custom_code, true).await,
+        bind(&owner, json!({}), true).await,
+    ];
+    assert_eq!(
+        results,
+        [
+            (
+                Status::Conflict,
+                refused("custom_code_confirmation_required")
+            ),
+            (Status::Forbidden, refused("bind_caveat_violation")),
+            (Status::Forbidden, refused("bind_caveat_violation")),
+            (Status::Forbidden, refused("bind_caveat_violation")),
+            (Status::Ok, None),
+        ]
+    );
 }

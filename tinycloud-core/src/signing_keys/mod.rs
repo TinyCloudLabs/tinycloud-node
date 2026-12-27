@@ -2,6 +2,7 @@
 //! authenticated storage, fsynced deletion ledger, audience policy,
 //! owner-root re-bind proofs, and persistent quota enforcement.
 
+pub mod chain;
 pub mod delete_auth;
 pub mod deletion_ledger;
 pub mod kb_jwt;
@@ -9,9 +10,11 @@ pub mod key_id;
 pub mod owner_auth;
 pub mod quota;
 pub mod rebind_auth;
+mod renewed;
 pub mod seal;
 pub mod service;
 
+pub use chain::{authorizing_grants, AuthorizingGrants, ChainGrant};
 pub use delete_auth::{
     owner_from_delete_header, verify_owner_delete, SigningDeleteTarget, VerifiedSigningDelete,
     SIGNING_KEY_DELETE_FACT_TYPE, SIGNING_KEY_DELETE_URI_PREFIX,

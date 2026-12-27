@@ -1,6 +1,8 @@
 //! A compute binding whose owner-signed root cites a grant is made and run
-//! from the latest start in that grant's chain: real HTTP handlers, worker
-//! and databases, with the cache of stored delegations off and on.
+//! from the latest start in that grant's chain until its current end, and one
+//! signed by the holder of a grant is made while that chain is in force: real
+//! HTTP handlers, worker and databases, with the cache of stored delegations
+//! off and on.
 // test-ruling: TC-4850 chain_start_compute.rs new test only (2026-12-24)
 mod common;
 #[allow(dead_code)]
@@ -14,19 +16,27 @@ use rocket::{
     local::asynchronous::Client,
 };
 use serde_json::{json, Value};
-use std::{collections::BTreeMap, path::PathBuf, time::Duration};
+use std::{collections::BTreeMap, future::Future, path::PathBuf, time::Duration};
 use time::OffsetDateTime;
 use tinycloud::{compute::COMPUTE_ROOT_PROFILE_FACT_KEY, config::Config, TinyCloud};
 use tinycloud_auth::{
-    ssi::{claims::jwt::NumericDate, jwk::Algorithm, ucan::Payload},
+    authorization::{make_invocation_from_uris, InvocationOptions, TinyCloudInvocation},
+    ssi::{
+        claims::jwt::NumericDate,
+        jwk::{Algorithm, JWK},
+        ucan::Payload,
+    },
     ucan_capabilities_object::Capabilities,
 };
 use tinycloud_compute::{
     worker::NetworkIsolation, FunctionCid, NodeDid, NodeProfile, OutputSchema,
 };
 use tinycloud_core::{
+    events::Invocation,
     hash::{hash, Hash},
+    keys::StaticSecret,
     models::delegation,
+    renewal::{StampIssue, RENEWER_KEY_CONTEXT},
     sea_orm::{
         sea_query::Expr, ColumnTrait, ConnectionTrait, Database, DatabaseBackend, EntityTrait,
         QueryFilter, Statement,
@@ -239,6 +249,97 @@ impl Node {
         Ok(hash(token.as_bytes()))
     }
 
+    /// Post `token` to `/delegate`.
+    async fn register(&self, token: String) -> Result<Hash> {
+        let id = hash(token.as_bytes());
+        let response = self
+            .client
+            .post("/delegate")
+            .header(Header::new("Authorization", token))
+            .dispatch()
+            .await;
+        ensure!(response.status() == Status::Ok, "{}", response.status());
+        Ok(id)
+    }
+
+    /// An owner's grant to the holder of the chain, citing `proof`.
+    fn grant(&self, proof: &[Hash], window: (Option<i64>, i64)) -> Result<String> {
+        let resource = format!("{}/kv/public", self.space);
+        let cap = (resource.as_str(), "tinycloud.kv/get");
+        ucan(OWNER, &did(HOLDER), cap, proof, window, vec![])
+    }
+
+    /// Register a lease on `original`, granted by `grantor`, that ends at
+    /// `end`, and renew the grant under it once: the lease and the renewed end.
+    async fn renew(&self, grantor: u8, original: Hash, end: i64) -> Result<(Hash, i64)> {
+        let identity = self.db().renewal_identity().context("renewal identity")?;
+        let original_cid = original.to_cid(0x55);
+        let resource = format!("urn:cid:{original_cid}");
+        let action = "tinycloud.delegation/renew";
+        let lease = self
+            .register(ucan(
+                grantor,
+                &identity.renewer_did,
+                (&resource, action),
+                &[],
+                (Some(now() - 1), end),
+                vec![],
+            )?)
+            .await?;
+        let seed = StaticSecret::new(vec![0x42; 32])
+            .unwrap()
+            .derive_key(RENEWER_KEY_CONTEXT);
+        let signing = ed25519_dalek::SigningKey::from_bytes(&seed);
+        let renewer: JWK = serde_json::from_value(json!({
+            "kty": "OKP", "crv": "Ed25519", "alg": "EdDSA",
+            "x": base64::encode_config(signing.verifying_key().to_bytes(), base64::URL_SAFE_NO_PAD),
+            "d": base64::encode_config(seed, base64::URL_SAFE_NO_PAD),
+        }))?;
+        let did = &identity.renewer_did;
+        let expires_at = now() + MINUTE;
+        let signed = make_invocation_from_uris(
+            [(resource.parse()?, [action.parse()?])],
+            &lease.to_cid(0x55),
+            &renewer,
+            &format!("{did}#{}", did.rsplit(':').next().unwrap()),
+            expires_at as f64,
+            InvocationOptions {
+                nonce: Some(uuid::Uuid::new_v4().to_string()),
+                ..Default::default()
+            },
+        )?
+        .encode()?;
+        let invocation = Invocation::from_header_ser::<TinyCloudInvocation>(&signed)
+            .map_err(|error| anyhow::anyhow!("{error:?}"))?;
+        let replay_hash = invocation.content_hash();
+        let stamp = self
+            .db()
+            .issue_renewal_stamp(StampIssue {
+                invocation: invocation.0,
+                original_cid: original_cid.to_string(),
+                lease_cid: lease.to_cid(0x55).to_string(),
+                replay_hash,
+                replay_expires_at: expires_at,
+            })
+            .await?;
+        Ok((lease, stamp.new_end))
+    }
+
+    /// The owner revokes `id` through `/revoke`.
+    async fn revoke(&self, id: Hash) -> Result<()> {
+        let resource = format!("urn:cid:{}", id.to_cid(0x55));
+        let cap = (resource.as_str(), "tinycloud.delegation/revoke");
+        let auth = ucan(OWNER, &self.did, cap, &[], call_window(), vec![])?;
+        let response = self
+            .client
+            .post("/revoke")
+            .header(Header::new("Authorization", auth))
+            .dispatch()
+            .await;
+        ensure!(response.status() == Status::Ok, "{}", response.status());
+        Ok(())
+    }
+
     /// A read by the holder of the chain, which goes through the cache.
     async fn read(&self, leaf: Hash) -> Result<Status> {
         let resource = format!("{}/kv/public/a", self.space);
@@ -275,9 +376,9 @@ impl Node {
         Ok(())
     }
 
-    fn root(&self, binding: &str, cited: Hash) -> Result<String> {
+    fn root(&self, signer: u8, binding: &str, cited: Hash) -> Result<String> {
         ucan(
-            OWNER,
+            signer,
             &self.did,
             (&format!("{}/kv/public", self.space), "tinycloud.kv/get"),
             &[cited],
@@ -297,8 +398,19 @@ impl Node {
 
     /// Make a binding with an owner-signed root that cites `cited`.
     async fn create(&self, binding: &str, cited: Hash) -> Result<(Status, Value)> {
+        self.create_signed(OWNER, binding, cited).await
+    }
+
+    /// Make a binding whose root is signed by `signer` and cites `cited`. Only
+    /// the owner of the space can confirm custom code.
+    async fn create_signed(
+        &self,
+        signer: u8,
+        binding: &str,
+        cited: Hash,
+    ) -> Result<(Status, Value)> {
         let primary: NodeDid = self.did.parse()?;
-        let body = json!({
+        let mut body = json!({
             "manifest": {
                 "space": self.space,
                 "bindingId": binding,
@@ -309,13 +421,15 @@ impl Node {
                 "resourceLimits": {},
                 "readsPresentation": false,
             },
-            "bindingRoot": self.root(binding, cited)?,
-            "confirmation": {
+            "bindingRoot": self.root(signer, binding, cited)?,
+        });
+        if signer == OWNER {
+            body["confirmation"] = json!({
                 "functionCid": self.function.to_string(),
                 "outputSchemaHashHex": schema_hash()?,
                 "confirmedBy": did(OWNER),
-            },
-        });
+            });
+        }
         let resource = format!("{}/compute/bindings/{binding}", self.space);
         self.send(
             self.client
@@ -484,13 +598,200 @@ async fn exercise(url: &str, cache: Cache) -> Result<()> {
     Ok(())
 }
 
-async fn sqlite(cache: Cache) -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let url = format!("sqlite:{}?mode=rwc", dir.path().join("start.db").display());
-    exercise(&url, cache).await
+/// How far ahead an end is, from one round to the next. What comes before an
+/// end is done before it, and a machine too slow for that gets a later end.
+/// An error in time is an error; one past the end may come from the delay, so
+/// it counts only when no end was late enough.
+const LEADS: [i64; 5] = [8, 16, 32, 64, 128];
+
+fn too_slow(last: Option<anyhow::Error>) -> anyhow::Error {
+    let slow = "the requests do not fit before the end";
+    match last {
+        Some(error) => error.context(slow),
+        None => anyhow::anyhow!(slow),
+    }
 }
 
-async fn postgres(test: &str, cache: Cache) -> Result<()> {
+/// Neither made nor run: the requests are refused for the issuer's standing.
+async fn refused(node: &Node, made: &str, cited: Hash, when: &str) -> Result<()> {
+    for (error, (status, body)) in [
+        ("compute_binding_authority_revoked", node.run(made).await?),
+        (
+            "binding_root_authority_denied",
+            node.create(&format!("{made}-late"), cited).await?,
+        ),
+    ] {
+        ensure!(
+            status == Status::Forbidden && body["error"] == error,
+            "{made}, {when}: {status}: {body}"
+        );
+    }
+    let status = node.read(cited).await?;
+    ensure!(
+        status == Status::Unauthorized,
+        "{made}, read {when}: {status}"
+    );
+    Ok(())
+}
+
+async fn exercise_end(url: &str, cache: Cache) -> Result<()> {
+    let node = Node::boot(url, cache).await?;
+    let far = now() + 30 * MINUTE;
+
+    let mut late = None;
+    for lead in LEADS {
+        let (end, renewed_end) = (now() + lead, now() + 2 * lead);
+        let before_the_end = async {
+            let started = Some(now() - 10 * MINUTE);
+            let parent = node.register(node.grant(&[], (started, end))?).await?;
+            let grandparent = node.register(node.grant(&[parent], (None, far))?).await?;
+            let renewed = node.register(node.grant(&[], (started, end))?).await?;
+            let above = node.register(node.grant(&[renewed], (None, far))?).await?;
+            ensure!(node.renew(OWNER, renewed, renewed_end).await?.1 == renewed_end);
+
+            let ending = [("parent", parent), ("grandparent", grandparent)];
+            let lasting = [("renewed-parent", renewed), ("renewed-grandparent", above)];
+            for (name, cited) in ending.into_iter().chain(lasting) {
+                node.prepare(cache, cited).await?;
+                let binding = format!("{name}-{lead}");
+                let when = format!("{name}, before the end");
+                served(node.create(&binding, cited).await?, &when)?;
+                served(node.run(&binding).await?, &when)?;
+            }
+            Ok((ending, lasting))
+        }
+        .await;
+        if now() >= end {
+            late = before_the_end.err();
+            continue;
+        }
+        let (ending, lasting) = before_the_end?;
+
+        for (when, second) in [("at the end", end), ("one second after", end + 1)] {
+            wait_until(second).await;
+            for (name, cited) in ending {
+                refused(&node, &format!("{name}-{lead}"), cited, when).await?;
+            }
+        }
+        let before_the_renewed_end = async {
+            for (name, cited) in lasting {
+                let binding = format!("{name}-{lead}");
+                let when = format!("{name}, after the signed end");
+                served(node.run(&binding).await?, &when)?;
+                served(node.create(&format!("{binding}-new"), cited).await?, &when)?;
+            }
+            Ok(())
+        }
+        .await;
+        if now() >= renewed_end {
+            late = before_the_renewed_end.err();
+            continue;
+        }
+        before_the_renewed_end?;
+
+        wait_until(renewed_end).await;
+        for (name, cited) in lasting {
+            let binding = format!("{name}-{lead}");
+            refused(&node, &binding, cited, "at the renewed end").await?;
+        }
+        for (_, cited) in ending.into_iter().chain(lasting) {
+            node.register(node.grant(&[cited], (None, far))?).await?;
+            node.store(node.grant(&[cited], (None, far))?).await?;
+        }
+        return Ok(());
+    }
+    Err(too_slow(late))
+}
+
+/// A binding root signed by the last holder. The node has no function
+/// templates, so past the check of the issuer the request always ends at the
+/// owner's confirmation of custom code.
+async fn exercise_holder(url: &str, cache: Cache) -> Result<()> {
+    let node = Node::boot(url, cache).await?;
+    let resource = format!("{}/kv/public", node.space);
+    let cap = (resource.as_str(), "tinycloud.kv/get");
+    let answers = |name: String, cited: Hash, held: bool| {
+        let node = &node;
+        async move {
+            let (code, error) = if held {
+                (Status::Conflict, "custom_code_confirmation_required")
+            } else {
+                (Status::Forbidden, "binding_root_authority_denied")
+            };
+            let (status, body) = node.create_signed(HOLDER, &name, cited).await?;
+            ensure!(
+                status == code && body["error"] == error,
+                "{name}: {status}: {body}"
+            );
+            let status = node.read(cited).await?;
+            ensure!(
+                (status == Status::Unauthorized) != held,
+                "{name}, read: {status}"
+            );
+            anyhow::Ok(())
+        }
+    };
+
+    let mut late = None;
+    for lead in LEADS {
+        let end = now() + lead;
+        let started = Some(now() - 40 * MINUTE);
+        let (leaf_end, renewed_end) = (now() + 25 * MINUTE, now() + 30 * MINUTE);
+        // Two such chains, and the lease above the first is revoked.
+        let before_the_end = async {
+            let mut leaves = Vec::new();
+            for name in ["revoked", "renewed"] {
+                let window = (started, end);
+                let above = ucan(OWNER, &did(MIDDLE), cap, &[], window, vec![])?;
+                let above = node.register(above).await?;
+                let (lease, new_end) = node.renew(OWNER, above, renewed_end).await?;
+                ensure!(new_end == renewed_end, "{new_end}");
+                let window = (started, leaf_end);
+                let leaf = ucan(MIDDLE, &did(HOLDER), cap, &[above], window, vec![])?;
+                let leaf = node.register(leaf).await?;
+                let (_, new_end) = node.renew(MIDDLE, leaf, renewed_end).await?;
+                ensure!(new_end == renewed_end, "{new_end}");
+                node.prepare(cache, leaf).await?;
+                if name == "revoked" {
+                    node.revoke(lease).await?;
+                }
+                answers(format!("{name}-{lead}"), leaf, true).await?;
+                leaves.push(leaf);
+            }
+            Ok(leaves)
+        }
+        .await;
+        if now() >= end {
+            late = before_the_end.err();
+            continue;
+        }
+        let leaves = before_the_end?;
+
+        for (when, second) in [("at", end), ("after", end + 1)] {
+            wait_until(second).await;
+            answers(format!("revoked-{lead}-{when}"), leaves[0], false).await?;
+            answers(format!("renewed-{lead}-{when}"), leaves[1], true).await?;
+        }
+        for leaf in leaves {
+            let window = (None, leaf_end);
+            let next = ucan(HOLDER, &did(MIDDLE), cap, &[leaf], window, vec![])?;
+            node.register(next).await?;
+        }
+        return Ok(());
+    }
+    Err(too_slow(late))
+}
+
+async fn sqlite<F: Future<Output = Result<()>>>(rule: impl FnOnce(String) -> F) -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let url = format!("sqlite:{}?mode=rwc", dir.path().join("start.db").display());
+    rule(url).await
+}
+
+async fn postgres<F: Future<Output = Result<()>>>(
+    test: &str,
+    rule: impl FnOnce(String) -> F,
+) -> Result<()> {
     let Some(url) = common::postgres_test_url(test) else {
         return Ok(());
     };
@@ -506,7 +807,7 @@ async fn postgres(test: &str, cache: Cache) -> Result<()> {
     scoped
         .query_pairs_mut()
         .append_pair("options", &format!("-c search_path={schema}"));
-    let result = exercise(scoped.as_str(), cache).await;
+    let result = rule(scoped.into()).await;
     admin
         .execute_unprepared(&format!("DROP SCHEMA {schema} CASCADE"))
         .await?;
@@ -514,21 +815,26 @@ async fn postgres(test: &str, cache: Cache) -> Result<()> {
 }
 
 macro_rules! databases {
-    ($($cache:ident: $sqlite:ident, $postgres:ident;)*) => {$(
+    ($($rule:ident, $cache:ident: $sqlite:ident, $postgres:ident;)*) => {$(
         #[tokio::test]
         async fn $sqlite() -> Result<()> {
-            sqlite(Cache::$cache).await
+            sqlite(|url| async move { $rule(&url, Cache::$cache).await }).await
         }
 
         #[tokio::test]
         async fn $postgres() -> Result<()> {
-            postgres(stringify!($postgres), Cache::$cache).await
+            let rule = |url: String| async move { $rule(&url, Cache::$cache).await };
+            postgres(stringify!($postgres), rule).await
         }
     )*};
 }
 
 databases! {
-    Off: sqlite_bindings_wait_for_a_cited_chain, postgres_bindings_wait_for_a_cited_chain;
-    Cold: sqlite_bindings_wait_for_an_unread_cited_chain, postgres_bindings_wait_for_an_unread_cited_chain;
-    Warm: sqlite_bindings_wait_for_a_cached_cited_chain, postgres_bindings_wait_for_a_cached_cited_chain;
+    exercise, Off: sqlite_bindings_wait_for_a_cited_chain, postgres_bindings_wait_for_a_cited_chain;
+    exercise, Cold: sqlite_bindings_wait_for_an_unread_cited_chain, postgres_bindings_wait_for_an_unread_cited_chain;
+    exercise, Warm: sqlite_bindings_wait_for_a_cached_cited_chain, postgres_bindings_wait_for_a_cached_cited_chain;
+    exercise_end, Off: sqlite_bindings_end_with_a_cited_chain, postgres_bindings_end_with_a_cited_chain;
+    exercise_end, Warm: sqlite_bindings_end_with_a_cached_cited_chain, postgres_bindings_end_with_a_cached_cited_chain;
+    exercise_holder, Off: sqlite_a_holder_signed_root_follows_its_chain, postgres_a_holder_signed_root_follows_its_chain;
+    exercise_holder, Warm: sqlite_a_holder_signed_root_follows_its_cached_chain, postgres_a_holder_signed_root_follows_its_cached_chain;
 }

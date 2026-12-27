@@ -1,6 +1,13 @@
 # Changelog
 
 ## [Unreleased]
+- Signing: a grant's `maxInvocations` counts all its uses, across renewals.
+- Signing: an owner can have up to 60,000 signing quota rows, and each app has its own share of them across all its root grants and bindings. An expired grant leaves the share within a minute. A call counts against each grant that passes the right to sign on to the caller, up to that grant's `maxInvocations`. No migration, no new setting.
+- Compute: a function's `sql-query` host call follows the SQL identity fence, like SQL and DuckDB requests to `/invoke`. While the fence is on, the call returns the internal error code (`7`); `kv-get` is not affected. No migration, no new setting.
+- Compute with replication: each host applies its own limits on the number and total size of a space's functions (`compute.max_artifacts_per_space`, `compute.max_space_artifact_bytes`) to uploads and to functions from peers. A peer's binding whose function does not fit is skipped, and later entries still apply. No migration, no new setting.
+- Compute with replication: a host stores no bindings from peers for a purged space. If it can't read the purge state, it tries again later. No migration, no new setting.
+- Compute: a binding can be created and run until its root's signed end, while every grant above the root is valid, renewals included.
+- Compute: `allowCustomCode: false` on a `tinycloud.compute/bind` grant accepts only bindings that match one of the node's templates. Any other binding gets `403 bind_caveat_violation`. No migration, no new setting.
 - Production deploys: a rollback is refused when its target is below the lowest version named by the running release in `ops/rollback/lowest-version.json`, whether or not the migrations differ. A running release without that file sets no limit. The value can only go up. Details: `docs/releasing.md`, "Lowest version for a rollback".
 - Host replication: a request from another node must be a token that node signed for itself, without a parent, and valid for at most 5 minutes from its start. Nodes already sign their requests this way, for one minute, so running nodes need no change.
 - Host replication: a stored KV value or deletion without a clock stamp is ordered against writes from other hosts by the time this host saved it. If the times are equal, the usual counter and hash order decides.

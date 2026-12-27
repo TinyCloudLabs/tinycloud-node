@@ -764,9 +764,10 @@ async fn validate_with_checked_witnesses<C: ConnectionTrait>(
 /// holds what it grants: the delegation rules a new registration is checked
 /// against (capability rules, cited parents present, unrevoked, within their
 /// windows and containing every capability with its caveats), at the current
-/// time. It holds from the latest start over the chains of the cited parents,
-/// also when the issuer holds root authority. A policy root or session is
-/// never a compute binding root.
+/// time. It holds from the latest start over the chains of the cited parents
+/// until the earliest current end over them, renewals applied, also when the
+/// issuer holds root authority. A policy root or session is never a compute
+/// binding root.
 pub async fn issuer_holds_grant<C: ConnectionTrait>(
     db: &C,
     delegation: &util::DelegationInfo,
@@ -841,6 +842,27 @@ impl GrantCheck {
     }
 }
 
+/// Whether `id` and every grant above it are in force at `now`, as an
+/// invocation under `id` needs: each has started and has not reached its
+/// current end, renewals applied.
+fn chain_in_force(
+    graph: &crate::auth_graph::AuthGraphSnapshot,
+    id: &Hash,
+    now: OffsetDateTime,
+) -> bool {
+    graph
+        .chain_ids_from(id)
+        .iter()
+        .filter_map(|id| graph.delegation(id))
+        .all(|grant| {
+            let end = graph
+                .effective_expiry(&grant.id)
+                .and_then(|end| OffsetDateTime::from_unix_timestamp(end).ok())
+                .or(grant.expiry);
+            grant.not_before.is_none_or(|start| now >= start) && end.is_none_or(|end| now < end)
+        })
+}
+
 /// The rules on what `delegation` grants and on the parents it cites.
 #[allow(clippy::too_many_arguments)]
 async fn validate_grant<C: ConnectionTrait>(
@@ -873,10 +895,23 @@ async fn validate_grant<C: ConnectionTrait>(
         (true, false) => {
             let parent_ids: Vec<Hash> =
                 delegation.parents.iter().copied().map(Hash::from).collect();
-            let graph = crate::auth_graph::AuthGraphSnapshot::load_with_encryption(
+            // Only a use reads the ends, so only a use loads the renewals, in
+            // the same statement.
+            let identity = match check {
+                GrantCheck::Use { now } => {
+                    renewal_identity.map(|(stable_node_did, renewer_did, epoch)| {
+                        (stable_node_did, renewer_did, epoch, now.unix_timestamp())
+                    })
+                }
+                GrantCheck::Registration { .. } => None,
+            };
+            let (graph, _, _) = crate::auth_graph::AuthGraphSnapshot::load_rows(
                 db,
                 &parent_ids,
+                identity,
                 encryption,
+                &[],
+                None,
             )
             .await
             .map_err(|error| match error {
@@ -899,14 +934,10 @@ async fn validate_grant<C: ConnectionTrait>(
             {
                 return Err(DelegationError::ComputeRootNonTransferable.into());
             }
-            // Registration takes the delegation before its cited parents have
-            // started; a use waits for the latest start over their chains.
+            // Each grant in the chains is checked for a use, as an invocation
+            // does.
             if let GrantCheck::Use { now } = check {
-                if parent_ids
-                    .iter()
-                    .filter_map(|id| graph.latest_start(id))
-                    .any(|start| now < start)
-                {
+                if !parent_ids.iter().all(|id| chain_in_force(&graph, id, now)) {
                     return Err(DelegationError::InvalidTime.into());
                 }
             }
@@ -1045,6 +1076,13 @@ async fn validate_grant<C: ConnectionTrait>(
                             .is_some_and(|start| verifier_now < start))
                 {
                     return Err(DelegationError::InvalidTime.into());
+                }
+                // Each grant in the chain is checked for a use, as an
+                // invocation does.
+                if let GrantCheck::Use { now } = check {
+                    if !chain_in_force(graph, &parent.id, now) {
+                        return Err(DelegationError::InvalidTime.into());
+                    }
                 }
             }
 

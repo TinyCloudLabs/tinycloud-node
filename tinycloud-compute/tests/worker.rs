@@ -168,6 +168,67 @@ fn required_network_isolation_is_entered_or_refused() {
     }
 }
 
+/// The worker holds only its standard streams before it reads a request.
+#[cfg(target_os = "linux")]
+#[test]
+fn worker_keeps_only_the_standard_streams_open() {
+    use std::os::fd::AsRawFd;
+    use std::process::{Command, Stdio};
+
+    let file = tempfile::tempfile().unwrap();
+    let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    for fd in [file.as_raw_fd(), socket.as_raw_fd()] {
+        // SAFETY: clears the flags of a descriptor this test owns.
+        assert_eq!(unsafe { libc::fcntl(fd, libc::F_SETFD, 0) }, 0);
+    }
+
+    // The descriptors of a child waiting on stdin, once `done` accepts them.
+    let descriptors = |program: &str, args: &[&str], done: &dyn Fn(&[i32]) -> bool| {
+        let mut child = Command::new(program)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let open = loop {
+            let mut open: Vec<i32> = std::fs::read_dir(format!("/proc/{}/fd", child.id()))
+                .unwrap()
+                .map(|entry| {
+                    entry
+                        .unwrap()
+                        .file_name()
+                        .to_str()
+                        .unwrap()
+                        .parse()
+                        .unwrap()
+                })
+                .collect();
+            open.sort_unstable();
+            if done(&open) || Instant::now() > deadline {
+                break open;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        child.kill().unwrap();
+        child.wait().unwrap();
+        open
+    };
+
+    let inherited = [file.as_raw_fd(), socket.as_raw_fd()];
+    let control = descriptors("cat", &[], &|_| true);
+    assert!(
+        inherited.iter().all(|fd| control.contains(fd)),
+        "{control:?} lacks {inherited:?}"
+    );
+    for mode in ["compile", "execute"] {
+        let args = ["--network-isolation", "best-effort", "--mode", mode];
+        let open = descriptors(WORKER, &args, &|open| open == [0, 1, 2]);
+        assert_eq!(open, [0, 1, 2], "{mode}");
+    }
+}
+
 #[test]
 fn worker_reports_ceilings_and_digest_mismatch() {
     let runtime = ComputeRuntime::new().unwrap();
