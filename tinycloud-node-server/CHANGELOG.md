@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.26.63](https://github.com/TinyCloudLabs/tinycloud-node/compare/v1.26.62...v1.26.63) - 2026-12-27
+
+### Fixed
+
+- *(replication)* A stored KV value or deletion without a clock stamp is ordered against writes from other hosts by the time this host saved it
+- *(kv)* `/invoke` reads and writes return `503` with `Retry-After` for block-storage failures that the node treats as temporary. Other block-storage failures return `500`
+- Neither change needs a migration or a new setting
+
 ## [1.26.62](https://github.com/TinyCloudLabs/tinycloud-node/compare/v1.26.61...v1.26.62) - 2026-12-26
 
 ### Fixed
