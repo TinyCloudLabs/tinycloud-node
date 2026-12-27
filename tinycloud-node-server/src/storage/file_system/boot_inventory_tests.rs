@@ -495,6 +495,57 @@ fn boot_inventory_reports_the_first_walk_error_in_listing_order() {
 }
 
 #[test]
+fn boot_inventory_records_every_stage_from_concurrent_leaves() {
+    let root = tempfile::tempdir().unwrap();
+    let mut stages = HashMap::new();
+    for leaf in 0..64 {
+        for dir in [
+            root.path().join("key:test").join(format!("s{leaf}")),
+            root.path().join(SEALED_DIR).join(format!("t{leaf}")),
+        ] {
+            fs::create_dir_all(&dir).unwrap();
+            for file in 0..64 {
+                let name = format!(".tc-stage-{file}");
+                let bytes = leaf * 7 + file;
+                file_at(&dir, &name, bytes);
+                stages.insert(dir.join(name), bytes);
+            }
+        }
+    }
+    // Repeat so that walks reach the shared stage map at the same time.
+    for _ in 0..16 {
+        let inventory = scan_inventory(root.path()).unwrap();
+        assert_eq!(inventory.stages.len(), stages.len());
+        assert!(inventory.stages == stages);
+    }
+}
+
+#[test]
+fn boot_inventory_buffers_no_more_leaves_for_a_longer_listing() {
+    use std::cell::Cell;
+
+    let most_buffered = |leaves: usize| {
+        let buffered = Cell::new(0_usize);
+        let most = Cell::new(0);
+        walk_inventory(
+            |visit| {
+                (0..leaves).try_for_each(|leaf| {
+                    buffered.set(buffered.get() + 1);
+                    most.set(most.get().max(buffered.get()));
+                    visit(leaf)
+                })
+            },
+            Ok,
+            |_| buffered.set(buffered.get() - 1),
+        )
+        .unwrap();
+        assert_eq!(buffered.get(), 0);
+        most.get()
+    };
+    assert_eq!(most_buffered(4_096), most_buffered(8_192));
+}
+
+#[test]
 fn boot_inventory_reports_a_discovered_leaf_error_before_a_later_listing_error() {
     let error = walk_inventory(
         |visit| {
