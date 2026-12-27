@@ -30,21 +30,23 @@ def check():
     with psycopg.connect(
         host=host, port=port, dbname=params["dbname"], user=params["user"], password=params["password"],
         sslmode="verify-full", sslrootcert=ca, gssencmode="disable", connect_timeout=10, autocommit=True,
+        options="-c default_transaction_read_only=on",
     ) as conn:
         conn.execute("BEGIN READ ONLY")
         try:
             conn.execute("SET LOCAL statement_timeout = '5s'")
+            if conn.execute("SELECT pg_catalog.pg_is_in_recovery()").fetchone() != (False,):
+                return 1
             cur = conn.execute(sql, prepare=False)
-            performance = cur.fetchall()
+            rows = cur.fetchall()
             if not cur.nextset():
                 return 1
-            boot = cur.fetchall()
+            rows.extend(cur.fetchall())
         finally:
             conn.execute("ROLLBACK")
 
-    verdicts = {row[0]: all(flag is True for flag in row[1:]) for row in performance}
-    verdicts.update((row[0], all(flag is True for flag in row[3:])) for row in boot)
-    if not names or len(names) != len(performance) + len(boot) or verdicts.keys() != set(names):
+    verdicts = {row[0]: all(flag is True for flag in row[1:]) for row in rows}
+    if not names or len(names) != len(rows) or verdicts.keys() != set(names):
         return 1
     for name in names:  # Never print a value from the database, including names.
         print(f"{name}: {'yes' if verdicts[name] else 'no'}")
@@ -54,8 +56,8 @@ def check():
 def main():
     try:
         return check()
-    except (OSError, ValueError, psycopg.Error):
-        # Driver errors can include credentials, addresses, or server text.
+    except Exception:
+        # Errors at this boundary can include connection data or server text.
         return 1
 
 
