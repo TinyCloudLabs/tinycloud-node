@@ -3248,7 +3248,7 @@ fn default_true() -> bool {
 }
 
 fn default_database_max_lifetime_secs() -> u64 {
-    7_200
+    3_600
 }
 
 fn default_database_statement_timeout_ms() -> u64 {
