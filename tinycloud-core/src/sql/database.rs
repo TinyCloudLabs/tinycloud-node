@@ -98,6 +98,18 @@ pub enum GrowthPolicy {
     ReadOnlySaveLimit,
 }
 
+/// Who hears about the end of an actor, once its connection is closed.
+enum Ending {
+    Unasked,
+    Shutdown(oneshot::Sender<()>),
+    /// The request after which the connection cannot serve another one, and
+    /// why.
+    Retired(
+        oneshot::Sender<Result<SqlExecutionResult, SqlError>>,
+        &'static str,
+    ),
+}
+
 /// Distinguishes one actor from its replacement for the same (space, db); see
 /// the deregistration at the end of [`spawn_actor`].
 static NEXT_ACTOR_ID: AtomicU64 = AtomicU64::new(0);
@@ -124,6 +136,12 @@ impl DatabaseHandle {
     /// Whether the actor has exited and can no longer take a request.
     pub(crate) fn is_closed(&self) -> bool {
         self.tx.is_closed()
+    }
+
+    /// Requests the actor has not taken from its channel yet.
+    #[cfg(test)]
+    pub(crate) fn queued(&self) -> usize {
+        self.tx.max_capacity() - self.tx.capacity()
     }
 
     /// Close the connection before acknowledging that its local files can be removed.
@@ -437,19 +455,19 @@ fn spawn_actor_inner(
         let key = format!("{space_id}/{db_name}");
         let held_guard = HeldGuard::new(policy.budget.clone(), key.clone());
 
-        let shutdown_response = loop {
+        let ending = loop {
             // Block on receiving with timeout
             let (context, msg) = match rt
                 .block_on(async { tokio::time::timeout(policy.idle_timeout, rx.recv()).await })
             {
                 Ok(Some(msg)) => msg,
-                Ok(None) => break None, // Channel closed
-                Err(_) => break None,   // Idle timeout
+                Ok(None) => break Ending::Unasked, // Channel closed
+                Err(_) => break Ending::Unasked,   // Idle timeout
             };
             let _context = request_telemetry::enter(context);
 
             match msg {
-                DbMessage::Shutdown { response_tx } => break Some(response_tx),
+                DbMessage::Shutdown { response_tx } => break Ending::Shutdown(response_tx),
                 DbMessage::Publication {
                     command,
                     response_tx,
@@ -548,13 +566,7 @@ fn spawn_actor_inner(
                     };
                     if let Some(reason) = retire {
                         tracing::error!("{reason}; retiring the database actor");
-                        // Deregister first, so the request that follows the
-                        // error builds a new actor instead of finding this one.
-                        databases.remove_if(&(space_id.clone(), db_name.clone()), |_, handle| {
-                            handle.id == id
-                        });
-                        let _ = response_tx.send(Err(SqlError::Internal(reason.into())));
-                        break None;
+                        break Ending::Retired(response_tx, reason);
                     }
 
                     // Post-write promotion check
@@ -662,6 +674,9 @@ fn spawn_actor_inner(
 
         // SQLite can checkpoint its WAL on close. Finish that before removing
         // the registry entry or allowing a service to replace the local files.
+        // A request still waiting in the channel is not run: it fails when the
+        // channel is dropped, after all of this.
+        seam(&policy.seams.before_close);
         drop(conn);
         drop(held_guard);
 
@@ -674,8 +689,15 @@ fn spawn_actor_inner(
             handle.id == id
         });
         tracing::debug!("Database actor shutting down");
-        if let Some(response_tx) = shutdown_response {
-            let _ = response_tx.send(());
+        // Last, so the request that follows the answer builds a new actor.
+        match ending {
+            Ending::Unasked => {}
+            Ending::Shutdown(response_tx) => {
+                let _ = response_tx.send(());
+            }
+            Ending::Retired(response_tx, reason) => {
+                let _ = response_tx.send(Err(SqlError::Internal(reason.into())));
+            }
         }
     });
 

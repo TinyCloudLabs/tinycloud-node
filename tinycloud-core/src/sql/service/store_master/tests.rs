@@ -82,7 +82,7 @@ fn crash_policy(rig: &Rig, out: &Path) -> (DurabilityPolicy, Images) {
         seams: CommitSeams {
             before_commit: Some(snapshot("before")),
             after_commit: Some(snapshot("after")),
-            before_response: None,
+            ..CommitSeams::default()
         },
         ..DurabilityPolicy::default()
     };
@@ -215,7 +215,7 @@ async fn the_counter_is_bumped_and_on_disk_before_its_write_commits() {
         seams: CommitSeams {
             before_commit: Some(probe("before")),
             after_commit: Some(probe("after")),
-            before_response: None,
+            ..CommitSeams::default()
         },
         ..DurabilityPolicy::default()
     };

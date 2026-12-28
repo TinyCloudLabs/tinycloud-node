@@ -1063,6 +1063,7 @@ fn kill_child_entry() {
             before_commit,
             after_commit,
             before_response,
+            ..Default::default()
         },
         ..Default::default()
     };
