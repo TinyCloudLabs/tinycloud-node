@@ -3561,6 +3561,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "v2 share envelopes expired on 2026-12-29; the module goes next"]
     fn policy_validation_accepts_arbitrary_exact_email_matchers() {
         let (mut envelope, request, config) = sample_policy();
         envelope.policy.recipient_matcher.value = "person+tag@any.example".to_owned();
