@@ -450,7 +450,13 @@ pub fn renewal_identity_from_seed_at_epoch(seed: [u8; 32], epoch: u64) -> (Strin
 }
 
 pub fn is_renewer_did(secret: &StaticSecret, did: &str) -> bool {
-    renewal_identity(secret).0 == did
+    is_renewal_key(secret.derive_key(RENEWER_KEY_CONTEXT), did)
+}
+
+/// Whether `did` names the renewal key of `seed`.
+pub(crate) fn is_renewal_key(seed: [u8; 32], did: &str) -> bool {
+    crate::did_resolution::ed25519_public_key(did)
+        .is_some_and(|key| key == renewal_identity_from_seed(seed).2)
 }
 
 pub fn is_renewal_capability(ability: &str, resource: &str, original_cid: &str) -> bool {

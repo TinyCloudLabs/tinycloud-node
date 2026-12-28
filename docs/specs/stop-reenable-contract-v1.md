@@ -93,7 +93,7 @@ Responses contain `{version:1,code:<static code>,message:<static safe message>}`
 |---|---|---|
 |400|`invalid_request`|Bad CID/schema/version, multiple actions/resources, unknown caveat, invalid integer or malformed nonce.|
 |401|`auth_required`|Missing/bad signature, expired/not-yet-valid invocation or wrong node audience.|
-|403|`unauthorized_control`|Not-found OR not-owner (same static message/no details); signer must match BOTH original delegator and signed lease issuer. Also renewer/holder/proof/wrong binding/wildcard/Space/Network refusal.|
+|403|`unauthorized_control`|Not-found OR not-owner (same static message/no details); signer must match BOTH original delegator and signed lease issuer. Also renewer/holder/proof/wrong binding/wildcard/Space/Network refusal, and a resume signed by a retired key.|
 |409|`renewal_state_conflict`|OWNER-ONLY: wrong state, stale generation, overflow or conditional update not exactly one row.|
 |409|`ambiguous_renewal_lease`|OWNER-ONLY: multiple unexpired/unrevoked leases for the original/epoch; no partial stop or automatic resolution.|
 |409|`invocation_replay`|Successful nonce already committed; never treat it as a new state change.|

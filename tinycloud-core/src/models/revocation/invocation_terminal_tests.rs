@@ -361,7 +361,8 @@ async fn policy_terminal_special_controls() {
                     &target,
                     &holder,
                     &[root],
-                    time::OffsetDateTime::now_utc()
+                    time::OffsetDateTime::now_utc(),
+                    None::<&crate::db::LocalPrincipals<'_, crate::keys::StaticSecret>>,
                 )
                 .await
                 .unwrap());
@@ -432,7 +433,8 @@ async fn policy_terminal_special_controls() {
             &target,
             &holder,
             &[grant.content_hash().to_cid(0x55)],
-            time::OffsetDateTime::now_utc()
+            time::OffsetDateTime::now_utc(),
+            None::<&crate::db::LocalPrincipals<'_, crate::keys::StaticSecret>>,
         )
         .await
         .unwrap());

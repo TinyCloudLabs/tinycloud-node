@@ -9,6 +9,10 @@
 - Compute: a binding can be created and run until its root's signed end, while every grant above the root is valid, renewals included.
 - Compute: `allowCustomCode: false` on a `tinycloud.compute/bind` grant accepts only bindings that match one of the node's templates. Any other binding gets `403 bind_caveat_violation`. No migration, no new setting.
 - Production deploys: a rollback is refused when its target is below the lowest version named by the running release in `ops/rollback/lowest-version.json`, whether or not the migrations differ. A running release without that file sets no limit. The value can only go up. Details: `docs/releasing.md`, "Lowest version for a rollback".
+- Requests are checked for the role of the key that signs them. Apps that use the SDK need no change.
+- Host replication: the hosts of a space are named by its owner or a session of the owner's. Nodes that sync with each other each need their own key. No setting changes.
+- Hook tickets end when the node restarts, or earlier at their own expiry. The SDK asks for a new ticket when it reconnects. A client of your own that keeps a ticket must ask for a new one after a `401`.
+- Sessions: after `POST /session/retire`, a key can still stop a renewal it registered, revoke its policy roots and read their state. Renewing the status of a policy root returns `403 status-renewal-session-retired`.
 - Host replication: a request from another node must be a token that node signed for itself, without a parent, and valid for at most 5 minutes from its start. Nodes already sign their requests this way, for one minute, so running nodes need no change.
 - Host replication: a stored KV value or deletion without a clock stamp is ordered against writes from other hosts by the time this host saved it. If the times are equal, the usual counter and hash order decides.
 - KV: `/invoke` reads and writes return `503` with `Retry-After` for block-storage failures that the node treats as temporary, so clients can try again. Other block-storage failures return `500`.

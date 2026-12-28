@@ -37,16 +37,14 @@ to policy roots.
 
 ## JSON route (`RootRevocation/v1`)
 
-Only the root's own signer may use it, or the enforcer for the enforcement
-root. The signature is Ed25519. Any other issuer, including the space owner,
-gets `403 root-revocation-issuer-invalid`.
+The root's own signer uses this route. The signature is Ed25519. The space owner
+gets `403 root-revocation-issuer-invalid` and uses the generic route.
 
 ## Client rule
 
-- The root's own signer (or the enforcer, for the enforcement root) uses the
-  JSON route.
-- Every other revoker uses the generic route on the root CID: the owner's
-  wallet over SIWE, or a control holder citing its control.
+- The root's own signer uses the JSON route.
+- The owner's wallet uses the generic route on the root CID, over SIWE. The
+  holder of a revoke control uses it too, citing its control.
 
 ## Confirming a revocation
 
@@ -72,6 +70,10 @@ After a generic revocation of a root, `GET /policy/v3/status/<root>` returns
 `active`. Clients that require the two to match (the released SDK) report an
 error, so this route is not a confirmation. Renewal (`POST
 /policy/v3/status`) returns `409 root-revoked`.
+
+Renewal needs a session that is still signed in: after `POST /session/retire`
+for the owner's key it returns `403 status-renewal-session-retired`. That key
+can still read the status and revoke the root.
 
 After a JSON-route revocation, both `state` values are `revoked`.
 

@@ -301,12 +301,14 @@ async fn an_owners_grant_to_their_own_key_ends_like_any_other() {
     let now = OffsetDateTime::now_utc();
     set_expiry(&k.db, &grant, now - time::Duration::minutes(1)).await;
     assert!(!is_host(&k.db, &k.space, &owner).await);
+    let own_keys = Default::default();
     let holds = |now| {
         crate::host_grant::authorizes_host(
             &k.db.conn,
             None,
             None,
             &k.space,
+            &own_keys,
             &owner,
             crate::hash::hash(&grant),
             now,
@@ -321,6 +323,7 @@ async fn an_owners_grant_to_their_own_key_ends_like_any_other() {
         None,
         None,
         &k.space,
+        &own_keys,
         &k.peer,
         crate::hash::hash(&grant),
         now,
@@ -358,6 +361,7 @@ async fn ended_grants_do_not_hide_a_current_one() {
             None,
             renewal,
             &k.space,
+            &Default::default(),
             &k.peer,
             OffsetDateTime::now_utc(),
         )
@@ -370,6 +374,7 @@ async fn ended_grants_do_not_hide_a_current_one() {
             None,
             None,
             &k.space,
+            &Default::default(),
             &k.peer,
             found[0],
             OffsetDateTime::now_utc(),
@@ -388,6 +393,7 @@ async fn ended_grants_do_not_hide_a_current_one() {
         None,
         None,
         &k.space,
+        &Default::default(),
         &k.peer,
         OffsetDateTime::now_utc(),
     )
@@ -504,6 +510,7 @@ async fn candidates(
         None,
         renewal,
         &k.space,
+        &Default::default(),
         &k.peer,
         OffsetDateTime::now_utc(),
     )

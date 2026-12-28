@@ -381,13 +381,27 @@ impl Replicator {
         )
     }
 
-    /// Check whether `peer_did` holds a host delegation for `space`, is a
-    /// static peer for it, or is registered for it in Registry v2.
+    /// Whether `did` names one of this node's own keys for `space`. They make
+    /// this node a host, never a peer. A failed lookup counts as one of them.
+    async fn is_own_key(&self, space: &SpaceId, did: &str) -> bool {
+        self.inner
+            .tinycloud
+            .is_own_host_key(space, did)
+            .await
+            .unwrap_or(true)
+    }
+
+    /// Check whether `peer_did` is another node that holds a host delegation
+    /// for `space`, is a static peer for it, or is registered for it in
+    /// Registry v2.
     pub async fn is_authorized_peer_for_space(
         &self,
         space: &SpaceId,
         peer_did: &str,
     ) -> PeerAuthorization {
+        if self.is_own_key(space, peer_did).await {
+            return PeerAuthorization::Denied;
+        }
         if self
             .inner
             .tinycloud
@@ -431,25 +445,22 @@ impl Replicator {
             .clone()
     }
 
+    /// The other nodes this one pulls `space` from.
     pub async fn discover_peers(&self, space: &SpaceId) -> Vec<(String, String)> {
-        let self_did = self.inner.tinycloud.host_signer().host_did();
         let space_str = space.to_string();
         let mut peers: BTreeMap<String, String> = BTreeMap::new();
 
         for (did, url) in self.registry_peers(space, None).await.unwrap_or_default() {
-            if !did_principal_matches(&did, self_did) && !url.is_empty() {
+            if !url.is_empty() && !self.is_own_key(space, &did).await {
                 peers.insert(did, url.trim_end_matches('/').to_string());
             }
         }
 
         for peer in &self.inner.config.peers {
-            if peer.did.is_empty()
-                || peer.url.is_empty()
-                || did_principal_matches(&peer.did, self_did)
-            {
+            if peer.did.is_empty() || peer.url.is_empty() {
                 continue;
             }
-            if peer.covers(&space_str) {
+            if peer.covers(&space_str) && !self.is_own_key(space, &peer.did).await {
                 peers.insert(peer.did.clone(), peer.url.trim_end_matches('/').to_string());
             }
         }

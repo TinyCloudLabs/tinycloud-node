@@ -21,8 +21,10 @@ use sea_orm::{
 };
 use time::OffsetDateTime;
 
+use crate::db::LocalPrincipals;
 use crate::events::Revocation;
 use crate::hash::{hash, Hash};
+use crate::keys::Secrets;
 use crate::models::revocation;
 
 #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
@@ -241,7 +243,11 @@ pub(crate) async fn forget<C: ConnectionTrait>(db: &C, ids: &[Hash]) -> Result<u
 /// already; any other is dropped, and the delegation stays valid. At most
 /// twice [`MAX_PENDING_PER_DELEGATION`] rows wait for `ids`. Returns how many
 /// were applied.
-pub(crate) async fn settle<C: ConnectionTrait>(db: &C, ids: &[Hash]) -> Result<u64, DbErr> {
+pub(crate) async fn settle<C: ConnectionTrait, K: Secrets>(
+    db: &C,
+    ids: &[Hash],
+    local_principals: Option<&LocalPrincipals<'_, K>>,
+) -> Result<u64, DbErr> {
     let rows = Entity::find()
         .filter(Column::Awaiting.is_in(ids.iter().copied()))
         .order_by_asc(Column::Id)
@@ -259,15 +265,22 @@ pub(crate) async fn settle<C: ConnectionTrait>(db: &C, ids: &[Hash]) -> Result<u
         };
         let info = revocation.0.clone();
         let mut verdict =
-            revocation::process_pending(db, revocation.clone(), row.received_at).await;
+            revocation::process_pending(db, revocation.clone(), row.received_at, local_principals)
+                .await;
         let mut next = None;
-        if matches!(verdict, Err(revocation::Error::InvalidRevocation(_))) {
+        if matches!(
+            &verdict,
+            Err(revocation::Error::InvalidRevocation(error))
+                if !matches!(error, revocation::RevocationError::OwnKey(_))
+        ) {
             // Still waiting, now for its control grant, as in `keep`.
             next = awaited_locked(db, &info).await?;
             if next.is_none() {
                 // Nothing is missing (the grant may have been stored while
                 // this transaction waited for its lock): check it again.
-                verdict = revocation::process_pending(db, revocation, row.received_at).await;
+                verdict =
+                    revocation::process_pending(db, revocation, row.received_at, local_principals)
+                        .await;
             }
         }
         match (verdict, next) {

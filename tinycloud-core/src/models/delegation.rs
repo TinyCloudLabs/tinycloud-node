@@ -1,6 +1,9 @@
+use crate::db::LocalPrincipals;
+use crate::did_resolution::same_ed25519_key;
 use crate::encryption::ColumnEncryption;
 use crate::encryption_network::key_id;
 use crate::hash::Hash;
+use crate::keys::Secrets;
 use crate::models::did_resolution::{verify_ucan_signature, UcanVerifyError};
 use crate::policy_capability::sql_caveat;
 use crate::types::{Ability, Caveats, Facts, Resource};
@@ -271,7 +274,8 @@ pub(crate) async fn process<C: ConnectionTrait>(
 /// `signature_verified` the caller checked these exact signed bytes with
 /// [`check_signature`] before its transaction (TC-2986); only the time
 /// window is checked here.
-#[allow(clippy::too_many_arguments, dead_code)]
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn process_with<C: ConnectionTrait>(
     db: &C,
     delegation: &Delegation,
@@ -291,12 +295,13 @@ pub(crate) async fn process_with<C: ConnectionTrait>(
         signature_verified,
         true,
         &[],
+        None::<&LocalPrincipals<'_, crate::keys::StaticSecret>>,
     )
     .await
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn process_with_witnesses<C: ConnectionTrait>(
+pub(crate) async fn process_with_witnesses<C: ConnectionTrait, K: Secrets>(
     db: &C,
     delegation: &Delegation,
     encryption: Option<&ColumnEncryption>,
@@ -305,6 +310,7 @@ pub(crate) async fn process_with_witnesses<C: ConnectionTrait>(
     renewal_identity: Option<(&str, &str, u64)>,
     signature_verified: bool,
     witness_audiences: &[String],
+    local_principals: Option<&LocalPrincipals<'_, K>>,
 ) -> Result<DelegationRegistration, Error> {
     process_checked_with_witnesses(
         db,
@@ -316,6 +322,7 @@ pub(crate) async fn process_with_witnesses<C: ConnectionTrait>(
         signature_verified,
         true,
         witness_audiences,
+        local_principals,
     )
     .await
 }
@@ -326,12 +333,13 @@ pub(crate) async fn process_with_witnesses<C: ConnectionTrait>(
 /// valid when the origin host accepted it, and it is stored as-is even when
 /// it has since expired (an expired delegation authorizes nothing). An
 /// already stored delegation answers `Existing`.
-pub(crate) async fn process_replicated<C: ConnectionTrait>(
+pub(crate) async fn process_replicated<C: ConnectionTrait, K: Secrets>(
     db: &C,
     delegation: &Delegation,
     encryption: Option<&ColumnEncryption>,
     delegated_sql_caveats: bool,
     named_keys: bool,
+    local_principals: Option<&LocalPrincipals<'_, K>>,
 ) -> Result<DelegationRegistration, Error> {
     if is_stored(db, delegation).await? {
         return Ok(DelegationRegistration::Existing(crate::hash::hash(
@@ -348,12 +356,13 @@ pub(crate) async fn process_replicated<C: ConnectionTrait>(
         true,
         false,
         &[],
+        local_principals,
     )
     .await
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn process_checked_with_witnesses<C: ConnectionTrait>(
+async fn process_checked_with_witnesses<C: ConnectionTrait, K: Secrets>(
     db: &C,
     delegation: &Delegation,
     encryption: Option<&ColumnEncryption>,
@@ -363,6 +372,7 @@ async fn process_checked_with_witnesses<C: ConnectionTrait>(
     signature_verified: bool,
     check_time: bool,
     witness_audiences: &[String],
+    local_principals: Option<&LocalPrincipals<'_, K>>,
 ) -> Result<DelegationRegistration, Error> {
     if !signature_verified {
         check_signature(&delegation.0.delegation).await?;
@@ -372,6 +382,9 @@ async fn process_checked_with_witnesses<C: ConnectionTrait>(
     }
     for space in delegation.0.spaces() {
         crate::request_telemetry::observe_space(space);
+    }
+    if let Some(local) = local_principals {
+        revocation::refuse_local_control_grant(db, &delegation.0, local).await?;
     }
     let validated = validate_with_checked_witnesses(
         db,
@@ -402,7 +415,14 @@ async fn process_checked_with_witnesses<C: ConnectionTrait>(
         }
         return Err(error);
     }
-    save(db, delegation.0.clone(), delegation.1.clone(), encryption).await
+    save(
+        db,
+        delegation.0.clone(),
+        delegation.1.clone(),
+        encryption,
+        local_principals,
+    )
+    .await
 }
 
 async fn is_stored<C: ConnectionTrait>(db: &C, delegation: &Delegation) -> Result<bool, DbErr> {
@@ -438,11 +458,12 @@ async fn refuse_retired_delegator<C: ConnectionTrait>(
 /// dispatcher must run locked renewal::register_lease before committing: that
 /// validates the signed original's owner, lease bounds, identity and cardinality.
 /// This path grants no generic delegation or control authority.
-pub(crate) async fn save_owner_renewal_lease<C: ConnectionTrait>(
+pub(crate) async fn save_owner_renewal_lease<C: ConnectionTrait, K: Secrets>(
     db: &C,
     delegation: &Delegation,
     encryption: Option<&ColumnEncryption>,
     signature_verified: bool,
+    local_principals: Option<&LocalPrincipals<'_, K>>,
 ) -> Result<DelegationRegistration, Error> {
     if !signature_verified {
         check_signature(&delegation.0.delegation).await?;
@@ -455,7 +476,14 @@ pub(crate) async fn save_owner_renewal_lease<C: ConnectionTrait>(
             return Err(error);
         }
     }
-    save(db, delegation.0.clone(), delegation.1.clone(), encryption).await
+    save(
+        db,
+        delegation.0.clone(),
+        delegation.1.clone(),
+        encryption,
+        local_principals,
+    )
+    .await
 }
 
 /// Check a delegation's signature: CPU only, no DID is fetched. Runs before
@@ -743,7 +771,9 @@ async fn validate_with_checked_witnesses<C: ConnectionTrait>(
     check_time: bool,
     witness_audiences: &[String],
 ) -> Result<(), Error> {
-    if renewal_identity.is_some_and(|(_, renewer_did, _)| delegation.delegator == renewer_did) {
+    if renewal_identity
+        .is_some_and(|(_, renewer_did, _)| same_ed25519_key(&delegation.delegator, renewer_did))
+    {
         return Err(DelegationError::UnauthorizedDelegator(delegation.delegator.clone()).into());
     }
     refuse_retired_delegator(db, delegation).await?;
@@ -801,7 +831,9 @@ pub(crate) async fn issuer_holds_grant_at<C: ConnectionTrait>(
     if is_policy_root(&delegation.delegation) || is_policy_session(&delegation.delegation) {
         return Err(DelegationError::UnauthorizedDelegator(delegation.delegator.clone()).into());
     }
-    if renewal_identity.is_some_and(|(_, renewer_did, _)| delegation.delegator == renewer_did) {
+    if renewal_identity
+        .is_some_and(|(_, renewer_did, _)| same_ed25519_key(&delegation.delegator, renewer_did))
+    {
         return Err(DelegationError::UnauthorizedDelegator(delegation.delegator.clone()).into());
     }
     validate_grant(
@@ -1021,7 +1053,13 @@ async fn validate_grant<C: ConnectionTrait>(
                 let Some(parent) = graph.delegation(&id).cloned() else {
                     return Err(DelegationError::MissingParents.into());
                 };
-                if !policy_session && parent.delegatee != delegation.delegator {
+                // The mint checks its session's roots itself. For one from a
+                // peer, each proof has to name the signer.
+                let named = parent.delegatee == delegation.delegator
+                    || policy_session
+                        && (check.checks_time()
+                            || policy_root_names_node(&parent, &delegation.delegator));
+                if !named {
                     return Err(DelegationError::UnauthorizedDelegator(
                         delegation.delegator.clone(),
                     )
@@ -1737,7 +1775,7 @@ pub(crate) async fn precheck_standing_with_witnesses<C: ConnectionTrait>(
     witness_audiences: &[String],
 ) -> Result<(), Error> {
     let delegation = &delegation.0;
-    if renewer_did.is_some_and(|renewer_did| delegation.delegator == renewer_did) {
+    if renewer_did.is_some_and(|renewer_did| same_ed25519_key(&delegation.delegator, renewer_did)) {
         return Err(DelegationError::UnauthorizedDelegator(delegation.delegator.clone()).into());
     }
     refuse_retired_delegator(db, delegation).await?;
@@ -1957,6 +1995,18 @@ pub(crate) fn has_policy_root_profile(row: &Model) -> bool {
         .as_ref()
         .and_then(|facts| facts.0.get(POLICY_ROOT_FACT_KEY))
         .is_some_and(is_policy_root_profile)
+}
+
+/// Whether a stored row is a policy root its owner signed for the node
+/// `node_did`, which mints the sessions under it.
+fn policy_root_names_node(row: &Model, node_did: &str) -> bool {
+    has_policy_root_profile(row)
+        && row
+            .facts
+            .as_ref()
+            .and_then(|facts| facts.0.get(POLICY_ROOT_FACT_KEY)?.get("nodeAudience"))
+            .and_then(serde_json::Value::as_str)
+            == Some(node_did)
 }
 
 /// UCAN fact key naming a compute binding root profile. A delegation carrying
@@ -2380,11 +2430,12 @@ fn is_root_authority(cap: &util::Capability, delegator: &str) -> bool {
     }
 }
 
-async fn save<C: ConnectionTrait>(
+async fn save<C: ConnectionTrait, K: Secrets>(
     db: &C,
     delegation: util::DelegationInfo,
     serialization: Vec<u8>,
     encryption: Option<&ColumnEncryption>,
+    local_principals: Option<&LocalPrincipals<'_, K>>,
 ) -> Result<DelegationRegistration, Error> {
     // Hash is always computed on plaintext (before encryption)
     let hash: Hash = crate::hash::hash(&serialization);
@@ -2732,7 +2783,12 @@ async fn save<C: ConnectionTrait>(
     // revoker has no authority over them is dropped. The shared locks taken
     // in `save_actors` order this against a revocation being kept.
     if awaited {
-        Box::pin(pending_revocation::settle(db, &settle_keys)).await?;
+        Box::pin(pending_revocation::settle(
+            db,
+            &settle_keys,
+            local_principals,
+        ))
+        .await?;
     }
 
     Ok(DelegationRegistration::New(hash))
@@ -2997,9 +3053,15 @@ mod tests {
             .unwrap();
         let stored =
             crate::events::Delegation::from_header_ser::<TinyCloudDelegation>(&token).unwrap();
-        super::save(&db, stored.0.clone(), stored.1.clone(), None)
-            .await
-            .unwrap();
+        super::save(
+            &db,
+            stored.0.clone(),
+            stored.1.clone(),
+            None,
+            None::<&crate::db::LocalPrincipals<'_, crate::keys::StaticSecret>>,
+        )
+        .await
+        .unwrap();
         assert_eq!(
             super::process(&db, &stored, None).await.unwrap(),
             super::DelegationRegistration::Existing(stored.content_hash())

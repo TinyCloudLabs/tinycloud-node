@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.26.65](https://github.com/TinyCloudLabs/tinycloud-node/compare/v1.26.64...v1.26.65) - 2026-12-27
+
+### Changed
+
+- *(auth)* Requests are checked for the role of the key that signs them. Apps that use the SDK need no change
+- *(replication)* The hosts of a space are named by its owner or a session of the owner's. Nodes that sync with each other each need their own key
+- *(hooks)* Hook tickets end when the node restarts, or earlier at their own expiry. The SDK asks for a new ticket when it reconnects. A client of your own that keeps a ticket must ask for a new one after a `401`
+- *(session)* After `POST /session/retire`, a key can still stop a renewal it registered, revoke its policy roots and read their state. Renewing the status of a policy root returns `403 status-renewal-session-retired`
+- No migration and no new setting
+
 ## [1.26.64](https://github.com/TinyCloudLabs/tinycloud-node/compare/v1.26.63...v1.26.64) - 2026-12-27
 
 ### Changed

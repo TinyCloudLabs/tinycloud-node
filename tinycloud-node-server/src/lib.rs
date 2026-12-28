@@ -1469,10 +1469,7 @@ async fn app_with_control_inner(
     // invitation key a dstack-keyed node actually signs with.
     let (column_encryption, webhook_encryption) =
         storage_keyrings(&key_setup, &tinycloud_config.column_encryption);
-    let hook_runtime = HookRuntime::new(
-        tinycloud_config.hooks.clone(),
-        key_setup.derive_key(hooks::HOOK_TICKET_KEY_CONTEXT),
-    );
+    let hook_runtime = HookRuntime::new(tinycloud_config.hooks.clone(), hooks::random_ticket_key());
     let signed_url_runtime =
         signed_urls::SignedUrlRuntime::new(key_setup.derive_key(b"tinycloud/kv/signed-urls"));
 
@@ -1594,6 +1591,7 @@ async fn app_with_control_inner(
     // fence answers without one.
     if !tinycloud_config.database.write_fence {
         tinycloud.start_artifact_inventory();
+        tinycloud.clear_own_retires().await?;
     }
     // TC-2871: with lifecycle on, every space data path consults the fence,
     // and the fence refuses all space traffic until reconciliation succeeds.

@@ -1,6 +1,8 @@
 use super::super::{events::Revocation, models::*, relationships::*};
+use crate::db::LocalPrincipals;
 use crate::encryption_network::NetworkId;
 use crate::hash::{hash, Hash};
+use crate::keys::Secrets;
 use crate::models::did_resolution::{verify_ucan_signature, UcanVerifyError};
 use crate::types::Resource;
 use sea_orm::{
@@ -1016,6 +1018,72 @@ pub(crate) async fn delegator_hands_back_revoke<C: ConnectionTrait>(
         && did_principal_matches(&target.delegatee, &grant.delegate))
 }
 
+/// Whether one of this node's own keys issued a delegation in the chain of
+/// `proofs`, a control over `target`. Such a chain hands on no control.
+async fn issued_by_local<C: ConnectionTrait, K: Secrets>(
+    db: &C,
+    proofs: &[Cid],
+    target: Hash,
+    local_principals: Option<&LocalPrincipals<'_, K>>,
+) -> Result<bool, DbErr> {
+    let Some(local) = local_principals else {
+        return Ok(false);
+    };
+    for proof in proofs {
+        let chain = match ancestor_chain_ids(db, &Hash::from(*proof)).await {
+            Ok(chain) => chain,
+            Err(ChainTraversalError::Db(error)) => return Err(error),
+            Err(ChainTraversalError::LimitExceeded) => return Ok(true),
+        };
+        let issuers: Vec<String> = delegation::Entity::find()
+            .select_only()
+            .column(delegation::Column::Delegator)
+            .distinct()
+            .filter(delegation::Column::Id.is_in(chain))
+            .into_tuple()
+            .all(db)
+            .await?;
+        for issuer in issuers {
+            if local.is_party(db, &issuer, target).await? {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Refuse a grant of `tinycloud.delegation/revoke` issued with one of this
+/// node's own keys: a host key is looked for in the spaces the grant names
+/// and in those of the delegation it is to revoke.
+pub(crate) async fn refuse_local_control_grant<C: ConnectionTrait, K: Secrets>(
+    db: &C,
+    grant: &crate::util::DelegationInfo,
+    local: &LocalPrincipals<'_, K>,
+) -> Result<(), delegation::Error> {
+    let revoke = |cap: &&crate::util::Capability| {
+        cap.ability.as_ref().as_ref() == ControlAction::Revoke.ability()
+    };
+    let mut controls = grant.capabilities.iter().filter(revoke).peekable();
+    if controls.peek().is_none() {
+        return Ok(());
+    }
+    let mut refused = local.contains(db, &grant.delegator, grant.spaces()).await?;
+    for target in controls.filter_map(exact_cid_revoke_target) {
+        if refused {
+            break;
+        }
+        if let Some(target) = target_for_cid(db, target).await? {
+            refused = local.is_party(db, &grant.delegator, target.id).await?;
+        }
+    }
+    if refused {
+        return Err(
+            delegation::DelegationError::UnauthorizedDelegator(grant.delegator.clone()).into(),
+        );
+    }
+    Ok(())
+}
+
 /// Whether a delegation in the chain `delegation` was issued under (its
 /// ancestors, not `delegation` itself) is revoked. A chain too long to walk
 /// counts as revoked.
@@ -1057,6 +1125,9 @@ pub enum RevocationError {
     DidUrlQueryRejected,
     #[error("Unauthorized Revoker")]
     UnauthorizedRevoker(String),
+    /// The revoker is one of this node's own keys, whatever else arrives.
+    #[error("Unauthorized Revoker")]
+    OwnKey(String),
     #[error("Cannot find parent delegation")]
     MissingParents,
 }
@@ -1066,18 +1137,33 @@ pub(crate) async fn process<C: ConnectionTrait>(
     db: &C,
     revocation: Revocation,
 ) -> Result<Hash, Error> {
-    process_with(db, revocation, false).await
+    process_with(
+        db,
+        revocation,
+        false,
+        None::<&LocalPrincipals<'_, crate::keys::StaticSecret>>,
+    )
+    .await
 }
 
 /// As [`process`]. With `signature_verified` the caller checked these exact
 /// signed bytes with [`check_signature`] before its transaction (TC-2986);
 /// only the time window is checked here.
-pub(crate) async fn process_with<C: ConnectionTrait>(
+pub(crate) async fn process_with<C: ConnectionTrait, K: Secrets>(
     db: &C,
     revocation: Revocation,
     signature_verified: bool,
+    local_principals: Option<&LocalPrincipals<'_, K>>,
 ) -> Result<Hash, Error> {
-    process_checked(db, revocation, signature_verified, true, None).await
+    process_checked(
+        db,
+        revocation,
+        signature_verified,
+        true,
+        None,
+        local_principals,
+    )
+    .await
 }
 
 /// Register a revocation pulled from a replication peer's log. The caller
@@ -1085,15 +1171,16 @@ pub(crate) async fn process_with<C: ConnectionTrait>(
 /// are checked as for a local write, but not its time window: it was valid
 /// when the origin host accepted it. An already stored revocation answers
 /// its hash.
-pub(crate) async fn process_replicated<C: ConnectionTrait>(
+pub(crate) async fn process_replicated<C: ConnectionTrait, K: Secrets>(
     db: &C,
     revocation: Revocation,
+    local_principals: Option<&LocalPrincipals<'_, K>>,
 ) -> Result<Hash, Error> {
     let id = hash(&revocation.1);
     if Entity::find_by_id(id).one(db).await?.is_some() {
         return Ok(id);
     }
-    process_checked(db, revocation, true, false, None).await
+    process_checked(db, revocation, true, false, None, local_principals).await
 }
 
 /// Register a revocation kept in `pending_revocation` once the delegation it
@@ -1101,16 +1188,25 @@ pub(crate) async fn process_replicated<C: ConnectionTrait>(
 /// was pulled. As [`process_replicated`], except that a control grant it cites
 /// is checked for its validity window at `received_at`, when this host kept
 /// it, and its revoker's actor row is written if missing.
-pub(crate) async fn process_pending<C: ConnectionTrait>(
+pub(crate) async fn process_pending<C: ConnectionTrait, K: Secrets>(
     db: &C,
     revocation: Revocation,
     received_at: OffsetDateTime,
+    local_principals: Option<&LocalPrincipals<'_, K>>,
 ) -> Result<Hash, Error> {
     let id = hash(&revocation.1);
     if Entity::find_by_id(id).one(db).await?.is_some() {
         return Ok(id);
     }
-    process_checked(db, revocation, true, false, Some(received_at)).await
+    process_checked(
+        db,
+        revocation,
+        true,
+        false,
+        Some(received_at),
+        local_principals,
+    )
+    .await
 }
 
 /// What a revocation that does not apply yet waits for: its target, when no
@@ -1142,12 +1238,13 @@ pub(crate) async fn awaited_delegation<C: ConnectionTrait>(
 
 /// `kept_at`: the revocation was kept in `pending_revocation` at that time
 /// (see [`process_pending`]).
-async fn process_checked<C: ConnectionTrait>(
+async fn process_checked<C: ConnectionTrait, K: Secrets>(
     db: &C,
     revocation: Revocation,
     signature_verified: bool,
     check_time: bool,
     kept_at: Option<OffsetDateTime>,
+    local_principals: Option<&LocalPrincipals<'_, K>>,
 ) -> Result<Hash, Error> {
     let (r, serialization) = (revocation.0, revocation.1);
 
@@ -1167,7 +1264,7 @@ async fn process_checked<C: ConnectionTrait>(
         None => crate::space_purge_records::operation(db).await?,
     }
     let authorized_at = kept_at.unwrap_or_else(OffsetDateTime::now_utc);
-    let delegation = check_standing(db, &r, check_time, authorized_at).await?;
+    let delegation = check_standing(db, &r, check_time, authorized_at, local_principals).await?;
     let hash: Hash = hash(&serialization);
 
     match Entity::insert(ActiveModel::from(Model {
@@ -1205,11 +1302,12 @@ async fn process_checked<C: ConnectionTrait>(
 /// The checks of [`process_with`] after the signature: the revocation's time
 /// window now, its target is stored, and the revoker may revoke it, with a
 /// cited control grant valid at `authorized_at`. Returns the stored target.
-async fn check_standing<C: ConnectionTrait>(
+async fn check_standing<C: ConnectionTrait, K: Secrets>(
     db: &C,
     r: &crate::util::RevocationInfo,
     check_time: bool,
     authorized_at: OffsetDateTime,
+    local_principals: Option<&LocalPrincipals<'_, K>>,
 ) -> Result<delegation::Model, Error> {
     let t = OffsetDateTime::now_utc();
     let in_window = !check_time
@@ -1225,6 +1323,12 @@ async fn check_standing<C: ConnectionTrait>(
     let delegation = target_for_cid(db, requested)
         .await?
         .ok_or(RevocationError::MissingParents)?;
+
+    if let Some(local) = local_principals {
+        if local.is_party(db, &r.revoker, delegation.id).await? {
+            return Err(RevocationError::OwnKey(r.revoker.clone()).into());
+        }
+    }
 
     // W1 (audit P0 finding 5) and TC-1436: authorized revokers are
     //   1. the delegator that issued this delegation (an intermediate
@@ -1242,6 +1346,7 @@ async fn check_standing<C: ConnectionTrait>(
         &r.revoker,
         &r.parents,
         authorized_at,
+        local_principals,
     )
     .await?
     {
@@ -1254,14 +1359,20 @@ async fn check_standing<C: ConnectionTrait>(
 /// before a revocation takes any chain guard, space write order or
 /// transaction (TC-3000): a stranger or an expired revocation is refused here
 /// instead of queueing behind the target's locks. They run again inside the
-/// transaction, which stays the authority.
-pub(crate) async fn precheck<C: ConnectionTrait>(
+/// transaction, which stays the authority. Returns the stored target.
+pub(crate) async fn precheck<C: ConnectionTrait, K: Secrets>(
     db: &C,
     revocation: &Revocation,
-) -> Result<(), Error> {
-    check_standing(db, &revocation.0, true, OffsetDateTime::now_utc())
-        .await
-        .map(|_| ())
+    local_principals: &LocalPrincipals<'_, K>,
+) -> Result<delegation::Model, Error> {
+    check_standing(
+        db,
+        &revocation.0,
+        true,
+        OffsetDateTime::now_utc(),
+        Some(local_principals),
+    )
+    .await
 }
 
 /// Check a revocation's signature: CPU, or a DID resolution when network
@@ -1306,13 +1417,14 @@ pub(crate) async fn check_signature(revocation: &TinyCloudRevocation) -> Result<
 ///
 /// The delegatee is not a revoker (TC-1436). A control grant is checked for
 /// its validity window at `at`.
-async fn revoker_is_authorized<C: ConnectionTrait>(
+async fn revoker_is_authorized<C: ConnectionTrait, K: Secrets>(
     db: &C,
     delegation: &delegation::Model,
     requested: &Hash,
     revoker: &str,
     proofs: &[Cid],
     at: OffsetDateTime,
+    local_principals: Option<&LocalPrincipals<'_, K>>,
 ) -> Result<bool, DbErr> {
     let principal = match control_proof_decision_at_with_encryption(
         db,
@@ -1340,6 +1452,7 @@ async fn revoker_is_authorized<C: ConnectionTrait>(
                     delegation,
                     &target_abilities,
                 ) && issuing_chain_revoked(db, delegation).await?)
+                && !issued_by_local(db, proofs, delegation.id, local_principals).await?
             {
                 return Ok(true);
             }
@@ -1698,6 +1811,7 @@ mod tests {
             revoker,
             &[proof.to_cid(0x55)],
             OffsetDateTime::now_utc(),
+            None::<&LocalPrincipals<'_, crate::keys::StaticSecret>>,
         )
         .await
         .unwrap()
@@ -2160,6 +2274,7 @@ mod tests {
             revoker,
             &[],
             OffsetDateTime::now_utc(),
+            None::<&LocalPrincipals<'_, crate::keys::StaticSecret>>,
         )
         .await
         .unwrap()

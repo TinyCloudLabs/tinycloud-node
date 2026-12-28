@@ -13,6 +13,7 @@
 
 use super::test_harness::*;
 use super::*;
+use serde_json::json;
 use std::future::Future;
 use tinycloud_core::sea_orm::PaginatorTrait;
 
@@ -280,3 +281,105 @@ async fn root_bytes_replaced_while_the_mint_waits_are_refused(
     Ok(())
 }
 on_both_backends!(root_bytes_replaced_while_the_mint_waits_are_refused);
+
+/// `POST /policy/v3/status` with a renewal the owner signs.
+async fn renew(h: &Harness, root_cid: &str) -> anyhow::Result<(Status, String)> {
+    let runtime = h.client.rocket().state::<PolicyV3Runtime>().unwrap();
+    let root = policy_v3_root::Entity::find_by_id(root_cid.to_owned())
+        .one(&runtime.conn)
+        .await?
+        .unwrap();
+    let previous =
+        checkpoint_predecessor_digest(root.status_checkpoint_bytes.as_deref().unwrap()).unwrap();
+    let mut renewal = json!({
+        "schema": "xyz.tinycloud.policy/root-status-renewal/v1",
+        "targetCid": root_cid,
+        "ownerDid": h.owner.did(),
+        "nodeAudience": h.node_did(),
+        "issuedAt": format_time(now()),
+        "nonce": "renewal",
+        "sequence": root.status_sequence + 1,
+        "previousCheckpointDigestHex": previous,
+    });
+    let Signer::Key { keypair, .. } = &h.owner else {
+        anyhow::bail!("the owner is a session key");
+    };
+    let mut signed = b"xyz.tinycloud.policy/RootStatusRenewal/v1\0".to_vec();
+    signed.extend_from_slice(&canonical_json_value(&renewal));
+    renewal["signature"] = json!({
+        "suite": "Ed25519",
+        "signerDid": h.owner.did(),
+        "value": encode_config(keypair.sign(&Sha256::digest(signed)), URL_SAFE_NO_PAD),
+    });
+    let response = h
+        .client
+        .post("/policy/v3/status")
+        .header(rocket::http::ContentType::JSON)
+        .body(json!({"rootCid": root_cid, "renewal": renewal}).to_string())
+        .dispatch()
+        .await;
+    let status = response.status();
+    Ok((status, response.into_string().await.unwrap_or_default()))
+}
+
+/// The owner's key opens its own share while it renews the status of the
+/// share's root. Both wait for the key's lock and then finish, in either
+/// order.
+async fn a_status_renewal_and_an_opening_at_the_same_time_both_finish(
+    backend: Backend,
+) -> anyhow::Result<()> {
+    let test = "a_status_renewal_and_an_opening_at_the_same_time_both_finish";
+    let Some(mut h) = Harness::new(backend, Shape::PkhSession, test).await? else {
+        return Ok(());
+    };
+    h.holder = h.owner.clone();
+    h.grant_owner(Window::until(now() + Duration::days(2)))
+        .await?;
+    let policy = h.register_ok(policy_window()).await?;
+    for renewal_first in [true, false] {
+        let runtime = h.client.rocket().state::<PolicyV3Runtime>().unwrap();
+        let pause = || tokio::time::sleep(std::time::Duration::from_millis(700));
+        let held = match backend {
+            Backend::Postgres => {
+                let held = tinycloud_core::db::begin_write_transaction(&runtime.conn, None).await?;
+                session_retire::lock_did(&held, h.owner.did()).await?;
+                Some(held)
+            }
+            Backend::Sqlite => None,
+        };
+        let root = &policy.enforcement_root_cid;
+        let (renewed, minted, released) = tokio::join!(
+            async {
+                if !renewal_first {
+                    pause().await;
+                }
+                renew(&h, root).await
+            },
+            async {
+                if renewal_first {
+                    pause().await;
+                }
+                h.mint(&policy).await
+            },
+            async {
+                pause().await;
+                pause().await;
+                match held {
+                    Some(held) => held.commit().await,
+                    None => Ok(()),
+                }
+            }
+        );
+        released?;
+        let (renewed, minted) = (renewed?, minted?);
+        assert_eq!(
+            renewed.0,
+            Status::Ok,
+            "first {renewal_first}: {}",
+            renewed.1
+        );
+        assert!(minted.is_ok(), "first {renewal_first}: {minted:?}");
+    }
+    Ok(())
+}
+on_both_backends!(a_status_renewal_and_an_opening_at_the_same_time_both_finish);

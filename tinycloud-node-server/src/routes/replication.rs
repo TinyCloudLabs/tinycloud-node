@@ -45,7 +45,7 @@ fn is_peer_request(ucan: &TinyCloudInvocation) -> bool {
 }
 
 /// Authenticated peer host identity extracted from an Ed25519 `did:key` UCAN
-/// addressed to this node.
+/// addressed to this node. The peer is another node, never this one.
 pub struct PeerHostAuth {
     pub peer_did: String,
     pub ucan: TinyCloudInvocation,
@@ -72,15 +72,16 @@ impl<'r> FromRequest<'r> for PeerHostAuth {
         };
         let issuer_raw = ucan.payload().issuer.as_str();
         let peer_did = issuer_raw
-            .split('#')
-            .next()
-            .unwrap_or(issuer_raw)
-            .to_string();
-        if did_key_public_key(&peer_did).is_err() {
+            .split_once('#')
+            .map_or(issuer_raw, |(did, _)| did);
+        let Ok(peer_key) = did_key_public_key(peer_did) else {
             return Outcome::Error((
                 Status::Unauthorized,
                 "Peer issuer must be an Ed25519 did:key",
             ));
+        };
+        if peer_key == tinycloud.host_signer().verifying_key_bytes() {
+            return Outcome::Error((Status::Unauthorized, "Peer issuer must be another node"));
         }
         let expected_audience = tinycloud.host_signer().host_did();
         if ucan.payload().audience.as_str() != expected_audience {
@@ -95,7 +96,10 @@ impl<'r> FromRequest<'r> for PeerHostAuth {
         if verify_ucan_signature(&ucan).await.is_err() {
             return Outcome::Error((Status::Unauthorized, "Invalid UCAN signature"));
         }
-        Outcome::Success(PeerHostAuth { peer_did, ucan })
+        Outcome::Success(PeerHostAuth {
+            peer_did: peer_did.to_owned(),
+            ucan,
+        })
     }
 }
 

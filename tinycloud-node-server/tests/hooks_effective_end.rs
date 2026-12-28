@@ -421,6 +421,32 @@ fn instant_at(ts: i64) -> Instant {
 }
 
 #[tokio::test]
+async fn reconnecting_after_restart_requires_a_fresh_hook_ticket() {
+    let now = now();
+    let first = Grant::new(300, now - 60, now + 600).await;
+    let (previous_ticket, _) = first.mint_ok().await;
+    assert_eq!(first.open(&previous_ticket).await.status(), Status::Ok);
+    drop(first);
+
+    let restarted = Grant::new(300, now - 60, now + 600).await;
+    let hooks = restarted
+        .client
+        .rocket()
+        .state::<tinycloud::hooks::HookRuntime>()
+        .unwrap();
+    assert!(hooks.verify_ticket(&previous_ticket).is_err());
+    assert_eq!(
+        restarted.open(&previous_ticket).await.status(),
+        Status::Unauthorized
+    );
+
+    let (fresh_ticket, _) = restarted.mint_ok().await;
+    let mut stream = restarted.open(&fresh_ticket).await;
+    assert_eq!(stream.status(), Status::Ok);
+    read_ready(&mut stream).await;
+}
+
+#[tokio::test]
 async fn stamped_grant_mints_a_ticket_and_stays_subscribed_past_its_signed_expiry() {
     let (grant, stamp_end, _) = Grant::stamped(300, 20, 4).await;
     sleep_past(grant.child_end).await;
