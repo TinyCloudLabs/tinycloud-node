@@ -18,7 +18,6 @@ use core::pin::Pin;
 use futures::{
     future::Either as AsyncEither,
     io::{AsyncWrite, AsyncWriteExt},
-    stream::TryStreamExt,
     task::{Context, Poll},
 };
 use pin_project::pin_project;
@@ -28,9 +27,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::{
     collections::{hash_map::Entry, HashMap},
     fmt::Write as _,
+    fs,
     io::{Error as IoError, ErrorKind, SeekFrom},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex as SyncMutex},
+    thread,
     time::Instant,
 };
 use tempfile::{NamedTempFile, PathPersistError};
@@ -47,8 +48,6 @@ use tokio::{
     io::{AsyncReadExt, AsyncSeekExt},
     sync::Mutex,
 };
-use tokio_stream::wrappers::ReadDirStream;
-
 use tokio_util::compat::{Compat, TokioAsyncReadCompatExt};
 
 #[derive(Debug, Clone)]
@@ -81,15 +80,15 @@ pub struct FileSystemStore {
 
 impl FileSystemStore {
     async fn new(path: PathBuf) -> Result<Self, IoError> {
-        // Count each stage and its enclosing space from one listing snapshot.
-        let (spaces, mut boot_stages) = store_sizes(&path).await?;
-        let (sealed, sealed_stages) = sealed_sizes(&path.join(SEALED_DIR)).await?;
-        boot_stages.extend(sealed_stages);
+        let scan_path = path.clone();
+        let inventory = tokio::task::spawn_blocking(move || scan_inventory(&scan_path))
+            .await
+            .map_err(IoError::other)??;
         Ok(Self {
             path,
-            sizes: SpaceSizes::from_scan(spaces, sealed),
+            sizes: SpaceSizes::from_scan(inventory.spaces, inventory.sealed),
             pending: Arc::new(Mutex::new(HashMap::new())),
-            boot_stages: Arc::new(Mutex::new(boot_stages)),
+            boot_stages: Arc::new(Mutex::new(inventory.stages)),
             operations: BlobOperationLocks::default(),
             at_rest: None,
             #[cfg(test)]
@@ -940,149 +939,230 @@ impl StoreSize for FileSystemStore {
     }
 }
 
-// get the sum size of all files in this directory (recurse into subdirectories with space ID names)
-async fn store_sizes<P: AsRef<Path>>(
-    path: &P,
-) -> Result<(HashMap<SpaceId, u64>, HashMap<PathBuf, u64>), IoError> {
-    ReadDirStream::new(tokio::fs::read_dir(path).await?)
-        // for every entry in the store dir
-        .try_fold(
-            (HashMap::new(), HashMap::new(), 0_u64),
-            |(mut acc, mut stages, mut skipped), entry| async move {
-                // if its a directory and the suffix is a valid string (the
-                // sealed `v1` directory is scanned by `sealed_sizes`)
-                if let (true, Ok(ref suffix)) = (
-                    entry.metadata().await?.is_dir(),
-                    entry.file_name().into_string(),
-                ) {
-                    if suffix == SEALED_DIR {
-                        return Ok((acc, stages, skipped));
-                    }
-                    let mut ds = ReadDirStream::new(tokio::fs::read_dir(entry.path()).await?);
-                    let did: DIDBuf = ["did:", suffix.as_str()].concat().parse().map_err(|_| {
-                        IoError::new(ErrorKind::InvalidData, format!("Invalid DID: {suffix}"))
-                    })?;
-                    // go through each suffix directory
-                    while let Some(entry) = ds.try_next().await? {
-                        // for each entry in the suffix directory
-                        // if its a directory and the name is a valid string
-                        if let (true, Ok(name)) = (
-                            entry.metadata().await?.is_dir(),
-                            entry.file_name().into_string(),
-                        ) {
-                            // get the space ID from suffix and name
-                            let name = match tinycloud_auth::resource::Name::try_from(name) {
-                                Ok(name) => name,
-                                Err(_) => {
-                                    skipped += 1;
-                                    continue;
-                                }
-                            };
-                            let space = SpaceId::new(did.clone(), name).map_err(IoError::other)?;
-                            let (size, space_stages) = space_size(&entry.path()).await?;
-                            acc.insert(space, size);
-                            stages.extend(space_stages);
-                        }
-                    }
-                };
-                Ok((acc, stages, skipped))
-            },
-        )
-        .await
-        .map(|(sizes, stages, skipped)| {
-            // Storage operators need the count, never the directory identities.
-            if skipped > 0 {
-                tracing::warn!(
-                    skipped_space_directories = skipped,
-                    "skipped invalid space directories while measuring storage"
-                );
-            }
-            (sizes, stages)
-        })
-}
-
 /// The sealed-object directory under the store root: `v1/{space_tag}/{object}`.
 const SEALED_DIR: &str = "v1";
+const INVENTORY_WALKS: usize = 4;
+const INVENTORY_BATCH: usize = 64;
 
-/// Plaintext bytes per space tag under `v1/` (TC-887), and the incomplete
-/// stages found there with their stored bytes (a stage is charged its raw
-/// size, as in a space directory). A missing directory holds nothing.
-async fn sealed_sizes(
-    path: &Path,
-) -> Result<(HashMap<String, u64>, HashMap<PathBuf, u64>), IoError> {
-    let mut sizes = HashMap::new();
-    let mut stages = HashMap::new();
-    let mut invalid = super::sealed::InvalidLengthLog::default();
-    let mut tags = match tokio::fs::read_dir(path).await {
-        Ok(dir) => ReadDirStream::new(dir),
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok((sizes, stages)),
-        Err(e) => return Err(e),
-    };
-    while let Some(tag) = tags.try_next().await? {
-        let (true, Ok(name)) = (
-            tag.metadata().await?.is_dir(),
-            tag.file_name().into_string(),
-        ) else {
-            continue;
-        };
-        let mut total = 0u64;
-        let mut objects = ReadDirStream::new(tokio::fs::read_dir(tag.path()).await?);
-        while let Some(object) = objects.try_next().await? {
-            let meta = object.metadata().await?;
-            if !meta.is_file() {
-                continue;
-            }
-            let len = meta.len();
-            let charged = if object
-                .file_name()
-                .to_str()
-                .is_some_and(|name| name.starts_with(".tc-stage-"))
-            {
-                stages.insert(object.path(), len);
-                len
-            } else {
-                plaintext_len(len).unwrap_or_else(|| {
-                    invalid.record(len);
-                    0
-                })
-            };
-            total = total
-                .checked_add(charged)
-                .ok_or_else(|| IoError::other("sealed byte count overflow"))?;
-        }
-        sizes.insert(name, total);
-    }
-    invalid.finish();
-    Ok((sizes, stages))
+#[derive(Default)]
+struct BootInventory {
+    spaces: HashMap<SpaceId, u64>,
+    sealed: HashMap<String, u64>,
+    stages: HashMap<PathBuf, u64>,
 }
 
-async fn space_size<P: AsRef<Path>>(path: &P) -> Result<(u64, HashMap<PathBuf, u64>), IoError> {
-    // This one directory listing establishes both the charged total and the
-    // exact incomplete stages which contributed to that total at boot.
-    ReadDirStream::new(tokio::fs::read_dir(path).await?)
-        .try_fold(
-            (0u64, HashMap::new()),
-            |(acc, mut stages), entry| async move {
-                let metadata = entry.metadata().await?;
-                if metadata.is_dir() {
-                    return Ok((acc, stages));
+fn scan_inventory(root: &Path) -> Result<BootInventory, IoError> {
+    let mut inventory = BootInventory::default();
+    scan_legacy_inventory(root, &mut inventory)?;
+    scan_sealed_inventory(&root.join(SEALED_DIR), &mut inventory)?;
+    Ok(inventory)
+}
+
+fn scan_legacy_inventory(root: &Path, inventory: &mut BootInventory) -> Result<(), IoError> {
+    let stages = SyncMutex::new(&mut inventory.stages);
+    let mut skipped = 0_u64;
+    walk_inventory(
+        |visit| {
+            for owner in fs::read_dir(root)? {
+                let owner = owner?;
+                let metadata = owner.metadata()?;
+                let Ok(suffix) = owner.file_name().into_string() else {
+                    continue;
+                };
+                if !metadata.is_dir() || suffix == SEALED_DIR {
+                    continue;
                 }
-                let size = metadata.len();
-                if metadata.is_file()
-                    && entry
-                        .file_name()
-                        .to_str()
-                        .is_some_and(|name| name.starts_with(".tc-stage-"))
+                let spaces = fs::read_dir(owner.path())?;
+                let did: DIDBuf = format!("did:{suffix}").parse().map_err(|_| {
+                    IoError::new(ErrorKind::InvalidData, format!("Invalid DID: {suffix}"))
+                })?;
+                for entry in spaces {
+                    let entry = entry?;
+                    let (true, Ok(name)) =
+                        (entry.metadata()?.is_dir(), entry.file_name().into_string())
+                    else {
+                        continue;
+                    };
+                    let Ok(name) = tinycloud_auth::resource::Name::try_from(name) else {
+                        skipped += 1;
+                        continue;
+                    };
+                    let space = SpaceId::new(did.clone(), name).map_err(IoError::other)?;
+                    visit((space, entry.path()))?;
+                }
+            }
+            Ok(())
+        },
+        |(space, path)| Ok((space, inventory_leaf(&path, None, &stages)?)),
+        |(space, size)| {
+            inventory.spaces.insert(space, size);
+        },
+    )?;
+    if skipped > 0 {
+        tracing::warn!(
+            skipped_space_directories = skipped,
+            "skipped invalid space directories while measuring storage"
+        );
+    }
+    Ok(())
+}
+
+fn scan_sealed_inventory(path: &Path, inventory: &mut BootInventory) -> Result<(), IoError> {
+    // Open the configured path directly: v1 may point to a separate volume.
+    // Only absence of the root is equivalent to an empty sealed store.
+    let tags = match fs::read_dir(path) {
+        Ok(tags) => tags,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    // Keep the existing global diagnostic cap; which malformed lengths are
+    // sampled depends on the order in which the concurrent walks see them.
+    let invalid = SyncMutex::new(super::sealed::InvalidLengthLog::default());
+    let stages = SyncMutex::new(&mut inventory.stages);
+    walk_inventory(
+        |visit| {
+            for tag in tags {
+                let tag = tag?;
+                if let (true, Ok(name)) = (tag.metadata()?.is_dir(), tag.file_name().into_string())
                 {
-                    stages.insert(entry.path(), size);
+                    visit((name, tag.path()))?;
                 }
-                let total = acc
-                    .checked_add(size)
-                    .ok_or_else(|| IoError::other("space byte count overflow"))?;
-                Ok((total, stages))
-            },
-        )
-        .await
+            }
+            Ok(())
+        },
+        |(tag, path)| Ok((tag, inventory_leaf(&path, Some(&invalid), &stages)?)),
+        |(tag, size)| {
+            inventory.sealed.insert(tag, size);
+        },
+    )?;
+    invalid.into_inner().unwrap().finish();
+    Ok(())
+}
+
+/// Fold one bounded batch at a time in listing order. An empty or single-leaf
+/// scan needs no worker. The scoped pool exits before any error is returned.
+fn walk_inventory<T: Send, R: Send>(
+    discover: impl FnOnce(&mut dyn FnMut(T) -> Result<(), IoError>) -> Result<(), IoError>,
+    walk: impl Fn(T) -> Result<R, IoError> + Sync,
+    mut fold: impl FnMut(R),
+) -> Result<(), IoError> {
+    use std::{
+        panic::{catch_unwind, AssertUnwindSafe},
+        sync::mpsc,
+    };
+
+    let (schedule, pending) = mpsc::sync_channel::<(usize, T)>(INVENTORY_BATCH);
+    let pending = SyncMutex::new(pending);
+    let (complete, results) = mpsc::sync_channel(INVENTORY_BATCH);
+    let attempt = |job| {
+        catch_unwind(AssertUnwindSafe(|| walk(job)))
+            .unwrap_or_else(|_| Err(IoError::other("inventory walk panicked")))
+    };
+    let run = || loop {
+        let next = pending.lock().unwrap().recv();
+        let Ok((index, job)) = next else { break };
+        if complete.send((index, attempt(job))).is_err() {
+            break;
+        }
+    };
+    thread::scope(|scope| {
+        // This sender goes away on every exit, including a failed worker
+        // creation, so the existing workers can join.
+        let schedule = schedule;
+        let mut batch = Vec::new();
+        let mut finished = Vec::new();
+        let mut workers = 0;
+        let mut flush = |batch: &mut Vec<T>| -> Result<(), IoError> {
+            let count = batch.len();
+            let jobs = batch.drain(..);
+            if count <= 1 {
+                for job in jobs {
+                    fold(attempt(job)?);
+                }
+                return Ok(());
+            }
+            while workers < count.min(INVENTORY_WALKS) {
+                thread::Builder::new().spawn_scoped(scope, run)?;
+                workers += 1;
+            }
+            // Both channels fit one full batch. No work for a later batch
+            // can be admitted before these results have been folded.
+            for job in jobs.enumerate() {
+                schedule
+                    .send(job)
+                    .map_err(|_| IoError::other("inventory work queue closed"))?;
+            }
+            for _ in 0..count {
+                finished.push(results.recv().map_err(IoError::other)?);
+            }
+            finished.sort_unstable_by_key(|(index, _)| *index);
+            for (_, result) in finished.drain(..) {
+                fold(result?);
+            }
+            Ok(())
+        };
+        let discovery = discover(&mut |job| {
+            batch.push(job);
+            if batch.len() == INVENTORY_BATCH {
+                flush(&mut batch)?;
+            }
+            Ok(())
+        });
+        // Even when discovery failed, an earlier leaf in its unfinished
+        // batch takes precedence over that discovery error.
+        flush(&mut batch)?;
+        discovery
+    })
+}
+
+fn inventory_leaf(
+    path: &Path,
+    invalid: Option<&SyncMutex<super::sealed::InvalidLengthLog>>,
+    stages: &SyncMutex<&mut HashMap<PathBuf, u64>>,
+) -> Result<u64, IoError> {
+    let sealed = invalid.is_some();
+    let mut total = 0;
+    // A single stat from the listing supplies both the charge and the stage
+    // entry. Legacy links contribute their own length, not their target's.
+    for object in fs::read_dir(path)? {
+        let object = object?;
+        let metadata = object.metadata()?;
+        if metadata.is_dir() || (sealed && !metadata.is_file()) {
+            continue;
+        }
+        let is_stage = metadata.is_file()
+            && object
+                .file_name()
+                .to_str()
+                .is_some_and(|name| name.starts_with(".tc-stage-"));
+        let len = metadata.len();
+        let charged = match invalid {
+            Some(log) if !is_stage => plaintext_len(len).unwrap_or_else(|| {
+                log.lock().unwrap().record(len);
+                0
+            }),
+            _ => len,
+        };
+        total = add_inventory_bytes(total, charged, sealed)?;
+        if is_stage {
+            // Different leaves have distinct lexical paths, including when
+            // their parsed space IDs alias. Move each path straight into the
+            // private inventory; only leaf totals need the ordered fold.
+            let path = object.path();
+            stages.lock().unwrap().insert(path, charged);
+        }
+    }
+    Ok(total)
+}
+
+fn add_inventory_bytes(total: u64, charged: u64, sealed: bool) -> Result<u64, IoError> {
+    total.checked_add(charged).ok_or_else(|| {
+        IoError::other(if sealed {
+            "sealed byte count overflow"
+        } else {
+            "space byte count overflow"
+        })
+    })
 }
 
 #[derive(Default, Debug, Clone, Hash, PartialEq, Eq)]
@@ -1346,6 +1426,9 @@ impl StorageConfig<TempFileSystemStage> for TempFileSystemStage {
 
 #[cfg(test)]
 mod sealed_tests;
+
+#[cfg(test)]
+mod boot_inventory_tests;
 
 #[cfg(test)]
 mod test {
