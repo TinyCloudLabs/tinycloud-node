@@ -11,6 +11,9 @@ use crate::worker::{IsolationReport, NetworkIsolation, WorkerError};
 const MAX_OPEN_FILES: u64 = 64;
 
 pub(crate) fn apply(policy: NetworkIsolation) -> Result<IsolationReport, WorkerError> {
+    #[cfg(target_os = "linux")]
+    close_inherited_descriptors()
+        .map_err(|e| WorkerError::Isolation(format!("close inherited descriptors: {e}")))?;
     let network_namespace = enter_empty_namespaces();
     if !network_namespace && policy == NetworkIsolation::Required {
         return Err(WorkerError::Isolation(
@@ -35,6 +38,29 @@ pub(crate) fn apply(policy: NetworkIsolation) -> Result<IsolationReport, WorkerE
         filesystem_isolated: false,
         landlock: false,
     })
+}
+
+/// The worker starts with its standard streams only.
+///
+/// Lists the open descriptors instead of calling `close_range`, which needs
+/// Linux 5.9.
+#[cfg(target_os = "linux")]
+#[allow(unsafe_code)]
+fn close_inherited_descriptors() -> std::io::Result<()> {
+    let mut inherited: Vec<libc::c_int> = Vec::new();
+    for entry in std::fs::read_dir("/proc/self/fd")? {
+        if let Some(fd) = entry?.file_name().to_str().and_then(|n| n.parse().ok()) {
+            inherited.push(fd);
+        }
+    }
+    for fd in inherited.into_iter().filter(|fd| *fd > 2) {
+        // SAFETY: the worker calls this first, on its only thread, when
+        // nothing in the process owns a descriptor above stderr. The one that
+        // listed the directory is already closed, so closing it again only
+        // fails with EBADF.
+        unsafe { libc::close(fd) };
+    }
+    Ok(())
 }
 
 /// Applies CPU, file-size and address-space resource caps for a compile
@@ -315,6 +341,8 @@ fn build_seccomp_filter(self_pid: u32, allow_threads: bool) -> Option<Vec<libc::
     let stmt = |code: u16, k: u32| Insn::Stmt { code, k };
     let jump = |code: u16, k: u32, jt: JumpTarget, jf: JumpTarget| Insn::Jump { code, k, jt, jf };
 
+    // `fcntl` is absent: the worker makes no such call after the lockdown, with
+    // glibc or musl.
     let mut allowed: Vec<libc::c_long> = vec![
         libc::SYS_read,
         libc::SYS_write,
@@ -325,7 +353,6 @@ fn build_seccomp_filter(self_pid: u32, allow_threads: bool) -> Option<Vec<libc::
         #[cfg(target_arch = "x86_64")]
         libc::SYS_poll,
         libc::SYS_ppoll,
-        libc::SYS_fcntl,
         libc::SYS_mmap,
         libc::SYS_munmap,
         libc::SYS_mprotect,
@@ -536,9 +563,9 @@ fn enter_empty_namespaces() -> bool {
     use rustix::thread::UnshareFlags;
     // SAFETY: `unshare` with CLONE_NEWUSER requires a single-threaded caller
     // and changes process-wide state other threads could observe. The worker
-    // calls this first thing in `serve_stdio` / `serve_compile_stdio`, before
-    // it starts any thread, and it holds no file descriptors besides stdio
-    // that a namespace change affects.
+    // calls this in `serve_stdio` / `serve_compile_stdio` once only its
+    // standard streams are open and before it starts any thread, so it holds
+    // no other file descriptor that a namespace change affects.
     unsafe { rustix::thread::unshare_unsafe(UnshareFlags::NEWUSER | UnshareFlags::NEWNET) }.is_ok()
 }
 
@@ -591,6 +618,109 @@ mod tests {
                     + 1
                     + filter.iter().position(|x| std::ptr::eq(x, insn)).unwrap()
                     == allow_idx));
+
+            let allow = libc::SECCOMP_RET_ALLOW;
+            let eperm = filter[eperm_idx].k;
+            let thread = (libc::CLONE_VM | libc::CLONE_THREAD) as u64;
+            for (name, nr, args, expected) in [
+                ("read", libc::SYS_read, [0, 0], allow),
+                ("write", libc::SYS_write, [1, 0], allow),
+                ("mmap", libc::SYS_mmap, [0, 4096], allow),
+                ("exit_group", libc::SYS_exit_group, [0, 0], allow),
+                ("tgkill, own", libc::SYS_tgkill, [4242, 4243], allow),
+                ("tgkill, other", libc::SYS_tgkill, [4243, 4243], eperm),
+                (
+                    "tgkill, wide",
+                    libc::SYS_tgkill,
+                    [1 << 32 | 4242, 4242],
+                    eperm,
+                ),
+                (
+                    "clone, thread",
+                    libc::SYS_clone,
+                    [thread, 0],
+                    if allow_threads { allow } else { eperm },
+                ),
+                (
+                    "clone, process",
+                    libc::SYS_clone,
+                    [libc::SIGCHLD as u64, 0],
+                    eperm,
+                ),
+                ("kill", libc::SYS_kill, [4242, 0], eperm),
+                ("tkill", libc::SYS_tkill, [4242, 0], eperm),
+                (
+                    "rt_sigqueueinfo",
+                    libc::SYS_rt_sigqueueinfo,
+                    [4242, 0],
+                    eperm,
+                ),
+                (
+                    "rt_tgsigqueueinfo",
+                    libc::SYS_rt_tgsigqueueinfo,
+                    [4242, 4242],
+                    eperm,
+                ),
+                ("pidfd_open", libc::SYS_pidfd_open, [4242, 0], eperm),
+                (
+                    "pidfd_send_signal",
+                    libc::SYS_pidfd_send_signal,
+                    [3, 0],
+                    eperm,
+                ),
+                ("pidfd_getfd", libc::SYS_pidfd_getfd, [3, 0], eperm),
+                ("timer_create", libc::SYS_timer_create, [1, 0], eperm),
+                ("setitimer", libc::SYS_setitimer, [0, 0], eperm),
+                ("mq_notify", libc::SYS_mq_notify, [3, 0], eperm),
+                ("ioctl", libc::SYS_ioctl, [1, 0x5452], eperm),
+                ("prctl", libc::SYS_prctl, [1, 9], eperm),
+            ] {
+                assert_eq!(verdict(&filter, nr, args), expected, "{name}");
+            }
+            for command in (0..64).chain(1024..1088).chain([1 << 32, u64::MAX]) {
+                assert_eq!(
+                    verdict(&filter, libc::SYS_fcntl, [1, command]),
+                    eperm,
+                    "fcntl {command}"
+                );
+            }
+        }
+    }
+
+    /// Runs the filter on one call of this architecture, as the kernel does.
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    fn verdict(filter: &[libc::sock_filter], nr: libc::c_long, args: [u64; 2]) -> u32 {
+        const LOAD: u16 = (libc::BPF_LD | libc::BPF_W | libc::BPF_ABS) as u16;
+        const AND: u16 = (libc::BPF_ALU | libc::BPF_AND | libc::BPF_K) as u16;
+        const JUMP: u16 = (libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K) as u16;
+        const RETURN: u16 = (libc::BPF_RET | libc::BPF_K) as u16;
+        // The filter's first comparison names the architecture it accepts.
+        let arch = filter[1].k;
+        let [a, b] = args;
+        let data = [
+            nr as u32,
+            arch,
+            0,
+            0,
+            a as u32,
+            (a >> 32) as u32,
+            b as u32,
+            (b >> 32) as u32,
+        ];
+        let (mut next, mut acc) = (0, 0);
+        loop {
+            let insn = filter[next];
+            next += 1;
+            match insn.code {
+                LOAD => acc = data[insn.k as usize / 4],
+                AND => acc &= insn.k,
+                JUMP => next += usize::from(if acc == insn.k { insn.jt } else { insn.jf }),
+                RETURN => return insn.k,
+                code => panic!("unexpected instruction {code:#x}"),
+            }
         }
     }
 
@@ -624,12 +754,160 @@ mod tests {
             return;
         }
         assert!(std::fs::metadata("/etc/hosts").is_ok());
+
+        // Further calls the filter refuses. Every call here is valid: it
+        // succeeds before the lockdown and the filter refuses it afterwards.
+        const FIOASYNC: libc::c_long = 0x5452;
+        const FIOSETOWN: libc::c_long = 0x8901;
+        const SIOCSPGRP: libc::c_long = 0x8902;
+        // SAFETY: this test owns every descriptor and buffer it passes.
+        let (pid, tid) = unsafe { (libc::getpid(), libc::syscall(libc::SYS_gettid)) };
+        unsafe { libc::signal(libc::SIGIO, libc::SIG_IGN) };
+        let (_reader, writer) = std::io::pipe().unwrap();
+        let (socket, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let pipe = libc::c_long::from(std::os::fd::AsRawFd::as_raw_fd(&writer));
+        let socket = libc::c_long::from(std::os::fd::AsRawFd::as_raw_fd(&socket));
+        let pidfd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
+        let me = libc::c_long::from(pid);
+        let on: libc::c_int = 1;
+        let on = &raw const on as libc::c_long;
+        let owner = &raw const pid as libc::c_long;
+        // SAFETY: an all-zero `siginfo_t` is valid.
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        info.si_code = libc::SI_QUEUE;
+        let info = &raw const info as libc::c_long;
+        let mut timer: libc::c_int = 0;
+        let timer = &raw mut timer as libc::c_long;
+        let fcntl = |command: libc::c_int, value| [pipe, libc::c_long::from(command), value, 0];
+        let signalling = [
+            ("fcntl(F_GETFL)", libc::SYS_fcntl, fcntl(libc::F_GETFL, 0)),
+            (
+                "fcntl(F_SETOWN)",
+                libc::SYS_fcntl,
+                fcntl(libc::F_SETOWN, me),
+            ),
+            ("fcntl(F_SETSIG)", libc::SYS_fcntl, fcntl(10, 0)),
+            (
+                "fcntl(F_SETFL, O_ASYNC)",
+                libc::SYS_fcntl,
+                fcntl(libc::F_SETFL, libc::O_ASYNC.into()),
+            ),
+            ("ioctl(FIOASYNC)", libc::SYS_ioctl, [pipe, FIOASYNC, on, 0]),
+            (
+                "ioctl(FIOSETOWN)",
+                libc::SYS_ioctl,
+                [socket, FIOSETOWN, owner, 0],
+            ),
+            (
+                "ioctl(SIOCSPGRP)",
+                libc::SYS_ioctl,
+                [socket, SIOCSPGRP, owner, 0],
+            ),
+            (
+                "prctl(PR_SET_PDEATHSIG)",
+                libc::SYS_prctl,
+                [libc::PR_SET_PDEATHSIG.into(), 0, 0, 0],
+            ),
+            (
+                "timer_create",
+                libc::SYS_timer_create,
+                [libc::CLOCK_MONOTONIC.into(), 0, timer, 0],
+            ),
+            ("tkill", libc::SYS_tkill, [tid, 0, 0, 0]),
+            (
+                "rt_sigqueueinfo",
+                libc::SYS_rt_sigqueueinfo,
+                [me, 0, info, 0],
+            ),
+            (
+                "rt_tgsigqueueinfo",
+                libc::SYS_rt_tgsigqueueinfo,
+                [me, tid, 0, info],
+            ),
+            ("pidfd_open", libc::SYS_pidfd_open, [me, 0, 0, 0]),
+            (
+                "pidfd_send_signal",
+                libc::SYS_pidfd_send_signal,
+                [pidfd, 0, 0, 0],
+            ),
+            ("pidfd_getfd", libc::SYS_pidfd_getfd, [pidfd, 0, 0, 0]),
+        ];
+        for (name, nr, [a, b, c, d]) in signalling {
+            let rc = unsafe { libc::syscall(nr, a, b, c, d) };
+            let error = std::io::Error::last_os_error();
+            assert!(rc >= 0, "{name} before the lockdown: {error}");
+        }
+
         // BestEffort still enforces Linux FS and seccomp-bpf lockdown.
+        let allow_threads =
+            std::env::var_os("TINYCLOUD_ISOLATION_PROBE").is_some_and(|mode| mode == "execute");
         let lock =
-            super::lock_filesystem(crate::worker::NetworkIsolation::BestEffort, false).unwrap();
+            super::lock_filesystem(crate::worker::NetworkIsolation::BestEffort, allow_threads)
+                .unwrap();
         assert!(lock.isolated);
         let err = std::fs::File::open("/etc/hosts").unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied, "{err:?}");
+
+        // No way to a new socket, namespace or program, with or without a
+        // network namespace. Arguments are valid, so only the filter refuses.
+        let mut fds = [0 as libc::c_int; 2];
+        let mut ring = [0u8; 128];
+        let fds_ptr = fds.as_mut_ptr() as libc::c_long;
+        let ring_ptr = ring.as_mut_ptr() as libc::c_long;
+        let inet = libc::AF_INET as libc::c_long;
+        let unix = libc::AF_UNIX as libc::c_long;
+        let stream = libc::SOCK_STREAM as libc::c_long;
+        for (name, nr, args) in [
+            ("socket(inet)", libc::SYS_socket, [inet, stream, 0, 0]),
+            ("socket(unix)", libc::SYS_socket, [unix, stream, 0, 0]),
+            // The x32 number of the same call.
+            #[cfg(target_arch = "x86_64")]
+            (
+                "x32 socket(inet)",
+                0x4000_0000 | libc::SYS_socket,
+                [inet, stream, 0, 0],
+            ),
+            (
+                "socketpair",
+                libc::SYS_socketpair,
+                [unix, stream, 0, fds_ptr],
+            ),
+            (
+                "io_uring_setup",
+                libc::SYS_io_uring_setup,
+                [1, ring_ptr, 0, 0],
+            ),
+            (
+                "unshare",
+                libc::SYS_unshare,
+                [
+                    (libc::CLONE_NEWUSER | libc::CLONE_NEWNET) as libc::c_long,
+                    0,
+                    0,
+                    0,
+                ],
+            ),
+            (
+                "execve",
+                libc::SYS_execve,
+                [c"/proc/self/exe".as_ptr() as libc::c_long, 0, 0, 0],
+            ),
+        ] {
+            let rc = unsafe { libc::syscall(nr, args[0], args[1], args[2], args[3]) };
+            let errno = std::io::Error::last_os_error().raw_os_error();
+            assert_eq!((rc, errno), (-1, Some(libc::EPERM)), "{name}");
+        }
+
+        let accepted: Vec<_> = signalling
+            .into_iter()
+            .filter(|(_, nr, [a, b, c, d])| {
+                let rc = unsafe { libc::syscall(*nr, *a, *b, *c, *d) };
+                let errno = std::io::Error::last_os_error().raw_os_error();
+                (rc, errno) != (-1, Some(libc::EPERM))
+            })
+            .map(|(name, ..)| name)
+            .collect();
+        assert!(accepted.is_empty(), "{accepted:?}");
 
         // `kill` is denied with EPERM.
         let self_pid = unsafe { libc::getpid() };
@@ -665,17 +943,19 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn lock_filesystem_blocks_host_file_reads_in_child() {
+    fn lock_filesystem_blocks_host_files_and_sockets_in_child() {
         let exe = std::env::current_exe().unwrap();
-        let status = std::process::Command::new(exe)
-            .args([
-                "--exact",
-                "isolation::tests::child_lock_filesystem_probe",
-                "--nocapture",
-            ])
-            .env("TINYCLOUD_ISOLATION_PROBE", "1")
-            .status()
-            .unwrap();
-        assert!(status.success(), "{status}");
+        for mode in ["compile", "execute"] {
+            let status = std::process::Command::new(&exe)
+                .args([
+                    "--exact",
+                    "isolation::tests::child_lock_filesystem_probe",
+                    "--nocapture",
+                ])
+                .env("TINYCLOUD_ISOLATION_PROBE", mode)
+                .status()
+                .unwrap();
+            assert!(status.success(), "{mode}: {status}");
+        }
     }
 }

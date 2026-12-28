@@ -52,6 +52,9 @@ pub use retention_prune::{
 #[path = "db/pending_revocation_tests.rs"]
 mod pending_revocation_tests;
 #[cfg(test)]
+#[path = "db/replicated_kv_order_tests.rs"]
+mod replicated_kv_order_tests;
+#[cfg(test)]
 #[path = "db/session_retire_tests.rs"]
 mod session_retire_tests;
 #[cfg(test)]
@@ -5229,6 +5232,7 @@ where
     }
 
     /// Apply a replicated KV entry under HLC drift bounds and `(l, c, h)` LWW ordering.
+    /// A stored row without a stamp takes part with [`stored_kv_stamp`].
     pub async fn apply_replicated_kv_entry(
         &self,
         entry: crate::host_log::ReplicatedKvEntry,
@@ -5363,10 +5367,10 @@ where
         ))
         .one(&tx)
         .await?;
-        let existing_stamp = existing.as_ref().and_then(|row| {
-            crate::hlc::HlcStamp::from_db_cols(row.stamp_l, row.stamp_c, row.stamp_h.as_deref())
-        });
-        let won_lww = existing_stamp.is_none_or(|prev| entry.stamp > prev);
+        let won_lww = match &existing {
+            Some(row) => entry.stamp > stored_kv_stamp(&tx, row).await?,
+            None => true,
+        };
 
         let (write_seq, write_epoch) = if won_lww {
             let (mut max_seqs, mut heads) =
@@ -6406,8 +6410,15 @@ where
                 crate::kv_orphans::refund_failed(&self.conn, &self.storage, &blobs, &attempt_id)
                     .await
             {
+                use crate::kv_orphans::CollectError;
+                let error_class = match error {
+                    CollectError::Database(_) => "database",
+                    CollectError::Read(_) => "store_read",
+                    CollectError::StageTimeout => "stage_timeout",
+                    CollectError::Store(_) => "store_delete",
+                };
                 tracing::warn!(
-                    ?error,
+                    error_class,
                     "failed to refund orphaned KV blob; periodic collector will retry"
                 );
             }
@@ -9157,6 +9168,75 @@ type PreparedKvHostLogs = (
     Vec<Option<invocation::KvOpStamp>>,
     Vec<(String, &'static str, crate::hlc::HlcStamp, String)>,
 );
+
+/// The stamp a `current_kv` row is ordered by. A value or deletion written
+/// while replication was off has none; it is ordered by the time this host
+/// saved it, with counter 0 and the hash it would have been stamped with
+/// ([`crate::host_log::compute_kv_op_hash`]). So a stamped write of the same
+/// millisecond wins when its counter is above 0, and otherwise the greater
+/// hash wins, whichever host compares them.
+///
+/// A row deleted here still names the deleted write, and keeps that write's
+/// stamp when the deletion got none. Such a deletion is ordered by its own
+/// time, and never before the stamp it left in place. Of several deletions of
+/// one write the latest counts, and of equal times the greatest invocation id.
+async fn stored_kv_stamp<C: ConnectionTrait>(
+    db: &C,
+    row: &current_kv::Model,
+) -> Result<crate::hlc::HlcStamp, DbErr> {
+    let stored =
+        crate::hlc::HlcStamp::from_db_cols(row.stamp_l, row.stamp_c, row.stamp_h.as_deref());
+    let deletion = if row.deleted {
+        kv_delete::Entity::find()
+            .select_only()
+            .column(kv_delete::Column::InvocationId)
+            .filter(kv_delete::Column::DeletedInvocationId.eq(row.invocation))
+            .filter(kv_delete::Column::Space.eq(row.space.clone()))
+            .filter(kv_delete::Column::Key.eq(row.key.0.as_str()))
+            .inner_join(invocation::Entity)
+            .order_by_desc(invocation::Column::IssuedAt)
+            .order_by_desc(kv_delete::Column::InvocationId)
+            .into_tuple::<Hash>()
+            .one(db)
+            .await?
+    } else {
+        None
+    };
+    if let (Some(stamp), None) = (stored, deletion) {
+        return Ok(stamp);
+    }
+    let saved_by = deletion.unwrap_or(row.invocation);
+    let (op, value) = if row.deleted {
+        ("del", None)
+    } else {
+        ("put", Some(&row.value))
+    };
+    let h = crate::host_log::compute_kv_op_hash(
+        &row.space.0.to_string(),
+        row.key.0.as_str(),
+        op,
+        &saved_by,
+        value,
+    );
+    if let Some(stamp) = stored.filter(|stamp| stamp.h == h) {
+        return Ok(stamp);
+    }
+    let saved_at = invocation::Entity::find_by_id(saved_by)
+        .select_only()
+        .column(invocation::Column::IssuedAt)
+        .into_tuple::<OffsetDateTime>()
+        .one(db)
+        .await?
+        .ok_or_else(|| {
+            DbErr::RecordNotFound("the invocation of a current KV row is not stored".to_string())
+        })?;
+    let saved = crate::hlc::HlcStamp {
+        l: saved_at.unix_timestamp() * 1_000 + i64::from(saved_at.millisecond()),
+        c: 0,
+        h,
+    };
+    Ok(stored.map_or(saved, |stamp| stamp.max(saved)))
+}
 
 fn prepare_kv_host_logs(
     host_log_ctx: Option<(&crate::hlc::HlcClock, &crate::host_log::HostSigner)>,

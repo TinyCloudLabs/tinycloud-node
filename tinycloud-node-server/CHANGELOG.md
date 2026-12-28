@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.26.64](https://github.com/TinyCloudLabs/tinycloud-node/compare/v1.26.63...v1.26.64) - 2026-12-27
+
+### Changed
+
+- *(compute)* A binding can be created and run until its root's signed end, while every grant above the root is valid, renewals included. See ["How long a binding runs"](https://github.com/TinyCloudLabs/tinycloud-node/blob/v1.26.64/docs/compute.md#how-long-a-binding-runs)
+- *(compute)* `allowCustomCode: false` on a `tinycloud.compute/bind` grant accepts only bindings that match one of the node's templates
+- *(compute)* While the SQL identity fence is on, function SQL reads are refused, like SQL requests to `/invoke`
+- *(signing)* A grant's `maxInvocations` counts all its uses, across renewals. An owner can have up to 60,000 signing quota rows, and each app has its own share of them
+- *(replication)* Each host applies its own space limits and purge state to functions and bindings from peers
+- None of these changes needs a migration or a new setting
+
+## [1.26.63](https://github.com/TinyCloudLabs/tinycloud-node/compare/v1.26.62...v1.26.63) - 2026-12-27
+
+### Fixed
+
+- *(replication)* A stored KV value or deletion without a clock stamp is ordered against writes from other hosts by the time this host saved it
+- *(kv)* `/invoke` reads and writes return `503` with `Retry-After` for block-storage failures that the node treats as temporary. Other block-storage failures return `500`
+- Neither change needs a migration or a new setting
+
 ## [1.26.62](https://github.com/TinyCloudLabs/tinycloud-node/compare/v1.26.61...v1.26.62) - 2026-12-26
 
 ### Fixed

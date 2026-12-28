@@ -28,7 +28,7 @@ impl<R> LimitedReader<R> {
 
 #[derive(thiserror::Error, Debug)]
 #[error("This write will exceeded the storage limit")]
-struct LimitExceeded;
+pub(super) struct LimitExceeded;
 
 impl<R> AsyncRead for LimitedReader<R>
 where

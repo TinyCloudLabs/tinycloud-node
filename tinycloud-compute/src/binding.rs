@@ -35,6 +35,31 @@ pub enum Provenance {
     Custom,
 }
 
+impl Provenance {
+    /// Why a function with this stated provenance is custom code, or `None`
+    /// when it is the pinned template it names, with the same output schema.
+    pub fn custom_code_reason(
+        &self,
+        function_cid: &FunctionCid,
+        output_schema_hash_hex: &str,
+        templates: &dyn TemplateRegistry,
+    ) -> Option<ConfirmationReason> {
+        let Provenance::Template { template_id } = self else {
+            return Some(ConfirmationReason::CustomCode);
+        };
+        match templates.template(template_id) {
+            None => Some(ConfirmationReason::UnknownTemplate),
+            Some(pin) if pin.function_cid != *function_cid => {
+                Some(ConfirmationReason::TemplateFunctionChanged)
+            }
+            Some(pin) if pin.output_schema_hash_hex != output_schema_hash_hex => {
+                Some(ConfirmationReason::TemplateSchemaChanged)
+            }
+            Some(_) => None,
+        }
+    }
+}
+
 /// A binding manifest as stored under the space's compute binding root.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -264,19 +289,9 @@ impl BindingSpec {
         ctx: &AdmissionContext<'_>,
         principal_matches: PrincipalMatcher,
     ) -> Option<ConfirmationReason> {
-        let reason = match &self.provenance {
-            Provenance::Custom => ConfirmationReason::CustomCode,
-            Provenance::Template { template_id } => match ctx.templates.template(template_id) {
-                None => ConfirmationReason::UnknownTemplate,
-                Some(pin) if pin.function_cid != self.function_cid => {
-                    ConfirmationReason::TemplateFunctionChanged
-                }
-                Some(pin) if pin.output_schema_hash_hex != schema_hash => {
-                    ConfirmationReason::TemplateSchemaChanged
-                }
-                Some(_) => return None,
-            },
-        };
+        let reason =
+            self.provenance
+                .custom_code_reason(&self.function_cid, schema_hash, ctx.templates)?;
         match ctx.confirmation {
             None => Some(reason),
             Some(c)

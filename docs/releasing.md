@@ -216,45 +216,73 @@ configuration. Do not use a binary-only rollback on the converted database.
 
 ### Gate: out-of-band steps before a node release (TC-2062)
 
-Before a node release whose `docs/releasing.md` lists an out-of-band step (an
-operator-built index, or a database plan or size change), the release record
-must show that step's validity query output (the `SELECT` in its section), or
-the release waits. An out-of-band prerequisite listed only in a ticket or a
-note is not a gate.
+The production workflow checks the [out-of-band indexes](#verify-out-of-band-indexes-before-and-after-deploy-tc-2062)
+before and after ordinary production deploys. For other out-of-band steps
+listed here, such as a database plan or size change, record the validity query
+output in the release record before deploying.
 
 ### Before a release rollback: run the migration guard first
 
 Do this before any `DELETE` or other database change made for a release
 rollback (`rollback_release=true`). Every rollback statement in the sections
-below applies only after the guard has accepted the target.
+below applies only after both checks here have accepted the target. The workflow
+repeats them, but only after the migration rows are gone, and it knows only the
+release running now.
 
-Use a full clone, not a shallow one: the guard compares two commits and needs
-the git history of both. From the repo root, on current `main`:
+Use a full clone, not a shallow one, from the repo root on current `main`:
 
 ```sh
 git fetch --tags origin main
 git switch --detach origin/main
+```
+
+**Look-up 1, `<running>`: the image Phala is configured to run.** In the Phala
+console, open the `tinycloud-node` CVM's current compose. Inspect the node image
+in GHCR by its pinned digest and take its `org.opencontainers.image.revision`
+label. Do not use a tag or the last successful run.
+
+**Look-up 2, `<newest>`: the highest release that may have written to this
+database.** Start at the database's creation or at a verified checkpoint that
+records the highest possible writer through that point. Account for all
+deploys from there to now, including direct Phala deploys and all workflow
+attempts. For workflow attempts, check Actions → Docker Container →
+`deploy-phala` → `Deploy to Phala Cloud` against the Phala deployment records.
+Include an image if the deploy could have installed it, even if the run later
+failed or was cancelled. `Deployment image:` only shows what was selected.
+A recent window is not a complete history, even if it includes `<running>`.
+Do not use output from a failed fetch, even if it contains a matching line.
+
+Use the revision of the highest version (compare the numbers, not the dates)
+from the verified history. Alternatively, document a conservative upper bound
+with evidence covering the same period. For example, records that establish
+which release digests could have reached this database through any deploy path
+bound what could have written to it. Use the highest release in that set,
+including the checkpoint's bound if there is one, and verify that its rollback
+floor is no lower than any other candidate's. Record the period, evidence and
+chosen revision in the rollback notes.
+
+**Stop before editing the database and escalate to the release owner** if the
+pinned revision is uncertain, or if gaps, missing logs or ambiguous attempts
+leave you without a verified history or an evidenced upper bound.
+
+**Then check the target,** version `X.Y.Z` at commit `<target>`
+(`git rev-parse 'vX.Y.Z^{commit}'`, the same value as `rollback_image_revision`):
+
+```sh
+python3 scripts/ci/lowest-rollback-version.py rollback X.Y.Z <newest>
 python3 scripts/ci/rollback-migration-guard.py <target> <running>
 ```
 
-- `<target>` is the commit of the release to roll back to, the same value as
-  `rollback_image_revision`. `git rev-parse 'vX.Y.Z^{commit}'` prints it.
-- `<running>` is the commit of the image that runs in production: the revision
-  in the `Deployment image:` line in the summary of the successful run that
-  deployed it.
+All commits are full 40-character hashes. Without `--database` both checks read
+only the repository and need no database access.
 
-Both must be full 40-character commit hashes; a tag name or a short hash is
-refused. Without `--database` the command reads only the repository and needs
-no database access.
-
-- **Exit 0**: the target is accepted. Either the migration sources are
+- **Exit 0** from both: the target is accepted. Either the migration sources are
   identical and no migration step is needed, or the output names the
   migrations the target lacks. Only the steps for those migrations apply. Their
   database checks run later, in the rollback workflow.
-- **Exit 1**: the target is refused, and the output gives the reason. Stop here
-  and run no `DELETE`. If the reason is `git could not compare the migration
-  sources`, a commit is missing from the clone: fetch it and run the command
-  again.
+- **Exit 1** from either: the target is refused, and the output gives the
+  reason. Stop here and run no `DELETE`. If the reason starts with `git could
+  not`, a commit is missing from the clone: fetch it and run the command again.
 
 Treat any other exit code like exit 1.
 
@@ -262,6 +290,38 @@ The guard accepts only targets whose migration sources are identical or whose
 migration diff matches `ops/rollback/additive-migrations.json`. Targets earlier
 than 1.26.47 are not accepted, because existing migration files changed between
 1.26.46 and 1.26.47.
+
+### Lowest version for a rollback
+
+`ops/rollback/lowest-version.json` names the lowest version a running release
+may go back to, with a one-line reason. Every rollback in `docker.yml` reads it
+from the **running** revision, not from the target or from `main`, and stops
+before the deploy when the target is below it, whether or not the migrations
+differ. A running release without the file (1.26.62 and earlier) sets no limit;
+a malformed file or an unknown running revision is refused. The way on from a
+refusal is a newer release. The check covers `docker.yml` only: a deploy made
+directly at Phala, in its console or with its command line, is not covered.
+
+The running revision is the label of the image in the compose Phala holds for
+the CVM, never an answer of the live node, so a rollback also works while the
+node is down. If Phala does not answer, nothing is deployed: every deploy goes
+through Phala, so dispatch again once its API answers.
+
+**After a rollback**, the limit of the newest release that has run still
+applies, but the workflow reads only the release now running, whose limit may
+be lower or missing. That is why
+[look-up 2](#before-a-release-rollback-run-the-migration-guard-first) comes
+before going back further.
+
+The release after which older servers no longer start raises the value, in its
+release PR, even when it has no migration. Keep the reason to this plain form:
+`Older versions cannot read data written by this release`. CI refuses a value
+that goes down, disappears, or is above the version in
+`tinycloud-node-server/Cargo.toml`. Setting it to the version being released
+means that release cannot be rolled back.
+
+A deploy that fails is not rolled back automatically: the run ends red and an
+operator dispatches the next step, which passes the same check.
 
 ### Rollback plans: who owns the tables a release creates (TC-3755)
 
@@ -304,33 +364,53 @@ So, for any release whose migrations create tables:
 
 ### Verify out-of-band indexes before and after deploy (TC-2062)
 
-On every node deploy, verify both sets of operator-built indexes on the PlanetScale primary:
+`docker.yml` checks the release indexes on the PlanetScale primary before
+deploying to Phala. The workflow takes the catalog rows from the pinned
+image's revision, including for an existing digest, a compose-only deploy
+of the running image, or an OS move. For 1.26.62 it uses the catalog recorded
+by #965. An image without a supported catalog cannot pass this check.
 
-1. Performance-only indexes (missing indexes log one event each and keep queries slower until created):
+The same inventory is checked in the last deploy step once the new version is
+healthy, after quota reconciliation and the provenance steps. A failed
+pre-deploy check stops deployment. A failed post-deploy check fails the run
+without rolling back or suppressing the Write Probe. Both index checks are
+skipped for explicit `rollback_release` or `rollback_pre_n0` dispatches;
+the existing rollback checks still apply.
+
+Each index is reported as `yes` or `no`. For a check of the current `main`
+catalog without a build or deploy, use **Actions → Production Index Check →
+Run workflow** on `main`.
+
+For emergency inspection, run the workflow's
+[two catalog queries](../scripts/ci/release-indexes.sql) from an authenticated
+`psql` session at the repository root:
 
 ```sql
-SELECT c.relname, i.indisvalid, i.indisready, i.indislive FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid WHERE c.relname IN ('idx_current_kv_space_deleted_key_c','idx_kv_write_space_value','idx_kv_delete_deleted_invocation','idx_delegation_expiry_id','idx_revocation_revoked_at','idx_kv_write_epoch_seq');
+BEGIN READ ONLY;
+SET LOCAL statement_timeout = '5s';
+SELECT pg_catalog.pg_is_in_recovery();
+\i scripts/ci/release-indexes.sql
+ROLLBACK;
 ```
 
-Expect **six rows, every flag `t`**. A missing row, or any `f`, is fixed with the statement in that index's own section below before the next deploy.
+`pg_is_in_recovery` must be `f` (the primary). Expect six performance rows
+and three Part 2B rows, with every validity, readiness, liveness, and
+`expected_definition` flag `t`. The definition check includes key order and,
+where specified, collation and partial predicates. `NULL` validity flags
+indicate a missing index. For a `no`, consult the corresponding section below.
+Add new out-of-band release indexes to `release-indexes.sql`.
 
-2. Boot-required Part 2B indexes (`m20261211_000000_invocation_issued_at_index`, `m20261211_010000_consolidate_epoch_order_and_ability_pks`):
-
-- **Pre-deploy (before `m20261211_010000` has applied):** check the three pre-built indexes directly:
+The Part 2B query uses the current catalog names: `m20261211_010000` renames
+the pre-built unique indexes to `pk-epoch_order` and `pk-ability`, and leaves
+`idx_invocation_issued_at` unchanged. Only on a database **before** that
+migration, use this historical emergency query for the three pre-built indexes:
 
 ```sql
 SELECT c.relname, i.indisunique, i.indisvalid, i.indisready, i.indislive FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid WHERE c.relname IN ('idx_invocation_issued_at','idx_epoch_order_pk_space_parent_child','idx_ability_pk_delegation_ability_resource') ORDER BY c.relname;
 ```
 
-Expect **three rows, every validity/readiness/liveness flag `t`** (`indisunique = f` on `idx_invocation_issued_at`, `t` on the two unique indexes). Fix any missing or `f` index using the Part 2B section below **before deploying**.
-
-- **Post-deploy (after `m20261211_010000` has applied):** `ALTER TABLE ... ADD CONSTRAINT ... PRIMARY KEY USING INDEX` renames the backing indexes in `pg_class` to `pk-epoch_order` (columns `space, parent, child`) and `pk-ability` (columns `delegation, ability, resource`), while `idx_invocation_issued_at` keeps its name. Check all three post-swap rows instead of the pre-swap unique index names (do **not** recreate `idx_epoch_order_pk_*` or `idx_ability_pk_*` once `pk-epoch_order` and `pk-ability` are active on those key columns):
-
-```sql
-SELECT c.relname, pg_get_indexdef(i.indexrelid), i.indisunique, i.indisvalid, i.indisready, i.indislive FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid WHERE c.relname IN ('idx_invocation_issued_at','pk-epoch_order','pk-ability') ORDER BY c.relname;
-```
-
-Expect **three rows** (`idx_invocation_issued_at` with `indisunique = f`, `pk-epoch_order` on `(space, parent, child)` with `indisunique = t`, and `pk-ability` on `(delegation, ability, resource)` with `indisunique = t`, and all validity/readiness/liveness flags `t`). Add a row to the `IN (...)` list whenever a section here introduces another operator-built index.
+On that schema, expect three rows, with all validity/readiness/liveness flags
+`t`. Only the two pre-built primary-key indexes are unique.
 
 ### `idx_current_kv_space_deleted_key_c` (TC-1274, `m20261020_000000_current_kv_key_c_index`)
 
@@ -1163,7 +1243,8 @@ Before any CVM mutation the workflow requires:
   [A compose-only change on the running image](#a-compose-only-change-on-the-running-image)).
   The same ancestry rule makes the 12c same-image command refuse an image older
   than the running revision once 1.21.0 is live, so it cannot downgrade across
-  migrations. The captured pre-N0 rollback is the only intentional downgrade route.
+  migrations. The [audited rollback](#audited-rollback-to-a-prior-n0-release) is
+  the only downgrade route.
 
 Sealed preflight, `BETTERSTACK_SOURCE_TOKEN` sealing with the
 `allowed_envs` sync, and the general quota reconciliation run as on every
@@ -1177,9 +1258,8 @@ git show main:docker-compose.dstack-postgres.yaml \
   | sha256sum
 ```
 
-Rolling this release back means a database snapshot restore (a separate
-decision) plus the [captured pre-N0 rollback](#tc-1302-captured-pre-n0-rollback)
-to 1.20.6 with Sam's explicit privacy mode.
+To go back from a release, use the
+[audited rollback](#audited-rollback-to-a-prior-n0-release).
 
 ## What each deploy publishes (TC-3839)
 
@@ -1273,6 +1353,36 @@ the current N0 compose, use the explicit audited rollback below. The same-image
 recovery command below is for the reviewed 1.20.6 image only and is refused
 once a later release is running.
 
+### Switching Compute off
+
+For a function that must stop at once: this stops every function on this node.
+A single function of the node's template registry is withdrawn by a normal release.
+
+1. Save `/info`. If `features` lists `compute-v1`, the node read the whole signing
+   deletion ledger at its last start; with compute on it does not start otherwise.
+2. In one PR, set `TINYCLOUD_COMPUTE__ENABLED` to `"false"` in
+   `docker-compose.dstack-postgres.yaml` and `scripts/ci/fixtures/tc959-n0-compose.yaml`,
+   and `n0_template_hash` (not `pre_n0_template_hash`) in `.github/workflows/docker.yml` to:
+
+   ```sh
+   sed -E "s|^(    image: ghcr\.io/tinycloudlabs/tinycloud-node@sha256:)[0-9a-f]{64}$|\1$(printf '%064d' 0)|" docker-compose.dstack-postgres.yaml | sha256sum
+   ```
+
+   `python3 scripts/ci/test-deploy-recovery.py` passes only with all three. Keep
+   `TINYCLOUD_COMPUTE__SIGNING_DELETION_LEDGER_PATH` and its file: the node reads
+   the ledger at every start and when it erases an owner, also with compute off.
+3. Merge and promote the running image, as above. `/info` then has no `compute`,
+   `compute-v1` or `signing-keys-v1`, and the same `nodeId`. The start logs no
+   `deletion_ledger_open_failed` or `deletion_ledger_replay_failed`.
+
+Compute and signing routes then answer `404`: no deploy, bind, call or signature,
+and no signing key can be created, blocked or deleted. KV, SQL, sign-in, grants,
+revocations, encryption and space deletion go on. Bindings, keys and counters stay
+stored. Other hosts of a space keep running its bindings.
+
+To switch on again, revert the PR and promote the same way. `/info` lists both
+features again, with the saved `nodeId` and `compute.receiptSignerDid`.
+
 ### Audited rollback to a prior N0 release
 
 Use this only when the earlier image is compatible with the production
@@ -1297,8 +1407,8 @@ dispatch, verify the digest and OCI labels against the `Deployment image:` line
 in the summary of the successful run that deployed that release.
 
 Start with
-[the migration guard](#before-a-release-rollback-run-the-migration-guard-first).
-Continue below only when it exits 0.
+[the lowest version check and the migration guard](#before-a-release-rollback-run-the-migration-guard-first).
+Continue below, and delete no migration row, until both exit 0.
 
 **Rolling back across an additive migration.** The workflow never writes to the
 database, so the `seaql_migrations` row is removed by the operator, as the
@@ -1471,6 +1581,11 @@ gh workflow run docker.yml -R TinyCloudLabs/tinycloud-node --ref main \
 
 ### Emergency same-image recovery (12c)
 
+> **History, no longer works. Do not use this in an emergency.** 1.20.6 does not
+> start on a database that later releases have migrated, and the workflow
+> refuses it. Use the [audited rollback](#audited-rollback-to-a-prior-n0-release)
+> or deploy a newer release.
+
 After the combined workflow is reviewed/landed and a named operator has fresh
 values authorization, this is the single copy-paste recovery command. It uses
 the **current main compose**, whether the exact pre-N0 template or the exact
@@ -1518,6 +1633,12 @@ that pin it stay valid. If the node comes back under a new DID, follow
 before the node serves account setup or renewals.
 
 ### TC-1302 captured pre-N0 rollback
+
+> **History, no longer works. Do not use this in an emergency.** 1.20.6 does not
+> start on a database that later releases have migrated, and the workflow
+> refuses it once the running release names a lowest version. Use the
+> [audited rollback](#audited-rollback-to-a-prior-n0-release) or deploy a newer
+> release.
 
 This is a compose rollback, not merely a node digest selection. The source
 `ops/rollback/pre-n0-compose.yaml` is byte-identical to Amos's capture:

@@ -2120,7 +2120,8 @@ async fn app_with_control_inner(
         compute::NodeComputeSigner::derive_from_root(key_setup.as_bytes(), key_setup.node_did());
     let signing_quota_store =
         tinycloud_core::signing_keys::SigningQuotaStore::new(seed_conn.clone())
-            .with_sqlite_writer_lock(tinycloud.sqlite_writer_lock());
+            .with_sqlite_writer_lock(tinycloud.sqlite_writer_lock())
+            .with_renewal_identity(tinycloud.renewal_identity());
 
     // The pinned issuer set is built (and every set-load rule applied) whether
     // or not share-email is enabled; a violation stops the node from starting.
@@ -2216,6 +2217,7 @@ async fn app_with_control_inner(
         tinycloud.clone(),
         staging_store.clone(),
         tinycloud_config.replication.clone(),
+        tinycloud_config.compute.clone(),
     )?;
     let archive_provider = validate_read_audit_archive_boot(&tinycloud_config, &at_rest_runtime)?;
     let archive_store = if tinycloud_config.retention.enabled
