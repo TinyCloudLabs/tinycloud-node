@@ -4,9 +4,11 @@ Tracking: [TC-822](https://linear.app/tinycloud-labs/issue/TC-822), under TC-149
 
 ## What the node does now
 
-The node never reads a whole `database_artifact` row. `load_meta` selects the metadata columns only. Hydration (`read_chunks`) reads `payload`, then `delta_payload`, in 4 MiB `substr(column, offset, length)` slices, each its own statement under the pool's base statement timeout and guarded by `WHERE revision = <meta.revision> AND checkpoint_content_hash = <meta.checkpoint_content_hash>`. The slices are hashed as they stream and compared with `checkpoint_content_hash` / `delta_content_hash` / `content_hash`. A slice that finds no row (the artifact was saved or deleted meanwhile) restarts the hydration from fresh metadata, at most twice; any hash or size mismatch fails the hydration and seeds nothing.
+`load_meta` selects only metadata. On PostgreSQL, hydration (`read_chunks`) reads `payload`, then `delta_payload`, with `substr(column, offset, length)` statements under the pool's base statement timeout. Each statement checks the revision and checkpoint hash. The artifact takes one metadata round trip, plus one per nonempty part for an artifact of at most 8 MiB stored bytes, or one per 4 MiB slice for a larger one.
 
-Round trips per artifact hydration: an artifact of at most 8 MiB stored bytes (`BASE_TIMEOUT_PAYLOAD_BYTES`) is `1 + 1` (+1 with a WAL delta); a larger one is `1 + ceil(checkpoint_bytes / 4 MiB) + ceil(delta_bytes / 4 MiB)`.
+On SQLite, parts above 16 MiB use the incremental BLOB API; smaller parts keep the ordinary slice reads. Each incremental read checks the revision, checkpoint hash, and stored part length, and releases its snapshot before it passes the slice to the destination. SQLite uses the configured client database-operation timeout, not a PostgreSQL statement timeout.
+
+Both backends hash the slices as they stream and compare `checkpoint_content_hash`, `delta_content_hash`, and `content_hash`. If the row changes, the node restarts the read from fresh metadata, at most twice. A hash or size mismatch fails hydration and seeds nothing.
 
 ## Why Postgres needs `STORAGE EXTERNAL` on `payload`
 

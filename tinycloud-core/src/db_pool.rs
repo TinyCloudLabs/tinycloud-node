@@ -278,6 +278,65 @@ impl RecoveringConnection {
         result
     }
 
+    /// Run a trusted, internally generated SQLite SELECT with a built-in that
+    /// is outside the generic read-only statement classifier.
+    #[cfg(feature = "sqlite")]
+    pub(crate) async fn query_one_sqlite_read(
+        &self,
+        stmt: Statement,
+    ) -> Result<Option<QueryResult>, DbErr> {
+        self.run("query", "select", true, || self.conn.query_one(stmt))
+            .await
+    }
+
+    /// Run one bounded read on a checked-out SQLite connection. The operation
+    /// may finish after cancellation, but it does not yield a cursor, snapshot
+    /// or connection to the caller.
+    #[cfg(feature = "sqlite")]
+    pub(crate) async fn sqlite_read<T: Send + 'static>(
+        &self,
+        read: impl FnOnce(&mut rusqlite::Connection) -> rusqlite::Result<T> + Send + 'static,
+    ) -> Result<T, DbErr> {
+        struct AbortQueued(tokio::task::AbortHandle);
+        impl Drop for AbortQueued {
+            fn drop(&mut self) {
+                self.0.abort();
+            }
+        }
+
+        let sqlx_err = |error| DbErr::Query(RuntimeErr::SqlxError(error));
+        let sqlite_err =
+            |error: rusqlite::Error| DbErr::Query(RuntimeErr::Internal(error.to_string()));
+        self.run("query", "select", true, || async move {
+            let mut connection = self
+                .conn
+                .get_sqlite_connection_pool()
+                .acquire()
+                .await
+                .map_err(sqlx_err)?;
+            let runtime = tokio::runtime::Handle::current();
+            let mut timer = sqlx_core::request_telemetry::QueryTimer::new();
+            timer.pause();
+            let work = tokio::task::spawn_blocking(move || {
+                let mut handle = runtime
+                    .block_on(connection.lock_handle())
+                    .map_err(sqlx_err)?;
+                // SAFETY: SQLx parks its worker until `handle` is dropped.
+                // rusqlite borrows the same bundled SQLite handle without
+                // owning it, and all statements and blobs die before it.
+                let mut db =
+                    unsafe { rusqlite::Connection::from_handle(handle.as_raw_handle().as_ptr()) }
+                        .map_err(sqlite_err)?;
+                timer.resume();
+                read(&mut db).map_err(sqlite_err)
+            });
+            let _abort = AbortQueued(work.abort_handle());
+            work.await
+                .map_err(|error| DbErr::Custom(error.to_string()))?
+        })
+        .await
+    }
+
     /// Pre-upload authorization and orphan registration share one connection.
     /// Reserve SQLite's database writer before authorization reads, just like
     /// the other write paths: a separate collector connection must not commit
