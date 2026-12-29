@@ -183,7 +183,6 @@ impl Fixture {
             blocks,
             ledger: &self.ledger,
             sql: &self.sql,
-            #[cfg(feature = "duckdb")]
             duckdb: None,
             sql_objects: Some(SqlPurgeStore::FileSystem(&self.sql_store)),
             keys: &self.keys,

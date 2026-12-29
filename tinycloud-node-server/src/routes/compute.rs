@@ -14,14 +14,16 @@ use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
 use tinycloud_auth::identity::did_principal_matches;
 use tinycloud_auth::resource::{Path, ResourceId, SpaceId};
-use tinycloud_compute::binding::{AdmissionContext, BindingError, ConfirmationReason, Provenance};
+use tinycloud_compute::binding::{
+    AdmissionContext, BindingError, ConfirmationReason, Provenance, TemplateRegistry,
+};
 use tinycloud_compute::limits::{DailyCallLimit, FuelLimit, ResourceRequest};
 use tinycloud_compute::quota::UtcDay;
 use tinycloud_compute::routing::{GateDecision, NodeDid, RouteDecision};
 use tinycloud_compute::runtime::ExecutionTier;
 use tinycloud_compute::worker::{WorkerError, WorkerOutcome, WorkerRequest, WorkerSupervisor};
 use tinycloud_compute::{
-    BindingSpec, ComputeLimits, CustomCodeConfirmation, FunctionCid, HostCallError,
+    BindingSpec, ComputeConfig, ComputeLimits, CustomCodeConfirmation, FunctionCid, HostCallError,
     HostCallHandler, PrecompiledArtifact,
 };
 use tinycloud_core::events::{Delegation, Invocation, TinyCloudDelegation};
@@ -1134,6 +1136,7 @@ fn extract_bind_caveats(caps: &[Capability]) -> Result<Vec<ComputeBindCaveats>, 
 fn enforce_manifest_bind_caveats(
     caveats: &[ComputeBindCaveats],
     manifest: &BindingSpec,
+    templates: &dyn TemplateRegistry,
 ) -> Result<(), ComputeRouteError> {
     let schema_hash_hex = manifest.output_schema.hash_hex();
     for cav in caveats {
@@ -1175,7 +1178,12 @@ fn enforce_manifest_bind_caveats(
                 }
             }
         }
-        if cav.allow_custom_code == Some(false) && matches!(manifest.provenance, Provenance::Custom)
+        // Custom code is what needs the owner's confirmation at admission.
+        if cav.allow_custom_code == Some(false)
+            && manifest
+                .provenance
+                .custom_code_reason(&manifest.function_cid, &schema_hash_hex, templates)
+                .is_some()
         {
             return Err(bind_caveat_err(
                 "custom code is disallowed by tinycloud.compute/bind caveat",
@@ -1397,7 +1405,7 @@ pub async fn put_binding(
     )
     .await?;
     let bind_caveats = extract_bind_caveats(&verified.matched_capabilities)?;
-    enforce_manifest_bind_caveats(&bind_caveats, &body.manifest)?;
+    enforce_manifest_bind_caveats(&bind_caveats, &body.manifest, compute.templates())?;
     let _space_operations =
         hold_compute_space(tinycloud, &space_id, &verified.info().invoker).await?;
 
@@ -1622,7 +1630,9 @@ pub async fn put_binding(
         existing_binding.as_ref(),
         compute_compute_binding_op_hash(&space_key, binding_id, &root_cid, &updated_at),
     );
-    let (stamp_l, stamp_c, stamp_h) = stamp.to_db_tuple();
+    let (stamp_l, stamp_c, stamp_h) = stamp
+        .to_db_tuple()
+        .map_err(|e| database_failure(Service::Other, &e, false, e.to_string()))?;
     let binding_model = compute_binding::ActiveModel {
         space_id: Set(space_key.clone()),
         binding_id: Set(binding_id.to_string()),
@@ -1773,6 +1783,7 @@ struct ComputeCapabilityProxy {
     handle: tokio::runtime::Handle,
     tinycloud: TinyCloud,
     sql_service: SqlService,
+    write_fence: bool,
     space: SpaceId,
     root_capabilities: Vec<Capability>,
     limits: ComputeLimits,
@@ -1996,9 +2007,19 @@ impl HostCallHandler for ComputeCapabilityProxy {
                 let space = self.space.clone();
                 let tinycloud = self.tinycloud.clone();
                 let sql_service = self.sql_service.clone();
+                let write_fence = self.write_fence;
                 let remaining = self.remaining_budget()?;
                 let exec = self.handle.block_on(async move {
                     tokio::time::timeout(remaining, async move {
+                        // The same fence check `/invoke` makes before it
+                        // resolves a database.
+                        if tinycloud
+                            .effective_database_fence(write_fence)
+                            .await
+                            .map_err(|_| HostCallError::InternalError)?
+                        {
+                            return Err(HostCallError::InternalError);
+                        }
                         let db_name = tinycloud_core::database_migration::resolve(
                             tinycloud.connection(),
                             "sql",
@@ -2468,6 +2489,7 @@ pub async fn invoke_binding(
         handle,
         tinycloud: tinycloud.inner().clone(),
         sql_service: sql_service.inner().clone(),
+        write_fence: config.database.write_fence,
         space: space_id.clone(),
         root_capabilities: root_delegation.0.capabilities,
         limits: effective_limits,
@@ -2831,6 +2853,10 @@ pub(crate) enum ReplicatedBindingOutcome {
     Kept,
     /// The root is stored here for another binding; nothing was written.
     RootConflict,
+    /// The function does not fit this host's limits on the number and total
+    /// size of the space's functions; neither it nor the binding is stored.
+    /// The root may be in the delegation graph, where the caller put it.
+    OverLimit,
 }
 
 /// Store a checked replicated binding, written on its origin with `stamp`,
@@ -2838,23 +2864,38 @@ pub(crate) enum ReplicatedBindingOutcome {
 /// binding the one with the greater stamp wins (stamps are totally ordered,
 /// and a row without one orders below every stamp), so every host keeps the
 /// same one. A binding already stored here keeps its alias and creation time.
+/// A new artifact is stored only within the space's artifact caps in `limits`,
+/// counted under the locks an upload holds. A deleted space and an unavailable
+/// purge fence are errors.
 pub(crate) async fn store_replicated_binding(
     tinycloud: &TinyCloud,
+    limits: &ComputeConfig,
     space: &SpaceId,
     payload: &ComputeBindingLogPayload,
     binding: &ReplicatedBinding,
     stamp: HlcStamp,
     wasm_bytes: Option<Vec<u8>>,
-) -> Result<ReplicatedBindingOutcome, DbErr> {
+) -> Result<ReplicatedBindingOutcome, FenceError> {
     let owner_did = binding.root.0.delegator.clone();
-    let (stamp_l, stamp_c, stamp_h) = stamp.to_db_tuple();
+    let (stamp_l, stamp_c, stamp_h) = stamp.to_db_tuple()?;
     let space_key = space.to_string();
+    // The locks of `put_artifact`, in its order: an upload commits before the
+    // caps are counted here, or counts this artifact.
+    let _sequence_guards = tinycloud
+        .acquire_space_sequence_guards(std::slice::from_ref(space))
+        .await;
     let writer_lock = tinycloud.sqlite_writer_lock();
     let _writer_guard = match writer_lock.as_ref() {
         Some(lock) => Some(lock.lock().await),
         None => None,
     };
     let tx = tinycloud.begin_graph_transaction().await?;
+    tinycloud_core::kv_sync::lock_space_sequences(&tx, std::slice::from_ref(space)).await?;
+    // As for replicated KV: another process on this database may have purged
+    // the space since the caller admitted it.
+    if let Some(fence) = tinycloud.space_purge_fence() {
+        fence.lock_live(&tx, space).await?;
+    }
 
     let existing =
         compute_binding::Entity::find_by_id((space_key.clone(), payload.binding_id.clone()))
@@ -2866,6 +2907,26 @@ pub(crate) async fn store_replicated_binding(
         .is_some_and(|stored| stamp <= stored)
     {
         return Ok(ReplicatedBindingOutcome::Kept);
+    }
+
+    if let Some(wasm_bytes) = &wasm_bytes {
+        let rows = load_space_artifact_usage(&tx, &space_key).await?;
+        // An artifact stored here since the download began is left as it is.
+        let held = rows
+            .iter()
+            .any(|row| row.function_cid == payload.function_cid);
+        if !held
+            && check_space_artifact_caps(
+                &rows,
+                &payload.function_cid,
+                wasm_bytes.len() as u64,
+                limits.effective_max_artifacts_per_space(),
+                limits.effective_max_space_artifact_bytes(),
+            )
+            .is_err()
+        {
+            return Ok(ReplicatedBindingOutcome::OverLimit);
+        }
     }
 
     match compute_binding_root::Entity::find_by_id(payload.binding_root_cid.clone())
@@ -3000,6 +3061,8 @@ mod tests {
     use crate::policy_v3::owner_holds_capabilities_with_encryption;
     use crate::storage::file_system::FileSystemConfig;
 
+    mod replicated_limits;
+
     /// An EIP-55 mixed-case owner address and its all-lowercase spelling.
     const OWNER: &str = "did:pkh:eip155:1:0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266";
     const OWNER_LOWERCASE: &str = "did:pkh:eip155:1:0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266";
@@ -3014,10 +3077,12 @@ mod tests {
 
     impl FencedNode {
         async fn new() -> Self {
+            Self::on(ConnectOptions::new("sqlite::memory:".to_string())).await
+        }
+
+        async fn on(database: ConnectOptions) -> Self {
             let dir = tempfile::TempDir::new().unwrap();
-            let db = Database::connect(ConnectOptions::new("sqlite::memory:".to_string()))
-                .await
-                .unwrap();
+            let db = Database::connect(database).await.unwrap();
             let storage = FileSystemConfig::new(dir.path()).open().await.unwrap();
             let keys = Arc::new(
                 LedgerKeys::new(
@@ -3374,15 +3439,62 @@ mod tests {
         .is_err());
     }
 
+    /// `allowCustomCode: false` admits the template a manifest names only when
+    /// function and output schema are the ones pinned for it.
+    #[test]
+    fn bind_caveat_against_custom_code_admits_only_a_matching_template() {
+        use tinycloud_compute::binding::TemplatePin;
+        use tinycloud_compute::OutputSchema;
+
+        let schema = |answer: &str| {
+            json!({
+                "type": "object", "required": [answer],
+                "properties": { answer: { "type": "boolean" } }, "additionalProperties": false,
+            })
+        };
+        let listed = FunctionCid::of(b"listed");
+        let templates = std::collections::HashMap::from([(
+            "listed.v1".to_owned(),
+            TemplatePin {
+                function_cid: listed,
+                output_schema_hash_hex: OutputSchema::compile(&schema("present"))
+                    .unwrap()
+                    .hash_hex(),
+            },
+        )]);
+        let caveats: Vec<ComputeBindCaveats> =
+            serde_json::from_value(json!([{ "allowCustomCode": false }])).unwrap();
+        let template = |id: &str| json!({ "kind": "template", "templateId": id });
+        for (provenance, function_cid, answer, allowed) in [
+            (template("listed.v1"), listed, "present", true),
+            (
+                template("listed.v1"),
+                FunctionCid::of(b"other"),
+                "present",
+                false,
+            ),
+            (template("listed.v1"), listed, "other", false),
+            (template("unlisted.v1"), listed, "present", false),
+            (json!({ "kind": "custom" }), listed, "present", false),
+        ] {
+            let manifest: BindingSpec = serde_json::from_value(json!({
+                "space": "space", "bindingId": "b", "functionCid": function_cid,
+                "outputSchema": schema(answer), "provenance": provenance,
+                "routing": { "mode": "pinned-primary", "primary": OWNER },
+            }))
+            .unwrap();
+            let result = enforce_manifest_bind_caveats(&caveats, &manifest, &templates);
+            assert_eq!(result.is_ok(), allowed, "{manifest:?}");
+        }
+    }
+
     /// Call accounting runs in a transaction that locks the space live: a
     /// fenced space is refused and no quota is counted.
     #[tokio::test]
     async fn call_accounting_refuses_a_fenced_space_and_counts_nothing() {
         use tinycloud_compute::binding::NoTemplates;
         use tinycloud_compute::credential::NoCredentialBinding;
-        use tinycloud_compute::{
-            ComputeConfig, ComputeRouting, NodeDid, NodeProfile, OutputSchema,
-        };
+        use tinycloud_compute::{ComputeRouting, NodeDid, NodeProfile, OutputSchema};
         use tinycloud_core::models::compute_quota_daily;
 
         let node = FencedNode::new().await;
@@ -3531,7 +3643,10 @@ mod tests {
 
     impl ReplicaCase {
         async fn new() -> Self {
-            let node = FencedNode::new().await;
+            Self::on(FencedNode::new().await).await
+        }
+
+        async fn on(node: FencedNode) -> Self {
             let owner = JWK::generate_ed25519().unwrap();
             let space: SpaceId = format!(
                 "tinycloud:{}:default",
@@ -3649,6 +3764,25 @@ mod tests {
             payload: &ComputeBindingLogPayload,
             stamp: HlcStamp,
         ) -> ReplicatedBindingOutcome {
+            self.store_within(&ComputeConfig::default(), payload, stamp)
+                .await
+        }
+
+        async fn store_within(
+            &self,
+            limits: &ComputeConfig,
+            payload: &ComputeBindingLogPayload,
+            stamp: HlcStamp,
+        ) -> ReplicatedBindingOutcome {
+            self.try_store_within(limits, payload, stamp).await.unwrap()
+        }
+
+        async fn try_store_within(
+            &self,
+            limits: &ComputeConfig,
+            payload: &ComputeBindingLogPayload,
+            stamp: HlcStamp,
+        ) -> Result<ReplicatedBindingOutcome, FenceError> {
             let root =
                 Delegation::from_header_ser::<TinyCloudDelegation>(&payload.binding_root).unwrap();
             let binding = ReplicatedBinding {
@@ -3657,6 +3791,7 @@ mod tests {
             };
             store_replicated_binding(
                 &self.node.tinycloud,
+                limits,
                 &self.space,
                 payload,
                 &binding,
@@ -3664,7 +3799,6 @@ mod tests {
                 Some(self.wasm.clone()),
             )
             .await
-            .unwrap()
         }
 
         async fn stored(&self, binding_id: &str) -> Option<compute_binding::Model> {

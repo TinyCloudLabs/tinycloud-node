@@ -240,6 +240,26 @@ fn authorize_space_admin(
     Ok(())
 }
 
+/// Administration is for the owner and their apps.
+async fn refuse_own_keys(
+    tinycloud: &TinyCloud,
+    info: &InvocationInfo,
+    canonical_space: &SpaceId,
+) -> Result<(), InvokeError> {
+    if tinycloud
+        .acts_with_own_key(info, canonical_space)
+        .await
+        .map_err(|e| (Status::InternalServerError, e.to_string()))?
+    {
+        return Err((
+            Status::Forbidden,
+            "owner_required: the invocation is not the owner's or an app's".to_string(),
+        )
+            .into());
+    }
+    Ok(())
+}
+
 async fn derive_authenticated_app_did(
     db: &RecoveringConnection,
     info: &InvocationInfo,
@@ -404,6 +424,7 @@ pub async fn create_compute_alias(
     )
     .await?;
     let info = verified_inv.info();
+    refuse_own_keys(tinycloud, info, &canonical_space).await?;
     authorize_alias_creator(
         signing.db(),
         info,
@@ -504,6 +525,7 @@ pub async fn put_compute_binding(
     )
     .await?;
     let info = verified_inv.info();
+    refuse_own_keys(tinycloud, info, &canonical_space).await?;
     authorize_space_admin(info, &canonical_space)?;
 
     let _space_ops = hold_compute_space(tinycloud, &canonical_space, &info.invoker)
@@ -1130,7 +1152,12 @@ pub async fn present_compute_credential(
         expires_at_unix: None,
     });
     quota_store
-        .consume_all(loc.owner_did(), &charges, node_now_secs)
+        .consume_all(
+            loc.owner_did(),
+            &inspection.app_principals,
+            &charges,
+            node_now_secs,
+        )
         .await
         .map_err(map_quota_err)?;
 

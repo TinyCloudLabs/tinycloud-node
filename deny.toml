@@ -5,7 +5,8 @@
 # selected explicitly by the `threshold` job in rust.yml.
 
 [graph]
-# Every optional feature (duckdb, dstack, tc-bench-v1, ...) ships in some image.
+# Every optional feature is checked, whether an image ships it (dstack,
+# tc-bench-v1, ...) or not (duckdb).
 all-features = true
 
 [advisories]

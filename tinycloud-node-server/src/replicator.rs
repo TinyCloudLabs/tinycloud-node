@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use time::OffsetDateTime;
 use tinycloud_auth::identity::did_principal_matches;
 use tinycloud_auth::resource::{Path, SpaceId};
+use tinycloud_compute::ComputeConfig;
 use tinycloud_core::hash::Hash;
 use tinycloud_core::hlc::{now_ms, HlcStamp, MAX_FUTURE_DRIFT_MS};
 use tinycloud_core::host_log::{
@@ -254,6 +255,8 @@ struct ReplicatorInner {
     tinycloud: TinyCloud,
     staging: BlockStage,
     config: ReplicationConfig,
+    /// The limits on functions pulled into a space, as for uploads here.
+    compute: ComputeConfig,
     registry: Option<Arc<RegistryAdmission>>,
     client: reqwest::Client,
     space_locks: Mutex<HashMap<SpaceId, Arc<Mutex<()>>>>,
@@ -266,6 +269,7 @@ impl Replicator {
         tinycloud: TinyCloud,
         staging: BlockStage,
         config: ReplicationConfig,
+        compute: ComputeConfig,
     ) -> Result<Self> {
         let registry = if let Some(existing) = tinycloud.registry_admission() {
             Some(existing.clone())
@@ -296,6 +300,7 @@ impl Replicator {
                 tinycloud,
                 staging,
                 config,
+                compute,
                 registry,
                 client,
                 space_locks: Mutex::new(HashMap::new()),
@@ -376,13 +381,27 @@ impl Replicator {
         )
     }
 
-    /// Check whether `peer_did` holds a host delegation for `space`, is a
-    /// static peer for it, or is registered for it in Registry v2.
+    /// Whether `did` names one of this node's own keys for `space`. They make
+    /// this node a host, never a peer. A failed lookup counts as one of them.
+    async fn is_own_key(&self, space: &SpaceId, did: &str) -> bool {
+        self.inner
+            .tinycloud
+            .is_own_host_key(space, did)
+            .await
+            .unwrap_or(true)
+    }
+
+    /// Check whether `peer_did` is another node that holds a host delegation
+    /// for `space`, is a static peer for it, or is registered for it in
+    /// Registry v2.
     pub async fn is_authorized_peer_for_space(
         &self,
         space: &SpaceId,
         peer_did: &str,
     ) -> PeerAuthorization {
+        if self.is_own_key(space, peer_did).await {
+            return PeerAuthorization::Denied;
+        }
         if self
             .inner
             .tinycloud
@@ -426,25 +445,22 @@ impl Replicator {
             .clone()
     }
 
+    /// The other nodes this one pulls `space` from.
     pub async fn discover_peers(&self, space: &SpaceId) -> Vec<(String, String)> {
-        let self_did = self.inner.tinycloud.host_signer().host_did();
         let space_str = space.to_string();
         let mut peers: BTreeMap<String, String> = BTreeMap::new();
 
         for (did, url) in self.registry_peers(space, None).await.unwrap_or_default() {
-            if !did_principal_matches(&did, self_did) && !url.is_empty() {
+            if !url.is_empty() && !self.is_own_key(space, &did).await {
                 peers.insert(did, url.trim_end_matches('/').to_string());
             }
         }
 
         for peer in &self.inner.config.peers {
-            if peer.did.is_empty()
-                || peer.url.is_empty()
-                || did_principal_matches(&peer.did, self_did)
-            {
+            if peer.did.is_empty() || peer.url.is_empty() {
                 continue;
             }
-            if peer.covers(&space_str) {
+            if peer.covers(&space_str) && !self.is_own_key(space, &peer.did).await {
                 peers.insert(peer.did.clone(), peer.url.trim_end_matches('/').to_string());
             }
         }
@@ -1574,7 +1590,7 @@ enum ComputeEntryOutcome {
     /// The binding is stored, or this host already holds it or a later
     /// version.
     Applied,
-    /// The entry can never apply here; it is logged and passed over.
+    /// The entry does not apply here; it is logged and passed over.
     Skipped,
     /// The entry is stamped further ahead of this node's clock than
     /// `MAX_FUTURE_DRIFT_MS`; the cursor stops before it.
@@ -1584,9 +1600,11 @@ enum ComputeEntryOutcome {
 impl Replicator {
     /// Store the compute binding a peer's `compute` entry names, with its
     /// root and, when this host has none, its artifact. An entry that can
-    /// never apply here is skipped; a download or storage failure, or a root
-    /// whose parents have not arrived, is an error, and the page is pulled
-    /// again on a later pass.
+    /// never apply here, or whose artifact does not fit the space's limits,
+    /// is skipped; a download or storage failure, a root whose parents have
+    /// not arrived, or a space whose purge fence is on or unavailable, is an
+    /// error, and the page is pulled again on a later pass unless the space
+    /// was purged.
     async fn apply_compute_entry(
         &self,
         space: &SpaceId,
@@ -1674,6 +1692,7 @@ impl Replicator {
         let _operation = self.admit_space(space).await?;
         let outcome = store_replicated_binding(
             tinycloud,
+            &self.inner.compute,
             space,
             &payload,
             &binding,
@@ -1693,6 +1712,14 @@ impl Replicator {
                     peer_did,
                     entry.host_seq,
                     "binding root is stored here for another binding",
+                );
+                Ok(ComputeEntryOutcome::Skipped)
+            }
+            ReplicatedBindingOutcome::OverLimit => {
+                skip_compute_entry(
+                    peer_did,
+                    entry.host_seq,
+                    "function does not fit the space's limits on this host",
                 );
                 Ok(ComputeEntryOutcome::Skipped)
             }

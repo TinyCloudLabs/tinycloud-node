@@ -1,5 +1,5 @@
 use crate::hash::Hash;
-use crate::hlc::HlcStamp;
+use crate::hlc::{HlcStamp, MAX_COUNTER};
 use crate::keys::public_key_to_did_key;
 use crate::models::{host_head, host_log, peer_cursor};
 use crate::types::Metadata;
@@ -389,6 +389,8 @@ pub enum HostLogVerifyError {
     EntryHashMismatch { host_seq: i64 },
     #[error("non-monotonic HLC stamp at host_seq {host_seq}")]
     RegressingStamp { host_seq: i64 },
+    #[error("HLC counter out of range at host_seq {host_seq}")]
+    CounterOutOfRange { host_seq: i64 },
     #[error("host head hash/seq does not cover pulled log entries")]
     HeadMismatch,
     #[error("non-empty host log page has no signed head")]
@@ -504,7 +506,8 @@ pub fn verify_host_head(head: &HostHead) -> Result<(), HostLogVerifyError> {
 /// Every entry must be contiguous after `after_seq`, carry its canonical
 /// `entry_hash`, link to the previous entry's hash (the first one to
 /// `expected_prev_hash`, the last hash this node verified for that peer, or
-/// the zero hash at the start of the log), and have non-decreasing stamps.
+/// the zero hash at the start of the log), and have non-decreasing stamps
+/// with counters up to [`MAX_COUNTER`].
 /// A non-empty page must come with a head signed by the peer whose
 /// `host_seq`, `head_hash` and stamp are exactly those of the page's last
 /// entry: as every entry hash commits to its predecessor, that one signature
@@ -563,6 +566,11 @@ pub fn verify_log_chain(
         );
         if recomputed != entry.entry_hash {
             return Err(HostLogVerifyError::EntryHashMismatch {
+                host_seq: entry.host_seq,
+            });
+        }
+        if entry.stamp.c > MAX_COUNTER {
+            return Err(HostLogVerifyError::CounterOutOfRange {
                 host_seq: entry.host_seq,
             });
         }
@@ -675,13 +683,16 @@ pub fn verify_restarted_log(
 }
 
 #[cfg(test)]
-fn build_postgres_append_cte(entries: &[HostLogEntry], head: &HostHead) -> Statement {
+fn build_postgres_append_cte(
+    entries: &[HostLogEntry],
+    head: &HostHead,
+) -> Result<Statement, DbErr> {
     let mut values: Vec<sea_orm::Value> = Vec::with_capacity(entries.len() * 10 + 8);
     let mut row_placeholders: Vec<String> = Vec::with_capacity(entries.len());
     let mut param = 1usize;
 
     for entry in entries {
-        let (stamp_l, stamp_c, stamp_h_vec) = entry.stamp.to_db_tuple();
+        let (stamp_l, stamp_c, stamp_h_vec) = entry.stamp.to_db_tuple()?;
         row_placeholders.push(format!(
             "(${}, ${}, ${}, ${}, ${}, ${}, ${}, ${}, ${}, ${})",
             param,
@@ -719,7 +730,7 @@ fn build_postgres_append_cte(entries: &[HostLogEntry], head: &HostHead) -> State
         param + 6,
         param + 7
     );
-    let (head_stamp_l, head_stamp_c, head_stamp_h_vec) = head.stamp.to_db_tuple();
+    let (head_stamp_l, head_stamp_c, head_stamp_h_vec) = head.stamp.to_db_tuple()?;
     values.push(head.space.clone().into());
     values.push(head.host_did.clone().into());
     values.push(head.host_seq.into());
@@ -750,10 +761,17 @@ fn build_postgres_append_cte(entries: &[HostLogEntry], head: &HostHead) -> State
         row_placeholders.join(", "),
         head_placeholders
     );
-    Statement::from_sql_and_values(DbBackend::Postgres, sql, values)
+    Ok(Statement::from_sql_and_values(
+        DbBackend::Postgres,
+        sql,
+        values,
+    ))
 }
 
-fn build_postgres_batch_append_cte(entries: &[HostLogEntry], heads: &[HostHead]) -> Statement {
+fn build_postgres_batch_append_cte(
+    entries: &[HostLogEntry],
+    heads: &[HostHead],
+) -> Result<Statement, DbErr> {
     let mut spaces = Vec::with_capacity(entries.len());
     let mut host_dids = Vec::with_capacity(entries.len());
     let mut host_seqs = Vec::with_capacity(entries.len());
@@ -765,7 +783,7 @@ fn build_postgres_batch_append_cte(entries: &[HostLogEntry], heads: &[HostHead])
     let mut payload_jsons = Vec::with_capacity(entries.len());
     let mut entry_hashes = Vec::with_capacity(entries.len());
     for entry in entries {
-        let (sl, sc, sh) = entry.stamp.to_db_tuple();
+        let (sl, sc, sh) = entry.stamp.to_db_tuple()?;
         spaces.push(entry.space.clone().into());
         host_dids.push(entry.host_did.clone().into());
         host_seqs.push(entry.host_seq.into());
@@ -787,7 +805,7 @@ fn build_postgres_batch_append_cte(entries: &[HostLogEntry], heads: &[HostHead])
     let mut head_stamp_hs = Vec::with_capacity(heads.len());
     let mut head_sigs = Vec::with_capacity(heads.len());
     for head in heads {
-        let (sl, sc, sh) = head.stamp.to_db_tuple();
+        let (sl, sc, sh) = head.stamp.to_db_tuple()?;
         head_spaces.push(head.space.clone().into());
         head_host_dids.push(head.host_did.clone().into());
         head_seqs.push(head.host_seq.into());
@@ -825,7 +843,7 @@ fn build_postgres_batch_append_cte(entries: &[HostLogEntry], heads: &[HostHead])
             \"stamp_c\" = EXCLUDED.\"stamp_c\", \
             \"stamp_h\" = EXCLUDED.\"stamp_h\", \
             \"sig\" = EXCLUDED.\"sig\"";
-    Statement::from_sql_and_values(
+    Ok(Statement::from_sql_and_values(
         DbBackend::Postgres,
         sql,
         [
@@ -848,7 +866,7 @@ fn build_postgres_batch_append_cte(entries: &[HostLogEntry], heads: &[HostHead])
             arr(ArrayType::Bytes, head_stamp_hs),
             arr(ArrayType::Bytes, head_sigs),
         ],
-    )
+    ))
 }
 
 /// Append one entry to `host_log` and atomically advance & re-sign `host_head` for `(space, host_did)`.
@@ -972,7 +990,7 @@ pub async fn append_host_log_entries<C: ConnectionTrait, K: AsRef<str>>(
                 .cmp(&b.space)
                 .then_with(|| a.host_did.cmp(&b.host_did))
         });
-        db.execute(build_postgres_batch_append_cte(&all_entries, &all_heads))
+        db.execute(build_postgres_batch_append_cte(&all_entries, &all_heads)?)
             .await?;
 
         for (indices, space_entries, signed_head) in per_group_results {
@@ -1039,8 +1057,8 @@ pub async fn append_host_log_entries<C: ConnectionTrait, K: AsRef<str>>(
         let log_models: Vec<host_log::ActiveModel> = space_entries
             .iter()
             .map(|entry| {
-                let (stamp_l, stamp_c, stamp_h_vec) = entry.stamp.to_db_tuple();
-                host_log::ActiveModel::from(host_log::Model {
+                let (stamp_l, stamp_c, stamp_h_vec) = entry.stamp.to_db_tuple()?;
+                Ok(host_log::ActiveModel::from(host_log::Model {
                     space: entry.space.clone(),
                     host_did: entry.host_did.clone(),
                     host_seq: entry.host_seq,
@@ -1051,12 +1069,12 @@ pub async fn append_host_log_entries<C: ConnectionTrait, K: AsRef<str>>(
                     stamp_h: stamp_h_vec,
                     payload_json: entry.payload_json.clone(),
                     entry_hash: entry.entry_hash.to_vec(),
-                })
+                }))
             })
-            .collect();
+            .collect::<Result<_, DbErr>>()?;
         host_log::Entity::insert_many(log_models).exec(db).await?;
 
-        let (head_stamp_l, head_stamp_c, head_stamp_h_vec) = signed_head.stamp.to_db_tuple();
+        let (head_stamp_l, head_stamp_c, head_stamp_h_vec) = signed_head.stamp.to_db_tuple()?;
         let head_model = host_head::Model {
             space: space.clone(),
             host_did: host_did.to_string(),
@@ -1466,6 +1484,69 @@ mod tests {
                 actual: 2
             })
         ));
+    }
+
+    /// Entries are appended up to the largest counter, which reads back as it
+    /// was written.
+    async fn append_takes_counters_up_to_the_largest<C: ConnectionTrait>(db: &C) {
+        let signer = HostSigner::from_seed([0x46; 32]);
+        let stamp = |c| HlcStamp {
+            l: 6_000,
+            c,
+            h: [0x06; 32],
+        };
+        for c in [MAX_COUNTER + 1, u32::MAX] {
+            let result = append_host_log_entries(
+                db,
+                &signer,
+                vec![
+                    ("sp".to_string(), HOST_LOG_KIND_AUTH, stamp(1), "{}".into()),
+                    ("sp".to_string(), HOST_LOG_KIND_AUTH, stamp(c), "{}".into()),
+                ],
+            )
+            .await;
+            assert!(result.is_err(), "counter {c}");
+            assert!(load_host_log_since(db, "sp", signer.host_did(), 0, 100)
+                .await
+                .unwrap()
+                .is_empty());
+            assert!(load_host_head(db, "sp", signer.host_did())
+                .await
+                .unwrap()
+                .is_none());
+        }
+
+        let kind = HOST_LOG_KIND_AUTH;
+        append_host_log_entry(db, &signer, "sp", kind, stamp(MAX_COUNTER), "{}".into())
+            .await
+            .unwrap();
+        let entries = load_host_log_since(db, "sp", signer.host_did(), 0, 100)
+            .await
+            .unwrap();
+        let head = load_host_head(db, "sp", signer.host_did()).await.unwrap();
+        assert_eq!(entries[0].stamp, stamp(MAX_COUNTER));
+        verify_log_chain("sp", signer.host_did(), 0, None, &entries, head.as_ref()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn append_takes_counters_up_to_the_largest_in_sqlite() {
+        let db = Database::connect(ConnectOptions::new("sqlite::memory:".to_string()))
+            .await
+            .unwrap();
+        Migrator::up(&db, None).await.unwrap();
+        append_takes_counters_up_to_the_largest(&db).await;
+    }
+
+    #[tokio::test]
+    async fn postgres_append_takes_counters_up_to_the_largest() {
+        let Some(fixture) = crate::test_support::PostgresTestSchema::new(
+            "postgres_append_takes_counters_up_to_the_largest",
+        )
+        .await
+        else {
+            return;
+        };
+        append_takes_counters_up_to_the_largest(&fixture.conn).await;
     }
 
     /// Entries `1..=count` of a log for `s1`, stamped from `start_ms`.
@@ -1984,7 +2065,7 @@ mod tests {
             },
         ];
         let head = signer.build_head("sp", 2, h2, s2);
-        let stmt = build_postgres_append_cte(&entries, &head);
+        let stmt = build_postgres_append_cte(&entries, &head).unwrap();
         assert!(stmt.sql.contains("WITH inserted_log AS"));
         assert!(stmt.sql.contains("$1"));
         assert!(stmt.sql.contains("$28"));

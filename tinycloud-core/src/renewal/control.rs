@@ -208,7 +208,8 @@ async fn signed_artifact<C: sea_orm::ConnectionTrait>(
 }
 
 /// Execute an owner control and spend its nonce in one original-locked transaction.
-/// The caller supplies an admitted signature and the standard invoker/nonce reservation.
+/// The caller supplies an admitted signature and the standard invoker/nonce reservation,
+/// and has checked that the invoker is none of this node's own keys.
 pub async fn execute<C: sea_orm::ConnectionTrait + sea_orm::TransactionTrait>(
     conn: &C,
     admitted: &crate::AdmittedInvocation,
@@ -224,7 +225,7 @@ pub async fn execute<C: sea_orm::ConnectionTrait + sea_orm::TransactionTrait>(
     if payload.audience.as_str() != identity.stable_node_did {
         return Err(ControlError("auth_required"));
     }
-    if !info.parents.is_empty() || info.invoker == identity.renewer_did {
+    if !info.parents.is_empty() {
         return Err(ControlError("unauthorized_control"));
     }
     let nbf = payload
@@ -250,6 +251,11 @@ pub async fn execute<C: sea_orm::ConnectionTrait + sea_orm::TransactionTrait>(
     let (_, lease) = canonical_cid(&request.lease_cid)?;
     let tx = crate::db::begin_write_transaction(conn, None).await?;
     let result = async {
+        if operation == Operation::Enable {
+            // Serialize with a retire of the signing key, which takes this
+            // lock before those of the originals.
+            crate::models::session_retire::lock_did(&tx, &info.invoker).await?;
+        }
         let backend = tx.get_database_backend();
         let lease_bytes = Vec::<u8>::from(lease);
         let row = tx.query_one(Statement::from_sql_and_values(backend,
@@ -328,6 +334,11 @@ pub async fn execute<C: sea_orm::ConnectionTrait + sea_orm::TransactionTrait>(
                     super::RenewalStoreError::Revoked => ControlError("lease_revoked"),
                     _ => ControlError("lease_expired"),
                 })?;
+            // A retired key can stop a renewal, not resume one.
+            if operation == Operation::Enable
+                && snapshot.retired_at(&info.invoker, super::unix_time(now)?).is_some() {
+                return Err(ControlError("unauthorized_control"));
+            }
             let others = tx.query_all(Statement::from_sql_and_values(backend,
                 "SELECT lease_cid FROM renewal_lease WHERE original_canonical = $1 AND renewer_epoch = $2 AND lease_expiry > $3 AND state IN ('active', 'stopped')",
                 [SqlValue::Bytes(Some(Box::new(original_bytes.clone()))), SqlValue::BigInt(Some(epoch)),

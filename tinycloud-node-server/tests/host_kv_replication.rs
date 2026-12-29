@@ -49,6 +49,7 @@ use tinycloud_core::{
     },
     storage::{ImmutableStaging, ImmutableWriteStore, StorageConfig},
 };
+use tokio::sync::Semaphore;
 
 fn reserve_port() -> u16 {
     TcpListener::bind("127.0.0.1:0")
@@ -177,6 +178,15 @@ struct ProxyState {
 struct BlobMode {
     mode: Arc<AtomicU8>,
     oversized_digest: Option<String>,
+    artifacts: Option<Arc<ArtifactGate>>,
+}
+
+/// Holds compute artifact downloads back until the test lets them through.
+struct ArtifactGate {
+    /// Gains a permit when a download is asked for.
+    asked: Semaphore,
+    /// Downloads pass once this has a permit.
+    open: Semaphore,
 }
 
 const BLOBS_FORWARD: u8 = 0;
@@ -193,6 +203,7 @@ async fn spawn_proxy(
         BlobMode {
             mode: Arc::new(AtomicU8::new(BLOBS_FORWARD)),
             oversized_digest: None,
+            artifacts: None,
         },
     )
     .await
@@ -219,6 +230,12 @@ async fn spawn_proxy_with(
     ) -> impl IntoResponse {
         if state.partitioned.load(Ordering::Relaxed) {
             return (StatusCode::SERVICE_UNAVAILABLE, "partitioned").into_response();
+        }
+        if let Some(gate) = &state.blobs.artifacts {
+            if uri.path().contains("/compute/artifacts/") {
+                gate.asked.add_permits(1);
+                let _open = gate.open.acquire().await;
+            }
         }
         if uri.path().contains("/blob/") {
             match state.blobs.mode.load(Ordering::Relaxed) {
@@ -1444,6 +1461,7 @@ async fn oversized_value_is_skipped_without_stalling_the_space() -> Result<()> {
         BlobMode {
             mode: blob_mode.clone(),
             oversized_digest: Some(oversized_digest.clone()),
+            artifacts: None,
         },
     )
     .await?;
@@ -2040,11 +2058,21 @@ async fn start_compute_node(
     port: u16,
     peers: Vec<StaticPeerConfig>,
 ) -> Result<RunningNode> {
+    start_compute_node_with(secret_bytes, port, peers, |_| {}).await
+}
+
+async fn start_compute_node_with(
+    secret_bytes: [u8; 32],
+    port: u16,
+    peers: Vec<StaticPeerConfig>,
+    configure: impl FnOnce(&mut Config),
+) -> Result<RunningNode> {
     start_real_node_with(secret_bytes, port, peers, |config| {
         config.compute.enabled = true;
         config.compute.profile = tinycloud_compute::NodeProfile::Local;
         config.compute.network_isolation =
             Some(tinycloud_compute::worker::NetworkIsolation::BestEffort);
+        configure(config);
     })
     .await
 }
@@ -2598,6 +2626,150 @@ async fn store_artifact_row(
         ],
     ))
     .await?;
+    Ok(())
+}
+
+/// A space stays within this host's function limit when its owner uploads a
+/// function while another one is being downloaded from a peer: the entry whose
+/// function no longer fits is skipped with neither its function nor its
+/// binding stored, and the entries after it still apply.
+#[tokio::test]
+async fn upload_during_a_replicated_download_stays_within_the_function_limit() -> Result<()> {
+    let secret_a = [0xE6u8; 32];
+    let secret_b = [0xE7u8; 32];
+    let node_did_a = StaticSecret::new(secret_a.to_vec()).unwrap().node_did();
+    let port_a = reserve_port();
+    let gate = Arc::new(ArtifactGate {
+        asked: Semaphore::new(0),
+        open: Semaphore::new(0),
+    });
+    let (proxy_port, proxy) = spawn_proxy_with(
+        port_a,
+        Arc::new(AtomicBool::new(false)),
+        BlobMode {
+            mode: Arc::new(AtomicU8::new(BLOBS_FORWARD)),
+            oversized_digest: None,
+            artifacts: Some(gate.clone()),
+        },
+    )
+    .await?;
+    let node_b = start_compute_node_with(
+        secret_b,
+        reserve_port(),
+        vec![peer(&node_did_a, proxy_port)],
+        |config| config.compute.max_artifacts_per_space = Some(1),
+    )
+    .await?;
+    let node_a = start_compute_node(
+        secret_a,
+        port_a,
+        vec![peer(&node_b.node_did, reserve_port())],
+    )
+    .await?;
+    let client = reqwest::Client::new();
+
+    let owner = JWK::generate_ed25519()?;
+    let (owner_did, _) = did_and_vm(&owner);
+    let space: SpaceId = format!(
+        "tinycloud:{}:functionlimit",
+        owner_did.strip_prefix("did:").unwrap()
+    )
+    .parse()?;
+    let space_res = format!("{space}/space");
+    for node in [&node_a, &node_b] {
+        let (host_tok, _) = sign_delegation(
+            &owner,
+            &node.node_did,
+            &[(&space_res, "tinycloud.space/host")],
+            &[],
+        )?;
+        post_delegation(&client, node, &host_tok).await?;
+    }
+
+    let replicated = present_guest();
+    let replicated_cid = tinycloud_compute::FunctionCid::of(&replicated);
+    // The same guest with an empty custom section, so it has its own CID.
+    let mut uploaded = present_guest();
+    uploaded.extend_from_slice(&[0, 2, 1, b'x']);
+    let uploaded_cid = tinycloud_compute::FunctionCid::of(&uploaded);
+
+    store_artifact_row(&node_a, &space, &replicated_cid, &replicated).await?;
+    let skipped_seq = inject_compute_entry(
+        &node_a,
+        secret_a,
+        &owner,
+        &space,
+        "present.v1",
+        &replicated_cid,
+        replicated.len() as i64,
+    )
+    .await?;
+
+    // B is downloading the function when the owner uploads another one there.
+    let _asked = tokio::time::timeout(Duration::from_secs(20), gate.asked.acquire())
+        .await
+        .context("B asks for the artifact")??;
+    let artifact_res = format!("{space}/compute/artifacts/{uploaded_cid}");
+    let deploy = sign_invocation(
+        &owner,
+        &node_b.node_did,
+        &[(&artifact_res, "tinycloud.compute/deploy")],
+        &[],
+    )?;
+    let resp = client
+        .put(format!("{}/{artifact_res}", node_b.base_url))
+        .header("Authorization", deploy)
+        .body(uploaded.clone())
+        .send()
+        .await?;
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    let later_seq = inject_compute_entry(
+        &node_a,
+        secret_a,
+        &owner,
+        &space,
+        "present.v2",
+        &uploaded_cid,
+        uploaded.len() as i64,
+    )
+    .await?;
+    assert!(later_seq > skipped_seq);
+    gate.open.add_permits(1);
+
+    wait_until(Duration::from_secs(20), || async {
+        Ok(read_peer_cursor(&node_b.db_url, &space, &node_did_a).await? == Some(later_seq))
+    })
+    .await?;
+    assert_eq!(
+        count_rows(
+            &node_b.db_url,
+            "SELECT COUNT(*) AS cnt FROM compute_artifact WHERE space_id = ?",
+            vec![space.to_string().into()],
+        )
+        .await?,
+        1,
+        "functions stored in the space"
+    );
+    assert!(stored_binding(&node_b.db_url, &space, "present.v1")
+        .await?
+        .is_none());
+    // The later entry names the function B already holds.
+    assert!(stored_binding(&node_b.db_url, &space, "present.v2")
+        .await?
+        .is_some());
+    assert_eq!(
+        count_rows(
+            &node_b.db_url,
+            "SELECT COUNT(*) AS cnt FROM compute_binding_root WHERE space_id = ?",
+            vec![space.to_string().into()],
+        )
+        .await?,
+        1
+    );
+
+    stop_node(node_a).await;
+    stop_node(node_b).await;
+    proxy.abort();
     Ok(())
 }
 

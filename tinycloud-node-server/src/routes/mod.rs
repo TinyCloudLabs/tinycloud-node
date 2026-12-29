@@ -292,10 +292,98 @@ pub(crate) fn at_rest_invoke_status(
 ) -> Option<Status> {
     match e {
         TxStoreError::StoreRead(err) | TxStoreError::StoreWrite(err) => {
-            crate::storage::sealed::block_store_at_rest_error(err).map(|e| e.status())
+            use crate::storage::sealed::{block_store_at_rest_error, AtRestStoreError};
+            block_store_at_rest_error(err)
+                .filter(|error| !matches!(error, AtRestStoreError::HeaderIo(_)))
+                .map(AtRestStoreError::status)
         }
         _ => None,
     }
+}
+
+fn transient_kv_io(error: &std::io::Error) -> bool {
+    use std::{error::Error, io::ErrorKind};
+    // Smithy wraps body failures in an `Other` I/O error. Recover only an
+    // actual typed I/O cause, not a generic streaming failure.
+    let kind = error
+        .get_ref()
+        .and_then(|source| source.downcast_ref::<aws_sdk_s3::primitives::ByteStreamError>())
+        .and_then(Error::source)
+        .and_then(|source| source.downcast_ref::<std::io::Error>())
+        .map_or_else(|| error.kind(), std::io::Error::kind);
+    matches!(
+        kind,
+        ErrorKind::TimedOut
+            | ErrorKind::WouldBlock
+            | ErrorKind::Interrupted
+            | ErrorKind::ConnectionReset
+            | ErrorKind::ConnectionAborted
+    )
+}
+
+fn transient_kv_file(error: &crate::storage::file_system::FileSystemStoreError) -> bool {
+    use crate::storage::file_system::FileSystemStoreError;
+    match error {
+        FileSystemStoreError::Io(error) => transient_kv_io(error),
+        FileSystemStoreError::Persist(error) => transient_kv_io(&error.error),
+        _ => false,
+    }
+}
+
+/// For block I/O before a KV mutation commits, or in a read-only invocation.
+/// A lost upload response can leave a candidate blob, but no KV entry changed.
+fn kv_storage_response(transient: bool) -> (Status, String) {
+    note_error_code(ErrorCode::StorageIo);
+    if transient {
+        (
+            Status::ServiceUnavailable,
+            format!("{UNAVAILABLE_RETRYABLE}: the data store did not answer"),
+        )
+    } else {
+        (
+            Status::InternalServerError,
+            "The data store could not complete the request".to_owned(),
+        )
+    }
+}
+
+fn kv_invoke_store_failure(
+    error: &TxStoreError<BlockStores, BlockStage, tinycloud_core::keys::StaticSecret>,
+) -> Option<(Status, String)> {
+    use crate::storage::{
+        file_system::FileSystemStoreError, s3::S3StoreError, sealed::AtRestStoreError,
+    };
+    use tinycloud_core::storage::either::EitherError;
+
+    let transient = match error {
+        TxStoreError::Io(error) => transient_kv_io(error),
+        TxStoreError::StoreRead(error) | TxStoreError::StoreWrite(error) => match error {
+            EitherError::A(S3StoreError::TransientS3(_)) => true,
+            EitherError::A(
+                S3StoreError::Io(error) | S3StoreError::AtRest(AtRestStoreError::HeaderIo(error)),
+            )
+            | EitherError::B(FileSystemStoreError::AtRest(AtRestStoreError::HeaderIo(error))) => {
+                transient_kv_io(error)
+            }
+            EitherError::B(error) => transient_kv_file(error),
+            _ => false,
+        },
+        _ => return None,
+    };
+    Some(kv_storage_response(transient))
+}
+
+fn kv_staging_failure(error: <BlockStage as ImmutableStaging>::Error) -> InvokeError {
+    use tinycloud_core::storage::either::EitherError;
+    let transient = match error {
+        EitherError::A(error) => transient_kv_file(&error),
+        EitherError::B(error) => transient_kv_io(&error),
+    };
+    kv_storage_response(transient).into()
+}
+
+fn kv_invoke_io_failure(error: std::io::Error) -> InvokeError {
+    kv_storage_response(transient_kv_io(&error)).into()
 }
 
 /// A KV read failure: 503/500 for at-rest causes (TC-887), else as
@@ -2167,7 +2255,7 @@ async fn copy_multipart_field_to_stage(
         stage
             .write_all(&chunk)
             .await
-            .map_err(internal_error(ErrorCode::StorageIo))?;
+            .map_err(kv_invoke_io_failure)?;
     }
 
     Ok(())
@@ -2236,10 +2324,7 @@ async fn build_batch_kv_inputs(
             }
 
             let metadata = field_metadata(&field);
-            let mut stage = staging
-                .stage(space)
-                .await
-                .map_err(internal_error(ErrorCode::StorageIo))?;
+            let mut stage = staging.stage(space).await.map_err(kv_staging_failure)?;
             copy_multipart_field_to_stage(field, &mut stage, space, &mut remaining).await?;
             inputs.insert((space.clone(), typed_path.clone()), (metadata, stage));
         }
@@ -2726,7 +2811,8 @@ async fn invoke_impl(
             }
             return Err((
                 Status::NotImplemented,
-                "DuckDB support is not enabled on this node".to_string(),
+                "DuckDB databases aren't available on this node. Use a SQL database instead."
+                    .to_string(),
             ).into());
         }
 
@@ -2789,10 +2875,7 @@ async fn invoke_impl(
             match (data, put_caps.as_slice(), is_multipart_request) {
                 (DataIn::None | DataIn::One(_), [], _) => Ok(HashMap::new()),
                 (DataIn::One(d), [(space, path)], false) => {
-                    let mut stage = staging
-                        .stage(space)
-                        .await
-                        .map_err(internal_error(ErrorCode::StorageIo))?;
+                    let mut stage = staging.stage(space).await.map_err(kv_staging_failure)?;
                     let open_data = open_upload_body(d).compat();
 
                     // Public spaces use their storage cap, others the per-space quota.
@@ -2802,10 +2885,10 @@ async fn invoke_impl(
                         let result = copy_upload(LimitedReader::new(open_data, remaining), &mut stage)
                             .await
                             .map_err(|e| -> InvokeError {
-                                if e.to_string().contains("storage limit") {
+                                if e.get_ref().is_some_and(|cause| cause.is::<util::LimitExceeded>()) {
                                     check.reject(StorageRejectionKind::LimitReached, space).into()
                                 } else {
-                                    internal_error(ErrorCode::StorageIo)(e).into()
+                                    kv_invoke_io_failure(e)
                                 }
                             });
                         crate::prometheus::observe_stage(
@@ -2819,7 +2902,7 @@ async fn invoke_impl(
                         let decode_start = Instant::now();
                         let result = copy_upload(open_data, &mut stage)
                             .await
-                            .map_err(|e| InvokeError::from(internal_error(ErrorCode::StorageIo)(e)));
+                            .map_err(kv_invoke_io_failure);
                         crate::prometheus::observe_stage(
                             crate::prometheus::InvocationStage::RequestDecode,
                             crate::prometheus::StageOutcome::from(result.is_ok()),
@@ -3066,7 +3149,7 @@ async fn invoke_impl(
                                     let mut bytes = Vec::with_capacity(data.len() as usize);
                                     FuturesAsyncReadExt::read_to_end(&mut data, &mut bytes)
                                         .await
-                                        .map_err(internal_error(ErrorCode::StorageIo))?;
+                                        .map_err(kv_invoke_io_failure)?;
                                     Some(KvBatchReadValue {
                                         metadata,
                                         hash,
@@ -3166,6 +3249,9 @@ async fn invoke_impl(
                 }
                 if let Some(status) = at_rest_invoke_status(&e) {
                     return Err((status, e.to_string()).into());
+                }
+                if let Some(response) = kv_invoke_store_failure(&e) {
+                    return Err(response.into());
                 }
                 if let Some(code) = e.revocation_code() {
                     return Err(InvokeError::Revoked(code, e.to_string()));
@@ -5109,6 +5195,7 @@ mod tests {
     mod encryption_keys;
     mod encryption_network_create;
     mod key_delete;
+    mod kv_store_unavailable;
     mod kv_value_details_visibility;
     mod operation_retry;
     mod revocation_codes;
@@ -11395,7 +11482,10 @@ mod tests {
                 }
             }
         }
-        let client = Client::tracked(metered_sql_rocket_with_quota(setup, quota)).await?;
+        let client = Client::tracked(
+            metered_sql_rocket_with_quota(setup, quota).attach(crate::retry_after_fairing()),
+        )
+        .await?;
 
         let mut denied = Vec::new();
         for (multipart, label, auth, header) in requests {
@@ -11416,19 +11506,20 @@ mod tests {
             };
             let response = request.dispatch().await;
             let status = response.status();
+            if (label, auth) == ("hosted", "allowed") {
+                assert_eq!(response.headers().get_one("Retry-After"), None);
+            }
             let body = response.into_string().await.unwrap_or_default();
             match (label, auth) {
                 ("hosted", "allowed") => {
-                    // Authorization passed and the hosted space cleared the
-                    // quota check. The harness block store has no directory
-                    // for the hosted space, so the staged write then fails
-                    // with a filesystem error; that is the known
-                    // post-authorization outcome pinned here.
-                    assert!(
-                        body.contains("No such file or directory")
-                            && !body.contains("Unauthorized Action"),
-                        "hosted+authorized (multipart={multipart}): {status} {body}"
-                    )
+                    // The write reached the store, which has no directory
+                    // for the hosted space in this fixture.
+                    assert_eq!(
+                        status,
+                        Status::InternalServerError,
+                        "hosted+authorized (multipart={multipart}): {body}"
+                    );
+                    assert_eq!(body, "The data store could not complete the request");
                 }
                 ("unhosted", "allowed") => assert_eq!(
                     status,
@@ -12860,12 +12951,12 @@ mod tests {
             .manage(tinycloud)
             .manage(sql_service)
             .manage(None::<crate::tee::TeeContext>)
+            .manage(config.storage.staging.clone())
             .manage(config)
             .manage(QuotaCache::new(None, None))
             .manage(ReplayDb(replay_db.clone()))
             .manage(InvocationReplayCache::new(replay_db))
-            .manage(hook_runtime)
-            .manage(BlockStage::from(crate::config::StagingStorage::Memory));
+            .manage(hook_runtime);
         #[cfg(feature = "duckdb")]
         let rocket = rocket.manage(duckdb_service);
         let rocket = manage_tc405_test_state(rocket, conn.clone());

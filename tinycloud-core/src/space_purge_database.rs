@@ -409,7 +409,8 @@ pub async fn owner_erasure_retirement<C: ConnectionTrait>(
 /// digest must be `owner`'s under its key id, so the caller can only name the
 /// owner the record names; an HMAC is never reversed. Idempotent: reconcile
 /// runs it again for every verified `erased` record. No foreign key
-/// references these rows. Returns the rows deleted.
+/// references these rows. Returns the rows deleted, the owner's quota lock row
+/// aside.
 pub async fn erase_owner_encryption_rows<C: TransactionTrait>(
     db: &C,
     keys: &LedgerKeys,
@@ -430,6 +431,14 @@ pub async fn erase_owner_encryption_rows<C: TransactionTrait>(
         return Err(invalid());
     }
     let tx = db.begin().await?;
+    // Signing calls lock this row first too. Deleting it keeps it locked.
+    let lock = crate::signing_keys::quota::lock_owner(&tx, owner, now.unix_timestamp()).await?;
+    tx.execute(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        "DELETE FROM signing_quota WHERE quota_key=$1",
+        [lock.into()],
+    ))
+    .await?;
     crate::space_purge_ledger_copy::retain(&tx, keys, path, body, now).await?;
     let mut deleted = 0;
     for id in owner_network_ids(&tx, owner).await? {

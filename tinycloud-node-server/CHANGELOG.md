@@ -7,6 +7,61 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.26.68](https://github.com/TinyCloudLabs/tinycloud-node/compare/v1.26.67...v1.26.68) - 2026-12-29
+
+### Changed
+
+- *(sqlite)* SQL and DuckDB artifacts on SQLite open large checkpoints and WAL files using bounded incremental reads. Storage formats, limits, and PostgreSQL are unchanged. No migration and no new setting
+
+## [1.26.67](https://github.com/TinyCloudLabs/tinycloud-node/compare/v1.26.66...v1.26.67) - 2026-12-29
+
+### Changed
+
+- *(duckdb)* Container images are built without DuckDB, like the release archives. `tinycloud.duckdb/*` requests return `501`, and `/info` does not list `duckdb`. Files, SQL databases, sign-ins and delegations work as before
+- *(duckdb)* Switching images does not delete durable DuckDB artifacts or DuckDB files on retained volumes. They are deleted with their space. With the PostgreSQL compose, rolling back to a DuckDB-enabled image reopens the durable artifact
+- No migration and no new setting. DuckDB settings are still accepted
+
+## [1.26.66](https://github.com/TinyCloudLabs/tinycloud-node/compare/v1.26.65...v1.26.66) - 2026-12-29
+
+### Fixed
+
+- *(sql)* A database's old connection is closed before a new one opens it. No migration, no new setting
+
+## [1.26.65](https://github.com/TinyCloudLabs/tinycloud-node/compare/v1.26.64...v1.26.65) - 2026-12-27
+
+### Changed
+
+- *(auth)* Requests are checked for the role of the key that signs them. Apps that use the SDK need no change
+- *(replication)* The hosts of a space are named by its owner or a session of the owner's. Nodes that sync with each other each need their own key
+- *(hooks)* Hook tickets end when the node restarts, or earlier at their own expiry. The SDK asks for a new ticket when it reconnects. A client of your own that keeps a ticket must ask for a new one after a `401`
+- *(session)* After `POST /session/retire`, a key can still stop a renewal it registered, revoke its policy roots and read their state. Renewing the status of a policy root returns `403 status-renewal-session-retired`
+- No migration and no new setting
+
+## [1.26.64](https://github.com/TinyCloudLabs/tinycloud-node/compare/v1.26.63...v1.26.64) - 2026-12-27
+
+### Changed
+
+- *(compute)* A binding can be created and run until its root's signed end, while every grant above the root is valid, renewals included. See ["How long a binding runs"](https://github.com/TinyCloudLabs/tinycloud-node/blob/v1.26.64/docs/compute.md#how-long-a-binding-runs)
+- *(compute)* `allowCustomCode: false` on a `tinycloud.compute/bind` grant accepts only bindings that match one of the node's templates
+- *(compute)* While the SQL identity fence is on, function SQL reads are refused, like SQL requests to `/invoke`
+- *(signing)* A grant's `maxInvocations` counts all its uses, across renewals. An owner can have up to 60,000 signing quota rows, and each app has its own share of them
+- *(replication)* Each host applies its own space limits and purge state to functions and bindings from peers
+- None of these changes needs a migration or a new setting
+
+## [1.26.63](https://github.com/TinyCloudLabs/tinycloud-node/compare/v1.26.62...v1.26.63) - 2026-12-27
+
+### Fixed
+
+- *(replication)* A stored KV value or deletion without a clock stamp is ordered against writes from other hosts by the time this host saved it
+- *(kv)* `/invoke` reads and writes return `503` with `Retry-After` for block-storage failures that the node treats as temporary. Other block-storage failures return `500`
+- Neither change needs a migration or a new setting
+
+## [1.26.62](https://github.com/TinyCloudLabs/tinycloud-node/compare/v1.26.61...v1.26.62) - 2026-12-26
+
+### Fixed
+
+- *(replication)* The clock that orders writes moves on to the next millisecond when its counter reaches its limit. No migration and no new setting
+
 ## [1.26.61](https://github.com/TinyCloudLabs/tinycloud-node/compare/v1.26.60...v1.26.61) - 2026-12-25
 
 ### Added

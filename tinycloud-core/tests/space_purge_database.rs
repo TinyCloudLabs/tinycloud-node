@@ -1,5 +1,8 @@
 use sha2::{Digest, Sha256};
-use std::{collections::BTreeMap, io::Write};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    io::Write,
+};
 use tinycloud_core::{
     database_artifacts::{
         chunks::{ChunkLimits, CHUNK_BYTES},
@@ -11,6 +14,7 @@ use tinycloud_core::{
         TransactionTrait, Value,
     },
     sea_orm_migration::MigratorTrait,
+    signing_keys::{consume_signing_quotas, QuotaCharge},
     space_purge_database::{
         delete_space_data_keys, delete_sql_and_hook_rows, encryption_owners,
         erase_owner_encryption_rows, owner_erasure_retirement, owner_key_rows, reap_artifact_parts,
@@ -693,6 +697,102 @@ async fn postgres_purge_erases_chunked_artifacts_and_last_owner_rows() {
     )
     .await;
     assert_eq!(spaces, 0);
+    db.close().await.unwrap();
+    admin
+        .execute_unprepared(&format!("DROP SCHEMA {schema} CASCADE"))
+        .await
+        .unwrap();
+}
+
+/// Signing and erasing one owner's data at the same moment take their locks in
+/// the same order, also for an owner whose counters have no `owner:` row yet.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn postgres_owner_erasure_and_signing_run_side_by_side() {
+    const COUNTERS: usize = 200;
+    let Ok(url) = std::env::var("TINYCLOUD_TEST_POSTGRES_URL") else {
+        return;
+    };
+    let admin = Database::connect(&url).await.unwrap();
+    let schema = format!("purge_signing_{}", uuid::Uuid::new_v4().simple());
+    admin
+        .execute_unprepared(&format!("CREATE SCHEMA {schema}"))
+        .await
+        .unwrap();
+    let mut options = ConnectOptions::new(url);
+    options.set_schema_search_path(schema.clone());
+    let db = Database::connect(options).await.unwrap();
+    Migrator::up(&db, None).await.unwrap();
+    let keys = LedgerKeys::new(
+        "test".into(),
+        BTreeMap::from([("test".into(), vec![7; 32])]),
+    )
+    .unwrap();
+    let digest = keys.target_hmac("test", "owner", OWNER).unwrap();
+    let erased = keys
+        .sign(
+            "test",
+            "owner",
+            &digest,
+            &uuid::Uuid::new_v4().to_string(),
+            "erased",
+            time::OffsetDateTime::now_utc().unix_timestamp(),
+        )
+        .unwrap();
+    let (path, body) = (erased.object_key().unwrap(), erased.to_bytes().unwrap());
+
+    let now = time::OffsetDateTime::now_utc();
+    let charge = |key: String| QuotaCharge {
+        quota_key: key,
+        max_invocations: 10_000,
+        expires_at_unix: None,
+    };
+    let all: Vec<_> = (1..=COUNTERS)
+        .map(|n| charge(format!("grant:{n:04}")))
+        .collect();
+    let app = BTreeSet::from(["app".to_string()]);
+    for round in 0..20 {
+        // Counters stored in the opposite order to the one calls take them in.
+        exec(
+            &db,
+            &format!(
+                "INSERT INTO signing_quota(quota_key,owner_did,used_count,expires_at,updated_at)
+                 SELECT 'grant:' || lpad(n::text,4,'0'),$1,1,'9999-12-31T23:59:59Z','now'
+                 FROM generate_series({COUNTERS},1,-1) n
+                 ON CONFLICT (quota_key) DO NOTHING"
+            ),
+            vec![OWNER.into()],
+        )
+        .await;
+        if round % 2 == 0 {
+            consume_signing_quotas(
+                &db,
+                OWNER,
+                &app,
+                &[charge("grant:first".into())],
+                now.unix_timestamp(),
+            )
+            .await
+            .unwrap();
+        }
+        let (signed, erased) = tokio::join!(
+            consume_signing_quotas(&db, OWNER, &app, &all, now.unix_timestamp()),
+            erase_owner_encryption_rows(&db, &keys, &path, &body, OWNER, now),
+        );
+        assert!(signed.is_ok(), "round {round}: signing: {signed:?}");
+        assert!(erased.is_ok(), "round {round}: erasure: {erased:?}");
+    }
+    erase_owner_encryption_rows(&db, &keys, &path, &body, OWNER, now)
+        .await
+        .unwrap();
+    assert_eq!(
+        int(
+            &db,
+            "SELECT count(*) AS n FROM signing_quota WHERE owner_did=$1",
+            vec![OWNER.into()]
+        )
+        .await,
+        0
+    );
     db.close().await.unwrap();
     admin
         .execute_unprepared(&format!("DROP SCHEMA {schema} CASCADE"))

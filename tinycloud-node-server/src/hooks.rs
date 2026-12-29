@@ -3,6 +3,7 @@ use tinycloud_auth::ipld_core::cid::Cid;
 use crate::config::HooksConfig;
 use base64::{decode_config, encode_config, URL_SAFE_NO_PAD};
 use hmac::{Hmac, Mac};
+use rand::{rngs::OsRng, RngCore};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use std::sync::{
@@ -98,16 +99,30 @@ impl WriteEventBus {
     }
 }
 
-/// Node-key derivation context for hook ticket MACs. TC-730 rotates it to `v3`
-/// so tickets without authorizing delegation claims fail MAC verification.
-pub const HOOK_TICKET_KEY_CONTEXT: &[u8] = b"tinycloud/hooks/tickets/v3";
+/// A new random key for hook ticket MACs, made at each start. A ticket is
+/// valid only at the process that signed it, which is also the only one that
+/// publishes its events; after a restart clients mint a new one. This assumes
+/// one node process per public address, as the compose files deploy it.
+pub(crate) fn random_ticket_key() -> [u8; 32] {
+    let mut key = [0; 32];
+    OsRng.fill_bytes(&mut key);
+    key
+}
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct HookRuntime {
     bus: WriteEventBus,
     ticket_key: [u8; 32],
     config: HooksConfig,
     active_streams: Arc<AtomicUsize>,
+}
+
+impl std::fmt::Debug for HookRuntime {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HookRuntime")
+            .field("config", &self.config)
+            .finish_non_exhaustive()
+    }
 }
 
 impl HookRuntime {

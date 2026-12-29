@@ -18,6 +18,7 @@ use tinycloud_core::{
     encryption::ColumnEncryption,
     encryption_network::deletion_ledger::DeletionLedger,
     sea_orm::{ConnectionTrait, DatabaseConnection, DbBackend, DbErr, Statement, TransactionTrait},
+    space_purge_cache::DuckDbCacheStore,
     space_purge_fence::PurgeDrain,
     space_purge_ledger::{LedgerKeys, LedgerRecord},
     space_purge_worker::{self, ClaimedPurge},
@@ -104,8 +105,7 @@ pub struct PurgeStores {
     pub blocks: BlockStores,
     pub ledger: Arc<PurgeLedger>,
     pub sql: SqlService,
-    #[cfg(feature = "duckdb")]
-    pub duckdb: Option<tinycloud_core::duckdb::DuckDbService>,
+    pub duckdb: Option<DuckDbCacheStore>,
     pub sql_objects: PurgeSqlObjects,
     pub encryption: Option<ColumnEncryption>,
     /// `deletions.jsonl`, the handle the encryption service appends to. The
@@ -122,10 +122,6 @@ pub struct PurgeStores {
 impl PurgeStores {
     /// The physical stores acceptance records sign, in executor order.
     pub fn store_kinds(&self) -> Vec<PrefixStoreKind> {
-        #[cfg(feature = "duckdb")]
-        let duckdb = self.duckdb.is_some();
-        #[cfg(not(feature = "duckdb"))]
-        let duckdb = false;
         let mut kinds = vec![
             match self.blocks {
                 Either::A(_) => PrefixStoreKind::KvS3,
@@ -137,7 +133,11 @@ impl PurgeStores {
             },
             PrefixStoreKind::SqliteCache,
         ];
-        kinds.extend(duckdb.then_some(PrefixStoreKind::DuckDbCache));
+        kinds.extend(
+            self.duckdb
+                .is_some()
+                .then_some(PrefixStoreKind::DuckDbCache),
+        );
         kinds
     }
     pub fn layout(&self) -> Result<PurgeStorageLayout, &'static str> {
@@ -161,7 +161,6 @@ impl PurgeStores {
                 Some(RestorePurgeStore::SqlS3(store))
             }
             (PrefixStoreKind::SqliteCache, _, _) => Some(RestorePurgeStore::SqliteCache(&self.sql)),
-            #[cfg(feature = "duckdb")]
             (PrefixStoreKind::DuckDbCache, _, _) => {
                 self.duckdb.as_ref().map(RestorePurgeStore::DuckDbCache)
             }
@@ -178,7 +177,6 @@ impl PurgeStores {
             blocks: &self.blocks,
             ledger: &self.ledger,
             sql: &self.sql,
-            #[cfg(feature = "duckdb")]
             duckdb: self.duckdb.as_ref(),
             sql_objects: Some(self.sql_objects.store()),
             keys,
@@ -351,8 +349,7 @@ pub struct SpacePurgeExecutor<'a> {
     /// The purge ledger's own store, never `blocks` (TC-2871).
     pub ledger: &'a PurgeLedger,
     pub sql: &'a SqlService,
-    #[cfg(feature = "duckdb")]
-    pub duckdb: Option<&'a tinycloud_core::duckdb::DuckDbService>,
+    pub duckdb: Option<&'a DuckDbCacheStore>,
     pub sql_objects: Option<SqlPurgeStore<'a>>,
     pub keys: &'a LedgerKeys,
     pub encryption: Option<&'a ColumnEncryption>,
@@ -386,7 +383,6 @@ impl SpacePurgeExecutor<'_> {
                 .drain_and_evict_space(drain.space())
                 .await
                 .map_err(|_| PurgeExecutionError::Cache)?;
-            #[cfg(feature = "duckdb")]
             if let Some(duckdb) = self.duckdb {
                 duckdb
                     .drain_and_evict_space(drain.space())
@@ -447,7 +443,6 @@ impl SpacePurgeExecutor<'_> {
             None => return Err(PurgeExecutionError::SqlStorageUnavailable),
         };
         let mut prefixes = vec![kv, sql, (PrefixStoreKind::SqliteCache, format!("{space}/"))];
-        #[cfg(feature = "duckdb")]
         if self.duckdb.is_some() {
             prefixes.push((PrefixStoreKind::DuckDbCache, format!("{space}/")));
         }

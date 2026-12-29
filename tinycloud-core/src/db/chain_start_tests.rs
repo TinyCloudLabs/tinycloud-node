@@ -1,6 +1,7 @@
 // test-ruling: TC-4850 tinycloud-core/src/db/chain_start_tests.rs new test only (2026-12-24)
 //! A delegation without a signed start is accepted under a parent that has
-//! one, and nothing in a chain is in force before the latest start in it.
+//! one, and nothing in a chain is in force before the latest start in it. A
+//! compute binding root follows the current ends in its chain too.
 //!
 //! Registration refuses a chain that has not started, so a chain with a start
 //! still ahead is stored the way a peer's delegations are, which checks no
@@ -24,6 +25,7 @@ use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use tinycloud_auth::{
     authorization::{
         make_invocation_from_uris, InvocationOptions, TinyCloudDelegation, TinyCloudInvocation,
+        TinyCloudRevocation,
     },
     ipld_core::cid::Cid,
     resolver::DID_METHODS,
@@ -465,6 +467,383 @@ async fn an_owner_signed_binding_root_waits_for_its_cited_parents(db: Db) {
     }
 }
 
+async fn set_end(db: &Db, id: Hash, end: Option<i64>) {
+    let changed = delegation::Entity::update_many()
+        .col_expr(delegation::Column::Expiry, Expr::value(end.map(at)))
+        .filter(delegation::Column::Id.eq(id))
+        .exec(&db.conn)
+        .await
+        .unwrap();
+    assert_eq!(changed.rows_affected, 1);
+}
+
+/// Check at each `now` whether a binding root of `signer` citing `cited` is
+/// relied on, and that `holder`, to whom each of them was granted, can use
+/// them all in one request at the same times.
+async fn a_cited_chain_holds(
+    db: &Db,
+    name: &str,
+    (owner, signer, holder): (&JWK, &JWK, &JWK),
+    cited: &[Hash],
+    root_end: i64,
+    times: &[(i64, bool)],
+) {
+    let caps = uses(&space_of(owner));
+    let token = sign(signer, &did(&new_key()), &caps, cited, None, root_end);
+    let root = Delegation::from_header_ser::<TinyCloudDelegation>(&token).unwrap();
+    let identity = db.renewal_identity().unwrap();
+    let proofs: Vec<Cid> = cited.iter().map(cid).collect();
+    for (now, holds) in times.iter().copied() {
+        let result = delegation::issuer_holds_grant_at(
+            &db.conn,
+            &root.0,
+            false,
+            false,
+            Some((
+                &identity.stable_node_did,
+                &identity.renewer_did,
+                identity.epoch,
+            )),
+            None,
+            at(now),
+        )
+        .await
+        .map_err(|error| match error {
+            delegation::Error::InvalidDelegation(error) => named(error),
+            error => panic!("{error}"),
+        });
+        let expected = if holds {
+            Ok(())
+        } else {
+            Err(named(DelegationError::InvalidTime))
+        };
+        assert_eq!(result, expected, "{name}, {} s to its end", root_end - now);
+
+        let graph = AuthGraphSnapshot::load_with_renewal_identity(
+            &db.conn,
+            cited,
+            &identity.stable_node_did,
+            &identity.renewer_did,
+            identity.epoch,
+            now,
+        )
+        .await
+        .unwrap_or_else(|_| panic!("the graph loads"));
+        let used = authorize_holder_with_graph(
+            &db.conn,
+            &did(holder),
+            &[capability(&caps[0])],
+            &proofs,
+            at(now),
+            &graph,
+        )
+        .await;
+        assert_eq!(used.is_ok(), holds, "{name}, used: {used:?}");
+    }
+}
+
+/// An owner-signed binding root is relied on until the earliest end over the
+/// chains it cites. An owner may sign a later end than a cited grant has, so
+/// the end can be anywhere above.
+async fn an_owner_signed_binding_root_ends_with_its_cited_parents(db: Db) {
+    let (owner, holder) = (new_key(), new_key());
+    let caps = uses(&space_of(&owner));
+    let base = seconds_now();
+    let far = base + 60 * MINUTE;
+    let grant = |proof: &[Hash], end| sign(&owner, &did(&holder), &caps, proof, None, end);
+
+    let end = base + 10 * MINUTE;
+    let first = store(&db, &grant(&[], end)).await;
+    let open = store(&db, &grant(&[], far)).await;
+    let second = store(&db, &grant(&[first], far)).await;
+    let third = store(&db, &grant(&[second], far)).await;
+    let endless = store(&db, &grant(&[first], far)).await;
+    set_end(&db, endless, None).await;
+    for (name, cited) in [
+        ("the parent", vec![first]),
+        ("a grandparent", vec![second]),
+        ("a great-grandparent", vec![third]),
+        ("above a parent without an end", vec![endless]),
+        ("the first of two parents", vec![first, open]),
+        ("the last of two parents", vec![open, first]),
+        ("above the last of two parents", vec![open, second]),
+    ] {
+        let times = [
+            (base, true),
+            (end - 1, true),
+            (end, false),
+            (end + 1, false),
+        ];
+        let keys = (&owner, &owner, &holder);
+        a_cited_chain_holds(&db, name, keys, &cited, far, &times).await;
+    }
+
+    let ended = store(&db, &grant(&[], base - MINUTE)).await;
+    let below = store(&db, &grant(&[ended], far)).await;
+    for cited in [ended, below] {
+        let token = grant(&[cited], far);
+        register(&db, &token).await.unwrap();
+        store(&db, &grant(&[cited], far)).await;
+        let root = Delegation::from_header_ser::<TinyCloudDelegation>(&token).unwrap();
+        let held = db.compute_root_issuer_holds_grant(&db.conn, &root.0).await;
+        assert!(matches!(
+            held,
+            Err(delegation::Error::InvalidDelegation(
+                DelegationError::InvalidTime
+            ))
+        ));
+    }
+}
+
+/// The end of a cited grant is its current one: the renewed end while its
+/// lease lives, and the signed end otherwise.
+async fn an_owner_signed_binding_root_follows_a_renewed_parent(db: Db) {
+    let (owner, middle, holder) = (new_key(), new_key(), new_key());
+    let caps = uses(&space_of(&owner));
+    let base = seconds_now();
+    let far = base + 60 * MINUTE;
+    let signed_end = base + 5 * MINUTE;
+    let grant = |issuer: &JWK, audience: &JWK, proof: &[Hash], start, end| {
+        sign(issuer, &did(audience), &caps, proof, start, end)
+    };
+    let started = Some(base - 25 * MINUTE);
+
+    let parent = grant(&owner, &holder, &[], started, signed_end);
+    let parent = register(&db, &parent).await.unwrap();
+    let below = grant(&owner, &holder, &[parent], None, far);
+    let below = register(&db, &below).await.unwrap();
+    let cited = [
+        ("the parent", vec![parent]),
+        ("a grandparent", vec![below]),
+        ("both", vec![below, parent]),
+    ];
+    let keys = (&owner, &owner, &holder);
+    let signed = [
+        (signed_end - 1, true),
+        (signed_end, false),
+        (signed_end + 1, false),
+    ];
+    for (name, cited) in &cited {
+        a_cited_chain_holds(&db, name, keys, cited, far, &signed).await;
+    }
+    let lease = register_lease(&db, &owner, parent).await.unwrap();
+    let renewed_end = stamp(&db, parent, lease).await.unwrap();
+    assert!(renewed_end > signed_end + 20 * MINUTE);
+    let renewed = [
+        (signed_end - 1, true),
+        (signed_end, true),
+        (signed_end + 1, true),
+        (renewed_end - 1, true),
+        (renewed_end, false),
+        (renewed_end + 1, false),
+    ];
+    for (name, cited) in &cited {
+        a_cited_chain_holds(&db, name, keys, cited, far, &renewed).await;
+    }
+
+    // A renewed grant under a renewed one, signed to end between the two ends
+    // of the one above it.
+    let above = grant(&owner, &middle, &[], started, signed_end);
+    let above = register(&db, &above).await.unwrap();
+    let above_lease = register_lease(&db, &owner, above).await.unwrap();
+    let above_end = stamp(&db, above, above_lease).await.unwrap();
+    let leaf_end = base + 20 * MINUTE;
+    let leaf = grant(&middle, &holder, &[above], started, leaf_end);
+    let leaf = register(&db, &leaf).await.unwrap();
+    let leaf_lease = register_lease(&db, &middle, leaf).await.unwrap();
+    assert_eq!(stamp(&db, leaf, leaf_lease).await.unwrap(), above_end);
+    let times = [
+        (leaf_end + 1, true),
+        (above_end - 1, true),
+        (above_end, false),
+    ];
+    a_cited_chain_holds(&db, "renewed twice", keys, &[leaf], far, &times).await;
+
+    // Without their leases both chains end at the first signed end.
+    for lease in [lease, above_lease] {
+        let revoked = db
+            .conn
+            .execute(Statement::from_sql_and_values(
+                db.conn.get_database_backend(),
+                "UPDATE renewal_lease SET state = 'revoked' WHERE lease_cid = $1",
+                [Vec::<u8>::from(lease).into()],
+            ))
+            .await
+            .unwrap();
+        assert_eq!(revoked.rows_affected(), 1);
+    }
+    for (name, cited) in cited.iter().chain([&("below a lease", vec![leaf])]) {
+        a_cited_chain_holds(&db, name, keys, cited, far, &signed).await;
+    }
+}
+
+async fn revoke(db: &Db, owner: &JWK, id: Hash) {
+    let target = [(
+        format!("urn:cid:{}", cid(&id)),
+        "tinycloud.delegation/revoke",
+    )];
+    let end = seconds_now() + MINUTE;
+    let token = sign(owner, &did(owner), &target, &[], None, end);
+    db.revoke(Revocation::from_header_ser::<TinyCloudRevocation>(&token).unwrap())
+        .await
+        .map_err(|error| error.to_string())
+        .unwrap();
+}
+
+/// A binding root signed by the last holder is relied on when an invocation
+/// under the grants it cites is: while every grant in their chains is in
+/// force.
+async fn a_holder_signed_binding_root_follows_every_grant_in_its_chain(db: Db) {
+    let (owner, middle, holder) = (new_key(), new_key(), new_key());
+    let caps = uses(&space_of(&owner));
+    let base = seconds_now();
+    let far = base + 60 * MINUTE;
+    let signed_end = base + 5 * MINUTE;
+    let leaf_end = base + 20 * MINUTE;
+    let started = Some(base - 25 * MINUTE);
+    let grant = |issuer: &JWK, audience: &JWK, proof: &[Hash], end| {
+        sign(issuer, &did(audience), &caps, proof, started, end)
+    };
+    let keys = (&owner, &holder, &holder);
+
+    let above = grant(&owner, &middle, &[], signed_end);
+    let above = register(&db, &above).await.unwrap();
+    let above_lease = register_lease(&db, &owner, above).await.unwrap();
+    let renewed_end = stamp(&db, above, above_lease).await.unwrap();
+    assert!(renewed_end > leaf_end);
+    let leaf = grant(&middle, &holder, &[above], leaf_end);
+    let leaf = register(&db, &leaf).await.unwrap();
+    let leaf_lease = register_lease(&db, &middle, leaf).await.unwrap();
+    assert_eq!(stamp(&db, leaf, leaf_lease).await.unwrap(), renewed_end);
+
+    let open = grant(&owner, &holder, &[], far);
+    let open = register(&db, &open).await.unwrap();
+    let beside = grant(&owner, &middle, &[], far);
+    let beside = register(&db, &beside).await.unwrap();
+    let joined = grant(&middle, &holder, &[above, beside], far);
+    let joined = register(&db, &joined).await.unwrap();
+    let lasting = grant(&middle, &holder, &[beside], far);
+    let lasting = register(&db, &lasting).await.unwrap();
+    for id in [beside, lasting] {
+        set_end(&db, id, None).await;
+    }
+
+    // Each with the end of a root that cites it once the lease is revoked: a
+    // root ends no later than its parent does at the time.
+    let under_the_renewed_grant = [
+        ("its parent", vec![leaf], leaf_end),
+        ("the first of two parents", vec![leaf, open], leaf_end),
+        ("the last of two parents", vec![open, leaf], leaf_end),
+        ("a parent with two parents", vec![joined], signed_end),
+    ];
+    let renewed = [
+        (signed_end, true),
+        (leaf_end + 1, true),
+        (renewed_end - 1, true),
+        (renewed_end, false),
+    ];
+    for (name, cited, _) in &under_the_renewed_grant {
+        a_cited_chain_holds(&db, name, keys, cited, renewed_end, &renewed).await;
+    }
+
+    revoke(&db, &owner, above_lease).await;
+    let signed = [
+        (signed_end - 1, true),
+        (signed_end, false),
+        (signed_end + 1, false),
+        (leaf_end - 1, false),
+    ];
+    for (name, cited, root_end) in &under_the_renewed_grant {
+        a_cited_chain_holds(&db, name, keys, cited, *root_end, &signed).await;
+    }
+
+    // Beside it, two parents and a chain without an end hold as before.
+    let times = [(signed_end, true), (far - 1, true)];
+    a_cited_chain_holds(&db, "two parents", keys, &[open, lasting], far, &times).await;
+    let times = [(signed_end, true), (far + MINUTE, true)];
+    a_cited_chain_holds(&db, "without an end", keys, &[lasting], far, &times).await;
+
+    // By the clock, as the compute routes ask.
+    set_end(&db, above, Some(base - MINUTE)).await;
+    let token = grant(&holder, &new_key(), &[leaf], leaf_end);
+    let root = Delegation::from_header_ser::<TinyCloudDelegation>(&token).unwrap();
+    let held = db.compute_root_issuer_holds_grant(&db.conn, &root.0).await;
+    assert!(matches!(
+        held,
+        Err(delegation::Error::InvalidDelegation(
+            DelegationError::InvalidTime
+        ))
+    ));
+}
+
+/// Registering a delegation goes by the grant it cites.
+async fn registration_goes_by_the_cited_grant(db: Db) {
+    let (owner, middle, holder) = (new_key(), new_key(), new_key());
+    let caps = uses(&space_of(&owner));
+    let base = seconds_now();
+    let leaf_end = base + 20 * MINUTE;
+    let grant = |issuer: &JWK, audience: &JWK, proof: &[Hash], end| {
+        let started = Some(base - 25 * MINUTE);
+        sign(issuer, &did(audience), &caps, proof, started, end)
+    };
+    let above = grant(&owner, &middle, &[], base + 5 * MINUTE);
+    let above = register(&db, &above).await.unwrap();
+    let above_lease = register_lease(&db, &owner, above).await.unwrap();
+    stamp(&db, above, above_lease).await.unwrap();
+    let leaf = grant(&middle, &holder, &[above], leaf_end);
+    let leaf = register(&db, &leaf).await.unwrap();
+    let leaf_lease = register_lease(&db, &middle, leaf).await.unwrap();
+    stamp(&db, leaf, leaf_lease).await.unwrap();
+    revoke(&db, &owner, above_lease).await;
+    let ended = base - MINUTE;
+    set_end(&db, above, Some(ended)).await;
+
+    let next = |end| grant(&holder, &new_key(), &[leaf], end);
+    register(&db, &next(leaf_end)).await.unwrap();
+    store(&db, &next(ended)).await;
+    let refused = db
+        .apply_replicated_delegation(next(ended + 1).as_bytes())
+        .await;
+    assert!(matches!(
+        refused,
+        Err(TxError::InvalidDelegation(
+            DelegationError::ExpiryExceedsParent
+        ))
+    ));
+}
+
+/// The grants above the cited one are read with it: the check of an issuer
+/// sends as many statements for a long chain as for a single grant.
+async fn a_longer_chain_takes_no_more_statements(mut db: Db) {
+    let sent = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let seen = Arc::clone(&sent);
+    db.conn.set_metric_callback(move |_| {
+        seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    });
+    for by_owner in [false, true] {
+        let mut statements = Vec::new();
+        for starts in [&[PAST][..], &[PAST, NONE, PAST, NONE]] {
+            let chain = Chain::store(&db, starts).await;
+            let signer = if by_owner {
+                &chain.keys[0]
+            } else {
+                chain.keys.last().unwrap()
+            };
+            let caps = uses(&chain.space);
+            let audience = did(&new_key());
+            let token = sign(signer, &audience, &caps, &[chain.leaf()], None, chain.end);
+            let root = Delegation::from_header_ser::<TinyCloudDelegation>(&token).unwrap();
+            let before = sent.load(std::sync::atomic::Ordering::SeqCst);
+            db.compute_root_issuer_holds_grant(&db.conn, &root.0)
+                .await
+                .unwrap();
+            statements.push(sent.load(std::sync::atomic::Ordering::SeqCst) - before);
+        }
+        assert!(statements[0] > 0);
+        assert_eq!(statements[0], statements[1], "signed by owner: {by_owner}");
+    }
+}
+
 /// A policy session and what it hands on sign their own start.
 async fn a_policy_profile_signs_its_start(db: Db) {
     let chain = Chain::store(&db, &[PAST]).await;
@@ -792,19 +1171,28 @@ async fn a_host_grant_waits_for_the_latest_start(db: Db) {
     for (starts, latest) in CHAINS {
         let chain = Chain::store(&db, starts).await;
         let (peer, start) = (chain.holder(), chain.base + latest);
+        let own_keys = Default::default();
         for (now, accepted) in [(chain.base, false), (start - 1, false), (start, true)] {
             let holds = crate::host_grant::authorizes_host(
                 &db.conn,
                 None,
                 None,
                 &chain.space,
+                &own_keys,
                 &peer,
                 chain.leaf(),
                 at(now),
             );
             assert_eq!(holds.await.unwrap(), accepted, "{starts:?}");
-            let candidates =
-                crate::host_grant::candidates(&db.conn, None, None, &chain.space, &peer, at(now));
+            let candidates = crate::host_grant::candidates(
+                &db.conn,
+                None,
+                None,
+                &chain.space,
+                &own_keys,
+                &peer,
+                at(now),
+            );
             assert_eq!(
                 candidates.await.unwrap().contains(&chain.leaf()),
                 accepted,
@@ -1442,7 +1830,8 @@ macro_rules! rules {
                     return;
                 };
                 eprintln!("{}", stringify!($rule));
-                $rule(database(schema.conn.clone()).await).await;
+                // On the heap: all of them inline do not fit a test's stack.
+                Box::pin($rule(database(schema.conn.clone()).await)).await;
             })*
         }
     };
@@ -1454,6 +1843,11 @@ rules! {
     an_inherited_start_holds_over_an_earlier_signed_one as sqlite_an_inherited_start_holds_over_an_earlier_signed_one,
     a_binding_issuer_waits_for_its_chain as sqlite_a_binding_issuer_waits_for_its_chain,
     an_owner_signed_binding_root_waits_for_its_cited_parents as sqlite_an_owner_signed_binding_root_waits_for_its_cited_parents,
+    an_owner_signed_binding_root_ends_with_its_cited_parents as sqlite_an_owner_signed_binding_root_ends_with_its_cited_parents,
+    an_owner_signed_binding_root_follows_a_renewed_parent as sqlite_an_owner_signed_binding_root_follows_a_renewed_parent,
+    registration_goes_by_the_cited_grant as sqlite_registration_goes_by_the_cited_grant,
+    a_longer_chain_takes_no_more_statements as sqlite_a_longer_chain_takes_no_more_statements,
+    a_holder_signed_binding_root_follows_every_grant_in_its_chain as sqlite_a_holder_signed_binding_root_follows_every_grant_in_its_chain,
     a_policy_profile_signs_its_start as sqlite_a_policy_profile_signs_its_start,
     every_use_waits_for_the_latest_start as sqlite_every_use_waits_for_the_latest_start,
     every_parent_has_to_have_started as sqlite_every_parent_has_to_have_started,

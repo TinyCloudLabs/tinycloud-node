@@ -307,6 +307,8 @@ use storage::{
 use tee::TeeContext;
 #[cfg(feature = "duckdb")]
 use tinycloud_core::duckdb::DuckDbService;
+#[cfg(not(feature = "duckdb"))]
+use tinycloud_core::space_purge_cache::DuckDbCacheStore;
 use tinycloud_core::{
     database_artifacts::{DatabaseArtifactRepository, SeaOrmDatabaseArtifactRepository},
     db_pool::PoolRecovery,
@@ -923,6 +925,15 @@ async fn reconcile_purge_ledger_inner(
                 repository,
             )
         }),
+        #[cfg(not(feature = "duckdb"))]
+        duckdb: Some(DuckDbCacheStore::new(
+            config
+                .storage
+                .duckdb
+                .path
+                .clone()
+                .context("storage.duckdb.path is not resolved")?,
+        )),
         sql_objects: space_purge_executor::PurgeSqlObjects::open(&config.storage).await?,
         encryption: None,
         at_rest_keyring: None,
@@ -1469,10 +1480,7 @@ async fn app_with_control_inner(
     // invitation key a dstack-keyed node actually signs with.
     let (column_encryption, webhook_encryption) =
         storage_keyrings(&key_setup, &tinycloud_config.column_encryption);
-    let hook_runtime = HookRuntime::new(
-        tinycloud_config.hooks.clone(),
-        key_setup.derive_key(hooks::HOOK_TICKET_KEY_CONTEXT),
-    );
+    let hook_runtime = HookRuntime::new(tinycloud_config.hooks.clone(), hooks::random_ticket_key());
     let signed_url_runtime =
         signed_urls::SignedUrlRuntime::new(key_setup.derive_key(b"tinycloud/kv/signed-urls"));
 
@@ -1594,6 +1602,7 @@ async fn app_with_control_inner(
     // fence answers without one.
     if !tinycloud_config.database.write_fence {
         tinycloud.start_artifact_inventory();
+        tinycloud.clear_own_retires().await?;
     }
     // TC-2871: with lifecycle on, every space data path consults the fence,
     // and the fence refuses all space traffic until reconciliation succeeds.
@@ -2120,7 +2129,8 @@ async fn app_with_control_inner(
         compute::NodeComputeSigner::derive_from_root(key_setup.as_bytes(), key_setup.node_did());
     let signing_quota_store =
         tinycloud_core::signing_keys::SigningQuotaStore::new(seed_conn.clone())
-            .with_sqlite_writer_lock(tinycloud.sqlite_writer_lock());
+            .with_sqlite_writer_lock(tinycloud.sqlite_writer_lock())
+            .with_renewal_identity(tinycloud.renewal_identity());
 
     // The pinned issuer set is built (and every set-load rule applied) whether
     // or not share-email is enabled; a violation stops the node from starting.
@@ -2168,6 +2178,15 @@ async fn app_with_control_inner(
                 sql: sql_service.clone(),
                 #[cfg(feature = "duckdb")]
                 duckdb: Some(duckdb_service.clone()),
+                #[cfg(not(feature = "duckdb"))]
+                duckdb: Some(DuckDbCacheStore::new(
+                    tinycloud_config
+                        .storage
+                        .duckdb
+                        .path
+                        .clone()
+                        .expect("resolved"),
+                )),
                 sql_objects: space_purge_executor::PurgeSqlObjects::open(&tinycloud_config.storage)
                     .await?,
                 encryption: Some(column_encryption),
@@ -2216,6 +2235,7 @@ async fn app_with_control_inner(
         tinycloud.clone(),
         staging_store.clone(),
         tinycloud_config.replication.clone(),
+        tinycloud_config.compute.clone(),
     )?;
     let archive_provider = validate_read_audit_archive_boot(&tinycloud_config, &at_rest_runtime)?;
     let archive_store = if tinycloud_config.retention.enabled

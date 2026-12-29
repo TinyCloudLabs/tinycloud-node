@@ -3,12 +3,15 @@
 //! A `tinycloud.space/host` delegation counts under the same chain rules as
 //! any delegated request: stored, unrevoked and in time along the whole
 //! chain, with no terminal ancestor and no signed-out key. The chain must
-//! also end at the space's owner, through ordinary delegations only.
+//! also end at the space's owner, through ordinary delegations only, none of
+//! them issued with a key this node derives itself.
 
 use crate::{
     auth_graph::{AuthGraphSnapshot, ChainTraversalError},
+    did_resolution::ed25519_public_key,
     encryption::ColumnEncryption,
     hash::Hash,
+    keys::Secrets,
     models::{abilities, delegation, invocation},
     renewal::RenewalNodeIdentity,
     types::{Caveats, Resource},
@@ -20,7 +23,10 @@ use sea_orm::{
     QuerySelect,
 };
 use time::OffsetDateTime;
-use tinycloud_auth::{identity::did_principal_matches, resource::SpaceId};
+use tinycloud_auth::{
+    identity::did_principal_matches, resource::SpaceId,
+    share_email_evidence::ed25519_did_key_from_public_key,
+};
 
 pub(crate) const HOST_ABILITY: &str = "tinycloud.space/host";
 
@@ -29,6 +35,89 @@ pub(crate) const HOST_ABILITY: &str = "tinycloud.space/host";
 const HOST_GRANT_PAGE_ROWS: u64 = 256;
 const MAX_HOST_GRANT_PAGES: u64 = 16;
 pub(crate) const MAX_HOST_GRANT_CHECKS: usize = 32;
+
+/// The keys this node derives itself for hosting a space: its own identity
+/// and the space's host key. The owner's grant to them makes this node a host
+/// of the space; it uses them neither as a peer nor to pass hosting on.
+#[derive(Default)]
+pub(crate) struct OwnHostKeys {
+    identity: Option<[u8; 32]>,
+    space_key: Option<[u8; 32]>,
+}
+
+async fn space_host_key<K: Secrets>(
+    secrets: &K,
+    space: &SpaceId,
+) -> Result<Option<[u8; 32]>, K::Error> {
+    Ok(secrets
+        .get_keypair(space)
+        .await?
+        .public()
+        .try_into_ed25519()
+        .ok()
+        .map(|key| key.to_bytes()))
+}
+
+/// Whether `did` names a key this node derives itself: `identity`, its own, or
+/// the host key of one of `spaces`.
+pub(crate) async fn is_own_key<K: Secrets>(
+    secrets: &K,
+    identity: [u8; 32],
+    did: &str,
+    spaces: impl Iterator<Item = &SpaceId>,
+) -> Result<bool, K::Error> {
+    let Some(key) = ed25519_public_key(did) else {
+        return Ok(false);
+    };
+    if key == identity {
+        return Ok(true);
+    }
+    for space in spaces {
+        if space_host_key(secrets, space).await? == Some(key) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+impl OwnHostKeys {
+    pub(crate) async fn derive<K: Secrets>(
+        secrets: &K,
+        space: &SpaceId,
+        identity: [u8; 32],
+    ) -> Result<Self, K::Error> {
+        Ok(Self {
+            identity: Some(identity),
+            space_key: space_host_key(secrets, space).await?,
+        })
+    }
+
+    fn holds(&self, did: &str) -> bool {
+        ed25519_public_key(did)
+            .is_some_and(|key| self.identity == Some(key) || self.space_key == Some(key))
+    }
+
+    /// Whether a link in the chain of the selected ability's delegation is
+    /// issued with one of these keys; `None` when there are none.
+    fn issue_a_link(&self) -> Option<SimpleExpr> {
+        let own = [self.identity, self.space_key]
+            .iter()
+            .flatten()
+            .filter_map(|key| ed25519_did_key_from_public_key(key).ok())
+            .map(|did| format!("'{did}'"))
+            .collect::<Vec<_>>();
+        (!own.is_empty()).then(|| {
+            Expr::cust(format!(
+                "EXISTS (WITH RECURSIVE own_chain(id) AS (SELECT ability.delegation \
+                 UNION SELECT p.parent FROM parent_delegation p \
+                 JOIN own_chain c ON p.child = c.id) \
+                 SELECT 1 FROM own_chain c JOIN delegation d ON d.id = c.id \
+                 WHERE d.delegator IN ({}))",
+                own.join(", ")
+            ))
+        })
+    }
+}
 
 /// Whether `resource` is exactly `space`'s host resource.
 pub(crate) fn is_host_resource(resource: &Resource, space: &SpaceId) -> bool {
@@ -51,16 +140,30 @@ pub(crate) fn is_unrestricted(caveats: &Caveats) -> bool {
         .all(|caveat| caveat.as_object().is_some_and(|fields| fields.is_empty()))
 }
 
+/// The spaces `info` grants hosting on.
+fn hosted_spaces(info: &DelegationInfo) -> impl Iterator<Item = &SpaceId> {
+    info.capabilities
+        .iter()
+        .filter(|cap| cap.ability.as_ref().as_ref() == HOST_ABILITY)
+        .filter_map(|cap| cap.resource.space())
+}
+
+/// Whether `info` grants hosting on a space and is issued with a key this
+/// node derives itself for it. The sessions this node signs grant no hosting.
+pub(crate) async fn is_issued_by_this_node<K: Secrets>(
+    secrets: &K,
+    identity: [u8; 32],
+    info: &DelegationInfo,
+) -> Result<bool, K::Error> {
+    Ok(hosted_spaces(info).next().is_some()
+        && is_own_key(secrets, identity, &info.delegator, hosted_spaces(info)).await?)
+}
+
 /// Whether a delegation from a peer's log may be stored as far as hosting is
 /// concerned: a host grant is an ordinary delegation, and one without a
 /// parent comes from the space's owner.
 pub(crate) fn may_replicate(info: &DelegationInfo) -> bool {
-    let mut hosted = info
-        .capabilities
-        .iter()
-        .filter(|cap| cap.ability.as_ref().as_ref() == HOST_ABILITY)
-        .filter_map(|cap| cap.resource.space())
-        .peekable();
+    let mut hosted = hosted_spaces(info).peekable();
     if hosted.peek().is_none() {
         return true;
     }
@@ -110,17 +213,19 @@ fn chain_has_not_ended(backend: DbBackend, renewals: bool, now: OffsetDateTime) 
 
 /// The stored delegations that may let `peer_did` host `space` at `now`, to
 /// be checked with [`authorizes_host`]: at most [`MAX_HOST_GRANT_CHECKS`],
-/// those stored last first. One that has ended anywhere in its chain, or that
-/// its own row rules out, is not among them.
+/// those stored last first, after them those with a link issued with one of
+/// `own_keys`. One that has ended anywhere in its chain, or that its own row
+/// rules out, is not among them.
 pub(crate) async fn candidates<C: ConnectionTrait>(
     db: &C,
     encryption: Option<&ColumnEncryption>,
     renewal_identity: Option<&RenewalNodeIdentity>,
     space: &SpaceId,
+    own_keys: &OwnHostKeys,
     peer_did: &str,
     now: OffsetDateTime,
 ) -> Result<Vec<Hash>, DbErr> {
-    let query = delegation::Entity::find()
+    let mut query = delegation::Entity::find()
         .find_also_related(abilities::Entity)
         .filter(delegation::Column::Delegatee.eq(peer_did))
         .filter(abilities::Column::Ability.eq(HOST_ABILITY))
@@ -129,7 +234,11 @@ pub(crate) async fn candidates<C: ConnectionTrait>(
             db.get_database_backend(),
             renewal_identity.is_some(),
             now,
-        ))
+        ));
+    if let Some(own_link) = own_keys.issue_a_link() {
+        query = query.order_by(own_link, Order::Asc);
+    }
+    let query = query
         .order_by_with_nulls(
             delegation::Column::FirstSeenAt,
             Order::Desc,
@@ -149,7 +258,7 @@ pub(crate) async fn candidates<C: ConnectionTrait>(
             .await?;
         let last = (rows.len() as u64) < HOST_GRANT_PAGE_ROWS;
         for (row, ability) in rows {
-            if ability.is_some_and(|ability| covers(space, encryption, &row, &ability))
+            if ability.is_some_and(|ability| covers(space, own_keys, encryption, &row, &ability))
                 && !found.contains(&row.id)
             {
                 found.push(row.id);
@@ -166,9 +275,10 @@ pub(crate) async fn candidates<C: ConnectionTrait>(
 }
 
 /// Whether `row`, through `ability`, passes on hosting `space` as an ordinary
-/// delegation without restrictions.
+/// delegation without restrictions, issued with none of `own_keys`.
 fn covers(
     space: &SpaceId,
+    own_keys: &OwnHostKeys,
     encryption: Option<&ColumnEncryption>,
     row: &delegation::Model,
     ability: &abilities::Model,
@@ -177,6 +287,7 @@ fn covers(
         && is_host_resource(&ability.resource, space)
         && is_unrestricted(&ability.caveats)
         && !delegation::model_has_profile(row, encryption)
+        && !own_keys.holds(&row.delegator)
 }
 
 /// Whether nothing in the chain of `id` is revoked, out of time or signed
@@ -206,11 +317,13 @@ fn in_force(graph: &AuthGraphSnapshot, id: Hash, now: OffsetDateTime) -> bool {
 }
 
 /// Whether the stored delegation `id` lets `peer_did` host `space` at `now`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn authorizes_host<C: ConnectionTrait>(
     db: &C,
     encryption: Option<&ColumnEncryption>,
     renewal_identity: Option<&RenewalNodeIdentity>,
     space: &SpaceId,
+    own_keys: &OwnHostKeys,
     peer_did: &str,
     id: Hash,
     now: OffsetDateTime,
@@ -236,7 +349,7 @@ pub(crate) async fn authorizes_host<C: ConnectionTrait>(
         return Ok(false);
     }
     let covers = |row: &delegation::Model, ability: &abilities::Model| {
-        covers(space, encryption, row, ability)
+        covers(space, own_keys, encryption, row, ability)
     };
     let owner = space.did().to_string();
     if !graph.has_covering_chain([id], covers, |row| {

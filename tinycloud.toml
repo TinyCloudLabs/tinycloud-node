@@ -45,6 +45,9 @@ cors = true
     ## "off" restores the earlier rule that write also suffices for those
     ## statements; the release's other restrictions apply in every mode. See docs/sql-schema-authority.md.
     # ddl_requires_schema = "enforce"
+    ## DuckDB runs only in a build with the `duckdb` feature. Other builds accept
+    ## these settings, keep the files under `path`, and delete a space's files
+    ## with the space.
     # [global.storage.duckdb]
     # path = "./data/duckdb"
     ## DuckDB disk bounds (TC-2917). Unset, both default on only with chunked

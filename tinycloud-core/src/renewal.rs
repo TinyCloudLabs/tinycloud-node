@@ -450,7 +450,13 @@ pub fn renewal_identity_from_seed_at_epoch(seed: [u8; 32], epoch: u64) -> (Strin
 }
 
 pub fn is_renewer_did(secret: &StaticSecret, did: &str) -> bool {
-    renewal_identity(secret).0 == did
+    is_renewal_key(secret.derive_key(RENEWER_KEY_CONTEXT), did)
+}
+
+/// Whether `did` names the renewal key of `seed`.
+pub(crate) fn is_renewal_key(seed: [u8; 32], did: &str) -> bool {
+    crate::did_resolution::ed25519_public_key(did)
+        .is_some_and(|key| key == renewal_identity_from_seed(seed).2)
 }
 
 pub fn is_renewal_capability(ability: &str, resource: &str, original_cid: &str) -> bool {
@@ -1558,23 +1564,27 @@ pub(crate) async fn issue_stamp<C: TransactionTrait + ConnectionTrait>(
     identity: &RenewalNodeIdentity,
     encryption: Option<&ColumnEncryption>,
 ) -> Result<StampRecord, RenewalStoreError> {
-    issue_stamp_at(
-        conn,
-        request,
-        secret,
-        identity,
-        verifier_now().unix_timestamp(),
-        encryption,
-    )
-    .await
+    issue_stamp_inner(conn, request, secret, identity, None, encryption).await
 }
 
+#[cfg(test)]
 async fn issue_stamp_at<C: TransactionTrait + ConnectionTrait>(
     conn: &C,
     request: StampIssue,
     secret: &StaticSecret,
     identity: &RenewalNodeIdentity,
     now: i64,
+    encryption: Option<&ColumnEncryption>,
+) -> Result<StampRecord, RenewalStoreError> {
+    issue_stamp_inner(conn, request, secret, identity, Some(now), encryption).await
+}
+
+async fn issue_stamp_inner<C: TransactionTrait + ConnectionTrait>(
+    conn: &C,
+    request: StampIssue,
+    secret: &StaticSecret,
+    identity: &RenewalNodeIdentity,
+    now_override: Option<i64>,
     encryption: Option<&ColumnEncryption>,
 ) -> Result<StampRecord, RenewalStoreError> {
     let (_, original) = canonical_cid(&request.original_cid)?;
@@ -1584,6 +1594,8 @@ async fn issue_stamp_at<C: TransactionTrait + ConnectionTrait>(
             return Err(RenewalStoreError::Paused);
         }
         lock_original(&tx, &original).await?;
+        // A stamp extends a grant still in force once its original is locked.
+        let now = now_override.unwrap_or_else(|| verifier_now().unix_timestamp());
         if request.replay_expires_at <= now {
             return Err(RenewalStoreError::InvalidInput);
         }
@@ -1781,7 +1793,7 @@ pub(crate) fn original_lock_key(original: &Hash) -> i64 {
     i64::from_be_bytes(bytes.as_ref()[..8].try_into().unwrap())
 }
 
-async fn lock_original<C: ConnectionTrait>(
+pub(crate) async fn lock_original<C: ConnectionTrait>(
     tx: &C,
     original: &Hash,
 ) -> Result<(), RenewalStoreError> {

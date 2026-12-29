@@ -57,6 +57,9 @@ pub enum AtRestStoreError {
     /// The sealed object failed authentication or does not match its header.
     #[error("stored object failed integrity checks: {0}")]
     Integrity(&'static str),
+    /// Reading the header failed before it could be checked.
+    #[error("could not read the sealed object header")]
+    HeaderIo(#[source] std::io::Error),
     /// A well-formed header of a later format generation. Unauthenticated, so
     /// it is a hard error like an integrity failure.
     #[error("unsupported at-rest format version {0}")]
@@ -78,6 +81,7 @@ impl AtRestStoreError {
             Self::Unavailable(_) | Self::KeyStore(_) => Status::ServiceUnavailable,
             Self::KeyInconsistent(_)
             | Self::Integrity(_)
+            | Self::HeaderIo(_)
             | Self::Unsupported(_)
             | Self::LegacyRefused
             | Self::Internal(_) => Status::InternalServerError,
@@ -457,10 +461,19 @@ fn identity<'a>(space: &'a str, hash: &'a Hash) -> BlobIdentity<'a> {
 /// Reads and parses the header at the start of a sealed object.
 pub async fn read_header<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Header, AtRestStoreError> {
     let mut b = [0u8; HEADER_LEN];
-    reader
-        .read_exact(&mut b)
-        .await
-        .map_err(|_| AtRestStoreError::Integrity("object shorter than its header"))?;
+    let mut remaining = b.as_mut_slice();
+    while !remaining.is_empty() {
+        let n = reader
+            .read(remaining)
+            .await
+            .map_err(AtRestStoreError::HeaderIo)?;
+        if n == 0 {
+            return Err(AtRestStoreError::Integrity(
+                "object shorter than its header",
+            ));
+        }
+        remaining = &mut remaining[n..];
+    }
     Ok(Header::parse(&b)?)
 }
 

@@ -160,7 +160,6 @@ async fn postgres_filesystem_executor_drains_defers_claims_and_resumes_exact_pre
         blocks: &blocks,
         ledger: &ledger,
         sql: &sql,
-        #[cfg(feature = "duckdb")]
         duckdb: None,
         sql_objects: Some(SqlPurgeStore::FileSystem(&sql_store)),
         keys: &keys,
@@ -238,7 +237,6 @@ async fn postgres_filesystem_executor_drains_defers_claims_and_resumes_exact_pre
         blocks: &blocks,
         ledger: &ledger,
         sql: &resumed_sql,
-        #[cfg(feature = "duckdb")]
         duckdb: None,
         sql_objects: Some(SqlPurgeStore::FileSystem(&sql_store)),
         keys: &keys,
@@ -536,7 +534,6 @@ async fn postgres_space_purge_during_store_master_clears_db_objects_local_and_ga
         blocks: &blocks,
         ledger: &ledger,
         sql: &sql,
-        #[cfg(feature = "duckdb")]
         duckdb: None,
         sql_objects: Some(SqlPurgeStore::FileSystem(&sql_store)),
         keys: &keys,

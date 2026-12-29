@@ -79,8 +79,14 @@ struct Node {
 }
 impl Node {
     async fn new(registry: Option<&Registry>, seed: u8) -> Result<Self> {
+        Self::start(registry, seed, false).await
+    }
+
+    async fn start(registry: Option<&Registry>, seed: u8, replication: bool) -> Result<Self> {
         let dir = tempfile::tempdir()?;
         let mut config = tinycloud::config::Config::default();
+        config.replication.enabled = replication;
+        config.replication.poll_interval_ms = 3_600_000;
         config.storage.datadir = dir.path().into();
         config.storage.database = Some("sqlite::memory:".into());
         config.keys = serde_json::from_value(
@@ -753,5 +759,42 @@ async fn registry_lists_a_node_only_while_the_record_names_it_for_the_space() ->
     );
     let fresh = Node::new(Some(&registry), 74).await?;
     assert_eq!(registry_lists(&fresh, &wallet.space).await, Some(false));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_registry_listed_node_can_pull_without_a_stored_host_grant() -> Result<()> {
+    use tinycloud_core::host_log::sign_peer_pull_ucan;
+
+    let wallet = Wallet::new()?;
+    let registry = Registry::new().await?;
+    let node = Node::start(Some(&registry), 47, true).await?;
+    let other = Node::new(None, 48).await?;
+    wallet.publish(
+        &registry,
+        &[&node, &other],
+        Some((&other, "read-write")),
+        None,
+        1,
+    )?;
+    let other_core = other
+        .client
+        .rocket()
+        .state::<tinycloud::TinyCloud>()
+        .unwrap();
+    let pull = sign_peer_pull_ucan(other_core.host_signer(), &node.did, &wallet.space, 60)
+        .map_err(anyhow::Error::msg)?;
+    let response = node
+        .client
+        .get(format!("/replication/spaces/{}/head", wallet.space))
+        .header(Header::new("Authorization", format!("Bearer {pull}")))
+        .dispatch()
+        .await;
+    assert_eq!(
+        response.status(),
+        Status::Ok,
+        "{:?}",
+        response.into_string().await
+    );
     Ok(())
 }

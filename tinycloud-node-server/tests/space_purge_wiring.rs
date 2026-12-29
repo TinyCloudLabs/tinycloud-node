@@ -164,7 +164,7 @@ fn acceptance(keys: &LedgerKeys, space: &SpaceId, purge_id: &str, age: i64) -> L
             OffsetDateTime::now_utc().unix_timestamp() - age,
         )
         .unwrap();
-    let mut prefixes = vec![
+    let prefixes = [
         (
             PrefixStoreKind::KvFileSystem,
             format!("{}/{}/", space.suffix(), space.name()),
@@ -174,10 +174,8 @@ fn acceptance(keys: &LedgerKeys, space: &SpaceId, purge_id: &str, age: i64) -> L
             SqlPhysicalPrefix::for_space(space).as_str().to_owned(),
         ),
         (PrefixStoreKind::SqliteCache, format!("{space}/")),
+        (PrefixStoreKind::DuckDbCache, format!("{space}/")),
     ];
-    prefixes.extend(
-        cfg!(feature = "duckdb").then(|| (PrefixStoreKind::DuckDbCache, format!("{space}/"))),
-    );
     let prefixes = prefixes
         .into_iter()
         .map(|(kind, prefix)| keys.prefix_hmac(KEY_ID, kind.as_str(), &prefix).unwrap())
@@ -521,6 +519,97 @@ async fn lifecycle_on_accepts_a_purge_that_the_spawned_worker_completes() {
         status.into_json::<PurgeResponse>().await.unwrap().state,
         "complete"
     );
+}
+
+/// The acceptance of an earlier build names the DuckDB store. The next start
+/// resumes that purge and completes it: the space's DuckDB rows and local
+/// files are gone, and another space keeps its artifact and retained files.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_purge_accepted_before_the_start_removes_the_spaces_duckdb_rows_and_files() {
+    let Some((url, db)) = scoped_postgres("a_purge_accepted_before_the_start").await else {
+        return;
+    };
+    Migrator::up(&db, None).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let keys_json = ledger_keys_json();
+    let figment = figment(&node_config(dir.path(), &url), Some(&keys_json));
+    let (_, ledger_root) = resolved_paths(&figment);
+    let cache = tinycloud::resolve_runtime_config(&figment.extract::<Config>().unwrap())
+        .unwrap()
+        .storage
+        .duckdb
+        .path
+        .unwrap();
+    let (_, owner) = new_owner();
+    let spaces: [SpaceId; 2] =
+        ["app", "other"].map(|name| format!("tinycloud:{}:{name}", &owner[4..]).parse().unwrap());
+    let [local, other_local] = spaces.each_ref().map(|space| {
+        let folder = Path::new(&cache).join(space.to_string());
+        std::fs::create_dir_all(folder.join("main.duckdb.tmp")).unwrap();
+        std::fs::write(folder.join("main.duckdb"), b"database").unwrap();
+        std::fs::write(folder.join("main.duckdb.wal"), b"wal").unwrap();
+        std::fs::write(folder.join("main.duckdb.tmp/block"), b"spill").unwrap();
+        folder
+    });
+    for space in &spaces {
+        insert_space(&db, space).await;
+        db.execute(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "INSERT INTO database_artifact
+             (service,space,name,revision,content_hash,payload,size_bytes,backend,storage_mode,
+              created_at,updated_at,checkpoint_size_bytes,checkpoint_content_hash,delta_size_bytes,frozen)
+             VALUES ('duckdb',$1,'main',1,'hash','\\x07',1,'duckdb','database-blob',
+              '2026-12-01T00:00:00Z','2026-12-01T00:00:00Z',1,'hash',0,false)",
+            [space.to_string().into()],
+        ))
+        .await
+        .unwrap();
+    }
+    let [target, other] = &spaces;
+    let purge_id = uuid::Uuid::new_v4().to_string();
+    let keys = LedgerKeys::from_config(keys_json).unwrap();
+    publish(&ledger_root, &acceptance(&keys, target, &purge_id, 600)).await;
+
+    let _client = Client::tracked(tinycloud::app(&figment).await.unwrap())
+        .await
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(120);
+    while count(
+        &db,
+        &format!(
+            "SELECT count(*) FROM space_purge_job WHERE purge_id='{purge_id}' AND phase='complete'"
+        ),
+    )
+    .await
+        == 0
+    {
+        assert!(
+            Instant::now() < deadline,
+            "the resumed purge did not complete"
+        );
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    assert!(!local.exists());
+    assert_eq!(
+        std::fs::read(other_local.join("main.duckdb")).unwrap(),
+        b"database"
+    );
+    assert_eq!(
+        std::fs::read(other_local.join("main.duckdb.wal")).unwrap(),
+        b"wal"
+    );
+    let left = db
+        .query_all(Statement::from_string(
+            DbBackend::Postgres,
+            "SELECT space FROM database_artifact WHERE service='duckdb'",
+        ))
+        .await
+        .unwrap();
+    let left: Vec<String> = left
+        .iter()
+        .map(|row| row.try_get_by_index(0).unwrap())
+        .collect();
+    assert_eq!(left, [other.to_string()]);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

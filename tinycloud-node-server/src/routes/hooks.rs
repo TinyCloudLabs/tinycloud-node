@@ -3299,16 +3299,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn hook_events_refuses_tickets_minted_under_the_pre_fix_key() -> Result<()> {
-        let node = StaticSecret::new(vec![5u8; 32]).unwrap();
-        let pre_fix = HookRuntime::new(
-            HooksConfig::default(),
-            node.derive_key(b"tinycloud/hooks/tickets"),
-        );
-        let current = HookRuntime::new(
-            HooksConfig::default(),
-            node.derive_key(crate::hooks::HOOK_TICKET_KEY_CONTEXT),
-        );
+    async fn hook_events_refuses_tickets_signed_with_another_key() -> Result<()> {
+        let other = HookRuntime::new(HooksConfig::default(), [5; 32]);
+        let current = HookRuntime::new(HooksConfig::default(), [6; 32]);
         let now = OffsetDateTime::now_utc().unix_timestamp();
         let claims = HookTicketClaims {
             v: 2,
@@ -3324,7 +3317,7 @@ mod tests {
             parent_exp: now + 60,
             authorizing_delegations: Vec::new(),
         };
-        let stale = pre_fix.sign_ticket(&claims).unwrap();
+        let stale = other.sign_ticket(&claims).unwrap();
         assert!(current
             .verify_ticket(&current.sign_ticket(&claims).unwrap())
             .is_ok());

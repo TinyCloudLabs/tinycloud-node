@@ -1041,3 +1041,102 @@ async fn postgres_enable_receipt_cannot_outlive_a_competing_revocation() {
             .unwrap();
     }
 }
+
+/// A resume waits for a retire of its signer that is not committed yet, and
+/// then sees it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn postgres_a_resume_waits_for_a_retire_in_flight() {
+    use tinycloud_core::{
+        models::session_retire,
+        sea_orm::{Database, EntityTrait, Set, TransactionTrait},
+    };
+    let test = "postgres_a_resume_waits_for_a_retire_in_flight";
+    let Some(url) = common::postgres_test_url(test) else {
+        return;
+    };
+    let admin = Database::connect(&url).await.unwrap();
+    let schema = format!(
+        "renewal_retire_{}_{}",
+        std::process::id(),
+        time::OffsetDateTime::now_utc().unix_timestamp_nanos()
+    );
+    admin
+        .execute_unprepared(&format!("CREATE SCHEMA {schema}"))
+        .await
+        .unwrap();
+    let mut shared = reqwest::Url::parse(&url).unwrap();
+    shared
+        .query_pairs_mut()
+        .append_pair("options", &format!("-c search_path={schema}"));
+    let f = std::sync::Arc::new(fixture(Some(shared.as_str()), 0x11).await);
+    let signer = key().1;
+    let stopped = f
+        .request(
+            Some(f.auth("stop-renewal", Some(1), "stop")),
+            &f.body(Some(1)),
+        )
+        .await;
+    assert_eq!(stopped.0, Status::Ok);
+
+    for (commit, status, state) in [
+        (false, Status::Ok, "active"),
+        (true, Status::Forbidden, "stopped"),
+    ] {
+        let generation = f.snapshot().await["generation"].as_u64().unwrap();
+        let lock = session_retire::lock_key(&signer);
+        let conn = f.db().connection();
+        let tx = conn.begin().await.unwrap();
+        tx.execute(Statement::from_sql_and_values(
+            tinycloud_core::sea_orm::DatabaseBackend::Postgres,
+            "SELECT pg_advisory_xact_lock($1)",
+            [lock.into()],
+        ))
+        .await
+        .unwrap();
+        let now = session_retire::stored_now();
+        session_retire::Entity::insert(session_retire::ActiveModel {
+            did: Set(signer.clone()),
+            retired_at: Set(now),
+            expires_at: Set(now + time::Duration::hours(3)),
+        })
+        .exec_without_returning(&tx)
+        .await
+        .unwrap();
+        let resume = tokio::spawn({
+            let f = f.clone();
+            async move {
+                let auth = f.auth(
+                    "enable-renewal",
+                    Some(generation),
+                    &format!("resume-{commit}"),
+                );
+                f.request(Some(auth), &f.body(Some(generation))).await
+            }
+        });
+        wait_for_lock_waiters(conn, lock, 1).await;
+        assert!(!resume.is_finished());
+        if commit {
+            tx.commit().await.unwrap();
+        } else {
+            tx.rollback().await.unwrap();
+        }
+        let answer = resume.await.unwrap();
+        assert_eq!(answer.0, status, "{}", answer.1);
+        assert_eq!(f.snapshot().await["state"], state);
+        if !commit {
+            let stop = f.auth("stop-renewal", Some(generation + 1), "stop-again");
+            let stopped = f.request(Some(stop), &f.body(Some(generation + 1))).await;
+            assert_eq!(stopped.0, Status::Ok);
+        }
+    }
+    f.db()
+        .connection()
+        .sea_orm_connection()
+        .get_postgres_connection_pool()
+        .close()
+        .await;
+    admin
+        .execute_unprepared(&format!("DROP SCHEMA {schema} CASCADE"))
+        .await
+        .unwrap();
+}

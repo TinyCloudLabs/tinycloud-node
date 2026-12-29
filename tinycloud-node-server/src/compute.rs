@@ -1104,7 +1104,7 @@ pub async fn present_credential_with_signing_service(
                             expires_at_unix: None,
                         }];
                         let out = quota_store
-                            .consume_all(&owner_did, &charges, now_secs)
+                            .consume_all(&owner_did, &BTreeSet::new(), &charges, now_secs)
                             .await
                             .map_err(|e| CredentialBindingError::Refused(e.to_string()));
                         let _ = reply.send(out);

@@ -117,8 +117,14 @@ struct Fixture {
 
 impl Fixture {
     async fn new() -> Result<Self> {
-        let (tempdir, tinycloud) = test_tinycloud().await?;
-        let conn = tinycloud.readable().await?;
+        Self::on(Database::connect(ConnectOptions::new("sqlite::memory:".to_string())).await?).await
+    }
+
+    async fn on(db: tinycloud_core::sea_orm::DatabaseConnection) -> Result<Self> {
+        let tempdir = TempDir::new()?;
+        let storage = NodeFileSystemConfig::new(tempdir.path()).open().await?;
+        let tinycloud = TinyCloud::new(db.into(), Either::B(storage), node_secret()).await?;
+        let conn = tinycloud_core::sea_orm::TransactionTrait::begin(tinycloud.connection()).await?;
         Ok(Self {
             tempdir,
             tinycloud,
@@ -210,6 +216,10 @@ impl Fixture {
         }
         Ok(())
     }
+}
+
+fn node_secret() -> StaticSecret {
+    StaticSecret::new(vec![0u8; 32]).unwrap()
 }
 
 struct Served {
@@ -910,3 +920,87 @@ async fn issued_refuses_extra_capabilities_and_query_or_fragment_resources() -> 
 // SIWE message, not a UCAN). `issued_principal_accepts_a_did_pkh_invoker_for_its_own_did_only`
 // and `issued_page_lists_a_did_pkh_issuers_own_rows` in `tinycloud-core`
 // cover it.
+
+/// The owner of a space and an agent that may host it list what they issued.
+async fn owner_and_hosting_agent_list_what_they_issued(
+    db: tinycloud_core::sea_orm::DatabaseConnection,
+) -> Result<()> {
+    let fixture = Fixture::on(db).await?;
+    let (owner, agent) = (Agent::new()?, Agent::new()?);
+    let recipient = "did:key:zIssuedRecipient";
+    let space = SpaceId::new(owner.did.parse::<DIDBuf>()?, "files".parse()?)?;
+    for did in [owner.did.as_str(), agent.did.as_str(), recipient] {
+        fixture.actor(did).await?;
+    }
+    let hosting = fixture
+        .delegation(
+            "hosting",
+            &owner.did,
+            &agent.did,
+            1_700_000_000,
+            Resource::TinyCloud(space.to_resource("space".parse()?, None, None, None)),
+            "tinycloud.space/host",
+        )
+        .await?;
+    let mut issued = Vec::new();
+    for (label, issuer) in [("owner", &owner), ("agent", &agent)] {
+        issued.push(
+            fixture
+                .delegation(
+                    &format!("issued-by-{label}"),
+                    &issuer.did,
+                    recipient,
+                    1_700_000_001,
+                    kv_resource(&owner.did, "notes")?,
+                    "tinycloud.kv/get",
+                )
+                .await?,
+        );
+    }
+    let fixture = fixture.serve().await?;
+
+    for (key, expected) in [
+        (&owner, vec![hosting, issued[0]]),
+        (&agent, vec![issued[1]]),
+    ] {
+        let (status, text) = fixture
+            .query(
+                key.header(&key.list_resource(&key.did)?, "own-rows", vec![])?,
+                serde_json::json!({ "direction": "issued" }),
+            )
+            .await;
+        assert_eq!(status, Status::Ok, "{text}");
+        assert_eq!(page_cids(&text)?, cids(&expected));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn owner_and_hosting_agent_list_what_they_issued_on_sqlite() -> Result<()> {
+    owner_and_hosting_agent_list_what_they_issued(
+        Database::connect(ConnectOptions::new("sqlite::memory:".to_string())).await?,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn postgres_owner_and_hosting_agent_list_what_they_issued() -> Result<()> {
+    use tinycloud_core::sea_orm::ConnectionTrait as _;
+    let test = "postgres_owner_and_hosting_agent_list_what_they_issued";
+    let Some(url) = crate::test_support::postgres_test_url(test) else {
+        return Ok(());
+    };
+    let admin = Database::connect(&url).await?;
+    let schema = format!("issued_{}", uuid::Uuid::new_v4().simple());
+    admin
+        .execute_unprepared(&format!("CREATE SCHEMA {schema}"))
+        .await?;
+    let mut options = ConnectOptions::new(url);
+    options.set_schema_search_path(schema.clone());
+    let result =
+        owner_and_hosting_agent_list_what_they_issued(Database::connect(options).await?).await;
+    admin
+        .execute_unprepared(&format!("DROP SCHEMA {schema} CASCADE"))
+        .await?;
+    result
+}
