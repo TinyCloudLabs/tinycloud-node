@@ -290,8 +290,8 @@ impl WriteProbe {
     }
 }
 
-/// Test seams at the commit boundary. A seam only observes: the kill -9
-/// tests abort the process from one.
+/// Test seams at the commit boundary and at the end of an actor. A seam only
+/// observes: the kill -9 tests abort the process from one.
 #[derive(Clone, Default)]
 pub struct CommitSeams {
     /// After every check passed, immediately before COMMIT.
@@ -301,6 +301,8 @@ pub struct CommitSeams {
     pub after_commit: Option<Arc<dyn Fn() + Send + Sync>>,
     /// Just before the actor sends its response.
     pub before_response: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// After an actor took its last message, before it closes its connection.
+    pub before_close: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl std::fmt::Debug for CommitSeams {

@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.26.66](https://github.com/TinyCloudLabs/tinycloud-node/compare/v1.26.65...v1.26.66) - 2026-12-29
+
+### Fixed
+
+- *(sql)* A database's old connection is closed before a new one opens it. No migration, no new setting
+
 ## [1.26.65](https://github.com/TinyCloudLabs/tinycloud-node/compare/v1.26.64...v1.26.65) - 2026-12-27
 
 ### Changed

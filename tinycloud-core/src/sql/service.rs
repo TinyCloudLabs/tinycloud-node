@@ -3925,6 +3925,99 @@ mod tests {
         }
     }
 
+    /// A retired actor stays registered until its connection is closed, and
+    /// answers only then, so its replacement never starts beside it. A request
+    /// that already waits for it fails without running.
+    #[tokio::test]
+    async fn a_retired_actor_closes_before_its_replacement_starts() {
+        let repo = artifact_repository().await;
+        let cache = TempDir::new().unwrap();
+        let (closing, mut at_close) = tokio::sync::mpsc::unbounded_channel();
+        let (go_on, held) = std::sync::mpsc::channel::<()>();
+        let held = std::sync::Mutex::new(held);
+        let service = SqlService::new(cache.path().to_string_lossy().to_string(), 0, repo)
+            .with_durability(DurabilityPolicy {
+                seams: crate::sql::durability::CommitSeams {
+                    before_close: Some(Arc::new(move || {
+                        let _ = closing.send(());
+                        let _ = held.lock().unwrap().recv();
+                    })),
+                    ..Default::default()
+                },
+                ..Default::default()
+            });
+        let space = test_space_id("sql-retired-closes-first");
+        let key = (space.to_string(), "main".to_string());
+        let registered = || service.databases.get(&key).map(|handle| handle.clone());
+        seeded_items(&service, &space).await;
+
+        for (round, failures) in [
+            &crate::sql::database::RESET_FAILURES,
+            &crate::sql::database::OPEN_TRANSACTIONS,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let retired = registered().unwrap();
+            failures.lock().unwrap().push(key.clone());
+            let request = tokio::spawn({
+                let (service, space) = (service.clone(), space.clone());
+                async move {
+                    let sql = ddl("PRAGMA user_version = 5");
+                    let ability = "tinycloud.sql/admin".to_string();
+                    service.execute(&space, "main", sql, None, ability).await
+                }
+            });
+            at_close.recv().await.unwrap();
+            failures.lock().unwrap().retain(|failing| *failing != key);
+
+            // Its connection is still open here.
+            assert!(
+                registered().is_some_and(|handle| handle.is_same_actor(&retired)),
+                "a retired actor left the registry with its connection open"
+            );
+            let waiting = tokio::spawn({
+                let retired = retired.clone();
+                async move {
+                    let sql = ddl("INSERT INTO items (name) VALUES ('waiting')");
+                    let ability = "tinycloud.sql/write".to_string();
+                    retired
+                        .execute(sql, None, ability, GrowthPolicy::Allow)
+                        .await
+                }
+            });
+            while retired.queued() == 0 {
+                tokio::task::yield_now().await;
+            }
+            let next = tokio::spawn({
+                let (service, space) = (service.clone(), space.clone());
+                async move {
+                    let sql = ddl("INSERT INTO items (name) VALUES ('next')");
+                    let ability = "tinycloud.sql/write".to_string();
+                    service.execute(&space, "main", sql, None, ability).await
+                }
+            });
+            for _ in 0..100 {
+                tokio::task::yield_now().await;
+            }
+            assert!(!request.is_finished() && !waiting.is_finished() && !next.is_finished());
+
+            go_on.send(()).unwrap();
+            assert!(matches!(
+                request.await.unwrap(),
+                Err(SqlError::Internal(reason)) if reason.starts_with("SQL connection")
+            ));
+            assert!(matches!(
+                waiting.await.unwrap(),
+                Err(SqlError::Internal(reason)) if reason == "Database actor dropped response"
+            ));
+            next.await.unwrap().unwrap();
+            assert!(registered().is_some_and(|handle| !handle.is_same_actor(&retired)));
+            // 'kept' and one 'next' for each round: 'waiting' never ran.
+            assert_eq!(table_count(&service, &space).await, 2 + round as i64);
+        }
+    }
+
     /// TC-626: on a full space, writes that cannot grow the database run and
     /// a growing write is undone. Covers both an in-memory database and one
     /// promoted to a WAL-backed file (threshold 0), which is what large
