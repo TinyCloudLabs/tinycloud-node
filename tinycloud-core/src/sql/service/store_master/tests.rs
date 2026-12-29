@@ -2219,7 +2219,23 @@ async fn setting_a_pragma_value_needs_a_valid_write_lease_and_reporting_it_does_
         ("no-deadline", no_deadline),
     ] {
         let rig = Rig::new(&format!("pragma-fence-{label}")).await;
-        rig.create_working_copy(10);
+        let cutting_over = matches!(access, ModeAccess::CuttingOver);
+        if cutting_over {
+            // Cutover starts from a saved PostgreSQL artifact, not an
+            // otherwise unclaimed store-master working copy.
+            let pg = SqlService::new(rig.base(), 0, rig.repo.clone());
+            run(&pg, &rig.space, "CREATE TABLE t(i INTEGER)")
+                .await
+                .unwrap();
+            pg.handle(&rig.space, DB)
+                .await
+                .unwrap()
+                .shutdown()
+                .await
+                .unwrap();
+        } else {
+            rig.create_working_copy(10);
+        }
         let sink = Arc::new(ProbeSink::default());
         let service = fixed(&rig, sink.clone(), access, true);
 
@@ -2231,11 +2247,13 @@ async fn setting_a_pragma_value_needs_a_valid_write_lease_and_reporting_it_does_
             );
         }
         assert_eq!(file_user_version(&rig.main_path()), 0, "{label}");
-        assert_eq!(
-            validate_working_copy(&rig.main_path()).unwrap(),
-            10,
-            "{label}"
-        );
+        if !cutting_over {
+            assert_eq!(
+                validate_working_copy(&rig.main_path()).unwrap(),
+                10,
+                "{label}"
+            );
+        }
         assert!(sink.notices().is_empty(), "{label}");
 
         // The reporting form is a read and is still served.

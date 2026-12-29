@@ -50,8 +50,8 @@ checks failed: `[today]` and `[volume]` "before any restart" (0 files) and `[vol
 "after a recreate" (0 files). The probe was right (`docker cp` of `/data/sql` found 3 files
 after each SIGKILL leg, so the path and tool work) and the node was doing what its
 code says: `database.rs` opens a database as `StorageMode::InMemory` unless its file
-already exists, and promotes it to a file only above `memory_threshold` (10 MiB by default,
-`config.rs` `default_sql_memory_threshold`). The drill's database is a few KiB, so it is
+already exists, and promotes it to a file only above `memory_threshold` (10 MiB by default)
+and after its first successful save. The drill's database is a few KiB, so it is
 never promoted to a file. Why files showed up after the SIGKILL legs is an INFERENCE
 from the log's counts (0 before the first restart, 3 after each SIGKILL leg, which
 followed a read that re-hydrated the database from Postgres into `/data/sql`): I did not

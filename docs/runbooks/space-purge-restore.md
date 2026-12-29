@@ -77,6 +77,8 @@ If any check in steps 2-4 fails, stop. Keep the node fenced and alert with count
 
 5. Restore the database. Do not restore the data bucket, the ledger bucket or `deletions.jsonl` from any copy.
 
+   The local app databases (the folder in `storage.sql.path`, by default `<datadir>/sql`) are not part of this backup. Leave the folder in place, and copy it first where the host allows it. A database that the backup does not know is taken over from its file at its first use (`docs/sql-local-durability.md`). If the folder is restored too, take it from the same backup as the node database.
+
 ## Re-apply
 
 6. Replay the key-deletion log: `tinycloud-node node deletion-ledger replay --config <config>`. It is idempotent; the node also replays it at every start. Any `refused` count is an alert; every valid entry is still applied.

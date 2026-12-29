@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.26.70](https://github.com/TinyCloudLabs/tinycloud-node/compare/v1.26.69...v1.26.70) - 2026-12-30
+
+### Fixed
+
+- *(sql)* On the first request, the node checks the local SQL file and tries to save it if there’s no saved copy. If the save is confirmed, the node serves the database from that copy.
+- *(sql)* A damaged file stays in place and requests get `409 sql_local_copy_unreadable`. If a different copy was saved first, the node keeps both and requests get `503` until an operator resolves the conflict. See ["A local file without a saved copy"](https://github.com/TinyCloudLabs/tinycloud-node/blob/v1.26.70/docs/sql-local-durability.md#a-local-file-without-a-saved-copy)
+- *(sql)* A new database gets a local file only after its first save. No migration and no new setting
+
 ## [1.26.69](https://github.com/TinyCloudLabs/tinycloud-node/compare/v1.26.68...v1.26.69) - 2026-12-29
 
 ### Changed

@@ -2,7 +2,7 @@
 # today: Postgres is the master copy, the SQL datadir (/data/sql) is in the
 # container's writable layer, and a small database is in memory (the default
 # memory_threshold), so it has no file there. compose.files.yaml turns the
-# threshold off (a file from the first write); compose.volume.yaml adds the
+# threshold off (a file after the first successful save); compose.volume.yaml adds the
 # named volume.
 #
 # Run it through drill.sh, on an isolated CI runner only. Nothing here is

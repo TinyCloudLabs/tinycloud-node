@@ -22,7 +22,7 @@ use super::{
     caveats::SqlCaveats,
     durability::{
         cache_used_bytes, unspilled_wal_bound, DurabilityPolicy, HeldGuard, ReservationRefused,
-        WriteProbe,
+        Synchronous, WriteProbe,
     },
     parser,
     storage::{self, StorageMode},
@@ -75,6 +75,14 @@ enum DbMessage {
     /// Store-master only: fold the WAL into the main file (TRUNCATE).
     Rotate {
         response_tx: oneshot::Sender<Result<(), SqlError>>,
+    },
+    /// The size of the database as it is now, in memory or in its file.
+    Size {
+        response_tx: oneshot::Sender<Result<u64, SqlError>>,
+    },
+    /// The first save succeeded: the database may have a file from now on.
+    Saved {
+        response_tx: oneshot::Sender<()>,
     },
     Shutdown {
         response_tx: oneshot::Sender<()>,
@@ -157,6 +165,38 @@ impl DatabaseHandle {
         response_rx
             .await
             .map_err(|_| SqlError::Internal("Database actor dropped shutdown response".into()))
+    }
+
+    /// Tell the actor of a database without a saved copy that it has one now.
+    /// A database above the memory threshold has moved to its file when this
+    /// returns.
+    pub(crate) async fn saved(&self) -> Result<(), SqlError> {
+        let (response_tx, response_rx) = oneshot::channel();
+        self.tx
+            .send((
+                request_telemetry::current(),
+                DbMessage::Saved { response_tx },
+            ))
+            .await
+            .map_err(|_| SqlError::Internal("Database actor not available".into()))?;
+        response_rx
+            .await
+            .map_err(|_| SqlError::Internal("Database actor dropped response".into()))
+    }
+
+    /// The size of the database as it is now, in memory or in its file.
+    pub(crate) async fn size(&self) -> Result<u64, SqlError> {
+        let (response_tx, response_rx) = oneshot::channel();
+        self.tx
+            .send((
+                request_telemetry::current(),
+                DbMessage::Size { response_tx },
+            ))
+            .await
+            .map_err(|_| SqlError::Internal("Database actor not available".into()))?;
+        response_rx
+            .await
+            .map_err(|_| SqlError::Internal("Database actor dropped response".into()))?
     }
 
     pub(crate) async fn publication(
@@ -382,7 +422,34 @@ pub(crate) fn spawn_store_master_actor(
     databases: Arc<DashMap<(String, String), DatabaseHandle>>,
     policy: DurabilityPolicy,
 ) -> DatabaseHandle {
-    spawn_actor_inner(space_id, db_name, base_path, 0, databases, policy, true)
+    spawn_actor_inner(
+        space_id, db_name, base_path, 0, databases, policy, true, true,
+    )
+}
+
+/// The actor of a database the service has loaded. Without a saved copy
+/// (`saved` is false) the database stays in memory until
+/// [`DatabaseHandle::saved`]: a file on this node is only ever left behind by
+/// a database of which something was confirmed.
+pub(crate) fn spawn_service_actor(
+    space_id: String,
+    db_name: String,
+    base_path: String,
+    memory_threshold: u64,
+    databases: Arc<DashMap<(String, String), DatabaseHandle>>,
+    policy: DurabilityPolicy,
+    saved: bool,
+) -> DatabaseHandle {
+    spawn_actor_inner(
+        space_id,
+        db_name,
+        base_path,
+        memory_threshold,
+        databases,
+        policy,
+        false,
+        saved,
+    )
 }
 
 /// [`spawn_actor`] with the node's durability policy (TC-1491): the
@@ -403,9 +470,11 @@ pub fn spawn_actor_with_policy(
         databases,
         policy,
         false,
+        true,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_actor_inner(
     space_id: String,
     db_name: String,
@@ -414,6 +483,7 @@ fn spawn_actor_inner(
     databases: Arc<DashMap<(String, String), DatabaseHandle>>,
     policy: DurabilityPolicy,
     store_master: bool,
+    mut saved: bool,
 ) -> DatabaseHandle {
     let (tx, mut rx) = mpsc::channel::<(Option<Arc<RequestContext>>, DbMessage)>(32);
     let id = NEXT_ACTOR_ID.fetch_add(1, Ordering::Relaxed);
@@ -570,52 +640,34 @@ fn spawn_actor_inner(
                     }
 
                     // Post-write promotion check
-                    if result.is_ok() && matches!(mode, StorageMode::InMemory) {
-                        if let Ok(size) = storage::database_size(&conn) {
-                            if size > memory_threshold {
-                                // The copy needs the whole database on disk,
-                                // next to what in-flight writes still need.
-                                let room = if policy.min_free_bytes == 0 {
-                                    Ok(())
-                                } else {
-                                    policy.budget.reserve(
-                                        &key,
-                                        size,
-                                        0,
-                                        policy.free_space.as_ref(),
-                                        existing_ancestor(&file_path),
-                                        policy.min_free_bytes,
-                                    )
-                                };
-                                if room.is_err() {
-                                    tracing::warn!(
-                                        "Not enough free disk to promote a database; keeping it in memory"
-                                    );
-                                } else {
-                                    let promoted = storage::promote_to_file(
-                                        &conn,
-                                        &file_path,
-                                        policy.synchronous,
-                                    );
-                                    // The copy is on disk now.
-                                    policy.budget.release(&key);
-                                    match promoted {
-                                        Ok(new_conn) => {
-                                            conn = new_conn;
-                                            mode = StorageMode::File(file_path.clone());
-                                            tracing::info!("Promoted database to file storage");
-                                        }
-                                        Err(_) => {
-                                            tracing::error!("Failed to promote database to file");
-                                        }
-                                    }
-                                }
-                            }
-                        }
+                    if result.is_ok() && saved {
+                        promote_if_large(
+                            &mut conn,
+                            &mut mode,
+                            &file_path,
+                            memory_threshold,
+                            &key,
+                            &policy,
+                        );
                     }
 
                     seam(&policy.seams.before_response);
                     let _ = response_tx.send(result);
+                }
+                DbMessage::Size { response_tx } => {
+                    let _ = response_tx.send(storage::database_size(&conn));
+                }
+                DbMessage::Saved { response_tx } => {
+                    saved = true;
+                    promote_if_large(
+                        &mut conn,
+                        &mut mode,
+                        &file_path,
+                        memory_threshold,
+                        &key,
+                        &policy,
+                    );
+                    let _ = response_tx.send(());
                 }
                 DbMessage::Export { response_tx } => {
                     let result = handle_export(&conn, &mode, &file_path);
@@ -626,7 +678,8 @@ fn spawn_actor_inner(
                     let _ = response_tx.send(result);
                 }
                 DbMessage::Snapshot { response_tx } => {
-                    let result = handle_snapshot(&conn, &mode, &file_path);
+                    let first_file = first_snapshot_format(&conn, saved, memory_threshold, &policy);
+                    let result = handle_snapshot(&conn, &mode, &file_path, first_file);
                     if result.is_ok() {
                         policy.budget.forget(&key);
                     }
@@ -641,7 +694,8 @@ fn spawn_actor_inner(
                     let _ = response_tx.send(result);
                 }
                 DbMessage::Checkpoint { response_tx } => {
-                    let result = handle_checkpoint(&conn, &mode, &file_path);
+                    let first_file = first_snapshot_format(&conn, saved, memory_threshold, &policy);
+                    let result = handle_checkpoint(&conn, &mode, &file_path, first_file);
                     if result.is_ok() {
                         // The WAL is in the main file now: its growth is on
                         // the disk and no longer pending.
@@ -706,6 +760,56 @@ fn spawn_actor_inner(
         store_master,
         tx,
         refusal_rotated_bytes,
+    }
+}
+
+/// Move an in-memory database that has passed the memory threshold to its
+/// file. It stays in memory if there is no room for the file or the move fails.
+fn promote_if_large(
+    conn: &mut rusqlite::Connection,
+    mode: &mut StorageMode,
+    file_path: &PathBuf,
+    memory_threshold: u64,
+    key: &str,
+    policy: &DurabilityPolicy,
+) {
+    if !matches!(mode, StorageMode::InMemory) {
+        return;
+    }
+    let Ok(size) = storage::database_size(conn) else {
+        return;
+    };
+    if size <= memory_threshold {
+        return;
+    }
+    // The copy needs the whole database on disk, next to what in-flight
+    // writes still need.
+    if policy.min_free_bytes != 0
+        && policy
+            .budget
+            .reserve(
+                key,
+                size,
+                0,
+                policy.free_space.as_ref(),
+                existing_ancestor(file_path),
+                policy.min_free_bytes,
+            )
+            .is_err()
+    {
+        tracing::warn!("Not enough free disk to promote a database; keeping it in memory");
+        return;
+    }
+    let promoted = storage::promote_to_file(conn, file_path, policy.synchronous);
+    // The copy is on disk now.
+    policy.budget.release(key);
+    match promoted {
+        Ok(file) => {
+            *conn = file;
+            *mode = StorageMode::File(file_path.clone());
+            tracing::info!("Promoted database to file storage");
+        }
+        Err(_) => tracing::error!("Failed to promote database to file"),
     }
 }
 
@@ -907,33 +1011,46 @@ fn handle_export(
     std::fs::read(export.path()).map_err(|e| SqlError::Internal(e.to_string()))
 }
 
+/// A database about to move to a file must save the same WAL-format image
+/// that promotion will produce. Otherwise the next WAL is based on a
+/// different image, and cutover cannot verify the local file.
+fn first_snapshot_format(
+    conn: &rusqlite::Connection,
+    saved: bool,
+    memory_threshold: u64,
+    policy: &DurabilityPolicy,
+) -> Option<Synchronous> {
+    (!saved && storage::database_size(conn).is_ok_and(|size| size > memory_threshold))
+        .then_some(policy.synchronous)
+}
+
 fn handle_snapshot(
     conn: &rusqlite::Connection,
     mode: &StorageMode,
     file_path: &PathBuf,
+    first_file: Option<Synchronous>,
 ) -> Result<tempfile::NamedTempFile, SqlError> {
-    let snapshot = tempfile::NamedTempFile::new().map_err(|e| SqlError::Internal(e.to_string()))?;
-    match mode {
-        StorageMode::File(_) => {
-            let busy: i64 = conn
-                .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))
-                .map_err(|e| SqlError::Internal(e.to_string()))?;
-            if busy != 0 {
-                return Err(SqlError::Internal("Database checkpoint is busy".into()));
-            }
-            std::fs::copy(file_path, snapshot.path())
-                .map_err(|e| SqlError::Internal(e.to_string()))?;
-        }
-        StorageMode::InMemory => {
-            let mut dest = rusqlite::Connection::open(snapshot.path())
-                .map_err(|e| SqlError::Internal(e.to_string()))?;
-            rusqlite::backup::Backup::new(conn, &mut dest)
-                .and_then(|backup| {
-                    backup.run_to_completion(i32::MAX, std::time::Duration::ZERO, None)
-                })
-                .map_err(|e| SqlError::Internal(e.to_string()))?;
-        }
+    if matches!(mode, StorageMode::InMemory) {
+        let Some(synchronous) = first_file else {
+            return handle_export_file(conn);
+        };
+        let snapshot =
+            tempfile::NamedTempFile::new().map_err(|e| SqlError::Internal(e.to_string()))?;
+        drop(storage::promote_to_file(
+            conn,
+            &snapshot.path().to_owned(),
+            synchronous,
+        )?);
+        return Ok(snapshot);
     }
+    let busy: i64 = conn
+        .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))
+        .map_err(|e| SqlError::Internal(e.to_string()))?;
+    if busy != 0 {
+        return Err(SqlError::Internal("Database checkpoint is busy".into()));
+    }
+    let snapshot = tempfile::NamedTempFile::new().map_err(|e| SqlError::Internal(e.to_string()))?;
+    std::fs::copy(file_path, snapshot.path()).map_err(|e| SqlError::Internal(e.to_string()))?;
     Ok(snapshot)
 }
 
@@ -941,6 +1058,7 @@ fn handle_checkpoint(
     conn: &rusqlite::Connection,
     mode: &StorageMode,
     file_path: &PathBuf,
+    first_file: Option<Synchronous>,
 ) -> Result<Vec<u8>, SqlError> {
     match mode {
         StorageMode::File(_) => {
@@ -954,7 +1072,10 @@ fn handle_checkpoint(
             }
             std::fs::read(file_path).map_err(|e| SqlError::Internal(e.to_string()))
         }
-        StorageMode::InMemory => handle_export(conn, mode, file_path),
+        StorageMode::InMemory => {
+            let snapshot = handle_snapshot(conn, mode, file_path, first_file)?;
+            std::fs::read(snapshot.path()).map_err(|e| SqlError::Internal(e.to_string()))
+        }
     }
 }
 

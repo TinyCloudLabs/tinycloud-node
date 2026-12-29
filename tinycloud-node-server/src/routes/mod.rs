@@ -4245,6 +4245,11 @@ pub(crate) fn sql_error_to_status(err: &SqlError) -> Status {
             note_error_code(ErrorCode::DbError);
             Status::InternalServerError
         }
+        // Retrying does not help: somebody has to look at the file.
+        SqlError::LocalCopyUnreadable => {
+            note_error_code(ErrorCode::EngineError);
+            Status::Conflict
+        }
         SqlError::Unavailable | SqlError::ReplacementBusy => Status::ServiceUnavailable,
         SqlError::OutcomeUnknown => Status::InternalServerError,
         SqlError::Busy(_) | SqlError::RequestTimeout => Status::ServiceUnavailable,
@@ -9426,6 +9431,13 @@ mod tests {
         assert!(SqlError::CommitFailed
             .to_string()
             .starts_with("sql_commit_failed:"));
+    }
+
+    #[test]
+    fn an_unreadable_local_sql_copy_is_409() {
+        let error = SqlError::LocalCopyUnreadable;
+        assert_eq!(sql_error_to_status(&error), Status::Conflict);
+        assert!(error.to_string().starts_with("sql_local_copy_unreadable:"));
     }
 
     /// TC-2961: a database too large to load answers 507 with the size-limit

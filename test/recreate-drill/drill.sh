@@ -110,7 +110,7 @@ verify() {
 # expect_files <label> <yes|no|any>: checked after the node is back but BEFORE
 # any SQL request, so a surviving file cannot be a re-hydrated one. `yes` waits
 # up to DRILL_FILE_WAIT seconds (default 10) for the file to appear: a small
-# database is promoted to a file by the actor right after its first write.
+# database is promoted to a file by the actor after its first successful save.
 expect_files() {
   local names n tries=0
   names="$(sql_names)"

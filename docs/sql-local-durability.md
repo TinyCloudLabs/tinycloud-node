@@ -33,9 +33,57 @@ If free space cannot be read the write is refused (`Internal`), never allowed.
 
 - `PRAGMA synchronous` is set on every file-backed connection: `FULL` by default, in `open_connection` and, before the copy, in `promote_to_file`. With WAL, `FULL` fsyncs the WAL on every COMMIT. `NORMAL` (the rollback flag) fsyncs only at checkpoints.
 - SQLite itself fsyncs the directory when it first creates a `-wal` file (the unix VFS `UNIXFILE_DIRSYNC` flag on a new WAL), but not for the main database file. So the node fsyncs: the directories it creates for a database (`create_dir_all_durable`), the directory after `promote_to_file` creates the database file, and the directory after the renames in `CacheFileSink::commit` (the parts are already `sync_all`'d before the rename).
-- Deleting stale cache files before a hydration is not directory-synced: Postgres is master and the cache is re-creatable.
+- Deleting ordinary stale cache files before hydration is not directory-synced: Postgres is master and the cache is re-creatable. A local file pending takeover is not ordinary cache.
 - `FULL` is necessary, not sufficient. It does not prove the CVM volume honours flushes.
 - Databases below `memory_threshold` (10 MiB) are in-memory SQLite: there is no local file to fsync, and their durability is the Postgres save, as before. Store-master (1b) needs them file-backed.
+- A database that has never been saved stays in memory, whatever its size. Once its first save succeeds, it can move to a local file if it exceeds `memory_threshold` and the promotion has enough disk space and succeeds.
+
+## A local file without a saved copy
+
+The node can find a file for a database that has no saved copy: the node database was restored from an older backup, or the file is from before saved copies existed. The file may be the only copy of the data, so the first request to the database, including an export, attempts to take it over:
+
+1. The node checks a private copy (`PRAGMA quick_check`), folds in the WAL and checks the resulting size.
+2. It records the pending takeover on disk, in `<database>.db.takeover` beside the file, with hard links to the original files and the SHA-256 of the checked image. Only then does it save the image, and only if there is still no saved copy and the space is live. A later try that produces other bytes from the same files adds its checksum to the first.
+3. It reads the saved copy back. It installs it, and clears the pending takeover, only if it is one of these images. If a different copy won the first save, or the node cannot determine what was saved, requests are refused rather than loading the other copy. Restarting does not clear a pending takeover: the next request checks the saved copy again, or repeats the save if there is none.
+
+The node logs `sql_local_file_taken_over` or `sql_local_file_refused` at `WARN`, without the space or database name. Refusal responses:
+
+- `409 sql_local_copy_unreadable`: the file is damaged or not a database. Somebody has to look at it.
+- `507 sql_database_size_limit`: it is larger than a saved copy may be.
+- `507 sql_disk_headroom`: there is no room for the copy.
+- `503 unavailable_retryable`: anything else. After a failure the next try waits, like after a failed checkpoint save.
+
+A full space does not stop the take-over; the database counts towards the space from then on. Restoring only the node database does not undo an SQL database created after that backup if its local file is still present. Deleting a space removes its files, with or without a saved copy.
+
+### When another copy was saved first
+
+A saved copy can appear while the node is taking a file over, for example from another node that uses the same node database. The node then keeps both copies and refuses the database until somebody chooses one. This needs access to the node's data folder. On a server hosted by TinyCloud only the operator has it: contact TinyCloud support.
+
+Do not delete or empty the folder `<name>.db.takeover` to get past the refusal: it can hold the only complete local copy. Going back to an older version is no way around it either: that version does not know the folder and can replace or delete `<name>.db`.
+
+`<sql path>` below is the folder the node is configured with, `storage.sql.path`. If it is not set, it is `<datadir>/sql`.
+
+**When to investigate a possible conflict.** Requests to the database keep getting `503 unavailable_retryable`, also after a restart, the log repeats `sql_local_file_refused` with `error_class` `unavailable`, and both of these exist:
+
+- a folder `<sql path>/<space>/<name>.db.takeover`: `find <sql path> -type d -name '*.db.takeover'`
+- a row in the node database: `SELECT revision, updated_at FROM database_artifact WHERE service = 'sql' AND space = '<space>' AND name = '<name>'`
+
+Take `<space>` and `<name>` from the path that `find` prints: the name of the folder above, and the name of the found folder without `.db.takeover`. The node database uses exactly these two. Do not work them out from the name an app uses. If there is no row, nothing has to be chosen: the node tries to save the file again at a later request. The log line alone is not enough, because other failures write it too.
+
+**What is where.** The folder holds the original files (`original.db` and, if there were any, `original.db-wal` and `original.db-journal`) and `image`, the SHA-256 of the checked copy the node made from them. There can be several, one per line: a later try can produce other bytes with the same data, and each of these copies may take the place of the file. The checksums in the node database are calculated differently and cannot be compared with it. The other copy is in the node database.
+
+**Look at the local copy.** Stop the node. Copy the whole folder to a place outside `<sql path>` and open only that copy:
+
+    cp -r <sql path>/<space>/<name>.db.takeover <other place>/look
+    sqlite3 <other place>/look/original.db
+
+Do not open the files in the folder itself, or `<name>.db` beside it: SQLite changes them when it opens and closes them. Do not copy `original.db` alone: the newest rows can be in `original.db-wal`.
+
+**Look at the saved copy.** The node does not export it while it refuses the database, and there is no command that reads it from the node database. It can be looked at after the next step, which keeps the local copy.
+
+**Continue with the saved copy.** With the node stopped, move the folder `<name>.db.takeover` to a place outside `<sql path>`, and start the node. The next request loads the saved copy and replaces `<name>.db`. From then on the moved folder is the only place with the local copy, so look at it only through a further copy. The node no longer knows the moved folder: deleting the space does not delete it, so remove it when it is no longer needed.
+
+**Continue with the local copy.** There is no safe way to do this today. No command replaces a saved copy with a file, and changing or deleting rows in the node database by hand is not supported. What is possible: continue with the saved copy, then write the missing data from the local copy into the database with ordinary requests. The node does not merge the two.
 
 ## Outcomes in this phase
 
@@ -95,6 +143,7 @@ Transfers of 8 MiB or less are not counted.
 | disk headroom | 507 | `sql_disk_headroom:` |
 | owner budget (existing `StorageWouldGrow`) | 402 | the TC-619 quota body |
 | local COMMIT failed | 500 | `sql_commit_failed:` |
+| the only copy is a local file the node cannot read | 409 | `sql_local_copy_unreadable:` |
 
 507, not 413: the SQL client maps 413 to `SQL_RESPONSE_TOO_LARGE`, the KV and quota clients read it as an exhausted storage plan, and TC-1012's 413 is the request body cap.
 
