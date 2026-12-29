@@ -15,7 +15,8 @@ Important concepts:
   grants specific abilities such as KV, SQL, DuckDB, delegation, hooks, and signed URL access.
 - The HTTP server lives in `tinycloud-node-server` and is built on Rocket.
 - Core storage, migrations, authorization-adjacent models, SQL, DuckDB, hooks, and database logic
-  live primarily in `tinycloud-core`.
+  live primarily in `tinycloud-core`. DuckDB is behind the `duckdb` feature, which container images
+  and release archives do not enable.
 - `tinycloud-auth` contains shared authorization/resource types used by the node and SDK tooling.
 - `tinycloud-sdk-rs` and `tinycloud-sdk-wasm` are Rust/WASM SDK crates in this repo, but the main
   JavaScript/TypeScript SDK lives in a separate repository.

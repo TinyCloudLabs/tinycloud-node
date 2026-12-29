@@ -1645,7 +1645,8 @@ This is a compose rollback, not merely a node digest selection. The source
 raw SHA256 **`df239749ca0a9c09893a855ae2a8abb94090b8556515ad002105c58ac91f4c91`**.
 Its provenance was reconstructed from the frozen public template with only
 the immutable node pin; the private saved file's contents were not read.
-Its comment about opt-in `-duckdb` images predates DuckDB in every image; it
+Its comment about opt-in `-duckdb` images is historical: current images do not
+contain DuckDB and there is no `-duckdb` tag. The comment
 is part of the pinned bytes, so it is left as captured (the same holds for
 `pre-n0-stop-local-logs.yaml`).
 The node/ingress images, app env, storage and ingress topology stay fixed.

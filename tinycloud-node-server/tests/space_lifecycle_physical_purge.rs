@@ -163,7 +163,6 @@ async fn reconcile_stores(
         blocks: Either::B(FileSystemConfig::new(&blocks_root).open().await.unwrap()),
         ledger: ledger.clone(),
         sql: sql.clone(),
-        #[cfg(feature = "duckdb")]
         duckdb: None,
         sql_objects: PurgeSqlObjects::FileSystem(
             FsSqlObjectStore::open(root.join("sql-objects"), &blocks_root).unwrap(),
@@ -353,7 +352,6 @@ async fn postgres_owner_http_retirement_and_purge_physically_remove_only_the_tar
         blocks: &blocks,
         ledger: &purge_ledger,
         sql: &sql,
-        #[cfg(feature = "duckdb")]
         duckdb: None,
         sql_objects: Some(SqlPurgeStore::FileSystem(&sql_store)),
         keys: &keys,
@@ -649,7 +647,6 @@ async fn postgres_retired_owner_purge_of_lowercase_address_space_deletes_owner_n
         blocks: &blocks,
         ledger: &purge_ledger,
         sql: &sql,
-        #[cfg(feature = "duckdb")]
         duckdb: None,
         sql_objects: Some(SqlPurgeStore::FileSystem(&sql_store)),
         keys: &keys,

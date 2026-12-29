@@ -92,7 +92,7 @@ If any check in steps 2-4 fails, stop. Keep the node fenced and alert with count
    - Re-create the fence of every accepted purge and resume it. A purge is never un-fenced. A record authenticates each prefix it purges by an HMAC tied to a store kind. The worker lists candidate prefixes in each store and acts only on a candidate whose HMAC is in the record (`VerifiedPurgePrefix::verify_candidate` in `tinycloud-node-server/src/storage/purge_reconcile.rs`; `purge_restore_prefix_batch` in `purge_restore.rs`). The prefixes, by store:
      - KV blocks: `{SpaceId}/` in the S3 block store; `{owner}/{name}/` (the SpaceId's suffix and name) in the filesystem block store.
      - SQL objects: the space's namespace `sql/v1/{enc(SpaceId)}/`, or the hashed form `sql/v1/~{sha256}/` when the encoded ID is too long. A hashed namespace is purged as it is. No space ID or owner is recovered from it.
-     - The space's SQLite and DuckDB caches: drained and evicted.
+     - The space's SQLite and DuckDB caches: drained and evicted. A build without DuckDB deletes the space's folder under `storage.duckdb.path`.
 
      Each block-store and SQL prefix is listed from the start, deleted, and listed again until empty. A provider cursor never counts as progress.
    - Re-create the completion tombstone of every completed purge. A completed space ID stays unavailable; no new space is created under it.

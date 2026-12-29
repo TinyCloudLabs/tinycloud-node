@@ -34,7 +34,7 @@ The SDK checks this endpoint during sign-in and requires an exact protocol versi
 | Method | Endpoint | Auth | Description |
 |--------|----------|------|-------------|
 | `GET` | `/version` | No | Protocol version and feature discovery |
-| `POST` | `/invoke` | Yes | Execute KV/SQL/DuckDB operations or read storage usage |
+| `POST` | `/invoke` | Yes | Execute KV/SQL operations or read storage usage. DuckDB operations need a build with the `duckdb` feature; container images and release archives answer them with `501` |
 | `POST` | `/signed/kv` | Yes | Create an expiring signed URL for an exact KV object read |
 | `GET` | `/signed/kv/<ticketId>` | Signed URL ticket | Fetch a KV object, including single byte ranges |
 | `POST` | `/delegate` | Yes | Create capability delegations |

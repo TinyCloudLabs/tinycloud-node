@@ -363,8 +363,8 @@ jobs:
       - name: Resolve optional build features
         id: build_features
         run: |
-          # DuckDB ships in every image; there is no build without it.
-          FEATURES="duckdb"
+          # No image contains DuckDB. Its data stays stored, and a space purge still removes it.
+          FEATURES=""
           IMAGE_SUFFIX=""
           if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${{ inputs.include_tc_bench_v1 }}" = "true" ]; then
             FEATURES="${FEATURES:+$FEATURES }tc-bench-v1"
@@ -558,8 +558,8 @@ jobs:
       - name: Resolve optional build features
         id: build_features
         run: |
-          # DuckDB ships in every image; there is no build without it.
-          FEATURES="dstack duckdb"
+          # No image contains DuckDB. Its data stays stored, and a space purge still removes it.
+          FEATURES="dstack"
           IMAGE_SUFFIX=""
           SHA_PREFIX="dstack-"
           if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${{ inputs.include_tc_bench_v1 }}" = "true" ]; then

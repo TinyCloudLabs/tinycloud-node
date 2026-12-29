@@ -277,7 +277,6 @@ pub async fn scan_store_inventory<'keys>(
         RestorePurgeStore::SqlFileSystem(_) => PrefixStoreKind::SqlFileSystem,
         RestorePurgeStore::SqlS3(_) => PrefixStoreKind::SqlS3,
         RestorePurgeStore::SqliteCache(_) => PrefixStoreKind::SqliteCache,
-        #[cfg(feature = "duckdb")]
         RestorePurgeStore::DuckDbCache(_) => PrefixStoreKind::DuckDbCache,
     };
     let mut result = CompletePrefixInventory {
@@ -349,7 +348,6 @@ pub async fn scan_store_inventory<'keys>(
                     .collect(),
                 None,
             ),
-            #[cfg(feature = "duckdb")]
             RestorePurgeStore::DuckDbCache(service) => (
                 service
                     .enumerate_cache_spaces_for_restore(drain)

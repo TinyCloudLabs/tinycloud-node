@@ -607,17 +607,15 @@ fn acceptance(keys: &LedgerKeys, space: &SpaceId, purge_id: &str, age: i64) -> L
             OffsetDateTime::now_utc().unix_timestamp() - age,
         )
         .unwrap();
-    let mut prefixes = vec![
+    let prefixes = [
         (PrefixStoreKind::KvS3, format!("{space}/")),
         (
             PrefixStoreKind::SqlS3,
             SqlPhysicalPrefix::for_space(space).as_str().to_owned(),
         ),
         (PrefixStoreKind::SqliteCache, format!("{space}/")),
+        (PrefixStoreKind::DuckDbCache, format!("{space}/")),
     ];
-    prefixes.extend(
-        cfg!(feature = "duckdb").then(|| (PrefixStoreKind::DuckDbCache, format!("{space}/"))),
-    );
     let prefixes = prefixes
         .into_iter()
         .map(|(kind, prefix)| keys.prefix_hmac(KEY_ID, kind.as_str(), &prefix).unwrap())
@@ -1118,6 +1116,13 @@ async fn erase30_owner_spaces_purge_and_restore_reconcile_on_postgres_and_minio(
             .rocket()
             .state::<tinycloud_core::duckdb::DuckDbService>()
             .cloned(),
+        #[cfg(not(feature = "duckdb"))]
+        duckdb: config
+            .storage
+            .duckdb
+            .path
+            .clone()
+            .map(tinycloud_core::space_purge_cache::DuckDbCacheStore::new),
         sql_objects: PurgeSqlObjects::open(&config.storage).await.unwrap(),
         encryption: None,
         at_rest_keyring: None,

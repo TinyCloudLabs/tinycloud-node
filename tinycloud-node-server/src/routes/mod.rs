@@ -2811,7 +2811,8 @@ async fn invoke_impl(
             }
             return Err((
                 Status::NotImplemented,
-                "DuckDB support is not enabled on this node".to_string(),
+                "DuckDB databases aren't available on this node. Use a SQL database instead."
+                    .to_string(),
             ).into());
         }
 

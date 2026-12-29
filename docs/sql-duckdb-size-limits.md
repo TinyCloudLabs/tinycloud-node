@@ -1,5 +1,7 @@
 # SQL and DuckDB size limits
 
+The DuckDB limits apply to builds with the `duckdb` feature. Container images and release archives do not enable it and answer `tinycloud.duckdb/*` with `501`.
+
 These limits are enforced on `POST /invoke` for `tinycloud.sql/*` and `tinycloud.duckdb/*`. A refused request returns HTTP 413 with a plain-text body `<code>: <detail>`. The code is stable. The detail is human-readable and may change.
 
 ## Request bodies
