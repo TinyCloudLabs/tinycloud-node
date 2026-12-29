@@ -1,6 +1,7 @@
 # Changelog
 
 ## [Unreleased]
+- Database connections of a PostgreSQL or MySQL node are replaced after 60 minutes instead of 30 (`database.max_lifetime_secs`, default now `3600`). Prepared statements are used more often, which saves round trips on statements that run rarely. Pool sizes, the idle timeout, keepalive, statement limits and recovery after a lost connection are unchanged; an operator who set the value keeps it, and `1800` restores the old behaviour. No migration. Details: TC-4642.
 - Signing: a grant's `maxInvocations` counts all its uses, across renewals.
 - Signing: an owner can have up to 60,000 signing quota rows, and each app has its own share of them across all its root grants and bindings. An expired grant leaves the share within a minute. A call counts against each grant that passes the right to sign on to the caller, up to that grant's `maxInvocations`. No migration, no new setting.
 - Compute: a function's `sql-query` host call follows the SQL identity fence, like SQL and DuckDB requests to `/invoke`. While the fence is on, the call returns the internal error code (`7`); `kv-get` is not affected. No migration, no new setting.
