@@ -606,6 +606,113 @@ async fn postgres_idle_in_transaction_timeout_ends_an_abandoned_transaction() {
     schema.drop().await;
 }
 
+/// TC-4642: a connection is clean after every request. Refused statements,
+/// rolled-back and abandoned transactions and statement timeouts leave the
+/// same session usable: no open transaction, no row, the pool's settings, and
+/// no more prepared statements than one round of them needs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn postgres_failures_leave_a_long_lived_connection_clean() {
+    let Some(url) = postgres_url("postgres_failures_leave_a_long_lived_connection_clean") else {
+        return;
+    };
+    let schema = Schema::new(&url, "longlived").await;
+    let conn = pool(schema.url(&url, None), |config| {
+        config.database.max_connections = 1;
+        config.database.statement_timeout_ms = 500;
+    })
+    .await;
+    schema
+        .exec(&format!(
+            "CREATE TABLE {}.kept (id bigint PRIMARY KEY)",
+            schema.name
+        ))
+        .await;
+    let insert = |id: i64| {
+        Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "INSERT INTO kept (id) VALUES ($1)",
+            [id.into()],
+        )
+    };
+    let session = backend_pid(&conn).await;
+    let mut prepared = Vec::new();
+    for round in 0..5 {
+        conn.execute(insert(round)).await.unwrap();
+
+        // Refused outside a transaction, and inside one.
+        conn.execute(insert(round))
+            .await
+            .expect_err("a duplicate key is refused");
+        let transaction = conn.begin().await.unwrap();
+        transaction.execute(insert(1_000 + round)).await.unwrap();
+        transaction
+            .execute(insert(round))
+            .await
+            .expect_err("a duplicate key is refused");
+        transaction
+            .execute(insert(2_000 + round))
+            .await
+            .expect_err("the transaction is aborted");
+        transaction.rollback().await.unwrap();
+
+        // Rolled back, and dropped without an answer.
+        let transaction = conn.begin().await.unwrap();
+        transaction.execute(insert(3_000 + round)).await.unwrap();
+        transaction.rollback().await.unwrap();
+        let transaction = conn.begin().await.unwrap();
+        transaction.execute(insert(4_000 + round)).await.unwrap();
+        drop(transaction);
+
+        // The server stops a write that takes too long.
+        let error = conn
+            .execute(Statement::from_sql_and_values(
+                DbBackend::Postgres,
+                "INSERT INTO kept (id) SELECT $1 FROM pg_sleep(5)",
+                [(5_000 + round).into()],
+            ))
+            .await
+            .expect_err("the write exceeds the statement timeout");
+        assert_eq!(transient_error_class(&error), Some("sqlstate_57014"));
+
+        assert_eq!(backend_pid(&conn).await, session, "round {round}");
+        assert_eq!(show_statement_timeout(&conn).await, "500ms");
+        prepared.push(
+            conn.query_one(statement("SELECT count(*) FROM pg_prepared_statements"))
+                .await
+                .unwrap()
+                .unwrap()
+                .try_get_by_index::<i64>(0)
+                .unwrap(),
+        );
+    }
+    assert_eq!(prepared[1], prepared[4], "{prepared:?}");
+    assert_eq!(
+        schema
+            .i64(&format!(
+                "SELECT count(*) FROM pg_stat_activity \
+                 WHERE pid = {session} AND state = 'idle'"
+            ))
+            .await,
+        1,
+        "the session is outside any transaction"
+    );
+    // Only the five accepted inserts, each once.
+    assert_eq!(
+        schema
+            .i64(&format!("SELECT count(*) FROM {}.kept", schema.name))
+            .await,
+        5
+    );
+    assert_eq!(
+        schema
+            .i64(&format!("SELECT max(id) FROM {}.kept", schema.name))
+            .await,
+        4
+    );
+    conn.sea_orm_connection().clone().close().await.unwrap();
+    schema.drop().await;
+}
+
 /// A statement timeout on the SQL persistence path is a bounded, retryable
 /// `Unavailable` (503): the database's operation lock is released, the
 /// next request on it succeeds, and other databases are unaffected. A full
