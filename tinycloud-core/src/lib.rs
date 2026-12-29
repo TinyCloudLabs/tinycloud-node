@@ -83,7 +83,7 @@ pub mod resource_purge_dependencies;
 pub mod resource_purge_fence;
 pub mod resource_retirement_snapshot;
 pub mod space_purge_auth;
-mod space_purge_cache;
+pub mod space_purge_cache;
 pub mod space_purge_database;
 pub mod space_purge_fence;
 pub mod space_purge_ledger;

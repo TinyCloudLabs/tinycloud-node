@@ -307,6 +307,8 @@ use storage::{
 use tee::TeeContext;
 #[cfg(feature = "duckdb")]
 use tinycloud_core::duckdb::DuckDbService;
+#[cfg(not(feature = "duckdb"))]
+use tinycloud_core::space_purge_cache::DuckDbCacheStore;
 use tinycloud_core::{
     database_artifacts::{DatabaseArtifactRepository, SeaOrmDatabaseArtifactRepository},
     db_pool::PoolRecovery,
@@ -923,6 +925,15 @@ async fn reconcile_purge_ledger_inner(
                 repository,
             )
         }),
+        #[cfg(not(feature = "duckdb"))]
+        duckdb: Some(DuckDbCacheStore::new(
+            config
+                .storage
+                .duckdb
+                .path
+                .clone()
+                .context("storage.duckdb.path is not resolved")?,
+        )),
         sql_objects: space_purge_executor::PurgeSqlObjects::open(&config.storage).await?,
         encryption: None,
         at_rest_keyring: None,
@@ -2167,6 +2178,15 @@ async fn app_with_control_inner(
                 sql: sql_service.clone(),
                 #[cfg(feature = "duckdb")]
                 duckdb: Some(duckdb_service.clone()),
+                #[cfg(not(feature = "duckdb"))]
+                duckdb: Some(DuckDbCacheStore::new(
+                    tinycloud_config
+                        .storage
+                        .duckdb
+                        .path
+                        .clone()
+                        .expect("resolved"),
+                )),
                 sql_objects: space_purge_executor::PurgeSqlObjects::open(&tinycloud_config.storage)
                     .await?,
                 encryption: Some(column_encryption),

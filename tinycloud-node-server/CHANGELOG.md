@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.26.67](https://github.com/TinyCloudLabs/tinycloud-node/compare/v1.26.66...v1.26.67) - 2026-12-29
+
+### Changed
+
+- *(duckdb)* Container images are built without DuckDB, like the release archives. `tinycloud.duckdb/*` requests return `501`, and `/info` does not list `duckdb`. Files, SQL databases, sign-ins and delegations work as before
+- *(duckdb)* Switching images does not delete durable DuckDB artifacts or DuckDB files on retained volumes. They are deleted with their space. With the PostgreSQL compose, rolling back to a DuckDB-enabled image reopens the durable artifact
+- No migration and no new setting. DuckDB settings are still accepted
+
 ## [1.26.66](https://github.com/TinyCloudLabs/tinycloud-node/compare/v1.26.65...v1.26.66) - 2026-12-29
 
 ### Fixed

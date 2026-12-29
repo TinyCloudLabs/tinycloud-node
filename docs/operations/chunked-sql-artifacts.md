@@ -5,6 +5,11 @@ Each payload statement carries at most 1 MiB. A metadata-only compare-and-swap
 publishes a sealed part; successful writes retain the existing durability and
 lineage semantics. Hydration verifies the part CID before publishing its cache.
 
+What this page says about DuckDB applies to builds with the `duckdb` feature.
+Container images and release archives do not enable it: they open no DuckDB
+database, keep stored ones, and delete a space's DuckDB parts and local files
+with the space.
+
 A database stored in parts is not held to the single-row read limit
 (`storage.sql.max_artifact_read_bytes`, TC-2961): each statement reads at most
 1 MiB, and hydration stages the parts in files beside the cache. Its size is

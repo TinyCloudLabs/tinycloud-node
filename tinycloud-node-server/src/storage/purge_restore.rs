@@ -8,9 +8,7 @@ use super::{
 };
 use std::io::{Error, ErrorKind};
 use tinycloud_auth::resource::SpaceId;
-#[cfg(feature = "duckdb")]
-use tinycloud_core::duckdb::DuckDbService;
-use tinycloud_core::sql::SqlService;
+use tinycloud_core::{space_purge_cache::DuckDbCacheStore, sql::SqlService};
 
 pub enum RestorePurgeStore<'a> {
     KvFileSystem(&'a FileSystemStore),
@@ -18,8 +16,7 @@ pub enum RestorePurgeStore<'a> {
     SqlFileSystem(&'a FsSqlObjectStore),
     SqlS3(&'a S3SqlObjectStore),
     SqliteCache(&'a SqlService),
-    #[cfg(feature = "duckdb")]
-    DuckDbCache(&'a DuckDbService),
+    DuckDbCache(&'a DuckDbCacheStore),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -65,7 +62,6 @@ pub async fn purge_restore_prefix_batch(
                 .map_err(failed)?;
             true
         }
-        #[cfg(feature = "duckdb")]
         (RestorePurgeStore::DuckDbCache(service), PrefixStoreKind::DuckDbCache) => {
             let space = canonical_space(verified.prefix())?;
             service

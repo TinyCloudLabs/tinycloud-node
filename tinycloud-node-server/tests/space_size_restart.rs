@@ -163,6 +163,10 @@ impl Deployment {
     /// Boot a node. Calling this again is a restart: the database file, SQL
     /// artifacts and S3 objects are all still there, the in-memory state is not.
     async fn boot(&self) -> Result<Client> {
+        Ok(Client::tracked(tinycloud::app(&self.figment()?).await?).await?)
+    }
+
+    fn figment(&self) -> Result<Figment> {
         let mut config = tinycloud::config::Config::default();
         config.storage.datadir = self.dir.path().to_path_buf();
         config.storage.limit = Some(ByteUnit::Byte(self.limit));
@@ -174,12 +178,11 @@ impl Deployment {
             "type": "static",
             "secret": base64::encode_config([57; 32], base64::URL_SAFE_NO_PAD),
         }))?;
-        let figment = Figment::from(rocket::Config {
+        Ok(Figment::from(rocket::Config {
             log_level: rocket::config::LogLevel::Off,
             ..rocket::Config::default()
         })
-        .merge(Serialized::defaults(&config));
-        Ok(Client::tracked(tinycloud::app(&figment).await?).await?)
+        .merge(Serialized::defaults(&config)))
     }
 
     fn data_dir(&self) -> &FsPath {
@@ -260,14 +263,11 @@ impl Account {
         }))?;
         let rfc3339 = &time::format_description::well_known::Rfc3339;
         let now = time::OffsetDateTime::now_utc();
-        let mut abilities = json!({
+        let abilities = json!({
             "kv": {"": ["tinycloud.kv/put", "tinycloud.kv/get", "tinycloud.kv/del"]},
             "sql": {"main": ["tinycloud.sql/read", "tinycloud.sql/write", "tinycloud.sql/schema"]},
+            "duckdb": {"main": ["tinycloud.duckdb/read", "tinycloud.duckdb/write"]},
         });
-        if cfg!(feature = "duckdb") {
-            abilities["duckdb"] =
-                json!({"main": ["tinycloud.duckdb/read", "tinycloud.duckdb/write"]});
-        }
         let prepared = prepare_session(serde_json::from_value(json!({
             "abilities": abilities,
             "address": self.address(),
@@ -472,6 +472,242 @@ async fn first_duckdb_write_to_an_empty_space_succeeds_after_restart() -> Result
     ensure!(metered(&client, &space)
         .await?
         .is_some_and(|bytes| bytes > 0));
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Data, settings and permissions of a build with DuckDB, on one without.
+// ---------------------------------------------------------------------------
+
+/// A delegation from `session` to a new key, registered with the node, and
+/// that key as a session. `resources` are (service, path, abilities).
+#[cfg(not(feature = "duckdb"))]
+async fn delegate(
+    client: &Client,
+    session: &Session,
+    resources: &[(&str, &str, &[&str])],
+) -> Result<Session> {
+    use std::collections::HashMap;
+
+    let jwk = JWK::generate_ed25519()?;
+    let did = DID_METHODS.generate(&jwk, "key")?.to_string();
+    let mut abilities: HashMap<Service, HashMap<Path, Vec<Ability>>> = HashMap::new();
+    for (service, path, actions) in resources {
+        let actions = actions
+            .iter()
+            .map(|action| action.parse())
+            .collect::<Result<Vec<Ability>, _>>()?;
+        abilities
+            .entry(service.parse()?)
+            .or_default()
+            .insert(path.parse()?, actions);
+    }
+    let expires = time::OffsetDateTime::now_utc().unix_timestamp() + 600;
+    let delegation =
+        session.create_delegation(&did, &session.space_id, abilities, expires as f64, None)?;
+    register(client, &json!({"Authorization": delegation.delegation})).await?;
+    let mut delegate = session.clone();
+    delegate.delegation_cid = delegation.cid.parse()?;
+    delegate.verification_method = format!("{did}#{}", did.rsplit(':').next().context("did")?);
+    delegate.jwk = jwk;
+    Ok(delegate)
+}
+
+#[cfg(not(feature = "duckdb"))]
+async fn duckdb_is_unavailable(client: &Client, session: &Session) -> Result<()> {
+    let reply = invoke(
+        client,
+        session,
+        "duckdb",
+        "main",
+        "tinycloud.duckdb/read",
+        ContentType::JSON,
+        json!({"action": "query", "sql": "SELECT 1", "params": []})
+            .to_string()
+            .into_bytes(),
+    )
+    .await?;
+    ensure!(
+        reply.status == Status::NotImplemented
+            && reply.body
+                == "DuckDB databases aren't available on this node. Use a SQL database instead.",
+        "DuckDB: {} {}",
+        reply.status,
+        reply.body
+    );
+    Ok(())
+}
+
+/// Files and SQL written before the restart are read, and new ones written.
+#[cfg(not(feature = "duckdb"))]
+async fn files_and_sql_work(client: &Client, session: &Session, key: &str) -> Result<()> {
+    ok(&kv_put(client, session, key, 10).await?, "KV put")?;
+    let old = invoke(
+        client,
+        session,
+        "kv",
+        "old",
+        "tinycloud.kv/get",
+        ContentType::Plain,
+        vec![],
+    )
+    .await?;
+    ok(&old, "KV get")?;
+    ensure!(old.body == "x".repeat(100), "KV content: {}", old.body);
+    for (ability, action, sql) in [
+        (
+            "tinycloud.sql/write",
+            "execute",
+            "INSERT INTO t VALUES ('row')",
+        ),
+        ("tinycloud.sql/read", "query", "SELECT v FROM t"),
+    ] {
+        let reply = invoke(
+            client,
+            session,
+            "sql",
+            "main",
+            ability,
+            ContentType::JSON,
+            json!({"action": action, "sql": sql, "params": []})
+                .to_string()
+                .into_bytes(),
+        )
+        .await?;
+        ok(&reply, sql)?;
+        ensure!(action != "query" || reply.body.contains("row"));
+    }
+    Ok(())
+}
+
+#[cfg(not(feature = "duckdb"))]
+#[tokio::test]
+async fn a_build_without_duckdb_starts_on_the_data_and_settings_of_one_with_it() -> Result<()> {
+    use rocket::figment::providers::{Format, Toml};
+    use tinycloud_core::{
+        database_identity::logical_name,
+        models::database_artifact,
+        sea_orm::{Database, EntityTrait, IntoActiveModel},
+    };
+
+    const MIXED: &[(&str, &str, &[&str])] = &[
+        ("kv", "", &["tinycloud.kv/put", "tinycloud.kv/get"]),
+        (
+            "sql",
+            "main",
+            &["tinycloud.sql/read", "tinycloud.sql/write"],
+        ),
+        (
+            "duckdb",
+            "main",
+            &["tinycloud.duckdb/read", "tinycloud.duckdb/write"],
+        ),
+    ];
+    const DUCKDB_ONLY: &[(&str, &str, &[&str])] = &[("duckdb", "main", &["tinycloud.duckdb/read"])];
+
+    let node = Deployment::new(10 << 20).await?;
+    let account = Account::new()?;
+    let space = account.space("duck")?;
+    let first = node.boot().await?;
+    account.host(&first, &space, 2).await?;
+    let session = account.session(&first, &space).await?;
+    ok(&kv_put(&first, &session, "old", 100).await?, "KV put")?;
+    ok(&sql_write(&first, &session).await?, "SQL write")?;
+    let old_mixed = delegate(&first, &session, MIXED).await?;
+    let old_duckdb_only = delegate(&first, &session, DUCKDB_ONLY).await?;
+    let without_duckdb = metered(&first, &space).await?.context("size")?;
+    drop(first);
+
+    let name = logical_name(Some("main"));
+    let payload = vec![7u8; 4096];
+    let artifact = database_artifact::Model {
+        service: "duckdb".into(),
+        space: space.to_string(),
+        name: name.clone(),
+        revision: 1,
+        content_hash: "hash".into(),
+        payload: payload.clone(),
+        size_bytes: payload.len() as i64,
+        backend: "duckdb".into(),
+        storage_mode: "database-blob".into(),
+        created_at: "2026-12-01T00:00:00Z".into(),
+        updated_at: "2026-12-01T00:00:00Z".into(),
+        checkpoint_size_bytes: payload.len() as i64,
+        checkpoint_content_hash: "hash".into(),
+        delta_payload: None,
+        delta_content_hash: None,
+        delta_size_bytes: 0,
+        frozen: false,
+        payload_encoding: None,
+        delta_encoding: None,
+        manifest: None,
+    };
+    let db = Database::connect(format!(
+        "sqlite:{}",
+        node.data_dir().join("caps.db").display()
+    ))
+    .await?;
+    database_artifact::Entity::insert(artifact.clone().into_active_model())
+        .exec(&db)
+        .await?;
+    let cache = node.data_dir().join("earlier-duckdb");
+    let local = cache.join(space.to_string()).join(format!("{name}.duckdb"));
+    let spill = cache
+        .join(space.to_string())
+        .join(format!("{name}.duckdb.tmp"));
+    std::fs::create_dir_all(&spill)?;
+    std::fs::write(&local, b"database")?;
+    std::fs::write(spill.join("block"), b"spill")?;
+
+    // Every setting of `[global.storage.duckdb]`, as an operator may have it.
+    let figment = node.figment()?.merge(Toml::string(&format!(
+        r#"
+        [storage.duckdb]
+        path = "{}"
+        memory_threshold = "20 MiB"
+        idle_timeout_secs = 60
+        max_memory_per_connection = "256MB"
+        min_free_bytes = "1 GiB"
+        max_temp_directory_size = "1 GiB"
+        "#,
+        cache.display()
+    )));
+    let client = Client::tracked(tinycloud::app(&figment).await?).await?;
+
+    ensure!(
+        metered(&client, &space).await? == Some(without_duckdb + payload.len() as u64),
+        "the owner's used space: {without_duckdb} and {} DuckDB bytes, reported {:?}",
+        payload.len(),
+        metered(&client, &space).await?
+    );
+    let new_mixed = delegate(&client, &session, MIXED).await?;
+    let new_duckdb_only = delegate(&client, &session, DUCKDB_ONLY).await?;
+    for (key, access) in [("a", &session), ("b", &old_mixed), ("c", &new_mixed)] {
+        files_and_sql_work(&client, access, key).await?;
+    }
+    for access in [
+        &session,
+        &old_mixed,
+        &old_duckdb_only,
+        &new_mixed,
+        &new_duckdb_only,
+    ] {
+        duckdb_is_unavailable(&client, access).await?;
+    }
+    let info = client.get("/info").dispatch().await.into_string().await;
+    let info: Value = serde_json::from_str(&info.context("info")?)?;
+    let features = info["features"].as_array().context("features")?;
+    ensure!(features.contains(&json!("sql")) && !features.contains(&json!("duckdb")));
+
+    ensure!(std::fs::read(&local)? == b"database" && spill.join("block").exists());
+    let stored = database_artifact::Entity::find_by_id((
+        "duckdb".to_owned(),
+        space.to_string(),
+        name.clone(),
+    ))
+    .one(&db)
+    .await?;
+    ensure!(stored == Some(artifact), "the stored database is unchanged");
     Ok(())
 }
 

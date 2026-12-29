@@ -3,6 +3,44 @@ use std::{
     path::{Component, Path},
 };
 
+/// The node's local DuckDB files, as a space purge and a restore see them.
+#[cfg(feature = "duckdb")]
+pub use crate::duckdb::DuckDbService as DuckDbCacheStore;
+
+/// The node's local DuckDB files, as a space purge and a restore see them.
+/// A build without the engine opens none of them, so they are plain files:
+/// they stay until their space is purged.
+#[cfg(not(feature = "duckdb"))]
+#[derive(Clone)]
+pub struct DuckDbCacheStore {
+    base_path: String,
+}
+
+#[cfg(not(feature = "duckdb"))]
+impl DuckDbCacheStore {
+    /// `base_path` is `storage.duckdb.path`. It need not exist.
+    pub fn new(base_path: String) -> Self {
+        Self { base_path }
+    }
+
+    /// The spaces with files here, under the global restore barrier.
+    pub async fn enumerate_cache_spaces_for_restore(
+        &self,
+        _drain: &crate::space_purge_fence::RestoreDrain,
+    ) -> io::Result<Vec<tinycloud_auth::resource::SpaceId>> {
+        inventory(&self.base_path, Vec::new()).await
+    }
+
+    /// Unlink the space's files. The caller holds the exclusive space lifetime
+    /// guard after its durable fence, as for the engine-backed store.
+    pub async fn drain_and_evict_space(
+        &self,
+        space: &tinycloud_auth::resource::SpaceId,
+    ) -> io::Result<()> {
+        remove_directory(&self.base_path, &space.to_string()).await
+    }
+}
+
 /// Remove the entire exact-space cache, including unregistered crash remnants.
 /// The caller has closed every actor and holds the exclusive space lifetime guard.
 pub(crate) async fn remove_directory(base: &str, space: &str) -> io::Result<()> {

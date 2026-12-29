@@ -1,6 +1,7 @@
 # Changelog
 
 ## [Unreleased]
+- DuckDB: container images are built without it, like the release archives. `tinycloud.duckdb/*` requests get `501` with "DuckDB databases aren't available on this node. Use a SQL database instead.", `/info` does not list `duckdb`, and new hook subscriptions for DuckDB get `400`. Sign-ins and delegations that name DuckDB stay valid for files and SQL. Switching images does not delete durable DuckDB artifacts or DuckDB files on retained volumes. They count towards the owner's used space as before and are deleted with their space. Settings in `[global.storage.duckdb]` and `TINYCLOUD_STORAGE__DUCKDB__*` are still accepted. With `docker-compose.dstack-postgres.yaml`, which mounts `/data/sql` but not `/data/duckdb`, rolling back to a DuckDB-enabled image reopens the database from its durable artifact, not the previous container's cache. No migration. Details: TC-4953.
 - SQL: a database's old connection is closed before a new one opens it. No migration, no new setting.
 - Signing: a grant's `maxInvocations` counts all its uses, across renewals.
 - Signing: an owner can have up to 60,000 signing quota rows, and each app has its own share of them across all its root grants and bindings. An expired grant leaves the share within a minute. A call counts against each grant that passes the right to sign on to the caller, up to that grant's `maxInvocations`. No migration, no new setting.
