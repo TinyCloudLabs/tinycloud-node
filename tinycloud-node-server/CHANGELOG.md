@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.26.68](https://github.com/TinyCloudLabs/tinycloud-node/compare/v1.26.67...v1.26.68) - 2026-12-29
+
+### Changed
+
+- *(sqlite)* SQL and DuckDB artifacts on SQLite open large checkpoints and WAL files using bounded incremental reads. Storage formats, limits, and PostgreSQL are unchanged. No migration and no new setting
+
 ## [1.26.67](https://github.com/TinyCloudLabs/tinycloud-node/compare/v1.26.66...v1.26.67) - 2026-12-29
 
 ### Changed
