@@ -17,7 +17,7 @@ use super::*;
 use crate::{
     database_artifacts::{release_staging, staging_path},
     database_migration::is_digest_name,
-    sql::store::local::hash_file,
+    sql::store::local::hash_private_file,
 };
 
 /// The files SQLite needs beside the main file to read what was committed.
@@ -239,7 +239,7 @@ impl SqlService {
         };
         let staged = staged.to_path_buf();
         // What is about to be put in place, not what its metadata says.
-        let image = tokio::task::spawn_blocking(move || hash_file(&staged)).await;
+        let image = tokio::task::spawn_blocking(move || hash_private_file(&staged)).await;
         if !matches!(image, Ok(Ok(image)) if takeover.images.contains(&image)) {
             return Err(doubt());
         }
@@ -343,7 +343,7 @@ impl SqlService {
             if limit != 0 && copy.as_file().metadata().map_err(doubt)?.len() > limit {
                 return Err(SqlError::DatabaseSizeLimit);
             }
-            let image = hash_file(copy.path()).map_err(doubt)?;
+            let image = hash_private_file(copy.path()).map_err(doubt)?;
             let begun = match begun {
                 Some(begun) => begun.begin_again(image),
                 None => Takeover::begin(&path, image),

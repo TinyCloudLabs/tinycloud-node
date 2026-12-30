@@ -1690,3 +1690,62 @@ async fn the_recovery_scan_does_not_read_the_whole_wal_of_every_database() {
         times[7]
     );
 }
+
+/// Another program reads the working copy between two uploads. The uploader
+/// has read the main file and the WAL index by then.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn another_program_that_reads_the_working_copy_changes_nothing() {
+    use crate::test_support::{process_locks, OutsideProgram};
+    let rig = Rig::new("outside-reader").await;
+    rig.create_working_copy(10);
+    rig.make_store_master().await;
+    let board = board(&rig);
+    let service = rig.service(board.clone(), DurabilityPolicy::default());
+    let scratch = tempfile::tempdir().unwrap();
+    let store = Arc::new(MemorySqlObjectStore::default());
+    let source = source(&rig, &service);
+    let uploader = start(
+        &rig,
+        source.clone(),
+        store.clone(),
+        board,
+        scratch.path(),
+        Duration::ZERO,
+    );
+    insert(&service, &rig.space, "a").await.unwrap();
+    frontier_at(&rig, 11).await;
+    let index = std::path::PathBuf::from(format!("{}-shm", rig.main_path().display()));
+    assert!(crate::sql::store::local::committed_wal_bytes(&rig.main_path()).unwrap() > 0);
+    assert!(process_locks(&rig.main_path()), "after an upload");
+    assert!(process_locks(&index), "after a look at the WAL index");
+
+    let mut other = OutsideProgram::start(&rig.main_path());
+    for (name, seq) in [("b", 12), ("c", 13), ("d", 14)] {
+        assert_eq!(other.tell("open"), "ok");
+        assert_eq!(other.tell("SELECT count(*) FROM items"), "ok");
+        if name != "d" {
+            assert_eq!(other.tell("close"), "ok");
+        }
+        insert(&service, &rig.space, name).await.unwrap();
+        frontier_at(&rig, seq).await;
+    }
+    assert!(rig.wal_path().exists());
+    uploader.drain(Duration::from_secs(5)).await;
+    assert_restore_equals_local(&rig, source, store, scratch.path()).await;
+    drop(other);
+
+    // The published copy equals the local one, and that has every row.
+    {
+        let _lock = service.lock_local(&rig.space, DB).await.unwrap();
+        service
+            .close_actor_for_maintenance_locked(&(rig.space.to_string(), DB.to_owned()))
+            .await
+            .unwrap();
+    }
+    let rows: i64 = Connection::open(rig.main_path())
+        .unwrap()
+        .query_row("SELECT count(*) FROM items", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(rows, 4);
+}

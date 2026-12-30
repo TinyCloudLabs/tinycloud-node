@@ -49,6 +49,8 @@ use super::metrics::{RestoreMetrics, RestoreResult};
 use super::source::{ShadowSource, SourceError};
 use crate::at_rest::{DataKeyProvider, PayloadEncoding};
 use crate::models::{sql_store_manifest as manifest_row, sql_store_object as object};
+use crate::open_files::{self, SharedFile};
+use crate::sql::durability::is_present;
 use crate::sql::store::crypto::open_file_from_store;
 use crate::sql::store::key::{lineage_prefix, DbRef, ObjectKey, ObjectKind};
 use crate::sql::store::manifest::{
@@ -996,6 +998,14 @@ fn sqlite(op: &'static str) -> impl FnOnce(rusqlite::Error) -> MaterialiseError 
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Runs in the next [`materialise`] of this thread, just before it closes
+    /// its connection.
+    static BEFORE_CLOSE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 /// Replay the database at `db_path` (and `{db_path}-wal` when `with_wal`)
 /// into a single file in place: header checks first, then open, then
 /// `wal_checkpoint(TRUNCATE)` with its result checked, then (when
@@ -1003,27 +1013,51 @@ fn sqlite(op: &'static str) -> impl FnOnce(rusqlite::Error) -> MaterialiseError 
 ///
 /// Nothing is opened unless [`db_page_size`] and [`check_wal`] accept the
 /// files, and no `-shm`, `-journal` or unexpected `-wal` sits next to them.
+///
+/// For a private copy only; see [`materialise_working_copy`].
 pub fn materialise(
     db_path: &Path,
     with_wal: bool,
     integrity: bool,
 ) -> Result<u64, MaterialiseError> {
+    replay(db_path, with_wal, integrity, db_page_size)
+}
+
+/// [`materialise`] of a working copy: its header is read through the shared
+/// descriptor. The caller holds the database's operation lock.
+pub(crate) fn materialise_working_copy(
+    db_path: &Path,
+    with_wal: bool,
+    integrity: bool,
+) -> Result<u64, MaterialiseError> {
+    replay(db_path, with_wal, integrity, working_copy_page_size)
+}
+
+fn replay(
+    db_path: &Path,
+    with_wal: bool,
+    integrity: bool,
+    page_size: fn(&Path) -> Result<u32, MaterialiseError>,
+) -> Result<u64, MaterialiseError> {
     let wal = wal_path(db_path);
     for leftover in [sibling(db_path, "-shm"), sibling(db_path, "-journal")] {
-        if leftover.exists() {
+        if is_present(&leftover).map_err(io_error)? {
             return Err(refused("a -shm or -journal file sits next to the database"));
         }
     }
-    if !with_wal && wal.exists() {
+    if !with_wal && is_present(&wal).map_err(io_error)? {
         return Err(refused("an unexpected -wal file sits next to the database"));
     }
-    let page_size = db_page_size(db_path)?;
+    let page_size = page_size(db_path)?;
     let frames = if with_wal {
         Some(check_wal(&wal, page_size)?)
     } else {
         None
     };
 
+    // It can be a working copy, and an earlier read of one can still have to
+    // be closed.
+    let _opening = open_files::opening();
     // SQLITE_OPEN_CREATE is left out: a missing file is an error, not a new
     // empty database.
     let conn = rusqlite::Connection::open_with_flags(
@@ -1081,6 +1115,10 @@ pub fn materialise(
         }
         drop(statement);
     }
+    #[cfg(test)]
+    if let Some(before_close) = BEFORE_CLOSE.take() {
+        before_close();
+    }
     conn.close().map_err(|(_, e)| sqlite("close")(e))?;
     Ok(frames.unwrap_or(0))
 }
@@ -1106,14 +1144,28 @@ fn be32(bytes: &[u8], at: usize) -> u32 {
 /// The page size in the 100-byte header of the database file at `path`,
 /// refusing a file that is not a SQLite database. (A file without pages is
 /// refused too: SQLite deletes a `-wal` it finds next to an empty database.)
+///
+/// For a private copy only; see [`working_copy_page_size`].
 pub fn db_page_size(path: &Path) -> Result<u32, MaterialiseError> {
+    page_size_of(File::open(path).and_then(header))
+}
+
+/// [`db_page_size`] of a file that an open database can use.
+pub(crate) fn working_copy_page_size(path: &Path) -> Result<u32, MaterialiseError> {
+    page_size_of(SharedFile::open(path).and_then(|file| header(file.reader())))
+}
+
+fn header(mut file: impl Read) -> std::io::Result<[u8; 100]> {
     let mut header = [0u8; 100];
-    File::open(path)
-        .and_then(|mut file| file.read_exact(&mut header))
-        .map_err(|e| match e.kind() {
-            ErrorKind::UnexpectedEof => refused("the database file is shorter than its header"),
-            _ => io_error(e),
-        })?;
+    file.read_exact(&mut header)?;
+    Ok(header)
+}
+
+fn page_size_of(header: std::io::Result<[u8; 100]>) -> Result<u32, MaterialiseError> {
+    let header = header.map_err(|e| match e.kind() {
+        ErrorKind::UnexpectedEof => refused("the database file is shorter than its header"),
+        _ => io_error(e),
+    })?;
     if &header[..16] != b"SQLite format 3\0" {
         return Err(refused("the database file has no SQLite header"));
     }
@@ -2073,6 +2125,88 @@ mod tests {
             .query_row("SELECT count(*) FROM t", [], |r| r.get(0))
             .unwrap();
         assert_eq!(rows, 5);
+    }
+
+    /// A database file and its WAL in `dir`, as a replay gets them.
+    #[cfg(target_os = "linux")]
+    fn to_replay(dir: &tempfile::TempDir) -> PathBuf {
+        let path = dir.path().join(DB_FILE);
+        let mut live = Live::new(4096);
+        std::fs::write(&path, live.checkpoint()).unwrap();
+        live.write(3);
+        std::fs::write(wal_path(&path), live.wal()).unwrap();
+        path
+    }
+
+    /// The openings belong to the process: those of other tests would hide what
+    /// this one looks for.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_replay_keeps_its_locks_when_another_opening_ends() {
+        crate::test_support::run_alone("sql::store::shadow::restore::tests::replay_alone");
+    }
+
+    /// The file was read before, and the opening of another database ends
+    /// while the replay has its connection open.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "another test starts it in a process of its own"]
+    fn replay_alone() {
+        use crate::test_support::process_locks;
+        let dir = tempfile::tempdir().unwrap();
+        let path = to_replay(&dir);
+        let other = crate::open_files::OtherOpening::begin();
+        crate::sql::store::local::hash_file(&path).unwrap();
+        let main = path.clone();
+        BEFORE_CLOSE.set(Some(Box::new(move || {
+            assert!(process_locks(&main), "while the other opening lasts");
+            drop(other);
+            assert!(process_locks(&main), "after the other opening");
+        })));
+        materialise(&path, true, true).unwrap();
+        assert!(BEFORE_CLOSE.take().is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_replay_that_cannot_look_for_a_journal_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = to_replay(&dir);
+        let _failed = crate::sql::durability::FailedLookup::of(sibling(&path, "-journal"));
+        assert_eq!(
+            materialise(&path, true, true),
+            Err(MaterialiseError::Io("Other".into())),
+            "replayed without a look for a journal"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_look_at_the_header_of_a_working_copy_keeps_its_locks() {
+        use crate::test_support::process_locks;
+        let mut live = Live::new(4096);
+        live.write(1);
+        let _files = crate::sql::storage::DatabaseFiles::hold(&live.conn, &live.path).unwrap();
+        assert!(process_locks(&live.path));
+        assert_eq!(working_copy_page_size(&live.path), Ok(4096));
+        assert!(process_locks(&live.path));
+    }
+
+    /// Nothing keeps a private copy open after its last read, so its space is
+    /// free when it is deleted.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_scratch_file_is_closed_while_another_opening_lasts() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = to_replay(&dir);
+        let _other = crate::open_files::OtherOpening::begin();
+        materialise_file(path, true, true).await.unwrap();
+        let open: Vec<_> = std::fs::read_dir("/proc/self/fd")
+            .unwrap()
+            .filter_map(|fd| std::fs::read_link(fd.ok()?.path()).ok())
+            .filter(|file| file.starts_with(dir.path()))
+            .collect();
+        assert!(open.is_empty(), "{open:?}");
     }
 
     #[test]

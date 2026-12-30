@@ -54,6 +54,7 @@ use super::shadow::DbKey;
 use crate::database_artifacts::WalMark;
 use crate::db_pool::RecoveringConnection;
 use crate::models::sql_store_mode as mode_row;
+use crate::open_files::{self, SharedFile, READ_BUFFER};
 use crate::sql::storage::{open_store_master_connection, StorageMode};
 use crate::sql::types::SqlError;
 
@@ -156,9 +157,10 @@ pub fn committed_wal_bytes(main: &Path) -> std::io::Result<u64> {
 fn wal_index_len(main: &Path) -> Option<u64> {
     let mut shm = main.as_os_str().to_owned();
     shm.push("-shm");
-    let mut index = std::fs::File::open(shm).ok()?;
+    // SQLite keeps locks on this file too.
+    let index = SharedFile::open(Path::new(&shm)).ok()?;
     let mut both = [0u8; 96];
-    index.read_exact(&mut both).ok()?;
+    index.reader().read_exact(&mut both).ok()?;
     if both[..48] != both[48..] {
         return None;
     }
@@ -298,6 +300,7 @@ pub fn init_working_copy(path: &Path, start_seq: u64) -> Result<(), SqlError> {
         .ok()
         .filter(|seq| *seq >= 1)
         .ok_or_else(|| SqlError::Internal("store-master seq must start at 1 or more".into()))?;
+    let _opening = open_files::opening();
     let conn = open_store_master_connection(&StorageMode::File(path.to_path_buf()))?;
     let busy: i64 = conn
         .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))
@@ -390,7 +393,7 @@ pub fn is_seq_already_exists_error(err: &SqlError) -> bool {
 
 /// fsync `path` and the directory that holds it.
 pub(super) fn sync_file_and_directory(path: &Path) -> Result<(), SqlError> {
-    std::fs::File::open(path)
+    SharedFile::open(path)
         .and_then(|file| file.sync_all())
         .map_err(io)?;
     sync_directory_of(path)
@@ -415,13 +418,21 @@ pub fn validate_working_copy(path: &Path) -> Result<u64, SqlError> {
     read_seq(path)
 }
 
-/// SHA-256 (lowercase hex) of a whole file.
+/// SHA-256 (lowercase hex) of a whole file, which an open database can use.
 pub fn hash_file(path: &Path) -> std::io::Result<String> {
-    let mut file = std::fs::File::open(path)?;
+    hash(SharedFile::open(path)?.reader())
+}
+
+/// [`hash_file`] of a private copy that no connection has open.
+pub(crate) fn hash_private_file(path: &Path) -> std::io::Result<String> {
+    hash(std::fs::File::open(path)?)
+}
+
+fn hash(mut reader: impl Read) -> std::io::Result<String> {
     let mut hasher = Sha256::new();
-    let mut buffer = vec![0u8; 1 << 20];
+    let mut buffer = vec![0u8; READ_BUFFER];
     loop {
-        let read = file.read(&mut buffer)?;
+        let read = reader.read(&mut buffer)?;
         if read == 0 {
             break;
         }

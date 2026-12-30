@@ -11,6 +11,7 @@ use std::path::Path;
 use async_trait::async_trait;
 
 use super::key::ObjectKey;
+use crate::open_files::SharedFile;
 use crate::storage::ByteRangeSpec;
 
 #[derive(Debug, thiserror::Error)]
@@ -86,6 +87,9 @@ pub trait SqlObjectStore: Send + Sync {
     /// comes before anything is stored under the key. An existing object
     /// with the same length and SHA-256 gives `AlreadyPresent`; any other
     /// existing object gives `Conflict`.
+    ///
+    /// The file is opened by its path and closed again, so it must not be one
+    /// that a database engine in this process can have open: pass a copy.
     ///
     /// Backends use a conditional PUT (`If-None-Match: *`). A HEAD-then-PUT
     /// fallback is acceptable only while nothing deletes SQL objects; slice 4
@@ -189,6 +193,35 @@ pub async fn sha256_file(path: &Path) -> Result<ObjectMeta, SqlStoreError> {
         hasher.update(&chunk[..n]);
         bytes += n as u64;
     }
+}
+
+/// [`sha256_file`] of a working copy, which an open database can use.
+pub(crate) async fn sha256_working_copy(path: &Path) -> Result<ObjectMeta, SqlStoreError> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    let path = path.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let file = SharedFile::open(&path).map_err(|e| SqlStoreError::file("open", &e))?;
+        let mut reader = file.reader();
+        let mut hasher = Sha256::new();
+        let mut chunk = vec![0u8; HASH_CHUNK];
+        let mut bytes = 0u64;
+        loop {
+            let n = reader
+                .read(&mut chunk)
+                .map_err(|e| SqlStoreError::file("read", &e))?;
+            if n == 0 {
+                return Ok(ObjectMeta {
+                    bytes,
+                    sha256: hasher.finalize().into(),
+                });
+            }
+            hasher.update(&chunk[..n]);
+            bytes += n as u64;
+        }
+    })
+    .await
+    .map_err(|e| SqlStoreError::File(e.to_string()))?
 }
 
 /// Check a body file against the key and the declared size before any write.

@@ -32,12 +32,13 @@ use super::mode::{
     list_modes_for_boot_recovery, read_mode, record_cutover_revision, StoreMode,
     DEFAULT_LEASE_SAFETY_MARGIN, DEFAULT_LEASE_TTL,
 };
-use super::object::{sha256_file, SqlObjectStore, SqlStoreError};
+use super::object::{sha256_working_copy, SqlObjectStore, SqlStoreError};
 use super::policy::SpaceAllowlist;
-use super::shadow::budget::DiskBudget;
+use super::shadow::budget::{DiskBudget, Reservation};
 use super::shadow::metrics::{NoopMetrics, RestoreMetrics, RestoreResult};
 use super::shadow::restore::{
-    check_database, frontier_plaintext_bytes, materialise, stream_frontier_to_scratch, RestoreDeps,
+    check_database, frontier_plaintext_bytes, materialise, materialise_working_copy,
+    stream_frontier_to_scratch, RestoreDeps,
 };
 use super::shadow::scheduler::SchedulerCleanProbe;
 use super::shadow::source::{PgArtifactSource, ShadowSource};
@@ -45,9 +46,10 @@ use crate::at_rest::{ciphertext_len, DataKeyProvider};
 use crate::database_artifacts::{
     effective_copy_back_cap, freeze_artifact, ArtifactMeta, DatabaseArtifactError,
 };
+use crate::open_files::{self, SharedFile};
 use crate::request_telemetry;
-use crate::sql::durability::{sync_dir, Synchronous};
-use crate::sql::service::{remove_sql_cache_files, SqlService};
+use crate::sql::durability::{is_present, sync_dir, Synchronous};
+use crate::sql::service::{Maintenance, SqlService};
 use crate::sql::storage::{open_connection, open_store_master_connection, StorageMode};
 use crate::sql::types::SqlError;
 use tinycloud_auth::resource::SpaceId;
@@ -229,6 +231,9 @@ pub struct CutoverDeps {
 type BeforeStep5Hook =
     Arc<dyn Fn(&DbRef<'_>) -> futures::future::BoxFuture<'static, ()> + Send + Sync>;
 
+#[cfg(test)]
+type AfterWalLength = Box<dyn FnOnce() + Send>;
+
 /// Coordinates fenced cutovers, bounded copy-backs, kill switches, and boot
 /// crash recovery for one node.
 #[derive(Clone)]
@@ -242,6 +247,16 @@ pub struct CutoverCoordinator {
     crash_at: Arc<Mutex<Option<CrashPoint>>>,
     #[cfg(test)]
     before_step5_hook: Arc<Mutex<Option<BeforeStep5Hook>>>,
+    /// Runs in the next copy-back, once it knows the length of the WAL.
+    #[cfg(test)]
+    after_wal_length: Arc<Mutex<Option<AfterWalLength>>>,
+}
+
+/// The verified working copy, copied for its upload. The reservation has room
+/// for one encrypted file next to it. The file goes before its reservation.
+struct UploadCopy {
+    file: tempfile::NamedTempFile,
+    reservation: Reservation,
 }
 
 struct FlightGuard {
@@ -272,6 +287,8 @@ impl CutoverCoordinator {
             crash_at: Arc::new(Mutex::new(None)),
             #[cfg(test)]
             before_step5_hook: Arc::new(Mutex::new(None)),
+            #[cfg(test)]
+            after_wal_length: Arc::default(),
         }
     }
 
@@ -458,36 +475,49 @@ impl CutoverCoordinator {
                     return Err(err);
                 }
                 if !step5_committed {
-                    self.abort_cutover_to_shadow(&db_ref, initial_epoch).await;
+                    if let Err(error) = self.abort_cutover_to_shadow(&db_ref, initial_epoch).await {
+                        info!(
+                            event = "sql_store_cutover_abort_failed",
+                            %error,
+                            "sql_store failed to abort cutting_over back to shadow"
+                        );
+                    }
                 }
                 Err(err)
             }
         }
     }
 
-    async fn abort_cutover_to_shadow(&self, db: &DbRef<'_>, expected_epoch: i64) {
-        if let Ok(space) = db.space.parse::<SpaceId>() {
-            let lock = self.deps.sql_service.lock_local(&space, db.db_id).await;
-            let key = (db.space.to_owned(), db.db_id.to_owned());
-            let _ = self
-                .deps
-                .sql_service
-                .close_actor_for_maintenance_locked(&key)
-                .await;
-            let (main, _) = self.deps.sql_service.local_paths(&space, db.db_id);
-            if !seq_path(&main).exists() {
-                let _ = remove_sql_cache_files(&main).await;
-            }
-            drop(lock);
-        }
-        if let Err(error) = abort_cutting_over(&self.deps.control, db, expected_epoch).await {
-            info!(
-                event = "sql_store_cutover_abort_failed",
-                %error,
-                "sql_store failed to abort cutting_over back to shadow"
-            );
-        }
+    /// Back to `shadow`, once the working copy is out of the way. If that
+    /// fails, the database stays in `cutting_over`, where it takes no writes,
+    /// until [`Self::recover_on_boot`] does the same at the next start.
+    async fn abort_cutover_to_shadow(
+        &self,
+        db: &DbRef<'_>,
+        expected_epoch: i64,
+    ) -> Result<(), CutoverError> {
+        self.remove_unseeded_working_copy(db).await?;
+        let aborted = abort_cutting_over(&self.deps.control, db, expected_epoch).await;
         self.invalidate_gate(db);
+        aborted.map_err(CutoverError::from)
+    }
+
+    /// Remove a working copy that never got its counter; one with a counter is
+    /// not this cutover's and stays. Without the operation lock, or with an
+    /// actor that could not be closed, nothing is touched.
+    async fn remove_unseeded_working_copy(&self, db: &DbRef<'_>) -> Result<(), CutoverError> {
+        let space = db
+            .space
+            .parse::<SpaceId>()
+            .map_err(|_| CutoverError::Io("the space id cannot be read".into()))?;
+        let service = &self.deps.sql_service;
+        let maintenance = service.lock_for_maintenance(&space, db.db_id).await?;
+        service
+            .close_actor_for_maintenance_locked(&(db.space.to_owned(), db.db_id.to_owned()))
+            .await?;
+        let (main, _) = service.local_paths(&space, db.db_id);
+        maintenance.remove_unseeded_working_copy(&main).await?;
+        Ok(())
     }
 
     async fn cutover_preflight(
@@ -668,22 +698,33 @@ impl CutoverCoordinator {
         let pg_materialised_sha256 = staged.meta.sha256;
 
         let (main_path, wal_path) = self.deps.sql_service.local_paths(space, db_name);
-        let (local_meta, materialized_from_pg) = {
-            let _lock = self.deps.sql_service.lock_local(space, db_name).await?;
+        let (local_meta, materialized_from_pg, upload) = {
+            let maintenance = self
+                .deps
+                .sql_service
+                .lock_for_maintenance(space, db_name)
+                .await?;
             self.deps
                 .sql_service
                 .close_actor_for_maintenance_locked(&(db_ref.space.to_owned(), db_name.to_owned()))
                 .await?;
-            self.prepare_and_verify_local_working_copy(
-                &main_path,
-                &wal_path,
-                &staged.db_path,
-                &pg_materialised_sha256,
-                cap,
-            )
-            .await?
+            let (local_meta, materialized_from_pg) = self
+                .prepare_and_verify_local_working_copy(
+                    &maintenance,
+                    &main_path,
+                    &wal_path,
+                    &staged.db_path,
+                    &pg_materialised_sha256,
+                    cap,
+                )
+                .await?;
+            drop(staged);
+            // Step 5 uploads this copy, without the lock and by its path.
+            let upload = self
+                .copy_for_upload(&maintenance, &main_path, local_meta.bytes)
+                .await?;
+            (local_meta, materialized_from_pg, upload)
         };
-        drop(staged);
 
         #[cfg(test)]
         self.maybe_crash(CrashPoint::AfterStep4Verify)?;
@@ -714,9 +755,11 @@ impl CutoverCoordinator {
                 frozen_rev,
                 &pg_cid,
                 &main_path,
+                upload,
                 local_meta.bytes,
                 local_meta.sha256,
-                &local_cid_hex,
+                &pg_materialised_sha256,
+                cap,
                 step5_committed,
             )
             .await?;
@@ -944,6 +987,7 @@ impl CutoverCoordinator {
 
     async fn prepare_and_verify_local_working_copy(
         &self,
+        maintenance: &Maintenance,
         main_path: &Path,
         wal_path: &Path,
         verified_pg_copy: &Path,
@@ -955,10 +999,14 @@ impl CutoverCoordinator {
         let staged_copy = verified_pg_copy.to_path_buf();
         let expected = *expected_sha256;
 
-        let (materialized_from_pg, size) =
-            tokio::task::spawn_blocking(move || -> Result<(bool, u64), CutoverError> {
-                if !main.exists() {
-                    if seq_path(&main).exists() || has_stray_sibling(&main) {
+        let (materialized_from_pg, size) = maintenance
+            .run(move || -> Result<(bool, u64), CutoverError> {
+                let look =
+                    |path: &Path| is_present(path).map_err(|e| CutoverError::Io(e.to_string()));
+                if !look(&main)? {
+                    let orphan = look(&seq_path(&main))?
+                        || has_stray_sibling(&main).map_err(|e| CutoverError::Io(e.to_string()))?;
+                    if orphan {
                         return Err(CutoverError::LocalVerificationFailed(
                             "orphan working-copy seq or sibling file next to missing main file"
                                 .into(),
@@ -980,8 +1028,7 @@ impl CutoverCoordinator {
                     return Ok((true, bytes));
                 }
 
-                let wal_exists = wal.exists();
-                materialise(&main, wal_exists, true).map_err(|e| {
+                materialise_working_copy(&main, look(&wal)?, true).map_err(|e| {
                     CutoverError::LocalVerificationFailed(format!("local materialise failed: {e}"))
                 })?;
                 let bytes = std::fs::metadata(&main)
@@ -995,7 +1042,7 @@ impl CutoverCoordinator {
         if size > cap {
             return Err(CutoverError::SizeCapExceeded { size, cap });
         }
-        let meta = sha256_file(main_path).await?;
+        let meta = sha256_working_copy(main_path).await?;
         if meta.sha256 != expected {
             return Err(CutoverError::LocalVerificationFailed(
                 "local working copy sha256 differs from verified postgres artifact".into(),
@@ -1006,33 +1053,38 @@ impl CutoverCoordinator {
         // into WAL mode [2, 2] before computing the local hash anchored in Step 5
         // so `init_working_copy` leaves exact matching bytes on disk for boot.
         let main_wal_prep = main_path.to_path_buf();
-        let updated_size = tokio::task::spawn_blocking(move || -> Result<u64, CutoverError> {
-            let mut hdr = [0u8; 20];
-            let needs_wal = {
-                let mut f = std::fs::File::open(&main_wal_prep)
-                    .map_err(|e| CutoverError::Io(e.to_string()))?;
-                f.read_exact(&mut hdr).is_ok() && hdr[18..20] != [2, 2]
-            };
-            if needs_wal {
-                let conn =
-                    open_connection(&StorageMode::File(main_wal_prep.clone()), Synchronous::Full)?;
-                let busy: i64 = conn
-                    .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))
-                    .map_err(|e| CutoverError::Io(e.to_string()))?;
-                if busy != 0 {
-                    return Err(CutoverError::LocalVerificationFailed(
-                        "wal_checkpoint busy while converting working copy to WAL mode".into(),
-                    ));
+        let updated_size = maintenance
+            .run(move || -> Result<u64, CutoverError> {
+                let mut hdr = [0u8; 20];
+                let needs_wal = {
+                    let f = SharedFile::open(&main_wal_prep)
+                        .map_err(|e| CutoverError::Io(e.to_string()))?;
+                    let whole = f.reader().read_exact(&mut hdr).is_ok();
+                    whole && hdr[18..20] != [2, 2]
+                };
+                if needs_wal {
+                    let _opening = open_files::opening();
+                    let conn = open_connection(
+                        &StorageMode::File(main_wal_prep.clone()),
+                        Synchronous::Full,
+                    )?;
+                    let busy: i64 = conn
+                        .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))
+                        .map_err(|e| CutoverError::Io(e.to_string()))?;
+                    if busy != 0 {
+                        return Err(CutoverError::LocalVerificationFailed(
+                            "wal_checkpoint busy while converting working copy to WAL mode".into(),
+                        ));
+                    }
+                    drop(conn);
+                    sync_file_and_directory(&main_wal_prep)?;
                 }
-                drop(conn);
-                sync_file_and_directory(&main_wal_prep)?;
-            }
-            std::fs::metadata(&main_wal_prep)
-                .map(|m| m.len())
-                .map_err(|e| CutoverError::Io(e.to_string()))
-        })
-        .await
-        .map_err(|e| CutoverError::Io(e.to_string()))??;
+                std::fs::metadata(&main_wal_prep)
+                    .map(|m| m.len())
+                    .map_err(|e| CutoverError::Io(e.to_string()))
+            })
+            .await
+            .map_err(|e| CutoverError::Io(e.to_string()))??;
 
         if updated_size > cap {
             return Err(CutoverError::SizeCapExceeded {
@@ -1041,11 +1093,97 @@ impl CutoverCoordinator {
             });
         }
         let local_meta = if updated_size != meta.bytes || materialized_from_pg {
-            sha256_file(main_path).await?
+            sha256_working_copy(main_path).await?
         } else {
             meta
         };
         Ok((local_meta, materialized_from_pg))
+    }
+
+    /// Copy the verified working copy into the scratch budget.
+    async fn copy_for_upload(
+        &self,
+        maintenance: &Maintenance,
+        main: &Path,
+        bytes: u64,
+    ) -> Result<UploadCopy, CutoverError> {
+        let cipher_bytes = if self.deps.encryption.is_some() {
+            ciphertext_len(bytes).map_err(|_| {
+                CutoverError::Store(SqlStoreError::Invalid("plaintext too large for TCE1"))
+            })?
+        } else {
+            0
+        };
+        self.deps
+            .disk
+            .ensure_dir()
+            .map_err(|e| CutoverError::Io(e.to_string()))?;
+        let reservation = self
+            .deps
+            .disk
+            .try_reserve(bytes.saturating_add(cipher_bytes))
+            .ok_or_else(|| CutoverError::Io("cutover scratch budget busy".into()))?;
+        let main = main.to_path_buf();
+        // The task owns both, so a cancelled cutover frees them together.
+        maintenance
+            .run(move || {
+                let file = reservation.scratch()?;
+                SharedFile::open(&main)?.copy_to(&mut file.reopen()?)?;
+                Ok(UploadCopy { file, reservation })
+            })
+            .await
+            .map_err(|e| CutoverError::Io(e.to_string()))?
+            .map_err(|e: std::io::Error| CutoverError::Io(e.to_string()))
+    }
+
+    /// Check that the working copy is still the uploaded one. A read since step
+    /// 4 can have loaded the saved checkpoint and WAL again; those are folded as
+    /// in step 4 and give the same file.
+    #[allow(clippy::too_many_arguments)]
+    async fn recheck_working_copy(
+        &self,
+        maintenance: &Maintenance,
+        space: &SpaceId,
+        db_name: &str,
+        uploaded: &Path,
+        pg_materialised_sha256: &[u8; 32],
+        local_cid_hex: &str,
+        cap: u64,
+    ) -> Result<(), CutoverError> {
+        let service = &self.deps.sql_service;
+        service
+            .close_actor_for_maintenance_locked(&(space.to_string(), db_name.to_owned()))
+            .await?;
+        let (main_path, wal_path) = service.local_paths(space, db_name);
+        let main = main_path.clone();
+        let current = maintenance
+            .run(move || -> std::io::Result<Option<String>> {
+                // Whatever is beside it is for the replay to fold or to refuse.
+                let alone = is_present(&main)? && !has_stray_sibling(&main)?;
+                alone.then(|| hash_file(&main)).transpose()
+            })
+            .await
+            .map_err(|e| CutoverError::Io(e.to_string()))?
+            .map_err(|e| CutoverError::Io(e.to_string()))?;
+        if current.as_deref() == Some(local_cid_hex) {
+            return Ok(());
+        }
+        let (meta, _) = self
+            .prepare_and_verify_local_working_copy(
+                maintenance,
+                &main_path,
+                &wal_path,
+                uploaded,
+                pg_materialised_sha256,
+                cap,
+            )
+            .await?;
+        if hex::encode(meta.sha256) != local_cid_hex {
+            return Err(CutoverError::LocalVerificationFailed(
+                "local working copy differs from the uploaded one".into(),
+            ));
+        }
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1058,33 +1196,28 @@ impl CutoverCoordinator {
         frozen_rev: i64,
         pg_cid: &str,
         main_path: &Path,
+        upload: UploadCopy,
         local_bytes: u64,
         local_sha256: [u8; 32],
-        local_cid_hex: &str,
+        pg_materialised_sha256: &[u8; 32],
+        cap: u64,
         step5_committed: &mut bool,
     ) -> Result<(super::mode::LeaseGrant, u64, u64), CutoverError> {
         let space_str = space.to_string();
+        let local_cid_hex = hex::encode(local_sha256);
         let pg_rev_u64 = u64::try_from(frozen_rev).map_err(|_| CutoverError::ArtifactMovedOn)?;
         let initial_manifest = self.manifest().current(db_ref).await?;
         let mut prepared_anchor_seq = pg_rev_u64.max(initial_manifest.map_or(0, |f| f.last_seq));
 
         for attempt in 0..=2 {
             let new_lineage = Lineage::random();
-            let step5_cipher_res = if self.deps.encryption.is_some() {
-                let cipher_cap = ciphertext_len(local_bytes).map_err(|_| {
-                    CutoverError::Store(SqlStoreError::Invalid("plaintext too large for TCE1"))
-                })?;
-                self.deps
-                    .disk
-                    .ensure_dir()
-                    .map_err(|e| CutoverError::Io(e.to_string()))?;
-                let res = self
-                    .deps
-                    .disk
-                    .try_reserve(cipher_cap)
-                    .ok_or_else(|| CutoverError::Io("cutover scratch budget busy".into()))?;
-                let named = res.scratch().map_err(|e| CutoverError::Io(e.to_string()))?;
-                Some((res, named))
+            let cipher_named = if self.deps.encryption.is_some() {
+                Some(
+                    upload
+                        .reservation
+                        .scratch()
+                        .map_err(|e| CutoverError::Io(e.to_string()))?,
+                )
             } else {
                 None
             };
@@ -1097,21 +1230,30 @@ impl CutoverCoordinator {
                     at_seq: prepared_anchor_seq,
                 },
                 SNAPSHOT_FORMAT,
-                main_path,
+                upload.file.path(),
                 local_bytes,
                 local_sha256,
-                step5_cipher_res.as_ref().map(|(_, n)| n.path()),
+                cipher_named.as_ref().map(|n| n.path()),
             )
             .await?;
-            drop(step5_cipher_res);
+            drop(cipher_named);
             let chain = PublishChain {
                 objects: vec![rec],
-                base_checkpoint_cid: local_cid_hex.to_owned(),
+                base_checkpoint_cid: local_cid_hex.clone(),
                 publish_id: PublishId::random(),
                 now: now_timestamp(),
             };
 
-            let _lock = self.deps.sql_service.lock_local(space, db_name).await?;
+            let maintenance = self
+                .deps
+                .sql_service
+                .lock_for_maintenance(space, db_name)
+                .await?;
+            // Before the transaction: a load needs the control database too.
+            self.deps
+                .sql_service
+                .wait_for_load_locked(&(space_str.clone(), db_name.to_owned()))
+                .await;
             let txn = self.deps.control.begin().await?;
             let outcome: Result<Step5Outcome, CutoverError> = async {
                 if let Some((fence, _)) = self.deps.sql_service.space_purge_fence_pair() {
@@ -1132,13 +1274,13 @@ impl CutoverCoordinator {
                 let seed_seq = compute_seed_seq(Some(frozen_rev), manifest_last_seq)?;
 
                 // Fail closed before mutating Postgres/mode if a stale `.seq`
-                // already exists on disk below SEED.
-                if seq_path(main_path).exists() {
+                // already exists on disk below SEED, or if that cannot be told.
+                if is_present(&seq_path(main_path)).map_err(|e| CutoverError::Io(e.to_string()))? {
                     let main_check = main_path.to_path_buf();
-                    let existing =
-                        tokio::task::spawn_blocking(move || validate_working_copy(&main_check))
-                            .await
-                            .map_err(|e| CutoverError::Io(e.to_string()))??;
+                    let existing = maintenance
+                        .run(move || validate_working_copy(&main_check))
+                        .await
+                        .map_err(|e| CutoverError::Io(e.to_string()))??;
                     if existing < seed_seq {
                         return Err(CutoverError::StaleSeed {
                             existing,
@@ -1146,6 +1288,17 @@ impl CutoverCoordinator {
                         });
                     }
                 }
+
+                self.recheck_working_copy(
+                    &maintenance,
+                    space,
+                    db_name,
+                    upload.file.path(),
+                    pg_materialised_sha256,
+                    &local_cid_hex,
+                    cap,
+                )
+                .await?;
 
                 if !freeze_artifact(&txn, "sql", &space_str, db_name, frozen_rev, pg_cid)
                     .await
@@ -1206,11 +1359,10 @@ impl CutoverCoordinator {
                     txn.commit().await?;
                     *step5_committed = true;
                     let main_seed = main_path.to_path_buf();
-                    let final_seq = tokio::task::spawn_blocking(move || {
-                        seed_working_copy_at(&main_seed, seed_seq)
-                    })
-                    .await
-                    .map_err(|e| CutoverError::Io(e.to_string()))?;
+                    let final_seq = maintenance
+                        .run(move || seed_working_copy_at(&main_seed, seed_seq))
+                        .await
+                        .map_err(|e| CutoverError::Io(e.to_string()))?;
                     match final_seq {
                         Ok(seq) => return Ok((grant, anchor_seq, seq)),
                         Err(err) => {
@@ -1349,7 +1501,11 @@ impl CutoverCoordinator {
         // Hold the per-database operation lock continuously until cleanup after
         // commit so concurrent `CopyingBack` reads cannot respawn a store-master
         // actor while local files and `.seq` are removed.
-        let _lock = self.deps.sql_service.lock_local(space, db_name).await?;
+        let maintenance = self
+            .deps
+            .sql_service
+            .lock_for_maintenance(space, db_name)
+            .await?;
         self.deps
             .sql_service
             .close_actor_for_maintenance_locked(&key)
@@ -1358,50 +1514,60 @@ impl CutoverCoordinator {
         let (snapshot_file, local_seq, snapshot_bytes) = {
             let main_check = main_path.clone();
             let wal_check = wal_path.clone();
-            tokio::task::spawn_blocking(
-                move || -> Result<(tempfile::NamedTempFile, u64, u64), CutoverError> {
-                    let seq = validate_working_copy(&main_check)?;
-                    let committed_len = committed_wal_bytes(&main_check).map_err(|e| {
-                        CutoverError::LocalVerificationFailed(format!(
-                            "committed wal probe failed: {e}"
-                        ))
-                    })?;
-                    let temp = tempfile::NamedTempFile::new()
-                        .map_err(|e| CutoverError::Io(e.to_string()))?;
-                    let temp_ckpt = temp.path().to_path_buf();
-                    let temp_wal = PathBuf::from(format!("{}-wal", temp_ckpt.display()));
-                    let temp_shm = PathBuf::from(format!("{}-shm", temp_ckpt.display()));
-                    let _wal_guard = TempPathGuard::new(temp_wal.clone());
-                    let _shm_guard = TempPathGuard::new(temp_shm);
-                    std::fs::copy(&main_check, &temp_ckpt)
-                        .map_err(|e| CutoverError::Io(e.to_string()))?;
-                    let has_wal = committed_len > 0 && wal_check.exists();
-                    if has_wal {
-                        let wal_in = std::fs::File::open(&wal_check)
-                            .map_err(|e| CutoverError::Io(e.to_string()))?;
-                        let mut wal_out = std::fs::File::create(&temp_wal)
-                            .map_err(|e| CutoverError::Io(e.to_string()))?;
-                        let copied = std::io::copy(&mut wal_in.take(committed_len), &mut wal_out)
-                            .map_err(|e| CutoverError::Io(e.to_string()))?;
-                        if copied != committed_len {
-                            return Err(CutoverError::LocalVerificationFailed(
-                                "local WAL truncated before committed WAL length".into(),
-                            ));
+            #[cfg(test)]
+            let after_wal_length = self.after_wal_length.lock().unwrap().take();
+            maintenance
+                .run(
+                    move || -> Result<(tempfile::NamedTempFile, u64, u64), CutoverError> {
+                        let seq = validate_working_copy(&main_check)?;
+                        let committed_len = committed_wal_bytes(&main_check).map_err(|e| {
+                            CutoverError::LocalVerificationFailed(format!(
+                                "committed wal probe failed: {e}"
+                            ))
+                        })?;
+                        #[cfg(test)]
+                        if let Some(run) = after_wal_length {
+                            run();
                         }
-                    }
-                    materialise(&temp_ckpt, has_wal, true).map_err(|e| {
-                        CutoverError::LocalVerificationFailed(format!(
-                            "copy-back local snapshot materialise failed: {e}"
-                        ))
-                    })?;
-                    let bytes = std::fs::metadata(&temp_ckpt)
-                        .map_err(|e| CutoverError::Io(e.to_string()))?
-                        .len();
-                    Ok((temp, seq, bytes))
-                },
-            )
-            .await
-            .map_err(|e| CutoverError::Io(e.to_string()))??
+                        let temp = tempfile::NamedTempFile::new()
+                            .map_err(|e| CutoverError::Io(e.to_string()))?;
+                        let temp_ckpt = temp.path().to_path_buf();
+                        let temp_wal = PathBuf::from(format!("{}-wal", temp_ckpt.display()));
+                        let temp_shm = PathBuf::from(format!("{}-shm", temp_ckpt.display()));
+                        let _wal_guard = TempPathGuard::new(temp_wal.clone());
+                        let _shm_guard = TempPathGuard::new(temp_shm);
+                        // Through its own handle: `temp` is read from the start.
+                        SharedFile::open(&main_check)
+                            .and_then(|main| main.copy_to(&mut temp.reopen()?))
+                            .map_err(|e| CutoverError::Io(e.to_string()))?;
+                        let has_wal = committed_len > 0;
+                        if has_wal {
+                            let wal_in = std::fs::File::open(&wal_check)
+                                .map_err(|e| CutoverError::Io(e.to_string()))?;
+                            let mut wal_out = std::fs::File::create(&temp_wal)
+                                .map_err(|e| CutoverError::Io(e.to_string()))?;
+                            let copied =
+                                std::io::copy(&mut wal_in.take(committed_len), &mut wal_out)
+                                    .map_err(|e| CutoverError::Io(e.to_string()))?;
+                            if copied != committed_len {
+                                return Err(CutoverError::LocalVerificationFailed(
+                                    "local WAL truncated before committed WAL length".into(),
+                                ));
+                            }
+                        }
+                        materialise(&temp_ckpt, has_wal, true).map_err(|e| {
+                            CutoverError::LocalVerificationFailed(format!(
+                                "copy-back local snapshot materialise failed: {e}"
+                            ))
+                        })?;
+                        let bytes = std::fs::metadata(&temp_ckpt)
+                            .map_err(|e| CutoverError::Io(e.to_string()))?
+                            .len();
+                        Ok((temp, seq, bytes))
+                    },
+                )
+                .await
+                .map_err(|e| CutoverError::Io(e.to_string()))??
         };
 
         let artifacts = self.deps.sql_service.artifact_repository();
@@ -1485,6 +1651,7 @@ impl CutoverCoordinator {
         self.deps
             .sql_service
             .finish_copy_back_cleanup_locked(
+                &maintenance,
                 space,
                 db_name,
                 saved.revision,
@@ -1497,7 +1664,7 @@ impl CutoverCoordinator {
         if let Some(sched) = &self.deps.scheduler {
             sched.invalidate_database(&space_str, db_name).await;
         }
-        drop(_lock);
+        drop(maintenance);
 
         info!(
             event = "sql_store_copy_back_completed",
@@ -1556,18 +1723,20 @@ impl CutoverCoordinator {
                     {
                         continue;
                     }
-                    let _lock = self.deps.sql_service.lock_local(&space, &db_name).await?;
+                    let maintenance = self
+                        .deps
+                        .sql_service
+                        .lock_for_maintenance(&space, &db_name)
+                        .await?;
                     self.deps
                         .sql_service
                         .close_actor_for_maintenance_locked(&key)
                         .await?;
                     let (main, _) = self.deps.sql_service.local_paths(&space, &db_name);
-                    if !seq_path(&main).exists() {
-                        // A materialized file (and any SQLite WAL/SHM/journal siblings)
-                        // without a `.seq` counter from step 4 is cleanly dropped back
-                        // to Postgres shadow state.
-                        remove_sql_cache_files(&main).await?;
-                    }
+                    // A materialized file (and any SQLite WAL/SHM/journal siblings)
+                    // without a `.seq` counter from step 4 is cleanly dropped back
+                    // to Postgres shadow state.
+                    maintenance.remove_unseeded_working_copy(&main).await?;
                     if abort_cutting_over(&self.deps.control, &db_ref, row.epoch)
                         .await
                         .is_ok()
@@ -1630,7 +1799,11 @@ impl CutoverCoordinator {
         row: &super::mode::ModeRow,
         db_hash: &str,
     ) -> Result<bool, CutoverError> {
-        let _lock = self.deps.sql_service.lock_local(space, db_name).await?;
+        let maintenance = self
+            .deps
+            .sql_service
+            .lock_for_maintenance(space, db_name)
+            .await?;
         self.deps
             .sql_service
             .close_actor_for_maintenance_locked(&(db_ref.space.to_owned(), db_name.to_owned()))
@@ -1642,45 +1815,48 @@ impl CutoverCoordinator {
         let required_seq = min_cutover_seq.max(frontier_last_seq);
 
         let (main_path, wal_path) = self.deps.sql_service.local_paths(space, db_name);
-        let verify = tokio::task::spawn_blocking({
-            let main = main_path.clone();
-            let wal = wal_path.clone();
-            let expected_cid = frontier.as_ref().map(|f| f.base_checkpoint_cid.clone());
-            move || -> Result<(u64, String, u64), &'static str> {
-                if !main.is_file() {
-                    return Err("working copy missing");
-                }
-                let seq = validate_working_copy(&main).map_err(|_| "invalid working copy seq")?;
-                if seq < required_seq {
-                    return Err("working copy seq below frontier");
-                }
-                let cid = hash_file(&main).map_err(|_| "hash failed")?;
-                // Before the first post-cutover write (`seq == frontier_last_seq + 1`
-                // and no WAL), main file hash must still match the re-anchored
-                // cutover frontier / R.
-                let wal_empty = std::fs::metadata(&wal).map_or(true, |m| m.len() == 0);
-                if seq <= frontier_last_seq.saturating_add(1) && wal_empty {
-                    if let Some(ref exp) = expected_cid {
-                        if &cid != exp {
-                            return Err("local working copy hash differs from frontier");
+        let verify = maintenance
+            .run({
+                let main = main_path.clone();
+                let wal = wal_path.clone();
+                let expected_cid = frontier.as_ref().map(|f| f.base_checkpoint_cid.clone());
+                move || -> Result<(u64, String, u64), &'static str> {
+                    if !main.is_file() {
+                        return Err("working copy missing");
+                    }
+                    let seq =
+                        validate_working_copy(&main).map_err(|_| "invalid working copy seq")?;
+                    if seq < required_seq {
+                        return Err("working copy seq below frontier");
+                    }
+                    let cid = hash_file(&main).map_err(|_| "hash failed")?;
+                    // Before the first post-cutover write (`seq == frontier_last_seq + 1`
+                    // and no WAL), main file hash must still match the re-anchored
+                    // cutover frontier / R.
+                    let wal_empty = std::fs::metadata(&wal).map_or(true, |m| m.len() == 0);
+                    if seq <= frontier_last_seq.saturating_add(1) && wal_empty {
+                        if let Some(ref exp) = expected_cid {
+                            if &cid != exp {
+                                return Err("local working copy hash differs from frontier");
+                            }
                         }
                     }
+                    let _opening = open_files::opening();
+                    let conn = open_store_master_connection(&StorageMode::File(main.clone()))
+                        .map_err(|_| "cannot open working copy")?;
+                    let ok = conn
+                        .query_row("PRAGMA quick_check", [], |r| r.get::<_, String>(0))
+                        .map_err(|_| "quick_check failed")?;
+                    if ok != "ok" {
+                        return Err("quick_check mismatch");
+                    }
+                    drop(conn);
+                    let bytes = std::fs::metadata(&main).map_err(|_| "stat failed")?.len();
+                    Ok((seq, cid, bytes))
                 }
-                let conn = open_store_master_connection(&StorageMode::File(main.clone()))
-                    .map_err(|_| "cannot open working copy")?;
-                let ok = conn
-                    .query_row("PRAGMA quick_check", [], |r| r.get::<_, String>(0))
-                    .map_err(|_| "quick_check failed")?;
-                if ok != "ok" {
-                    return Err("quick_check mismatch");
-                }
-                drop(conn);
-                let bytes = std::fs::metadata(&main).map_err(|_| "stat failed")?.len();
-                Ok((seq, cid, bytes))
-            }
-        })
-        .await
-        .map_err(|e| CutoverError::Io(e.to_string()))?;
+            })
+            .await
+            .map_err(|e| CutoverError::Io(e.to_string()))?;
 
         match verify {
             Ok((local_seq, cid, bytes)) => {

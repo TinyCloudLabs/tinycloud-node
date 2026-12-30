@@ -209,6 +209,8 @@ fn map_key_error(err: DataKeyError, for_read: bool) -> SqlStoreError {
 
 /// Stream-encrypt `plain_path` (`plain_bytes`, `plain_sha256`) into `cipher_path`
 /// under `space`'s active data key. On any error, `cipher_path` is discarded.
+/// Like [`SqlObjectStore::put_file`](super::SqlObjectStore::put_file), it must
+/// not be given a file that a database engine in this process can have open.
 #[allow(clippy::too_many_arguments)]
 pub async fn seal_file_for_store(
     provider: &dyn DataKeyProvider,

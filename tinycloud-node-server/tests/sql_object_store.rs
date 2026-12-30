@@ -1056,6 +1056,213 @@ async fn mock_s3_check_then_write_never_sends_an_unconditional_put_for_an_existi
     Ok(())
 }
 
+/// The S3 store, with a read of the database before every upload.
+#[cfg(target_os = "linux")]
+struct ReadsBeforeUpload {
+    inner: S3SqlObjectStore,
+    service: tinycloud_core::sql::SqlService,
+    space: SpaceId,
+    main: std::path::PathBuf,
+    /// Whether this process had locks on the database before and after.
+    locks: Mutex<Vec<(bool, bool)>>,
+}
+
+#[cfg(target_os = "linux")]
+fn process_locks(path: &Path) -> bool {
+    let path = path.canonicalize().unwrap();
+    std::fs::read_dir("/proc/self/fd")
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|fd| std::fs::read_link(fd.path()).is_ok_and(|file| file == path))
+        .any(|fd| {
+            let info = Path::new("/proc/self/fdinfo").join(fd.file_name());
+            std::fs::read_to_string(info).is_ok_and(|info| info.contains("POSIX"))
+        })
+}
+
+#[cfg(target_os = "linux")]
+async fn run_sql(
+    service: &tinycloud_core::sql::SqlService,
+    space: &SpaceId,
+    request: serde_json::Value,
+) {
+    service
+        .execute(
+            space,
+            "main",
+            serde_json::from_value(request).unwrap(),
+            None,
+            "tinycloud.sql/admin".into(),
+        )
+        .await
+        .unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[async_trait]
+impl SqlObjectStore for ReadsBeforeUpload {
+    async fn put_file(
+        &self,
+        key: &ObjectKey,
+        path: &Path,
+        size: u64,
+    ) -> Result<PutOutcome, SqlStoreError> {
+        let read = serde_json::json!({"action": "query", "sql": "SELECT count(*) FROM t"});
+        run_sql(&self.service, &self.space, read).await;
+        let before = process_locks(&self.main);
+        let outcome = self.inner.put_file(key, path, size).await;
+        self.locks.lock().push((before, process_locks(&self.main)));
+        outcome
+    }
+
+    async fn get_to_file(
+        &self,
+        key: &ObjectKey,
+        path: &Path,
+        max_bytes: u64,
+    ) -> Result<Option<ObjectMeta>, SqlStoreError> {
+        self.inner.get_to_file(key, path, max_bytes).await
+    }
+
+    async fn get_range(
+        &self,
+        key: &ObjectKey,
+        range: ByteRangeSpec,
+    ) -> Result<Option<tinycloud_core::sql::store::ObjectRange>, SqlStoreError> {
+        self.inner.get_range(key, range).await
+    }
+
+    async fn head(&self, key: &ObjectKey) -> Result<Option<ObjectMeta>, SqlStoreError> {
+        self.inner.head(key).await
+    }
+
+    fn supports_conditional_put(&self) -> bool {
+        self.inner.supports_conditional_put()
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mock_s3_cutover_upload_keeps_the_locks_of_an_open_database() -> Result<()> {
+    use tinycloud_core::{
+        database_artifacts::SeaOrmDatabaseArtifactRepository,
+        migrations::Migrator,
+        sea_orm::{ConnectOptions, Database},
+        sea_orm_migration::MigratorTrait,
+        sql::{
+            store::{
+                cutover::{
+                    default_restore_metrics, CutoverConfig, CutoverCoordinator, CutoverDeps,
+                },
+                local::LeasedModeGate,
+                mode::{record_node_version, transition_row, StoreMode},
+                shadow::{
+                    budget::DiskBudget,
+                    machine::Policy,
+                    metrics::NoopMetrics,
+                    scheduler::{spawn_with_mode_gate, SchedulerConfig, ShadowDeps},
+                    source::PgArtifactSource,
+                    NoticeBoard,
+                },
+                DbSqlManifest, SpaceAllowlist, SqlManifest,
+            },
+            SqlService,
+        },
+    };
+    let (s3, config) = start_mock(Conditional::Honour).await?;
+    let open = || S3SqlObjectStore::open_with_mode(&config, WriteMode::Conditional);
+    let dir = tempfile::tempdir()?;
+    let mut options = ConnectOptions::new("sqlite::memory:".to_string());
+    options.max_connections(1).sqlx_logging(false);
+    let control = Database::connect(options).await?;
+    Migrator::up(&control, None).await?;
+    record_node_version(&control, "node-a", "1.0.0", true).await?;
+
+    let space: SpaceId =
+        "tinycloud:pkh:eip155:1:0x0000000000000000000000000000000000000001:s3-cutover".parse()?;
+    let space_text = space.to_string();
+    let db = DbRef {
+        space: &space_text,
+        db_id: "main",
+    };
+    let allowlist = SpaceAllowlist::new([space_text.clone()]);
+    let artifacts = Arc::new(SeaOrmDatabaseArtifactRepository::new(control.clone()));
+    let gate = Arc::new(LeasedModeGate::new(control.clone(), "node-a"));
+    let board = Arc::new(NoticeBoard::new(allowlist.clone(), Arc::new(NoopMetrics)));
+    let base = dir.path().join("sql");
+    let service = SqlService::new(base.display().to_string(), 0, artifacts.clone())
+        .with_shadow(board.clone())
+        .with_store_master_gate(gate.clone());
+    transition_row(&control, &db, None, StoreMode::Shadow, None).await?;
+    let disk = DiskBudget::new(dir.path().join("scratch"), 1 << 20);
+    disk.ensure_dir()?;
+    let manifest = DbSqlManifest::new(control.clone());
+    let scheduler = spawn_with_mode_gate(
+        ShadowDeps {
+            control: control.clone(),
+            manifest: Arc::new(manifest.clone()),
+            store: Arc::new(open().await),
+            source: Arc::new(PgArtifactSource::new(artifacts)),
+            disk: disk.clone(),
+            board,
+            metrics: Arc::new(NoopMetrics),
+            encryption: None,
+        },
+        SchedulerConfig {
+            policy: Policy {
+                interval: Duration::ZERO,
+                ..Default::default()
+            },
+            tick: Duration::from_millis(5),
+            scan_every: Duration::from_millis(20),
+            ..Default::default()
+        },
+        gate,
+    );
+    let create = serde_json::json!({"action": "execute", "sql": "CREATE TABLE t (v INTEGER)"});
+    run_sql(&service, &space, create).await;
+    limited("the shadow upload", async {
+        while manifest.current(&db).await.unwrap().is_none()
+            || !scheduler
+                .is_database_clean(&space_text, "main")
+                .await
+                .unwrap()
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+
+    let store = Arc::new(ReadsBeforeUpload {
+        inner: open().await,
+        service: service.clone(),
+        main: base.join(&space_text).join("main.db"),
+        space: space.clone(),
+        locks: Mutex::default(),
+    });
+    s3.requests.lock().clear();
+    let coordinator = CutoverCoordinator::new(
+        CutoverDeps {
+            control,
+            store: store.clone(),
+            sql_service: service,
+            disk,
+            node_id: "node-a".into(),
+            scheduler: Some(scheduler.clean_probe()),
+            allowlist,
+            restore_metrics: default_restore_metrics(),
+            encryption: None,
+        },
+        CutoverConfig::default(),
+    );
+    limited("the cutover", coordinator.cutover(&space, "main")).await?;
+    let puts = |line: &&String| line.starts_with("PUT ");
+    assert_eq!(s3.requests.lock().iter().filter(puts).count(), 1);
+    assert_eq!(*store.locks.lock(), [(true, true)]);
+    scheduler.drain(Duration::from_secs(1)).await;
+    Ok(())
+}
+
 async fn probe_against(
     conditional: Conditional,
 ) -> Result<(MockS3, Result<WriteMode, SqlStoreError>)> {

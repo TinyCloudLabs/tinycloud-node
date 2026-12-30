@@ -38,7 +38,7 @@ use crate::at_rest::DataKeyProvider;
 use crate::database_artifacts::{
     read_artifact, CacheFileSink, DatabaseArtifactError, DatabaseArtifactRepository,
 };
-use crate::sql::durability::{create_dir_all_durable, sync_dir};
+use crate::sql::durability::{create_dir_all_durable, is_present, sync_dir};
 use crate::sql::types::{SqlBusyStage, SqlError};
 
 const SQLITE_MAGIC: &[u8] = b"SQLite format 3\0";
@@ -478,19 +478,22 @@ pub(crate) fn ensure_target_absent(
         }
         return Err(HydrateStoreError::OrphanSeqFile);
     }
-    if has_stray_sibling(target_db_path) {
+    if has_stray_sibling(target_db_path).map_err(|e| HydrateStoreError::Io(e.to_string()))? {
         return Err(HydrateStoreError::StraySibling);
     }
     Ok(())
 }
 
 /// Whether a `-wal`, `-shm` or `-journal` file sits next to `db_path`.
-pub(crate) fn has_stray_sibling(db_path: &Path) -> bool {
-    ["-wal", "-shm", "-journal"].iter().any(|suffix| {
+pub(crate) fn has_stray_sibling(db_path: &Path) -> std::io::Result<bool> {
+    for suffix in ["-wal", "-shm", "-journal"] {
         let mut name = db_path.as_os_str().to_owned();
         name.push(suffix);
-        PathBuf::from(name).exists()
-    })
+        if is_present(Path::new(&name))? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Stream-copy a verified materialized SQLite file into a temp file beside
@@ -1232,6 +1235,24 @@ mod tests {
             assert!(stray.exists());
             assert!(!target.exists());
             std::fs::remove_file(&stray).unwrap();
+        }
+        ensure_target_absent(&target, None).unwrap();
+    }
+
+    #[test]
+    fn ensure_target_absent_refuses_a_sibling_it_cannot_look_for() {
+        let dir = TempDir::new().unwrap();
+        let target = dir.path().join("main.db");
+        for suffix in ["-wal", "-shm", "-journal"] {
+            let stray = PathBuf::from(format!("{}{suffix}", target.display()));
+            let _failed = crate::sql::durability::FailedLookup::of(stray);
+            assert!(
+                matches!(
+                    ensure_target_absent(&target, None),
+                    Err(HydrateStoreError::Io(_))
+                ),
+                "went on without a look for {suffix}"
+            );
         }
         ensure_target_absent(&target, None).unwrap();
     }

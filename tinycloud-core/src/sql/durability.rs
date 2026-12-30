@@ -303,6 +303,9 @@ pub struct CommitSeams {
     pub before_response: Option<Arc<dyn Fn() + Send + Sync>>,
     /// After an actor took its last message, before it closes its connection.
     pub before_close: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// While an actor unwinds from a panic, before its connection closes.
+    #[cfg(test)]
+    pub unwinding: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl std::fmt::Debug for CommitSeams {
@@ -360,6 +363,51 @@ impl std::fmt::Debug for DurabilityPolicy {
             .field("min_free_bytes", &self.min_free_bytes)
             .field("idle_timeout", &self.idle_timeout)
             .finish_non_exhaustive()
+    }
+}
+
+/// Whether there is anything at `path`, a link to nothing included. Only a
+/// confirmed "not found" is a no; [`Path::exists`] takes every error for one.
+pub(crate) fn is_present(path: &Path) -> std::io::Result<bool> {
+    #[cfg(test)]
+    if FAILED_LOOKUPS
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|failed| failed == path)
+    {
+        return Err(std::io::Error::other("injected lookup failure"));
+    }
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(test)]
+static FAILED_LOOKUPS: std::sync::Mutex<Vec<std::path::PathBuf>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// While it lives, [`is_present`] fails for its path.
+#[cfg(test)]
+pub(crate) struct FailedLookup(std::path::PathBuf);
+
+#[cfg(test)]
+impl FailedLookup {
+    pub(crate) fn of(path: std::path::PathBuf) -> Self {
+        FAILED_LOOKUPS.lock().unwrap().push(path.clone());
+        Self(path)
+    }
+}
+
+#[cfg(test)]
+impl Drop for FailedLookup {
+    fn drop(&mut self) {
+        FAILED_LOOKUPS
+            .lock()
+            .unwrap()
+            .retain(|path| *path != self.0);
     }
 }
 

@@ -13,6 +13,7 @@ use dashmap::DashMap;
 use rusqlite::hooks::{AuthContext, Authorization};
 use tokio::sync::{mpsc, oneshot};
 
+use crate::open_files::{self, SharedFile};
 use crate::request_telemetry::{self, QueryTimer, RequestContext};
 use crate::write_hooks::TouchedTables;
 
@@ -25,7 +26,7 @@ use super::{
         Synchronous, WriteProbe,
     },
     parser,
-    storage::{self, StorageMode},
+    storage::{self, DatabaseFiles, StorageMode},
     store::local::{self as local_copy, LocalState},
     store::shadow::restore,
     types::*,
@@ -152,6 +153,16 @@ impl DatabaseHandle {
         self.tx.max_capacity() - self.tx.capacity()
     }
 
+    /// The actor's answer. If it ends without one, by a panic too, nobody hears
+    /// of that before its connection is closed: its channel closes after it.
+    async fn answer<T>(&self, response_rx: oneshot::Receiver<T>) -> Result<T, SqlError> {
+        if let Ok(response) = response_rx.await {
+            return Ok(response);
+        }
+        self.tx.closed().await;
+        Err(SqlError::Internal("Database actor dropped response".into()))
+    }
+
     /// Close the connection before acknowledging that its local files can be removed.
     pub async fn shutdown(&self) -> Result<(), SqlError> {
         let (response_tx, response_rx) = oneshot::channel();
@@ -162,9 +173,7 @@ impl DatabaseHandle {
             ))
             .await
             .map_err(|_| SqlError::Internal("Database actor not available".into()))?;
-        response_rx
-            .await
-            .map_err(|_| SqlError::Internal("Database actor dropped shutdown response".into()))
+        self.answer(response_rx).await
     }
 
     /// Tell the actor of a database without a saved copy that it has one now.
@@ -179,9 +188,7 @@ impl DatabaseHandle {
             ))
             .await
             .map_err(|_| SqlError::Internal("Database actor not available".into()))?;
-        response_rx
-            .await
-            .map_err(|_| SqlError::Internal("Database actor dropped response".into()))
+        self.answer(response_rx).await
     }
 
     /// The size of the database as it is now, in memory or in its file.
@@ -194,9 +201,7 @@ impl DatabaseHandle {
             ))
             .await
             .map_err(|_| SqlError::Internal("Database actor not available".into()))?;
-        response_rx
-            .await
-            .map_err(|_| SqlError::Internal("Database actor dropped response".into()))?
+        self.answer(response_rx).await?
     }
 
     pub(crate) async fn publication(
@@ -214,9 +219,7 @@ impl DatabaseHandle {
             ))
             .await
             .map_err(|_| SqlError::Internal("Database actor not available".into()))?;
-        response_rx
-            .await
-            .map_err(|_| SqlError::Internal("Database actor dropped response".into()))?
+        self.answer(response_rx).await?
     }
     pub async fn execute(
         &self,
@@ -252,9 +255,7 @@ impl DatabaseHandle {
             ))
             .await
             .map_err(|_| SqlError::Internal("Database actor not available".to_string()))?;
-        response_rx
-            .await
-            .map_err(|_| SqlError::Internal("Database actor dropped response".to_string()))?
+        self.answer(response_rx).await?
     }
 
     pub async fn export(&self) -> Result<Vec<u8>, SqlError> {
@@ -266,9 +267,7 @@ impl DatabaseHandle {
             ))
             .await
             .map_err(|_| SqlError::Internal("Database actor not available".to_string()))?;
-        response_rx
-            .await
-            .map_err(|_| SqlError::Internal("Database actor dropped response".to_string()))?
+        self.answer(response_rx).await?
     }
 
     pub async fn export_file(&self) -> Result<tempfile::NamedTempFile, SqlError> {
@@ -280,9 +279,7 @@ impl DatabaseHandle {
             ))
             .await
             .map_err(|_| SqlError::Internal("Database actor not available".to_string()))?;
-        response_rx
-            .await
-            .map_err(|_| SqlError::Internal("Database actor dropped response".to_string()))?
+        self.answer(response_rx).await?
     }
 
     pub async fn snapshot(&self) -> Result<tempfile::NamedTempFile, SqlError> {
@@ -294,9 +291,7 @@ impl DatabaseHandle {
             ))
             .await
             .map_err(|_| SqlError::Internal("Database actor not available".into()))?;
-        response_rx
-            .await
-            .map_err(|_| SqlError::Internal("Database actor dropped response".into()))?
+        self.answer(response_rx).await?
     }
 
     pub async fn wal_snapshot(
@@ -314,9 +309,7 @@ impl DatabaseHandle {
             ))
             .await
             .map_err(|_| SqlError::Internal("Database actor not available".into()))?;
-        response_rx
-            .await
-            .map_err(|_| SqlError::Internal("Database actor dropped response".into()))?
+        self.answer(response_rx).await?
     }
 
     pub async fn checkpoint(&self) -> Result<Vec<u8>, SqlError> {
@@ -328,9 +321,7 @@ impl DatabaseHandle {
             ))
             .await
             .map_err(|_| SqlError::Internal("Database actor not available".to_string()))?;
-        response_rx
-            .await
-            .map_err(|_| SqlError::Internal("Database actor dropped response".to_string()))?
+        self.answer(response_rx).await?
     }
 
     pub async fn wal(&self, max_bytes: u64) -> Result<Option<Vec<u8>>, SqlError> {
@@ -345,9 +336,7 @@ impl DatabaseHandle {
             ))
             .await
             .map_err(|_| SqlError::Internal("Database actor not available".to_string()))?;
-        response_rx
-            .await
-            .map_err(|_| SqlError::Internal("Database actor dropped response".to_string()))?
+        self.answer(response_rx).await?
     }
 
     /// Whether this actor serves a store-master working copy.
@@ -373,9 +362,7 @@ impl DatabaseHandle {
             ))
             .await
             .map_err(|_| SqlError::Internal("Database actor not available".to_string()))?;
-        response_rx
-            .await
-            .map_err(|_| SqlError::Internal("Database actor dropped response".to_string()))?
+        self.answer(response_rx).await?
     }
 
     /// Store-master only: `PRAGMA wal_checkpoint(TRUNCATE)`. The caller holds
@@ -389,9 +376,7 @@ impl DatabaseHandle {
             ))
             .await
             .map_err(|_| SqlError::Internal("Database actor not available".to_string()))?;
-        response_rx
-            .await
-            .map_err(|_| SqlError::Internal("Database actor dropped response".to_string()))?
+        self.answer(response_rx).await?
     }
 }
 
@@ -503,8 +488,10 @@ fn spawn_actor_inner(
         } else {
             StorageMode::InMemory
         };
-        let mut conn = {
+        // Locals drop in reverse order: the connection closes before `files`.
+        let (mut files, mut conn) = {
             let _context = request_telemetry::enter(initial_context);
+            let _opening = matches!(mode, StorageMode::File(_)).then(open_files::opening);
             let opened = if store_master {
                 // The file exists and its seq file checks, or no actor starts.
                 storage::open_store_master_connection(&mode)
@@ -512,18 +499,26 @@ fn spawn_actor_inner(
             } else {
                 storage::open_connection(&mode, policy.synchronous)
             };
-            let Ok(connection) = opened else {
+            let opened = opened.and_then(|connection| match &mode {
+                StorageMode::InMemory => Ok((None, connection)),
+                StorageMode::File(path) => {
+                    DatabaseFiles::hold(&connection, path).map(|files| (Some(files), connection))
+                }
+            });
+            let Ok(opened) = opened else {
                 tracing::error!("Failed to open database");
                 databases.remove_if(&(space_id, db_name), |_, handle| handle.id == id);
                 return;
             };
-            connection
+            opened
         };
 
         // What this database holds of the disk budget is dropped when its
         // connection is gone, however the actor ends.
         let key = format!("{space_id}/{db_name}");
         let held_guard = HeldGuard::new(policy.budget.clone(), key.clone());
+        #[cfg(test)]
+        let _unwinding = Unwinding(policy.seams.unwinding.clone());
 
         let ending = loop {
             // Block on receiving with timeout
@@ -643,6 +638,7 @@ fn spawn_actor_inner(
                     if result.is_ok() && saved {
                         promote_if_large(
                             &mut conn,
+                            &mut files,
                             &mut mode,
                             &file_path,
                             memory_threshold,
@@ -661,6 +657,7 @@ fn spawn_actor_inner(
                     saved = true;
                     promote_if_large(
                         &mut conn,
+                        &mut files,
                         &mut mode,
                         &file_path,
                         memory_threshold,
@@ -679,7 +676,8 @@ fn spawn_actor_inner(
                 }
                 DbMessage::Snapshot { response_tx } => {
                     let first_file = first_snapshot_format(&conn, saved, memory_threshold, &policy);
-                    let result = handle_snapshot(&conn, &mode, &file_path, first_file);
+                    let main = files.as_ref().map(|files| &files.main);
+                    let result = handle_snapshot(&conn, main, first_file);
                     if result.is_ok() {
                         policy.budget.forget(&key);
                     }
@@ -695,7 +693,8 @@ fn spawn_actor_inner(
                 }
                 DbMessage::Checkpoint { response_tx } => {
                     let first_file = first_snapshot_format(&conn, saved, memory_threshold, &policy);
-                    let result = handle_checkpoint(&conn, &mode, &file_path, first_file);
+                    let main = files.as_ref().map(|files| &files.main);
+                    let result = handle_checkpoint(&conn, main, first_file);
                     if result.is_ok() {
                         // The WAL is in the main file now: its growth is on
                         // the disk and no longer pending.
@@ -732,6 +731,7 @@ fn spawn_actor_inner(
         // channel is dropped, after all of this.
         seam(&policy.seams.before_close);
         drop(conn);
+        drop(files);
         drop(held_guard);
 
         // Deregister only OUR OWN entry. A replacement actor may already have
@@ -767,6 +767,7 @@ fn spawn_actor_inner(
 /// file. It stays in memory if there is no room for the file or the move fails.
 fn promote_if_large(
     conn: &mut rusqlite::Connection,
+    files: &mut Option<DatabaseFiles>,
     mode: &mut StorageMode,
     file_path: &PathBuf,
     memory_threshold: u64,
@@ -800,12 +801,18 @@ fn promote_if_large(
         tracing::warn!("Not enough free disk to promote a database; keeping it in memory");
         return;
     }
-    let promoted = storage::promote_to_file(conn, file_path, policy.synchronous);
+    let opening = open_files::opening();
+    let promoted =
+        storage::promote_to_file(conn, file_path, policy.synchronous).and_then(|new_conn| {
+            DatabaseFiles::hold(&new_conn, file_path).map(|new_files| (new_files, new_conn))
+        });
+    drop(opening);
     // The copy is on disk now.
     policy.budget.release(key);
     match promoted {
-        Ok(file) => {
-            *conn = file;
+        Ok((new_files, new_conn)) => {
+            *conn = new_conn;
+            *files = Some(new_files);
             *mode = StorageMode::File(file_path.clone());
             tracing::info!("Promoted database to file storage");
         }
@@ -1024,13 +1031,13 @@ fn first_snapshot_format(
         .then_some(policy.synchronous)
 }
 
+/// `main` is the held main file of a file-backed database.
 fn handle_snapshot(
     conn: &rusqlite::Connection,
-    mode: &StorageMode,
-    file_path: &PathBuf,
+    main: Option<&SharedFile>,
     first_file: Option<Synchronous>,
 ) -> Result<tempfile::NamedTempFile, SqlError> {
-    if matches!(mode, StorageMode::InMemory) {
+    let Some(main) = main else {
         let Some(synchronous) = first_file else {
             return handle_export_file(conn);
         };
@@ -1042,7 +1049,7 @@ fn handle_snapshot(
             synchronous,
         )?);
         return Ok(snapshot);
-    }
+    };
     let busy: i64 = conn
         .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))
         .map_err(|e| SqlError::Internal(e.to_string()))?;
@@ -1050,18 +1057,22 @@ fn handle_snapshot(
         return Err(SqlError::Internal("Database checkpoint is busy".into()));
     }
     let snapshot = tempfile::NamedTempFile::new().map_err(|e| SqlError::Internal(e.to_string()))?;
-    std::fs::copy(file_path, snapshot.path()).map_err(|e| SqlError::Internal(e.to_string()))?;
+    // Through its own handle: `snapshot` is read from the start.
+    snapshot
+        .reopen()
+        .and_then(|mut target| main.copy_to(&mut target))
+        .map_err(|e| SqlError::Internal(e.to_string()))?;
     Ok(snapshot)
 }
 
+/// `main` is the held main file of a file-backed database.
 fn handle_checkpoint(
     conn: &rusqlite::Connection,
-    mode: &StorageMode,
-    file_path: &PathBuf,
+    main: Option<&SharedFile>,
     first_file: Option<Synchronous>,
 ) -> Result<Vec<u8>, SqlError> {
-    match mode {
-        StorageMode::File(_) => {
+    match main {
+        Some(main) => {
             let busy: i64 = {
                 let _timer = QueryTimer::new();
                 conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))
@@ -1070,10 +1081,11 @@ fn handle_checkpoint(
             if busy != 0 {
                 return Err(SqlError::Internal("Database checkpoint is busy".into()));
             }
-            std::fs::read(file_path).map_err(|e| SqlError::Internal(e.to_string()))
+            main.read_all()
+                .map_err(|e| SqlError::Internal(e.to_string()))
         }
-        StorageMode::InMemory => {
-            let snapshot = handle_snapshot(conn, mode, file_path, first_file)?;
+        None => {
+            let snapshot = handle_snapshot(conn, None, first_file)?;
             std::fs::read(snapshot.path()).map_err(|e| SqlError::Internal(e.to_string()))
         }
     }
@@ -1448,6 +1460,19 @@ fn precommit_gate(
 fn seam(hook: &Option<Arc<dyn Fn() + Send + Sync>>) {
     if let Some(hook) = hook {
         hook();
+    }
+}
+
+/// Runs its hook when a panic drops it.
+#[cfg(test)]
+struct Unwinding(Option<Arc<dyn Fn() + Send + Sync>>);
+
+#[cfg(test)]
+impl Drop for Unwinding {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            seam(&self.0);
+        }
     }
 }
 
@@ -3834,3 +3859,6 @@ mod ddl_authority_tests {
 
 #[cfg(test)]
 mod committed_wal_tests;
+
+#[cfg(all(test, target_os = "linux"))]
+mod outside_program_tests;

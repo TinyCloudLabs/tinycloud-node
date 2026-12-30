@@ -328,6 +328,56 @@ type StoreHydrationRegistry =
 type RecoveryPause =
     Arc<std::sync::Mutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>>;
 
+/// Test-only: holds the next load of a saved copy just before it replaces the
+/// local files.
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct LoadSeam {
+    pub(crate) armed: std::sync::atomic::AtomicBool,
+    /// The load is held.
+    pub(crate) reached: tokio::sync::Notify,
+    pub(crate) resume: tokio::sync::Notify,
+    /// Maintenance waits for a load.
+    pub(crate) awaited: tokio::sync::Notify,
+}
+
+/// Test-only: holds the next blocking step of maintenance work.
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct MaintenanceSeam {
+    /// The step is held.
+    pub(crate) reached: tokio::sync::Notify,
+    /// Steps that still pass, and what the next one waits for.
+    armed: std::sync::Mutex<Option<(usize, std::sync::mpsc::Receiver<()>)>>,
+}
+
+#[cfg(test)]
+impl MaintenanceSeam {
+    /// After `passing` more steps, the next one waits until the sender of
+    /// `until` is dropped.
+    pub(crate) fn arm(&self, passing: usize, until: std::sync::mpsc::Receiver<()>) {
+        *self.armed.lock().unwrap() = Some((passing, until));
+    }
+
+    pub(crate) fn hold(&self) {
+        let until = {
+            let mut armed = self.armed.lock().unwrap();
+            match armed.take() {
+                Some((0, until)) => Some(until),
+                Some((passing, until)) => {
+                    *armed = Some((passing - 1, until));
+                    None
+                }
+                None => None,
+            }
+        };
+        if let Some(until) = until {
+            self.reached.notify_one();
+            let _ = until.recv();
+        }
+    }
+}
+
 /// Hydrations one [`SqlService::handle`] call may run before it gives up.
 const MAX_HYDRATIONS: usize = 2;
 
@@ -492,6 +542,10 @@ pub struct SqlService {
     /// lease: `(reached, resume)`.
     #[cfg(test)]
     recovery_before_lease: RecoveryPause,
+    #[cfg(test)]
+    pub(crate) load_seam: Arc<LoadSeam>,
+    #[cfg(test)]
+    pub(crate) maintenance_seam: Arc<MaintenanceSeam>,
     sql_sizes: Option<crate::sql_sizes::SqlSizes>,
     purge_fence: Option<(
         Arc<crate::space_purge_fence::SpacePurgeFence>,
@@ -539,6 +593,10 @@ impl SqlService {
             pending_actor_rotations: Arc::new(DashMap::new()),
             #[cfg(test)]
             recovery_before_lease: Arc::new(std::sync::Mutex::new(None)),
+            #[cfg(test)]
+            load_seam: Arc::default(),
+            #[cfg(test)]
+            maintenance_seam: Arc::default(),
             sql_sizes: None,
             purge_fence: None,
             store_backlog_bounds: None,
@@ -1007,6 +1065,11 @@ impl SqlService {
         }
 
         Ok(result)
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn operation_is_free(&self, space: &SpaceId, db_name: &str) -> bool {
+        self.operation_lock(space, db_name).await.try_lock().is_ok()
     }
 
     async fn operation_lock(&self, space: &SpaceId, db_name: &str) -> Arc<OperationLock> {
@@ -1654,6 +1717,11 @@ impl SqlService {
                     checkpoint_content_hash = %meta.checkpoint_content_hash,
                     "Loaded database artifact"
                 );
+                #[cfg(test)]
+                if self.load_seam.armed.swap(false, Ordering::AcqRel) {
+                    self.load_seam.reached.notify_one();
+                    self.load_seam.resume.notified().await;
+                }
                 remove_sql_cache_files(&cache_path).await?;
                 sink.commit()
                     .await
@@ -2204,12 +2272,17 @@ fn is_sqlite_wal(payload: &[u8]) -> bool {
         .any(|magic| payload.starts_with(magic))
 }
 
-pub(super) async fn remove_sql_cache_files(path: &Path) -> Result<(), SqlError> {
-    for candidate in [
+/// The files of the database at `path`: its main file, WAL and WAL index.
+fn sql_cache_files(path: &Path) -> [PathBuf; 3] {
+    [
         path.to_path_buf(),
         PathBuf::from(format!("{}-wal", path.display())),
         PathBuf::from(format!("{}-shm", path.display())),
-    ] {
+    ]
+}
+
+async fn remove_sql_cache_files(path: &Path) -> Result<(), SqlError> {
+    for candidate in sql_cache_files(path) {
         match tokio::fs::remove_file(&candidate).await {
             Ok(_) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -9578,6 +9651,7 @@ mod tests {
 
 mod space_purge;
 mod store_master;
+pub(crate) use store_master::Maintenance;
 pub use store_master::{RecoveryReport, StoreRecoveryContext};
 
 #[cfg(test)]

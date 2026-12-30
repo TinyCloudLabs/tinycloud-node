@@ -957,3 +957,106 @@ fn url_through_local_port(url: &str, port: u16) -> String {
     let separator = if tail.contains('?') { '&' } else { '?' };
     format!("{scheme}://{login}127.0.0.1:{port}{tail}{separator}sslmode=disable")
 }
+
+/// Whether this process holds a POSIX record lock on `path`, as SQLite takes
+/// them. The kernel lists a lock with the descriptor that took it.
+/// The list of all processes, `/proc/locks`, would not do: it is read in
+/// pieces, and an entry can be missed while other locks come and go.
+#[cfg(target_os = "linux")]
+pub(crate) fn process_locks(path: &std::path::Path) -> bool {
+    let path = path.canonicalize().unwrap();
+    std::fs::read_dir("/proc/self/fd")
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|fd| std::fs::read_link(fd.path()).is_ok_and(|file| file == path))
+        .any(|fd| {
+            let info = std::path::Path::new("/proc/self/fdinfo").join(fd.file_name());
+            std::fs::read_to_string(info).is_ok_and(|info| info.contains("POSIX"))
+        })
+}
+
+/// Runs an ignored test of this program in a process of its own, where no other
+/// test disturbs what belongs to the process.
+#[cfg(target_os = "linux")]
+#[track_caller]
+pub(crate) fn run_alone(test: &str) {
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", test, "--ignored", "--test-threads=1"])
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{text}");
+    assert!(text.contains("1 passed"), "{text}");
+}
+
+/// Another program that uses a database file: this test binary again, in a
+/// process of its own, running [`outside_program`].
+#[cfg(target_os = "linux")]
+pub(crate) struct OutsideProgram {
+    child: std::process::Child,
+    answers: std::io::Lines<std::io::BufReader<std::process::ChildStdout>>,
+}
+
+#[cfg(target_os = "linux")]
+impl OutsideProgram {
+    pub(crate) fn start(database: &std::path::Path) -> Self {
+        use std::io::BufRead;
+        use std::process::{Command, Stdio};
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "test_support::outside_program"])
+            .args(["--ignored", "--nocapture", "--test-threads=1"])
+            .env("TC_OUTSIDE_DATABASE", database)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let answers = std::io::BufReader::new(child.stdout.take().unwrap()).lines();
+        Self { child, answers }
+    }
+
+    /// `open`, `close`, or a statement; the answer is `ok` or the error.
+    pub(crate) fn tell(&mut self, command: &str) -> String {
+        use std::io::Write;
+        writeln!(self.child.stdin.as_mut().unwrap(), "{command}").unwrap();
+        self.answers
+            .by_ref()
+            .map(Result::unwrap)
+            .find_map(|line| Some(line.split_once("outside: ")?.1.to_owned()))
+            .expect("the outside program answers")
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for OutsideProgram {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "other tests start it as a program of its own"]
+fn outside_program() {
+    let Some(database) = std::env::var_os("TC_OUTSIDE_DATABASE") else {
+        return;
+    };
+    let mut connection = None;
+    for line in std::io::stdin().lines() {
+        let answer = match line.unwrap().as_str() {
+            "open" => rusqlite::Connection::open(&database).map(|opened| connection = Some(opened)),
+            "close" => {
+                connection = None;
+                Ok(())
+            }
+            statement => connection.as_ref().unwrap().execute_batch(statement),
+        };
+        println!(
+            "\noutside: {}",
+            answer.map_or_else(
+                |error| error.to_string().replace('\n', " "),
+                |()| "ok".into()
+            )
+        );
+    }
+}

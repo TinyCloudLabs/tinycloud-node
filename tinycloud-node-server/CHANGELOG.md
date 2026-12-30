@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.26.71](https://github.com/TinyCloudLabs/tinycloud-node/compare/v1.26.70...v1.26.71) - 2026-12-30
+
+### Fixed
+
+- *(sql)* Beside SQLite, the node reads the main file and the WAL index of an open database through one shared handle per file. No migration and no new setting
+
 ## [1.26.70](https://github.com/TinyCloudLabs/tinycloud-node/compare/v1.26.69...v1.26.70) - 2026-12-30
 
 ### Fixed
