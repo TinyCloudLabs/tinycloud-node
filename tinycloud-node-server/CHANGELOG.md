@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.26.69](https://github.com/TinyCloudLabs/tinycloud-node/compare/v1.26.68...v1.26.69) - 2026-12-29
+
+### Changed
+
+- *(db)* PostgreSQL and MySQL connections are replaced after 60 minutes instead of 30 (`database.max_lifetime_secs`, default now `3600`), so prepared statements are used more often. `1800` restores the earlier value
+- No migration and no new setting
+
 ## [1.26.68](https://github.com/TinyCloudLabs/tinycloud-node/compare/v1.26.67...v1.26.68) - 2026-12-29
 
 ### Changed
