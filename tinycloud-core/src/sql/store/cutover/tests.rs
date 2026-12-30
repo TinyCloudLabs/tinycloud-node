@@ -1,4 +1,5 @@
 use super::*;
+use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::time::Instant;
 
@@ -13,6 +14,8 @@ use crate::database_artifacts::{
 };
 use crate::migrations::Migrator;
 use crate::models::sql_store_manifest as manifest_row;
+#[cfg(target_os = "linux")]
+use crate::sql::durability::FailedLookup;
 use crate::sql::store::local::{
     validate_working_copy, LeasedModeGate, StoreMasterGate, PILOT_CAP_BYTES, WINDOW_BYTES,
 };
@@ -1462,6 +1465,9 @@ async fn live_scheduler_uploads_post_cutover_store_master_writes_without_self_fe
     );
     let post_second_seq = validate_working_copy(&main_path).unwrap();
     rig.wait_for_clean(&scheduler, post_second_seq as i64).await;
+    // SQLite holds its locks after the cutover and the uploads.
+    #[cfg(target_os = "linux")]
+    assert!(crate::test_support::process_locks(&main_path));
     let _ = scheduler.drain(Duration::from_secs(1)).await;
 }
 
@@ -2105,4 +2111,752 @@ async fn locked_keys_pause_shadow_uploads_and_cutovers_until_unlock() {
         assert_eq!(rec.encoding, crate::at_rest::PayloadEncoding::Tce1);
     }
     let _ = scheduler.drain(Duration::from_secs(1)).await;
+}
+
+#[cfg(target_os = "linux")]
+type AfterUpload = Box<dyn FnOnce() -> futures::future::BoxFuture<'static, ()> + Send>;
+
+/// Remembers every upload: its file, and whether this process has locks on the
+/// working copy before and after it.
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+struct RecordingStore {
+    inner: Arc<MemorySqlObjectStore>,
+    main: PathBuf,
+    uploads: Mutex<Vec<PathBuf>>,
+    locks: Mutex<Vec<(bool, bool)>>,
+    /// Runs once, when the next upload is stored.
+    after_upload: Mutex<Option<AfterUpload>>,
+    /// Uploads never end.
+    stall: AtomicBool,
+}
+
+#[cfg(target_os = "linux")]
+#[async_trait]
+impl SqlObjectStore for RecordingStore {
+    async fn put_file(
+        &self,
+        key: &ObjectKey,
+        path: &Path,
+        size: u64,
+    ) -> Result<PutOutcome, SqlStoreError> {
+        use crate::test_support::process_locks;
+        self.uploads.lock().unwrap().push(path.to_owned());
+        if self.stall.load(AtomicOrdering::Acquire) {
+            std::future::pending::<()>().await;
+        }
+        let before = process_locks(&self.main);
+        let outcome = self.inner.put_file(key, path, size).await;
+        self.locks
+            .lock()
+            .unwrap()
+            .push((before, process_locks(&self.main)));
+        let after_upload = self.after_upload.lock().unwrap().take();
+        if let Some(after_upload) = after_upload {
+            after_upload().await;
+        }
+        outcome
+    }
+
+    async fn get_to_file(
+        &self,
+        key: &ObjectKey,
+        path: &Path,
+        max_bytes: u64,
+    ) -> Result<Option<ObjectMeta>, SqlStoreError> {
+        self.inner.get_to_file(key, path, max_bytes).await
+    }
+
+    async fn get_range(
+        &self,
+        key: &ObjectKey,
+        range: ByteRangeSpec,
+    ) -> Result<Option<ObjectRange>, SqlStoreError> {
+        self.inner.get_range(key, range).await
+    }
+
+    async fn head(&self, key: &ObjectKey) -> Result<Option<ObjectMeta>, SqlStoreError> {
+        self.inner.head(key).await
+    }
+
+    fn supports_conditional_put(&self) -> bool {
+        true
+    }
+}
+
+/// A shadow database, ready for a cutover through a [`RecordingStore`].
+#[cfg(target_os = "linux")]
+struct UploadRig {
+    rig: Rig,
+    service: SqlService,
+    scheduler: SchedulerHandle,
+    store: Arc<RecordingStore>,
+    coord: CutoverCoordinator,
+    main: PathBuf,
+}
+
+#[cfg(target_os = "linux")]
+impl UploadRig {
+    async fn new(name: &str, encrypted: bool, rows: usize) -> Self {
+        Self::with_threshold(name, encrypted, rows, 0).await
+    }
+
+    async fn with_threshold(name: &str, encrypted: bool, rows: usize, threshold: u64) -> Self {
+        let rig = Rig::sqlite(name).await;
+        let service = rig.service(threshold);
+        let (scheduler, _) = seed_shadow_db(&rig, &service, rows).await;
+        let (main, _) = service.local_paths(&rig.space, DB);
+        let store = Arc::new(RecordingStore {
+            inner: rig.store.clone(),
+            main: main.clone(),
+            ..Default::default()
+        });
+        let mut coord = rig.coordinator(service.clone(), Some(&scheduler));
+        coord.deps.store = store.clone();
+        // Apart from the scratch files of the uploader, which goes on working.
+        coord.deps.disk = DiskBudget::new(
+            rig._dir.path().join("cutover-scratch"),
+            DEFAULT_CUTOVER_SCRATCH_BYTES,
+        );
+        coord.deps.disk.ensure_dir().unwrap();
+        coord.deps.encryption = encrypted.then(|| {
+            Arc::new(crate::at_rest::FixedKeyProvider::new([0x66; 32]))
+                as Arc<dyn crate::at_rest::DataKeyProvider>
+        });
+        Self {
+            rig,
+            service,
+            scheduler,
+            store,
+            coord,
+            main,
+        }
+    }
+
+    fn after_upload<F>(&self, run: impl FnOnce() -> F + Send + 'static)
+    where
+        F: Future<Output = ()> + Send + 'static,
+    {
+        *self.store.after_upload.lock().unwrap() = Some(Box::new(|| Box::pin(run())));
+    }
+
+    /// The state in which a cutover fails before its last transaction.
+    async fn begin_cutting_over(&self) -> i64 {
+        let (_, db) = self.rig.db_ref();
+        let control = &self.rig.control;
+        let epoch = read_mode(control, &db).await.unwrap().unwrap().epoch;
+        begin_cutting_over(control, &db, epoch, NODE_A, DEFAULT_LEASE_TTL)
+            .await
+            .unwrap();
+        self.coord.invalidate_gate(&db);
+        epoch
+    }
+
+    async fn mode(&self) -> StoreMode {
+        let (_, db) = self.rig.db_ref();
+        let row = read_mode(&self.rig.control, &db).await.unwrap();
+        row.unwrap().mode
+    }
+
+    /// Reads go on during a cutover, so one can open the database again
+    /// between the check of the working copy and its upload.
+    fn read_before_the_upload(&self, rows: i64) {
+        let (service, space, main) = (
+            self.service.clone(),
+            self.rig.space.clone(),
+            self.main.clone(),
+        );
+        self.coord.set_before_step5_hook(Some(Arc::new(move |_| {
+            let (service, space, main) = (service.clone(), space.clone(), main.clone());
+            Box::pin(async move {
+                let read = query_i64(&service, &space, "SELECT count(*) FROM items").await;
+                assert_eq!(read.unwrap(), rows);
+                assert!(crate::test_support::process_locks(&main));
+            })
+        })));
+    }
+
+    /// The working copy is the checkpoint that the manifest names.
+    async fn assert_anchored(&self) {
+        let (_, db) = self.rig.db_ref();
+        let manifest = DbSqlManifest::new(self.rig.control.clone());
+        let frontier = manifest.current(&db).await.unwrap().unwrap();
+        assert_eq!(frontier.base_checkpoint_cid, hash_file(&self.main).unwrap());
+    }
+
+    fn scratch_files(&self) -> usize {
+        std::fs::read_dir(self.rig._dir.path().join("cutover-scratch"))
+            .unwrap()
+            .count()
+    }
+
+    fn assert_no_scratch(&self, after: &str) {
+        assert_eq!(self.scratch_files(), 0, "{after}");
+        assert_eq!(self.coord.deps.disk.reserved(), 0, "{after}");
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cutover_uploads_a_copy_and_keeps_the_locks_of_an_open_database() {
+    for encrypted in [false, true] {
+        let up = UploadRig::new(&format!("upload-copy-{encrypted}"), encrypted, 0).await;
+        up.read_before_the_upload(0);
+        // The first attempt loses to a manifest that moved on.
+        let control = up.rig.control.clone();
+        up.after_upload(|| async move {
+            use sea_orm::sea_query::Expr;
+            manifest_row::Entity::update_many()
+                .col_expr(manifest_row::Column::LastSeq, Expr::value(12_i64))
+                .exec(&control)
+                .await
+                .unwrap();
+        });
+        let report = up.coord.cutover(&up.rig.space, DB).await.unwrap();
+        assert_eq!(report.anchor_seq, 12);
+        let locks = up.store.locks.lock().unwrap().clone();
+        assert_eq!(locks[0], (true, true), "encrypted: {encrypted}");
+
+        let uploads = up.store.uploads.lock().unwrap().clone();
+        assert_eq!(uploads.len(), 2);
+        assert!(!uploads.contains(&up.main));
+        if !encrypted {
+            assert_eq!(uploads[0], uploads[1], "one copy for every attempt");
+        }
+        up.assert_no_scratch("a cutover");
+        up.assert_anchored().await;
+        exec_sql(&up.service, &up.rig.space, "INSERT INTO items VALUES ('a')")
+            .await
+            .unwrap();
+        let _ = up.scheduler.drain(Duration::from_secs(1)).await;
+    }
+}
+
+/// A read during a cutover loads the saved database again: a checkpoint and a
+/// WAL, or the copy of one that was in memory.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reads_during_a_cutover_do_not_change_its_working_copy() {
+    for (threshold, has_delta) in [(0, true), (10 << 20, false)] {
+        let name = format!("reads-in-cutover-{has_delta}");
+        let up = UploadRig::with_threshold(&name, false, 3, threshold).await;
+        let meta = up
+            .rig
+            .repo
+            .load_meta("sql", &up.rig.space.to_string(), DB)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(meta.delta_size_bytes > 0, has_delta);
+        up.read_before_the_upload(3);
+        let (service, space) = (up.service.clone(), up.rig.space.clone());
+        up.after_upload(|| async move {
+            service.stop_actor(&space, DB).await;
+            let read = query_i64(&service, &space, "SELECT count(*) FROM items").await;
+            assert_eq!(read.unwrap(), 3);
+        });
+        let report = up.coord.cutover(&up.rig.space, DB).await;
+        assert!(report.is_ok(), "delta {has_delta}: {report:?}");
+        up.assert_anchored().await;
+        up.assert_no_scratch("a cutover");
+        exec_sql(&up.service, &up.rig.space, "INSERT INTO items VALUES ('a')")
+            .await
+            .unwrap();
+        let rows = query_i64(&up.service, &up.rig.space, "SELECT count(*) FROM items").await;
+        assert_eq!(rows.unwrap(), 4);
+        let _ = up.scheduler.drain(Duration::from_secs(1)).await;
+    }
+}
+
+/// A read gives up while the saved database is loaded, and the load goes on
+/// without it. The cutover waits for its end before it checks the working copy.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cutover_waits_for_a_load_whose_reader_gave_up() {
+    let up = UploadRig::new("load-in-cutover", false, 3).await;
+    let seam = up.service.load_seam.clone();
+    let impatient = up
+        .service
+        .clone()
+        .with_wait_bounds(crate::sql::service::SqlWaitBounds {
+            hydration_wait: Duration::from_millis(50),
+            ..Default::default()
+        });
+    let space = up.rig.space.clone();
+    up.after_upload(|| async move {
+        impatient
+            .load_seam
+            .armed
+            .store(true, AtomicOrdering::Release);
+        let read = query_i64(&impatient, &space, "SELECT count(*) FROM items").await;
+        assert!(matches!(read, Err(SqlError::Busy(_))), "{read:?}");
+    });
+    let mut cutover = Box::pin(up.coord.cutover(&up.rig.space, DB));
+    tokio::select! {
+        ended = &mut cutover => panic!("nothing was loaded: {ended:?}"),
+        () = seam.reached.notified() => {}
+    }
+    tokio::select! {
+        ended = &mut cutover => panic!("ended before the load: {ended:?}"),
+        () = seam.awaited.notified() => {}
+    }
+    seam.resume.notify_one();
+    let report = cutover.await;
+    assert!(report.is_ok(), "{report:?}");
+    up.assert_anchored().await;
+    exec_sql(&up.service, &up.rig.space, "INSERT INTO items VALUES ('a')")
+        .await
+        .unwrap();
+    let rows = query_i64(&up.service, &up.rig.space, "SELECT count(*) FROM items").await;
+    assert_eq!(rows.unwrap(), 4);
+    let _ = up.scheduler.drain(Duration::from_secs(1)).await;
+}
+
+/// Drops `job` while one of its steps on the files is held. The operation lock
+/// stays taken until that step has ended.
+#[cfg(target_os = "linux")]
+async fn drop_while_held<T: std::fmt::Debug>(
+    up: &UploadRig,
+    job: impl Future<Output = T>,
+    go_on: std::sync::mpsc::Sender<()>,
+) {
+    let mut job = Box::pin(job);
+    tokio::select! {
+        ended = &mut job => panic!("nothing was held: {ended:?}"),
+        () = up.service.maintenance_seam.reached.notified() => {}
+    }
+    drop(job);
+    let free = up.service.operation_is_free(&up.rig.space, DB).await;
+    drop(go_on);
+    assert!(!free, "the lock was free while the work went on");
+    up.service.lock_local(&up.rig.space, DB).await.unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cutover_dropped_in_its_first_replay_keeps_the_lock() {
+    let up = UploadRig::new("dropped-in-step-4", false, 1).await;
+    let (go_on, until) = std::sync::mpsc::channel();
+    up.service.maintenance_seam.arm(0, until);
+    drop_while_held(&up, up.coord.cutover(&up.rig.space, DB), go_on).await;
+    let _ = up.scheduler.drain(Duration::from_secs(1)).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cutover_dropped_in_its_last_check_keeps_the_lock() {
+    let up = UploadRig::new("dropped-in-step-5", false, 1).await;
+    let (go_on, until) = std::sync::mpsc::channel();
+    let seam = up.service.maintenance_seam.clone();
+    up.after_upload(|| async move { seam.arm(0, until) });
+    drop_while_held(&up, up.coord.cutover(&up.rig.space, DB), go_on).await;
+    let _ = up.scheduler.drain(Duration::from_secs(1)).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_copy_back_dropped_in_its_cleanup_keeps_the_lock() {
+    let up = UploadRig::new("dropped-in-copy-back", false, 1).await;
+    up.coord.cutover(&up.rig.space, DB).await.unwrap();
+    let (go_on, until) = std::sync::mpsc::channel();
+    // Its first step reads the working copy, its second one removes it.
+    up.service.maintenance_seam.arm(1, until);
+    let job = up
+        .coord
+        .copy_back(&up.rig.space, DB, CopyBackTarget::Shadow);
+    drop_while_held(&up, job, go_on).await;
+    assert_eq!(up.mode().await, StoreMode::Shadow);
+    assert!(!up.main.exists() && !seq_path(&up.main).exists());
+    let _ = up.scheduler.drain(Duration::from_secs(1)).await;
+}
+
+#[cfg(target_os = "linux")]
+fn beside(main: &Path, suffix: &str) -> PathBuf {
+    PathBuf::from(format!("{}{suffix}", main.display()))
+}
+
+#[cfg(target_os = "linux")]
+fn is_left_beside(main: &Path) -> bool {
+    ["-wal", "-shm", "-journal"]
+        .iter()
+        .any(|suffix| beside(main, suffix).exists())
+}
+
+/// A counter that cannot be looked up is not a missing one.
+#[cfg(target_os = "linux")]
+async fn cannot_look_for_the_counter(name: &str, at_the_next_start: bool) {
+    let up = UploadRig::new(name, false, 1).await;
+    let epoch = up.begin_cutting_over().await;
+    let (_, db) = up.rig.db_ref();
+    let failed = FailedLookup::of(seq_path(&up.main));
+
+    let ended = if at_the_next_start {
+        up.coord.recover_on_boot().await.map(drop)
+    } else {
+        up.coord.abort_cutover_to_shadow(&db, epoch).await
+    };
+    assert!(up.main.exists(), "removed without a look at the counter");
+    assert_eq!(up.mode().await, StoreMode::CuttingOver);
+    let error = ended.unwrap_err().to_string();
+    assert!(error.contains("injected lookup failure"), "{error}");
+
+    drop(failed);
+    let report = up.coord.recover_on_boot().await.unwrap();
+    assert_eq!(report.aborted_cutting_over, 1);
+    assert!(!up.main.exists());
+    assert_eq!(up.mode().await, StoreMode::Shadow);
+    let _ = up.scheduler.drain(Duration::from_secs(1)).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_abort_that_cannot_look_for_the_counter_removes_nothing() {
+    cannot_look_for_the_counter("abort-counter-unknown", false).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_recovery_that_cannot_look_for_the_counter_removes_nothing() {
+    cannot_look_for_the_counter("recovery-counter-unknown", true).await;
+}
+
+/// The last check of a cutover, with something in its way that came after the
+/// upload. It fails before the commit, so Postgres is not frozen.
+#[cfg(target_os = "linux")]
+async fn is_not_committed(
+    name: &str,
+    in_the_way: impl FnOnce(&Path) -> Option<FailedLookup> + Send + 'static,
+    otherwise: &str,
+    because: &str,
+) -> (UploadRig, Option<FailedLookup>) {
+    let up = UploadRig::new(name, false, 1).await;
+    let (keep, kept) = std::sync::mpsc::channel();
+    let main = up.main.clone();
+    up.after_upload(|| async move { keep.send(in_the_way(&main)).unwrap() });
+    let ended = up.coord.cutover(&up.rig.space, DB).await;
+    assert!(up.mode().await != StoreMode::StoreMaster, "{otherwise}");
+    let error = ended.unwrap_err().to_string();
+    assert!(error.contains(because), "{error}");
+    assert!(!SeaOrmDatabaseArtifactRepository::is_artifact_frozen_on(
+        &up.rig.control,
+        "sql",
+        &up.rig.space.to_string(),
+        DB
+    )
+    .await
+    .unwrap());
+    (up, kept.recv().unwrap())
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cutover_that_cannot_look_for_the_counter_does_not_commit() {
+    // The counter of another database, below what this cutover would set.
+    let other = tempfile::tempdir().unwrap();
+    let other = other.path().join("other.db");
+    rusqlite::Connection::open(&other)
+        .unwrap()
+        .execute_batch("PRAGMA journal_mode = WAL; CREATE TABLE t(v)")
+        .unwrap();
+    crate::sql::store::local::init_working_copy(&other, 1).unwrap();
+    let counter = std::fs::read(seq_path(&other)).unwrap();
+    let planted = counter.clone();
+
+    let (up, _failed) = is_not_committed(
+        "last-check-counter",
+        move |main| {
+            std::fs::write(seq_path(main), planted).unwrap();
+            Some(FailedLookup::of(seq_path(main)))
+        },
+        "committed without a look at the counter",
+        "injected lookup failure",
+    )
+    .await;
+    assert_eq!(up.mode().await, StoreMode::CuttingOver);
+    assert_eq!(std::fs::read(seq_path(&up.main)).unwrap(), counter);
+    let _ = up.scheduler.drain(Duration::from_secs(1)).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cutover_that_cannot_look_for_the_wal_does_not_commit() {
+    let (up, _failed) = is_not_committed(
+        "last-check-wal",
+        |main| Some(FailedLookup::of(beside(main, "-wal"))),
+        "committed without a look for a WAL",
+        "injected lookup failure",
+    )
+    .await;
+    let _ = up.scheduler.drain(Duration::from_secs(1)).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cutover_does_not_commit_beside_a_journal() {
+    let (up, _) = is_not_committed(
+        "last-check-journal",
+        |main| {
+            std::fs::write(beside(main, "-journal"), b"left over").unwrap();
+            None
+        },
+        "committed beside a journal",
+        "-journal file sits next to the database",
+    )
+    .await;
+    assert!(!is_left_beside(&up.main));
+    assert_eq!(up.mode().await, StoreMode::Shadow);
+    let _ = up.scheduler.drain(Duration::from_secs(1)).await;
+}
+
+/// Without a main file the cutover places one, but not beside something it
+/// cannot look for.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cutover_that_cannot_look_for_a_journal_places_no_main_file() {
+    let up = UploadRig::new("place-journal-unknown", false, 1).await;
+    up.service.stop_actor(&up.rig.space, DB).await;
+    std::fs::remove_file(&up.main).unwrap();
+    assert!(!is_left_beside(&up.main));
+    let _failed = FailedLookup::of(beside(&up.main, "-journal"));
+    let ended = up.coord.cutover(&up.rig.space, DB).await;
+    assert!(
+        up.mode().await != StoreMode::StoreMaster,
+        "committed without a look for a journal"
+    );
+    let error = ended.unwrap_err().to_string();
+    assert!(error.contains("injected lookup failure"), "{error}");
+    assert!(!up.main.exists());
+    let _ = up.scheduler.drain(Duration::from_secs(1)).await;
+}
+
+/// The last writes are in the WAL. A copy-back that cannot open it saves
+/// nothing and removes nothing.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_copy_back_that_loses_its_wal_saves_nothing() {
+    let up = UploadRig::new("copy-back-wal", false, 1).await;
+    let space = up.rig.space.to_string();
+    up.coord.cutover(&up.rig.space, DB).await.unwrap();
+    exec_sql(&up.service, &up.rig.space, "INSERT INTO items VALUES ('a')")
+        .await
+        .unwrap();
+    let rows = || query_i64(&up.service, &up.rig.space, "SELECT count(*) FROM items");
+    let written = rows().await.unwrap();
+    let saved = || async {
+        let meta = up.rig.repo.load_meta("sql", &space, DB).await;
+        let meta = meta.unwrap().unwrap();
+        (meta.revision, meta.checkpoint_content_hash)
+    };
+    let before = saved().await;
+
+    let (wal, away) = (beside(&up.main, "-wal"), beside(&up.main, "-away"));
+    let moved = (wal.clone(), away.clone());
+    *up.coord.after_wal_length.lock().unwrap() =
+        Some(Box::new(move || std::fs::rename(moved.0, moved.1).unwrap()));
+    let ended = up
+        .coord
+        .copy_back(&up.rig.space, DB, CopyBackTarget::Shadow)
+        .await;
+    assert!(saved().await == before, "saved without the WAL");
+    ended.unwrap_err();
+    assert_eq!(up.mode().await, StoreMode::StoreMaster);
+    assert!(up.main.exists() && seq_path(&up.main).exists());
+
+    std::fs::rename(away, wal).unwrap();
+    assert_eq!(rows().await.unwrap(), written);
+    let _ = up.scheduler.drain(Duration::from_secs(1)).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_abort_leaves_no_journal() {
+    let up = UploadRig::new("abort-journal", false, 1).await;
+    let epoch = up.begin_cutting_over().await;
+    let (_, db) = up.rig.db_ref();
+    std::fs::write(beside(&up.main, "-journal"), b"left over").unwrap();
+    let ended = up.coord.abort_cutover_to_shadow(&db, epoch).await;
+    assert!(!is_left_beside(&up.main), "a journal was left");
+    ended.unwrap();
+    assert_eq!(up.mode().await, StoreMode::Shadow);
+    let _ = up.scheduler.drain(Duration::from_secs(1)).await;
+}
+
+/// The main file is gone, but the WAL cannot be removed: the mode stays, and
+/// the next start removes the rest.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_abort_that_removed_only_a_part_is_repeated_at_the_next_start() {
+    let up = UploadRig::new("abort-part", false, 1).await;
+    let epoch = up.begin_cutting_over().await;
+    let (_, db) = up.rig.db_ref();
+    up.service.stop_actor(&up.rig.space, DB).await;
+    let wal = beside(&up.main, "-wal");
+    std::fs::create_dir(&wal).unwrap();
+    let ended = up.coord.abort_cutover_to_shadow(&db, epoch).await;
+    let mode = up.mode().await;
+    assert!(
+        mode == StoreMode::CuttingOver,
+        "in {mode:?} although a file was left"
+    );
+    ended.unwrap_err();
+    assert!(!up.main.exists());
+
+    std::fs::remove_dir(&wal).unwrap();
+    std::fs::write(&wal, b"left over").unwrap();
+    let report = up.coord.recover_on_boot().await.unwrap();
+    assert_eq!(report.aborted_cutting_over, 1);
+    assert!(!is_left_beside(&up.main));
+    assert_eq!(up.mode().await, StoreMode::Shadow);
+    let rows = query_i64(&up.service, &up.rig.space, "SELECT count(*) FROM items").await;
+    assert_eq!(rows.unwrap(), 1);
+    let _ = up.scheduler.drain(Duration::from_secs(1)).await;
+}
+
+/// Without the operation lock an abort changes neither the files nor the mode.
+/// With it, the working copy is gone and the database is back in `shadow`.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_abort_without_the_lock_leaves_the_files_alone() {
+    use crate::test_support::process_locks;
+    let mut up = UploadRig::new("abort-without-lock", false, 1).await;
+    let epoch = up.begin_cutting_over().await;
+    let (_, db) = up.rig.db_ref();
+    let files = || {
+        let wal = std::fs::read(beside(&up.main, "-wal"));
+        (hash_file(&up.main).ok(), wal.ok())
+    };
+    let before = files();
+    assert!(process_locks(&up.main), "a database is open");
+
+    let operation = up.service.lock_local(&up.rig.space, DB).await.unwrap();
+    let hurried = up
+        .service
+        .clone()
+        .with_wait_bounds(crate::sql::service::SqlWaitBounds {
+            lock_wait: Duration::ZERO,
+            ..Default::default()
+        });
+    let patient = std::mem::replace(&mut up.coord.deps.sql_service, hurried);
+    let ended = up.coord.abort_cutover_to_shadow(&db, epoch).await;
+    assert!(
+        files() == before && process_locks(&up.main),
+        "touched without the lock"
+    );
+    ended.unwrap_err();
+    assert_eq!(up.mode().await, StoreMode::CuttingOver);
+
+    drop(operation);
+    up.coord.deps.sql_service = patient;
+    up.coord.abort_cutover_to_shadow(&db, epoch).await.unwrap();
+    assert!(!up.main.exists());
+    assert_eq!(up.mode().await, StoreMode::Shadow);
+    let rows = query_i64(&up.service, &up.rig.space, "SELECT count(*) FROM items").await;
+    assert_eq!(rows.unwrap(), 1);
+    let _ = up.scheduler.drain(Duration::from_secs(1)).await;
+}
+
+/// An abort that could not close the actor removes nothing and leaves the mode
+/// to the recovery at the next start.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_abort_with_an_actor_that_does_not_close_is_left_to_the_next_start() {
+    use crate::sql::durability::{CommitSeams, DurabilityPolicy};
+    let mut up = UploadRig::new("abort-without-close", false, 1).await;
+    let epoch = up.begin_cutting_over().await;
+    let (_, db) = up.rig.db_ref();
+    // A read opens the database again, with an actor that panics at its end.
+    up.service.stop_actor(&up.rig.space, DB).await;
+    let fragile = up.service.clone().with_durability(DurabilityPolicy {
+        seams: CommitSeams {
+            before_close: Some(Arc::new(|| std::panic::resume_unwind(Box::new(())))),
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    let rows = query_i64(&fragile, &up.rig.space, "SELECT count(*) FROM items").await;
+    assert_eq!(rows.unwrap(), 1);
+    up.coord.deps.sql_service = fragile;
+
+    let ended = up.coord.abort_cutover_to_shadow(&db, epoch).await;
+    assert!(
+        up.main.exists(),
+        "removed although the actor was not closed"
+    );
+    ended.unwrap_err();
+    assert_eq!(up.mode().await, StoreMode::CuttingOver);
+
+    up.coord.deps.sql_service = up.service.clone();
+    let report = up.coord.recover_on_boot().await.unwrap();
+    assert_eq!(report.aborted_cutting_over, 1);
+    assert!(!up.main.exists());
+    assert_eq!(up.mode().await, StoreMode::Shadow);
+    let rows = query_i64(&up.service, &up.rig.space, "SELECT count(*) FROM items").await;
+    assert_eq!(rows.unwrap(), 1);
+    let _ = up.scheduler.drain(Duration::from_secs(1)).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_working_copy_that_differs_from_the_upload_is_refused() {
+    let up = UploadRig::new("changed-in-cutover", false, 1).await;
+    let main = up.main.clone();
+    up.after_upload(|| async move {
+        let conn = rusqlite::Connection::open(main).unwrap();
+        conn.execute_batch("INSERT INTO items VALUES ('not saved')")
+            .unwrap();
+    });
+    let refused = up.coord.cutover(&up.rig.space, DB).await;
+    assert!(
+        matches!(refused, Err(CutoverError::LocalVerificationFailed(_))),
+        "{refused:?}"
+    );
+    assert!(!seq_path(&up.main).exists());
+    up.assert_no_scratch("a refusal");
+    // The database is back in Postgres, and the next cutover goes through.
+    let rows = || query_i64(&up.service, &up.rig.space, "SELECT count(*) FROM items");
+    assert_eq!(rows().await.unwrap(), 1);
+    up.coord.cutover(&up.rig.space, DB).await.unwrap();
+    assert_eq!(rows().await.unwrap(), 1);
+    let _ = up.scheduler.drain(Duration::from_secs(1)).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cutover_that_ends_early_leaves_no_scratch_files() {
+    for encrypted in [false, true] {
+        let up = UploadRig::new(&format!("early-end-{encrypted}"), encrypted, 0).await;
+        up.coord.arm_crash(Some(CrashPoint::BeforeStep5Commit));
+        up.coord.cutover(&up.rig.space, DB).await.unwrap_err();
+        up.assert_no_scratch("an error");
+        up.coord.recover_on_boot().await.unwrap();
+
+        up.coord.arm_crash(None);
+        up.store.uploads.lock().unwrap().clear();
+        up.store.stall.store(true, AtomicOrdering::Release);
+        let cutover = tokio::spawn({
+            let (coord, space) = (up.coord.clone(), up.rig.space.clone());
+            async move { coord.cutover(&space, DB).await.map(|_| ()) }
+        });
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while up.store.uploads.lock().unwrap().is_empty() {
+                assert!(!cutover.is_finished());
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("step 5 uploads");
+        // The copy, and room for one encrypted file next to it.
+        let size = std::fs::metadata(&up.main).unwrap().len();
+        let cipher = if encrypted {
+            ciphertext_len(size).unwrap()
+        } else {
+            0
+        };
+        assert_eq!(up.coord.deps.disk.reserved(), size + cipher);
+        assert_eq!(up.scratch_files(), 1 + usize::from(encrypted));
+        cutover.abort();
+        assert!(cutover.await.unwrap_err().is_cancelled());
+        up.assert_no_scratch("a cancelled cutover");
+        let _ = up.scheduler.drain(Duration::from_secs(1)).await;
+    }
 }

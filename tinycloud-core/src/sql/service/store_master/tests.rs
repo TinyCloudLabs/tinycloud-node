@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
+use futures::FutureExt;
 
 use rusqlite::Connection;
 
@@ -1453,6 +1454,99 @@ async fn restart_reopens_existing_working_copy_with_acknowledged_writes() {
     insert(&restarted, &rig.space, "persisted-3").await.unwrap();
     assert_eq!(count(&restarted, &rig.space).await, 3);
     assert_eq!(validate_working_copy(&rig.main_path()).unwrap(), 23);
+}
+
+/// Whoever closes an actor for maintenance can be dropped while its connection
+/// closes. Until that is done the actor stays registered, so no other starts.
+#[tokio::test]
+async fn an_actor_stays_registered_until_its_connection_is_closed() {
+    let rig = Rig::new("maintenance-dropped").await;
+    rig.create_working_copy(30);
+    rig.make_store_master().await;
+    let (closing, mut at_close) = tokio::sync::mpsc::unbounded_channel();
+    let (go_on, held) = std::sync::mpsc::channel::<()>();
+    let held = Mutex::new(held);
+    let policy = DurabilityPolicy {
+        seams: CommitSeams {
+            before_close: Some(Arc::new(move || {
+                let _ = closing.send(());
+                let _ = held.lock().unwrap().recv();
+            })),
+            ..Default::default()
+        },
+        ..plain()
+    };
+    let service = rig.service(Arc::new(ProbeSink::default()), policy);
+    let key = key(&rig);
+    insert(&service, &rig.space, "kept").await.unwrap();
+    let actor = service.databases.get(&key).unwrap().clone();
+
+    let maintenance = tokio::spawn({
+        let (service, space, key) = (service.clone(), rig.space.clone(), key.clone());
+        async move {
+            let _operation = service.lock_local(&space, DB).await.unwrap();
+            service.close_actor_for_maintenance_locked(&key).await
+        }
+    });
+    at_close.recv().await.unwrap();
+    maintenance.abort();
+    assert!(maintenance.await.unwrap_err().is_cancelled());
+    let registered = service
+        .databases
+        .get(&key)
+        .is_some_and(|handle| handle.is_same_actor(&actor));
+    // From here on nothing is held any more.
+    drop(go_on);
+    assert!(registered, "not registered, with its connection open");
+
+    while service.databases.contains_key(&key) {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(count(&service, &rig.space).await, 1);
+}
+
+/// An actor that panics closes its connection before anybody hears of its end.
+#[tokio::test]
+async fn a_panicking_actor_closes_before_its_caller_hears_of_it() {
+    let rig = Rig::new("panicking-actor").await;
+    rig.create_working_copy(30);
+    rig.make_store_master().await;
+    let (closing, mut at_close) = tokio::sync::mpsc::unbounded_channel();
+    let (go_on, held) = std::sync::mpsc::channel::<()>();
+    let held = Mutex::new(held);
+    let policy = DurabilityPolicy {
+        seams: CommitSeams {
+            before_close: Some(Arc::new(|| std::panic::resume_unwind(Box::new(())))),
+            unwinding: Some(Arc::new(move || {
+                let _ = closing.send(());
+                let _ = held.lock().unwrap().recv();
+            })),
+            ..Default::default()
+        },
+        ..plain()
+    };
+    let service = rig.service(Arc::new(ProbeSink::default()), policy);
+    let key = key(&rig);
+    insert(&service, &rig.space, "kept").await.unwrap();
+
+    let mut maintenance = Box::pin(service.close_actor_for_maintenance_locked(&key));
+    // The sender of its answer is gone before the hook runs. So the first poll
+    // after that shows whether its loss alone ends the wait.
+    let early = tokio::select! {
+        biased;
+        _ = at_close.recv() => maintenance.as_mut().now_or_never().is_some(),
+        _ = &mut maintenance => true,
+    };
+    let registered = service.databases.contains_key(&key);
+    drop(go_on);
+    assert!(!early, "heard of it before the connection was closed");
+    assert!(registered);
+
+    assert!(maintenance.await.is_err());
+    #[cfg(target_os = "linux")]
+    assert!(!crate::test_support::process_locks(&rig.main_path()));
+    assert!(!service.databases.contains_key(&key));
+    assert_eq!(count(&service, &rig.space).await, 1);
 }
 
 #[tokio::test]

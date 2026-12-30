@@ -1,7 +1,9 @@
-use std::path::PathBuf;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
 
 use rusqlite::Connection;
 
+use crate::open_files::SharedFile;
 use crate::request_telemetry::QueryTimer;
 
 use super::durability::{create_dir_all_durable, set_synchronous, sync_dir, Synchronous};
@@ -11,6 +13,37 @@ use super::types::SqlError;
 pub enum StorageMode {
     InMemory,
     File(PathBuf),
+}
+
+/// The main file and the WAL index of an open database, held beside its
+/// connection. Drop it after the connection.
+pub(crate) struct DatabaseFiles {
+    pub(crate) main: SharedFile,
+    _index: Option<SharedFile>,
+}
+
+impl DatabaseFiles {
+    /// Hold the files of `conn`, open at `path`. The caller keeps an
+    /// [`Opening`](crate::open_files::Opening) from before `conn` was opened.
+    pub(crate) fn hold(conn: &Connection, path: &Path) -> Result<Self, SqlError> {
+        let io = |error: std::io::Error| SqlError::Internal(error.to_string());
+        {
+            // The first read creates the `-shm` file.
+            let _timer = QueryTimer::new();
+            conn.pragma_query_value(None, "schema_version", |_| Ok(()))
+                .map_err(|e| SqlError::Internal(e.to_string()))?;
+        }
+        let mut index = path.as_os_str().to_owned();
+        index.push("-shm");
+        Ok(Self {
+            main: SharedFile::open(path).map_err(io)?,
+            _index: match SharedFile::open(Path::new(&index)) {
+                Ok(index) => Some(index),
+                Err(error) if error.kind() == ErrorKind::NotFound => None,
+                Err(error) => return Err(io(error)),
+            },
+        })
+    }
 }
 
 pub fn open_connection(

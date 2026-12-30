@@ -12,7 +12,7 @@
 //! frames may be in the WAL (see `commit_error`). The outcome-unknown handling
 //! and `quick_check` of design 5.2 are P4.2's.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -22,9 +22,10 @@ use tokio::sync::OwnedMutexGuard;
 use super::{begin_write, log_busy, note_busy, sql_wal_path, ReservationGuard, SqlService};
 use crate::database_artifacts::{effective_copy_back_cap, DatabaseArtifactError};
 use crate::failure_diagnostic::Service;
+use crate::open_files;
 use crate::request_telemetry;
 use crate::sql::database::{spawn_store_master_actor, DatabaseHandle, GrowthPolicy};
-use crate::sql::durability::DurabilityPolicy;
+use crate::sql::durability::{is_present, DurabilityPolicy};
 use crate::sql::storage::{open_store_master_connection, StorageMode};
 use crate::sql::store::hydrate::{
     compute_seed_seq, ensure_target_absent, has_stray_sibling, prepare_store_hydration,
@@ -48,6 +49,89 @@ use crate::sql::{
     authority::{SqlAuthority, StoreMasterWriteLease},
     caveats::SqlCaveats,
 };
+
+/// The operation lock of one database, for maintenance of its files.
+///
+/// A future can be dropped at any await, but the blocking step it waits for
+/// goes on. So a step that opens a connection to the files or changes them runs
+/// through [`Self::run`].
+pub(crate) struct Maintenance {
+    operation: Arc<OwnedMutexGuard<()>>,
+    #[cfg(test)]
+    seam: Arc<super::MaintenanceSeam>,
+}
+
+impl Maintenance {
+    /// Run `work` on a blocking thread. The lock stays taken until `work` has
+    /// ended, also when the caller is dropped before that.
+    pub(crate) async fn run<T: Send + 'static>(
+        &self,
+        work: impl FnOnce() -> T + Send + 'static,
+    ) -> Result<T, tokio::task::JoinError> {
+        let operation = Arc::clone(&self.operation);
+        #[cfg(test)]
+        let seam = Arc::clone(&self.seam);
+        tokio::task::spawn_blocking(move || {
+            // A local of this closure: it goes after all that `work` holds.
+            let _operation = operation;
+            #[cfg(test)]
+            seam.hold();
+            work()
+        })
+        .await
+    }
+
+    /// Remove the working copy at `main` and its counter. A file that is gone
+    /// already is no error, so a removal that failed halfway can be repeated.
+    pub(crate) async fn remove_working_copy(&self, main: &Path) -> Result<(), SqlError> {
+        self.change(main, |main| {
+            remove_working_copy_files(main)?;
+            remove_if_present(&seq_path(main))
+        })
+        .await
+    }
+
+    /// Remove the working copy at `main` if it never got a counter; one with a
+    /// counter stays. An error while looking for the counter is returned, and
+    /// nothing is removed.
+    pub(crate) async fn remove_unseeded_working_copy(&self, main: &Path) -> Result<(), SqlError> {
+        self.change(main, |main| {
+            if is_present(&seq_path(main))? {
+                return Ok(());
+            }
+            remove_working_copy_files(main)
+        })
+        .await
+    }
+
+    async fn change(
+        &self,
+        main: &Path,
+        change: fn(&Path) -> std::io::Result<()>,
+    ) -> Result<(), SqlError> {
+        let main = main.to_path_buf();
+        self.run(move || change(&main))
+            .await
+            .map_err(|error| SqlError::Internal(error.to_string()))?
+            .map_err(|error| SqlError::Internal(error.to_string()))
+    }
+}
+
+/// The main file at `main` and all that SQLite keeps beside it. The journal
+/// goes first: SQLite would apply one that is left to the next main file.
+fn remove_working_copy_files(main: &Path) -> std::io::Result<()> {
+    remove_if_present(&PathBuf::from(format!("{}-journal", main.display())))?;
+    super::sql_cache_files(main)
+        .iter()
+        .try_for_each(|file| remove_if_present(file))
+}
+
+fn remove_if_present(file: &Path) -> std::io::Result<()> {
+    match std::fs::remove_file(file) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
+        _ => Ok(()),
+    }
+}
 
 /// External control/object-store dependencies required for an explicit operator
 /// [`SqlService::recover_from_store`] operation (`TC-1491 P4.3`).
@@ -227,10 +311,7 @@ impl SqlService {
         };
         match gate.mode_access(&db).await {
             Ok(ModeAccess::Fenced) => {
-                let key = (space_text, db_name.to_string());
-                if let Some((_, stale)) = self.databases.remove(&key) {
-                    let _ = stale.shutdown().await;
-                }
+                let _ = self.close_actor(&(space_text, db_name.to_string())).await;
                 Ok(ModeAccess::Fenced)
             }
             Ok(other) => Ok(other),
@@ -319,17 +400,49 @@ impl SqlService {
         self.purge_fence.as_ref()
     }
 
+    /// Wait for a load of the saved copy that is still running. It goes on
+    /// without the operation lock when its callers give up, and then replaces
+    /// the local files and starts an actor. The caller holds that lock, so no
+    /// other load starts.
+    pub(crate) async fn wait_for_load_locked(&self, key: &(String, String)) {
+        let flight = self
+            .hydrations
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(key)
+            .cloned();
+        if let Some(mut flight) = flight {
+            #[cfg(test)]
+            self.load_seam.awaited.notify_one();
+            let _ = flight.outcome.wait_for(Option::is_some).await;
+        }
+    }
+
+    /// Close the actor of `key`, if there is one. It stays registered until its
+    /// connection is closed, also when the caller is dropped before that, so no
+    /// other actor starts beside it.
+    async fn close_actor(&self, key: &(String, String)) -> Result<(), SqlError> {
+        let Some(handle) = self.databases.get(key).map(|handle| handle.clone()) else {
+            return Ok(());
+        };
+        let closed = handle.shutdown().await;
+        // An actor that panicked has not removed itself.
+        self.databases
+            .remove_if(key, |_, registered| registered.is_same_actor(&handle));
+        closed
+    }
+
     /// Close any open actor (pg-master or store-master) under the caller's held
-    /// operation lock and clear its in-memory PG lineage.
+    /// operation lock and clear its in-memory PG lineage. A load that is still
+    /// running ends first.
     pub(crate) async fn close_actor_for_maintenance_locked(
         &self,
         key: &(String, String),
     ) -> Result<(), SqlError> {
+        self.wait_for_load_locked(key).await;
+        let closed = self.close_actor(key).await;
         self.lineage.remove(key);
-        if let Some((_, handle)) = self.databases.remove(key) {
-            handle.shutdown().await?;
-        }
-        Ok(())
+        closed
     }
 
     /// Publish cutover state locally and open the gate after step 5 commits.
@@ -384,8 +497,10 @@ impl SqlService {
     }
 
     /// Discard local store-master working copy + seq state after copy-back commits.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn finish_copy_back_cleanup_locked(
         &self,
+        maintenance: &Maintenance,
         space: &SpaceId,
         db_name: &str,
         new_revision: i64,
@@ -397,13 +512,7 @@ impl SqlService {
         let key = (space_str.clone(), db_name.to_string());
         self.close_actor_for_maintenance_locked(&key).await?;
         let (main, _) = self.local_paths(space, db_name);
-        super::remove_sql_cache_files(&main).await?;
-        let seq = seq_path(&main);
-        match tokio::fs::remove_file(&seq).await {
-            Ok(()) => {}
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-            Err(err) => return Err(SqlError::Internal(err.to_string())),
-        }
+        maintenance.remove_working_copy(&main).await?;
         self.suspect_working_copies.remove(&key);
         self.pending_actor_rotations.remove(&key);
         self.local.forget(&key);
@@ -433,6 +542,19 @@ impl SqlService {
         self.acquire_operation(space, db_name).await
     }
 
+    /// The operation lock for maintenance of the database's files.
+    pub(crate) async fn lock_for_maintenance(
+        &self,
+        space: &SpaceId,
+        db_name: &str,
+    ) -> Result<Maintenance, SqlError> {
+        Ok(Maintenance {
+            operation: Arc::new(self.acquire_operation(space, db_name).await?),
+            #[cfg(test)]
+            seam: Arc::clone(&self.maintenance_seam),
+        })
+    }
+
     /// Stop the actor of `db_name`, if any, so a test can put its files back
     /// the way a restart would find them.
     #[cfg(test)]
@@ -454,8 +576,8 @@ impl SqlService {
     }
 
     async fn close_store_master_actor_locked(&self, key: &(String, String)) {
-        if let Some((_, handle)) = self.databases.remove_if(key, |_, h| h.is_store_master()) {
-            let _ = handle.shutdown().await;
+        if self.databases.get(key).is_some_and(|h| h.is_store_master()) {
+            let _ = self.close_actor(key).await;
         }
     }
 
@@ -476,38 +598,38 @@ impl SqlService {
         manifest_frontier_seq: Option<i64>,
     ) -> Result<u64, SqlError> {
         self.ensure_not_store_hydrating(space, db_name)?;
-        let guard = self.acquire_operation(space, db_name).await?;
+        let maintenance = self.lock_for_maintenance(space, db_name).await?;
         let key = (space.to_string(), db_name.to_string());
-        if let Some((_, handle)) = self.databases.remove(&key) {
-            let _ = handle.shutdown().await;
-        }
+        let _ = self.close_actor(&key).await;
         let (main, _) = self.local_paths(space, db_name);
-        let verified = tokio::task::spawn_blocking(move || -> Result<u64, SqlError> {
-            let seq = validate_working_copy(&main)?;
-            let seq_i64 = i64::try_from(seq).map_err(|_| SqlError::Unavailable)?;
-            if let Some(frontier) = manifest_frontier_seq {
-                if seq_i64 < frontier {
+        let verified = maintenance
+            .run(move || -> Result<u64, SqlError> {
+                let seq = validate_working_copy(&main)?;
+                let seq_i64 = i64::try_from(seq).map_err(|_| SqlError::Unavailable)?;
+                if let Some(frontier) = manifest_frontier_seq {
+                    if seq_i64 < frontier {
+                        return Err(SqlError::Unavailable);
+                    }
+                }
+                let _opening = open_files::opening();
+                let conn = open_store_master_connection(&StorageMode::File(main))
+                    .map_err(|_| SqlError::Unavailable)?;
+                let mut stmt = conn
+                    .prepare("PRAGMA quick_check")
+                    .map_err(|_| SqlError::Unavailable)?;
+                let rows = stmt
+                    .query_map([], |row| row.get::<_, String>(0))
+                    .map_err(|_| SqlError::Unavailable)?
+                    .collect::<Result<Vec<String>, _>>()
+                    .map_err(|_| SqlError::Unavailable)?;
+                if rows.len() != 1 || rows[0] != "ok" {
                     return Err(SqlError::Unavailable);
                 }
-            }
-            let conn = open_store_master_connection(&StorageMode::File(main))
-                .map_err(|_| SqlError::Unavailable)?;
-            let mut stmt = conn
-                .prepare("PRAGMA quick_check")
-                .map_err(|_| SqlError::Unavailable)?;
-            let rows = stmt
-                .query_map([], |row| row.get::<_, String>(0))
-                .map_err(|_| SqlError::Unavailable)?
-                .collect::<Result<Vec<String>, _>>()
-                .map_err(|_| SqlError::Unavailable)?;
-            if rows.len() != 1 || rows[0] != "ok" {
-                return Err(SqlError::Unavailable);
-            }
-            Ok(seq)
-        })
-        .await
-        .map_err(|error| SqlError::Internal(error.to_string()))?;
-        drop(guard);
+                Ok(seq)
+            })
+            .await
+            .map_err(|error| SqlError::Internal(error.to_string()))?;
+        drop(maintenance);
         match verified {
             Ok(seq) => {
                 self.suspect_working_copies.remove(&key);
@@ -570,9 +692,9 @@ impl SqlService {
                 })
                 .await
                 .unwrap_or(0);
-                self.databases.remove(&key);
+                let closed = self.close_actor(&key).await;
                 self.lineage.remove(&key);
-                handle.shutdown().await?;
+                closed?;
                 self.pending_actor_rotations
                     .entry(key.clone())
                     .and_modify(|entry| {
@@ -721,9 +843,7 @@ impl SqlService {
             // Design §5.1 / §5.2: never discard or touch the working copy after
             // CommitFailed; close the handle, mark the working copy suspect
             // pending close+reopen+quick_check, and answer OutcomeUnknown.
-            if let Some((_, stale)) = self.databases.remove(&key) {
-                let _ = stale.shutdown().await;
-            }
+            let _ = self.close_actor(&key).await;
             self.suspect_working_copies
                 .insert(key, "commit_failed".to_string());
             request_telemetry::note_outcome_unknown(
@@ -973,7 +1093,7 @@ impl SqlService {
                 );
                 return Err(HydrateStoreError::OrphanSeqFile.into_sql_error());
             }
-            if has_stray_sibling(&main_path) {
+            if has_stray_sibling(&main_path).map_err(|e| SqlError::Internal(e.to_string()))? {
                 tracing::warn!(
                     db_hash = %db_hash,
                     "sql_store local source could not read a working copy"

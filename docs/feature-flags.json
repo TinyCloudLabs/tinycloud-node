@@ -31,16 +31,16 @@
       "surface": "[sql_store].enabled",
       "prodState": "off",
       "owner": "Clarissa",
-      "targetFlipDate": "2027-01-07",
-      "reason": "Staged TC-1491 S3 SQLite master rollout gated on live S3 conditional PUT probe and CVM disk headroom verification."
+      "targetFlipDate": "2027-03-01",
+      "reason": "Waits for TC-4934. Staged TC-1491 S3 SQLite master rollout gated on live S3 conditional PUT probe and CVM disk headroom verification."
     },
     {
       "name": "sql_store.allow_plaintext",
       "surface": "[sql_store].allow_plaintext",
       "prodState": "off",
       "owner": "Clarissa",
-      "targetFlipDate": "2027-01-07",
-      "reason": "Operator choice to run the SQL store before at_rest encryption is available: with at_rest disabled, sql/v1 objects upload unencrypted. It has no effect on a node with at_rest configured. Production keeps false so sql/v1 objects are TCE1-encrypted; flip once at_rest is on in production."
+      "targetFlipDate": "2027-03-01",
+      "reason": "Waits for TC-4934. Operator choice to run the SQL store before at_rest encryption is available: with at_rest disabled, sql/v1 objects upload unencrypted. It has no effect on a node with at_rest configured. Production keeps false so sql/v1 objects are TCE1-encrypted; flip once at_rest is on in production."
     }
   ]
 }

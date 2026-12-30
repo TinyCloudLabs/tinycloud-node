@@ -41,13 +41,13 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use tinycloud_auth::resource::SpaceId;
-use tokio::io::AsyncReadExt;
 
 use super::machine::{ArtifactHead, DeltaPlan, Head};
 use super::restore::committed_wal_len;
 use super::source::{Copied, FileSink, PgArtifactSource, RangeSink, ShadowSource, SourceError};
 use super::DbKey;
 use crate::database_artifacts::{ArtifactPart, ArtifactSink, DatabaseArtifactError, WalMark};
+use crate::open_files::{SharedFile, READ_BUFFER};
 use crate::sql::database::DatabaseHandle;
 use crate::sql::service::SqlService;
 use crate::sql::store::key::DbRef;
@@ -109,27 +109,55 @@ fn sink_failure(error: DatabaseArtifactError) -> SourceError {
     SourceError::Transient(error.to_string())
 }
 
+/// Lets go of the file on a blocking thread, also when the stream is
+/// cancelled: the last holder closes it.
+struct StreamedFile(Option<Arc<SharedFile>>);
+
+impl Drop for StreamedFile {
+    fn drop(&mut self) {
+        let file = self.0.take();
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn_blocking(move || drop(file));
+        }
+    }
+}
+
 /// Stream the first `limit` bytes of `path` into `sink` as the one part
-/// `part`. A file shorter than `limit` is streamed as far as it goes.
+/// `part`. A file shorter than `limit` is streamed as far as it goes. The file
+/// is a working copy's, so it is read through the shared descriptor.
 async fn stream(
     path: &Path,
     part: ArtifactPart,
     limit: u64,
     sink: &mut dyn ArtifactSink,
 ) -> Result<(), SourceError> {
-    let mut file = tokio::fs::File::open(path).await.map_err(io_error)?;
+    let path = path.to_owned();
+    let file = tokio::task::spawn_blocking(move || {
+        SharedFile::open(&path).map(|file| StreamedFile(Some(Arc::new(file))))
+    })
+    .await
+    .map_err(join_error)?
+    .map_err(io_error)?;
     sink.begin_part(part).await.map_err(sink_failure)?;
-    let mut buffer = vec![0u8; 1 << 20];
-    let mut remaining = limit;
-    while remaining > 0 {
+    let mut buffer = vec![0u8; READ_BUFFER];
+    let mut sent = 0;
+    while sent < limit {
+        let source = file.0.clone().expect("held until the end");
         let want = buffer
             .len()
-            .min(usize::try_from(remaining).unwrap_or(usize::MAX));
-        let read = file.read(&mut buffer[..want]).await.map_err(io_error)?;
+            .min(usize::try_from(limit - sent).unwrap_or(usize::MAX));
+        let read;
+        (buffer, read) = tokio::task::spawn_blocking(move || {
+            let read = source.read_at(&mut buffer[..want], sent);
+            (buffer, read)
+        })
+        .await
+        .map_err(join_error)?;
+        let read = read.map_err(io_error)?;
         if read == 0 {
             break;
         }
-        remaining -= read as u64;
+        sent += read as u64;
         sink.write(&buffer[..read]).await.map_err(sink_failure)?;
     }
     sink.finish_part().await.map_err(sink_failure)

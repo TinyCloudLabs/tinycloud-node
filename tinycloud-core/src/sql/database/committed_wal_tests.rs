@@ -3,7 +3,7 @@
 //! caller then saves a whole checkpoint).
 
 use super::*;
-use crate::sql::store::shadow::restore::{check_wal, db_page_size, wal_path};
+use crate::sql::store::shadow::restore::{check_wal, wal_path, working_copy_page_size};
 use tempfile::TempDir;
 
 struct Live {
@@ -11,12 +11,15 @@ struct Live {
     db: PathBuf,
     mode: StorageMode,
     conn: rusqlite::Connection,
+    // After the connection, as in an actor.
+    _files: DatabaseFiles,
 }
 
 /// A WAL-mode database that never checkpoints on its own, as the actor's.
 fn live() -> Live {
     let dir = TempDir::new().unwrap();
     let db = dir.path().join("db");
+    let _opening = open_files::opening();
     let conn = rusqlite::Connection::open(&db).unwrap();
     conn.execute_batch(
         "PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0;
@@ -26,6 +29,7 @@ fn live() -> Live {
     .unwrap();
     Live {
         mode: StorageMode::File(db.clone()),
+        _files: DatabaseFiles::hold(&conn, &db).unwrap(),
         _dir: dir,
         db,
         conn,
@@ -59,7 +63,7 @@ impl Live {
         std::fs::write(&wal_file, wal).unwrap();
         // The WAL is checked against the page size of the main file, which
         // the actor's own file has (the header is written at creation).
-        let page_size = db_page_size(&self.db).unwrap_or(4096);
+        let page_size = working_copy_page_size(&self.db).unwrap_or(4096);
         check_wal(&wal_file, page_size).unwrap();
     }
 }
