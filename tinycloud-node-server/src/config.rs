@@ -147,7 +147,10 @@ pub struct ReplicationConfig {
     /// (the rollback drain in docs/releasing.md).
     pub keep_pending_revocations: bool,
     /// Days a revocation stays kept while its delegation has not arrived;
-    /// the hourly prune deletes older ones. `0` is read as `1`.
+    /// the hourly prune deletes older ones. `0` is read as `1`. How long the
+    /// delegation runs is unknown until it arrives. One that arrives later is
+    /// accepted, so this is as long as a revoked delegation without an end is
+    /// kept.
     pub pending_revocation_max_age_days: u64,
 }
 
@@ -161,7 +164,7 @@ impl Default for ReplicationConfig {
             log_retention_days: 0,
             pending_auth_max_attempts: 24,
             keep_pending_revocations: true,
-            pending_revocation_max_age_days: 30,
+            pending_revocation_max_age_days: 365,
         }
     }
 }

@@ -289,7 +289,7 @@ async fn load_approved_families<C: ConnectionTrait>(
     conn: &C,
     seeds: &[Hash],
     known: &mut Known,
-    expired_before: OffsetDateTime,
+    rules: &SweepRules<'_>,
 ) -> Result<Vec<ApprovedFamily>, DbErr> {
     loop {
         let mut aliases = Vec::new();
@@ -366,9 +366,9 @@ async fn load_approved_families<C: ConnectionTrait>(
             continue;
         }
 
-        return Ok(families
+        let approved = families
             .into_iter()
-            .filter_map(|family| facts.approve(family, expired_before))
+            .filter_map(|family| facts.approve(family, rules))
             .filter(|item| {
                 // Guard 5: wait while a list grantee still delegates outside
                 // the family.
@@ -376,13 +376,14 @@ async fn load_approved_families<C: ConnectionTrait>(
                     .iter()
                     .any(|(granter, other)| item.has_member(granter) && !item.has_member(other))
             })
-            .collect());
+            .collect();
+        return filter_retained(conn, approved, &facts.revocations, rules).await;
     }
 }
 
 fn delete_statement(
     approved: &[ApprovedFamily],
-    tombstone_floor: OffsetDateTime,
+    ended_before: OffsetDateTime,
     recorded_at: OffsetDateTime,
 ) -> Statement {
     let members: Vec<Hash> = approved.iter().flat_map(|f| f.member_ids()).collect();
@@ -390,7 +391,7 @@ fn delete_statement(
     // stored or recorded encoding, as `insert_tombstones_with_expiry` writes.
     let tombstones: Vec<(Hash, &ApprovedFamily)> = approved
         .iter()
-        .filter(|item| item.needs_tombstone(tombstone_floor))
+        .filter(|item| item.needs_tombstone(ended_before))
         .flat_map(|item| item.family.hashes.iter().map(move |hash| (*hash, item)))
         .collect();
     let [expires, expiry] = time_arrays(tombstones.iter().map(|(_, f)| f.effective_expiry));
@@ -421,13 +422,12 @@ fn delete_statement(
 pub(super) async fn prune_family_group_in(
     tx: &DatabaseTransaction,
     families: &[ApprovedFamily],
-    expired_before: OffsetDateTime,
-    tombstone_floor: OffsetDateTime,
+    rules: &SweepRules<'_>,
 ) -> Result<u64, DbErr> {
     set_prune_lock_timeout(tx).await?;
     let seeds: Vec<Hash> = families.iter().flat_map(|f| f.member_ids()).collect();
     let mut known = Known::new(families);
-    if load_approved_families(tx, &seeds, &mut known, expired_before)
+    if load_approved_families(tx, &seeds, &mut known, rules)
         .await?
         .is_empty()
     {
@@ -440,14 +440,14 @@ pub(super) async fn prune_family_group_in(
         tx,
         until: tokio::time::Instant::now() + PRUNE_LOCK_HOLD_BUDGET,
     };
-    let approved = load_approved_families(tx, &seeds, &mut known, expired_before).await?;
+    let approved = load_approved_families(tx, &seeds, &mut known, rules).await?;
     if approved.is_empty() {
         return Ok(0);
     }
     Ok(tx
         .execute(delete_statement(
             &approved,
-            tombstone_floor,
+            rules.ended_before,
             OffsetDateTime::now_utc(),
         ))
         .await?
@@ -460,15 +460,15 @@ pub(super) async fn prune_family_group_in(
 pub(in crate::db) async fn approvals_both_ways<C: ConnectionTrait>(
     conn: &C,
     seeds: &[Hash],
-    expired_before: OffsetDateTime,
+    rules: &SweepRules<'_>,
 ) -> Result<[Vec<ApprovedFamily>; 2], DbErr> {
     let mut known = Known {
         hashes: seeds.iter().copied().collect(),
         revocations: BTreeSet::new(),
     };
-    let at_once = load_approved_families(conn, seeds, &mut known, expired_before).await?;
+    let at_once = load_approved_families(conn, seeds, &mut known, rules).await?;
     let families = load_families(conn, seeds).await?;
-    let by_table = evaluate_families(conn, families, expired_before).await?;
+    let by_table = evaluate_families(conn, families, rules).await?;
     Ok([at_once, by_table].map(|mut approved| {
         for item in &mut approved {
             item.revocations.sort();
