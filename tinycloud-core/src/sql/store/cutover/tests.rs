@@ -2637,6 +2637,11 @@ async fn a_copy_back_that_loses_its_wal_saves_nothing() {
     let up = UploadRig::new("copy-back-wal", false, 1).await;
     let space = up.rig.space.to_string();
     up.coord.cutover(&up.rig.space, DB).await.unwrap();
+    // The uploader would open the database while its WAL is away. It and each
+    // of its jobs hold the store; without them only the rig's two holders do.
+    let drained = up.scheduler.drain(Duration::from_secs(60)).await;
+    assert_eq!(drained.abandoned_jobs, 0);
+    assert_eq!(Arc::strong_count(&up.rig.store), 2, "an upload goes on");
     exec_sql(&up.service, &up.rig.space, "INSERT INTO items VALUES ('a')")
         .await
         .unwrap();
@@ -2659,12 +2664,13 @@ async fn a_copy_back_that_loses_its_wal_saves_nothing() {
         .await;
     assert!(saved().await == before, "saved without the WAL");
     ended.unwrap_err();
-    assert_eq!(up.mode().await, StoreMode::StoreMaster);
+    let (_, db) = up.rig.db_ref();
+    let mode = read_mode(&up.rig.control, &db).await.unwrap().unwrap().mode;
+    assert_eq!(mode, StoreMode::StoreMaster);
     assert!(up.main.exists() && seq_path(&up.main).exists());
 
     std::fs::rename(away, wal).unwrap();
     assert_eq!(rows().await.unwrap(), written);
-    let _ = up.scheduler.drain(Duration::from_secs(1)).await;
 }
 
 #[cfg(target_os = "linux")]
