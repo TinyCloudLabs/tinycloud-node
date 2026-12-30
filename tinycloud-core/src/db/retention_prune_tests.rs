@@ -1,6 +1,8 @@
 use super::purge_readmission_tests::{cid_of, deleg, key, token};
+use super::retention_prune::SweepRules;
 use super::*;
 use crate::models::revocation::RevocationCode;
+use crate::space_purge_fence::SpacePurgeFence;
 use crate::space_purge_ledger::LedgerKeys;
 use crate::storage::memory::MemoryStore;
 use crate::types::{Ability, Caveats, Metadata, Path, SpaceIdWrap};
@@ -1032,102 +1034,416 @@ async fn retention_prune_expired_delegations_enforces_all_guards_sqlite_and_pg()
     }
 }
 
-async fn assert_revoked_unexpired_tombstone_blocks_resubmit(conn: DatabaseConnection) {
-    let db = SpaceDatabase::new(
+/// An open database, `POST /delegate`-ready.
+async fn open_db(
+    conn: &DatabaseConnection,
+) -> SpaceDatabase<DatabaseConnection, MemoryStore, StaticSecret> {
+    SpaceDatabase::new(
         conn.clone(),
         MemoryStore::default(),
         StaticSecret::new(vec![0x42; 32]).unwrap(),
     )
     .await
-    .unwrap();
-    let (_, owner_did, _) = key(0x51);
-    let (_, holder, _) = key(0x52);
-    let space: SpaceId = format!(
-        "tinycloud:{}:default",
-        owner_did.strip_prefix("did:").unwrap()
-    )
-    .parse()
-    .unwrap();
-    let kv = format!("{space}/kv/doc");
-    let now = OffsetDateTime::now_utc();
-    let future_exp = (now + Duration::days(30)).unix_timestamp();
+    .unwrap()
+}
 
-    let signed_tok = token(
-        0x51,
-        &holder,
-        &kv,
-        "tinycloud.kv/get",
-        &[],
-        "rev-tombstone-prune",
-        future_exp,
-    );
-    let del_id = cid_of(&signed_tok);
-    db.delegate(deleg(&signed_tok))
-        .await
-        .map_err(|e| e.to_string())
-        .unwrap();
-
-    let rev_tok = token(
-        0x51,
-        &owner_did,
-        &format!("urn:cid:{}", del_id.to_cid(0x55)),
-        "tinycloud.delegation/revoke",
-        &[],
-        "revoke-signed-tok",
-        (now + Duration::minutes(10)).unix_timestamp(),
-    );
-    db.revoke(Revocation::from_header_ser::<TinyCloudRevocation>(&rev_tok).unwrap())
-        .await
-        .map_err(|e| e.to_string())
-        .unwrap();
-
-    // Backdate revocation.revoked_at past grace while delegation itself has future expiry.
+/// Set back when `delegation` was revoked.
+async fn backdate_revocation(conn: &DatabaseConnection, delegation: Hash, at: OffsetDateTime) {
     revocation::Entity::update_many()
         .col_expr(
             revocation::Column::RevokedAt,
-            sea_orm::sea_query::Expr::value(now - Duration::days(40)),
+            sea_orm::sea_query::Expr::value(at),
         )
-        .filter(revocation::Column::Revoked.eq(del_id))
-        .exec(&conn)
+        .filter(revocation::Column::Revoked.eq(delegation))
+        .exec(conn)
         .await
         .unwrap();
+}
 
-    let cutoff = now - Duration::days(30);
-    let pruned = prune_expired_delegations(&conn, cutoff, now, Duration::seconds(60), 50, 5)
+/// A delegation that `issuer` signs for `holder` and `db` stores, running for
+/// 90 days.
+async fn delegated(
+    db: &SpaceDatabase<DatabaseConnection, MemoryStore, StaticSecret>,
+    issuer: u8,
+    holder: &str,
+    nonce: &str,
+) -> (String, Hash) {
+    let (_, owner, _) = key(issuer);
+    let kv = format!(
+        "tinycloud:{}:default/kv/doc",
+        owner.strip_prefix("did:").unwrap()
+    );
+    let end = (OffsetDateTime::now_utc() + Duration::days(90)).unix_timestamp();
+    let signed = token(issuer, holder, &kv, "tinycloud.kv/get", &[], nonce, end);
+    db.delegate(deleg(&signed))
         .await
+        .map_err(|e| e.to_string())
         .unwrap();
-    assert_eq!(pruned, 1);
-    assert!(delegation::Entity::find_by_id(del_id)
-        .one(&conn)
-        .await
-        .unwrap()
-        .is_none());
-    assert_eq!(revocation::Entity::find().count(&conn).await.unwrap(), 0);
+    let id = cid_of(&signed);
+    (signed, id)
+}
 
-    // Tombstone MUST exist and refuse re-admission of the identical signed delegation!
-    let tombstones = revocation_tombstone::Entity::find()
-        .all(&conn)
+/// `issuer` revokes `delegation`, signed and through `db`.
+async fn revoked(
+    db: &SpaceDatabase<DatabaseConnection, MemoryStore, StaticSecret>,
+    issuer: u8,
+    delegation: Hash,
+) -> Hash {
+    let (_, owner, _) = key(issuer);
+    let signed = token(
+        issuer,
+        &owner,
+        &format!("urn:cid:{}", delegation.to_cid(0x55)),
+        "tinycloud.delegation/revoke",
+        &[],
+        "revoke",
+        (OffsetDateTime::now_utc() + Duration::minutes(10)).unix_timestamp(),
+    );
+    db.revoke(Revocation::from_header_ser::<TinyCloudRevocation>(&signed).unwrap())
         .await
+        .map_err(|e| e.to_string())
         .unwrap();
-    assert_eq!(tombstones.len(), 1);
-    assert_eq!(tombstones[0].delegation_canonical, del_id);
+    cid_of(&signed)
+}
 
-    let err = db.delegate(deleg(&signed_tok)).await.unwrap_err();
+async fn assert_refused_as_revoked(
+    db: &SpaceDatabase<DatabaseConnection, MemoryStore, StaticSecret>,
+    signed: &str,
+) {
     assert_eq!(
-        err.revocation_code(),
+        db.delegate(deleg(signed))
+            .await
+            .unwrap_err()
+            .revocation_code(),
         Some(RevocationCode::DelegationRevoked)
     );
 }
 
-#[tokio::test]
-async fn retention_prune_revoked_unexpired_writes_tombstone_and_blocks_resubmit() {
-    let sqlite = fresh_sqlite_db().await;
-    assert_revoked_unexpired_tombstone_blocks_resubmit(sqlite).await;
+/// A sweep with the 30 days of `retention.delegation_expired_days`.
+async fn sweep(conn: &DatabaseConnection, fence: Option<&SpacePurgeFence>) -> u64 {
+    let now = OffsetDateTime::now_utc();
+    prune_expired_delegations_with_cursor_and_read_pool(
+        conn,
+        conn,
+        now - Duration::days(30),
+        now,
+        Duration::seconds(60),
+        50,
+        5,
+        &mut Default::default(),
+        fence,
+    )
+    .await
+    .unwrap()
+}
 
+/// `host` revokes a delegation that `peer` stores as well. A sweep long after
+/// the revocation keeps its signed bytes, and `peer` refuses the delegation
+/// once it has them. Both rows go once the delegation has ended.
+async fn assert_revocation_is_kept_until_the_delegation_ends(
+    host_conn: DatabaseConnection,
+    peer_conn: DatabaseConnection,
+) {
+    let (host, peer) = (open_db(&host_conn).await, open_db(&peer_conn).await);
+    let now = OffsetDateTime::now_utc();
+    let (_, owner, _) = key(0x51);
+    let (_, holder, _) = key(0x52);
+    let (signed, id) = delegated(&host, 0x51, &holder, "kept").await;
+    peer.delegate(deleg(&signed))
+        .await
+        .map_err(|error| error.to_string())
+        .unwrap();
+    let resource = format!("tinycloud:{}:default/kv/doc", &owner[4..]);
+    let read = token(
+        0x52,
+        &owner,
+        &resource,
+        "tinycloud.kv/get",
+        &[id],
+        "read",
+        (now + Duration::minutes(10)).unix_timestamp(),
+    );
+    let read =
+        Invocation::from_header_ser::<tinycloud_auth::authorization::TinyCloudInvocation>(&read)
+            .unwrap();
+    let check_time = OffsetDateTime::now_utc();
+    peer.authorize_invocation(&read.0, check_time)
+        .await
+        .unwrap();
+
+    let revocation_id = revoked(&host, 0x51, id).await;
+    backdate_revocation(&host_conn, id, now - Duration::days(40)).await;
+    assert_eq!(sweep(&host_conn, None).await, 0);
+
+    let bytes = host
+        .load_auth_object_bytes("revocation", revocation_id)
+        .await
+        .unwrap()
+        .expect("the signed revocation is still served");
+    assert!(matches!(
+        peer.apply_replicated_revocation(&bytes)
+            .await
+            .map_err(|error| error.to_string())
+            .unwrap(),
+        ReplicatedRevocation::Applied(_)
+    ));
+    assert_eq!(
+        peer.authorize_invocation(&read.0, check_time)
+            .await
+            .unwrap_err()
+            .revocation_code(),
+        Some(RevocationCode::DelegationRevoked)
+    );
+
+    let after_end = now + Duration::days(91);
+    assert_eq!(
+        prune_expired_delegations(
+            &host_conn,
+            after_end - Duration::days(30),
+            after_end,
+            Duration::seconds(60),
+            50,
+            5,
+        )
+        .await
+        .unwrap(),
+        1
+    );
+    assert!(!exists(&host_conn, id).await);
+    assert_eq!(
+        revocation::Entity::find().count(&host_conn).await.unwrap(),
+        0
+    );
+    assert_eq!(
+        revocation_tombstone::Entity::find()
+            .count(&host_conn)
+            .await
+            .unwrap(),
+        0
+    );
+}
+
+#[tokio::test]
+async fn retention_prune_keeps_a_revocation_until_the_delegation_ends() {
+    assert_revocation_is_kept_until_the_delegation_ends(
+        fresh_sqlite_db().await,
+        fresh_sqlite_db().await,
+    )
+    .await;
+    if let (Some(host), Some(peer)) = (
+        crate::test_support::PostgresTestSchema::new("retention_prune_kept_host").await,
+        crate::test_support::PostgresTestSchema::new("retention_prune_kept_peer").await,
+    ) {
+        assert_revocation_is_kept_until_the_delegation_ends(host.conn.clone(), peer.conn.clone())
+            .await;
+    }
+}
+
+fn owner_fence() -> (LedgerKeys, std::sync::Arc<SpacePurgeFence>) {
+    let keys = || {
+        LedgerKeys::new(
+            "test".into(),
+            BTreeMap::from([("test".into(), vec![9; 32])]),
+        )
+    };
+    (
+        keys().unwrap(),
+        std::sync::Arc::new(SpacePurgeFence::new(std::sync::Arc::new(keys().unwrap()))),
+    )
+}
+
+/// What a retirement writes for `owner`.
+async fn retire_owner<C: ConnectionTrait>(conn: &C, keys: &LedgerKeys, owner: &str) {
+    space_purge_fence::ActiveModel {
+        kind: Set("owner".into()),
+        target_hmac: Set(keys.target_hmac("test", "owner", owner).unwrap()),
+        hmac_key_id: Set("test".into()),
+        generation: Set(1),
+        fenced: Set(true),
+    }
+    .insert(conn)
+    .await
+    .unwrap();
+}
+
+/// A revoked delegation to a retired owner goes 30 days after the revocation,
+/// whichever came first. The hash that stays keeps refusing it.
+async fn assert_retired_recipient_is_not_kept(conn: DatabaseConnection) {
+    let (keys, fence) = owner_fence();
+    let db = open_db(&conn).await;
+    let days_ago = |days| OffsetDateTime::now_utc() - Duration::days(days);
+    let (_, other, _) = key(0x58);
+    let (_, kept) = delegated(&db, 0x55, &other, "someone-else").await;
+    revoked(&db, 0x55, kept).await;
+    backdate_revocation(&conn, kept, days_ago(40)).await;
+
+    // Retired, then revoked.
+    let (_, early, _) = key(0x56);
+    let (early_signed, early_id) = delegated(&db, 0x55, &early, "early").await;
+    retire_owner(&conn, &keys, &early).await;
+    revoked(&db, 0x55, early_id).await;
+    backdate_revocation(&conn, early_id, days_ago(29)).await;
+    assert_eq!(sweep(&conn, Some(&fence)).await, 0);
+    backdate_revocation(&conn, early_id, days_ago(31)).await;
+    assert_eq!(sweep(&conn, Some(&fence)).await, 1);
+    assert!(!exists(&conn, early_id).await);
+
+    // Revoked and already kept for longer than that, then retired.
+    let (_, late, _) = key(0x57);
+    let (late_signed, late_id) = delegated(&db, 0x55, &late, "late").await;
+    revoked(&db, 0x55, late_id).await;
+    backdate_revocation(&conn, late_id, days_ago(40)).await;
+    assert_eq!(sweep(&conn, Some(&fence)).await, 0);
+    retire_owner(&conn, &keys, &late).await;
+    assert_eq!(sweep(&conn, Some(&fence)).await, 1);
+    assert!(!exists(&conn, late_id).await);
+
+    assert!(exists(&conn, kept).await);
+    let left = revocation::Entity::find().all(&conn).await.unwrap();
+    assert_eq!(left.iter().map(|r| r.revoked).collect::<Vec<_>>(), [kept]);
+    for (id, signed) in [(early_id, early_signed), (late_id, late_signed)] {
+        assert!(revocation_tombstone::Entity::find_by_id(id)
+            .one(&conn)
+            .await
+            .unwrap()
+            .is_some());
+        assert_refused_as_revoked(&db, &signed).await;
+    }
+}
+
+#[tokio::test]
+async fn retention_prune_does_not_keep_revocations_for_a_retired_recipient() {
+    assert_retired_recipient_is_not_kept(fresh_sqlite_db().await).await;
     if let Some(pg) =
-        crate::test_support::PostgresTestSchema::new("retention_prune_revoked_tombstone").await
+        crate::test_support::PostgresTestSchema::new("retention_prune_retired_recipient").await
     {
-        assert_revoked_unexpired_tombstone_blocks_resubmit(pg.conn.clone()).await;
+        assert_retired_recipient_is_not_kept(pg.conn.clone()).await;
+    }
+}
+
+/// Canonical recipient identity and the cutoff for a grant without an expiry.
+async fn assert_released_revocations_go<C: ConnectionTrait + TransactionTrait>(conn: &C) {
+    let (keys, fence) = owner_fence();
+    let f = prune_fixture(conn, 0xd7).await;
+    let retired = "did:pkh:eip155:1:0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266";
+    let lower = retired.to_lowercase();
+    retire_owner(conn, &keys, retired).await;
+    let year = super::retention_prune::ENDLESS_REVOCATION_KEPT;
+    let mut expected = BTreeSet::new();
+    for (label, issuer, recipient, revoker, expiry, revoked_at, goes) in [
+        (
+            "recipient",
+            &f.owner,
+            &lower,
+            &f.owner,
+            Some(f.future),
+            f.old,
+            true,
+        ),
+        (
+            "issuer",
+            &lower,
+            &f.holder,
+            &f.owner,
+            Some(f.future),
+            f.old,
+            false,
+        ),
+        (
+            "revoker",
+            &f.owner,
+            &f.holder,
+            &lower,
+            Some(f.future),
+            f.old,
+            false,
+        ),
+        ("endless", &f.owner, &lower, &f.owner, None, f.old, true),
+        (
+            "recent",
+            &f.owner,
+            &lower,
+            &f.owner,
+            Some(f.future),
+            f.now,
+            false,
+        ),
+        (
+            "nobody",
+            &f.owner,
+            &f.holder,
+            &f.owner,
+            Some(f.future),
+            f.now - year * 2,
+            false,
+        ),
+        (
+            "within",
+            &f.owner,
+            &f.holder,
+            &f.owner,
+            None,
+            f.now - year + Duration::days(1),
+            false,
+        ),
+        (
+            "past",
+            &f.owner,
+            &f.holder,
+            &f.owner,
+            None,
+            f.now - year - Duration::days(1),
+            true,
+        ),
+    ] {
+        let id = crate::hash::hash(label.as_bytes());
+        insert_delegation_row(
+            conn,
+            id,
+            issuer,
+            recipient,
+            expiry,
+            "tinycloud.kv/get",
+            &f.kv,
+        )
+        .await;
+        insert_actor(conn, revoker).await;
+        let revocation = format!("{label}-revocation");
+        insert_revocation(conn, revocation.as_bytes(), revoker, id, revoked_at).await;
+        if !goes {
+            expected.insert(id);
+        }
+    }
+    let deleted = prune_expired_delegations_with_cursor_and_read_pool(
+        conn,
+        conn,
+        f.cutoff,
+        f.now,
+        Duration::seconds(60),
+        50,
+        5,
+        &mut Default::default(),
+        Some(&fence),
+    )
+    .await
+    .unwrap();
+    let left: BTreeSet<Hash> = all_delegations(conn).await.iter().map(|r| r.id).collect();
+    assert_eq!(left, expected);
+    assert_eq!(deleted, 3);
+    let endless = revocation_tombstone::Entity::find_by_id(crate::hash::hash(b"past"))
+        .one(conn)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(endless.delegation_expiry, None);
+}
+
+#[tokio::test]
+async fn retention_prune_released_revocations_go_sqlite_and_pg() {
+    assert_released_revocations_go(&fresh_sqlite_db().await).await;
+    if let Some(pg) = crate::test_support::PostgresTestSchema::new("retention_prune_released").await
+    {
+        assert_released_revocations_go(&pg.conn).await;
     }
 }
 
@@ -1257,16 +1573,13 @@ async fn assert_renewed_then_revoked_and_revocation_parent_edge_cleanup<
     .await
     .unwrap();
 
-    // Pass 1 (max_batches = 1): prunes del_renewed_revoked and leaf_del; anc_del is blocked by rev_with_edge's parent_delegation edge.
+    // Pass 1 deletes the leaf. The renewal keeps the other revoked grant;
+    // the leaf revocation's proof is still referenced when discovery runs.
     let pass1 = prune_expired_delegations(conn, cutoff, now, skew, 100, 1)
         .await
         .unwrap();
-    assert_eq!(pass1, 2);
-    assert!(delegation::Entity::find_by_id(del_renewed_revoked)
-        .one(conn)
-        .await
-        .unwrap()
-        .is_none());
+    assert_eq!(pass1, 1);
+    assert!(exists(conn, del_renewed_revoked).await);
     assert!(delegation::Entity::find_by_id(leaf_del)
         .one(conn)
         .await
@@ -1278,35 +1591,11 @@ async fn assert_renewed_then_revoked_and_revocation_parent_edge_cleanup<
         .unwrap()
         .is_some());
 
-    // Assert tombstone WAS written for del_renewed_revoked because effective_expiry >= tombstone_floor.
-    assert!(
-        revocation_tombstone::Entity::find_by_id(del_renewed_canon)
-            .one(conn)
-            .await
-            .unwrap()
-            .is_some(),
-        "renewed-then-revoked delegation with renewal_stamp.new_end >= tombstone_floor must be tombstoned"
-    );
-    assert!(
-        revocation_tombstone::Entity::find_by_id(del_renewed_revoked)
-            .one(conn)
-            .await
-            .unwrap()
-            .is_some()
-    );
-    // The tombstone carries the effective (renewed) expiry, not the stored one.
-    for key in [del_renewed_canon, del_renewed_revoked] {
-        let tombstone = revocation_tombstone::Entity::find_by_id(key)
-            .one(conn)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            tombstone.delegation_expiry.map(|t| t.unix_timestamp()),
-            Some(future.unix_timestamp()),
-            "tombstone expiry is the renewal stamp's new_end"
-        );
-    }
+    assert!(revocation::Entity::find_by_id(rev_renewed)
+        .one(conn)
+        .await
+        .unwrap()
+        .is_some());
 
     // Assert rev_with_edge's parent_delegation row was cleaned up in the SAME transaction as leaf_del!
     assert_eq!(
@@ -1324,15 +1613,27 @@ async fn assert_renewed_then_revoked_and_revocation_parent_edge_cleanup<
         .await
         .unwrap();
     assert_eq!(pass2, 1);
-    assert!(delegation::Entity::find_by_id(anc_del)
-        .one(conn)
+    assert!(!exists(conn, anc_del).await);
+
+    let after_end = future + Duration::hours(1);
+    assert_eq!(
+        prune_expired_delegations(
+            conn,
+            after_end - Duration::days(30),
+            after_end,
+            skew,
+            100,
+            1
+        )
         .await
-        .unwrap()
-        .is_none());
+        .unwrap(),
+        1
+    );
+    assert!(!exists(conn, del_renewed_revoked).await);
 }
 
 #[tokio::test]
-async fn retention_prune_renewed_then_revoked_tombstone_and_revocation_parent_edge_cleanup() {
+async fn retention_prune_renewed_then_revoked_and_revocation_parent_edge_cleanup() {
     let sqlite = fresh_sqlite_db().await;
     assert_renewed_then_revoked_and_revocation_parent_edge_cleanup(&sqlite).await;
 
@@ -1446,6 +1747,23 @@ async fn postgres_retention_prune_compatible_with_space_purge() {
     )
     .await;
 
+    let a_withdrawn = token(
+        0x61,
+        &holder_did,
+        &format!("{space_a}/kv"),
+        "tinycloud.kv/get",
+        &[],
+        "sp-a-withdrawn",
+        (now + Duration::days(90)).unix_timestamp(),
+    );
+    let a_withdrawn_id = cid_of(&a_withdrawn);
+    db.delegate(deleg(&a_withdrawn))
+        .await
+        .map_err(|error| error.to_string())
+        .unwrap();
+    let a_revocation_id = revoked(&db, 0x61, a_withdrawn_id).await;
+    backdate_revocation(conn, a_withdrawn_id, now - Duration::days(40)).await;
+
     // Live signed delegation & live read invocation for Space A (removed by SpacePurge).
     let a_live_tok = token(
         0x61,
@@ -1515,6 +1833,12 @@ async fn postgres_retention_prune_compatible_with_space_purge() {
         .unwrap()
         .is_none());
 
+    assert!(db
+        .load_auth_object_bytes("revocation", a_revocation_id)
+        .await
+        .unwrap()
+        .is_some());
+
     // Now run full SpacePurge completion on Space A.
     let keys = LedgerKeys::new(
         "test".into(),
@@ -1565,6 +1889,12 @@ async fn postgres_retention_prune_compatible_with_space_purge() {
             .unwrap()
     );
 
+    assert!(!exists(conn, a_withdrawn_id).await);
+    assert!(db
+        .load_auth_object_bytes("revocation", a_revocation_id)
+        .await
+        .unwrap()
+        .is_none());
     assert!(invocation::Entity::find_by_id(a_live_inv)
         .one(conn)
         .await
@@ -1623,6 +1953,7 @@ struct PruneFixture {
     now: OffsetDateTime,
     cutoff: OffsetDateTime,
     old: OffsetDateTime,
+    ended: OffsetDateTime,
     future: OffsetDateTime,
 }
 
@@ -1640,11 +1971,16 @@ async fn prune_fixture<C: ConnectionTrait>(conn: &C, seed: u8) -> PruneFixture {
         now,
         cutoff: now - Duration::days(30),
         old: now - Duration::days(45),
+        ended: now - Duration::days(1),
         future: now + Duration::days(10),
     }
 }
 
 impl PruneFixture {
+    fn rules(&self) -> SweepRules<'_> {
+        SweepRules::new(self.cutoff, self.now, Duration::seconds(60), None)
+    }
+
     async fn delegation<C: ConnectionTrait>(
         &self,
         conn: &C,
@@ -1757,7 +2093,7 @@ async fn assert_alias_families_pruned_whole<C: ConnectionTrait + TransactionTrai
     let mut cursor = super::retention_prune::DiscoveryCursor::default();
     let mut batches = Vec::new();
     loop {
-        let batch = super::retention_prune::select_batch(conn, &mut cursor, f.cutoff, 2, 100, 4)
+        let batch = super::retention_prune::select_batch(conn, &mut cursor, &f.rules(), 2, 100, 4)
             .await
             .unwrap();
         if batch.families.is_empty() {
@@ -1766,14 +2102,9 @@ async fn assert_alias_families_pruned_whole<C: ConnectionTrait + TransactionTrai
         let rows: usize = batch.families.iter().map(|x| x.member_ids().len()).sum();
         assert!(rows <= 2, "batch of {rows} rows");
         batches.push(batch);
-        super::retention_prune::prune_families(
-            conn,
-            &batches.last().unwrap().families,
-            f.cutoff,
-            f.now - skew,
-        )
-        .await
-        .unwrap();
+        super::retention_prune::prune_families(conn, &batches.last().unwrap().families, &f.rules())
+            .await
+            .unwrap();
     }
     let mut sizes: Vec<usize> = batches
         .iter()
@@ -1799,7 +2130,7 @@ async fn retention_prune_admits_and_deletes_whole_alias_families_sqlite_and_pg()
 async fn assert_revocation_residue_is_kept<C: ConnectionTrait + TransactionTrait>(conn: &C) {
     let f = prune_fixture(conn, 0x83).await;
     let revoked_long_ago = f.now - Duration::days(40);
-    let kept = f.delegation(conn, b"residue-revoked-kept", f.future).await;
+    let kept = f.delegation(conn, b"residue-revoked-kept", f.ended).await;
     let kept_rev = insert_revocation(
         conn,
         b"residue-revoked-kept-rev",
@@ -1816,9 +2147,7 @@ async fn assert_revocation_residue_is_kept<C: ConnectionTrait + TransactionTrait
     .insert(conn)
     .await
     .unwrap();
-    let pruned = f
-        .delegation(conn, b"residue-revoked-pruned", f.future)
-        .await;
+    let pruned = f.delegation(conn, b"residue-revoked-pruned", f.ended).await;
     insert_revocation(
         conn,
         b"residue-revoked-pruned-rev",
@@ -1856,7 +2185,6 @@ async fn retention_prune_keeps_revocation_residue_sqlite_and_pg() {
 /// guard, so rows written in between keep their family.
 async fn assert_deletion_rechecks_after_discovery<C: ConnectionTrait + TransactionTrait>(conn: &C) {
     let f = prune_fixture(conn, 0x85).await;
-    let floor = f.now - Duration::seconds(60);
     let parent = f.delegation(conn, b"recheck-parent", f.old).await;
     let canon = crate::hash::hash(b"recheck-twin-canon");
     let twin_old = f.delegation(conn, b"recheck-twin-old", f.old).await;
@@ -1864,7 +2192,7 @@ async fn assert_deletion_rechecks_after_discovery<C: ConnectionTrait + Transacti
     let plain = f.delegation(conn, b"recheck-plain", f.old).await;
 
     let mut cursor = super::retention_prune::DiscoveryCursor::default();
-    let batch = super::retention_prune::select_batch(conn, &mut cursor, f.cutoff, 100, 100, 4)
+    let batch = super::retention_prune::select_batch(conn, &mut cursor, &f.rules(), 100, 100, 4)
         .await
         .unwrap();
     assert_eq!(batch.families.len(), 3);
@@ -1881,7 +2209,7 @@ async fn assert_deletion_rechecks_after_discovery<C: ConnectionTrait + Transacti
     let twin_live = f.delegation(conn, b"recheck-twin-live", f.future).await;
     seed_alias_row(conn, twin_live, canon).await;
 
-    let deleted = super::retention_prune::prune_families(conn, &batch.families, f.cutoff, floor)
+    let deleted = super::retention_prune::prune_families(conn, &batch.families, &f.rules())
         .await
         .unwrap();
     assert_eq!(deleted, 1);
@@ -2026,7 +2354,7 @@ async fn assert_bounded_discovery_and_scoped_policy_lookup<
     let mut scanned = 0;
     let mut selected = Vec::new();
     for _ in 0..20 {
-        let batch = super::retention_prune::select_batch(conn, &mut cursor, f.cutoff, 100, 2, 2)
+        let batch = super::retention_prune::select_batch(conn, &mut cursor, &f.rules(), 100, 2, 2)
             .await
             .unwrap();
         assert!(batch.scanned <= 4, "scanned {}", batch.scanned);
@@ -2061,14 +2389,15 @@ async fn retention_prune_bounds_discovery_and_scopes_policy_lookup_sqlite_and_pg
     }
 }
 
-/// A batch of revoked families larger than one insert chunk writes every
+/// A batch of released families larger than one insert chunk writes every
 /// family's tombstone, across chunk boundaries, in one transaction.
 async fn assert_tombstones_chunked_across_boundaries<C: ConnectionTrait + TransactionTrait>(
     conn: &C,
 ) {
     let f = prune_fixture(conn, 0x8b).await;
-    let floor = f.now - Duration::seconds(60);
     let revoked_long_ago = f.now - Duration::days(40);
+    let (keys, fence) = owner_fence();
+    retire_owner(conn, &keys, &f.holder).await;
     let count = 2 * super::retention_prune::DELETE_CHUNK_SIZE + 1;
     let mut ids = Vec::with_capacity(count);
     for i in 0..count as u32 {
@@ -2081,19 +2410,15 @@ async fn assert_tombstones_chunked_across_boundaries<C: ConnectionTrait + Transa
     }
 
     let mut cursor = super::retention_prune::DiscoveryCursor::default();
-    let batch = super::retention_prune::select_batch(conn, &mut cursor, f.cutoff, 1000, 1000, 1)
+    let rules = SweepRules::new(f.cutoff, f.now, Duration::seconds(60), Some(&fence));
+    let batch = super::retention_prune::select_batch(conn, &mut cursor, &rules, 1000, 1000, 1)
         .await
         .unwrap();
     assert_eq!(batch.families.len(), count);
-    let (deleted, transactions) = super::retention_prune::prune_families_in_groups(
-        conn,
-        &batch.families,
-        f.cutoff,
-        floor,
-        count,
-    )
-    .await
-    .unwrap();
+    let (deleted, transactions) =
+        super::retention_prune::prune_families_in_groups(conn, &batch.families, &rules, count)
+            .await
+            .unwrap();
     assert_eq!((deleted, transactions), (count as u64, 1));
 
     let mut tombstoned = 0;
@@ -2138,7 +2463,6 @@ async fn retention_prune_chunks_tombstones_across_chunk_boundaries_sqlite_and_pg
 /// own families. One lookup per policy table still matches every column.
 async fn assert_families_pruned_in_lock_groups<C: ConnectionTrait + TransactionTrait>(conn: &C) {
     let f = prune_fixture(conn, 0x8d).await;
-    let floor = f.now - Duration::seconds(60);
     let revoked_long_ago = f.now - Duration::days(40);
     let old_s = f.old.format(&Rfc3339).unwrap();
     let now_s = f.now.format(&Rfc3339).unwrap();
@@ -2150,10 +2474,10 @@ async fn assert_families_pruned_in_lock_groups<C: ConnectionTrait + TransactionT
     seed_alias_row(conn, a1, canon_a).await;
     seed_alias_row(conn, a2, canon_a).await;
 
-    // Family C: two unexpired encodings, one revoked past grace.
+    // Family C: two encodings that ended recently, one revoked past grace.
     let canon_c = crate::hash::hash(b"group-c-canon");
-    let c1 = f.delegation(conn, b"group-c-1", f.future).await;
-    let c2 = f.delegation(conn, b"group-c-2", f.future).await;
+    let c1 = f.delegation(conn, b"group-c-1", f.ended).await;
+    let c2 = f.delegation(conn, b"group-c-2", f.ended).await;
     seed_alias_row(conn, c1, canon_c).await;
     seed_alias_row(conn, c2, canon_c).await;
     insert_revocation(conn, b"group-c-rev", &f.owner, c1, revoked_long_ago).await;
@@ -2213,7 +2537,7 @@ async fn assert_families_pruned_in_lock_groups<C: ConnectionTrait + TransactionT
     .unwrap();
 
     let mut cursor = super::retention_prune::DiscoveryCursor::default();
-    let batch = super::retention_prune::select_batch(conn, &mut cursor, f.cutoff, 100, 100, 4)
+    let batch = super::retention_prune::select_batch(conn, &mut cursor, &f.rules(), 100, 100, 4)
         .await
         .unwrap();
     assert_eq!(batch.families.len(), 5);
@@ -2233,7 +2557,7 @@ async fn assert_families_pruned_in_lock_groups<C: ConnectionTrait + TransactionT
     .unwrap();
 
     let (deleted, transactions) =
-        super::retention_prune::prune_families_in_groups(conn, &batch.families, f.cutoff, floor, 2)
+        super::retention_prune::prune_families_in_groups(conn, &batch.families, &f.rules(), 2)
             .await
             .unwrap();
     assert_eq!(transactions, 3, "5 families, 2 per lock transaction");
@@ -2254,14 +2578,6 @@ async fn assert_families_pruned_in_lock_groups<C: ConnectionTrait + TransactionT
             0
         );
     }
-    for key in [canon_c, c1, c2] {
-        assert!(revocation_tombstone::Entity::find_by_id(key)
-            .one(conn)
-            .await
-            .unwrap()
-            .is_some());
-    }
-
     // What remains is still guarded on the default path.
     assert_eq!(
         prune_expired_delegations(conn, f.cutoff, f.now, Duration::seconds(60), 100, 5)
@@ -2385,7 +2701,7 @@ async fn assert_history_entries_pruned_with_records<C: ConnectionTrait + Transac
     insert_history_entry(conn, &space, e0, 1, twin_a).await;
     insert_history_entry(conn, &space, e1, 0, twin_b).await;
     // Revoked past grace; delegation and revocation both ordered.
-    let revoked = f.delegation(conn, b"history-revoked", f.future).await;
+    let revoked = f.delegation(conn, b"history-revoked", f.ended).await;
     let rev = insert_revocation(
         conn,
         b"history-revoked-rev",
@@ -2420,11 +2736,6 @@ async fn assert_history_entries_pruned_with_records<C: ConnectionTrait + Transac
         .unwrap()
         .is_none());
     assert_eq!(history_entries(conn, rev).await, 0);
-    assert!(revocation_tombstone::Entity::find_by_id(revoked)
-        .one(conn)
-        .await
-        .unwrap()
-        .is_some());
 
     assert!(exists(conn, live).await);
     assert_eq!(history_entries(conn, live).await, 1);
@@ -2575,7 +2886,7 @@ async fn assert_transacted_history_pruned(conn: DatabaseConnection) {
         "tinycloud.kv/get",
         &[],
         "history-transacted-later",
-        future_exp,
+        (now + Duration::days(60)).unix_timestamp(),
     );
     let later_id = cid_of(&later);
     db.delegate(deleg(&later))
@@ -2596,10 +2907,11 @@ async fn assert_transacted_history_pruned(conn: DatabaseConnection) {
         .exec(&conn)
         .await
         .unwrap();
+    let after_end = now + Duration::days(31);
     let pruned = prune_expired_delegations(
         &conn,
-        now - Duration::days(30),
-        now,
+        after_end - Duration::days(30),
+        after_end,
         Duration::seconds(60),
         50,
         5,
@@ -2624,366 +2936,66 @@ async fn retention_prune_deletes_transacted_history_entries_sqlite_and_pg() {
 }
 
 async fn assert_split_discover_page_behavior<C: ConnectionTrait + TransactionTrait>(conn: &C) {
-    let (_, owner_did, _) = key(0xa1);
-    let (_, holder_did, _) = key(0xa2);
-    insert_actor(conn, &owner_did).await;
-    insert_actor(conn, &holder_did).await;
-    let space = insert_space(conn, &owner_did, "split-discover").await;
-    let kv = format!("{}/kv/doc", space.0);
-    let now = OffsetDateTime::now_utc();
-    let cutoff = now - Duration::days(30);
-    let expired = cutoff - Duration::days(1);
-    let future = now + Duration::days(30);
-
-    // 1. Expired only.
-    let d_expired = crate::hash::hash(b"split-d-expired");
-    insert_delegation_row(
-        conn,
-        d_expired,
-        &owner_did,
-        &holder_did,
-        Some(expired),
-        "tinycloud.kv/get",
-        &kv,
-    )
-    .await;
-
-    // 2. Non-expired, directly revoked before cutoff.
-    let d_direct_rev = crate::hash::hash(b"split-d-direct-rev");
-    insert_delegation_row(
-        conn,
-        d_direct_rev,
-        &owner_did,
-        &holder_did,
-        Some(future),
-        "tinycloud.kv/get",
-        &kv,
-    )
-    .await;
-    revocation::ActiveModel {
-        id: Set(crate::hash::hash(b"split-r-direct")),
-        revoker: Set(owner_did.clone()),
-        revoked: Set(d_direct_rev),
-        serialization: Set(b"r-direct".to_vec()),
-        revoked_at: Set(Some(expired)),
-    }
-    .insert(conn)
-    .await
-    .unwrap();
-
-    // 3. Non-expired, revoked via canonical hash (a1.id = d, r.revoked = a1.canonical).
-    let d_canon_rev = crate::hash::hash(b"split-d-canon-rev");
-    let stored_canon = crate::hash::hash(b"split-stored-canon");
-    insert_delegation_row(
-        conn,
-        stored_canon,
-        &owner_did,
-        &holder_did,
-        Some(future),
-        "tinycloud.kv/get",
-        &kv,
-    )
-    .await;
-    insert_delegation_row(
-        conn,
-        d_canon_rev,
-        &owner_did,
-        &holder_did,
-        Some(future),
-        "tinycloud.kv/get",
-        &kv,
-    )
-    .await;
-    delegation_cid_alias::ActiveModel {
-        id: Set(d_canon_rev),
-        canonical: Set(stored_canon),
-        encrypted: Set(false),
-    }
-    .insert(conn)
-    .await
-    .unwrap();
-    revocation::ActiveModel {
-        id: Set(crate::hash::hash(b"split-r-canon")),
-        revoker: Set(owner_did.clone()),
-        revoked: Set(stored_canon),
-        serialization: Set(b"r-canon".to_vec()),
-        revoked_at: Set(Some(expired)),
-    }
-    .insert(conn)
-    .await
-    .unwrap();
-
-    // 4. Non-expired, sibling alias revoked (a1.id = d, a2.id = r.revoked, shared canonical).
-    let d_sibling_target = crate::hash::hash(b"split-d-sibling-target");
-    let d_sibling_revoked = crate::hash::hash(b"split-d-sibling-revoked");
-    let shared_canon = crate::hash::hash(b"split-shared-canon");
-    for id in [d_sibling_target, d_sibling_revoked] {
-        insert_delegation_row(
-            conn,
-            id,
-            &owner_did,
-            &holder_did,
-            Some(future),
-            "tinycloud.kv/get",
-            &kv,
-        )
-        .await;
-        delegation_cid_alias::ActiveModel {
-            id: Set(id),
-            canonical: Set(shared_canon),
-            encrypted: Set(false),
+    // PostgreSQL round-trips microseconds; use exact stored boundaries.
+    let now = OffsetDateTime::from_unix_timestamp(1_800_000_000).unwrap();
+    let f = PruneFixture {
+        now,
+        cutoff: now - Duration::days(30),
+        old: now - Duration::days(45),
+        ended: now - Duration::days(1),
+        future: now + Duration::days(10),
+        ..prune_fixture(conn, 0xa1).await
+    };
+    let mut expected = Vec::new();
+    let mut expired = Vec::new();
+    for (n, end, revoked_at, seed) in [
+        (0, f.ended, Some(f.old), true),
+        (1, f.future, Some(f.cutoff), false),
+        (2, f.old, Some(f.old), true),
+        (3, f.future, None, false),
+        (4, f.old, Some(f.now), false),
+        (5, f.future, Some(f.old), true),
+    ] {
+        let grant = f.delegation(conn, &[n], end).await;
+        let revocation = crate::hash::hash(&[b'r', n]);
+        revocation::ActiveModel {
+            id: Set(revocation),
+            revoker: Set(f.owner.clone()),
+            revoked: Set(grant),
+            serialization: Set(vec![n]),
+            revoked_at: Set(revoked_at),
         }
         .insert(conn)
         .await
         .unwrap();
+        expected.push((revocation, seed.then_some(grant)));
+        if end < f.cutoff {
+            expired.push((end, grant));
+        }
     }
-    revocation::ActiveModel {
-        id: Set(crate::hash::hash(b"split-r-sibling")),
-        revoker: Set(owner_did.clone()),
-        revoked: Set(d_sibling_revoked),
-        serialization: Set(b"r-sibling".to_vec()),
-        revoked_at: Set(Some(expired)),
+    expected.sort_by_cached_key(|&(id, _)| Vec::<u8>::from(id));
+    expired.sort_by_cached_key(|&(end, id)| (end, Vec::<u8>::from(id)));
+    for page_rows in [1, 2, 100] {
+        assert_eq!(
+            walk_pages(conn, &f.rules(), page_rows).await,
+            (expected.clone(), expired.clone())
+        );
     }
-    .insert(conn)
-    .await
-    .unwrap();
-
-    // 5. Non-expired, reverse canonical alias revoked (a3.canonical = d, a3.id = r.revoked).
-    let d_rev_canon_target = crate::hash::hash(b"split-d-rev-canon-target");
-    let d_rev_canon_alias = crate::hash::hash(b"split-d-rev-canon-alias");
-    for id in [d_rev_canon_target, d_rev_canon_alias] {
-        insert_delegation_row(
-            conn,
-            id,
-            &owner_did,
-            &holder_did,
-            Some(future),
-            "tinycloud.kv/get",
-            &kv,
-        )
-        .await;
-    }
-    delegation_cid_alias::ActiveModel {
-        id: Set(d_rev_canon_alias),
-        canonical: Set(d_rev_canon_target),
-        encrypted: Set(false),
-    }
-    .insert(conn)
-    .await
-    .unwrap();
-    revocation::ActiveModel {
-        id: Set(crate::hash::hash(b"split-r-rev-canon")),
-        revoker: Set(owner_did.clone()),
-        revoked: Set(d_rev_canon_alias),
-        serialization: Set(b"r-rev-canon".to_vec()),
-        revoked_at: Set(Some(expired)),
-    }
-    .insert(conn)
-    .await
-    .unwrap();
-
-    // 6. Both expired AND revoked (must be deduplicated).
-    let d_both = crate::hash::hash(b"split-d-both");
-    insert_delegation_row(
-        conn,
-        d_both,
-        &owner_did,
-        &holder_did,
-        Some(expired),
-        "tinycloud.kv/get",
-        &kv,
-    )
-    .await;
-    revocation::ActiveModel {
-        id: Set(crate::hash::hash(b"split-r-both")),
-        revoker: Set(owner_did.clone()),
-        revoked: Set(d_both),
-        serialization: Set(b"r-both".to_vec()),
-        revoked_at: Set(Some(expired)),
-    }
-    .insert(conn)
-    .await
-    .unwrap();
-
-    // Excluded rows: recent revocation, NULL revoked_at, active unrevoked,
-    // parent delegation, and shared purge residue.
-    let d_recent_rev = crate::hash::hash(b"split-d-recent-rev");
-    insert_delegation_row(
-        conn,
-        d_recent_rev,
-        &owner_did,
-        &holder_did,
-        Some(future),
-        "tinycloud.kv/get",
-        &kv,
-    )
-    .await;
-    revocation::ActiveModel {
-        id: Set(crate::hash::hash(b"split-r-recent")),
-        revoker: Set(owner_did.clone()),
-        revoked: Set(d_recent_rev),
-        serialization: Set(b"r-recent".to_vec()),
-        revoked_at: Set(Some(now)),
-    }
-    .insert(conn)
-    .await
-    .unwrap();
-
-    let d_null_rev = crate::hash::hash(b"split-d-null-rev");
-    insert_delegation_row(
-        conn,
-        d_null_rev,
-        &owner_did,
-        &holder_did,
-        Some(future),
-        "tinycloud.kv/get",
-        &kv,
-    )
-    .await;
-    revocation::ActiveModel {
-        id: Set(crate::hash::hash(b"split-r-null")),
-        revoker: Set(owner_did.clone()),
-        revoked: Set(d_null_rev),
-        serialization: Set(b"r-null".to_vec()),
-        revoked_at: Set(None),
-    }
-    .insert(conn)
-    .await
-    .unwrap();
-
-    let d_active = crate::hash::hash(b"split-d-active");
-    insert_delegation_row(
-        conn,
-        d_active,
-        &owner_did,
-        &holder_did,
-        Some(future),
-        "tinycloud.kv/get",
-        &kv,
-    )
-    .await;
-
-    let d_parent = crate::hash::hash(b"split-d-parent");
-    insert_delegation_row(
-        conn,
-        d_parent,
-        &owner_did,
-        &holder_did,
-        Some(expired),
-        "tinycloud.kv/get",
-        &kv,
-    )
-    .await;
-    parent_delegations::ActiveModel {
-        parent: Set(d_parent),
-        child: Set(d_active),
-    }
-    .insert(conn)
-    .await
-    .unwrap();
-
-    let d_residue = crate::hash::hash(b"split-d-residue");
-    insert_delegation_row(
-        conn,
-        d_residue,
-        &owner_did,
-        &holder_did,
-        Some(future),
-        "tinycloud.kv/get",
-        &kv,
-    )
-    .await;
-    revocation::ActiveModel {
-        id: Set(crate::hash::hash(b"split-r-residue")),
-        revoker: Set(owner_did.clone()),
-        revoked: Set(d_residue),
-        serialization: Set(b"r-residue".to_vec()),
-        revoked_at: Set(Some(expired)),
-    }
-    .insert(conn)
-    .await
-    .unwrap();
-    space_purge_shared_residue::ActiveModel {
-        purge_id: Set("split-purge".to_string()),
-        record_kind: Set("delegation".to_string()),
-        record_id: Set(d_residue),
-    }
-    .insert(conn)
-    .await
-    .unwrap();
-
-    // `d_both` is revoked and expired: it comes with the expired rows only.
-    let mut expected_expired = vec![d_expired, d_both];
-    let mut expected_revoked = vec![
-        d_direct_rev,
-        stored_canon,
-        d_canon_rev,
-        d_sibling_target,
-        d_sibling_revoked,
-        d_rev_canon_target,
-        d_rev_canon_alias,
-    ];
-    // Both expired rows have the same expiry, so `id` orders them.
-    expected_expired.sort_by_cached_key(|h| Vec::<u8>::from(*h));
-    expected_revoked.sort_by_cached_key(|h| Vec::<u8>::from(*h));
-
-    let candidates = super::retention_prune::load_revoked_delegation_candidates(conn, cutoff)
-        .await
-        .unwrap();
-    assert!(candidates.contains(&d_direct_rev));
-    assert!(candidates.contains(&d_canon_rev));
-    assert!(candidates.contains(&d_sibling_target));
-    assert!(candidates.contains(&d_sibling_revoked));
-    assert!(candidates.contains(&d_rev_canon_target));
-    assert!(candidates.contains(&d_rev_canon_alias));
-    assert!(candidates.contains(&d_both));
-    assert!(!candidates.contains(&d_recent_rev));
-    assert!(!candidates.contains(&d_null_rev));
-    assert!(!candidates.contains(&d_active));
-
-    // A full page has every row once, each branch in its own order.
-    let full = super::retention_prune::discover_page_split(
-        conn,
-        &super::retention_prune::DiscoveryCursor::default(),
-        cutoff,
-        100,
-        &candidates,
-    )
-    .await
-    .unwrap();
-    assert_eq!(full.ids, expected_revoked);
-    assert_eq!(
-        full.expired.iter().map(|(_, id)| *id).collect::<Vec<_>>(),
-        expected_expired
-    );
-    assert!(full.ids_done && full.expired_done);
-
-    // A walk with page_rows = 2 returns the same rows across every cursor
-    // boundary.
-    let (revoked, expired) = walk_pages(conn, cutoff, 2, &candidates).await;
-    assert_eq!(revoked, expected_revoked);
-    assert_eq!(
-        expired.into_iter().map(|(_, id)| id).collect::<Vec<_>>(),
-        expected_expired
-    );
 }
 
 /// Every row of both branches, read in pages of `page_rows` that move a cursor
 /// as a sweep does.
 async fn walk_pages<C: ConnectionTrait>(
     conn: &C,
-    cutoff: OffsetDateTime,
+    rules: &SweepRules<'_>,
     page_rows: u64,
-    candidates: &[Hash],
-) -> (Vec<Hash>, Vec<(OffsetDateTime, Hash)>) {
+) -> (Vec<(Hash, Option<Hash>)>, Vec<(OffsetDateTime, Hash)>) {
     let mut cursor = super::retention_prune::DiscoveryCursor::default();
     let (mut revoked, mut expired) = (Vec::new(), Vec::new());
     loop {
-        let page = super::retention_prune::discover_page_split(
-            conn, &cursor, cutoff, page_rows, candidates,
-        )
-        .await
-        .unwrap();
+        let page = super::retention_prune::discover_page_split(conn, &cursor, rules, page_rows)
+            .await
+            .unwrap();
         assert!(page.len() as u64 <= page_rows);
         for index in 0..page.len() {
             page.advance(&mut cursor, index);
@@ -3154,7 +3166,7 @@ async fn assert_sweep_groups_by_families_per_lock<C: ConnectionTrait + Transacti
     let count = super::retention_prune::FAMILIES_PER_LOCK as u32 + 5;
     let ids = seed_expired_families(conn, &f, b"groups", count).await;
     let mut cursor = super::retention_prune::DiscoveryCursor::default();
-    let batch = super::retention_prune::select_batch(conn, &mut cursor, f.cutoff, 1000, 1000, 1)
+    let batch = super::retention_prune::select_batch(conn, &mut cursor, &f.rules(), 1000, 1000, 1)
         .await
         .unwrap();
     assert_eq!(batch.families.len(), count as usize);
@@ -3162,8 +3174,7 @@ async fn assert_sweep_groups_by_families_per_lock<C: ConnectionTrait + Transacti
     let outcome = super::retention_prune::prune_families_paced(
         conn,
         &batch.families,
-        f.cutoff,
-        f.now - Duration::seconds(60),
+        &f.rules(),
         super::retention_prune::FAMILIES_PER_LOCK,
         &mut pacer,
     )
@@ -3365,7 +3376,7 @@ async fn assert_discovery_stops_between_pages_on_budget<C: ConnectionTrait + Tra
     let none = super::retention_prune::select_batch_budgeted(
         conn,
         &mut cursor,
-        f.cutoff,
+        &f.rules(),
         100,
         2,
         4,
@@ -3381,7 +3392,7 @@ async fn assert_discovery_stops_between_pages_on_budget<C: ConnectionTrait + Tra
     let first = super::retention_prune::select_batch_budgeted(
         conn,
         &mut cursor,
-        f.cutoff,
+        &f.rules(),
         100,
         2,
         4,
@@ -3399,7 +3410,7 @@ async fn assert_discovery_stops_between_pages_on_budget<C: ConnectionTrait + Tra
         .collect();
     assert_eq!(selected.len(), 2);
 
-    let rest = super::retention_prune::select_batch(conn, &mut cursor, f.cutoff, 100, 100, 4)
+    let rest = super::retention_prune::select_batch(conn, &mut cursor, &f.rules(), 100, 100, 4)
         .await
         .unwrap();
     assert!(!rest.stopped);
@@ -3453,7 +3464,7 @@ struct MixedRows {
 
 /// Rows of every kind discovery has to tell apart: kept rows with the earliest
 /// expiries, runs of equal expiries, alias families, rows that are revoked
-/// with a later or no expiry, and rows both revoked and expired.
+/// and ended since, still run or never end, and rows both revoked and expired.
 async fn seed_mixed_delegations<C: ConnectionTrait>(conn: &C, f: &PruneFixture) -> MixedRows {
     let mut rows = MixedRows {
         prunable: BTreeSet::new(),
@@ -3494,19 +3505,21 @@ async fn seed_mixed_delegations<C: ConnectionTrait>(conn: &C, f: &PruneFixture) 
         rows.prunable.insert(id);
     }
     for i in 0..6 {
-        let id = store(format!("mixed-revoked-{i}"), Some(f.future)).await;
+        let id = store(format!("mixed-revoked-{i}"), Some(f.ended)).await;
         revoke(id).await;
         rows.prunable.insert(id);
-        let id = store(format!("mixed-no-expiry-{i}"), None).await;
-        revoke(id).await;
-        rows.prunable.insert(id);
+        for (label, expiry) in [("running", Some(f.future)), ("no-expiry", None)] {
+            let id = store(format!("mixed-{label}-{i}"), expiry).await;
+            revoke(id).await;
+            rows.kept.insert(id);
+        }
         rows.kept
             .insert(store(format!("mixed-active-{i}"), Some(f.future)).await);
         rows.kept
             .insert(store(format!("mixed-endless-{i}"), None).await);
     }
     // Two alias families of three stored rows: one expired, one revoked.
-    for (tag, expiry) in [("old", Some(f.old)), ("rev", None)] {
+    for (tag, expiry) in [("old", Some(f.old)), ("rev", Some(f.ended))] {
         let canonical = crate::hash::hash(format!("mixed-family-{tag}").as_bytes());
         for i in 0..3 {
             let id = store(format!("mixed-family-{tag}-{i}"), expiry).await;
@@ -3528,25 +3541,32 @@ async fn all_delegations<C: ConnectionTrait>(conn: &C) -> Vec<delegation::Model>
 /// row finds: none skipped, none repeated, each branch in its order.
 async fn assert_pages_match_brute_force<C: ConnectionTrait + TransactionTrait>(conn: &C) {
     let f = prune_fixture(conn, 0x9d).await;
-    let mixed = seed_mixed_delegations(conn, &f).await;
-    let candidates = super::retention_prune::load_revoked_delegation_candidates(conn, f.cutoff)
+    seed_mixed_delegations(conn, &f).await;
+    let mut revoked: Vec<_> = revocation::Entity::find()
+        .all(conn)
         .await
-        .unwrap();
-
-    let (mut revoked, mut expired) = (Vec::new(), Vec::new());
-    for row in all_delegations(conn).await {
-        match row.expiry {
-            Some(expiry) if expiry < f.cutoff => expired.push((expiry, row.id)),
-            _ if candidates.contains(&row.id) => revoked.push(row.id),
-            _ => {}
-        }
-    }
-    revoked.sort_by_cached_key(|id| Vec::<u8>::from(*id));
-    expired.sort_by_cached_key(|(expiry, id)| (*expiry, Vec::<u8>::from(*id)));
-    assert_eq!(revoked.len() + expired.len(), mixed.prunable.len() + 7);
-
+        .unwrap()
+        .into_iter()
+        .map(|r| {
+            (
+                r.id,
+                r.revoked_at.filter(|&at| at < f.cutoff).map(|_| r.revoked),
+            )
+        })
+        .collect();
+    let mut expired: Vec<_> = all_delegations(conn)
+        .await
+        .into_iter()
+        .filter_map(|row| {
+            row.expiry
+                .filter(|&expiry| expiry < f.cutoff)
+                .map(|expiry| (expiry, row.id))
+        })
+        .collect();
+    revoked.sort_by_cached_key(|&(id, _)| Vec::<u8>::from(id));
+    expired.sort_by_cached_key(|&(expiry, id)| (expiry, Vec::<u8>::from(id)));
     for page_rows in [1, 2, 3, 4, 7, 16, 37, 100] {
-        let walked = walk_pages(conn, f.cutoff, page_rows, &candidates).await;
+        let walked = walk_pages(conn, &f.rules(), page_rows).await;
         assert_eq!(walked.0, revoked, "revoked, page_rows {page_rows}");
         assert_eq!(walked.1, expired, "expired, page_rows {page_rows}");
     }
@@ -3582,7 +3602,7 @@ async fn assert_batches_delete_exactly_the_prunable_rows<C: ConnectionTrait + Tr
         let batch = super::retention_prune::select_batch(
             conn,
             &mut cursor,
-            f.cutoff,
+            &f.rules(),
             batch_rows,
             page_rows,
             max_pages,
@@ -3597,10 +3617,9 @@ async fn assert_batches_delete_exactly_the_prunable_rows<C: ConnectionTrait + Tr
             rows.len() as u64 <= batch_rows || batch.families.len() == 1,
             "{label}"
         );
-        let deleted =
-            super::retention_prune::prune_families(conn, &batch.families, f.cutoff, f.now)
-                .await
-                .unwrap();
+        let deleted = super::retention_prune::prune_families(conn, &batch.families, &f.rules())
+            .await
+            .unwrap();
         assert_eq!(deleted, rows.len() as u64, "{label}");
         selected.extend(rows);
     }
@@ -3649,14 +3668,13 @@ async fn postgres_retention_prune_budget_spent_within_a_page_keeps_the_cursor() 
     let f = prune_fixture(conn, 0xad).await;
     let mixed = seed_mixed_delegations(conn, &f).await;
     let mut cursor = super::retention_prune::DiscoveryCursor::default();
-    let start = super::retention_prune::select_batch(conn, &mut cursor, f.cutoff, 100, 10, 1)
+    let start = super::retention_prune::select_batch(conn, &mut cursor, &f.rules(), 100, 10, 1)
         .await
         .unwrap();
     assert_eq!(start.scanned, 10);
     let before = cursor.clone();
 
-    // Only the page query reads this table, so the lock holds up exactly that
-    // read until the budget is spent.
+    // Block the indexed guard recheck for this page until the budget is spent.
     let holder_pool = pg.connect(1).await;
     let holder = holder_pool.begin().await.unwrap();
     holder
@@ -3671,11 +3689,12 @@ async fn postgres_retention_prune_budget_spent_within_a_page_keeps_the_cursor() 
         pause: std::time::Duration::ZERO,
         budget: std::time::Duration::from_secs(2),
     });
+    let rules = f.rules();
     let (batch, ()) = tokio::join!(
         super::retention_prune::select_batch_budgeted(
             conn,
             &mut cursor,
-            f.cutoff,
+            &rules,
             100,
             10,
             4,
@@ -3690,7 +3709,7 @@ async fn postgres_retention_prune_budget_spent_within_a_page_keeps_the_cursor() 
     assert!(batch.families.is_empty());
     assert_eq!(cursor, before);
 
-    let rest = super::retention_prune::select_batch(conn, &mut cursor, f.cutoff, 1000, 10, 100)
+    let rest = super::retention_prune::select_batch(conn, &mut cursor, &f.rules(), 1000, 10, 100)
         .await
         .unwrap();
     let selected: BTreeSet<Hash> = [start, rest]
@@ -4139,7 +4158,7 @@ async fn seed_history_space<C: ConnectionTrait>(conn: &C, f: &PruneFixture) -> (
 /// A prunable family with rows in every table its deletion reaches: two stored
 /// encodings with their aliases, abilities, parent edges, modes and history,
 /// and an ended lease with its stamp. With `revoked`, also a revocation with a
-/// history entry and a parent edge, and an expiry that needs a tombstone.
+/// history entry and a parent edge, and a recent expiry.
 async fn seed_full_family<C: ConnectionTrait>(
     conn: &C,
     f: &PruneFixture,
@@ -4154,7 +4173,7 @@ async fn seed_full_family<C: ConnectionTrait>(
         parent: Set(parent),
         child: Set(child),
     };
-    let expiry = if revoked { f.future } else { f.old };
+    let expiry = if revoked { f.ended } else { f.old };
     let mut ids = Vec::new();
     for encoding in 0..2 {
         let id = f
@@ -4315,14 +4334,8 @@ async fn postgres_retention_prune_deletes_a_full_family_over_a_slow_network() {
                 .collect::<Vec<_>>()
         );
         assert_eq!(deleted, 2, "{label}");
-        let tombstones = if revoked {
-            BTreeMap::from([("revocation_tombstone", 3)])
-        } else {
-            BTreeMap::new()
-        };
-        assert_eq!(
-            full_family_rows(&pg.conn, 1, &ids).await,
-            tombstones,
+        assert!(
+            full_family_rows(&pg.conn, 1, &ids).await.is_empty(),
             "{label}"
         );
     }
@@ -4400,11 +4413,12 @@ async fn postgres_retention_prune_takes_no_lock_for_families_that_stay() {
     let ids = seed_expired_families(&pg.conn, &f, b"renewed", 2).await;
     let (conn, proxy) = pg.connect_delayed(1, std::time::Duration::ZERO).await;
     let mut cursor = super::retention_prune::DiscoveryCursor::default();
-    let batch = super::retention_prune::select_batch(&conn, &mut cursor, f.cutoff, 100, 100, 1)
+    let batch = super::retention_prune::select_batch(&conn, &mut cursor, &f.rules(), 100, 100, 1)
         .await
         .unwrap();
     assert_eq!(batch.families.len(), 2);
-    let prune = || super::retention_prune::prune_families(&conn, &batch.families, f.cutoff, f.now);
+    let rules = f.rules();
+    let prune = || super::retention_prune::prune_families(&conn, &batch.families, &rules);
 
     for id in &ids {
         keep_by_policy(&pg.conn, &f, *id).await;
@@ -4441,14 +4455,15 @@ async fn postgres_retention_prune_starts_no_deletion_after_the_hold_budget() {
     let ids = seed_full_family(&pg.conn, &f, &at, 1, true).await;
     let stored = full_family_rows(&pg.conn, 1, &ids).await;
     let mut cursor = super::retention_prune::DiscoveryCursor::default();
-    let batch = super::retention_prune::select_batch(&pg.conn, &mut cursor, f.cutoff, 100, 100, 1)
-        .await
-        .unwrap();
+    let batch =
+        super::retention_prune::select_batch(&pg.conn, &mut cursor, &f.rules(), 100, 100, 1)
+            .await
+            .unwrap();
     // The re-check alone takes a round trip, longer than the budget.
     let (slow, proxy) = pg
         .connect_delayed(1, std::time::Duration::from_millis(600))
         .await;
-    let deleted = super::retention_prune::prune_families(&slow, &batch.families, f.cutoff, f.now)
+    let deleted = super::retention_prune::prune_families(&slow, &batch.families, &f.rules())
         .await
         .unwrap();
     assert_eq!(deleted, 0);
@@ -4536,12 +4551,13 @@ async fn postgres_retention_prune_keeps_families_set_aside_until_both_branches_r
     let mut ids = Vec::new();
     for index in 0..150 {
         let label = format!("only-revoked-{index}");
-        let id = f.delegation(&pg.conn, label.as_bytes(), f.future).await;
+        let id = f.delegation(&pg.conn, label.as_bytes(), f.ended).await;
         let label = format!("only-revoked-{index}-revocation");
-        insert_revocation(&pg.conn, label.as_bytes(), &f.owner, id, f.old).await;
-        ids.push(id);
+        let revocation = insert_revocation(&pg.conn, label.as_bytes(), &f.owner, id, f.old).await;
+        ids.push((revocation, id));
     }
-    ids.sort_by_key(|id| Vec::<u8>::from(*id));
+    ids.sort_by_cached_key(|&(id, _)| Vec::<u8>::from(id));
+    let ids: Vec<_> = ids.into_iter().map(|(_, grant)| grant).collect();
     // At the front of the second batch.
     slow_delegation_delete(&pg.conn, &ids[100..103], 8.0).await;
     let mut cursor = super::retention_prune::DiscoveryCursor::default();
@@ -4686,6 +4702,48 @@ async fn postgres_retention_prune_combined_recheck_applies_every_guard() {
         cases.push((format!("recently revoked, {name}"), id, approved));
     }
 
+    let (keys, fence) = owner_fence();
+    let retired = "did:example:retired";
+    retire_owner(conn, &keys, retired).await;
+    let rules = SweepRules::new(f.cutoff, f.now, Duration::seconds(60), Some(&fence));
+    for (name, expiry) in [("running", Some(f.future)), ("endless", None)] {
+        for released in [false, true] {
+            let name = format!("revoked, {name}, released {released}");
+            let id = crate::hash::hash(name.as_bytes());
+            let holder = if released && expiry.is_some() {
+                retired
+            } else {
+                &f.holder
+            };
+            let at = if released && expiry.is_none() {
+                f.now - Duration::days(366)
+            } else {
+                f.old
+            };
+            insert_delegation_row(
+                conn,
+                id,
+                &f.owner,
+                holder,
+                expiry,
+                "tinycloud.kv/get",
+                &f.kv,
+            )
+            .await;
+            insert_revocation(conn, &[name.as_bytes(), b"r"].concat(), &f.owner, id, at).await;
+            cases.push((name, id, released));
+        }
+    }
+    // Revoked and ended, but renewed past now.
+    let index = next();
+    let ids = seed_full_family(conn, &f, &at, index, true).await;
+    run(
+        "UPDATE renewal_stamp SET new_end = $2 WHERE original_canonical = $1",
+        vec![full_family_canonical(index).into(), f.future.into()],
+    )
+    .await;
+    cases.push(("revoked, renewed".into(), ids[0], false));
+
     // Guard 3: every column, by member and by canonical hash, with both codecs.
     let columns = [
         ("policy_v3_root", "root_cid"),
@@ -4781,15 +4839,14 @@ async fn postgres_retention_prune_combined_recheck_applies_every_guard() {
     }
 
     for (name, id, approved) in &cases {
-        let [at_once, by_table] =
-            super::retention_prune::approvals_both_ways(conn, &[*id], f.cutoff)
-                .await
-                .unwrap();
+        let [at_once, by_table] = super::retention_prune::approvals_both_ways(conn, &[*id], &rules)
+            .await
+            .unwrap();
         assert_eq!(at_once, by_table, "{name}");
         assert_eq!(at_once.len(), usize::from(*approved), "{name}");
     }
     let seeds: Vec<Hash> = cases.iter().map(|(_, id, _)| *id).collect();
-    let [at_once, by_table] = super::retention_prune::approvals_both_ways(conn, &seeds, f.cutoff)
+    let [at_once, by_table] = super::retention_prune::approvals_both_ways(conn, &seeds, &rules)
         .await
         .unwrap();
     assert_eq!(at_once, by_table);
@@ -4797,6 +4854,278 @@ async fn postgres_retention_prune_combined_recheck_applies_every_guard() {
         at_once.len(),
         cases.iter().filter(|(_, _, approved)| *approved).count()
     );
+}
+
+/// Counts rows returned by real discovery reads. Can also fail a read after
+/// the sweep budget has expired, without changing either database.
+struct DiscoveryProbe<'a> {
+    conn: &'a DatabaseConnection,
+    max_rows: std::sync::atomic::AtomicUsize,
+    fail_after: Option<std::time::Duration>,
+}
+
+#[async_trait::async_trait]
+impl ConnectionTrait for DiscoveryProbe<'_> {
+    fn get_database_backend(&self) -> DbBackend {
+        self.conn.get_database_backend()
+    }
+
+    async fn execute(&self, stmt: Statement) -> Result<sea_orm::ExecResult, DbErr> {
+        self.conn.execute(stmt).await
+    }
+
+    async fn execute_unprepared(&self, sql: &str) -> Result<sea_orm::ExecResult, DbErr> {
+        self.conn.execute_unprepared(sql).await
+    }
+
+    async fn query_one(&self, stmt: Statement) -> Result<Option<sea_orm::QueryResult>, DbErr> {
+        self.conn.query_one(stmt).await
+    }
+
+    async fn query_all(&self, stmt: Statement) -> Result<Vec<sea_orm::QueryResult>, DbErr> {
+        if let Some(delay) = self.fail_after {
+            tokio::time::sleep(delay).await;
+            return Err(DbErr::Custom("test read pool failed".into()));
+        }
+        let rows = self.conn.query_all(stmt).await?;
+        self.max_rows
+            .fetch_max(rows.len(), std::sync::atomic::Ordering::Relaxed);
+        Ok(rows)
+    }
+}
+
+async fn assert_retention_prune_bounded_kept_prefix(conn: &DatabaseConnection) {
+    use super::retention_prune::{
+        prune_expired_delegations_paced_from_with_read_pool, ENDLESS_REVOCATION_KEPT,
+    };
+    const LAST: u32 = 420;
+    let now = OffsetDateTime::from_unix_timestamp(1_800_000_000).unwrap();
+    let f = prune_fixture(conn, 0x31).await;
+    let (keys, fence) = owner_fence();
+    let id = |n: u32| {
+        let mut bytes = vec![0; 34];
+        bytes[..2].copy_from_slice(&[0x1e, 32]);
+        bytes[30..].copy_from_slice(&n.to_be_bytes());
+        Hash::try_from(bytes).unwrap()
+    };
+    let tx = conn.begin().await.unwrap();
+    for n in 0..=LAST {
+        let holder = format!("did:example:recipient-{n}");
+        retire_owner(&tx, &keys, &format!("did:example:unrelated-{n}")).await;
+        insert_delegation_row(
+            &tx,
+            id(n),
+            &f.owner,
+            &holder,
+            None,
+            "tinycloud.kv/get",
+            &f.kv,
+        )
+        .await;
+        revocation::ActiveModel {
+            id: Set(id(n + LAST + 1)),
+            revoker: Set(f.owner.clone()),
+            revoked: Set(id(n)),
+            serialization: Set(vec![0]),
+            revoked_at: Set(Some(
+                now - ENDLESS_REVOCATION_KEPT - Duration::seconds(i64::from(n == LAST)),
+            )),
+        }
+        .insert(&tx)
+        .await
+        .unwrap();
+    }
+    tx.commit().await.unwrap();
+
+    let read = DiscoveryProbe {
+        conn,
+        max_rows: Default::default(),
+        fail_after: None,
+    };
+    let mut cursor = Default::default();
+    for (expected, why) in [
+        (0, "the first sweep must stop inside the kept prefix"),
+        (1, "the next sweep must reach the first eligible row"),
+    ] {
+        let deleted = prune_expired_delegations_paced_from_with_read_pool(
+            &read,
+            conn,
+            now - Duration::days(30),
+            now,
+            Duration::seconds(60),
+            100,
+            1,
+            unpaced(),
+            &mut cursor,
+            Some(&fence),
+        )
+        .await
+        .unwrap();
+        assert_eq!(deleted, expected, "{why}");
+    }
+    assert!(read.max_rows.load(std::sync::atomic::Ordering::Relaxed) <= 100);
+    assert!(
+        exists(conn, id(0)).await,
+        "exactly 365 days old is still kept"
+    );
+    assert!(!exists(conn, id(LAST)).await);
+    assert!(revocation_tombstone::Entity::find_by_id(id(LAST))
+        .one(conn)
+        .await
+        .unwrap()
+        .is_some());
+}
+
+#[tokio::test]
+async fn retention_prune_bounded_discovery_advances_after_a_kept_prefix() {
+    assert_retention_prune_bounded_kept_prefix(&fresh_sqlite_db().await).await;
+    if let Some(pg) = crate::test_support::PostgresTestSchema::new("retention_bounded_prefix").await
+    {
+        assert_retention_prune_bounded_kept_prefix(&pg.conn).await;
+    }
+}
+
+async fn assert_retention_prune_bounded_fallback(conn: &DatabaseConnection) {
+    use super::retention_prune::{
+        prune_expired_delegations_paced_from_with_read_pool, PrunePacing,
+    };
+    let f = prune_fixture(conn, 0x3b).await;
+    let expired = f.delegation(conn, b"expired-fallback", f.old).await;
+    let mut cursor = Default::default();
+    let read = DiscoveryProbe {
+        conn,
+        max_rows: Default::default(),
+        fail_after: Some(std::time::Duration::from_millis(20)),
+    };
+    let deleted = prune_expired_delegations_paced_from_with_read_pool(
+        &read,
+        conn,
+        f.cutoff,
+        f.now,
+        Duration::seconds(60),
+        100,
+        1,
+        PrunePacing {
+            budget: std::time::Duration::from_millis(1),
+            ..unpaced()
+        },
+        &mut cursor,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        deleted, 0,
+        "a read-pool failure must not buy another first page"
+    );
+    assert!(exists(conn, expired).await);
+    assert_eq!(sweep_from(conn, &f, unpaced(), &mut cursor).await, 1);
+}
+
+#[tokio::test]
+async fn retention_prune_bounded_discovery_does_not_retry_after_deadline() {
+    assert_retention_prune_bounded_fallback(&fresh_sqlite_db().await).await;
+    if let Some(pg) =
+        crate::test_support::PostgresTestSchema::new("retention_bounded_fallback").await
+    {
+        assert_retention_prune_bounded_fallback(&pg.conn).await;
+    }
+}
+
+/// An older copy of the retirement or of a revocation's timestamp cannot
+/// release a family that is still retained on the authoritative primary.
+async fn assert_retention_prune_bounded_release_rechecks_primary(
+    primary: &DatabaseConnection,
+    replica: &DatabaseConnection,
+) {
+    let (keys, fence) = owner_fence();
+    let f = prune_fixture(primary, 0x3d).await;
+    prune_fixture(replica, 0x3d).await;
+    let endless = crate::hash::hash(b"primary-endless");
+    let finite = crate::hash::hash(b"primary-retired-recipient");
+    for (db, endless_age) in [(primary, 364), (replica, 366)] {
+        insert_delegation_row(
+            db,
+            endless,
+            &f.owner,
+            &f.owner,
+            None,
+            "tinycloud.kv/get",
+            &f.kv,
+        )
+        .await;
+        insert_delegation_row(
+            db,
+            finite,
+            &f.owner,
+            &f.holder,
+            Some(f.future),
+            "tinycloud.kv/get",
+            &f.kv,
+        )
+        .await;
+        insert_revocation(
+            db,
+            b"rev-endless",
+            &f.owner,
+            endless,
+            f.now - Duration::days(endless_age),
+        )
+        .await;
+        insert_revocation(db, b"rev-finite", &f.owner, finite, f.old).await;
+    }
+    retire_owner(replica, &keys, &f.holder).await;
+
+    let sweep = || async {
+        prune_expired_delegations_with_cursor_and_read_pool(
+            replica,
+            primary,
+            f.cutoff,
+            f.now,
+            Duration::seconds(60),
+            100,
+            1,
+            &mut Default::default(),
+            Some(&fence),
+        )
+        .await
+        .unwrap()
+    };
+    assert_eq!(sweep().await, 0);
+    assert!(exists(primary, endless).await);
+    assert!(exists(primary, finite).await);
+    assert_eq!(
+        revocation_tombstone::Entity::find()
+            .count(primary)
+            .await
+            .unwrap(),
+        0
+    );
+
+    retire_owner(primary, &keys, &f.holder).await;
+    assert_eq!(sweep().await, 1);
+    assert!(exists(primary, endless).await);
+    assert!(!exists(primary, finite).await);
+    assert!(revocation_tombstone::Entity::find_by_id(finite)
+        .one(primary)
+        .await
+        .unwrap()
+        .is_some());
+}
+
+#[tokio::test]
+async fn retention_prune_bounded_discovery_rechecks_release_on_primary() {
+    assert_retention_prune_bounded_release_rechecks_primary(
+        &fresh_sqlite_db().await,
+        &fresh_sqlite_db().await,
+    )
+    .await;
+    if let (Some(primary), Some(replica)) = (
+        crate::test_support::PostgresTestSchema::new("retention_release_primary").await,
+        crate::test_support::PostgresTestSchema::new("retention_release_replica").await,
+    ) {
+        assert_retention_prune_bounded_release_rechecks_primary(&primary.conn, &replica.conn).await;
+    }
 }
 
 /// The read pool only suggests rows. A row it still shows as expired is kept

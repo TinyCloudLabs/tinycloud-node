@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.26.71](https://github.com/TinyCloudLabs/tinycloud-node/compare/v1.26.70...v1.26.71) - 2027-01-04
+
+### Fixed
+
+- Retention: when a node has a delegation and its signed revocation, it keeps the revocation at least until the delegation ends. A revoked delegation with no end becomes eligible for cleanup one year after the revocation, or after the configured grace period if that is longer. Delegations to retired recipients keep the existing grace period, and other cleanup and erasure rules still apply. No migration.
+- Host replication: a revocation received before its delegation waits for up to 365 days by default (`replication.pending_revocation_max_age_days`). A value you set yourself still applies. The limits on the number of waiting revocations are unchanged. No migration.
+
 ## [1.26.70](https://github.com/TinyCloudLabs/tinycloud-node/compare/v1.26.69...v1.26.70) - 2026-12-30
 
 ### Fixed

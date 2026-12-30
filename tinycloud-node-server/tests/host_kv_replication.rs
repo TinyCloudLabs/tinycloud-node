@@ -44,12 +44,14 @@ use tinycloud_core::{
     },
     keys::StaticSecret,
     sea_orm::{
-        ActiveModelTrait, ActiveValue::Set, ConnectOptions, ConnectionTrait, Database, DbBackend,
-        EntityTrait, Statement,
+        ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectOptions, ConnectionTrait, Database,
+        DbBackend, EntityTrait, PaginatorTrait, QueryFilter, Statement,
     },
     storage::{ImmutableStaging, ImmutableWriteStore, StorageConfig},
 };
 use tokio::sync::Semaphore;
+
+mod common;
 
 fn reserve_port() -> u16 {
     TcpListener::bind("127.0.0.1:0")
@@ -286,6 +288,10 @@ async fn spawn_proxy_with(
                     }
                 }
                 let bytes = resp.bytes().await.unwrap_or_default();
+                // A response still arriving when the partition starts is lost too.
+                if state.partitioned.load(Ordering::Relaxed) {
+                    return (StatusCode::SERVICE_UNAVAILABLE, "partitioned").into_response();
+                }
                 (status, out_headers, bytes).into_response()
             }
             Err(_) => (StatusCode::BAD_GATEWAY, "proxy error").into_response(),
@@ -338,6 +344,11 @@ async fn start_real_node_with(
     config.replication.poll_interval_ms = 120;
     config.replication.peers = peers;
     configure(&mut config);
+    let db_url = config
+        .storage
+        .database
+        .clone()
+        .context("test database URL")?;
     if config.compute.enabled && config.compute.signing_deletion_ledger_path.is_none() {
         config.compute.signing_deletion_ledger_path =
             Some(dir.path().join("signing-deletions.jsonl"));
@@ -1311,6 +1322,166 @@ async fn stop_node(node: RunningNode) {
     let _ = node.server.await;
 }
 
+async fn signed_revocation_reaches_peer_after_retention(
+    (source_db, peer_db): (Option<String>, Option<String>),
+) -> Result<()> {
+    use tinycloud_core::{db::prune_expired_delegations, hash::Hash, models};
+
+    let (source_key, peer_key) = ([0xD1; 32], [0xD2; 32]);
+    let source_did = StaticSecret::new(source_key.to_vec()).unwrap().node_did();
+    let peer_did = StaticSecret::new(peer_key.to_vec()).unwrap().node_did();
+    let (source_port, peer_port) = (reserve_port(), reserve_port());
+    let partitioned = Arc::new(AtomicBool::new(false));
+    let (proxy_port, proxy) = spawn_proxy(source_port, partitioned.clone()).await?;
+    let source = start_real_node_with(
+        source_key,
+        source_port,
+        vec![peer(&peer_did, peer_port)],
+        |config| {
+            if let Some(url) = source_db {
+                config.storage.database = Some(url);
+            }
+        },
+    )
+    .await?;
+    let replica = start_real_node_with(
+        peer_key,
+        peer_port,
+        vec![peer(&source_did, proxy_port)],
+        |config| {
+            if let Some(url) = peer_db {
+                config.storage.database = Some(url);
+            }
+        },
+    )
+    .await?;
+    let result: Result<()> = async {
+        let client = reqwest::Client::new();
+        let owner = JWK::generate_ed25519()?;
+        let (owner_did, _) = did_and_vm(&owner);
+        let holder = JWK::generate_ed25519()?;
+        let (holder_did, _) = did_and_vm(&holder);
+        let space: SpaceId = format!("tinycloud:{}:retention", &owner_did[4..]).parse()?;
+        let space_resource = format!("{space}/space");
+        for node in [&source, &replica] {
+            let (grant, _) = sign_delegation(
+                &owner,
+                &node.node_did,
+                &[(&space_resource, "tinycloud.space/host")],
+                &[],
+            )?;
+            post_delegation(&client, node, &grant).await?;
+        }
+        let resource = format!("{space}/kv/doc");
+        let (grant, cid) = sign_delegation_for(
+            &owner,
+            &holder_did,
+            &[(&resource, "tinycloud.kv/get")],
+            &[],
+            time::Duration::days(90).whole_seconds(),
+        )?;
+        let id = Hash::from(cid);
+        let peer_conn = Database::connect(&replica.db_url).await?;
+        post_delegation(&client, &source, &grant).await?;
+        wait_until(Duration::from_secs(10), || async {
+            Ok(models::delegation::Entity::find_by_id(id)
+                .one(&peer_conn)
+                .await?
+                .is_some())
+        })
+        .await?;
+        let (before, _) = kv_get_node(&client, &replica, &holder, &space, "doc", &[cid]).await?;
+        anyhow::ensure!(
+            before.is_success() || before == reqwest::StatusCode::NOT_FOUND,
+            "peer did not authorize the grant: {before}"
+        );
+
+        partitioned.store(true, Ordering::Relaxed);
+        let revocation = sign_revocation(&owner, &source.node_did, &cid)?;
+        client
+            .post(format!("{}/revoke", source.base_url))
+            .header("Authorization", revocation)
+            .send()
+            .await?
+            .error_for_status()?;
+        // Advance the authorization history beyond the revocation.
+        let (newer, _) =
+            sign_delegation(&owner, &holder_did, &[(&resource, "tinycloud.kv/get")], &[])?;
+        post_delegation(&client, &source, &newer).await?;
+
+        let source_conn = Database::connect(&source.db_url).await?;
+        let now = OffsetDateTime::now_utc() + time::Duration::days(40);
+        prune_expired_delegations(
+            &source_conn,
+            now - time::Duration::days(30),
+            now,
+            time::Duration::seconds(60),
+            100,
+            5,
+        )
+        .await?;
+        let revocations = || {
+            models::revocation::Entity::find().filter(models::revocation::Column::Revoked.eq(id))
+        };
+        anyhow::ensure!(
+            revocations().count(&peer_conn).await? == 0,
+            "peer was not isolated"
+        );
+        partitioned.store(false, Ordering::Relaxed);
+        wait_until(Duration::from_secs(10), || async {
+            Ok(revocations().count(&peer_conn).await? == 1)
+        })
+        .await?;
+        let (after, _) = kv_get_node(&client, &replica, &holder, &space, "doc", &[cid]).await?;
+        anyhow::ensure!(
+            after == reqwest::StatusCode::UNAUTHORIZED || after == reqwest::StatusCode::FORBIDDEN,
+            "peer did not refuse the withdrawn grant: {after}"
+        );
+        Ok(())
+    }
+    .await;
+    proxy.abort();
+    stop_node(source).await;
+    stop_node(replica).await;
+    result
+}
+
+#[tokio::test]
+async fn sqlite_signed_revocation_reaches_peer_after_retention() -> Result<()> {
+    signed_revocation_reaches_peer_after_retention((None, None)).await
+}
+
+#[tokio::test]
+async fn postgres_signed_revocation_reaches_peer_after_retention() -> Result<()> {
+    let Some(url) =
+        common::postgres_test_url("postgres_signed_revocation_reaches_peer_after_retention")
+    else {
+        return Ok(());
+    };
+    let admin = Database::connect(&url).await?;
+    let schemas = [(); 2].map(|()| format!("revoke_{}", uuid::Uuid::new_v4().simple()));
+    let mut scoped = Vec::new();
+    for schema in &schemas {
+        let mut scoped_url = reqwest::Url::parse(&url)?;
+        scoped_url
+            .query_pairs_mut()
+            .append_pair("options", &format!("-c search_path={schema}"));
+        admin
+            .execute_unprepared(&format!("CREATE SCHEMA {schema}"))
+            .await?;
+        scoped.push(scoped_url.to_string());
+    }
+    let peer = scoped.pop();
+    let source = scoped.pop();
+    let result = signed_revocation_reaches_peer_after_retention((source, peer)).await;
+    for schema in schemas {
+        admin
+            .execute_unprepared(&format!("DROP SCHEMA {schema} CASCADE"))
+            .await?;
+    }
+    result
+}
+
 /// B pulls delegation D from A and revokes it. C pulls B first, while A is
 /// out of reach: the revocation's target has not arrived, so C keeps the
 /// revocation, and revokes D once A delivers it. The revocation is kept on
@@ -1439,6 +1610,148 @@ async fn revocation_pulled_before_its_target_applies_once_the_target_arrives() -
     stop_node(node_b).await;
     stop_node(node_c).await;
     Ok(())
+}
+
+/// The peer has a withdrawal but not its grant, which was made while the
+/// source did not replicate. A month later somebody posts the grant to the
+/// peer: the default age limit still has the withdrawal, so it is refused.
+async fn waiting_revocation_outlasts_a_month(peer_db: Option<String>) -> Result<()> {
+    use tinycloud_core::models::pending_revocation as pending;
+
+    let (source_key, peer_key) = ([0xD3; 32], [0xD4; 32]);
+    let source_did = StaticSecret::new(source_key.to_vec()).unwrap().node_did();
+    let peer_did = StaticSecret::new(peer_key.to_vec()).unwrap().node_did();
+    let (source_port, peer_port) = (reserve_port(), reserve_port());
+    // The databases and the values outlive a restart of their node.
+    let dir = tempfile::tempdir()?;
+    let peer_dir = tempfile::tempdir()?;
+    let file = |name: &str| format!("sqlite://{}?mode=rwc", dir.path().join(name).display());
+    let source_db = file("source.sqlite");
+    let peer_db = peer_db.unwrap_or_else(|| file("peer.sqlite"));
+    let start_source = async |replicates: bool| {
+        let peers = vec![peer(&peer_did, peer_port)];
+        start_real_node_with(source_key, source_port, peers, |config| {
+            config.storage.database = Some(source_db.clone());
+            config.replication.enabled = replicates;
+        })
+        .await
+    };
+    let start_peer = async || {
+        let peers = vec![peer(&source_did, source_port)];
+        start_real_node_with(peer_key, peer_port, peers, |config| {
+            config.storage.database = Some(peer_db.clone());
+            config.storage.datadir = peer_dir.path().into();
+        })
+        .await
+    };
+
+    let client = reqwest::Client::new();
+    let owner = JWK::generate_ed25519()?;
+    let (owner_did, _) = did_and_vm(&owner);
+    let holder = JWK::generate_ed25519()?;
+    let (holder_did, _) = did_and_vm(&holder);
+    let space: SpaceId = format!("tinycloud:{}:waiting", &owner_did[4..]).parse()?;
+    let host = async |node: &RunningNode| {
+        let space = format!("{space}/space");
+        let hosts = [(space.as_str(), "tinycloud.space/host")];
+        let (grant, _) = sign_delegation(&owner, &node.node_did, &hosts, &[])?;
+        post_delegation(&client, node, &grant).await
+    };
+    let doc = format!("{space}/kv/doc");
+    let read = [(doc.as_str(), "tinycloud.kv/get")];
+    let days = time::Duration::days(90).whole_seconds();
+    let (grant, cid) = sign_delegation_for(&owner, &holder_did, &read, &[], days)?;
+
+    let source = start_source(false).await?;
+    host(&source).await?;
+    post_delegation(&client, &source, &grant).await?;
+    stop_node(source).await;
+    let source = start_source(true).await?;
+    let replica = start_peer().await?;
+    host(&replica).await?;
+    let revocation = sign_revocation(&owner, &source.node_did, &cid)?;
+    client
+        .post(format!("{}/revoke", source.base_url))
+        .header("Authorization", revocation)
+        .send()
+        .await?
+        .error_for_status()?;
+    let conn = Database::connect(&peer_db).await?;
+    wait_until(Duration::from_secs(10), || async {
+        Ok(pending::Entity::find().count(&conn).await? == 1)
+    })
+    .await
+    .context("the peer keeps the withdrawal")?;
+    stop_node(replica).await;
+
+    // 31 days pass. The other row is past any limit: once it is gone, the
+    // clean-up at the start has run.
+    let days_ago = |days| OffsetDateTime::now_utc() - time::Duration::days(days);
+    pending::Entity::update_many()
+        .col_expr(
+            pending::Column::ReceivedAt,
+            tinycloud_core::sea_orm::sea_query::Expr::value(days_ago(31)),
+        )
+        .exec(&conn)
+        .await?;
+    let old = hash(b"a withdrawal past the limit");
+    pending::Entity::insert(pending::ActiveModel {
+        id: Set(old),
+        awaiting: Set(old),
+        serialization: Set(vec![0]),
+        received_at: Set(days_ago(366)),
+    })
+    .exec_without_returning(&conn)
+    .await?;
+    let replica = start_peer().await?;
+    wait_until(Duration::from_secs(10), || async {
+        Ok(pending::Entity::find_by_id(old).one(&conn).await?.is_none())
+    })
+    .await
+    .context("the clean-up of the peer runs")?;
+
+    kv_put_node(&client, &replica, &owner, &space, "doc", "value", &[]).await?;
+    // Whether the peer answers the post itself with an error does not matter.
+    client
+        .post(format!("{}/delegate", replica.base_url))
+        .header("Authorization", &grant)
+        .send()
+        .await?;
+    let (status, body) = kv_get_node(&client, &replica, &holder, &space, "doc", &[cid]).await?;
+    stop_node(source).await;
+    stop_node(replica).await;
+    anyhow::ensure!(
+        status == reqwest::StatusCode::UNAUTHORIZED,
+        "the withdrawn grant opens the peer: {status} {body}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn sqlite_waiting_revocation_outlasts_a_month() -> Result<()> {
+    waiting_revocation_outlasts_a_month(None).await
+}
+
+#[tokio::test]
+async fn postgres_waiting_revocation_outlasts_a_month() -> Result<()> {
+    let Some(url) = common::postgres_test_url("postgres_waiting_revocation_outlasts_a_month")
+    else {
+        return Ok(());
+    };
+    let admin = Database::connect(&url).await?;
+    let schema = format!("waiting_{}", uuid::Uuid::new_v4().simple());
+    let mut scoped = reqwest::Url::parse(&url)?;
+    scoped
+        .query_pairs_mut()
+        .append_pair("options", &format!("-c search_path={schema}"));
+    admin
+        .execute_unprepared(&format!("CREATE SCHEMA {schema}"))
+        .await?;
+    let result = waiting_revocation_outlasts_a_month(Some(scoped.to_string())).await;
+    admin
+        .execute_unprepared(&format!("DROP SCHEMA {schema} CASCADE"))
+        .await?;
+    result
 }
 
 /// A value larger than a puller takes is skipped on its own: the entries

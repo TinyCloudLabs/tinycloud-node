@@ -1508,7 +1508,7 @@ delegation, and emptied as those delegations are stored):
    ```
 
    Deleting a row has the same effect as the age limit
-   (`replication.pending_revocation_max_age_days`, 30 days by default)
+   (`replication.pending_revocation_max_age_days`, 365 days by default)
    removing it. Where the newer node's configuration can be changed instead,
    `TINYCLOUD_REPLICATION__KEEP_PENDING_REVOCATIONS=false` and a restart
    drain it too: the node then keeps no new rows, and the replication prune

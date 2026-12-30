@@ -3835,6 +3835,7 @@ async fn run_retention_sweep_with_cursor<
         conn,
         retention,
         read_invocation_scope,
+        None,
         parent_edge_cursor,
         delegation_cursor,
     )
@@ -3849,6 +3850,7 @@ async fn run_retention_sweep_with_cursor_and_read_pool<
     conn: &C,
     retention: &config::RetentionConfig,
     read_invocation_scope: tinycloud_core::db::ReadInvocationPruneScope,
+    purge_fence: Option<&tinycloud_core::space_purge_fence::SpacePurgeFence>,
     parent_edge_cursor: &mut Option<(tinycloud_core::hash::Hash, tinycloud_core::hash::Hash)>,
     delegation_cursor: &mut tinycloud_core::db::DelegationPruneCursor,
 ) -> bool {
@@ -4003,6 +4005,7 @@ async fn run_retention_sweep_with_cursor_and_read_pool<
             retention.batch_rows,
             retention.max_batches_per_sweep,
             delegation_cursor,
+            purge_fence,
         )
         .await;
         summary.delegation = RetentionStepSummary::finished(started, &result);
@@ -4498,6 +4501,7 @@ async fn run_retention_sweep_with_archive_and_read_pool<
         conn,
         retention,
         read_invocation_scope,
+        purge_fence,
         parent_edge_cursor,
         delegation_cursor,
     )

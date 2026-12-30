@@ -8,7 +8,7 @@ use sea_orm::{
     QuerySelect, Statement, Value,
 };
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     fmt,
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -534,6 +534,74 @@ impl SpacePurgeFence {
             }
         }
         Ok(false)
+    }
+    /// Resolve only the recipients in the caller's candidates. The scalar
+    /// subquery probes the full fence primary key for each digest under every
+    /// configured key. The database never receives the recipient names.
+    pub(crate) async fn retired_recipients<C: ConnectionTrait>(
+        &self,
+        conn: &C,
+        recipients: HashSet<&str>,
+    ) -> Result<HashSet<String>, DbErr> {
+        use std::fmt::Write as _;
+        const PROBES: usize = 200;
+
+        let names: Vec<_> = recipients
+            .into_iter()
+            .filter_map(|name| {
+                tinycloud_auth::identity::principal_did(name)
+                    .ok()
+                    .map(|did| (name, did))
+            })
+            .collect();
+        let db = conn.get_database_backend();
+        let mut retired = HashSet::new();
+        for key_id in self.keys.key_ids() {
+            for chunk in names.chunks(PROBES) {
+                let mut sql = String::from("WITH wanted(slot, digest) AS (");
+                let mut params: Vec<Value> = Vec::with_capacity(chunk.len() + 1);
+                for (i, (_, did)) in chunk.iter().enumerate() {
+                    if i != 0 {
+                        sql.push_str(" UNION ALL ");
+                    }
+                    match db {
+                        DatabaseBackend::Postgres => write!(sql, "SELECT {i}, ${}::bytea", i + 1),
+                        _ => write!(sql, "SELECT {i}, ?"),
+                    }
+                    .expect("writing to a String");
+                    params.push(
+                        self.keys
+                            .target_hmac(key_id, "owner", did)
+                            .map_err(|_| DbErr::Custom("owner fence key unavailable".into()))?
+                            .into(),
+                    );
+                }
+                sql.push_str(
+                    ") SELECT slot FROM wanted WHERE ( \
+                    SELECT fenced OR generation <> 0 FROM space_purge_fence \
+                    WHERE kind = 'owner' AND target_hmac = wanted.digest AND hmac_key_id = ",
+                );
+                match db {
+                    DatabaseBackend::Postgres => {
+                        write!(sql, "${}", params.len() + 1).expect("writing to a String")
+                    }
+                    _ => sql.push('?'),
+                }
+                sql.push_str(" LIMIT 1)");
+                params.push(key_id.into());
+                for row in conn
+                    .query_all(Statement::from_sql_and_values(db, sql, params))
+                    .await?
+                {
+                    let slot: i32 = row.try_get("", "slot")?;
+                    let (name, _) = &chunk[slot as usize];
+                    if !retired.contains(*name) {
+                        retired.insert((*name).to_owned());
+                    }
+                }
+            }
+        }
+        Ok(retired)
     }
     /// Serializes owner lifecycle requests, quota accounting and retirement.
     pub async fn lock_owner(
