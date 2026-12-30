@@ -27,7 +27,7 @@ use crate::{request_cancel, request_telemetry};
 use super::{
     authority::{DdlPolicy, SqlAuthority, StoreMasterWriteLease},
     caveats::SqlCaveats,
-    database::{spawn_actor_with_policy, DatabaseHandle, GrowthPolicy},
+    database::{spawn_service_actor, DatabaseHandle, GrowthPolicy},
     durability::{DurabilityPolicy, ReservationGuard, ReservationRefused},
     types::*,
 };
@@ -171,6 +171,9 @@ enum HydrationOutcome {
     Unavailable(&'static str),
     Failed(String),
     TimedOut,
+    /// A local file without a saved copy could not be taken over, and what the
+    /// request is answered.
+    Refused(fn() -> SqlError),
     /// The stored database exceeds the artifact read limit (TC-2961).
     TooLarge,
 }
@@ -415,9 +418,9 @@ const CHECKPOINT_BACKOFF_MAX: Duration = Duration::from_secs(15 * 60);
 struct CheckpointBackoff {
     failures: u32,
     until: Instant,
-    /// The save was refused by the artifact write limit (507), rather than
-    /// failed (503).
-    refused: bool,
+    /// What a request gets until then: 507 if the save was refused by the
+    /// artifact write limit, 503 if it failed.
+    answer: fn() -> SqlError,
 }
 
 /// Hydration metadata kept for exactly as long as its actor's lineage.
@@ -500,6 +503,8 @@ pub struct SqlService {
     store_backlog_bounds: Option<(Duration, u64)>,
     store_outage_deadline: Option<Duration>,
     store_master_writes_paused: Arc<std::sync::atomic::AtomicBool>,
+    /// Spaces whose files under old names were noted in the log.
+    old_names_noted: Arc<dashmap::DashSet<String>>,
 }
 
 impl SqlService {
@@ -539,6 +544,7 @@ impl SqlService {
             store_backlog_bounds: None,
             store_outage_deadline: None,
             store_master_writes_paused: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            old_names_noted: Arc::default(),
         }
     }
 
@@ -1239,18 +1245,23 @@ impl SqlService {
             });
         }
 
-        let Some(meta) = self
-            .bounded(
+        let load_meta = || async {
+            self.bounded(
                 (space, db_name),
                 || SqlBusyStage::ArtifactTransfer,
                 self.bounds.artifact_transfer,
-                self.artifact_repository
-                    .load_meta("sql", &space.to_string(), db_name),
+                self.artifact_repository.load_meta("sql", &key.0, db_name),
             )
             .await?
-            .map_err(request_artifact_error(space, db_name))?
-        else {
-            return Err(SqlError::DatabaseNotFound);
+            .map_err(request_artifact_error(space, db_name))
+        };
+        let meta = match load_meta().await? {
+            Some(meta) => meta,
+            None if local_file::to_take_over(&self.cache_path(space, db_name)).await? => {
+                self.handle(space, db_name).await?;
+                load_meta().await?.ok_or(SqlError::DatabaseNotFound)?
+            }
+            None => return Err(SqlError::DatabaseNotFound),
         };
 
         let meta_bytes = [
@@ -1420,6 +1431,7 @@ impl SqlService {
                 }
                 HydrationOutcome::Failed(message) => return Err(SqlError::Internal(message)),
                 HydrationOutcome::TooLarge => return Err(SqlError::DatabaseTooLargeToLoad),
+                HydrationOutcome::Refused(answer) => return Err(answer()),
                 HydrationOutcome::TimedOut => {
                     log_busy(
                         SqlBusyStage::ArtifactTransfer,
@@ -1485,11 +1497,15 @@ impl SqlService {
         // The flight task does not inherit the caller's task-locals: carry
         // the overload signal across the spawn.
         let overload = crate::db_retry::overload();
-        let task = crate::db_retry::within_overload(overload, async move {
+        // Boxed here, before the caller holds the unspawned task: inline, all
+        // of `hydrate` is part of `handle`, and so of every `/invoke`, whose
+        // future overflows the test threads' stacks in debug builds.
+        let hydration = Box::pin(async move {
             let ended = service.hydrate(&space, &db_name, &retire.phase).await;
             retire.finish(ended);
-        })
-        .instrument(tracing::Span::current());
+        });
+        let task = crate::db_retry::within_overload(overload, hydration)
+            .instrument(tracing::Span::current());
         let telemetry = request_telemetry::current();
         let start = move || match telemetry {
             Some(context) => drop(tokio::spawn(request_telemetry::scope(context, task))),
@@ -1513,6 +1529,61 @@ impl SqlService {
             is_sqlite_database,
             is_sqlite_wal,
         );
+        // Read before anything is loaded: whatever the repository holds, a
+        // take-over that did not finish decides what may replace the file.
+        let mut takeover = match self.pending_takeover(space, db_name).await {
+            Ok(takeover) => takeover,
+            Err(outcome) => return outcome,
+        };
+        let meta = match self.load_artifact(space, db_name, &mut sink).await {
+            Ok(None) => {
+                self.take_over_local_file(space, db_name, &mut takeover, &mut sink)
+                    .await
+            }
+            loaded => loaded,
+        };
+        let meta = match meta {
+            Ok(meta) => meta,
+            Err(outcome) => return outcome,
+        };
+        let saved = meta.is_some();
+        phase.store(PHASE_WRITING, Ordering::Release);
+        let seeded = match takeover {
+            Some(takeover) => {
+                self.finish_takeover(space, db_name, takeover, meta, sink)
+                    .await
+            }
+            None => self
+                .seed_cache(space, db_name, meta, sink)
+                .await
+                .map_err(|error| hydration_failure(error, "other")),
+        };
+        if let Err(outcome) = seeded {
+            return outcome;
+        }
+        self.databases
+            .entry((space.to_string(), db_name.to_string()))
+            .or_insert_with(|| {
+                spawn_service_actor(
+                    space.to_string(),
+                    db_name.to_string(),
+                    self.base_path.clone(),
+                    self.memory_threshold,
+                    self.databases.clone(),
+                    self.durability.clone(),
+                    saved,
+                )
+            });
+        HydrationOutcome::Ready
+    }
+
+    /// Stream the saved copy into `sink`, at most for `hydration_max`.
+    async fn load_artifact(
+        &self,
+        space: &SpaceId,
+        db_name: &str,
+        sink: &mut CacheFileSink,
+    ) -> Result<Option<ArtifactMeta>, HydrationOutcome> {
         // The metadata read, the first statement of a cold hydration, is
         // retried once by the owner when its pooled connection was lost; the
         // payload reads that follow are not.
@@ -1523,15 +1594,15 @@ impl SqlService {
         let load_started = Instant::now();
         let loaded = tokio::time::timeout(
             self.bounds.hydration_max,
-            read_artifact(&repository, "sql", &space.to_string(), db_name, &mut sink),
+            read_artifact(&repository, "sql", &space.to_string(), db_name, sink),
         )
         .await;
         log_slow_hydration_load(load_started.elapsed());
-        let meta = match loaded {
-            Ok(Ok(meta)) => meta,
+        match loaded {
+            Ok(Ok(meta)) => Ok(meta),
             Ok(Err(error)) => {
                 let kind = unavailable_kind(&error).unwrap_or("other");
-                return hydration_failure(artifact_error_to_sql(error), kind);
+                Err(hydration_failure(artifact_error_to_sql(error), kind))
             }
             Err(_) => {
                 tracing::warn!(
@@ -1540,30 +1611,14 @@ impl SqlService {
                     bound_ms = self.bounds.hydration_max.as_millis() as u64,
                     "Database hydration gave up loading its artifact"
                 );
-                return HydrationOutcome::TimedOut;
+                Err(HydrationOutcome::TimedOut)
             }
-        };
-        phase.store(PHASE_WRITING, Ordering::Release);
-        if let Err(error) = self.seed_cache(space, db_name, meta, sink).await {
-            return hydration_failure(error, "other");
         }
-        self.databases
-            .entry((space.to_string(), db_name.to_string()))
-            .or_insert_with(|| {
-                spawn_actor_with_policy(
-                    space.to_string(),
-                    db_name.to_string(),
-                    self.base_path.clone(),
-                    self.memory_threshold,
-                    self.databases.clone(),
-                    self.durability.clone(),
-                )
-            });
-        HydrationOutcome::Ready
     }
 
-    /// Replace the cache files with the verified artifact staged in `sink`
-    /// (or with nothing, when there is no artifact).
+    /// Replace the cache files with the verified artifact staged in `sink`.
+    /// Without one, the database starts empty, unless there is a file that
+    /// holds a database: that was to be taken over.
     async fn seed_cache(
         &self,
         space: &SpaceId,
@@ -1616,6 +1671,9 @@ impl SqlService {
                 Ok(())
             }
             None => {
+                if local_file::holds_database(&cache_path).await? {
+                    return Err(SqlError::Unavailable);
+                }
                 tracing::info!(
                     service = "sql",
                     "No durable database artifact; starting from an empty database"
@@ -1661,11 +1719,20 @@ impl SqlService {
         // before shutdown is awaited, so a failing shutdown cannot leave a
         // lineage without an actor (or an actor without a lineage).
         let handle = self.databases.remove(key).map(|(_, handle)| handle);
-        self.lineage.remove(key);
+        // Only a database with a saved copy has a file of its own here. One
+        // without is in memory, and a file under its name may be the only
+        // copy of its data.
+        let has_saved_copy = self
+            .lineage
+            .remove(key)
+            .is_some_and(|(_, loaded)| loaded.expectation != ArtifactExpectation::Absent);
         if let Some(handle) = handle {
             // Wait for the connection to close before unlinking its cache:
             // an exit-time flush must not race the next durable hydration.
             handle.shutdown().await?;
+        }
+        if !has_saved_copy {
+            return Ok(());
         }
         let cache_path = PathBuf::from(&self.base_path)
             .join(&key.0)
@@ -1762,16 +1829,27 @@ impl SqlService {
     /// (TC-2961): the refusal or failure its last whole-checkpoint save met.
     fn checkpoint_backoff_error(&self, key: &(String, String)) -> Option<SqlError> {
         let backoff = *self.checkpoint_backoff.get(key)?;
-        (Instant::now() < backoff.until).then_some(if backoff.refused {
-            SqlError::DatabaseSizeLimit
-        } else {
-            SqlError::Unavailable
-        })
+        (Instant::now() < backoff.until).then(backoff.answer)
     }
 
     /// Start or lengthen `key`'s back-off after its whole-checkpoint save met
     /// `error`: the first back-off, doubled per further failure up to the cap.
     fn back_off_checkpoint(&self, key: &(String, String), error: &SqlError) {
+        let (failures, delay) = self.back_off(key, error);
+        tracing::warn!(
+            service = "sql",
+            failures,
+            refused = matches!(
+                error,
+                SqlError::DatabaseSizeLimit | SqlError::StorageWouldGrow
+            ),
+            retry_after_ms = delay.as_millis() as u64,
+            "Database checkpoint save failed; refusing its writes until the back-off ends"
+        );
+    }
+
+    /// The failures of `key` so far, and how long its back-off lasts.
+    fn back_off(&self, key: &(String, String), error: &SqlError) -> (u32, Duration) {
         let (first, max) = self.checkpoint_backoff_bounds;
         let failures = self
             .checkpoint_backoff
@@ -1780,25 +1858,15 @@ impl SqlService {
             .saturating_add(1);
         let factor = 1_u32.checked_shl(failures - 1).unwrap_or(u32::MAX);
         let delay = first.saturating_mul(factor).min(max);
-        let refused = matches!(
-            error,
-            SqlError::DatabaseSizeLimit | SqlError::StorageWouldGrow
-        );
         self.checkpoint_backoff.insert(
             key.clone(),
             CheckpointBackoff {
                 failures,
                 until: Instant::now() + delay,
-                refused,
+                answer: refusal(error),
             },
         );
-        tracing::warn!(
-            service = "sql",
-            failures,
-            refused,
-            retry_after_ms = delay.as_millis() as u64,
-            "Database checkpoint save failed; refusing its writes until the back-off ends"
-        );
+        (failures, delay)
     }
 
     /// [`Self::persist_write`], timed: a durable save that runs past
@@ -1813,10 +1881,19 @@ impl SqlService {
     ) -> Result<(), SqlError> {
         let started = Instant::now();
         let mut shape = ArtifactSaveShape::default();
+        let first = self
+            .lineage
+            .get(&(space.to_string(), db_name.to_string()))
+            .is_some_and(|loaded| loaded.expectation == ArtifactExpectation::Absent);
         let persisted = self
             .persist_write_untimed(space, db_name, handle, growth, &mut shape)
             .await;
         log_slow_artifact_save(started.elapsed(), shape);
+        if first && persisted.is_ok() {
+            // Now it may have a file. If the actor is gone, the next one
+            // starts from the saved copy.
+            let _ = handle.saved().await;
+        }
         persisted
     }
 
@@ -1844,7 +1921,13 @@ impl SqlService {
             let (_snapshot_disk, snapshot) = match wal {
                 Some(wal) => (None, wal),
                 None => {
-                    let est = self.estimate_snapshot_bytes(space, db_name, &key);
+                    // Before its first save a database has neither a saved
+                    // size nor a file: only its actor knows how large it is.
+                    let est = if expected == ArtifactExpectation::Absent {
+                        handle.size().await?
+                    } else {
+                        self.estimate_snapshot_bytes(space, db_name, &key)
+                    };
                     let guard = self.reserve_temp_disk("snapshot", est)?;
                     (guard, handle.snapshot().await?)
                 }
@@ -2269,7 +2352,21 @@ fn hydration_failure(error: SqlError, kind: &'static str) -> HydrationOutcome {
         SqlError::SpaceDeleted => HydrationOutcome::SpaceDeleted,
         SqlError::Internal(message) => HydrationOutcome::Failed(message),
         SqlError::DatabaseTooLargeToLoad => HydrationOutcome::TooLarge,
+        error @ (SqlError::DatabaseSizeLimit
+        | SqlError::DiskHeadroom
+        | SqlError::LocalCopyUnreadable) => HydrationOutcome::Refused(refusal(&error)),
         error => HydrationOutcome::Failed(error.to_string()),
+    }
+}
+
+/// The answer to requests that meet a save or take-over which failed with
+/// `error`.
+fn refusal(error: &SqlError) -> fn() -> SqlError {
+    match error {
+        SqlError::DatabaseSizeLimit | SqlError::StorageWouldGrow => || SqlError::DatabaseSizeLimit,
+        SqlError::DiskHeadroom => || SqlError::DiskHeadroom,
+        SqlError::LocalCopyUnreadable => || SqlError::LocalCopyUnreadable,
+        _ => || SqlError::Unavailable,
     }
 }
 
@@ -2415,6 +2512,10 @@ fn log_busy(stage: SqlBusyStage, bound: Duration, waited: Duration) {
         ),
     }
 }
+
+mod local_file;
+#[cfg(test)]
+mod local_file_tests;
 
 #[cfg(test)]
 mod tests {

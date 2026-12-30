@@ -453,6 +453,10 @@ pub enum SqlError {
     /// applied, and a later retry may succeed (TC-1491).
     #[error("sql_disk_headroom: the node does not have room to commit this write; no change was applied")]
     DiskHeadroom,
+    /// This node has a file for the database but no saved copy, and the file
+    /// is damaged or not a database. It is left as it is.
+    #[error("sql_local_copy_unreadable: the node cannot read its only copy of this database; the copy is unchanged")]
+    LocalCopyUnreadable,
     /// COMMIT itself failed (disk error). The request is reported as rejected:
     /// Postgres was never written. If the failing fsync came after WAL frames
     /// were written, the commit can still appear when the file is next opened

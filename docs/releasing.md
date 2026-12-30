@@ -210,8 +210,10 @@ Keep this order:
 Keep strict mode off until the first two steps are complete. Enabling it while
 format-0 plaintext remains can fail startup during legacy-record checks.
 
-Treat this as a **one-way cutover**. For rollback, stop the service and restore
-the fresh pre-cutover backup with its matching prior release and key
+Treat this as a **one-way cutover**. For rollback, stop the service, copy the
+folder with the local app databases (`storage.sql.path`, by default
+`<datadir>/sql`) where the host allows it,
+and restore the fresh pre-cutover backup with its matching prior release and key
 configuration. Do not use a binary-only rollback on the converted database.
 
 ### Gate: out-of-band steps before a node release (TC-2062)
@@ -1147,7 +1149,9 @@ Before any CVM mutation the workflow requires:
   is refused by the version guard);
 - the main compose, with its one node digest replaced by 64 zeros, to hash
   to the reviewed N0 template
-  **`b4de5730260ac6d8e29f29d5b268fd6c256ff3646a3374d489e65fb5114f9a9d`**
+  **`99603aa40f3e210afc3a84b02e450eedffc3776e4d164449b2c0f0fe66271d4d`**
+  (raw `c41341467c28b6ad6b0a3f6b9029488b8414866e39674f4557ad188d3b086109` normalized). Before the `sql_local_file_taken_over`, `sql_local_file_refused` and `sql_files_under_old_names` codes in the Vector config, the template was
+  `b4de5730260ac6d8e29f29d5b268fd6c256ff3646a3374d489e65fb5114f9a9d`
   (raw `fcf5026b86d412987d1bb3497ba79aed802da925e0c208a974aef9d175720422` normalized). Before the `delegation_set_aside` field in the Vector config, the template was
   `ace8f379763353f321095d6c703d528a92df23a9a963563d5096b2b6b6331b67`
   (raw `75e9cda06c582d5171d1bc324d475d166d5a83e5b3e57318c62ab9b73280010e` normalized). Before the `retention_sweep_summary` event in the Vector config, the template was

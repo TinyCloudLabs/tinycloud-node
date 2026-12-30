@@ -534,6 +534,14 @@ impl CacheFileSink {
         )))
     }
 
+    /// The staged checkpoint, if nothing else is staged with it.
+    pub(crate) fn staged_checkpoint_alone(&self) -> Option<&std::path::Path> {
+        match self.staged.as_slice() {
+            [(temp, path)] if *path == self.checkpoint_path => Some(temp),
+            _ => None,
+        }
+    }
+
     fn discard(&mut self) {
         if let Some(current) = self.current.take() {
             let _ = std::fs::remove_file(&current.temp);
