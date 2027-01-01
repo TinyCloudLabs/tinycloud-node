@@ -1,0 +1,59 @@
+# Smoke test for the generated code-ctx copy (scripts/code-ctx*, the reminder hook). Its own test
+# suite runs in TinyCloudLabs/tinycloud-dev-sam, where the files are generated.
+
+name: code-ctx
+
+on:
+  pull_request:
+    paths:
+      - "scripts/code-ctx"
+      - "scripts/code-ctx.mjs"
+      - ".claude/hooks/code-ctx-nudge.sh"
+      - ".claude/settings.json"
+      - ".github/workflows/code-ctx.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+      - name: Syntax
+        run: |
+          bash -n .claude/hooks/code-ctx-nudge.sh
+          node --check scripts/code-ctx.mjs
+          node --check scripts/code-ctx
+      - name: Index and query this repository
+        run: |
+          scripts/code-ctx status | tee "$RUNNER_TEMP/status.txt"
+          grep -Eq '^files: +[0-9]{3,}' "$RUNNER_TEMP/status.txt"
+          scripts/code-ctx outline tinycloud-node-server/src/routes/mod.rs | grep -q 'pub async fn invoke('
+          scripts/code-ctx body EscrowBundle::open_share | grep -q 'pub fn open_share'
+          scripts/code-ctx refs verify_auth --kind calls | grep -q '^tinycloud-node-server/src/routes/mod.rs$'
+          test -z "$(git status --porcelain)"
+      - name: MCP handshake and tool call
+        run: |
+          printf '%s\n' \
+            '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"ci","version":"0"}}}' \
+            '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"code_body","arguments":{"symbol":"verify_auth"}}}' \
+            | scripts/code-ctx mcp > "$RUNNER_TEMP/replies.txt"
+          node -e '
+            const [init, call] = require("fs").readFileSync(process.env.RUNNER_TEMP + "/replies.txt", "utf8").trim().split("\n").map(JSON.parse);
+            if (init.result.serverInfo.name !== "code-ctx" || call.result.isError || !/fn verify_auth/.test(call.result.content[0].text)) process.exit(1);'
+      - name: Reminder hook
+        run: |
+          echo '{"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"rg verify_auth tinycloud-node-server/src/"}}' \
+            | .claude/hooks/code-ctx-nudge.sh | grep -q 'scripts/code-ctx refs verify_auth'
+          test -z "$(echo '{"tool_name":"Bash","tool_input":{"command":"ls"}}' | .claude/hooks/code-ctx-nudge.sh)"

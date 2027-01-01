@@ -1,0 +1,19 @@
+#!/usr/bin/env node
+// code-ctx: AST-based code context (outline/body/refs/context/status + stdio MCP server).
+// The pinned ast-grep runtime is installed on first use into ${XDG_CACHE_HOME:-~/.cache}/tc-code-ctx.
+'use strict';
+const major = Number(process.versions.node.split('.')[0]);
+if (major < 22) {
+  process.stderr.write(`code-ctx: Node.js >= 22 is required (found ${process.version})\n`);
+  process.exit(2);
+}
+// Parsing fans out over the libuv pool; size it before first use.
+if (!process.env.UV_THREADPOOL_SIZE) {
+  process.env.UV_THREADPOOL_SIZE = String(Math.max(4, Math.min(8, require('node:os').availableParallelism())));
+}
+// __dirname is the real directory even when invoked through a symlink.
+const { join } = require('node:path');
+const { pathToFileURL } = require('node:url');
+import(pathToFileURL(join(__dirname, 'code-ctx.mjs')).href)
+  .then((m) => m.main().then(m.exitAfterFlush))
+  .catch((e) => { process.stderr.write(`code-ctx: ${e && e.stack || e}\n`); process.exit(2); });

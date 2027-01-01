@@ -91,6 +91,24 @@ tinycloud-node/
 └── .github/workflows/            # CI/CD pipelines
 ```
 
+## Code Navigation
+
+`scripts/code-ctx` answers code questions from syntax trees, with less output than text search plus
+file reads. Prefer it for Rust symbols; keep text search for literals, strings, config and docs.
+
+```bash
+scripts/code-ctx outline tinycloud-core/src/sql/authorizer.rs  # signatures (file, dir or glob)
+scripts/code-ctx body EscrowBundle::open_share             # one definition with docs and attributes
+scripts/code-ctx refs authorize --kind calls               # uses by enclosing fn, production vs tests
+scripts/code-ctx context verify_auth --file routes/mod.rs  # body, in-repo callees and callers
+scripts/code-ctx mcp                                       # the same as stdio MCP tools, for any agent client
+```
+
+It needs Node.js 22+ with npm; the first run downloads a pinned parser into `~/.cache/tc-code-ctx`,
+which also holds the index. Nothing is written to the checkout, and uncommitted edits are always
+picked up. The files are generated from `tools/code-ctx` in `TinyCloudLabs/tinycloud-dev-sam`;
+change them there.
+
 ## API Endpoints
 
 | Method | Endpoint | Description | Auth Required |

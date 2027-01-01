@@ -3,6 +3,14 @@
 Track changes to agent-facing development guidance for TinyCloud Node. Add a concise entry when
 `agent.dev.md` or related agent workflow expectations change.
 
+## 2026-12-21
+
+- Added `scripts/code-ctx` for syntax-aware code navigation (outline, body, refs, context, stdio
+  MCP) and a Claude Code reminder hook that suggests it for code-symbol searches. See "Code
+  Navigation" in `AGENTS.md`.
+- CI: `code-ctx.yml` smoke-tests the generated copy (syntax, index and queries on this
+  repository, MCP handshake, reminder hook) on pull requests that change it.
+
 ## 2026-11-20
 
 - CI: Docker Container and Release cancel superseded PR runs. All PR workflows
