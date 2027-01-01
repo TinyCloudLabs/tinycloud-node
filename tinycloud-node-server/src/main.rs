@@ -49,6 +49,48 @@ fn install_panic_hook() {
     }));
 }
 
+/// Returns true when macOS LaunchServices (Finder or Spotlight double-click)
+/// launches `TinyCloud Node.app` directly. Exiting cleanly (`0`) avoids a
+/// macOS "app can't be opened" dialog for this headless background bundle.
+fn is_finder_launch(
+    args: &[std::ffi::OsString],
+    exe: Option<&std::path::Path>,
+    stdin_is_terminal: bool,
+    ppid: u32,
+    has_config_env: bool,
+    is_macos: bool,
+) -> bool {
+    if !is_macos {
+        return false;
+    }
+    if let [only] = args {
+        if only
+            .to_str()
+            .map(|s| s.starts_with("-psn_"))
+            .unwrap_or(false)
+        {
+            return true;
+        }
+    }
+    if args.is_empty() && !stdin_is_terminal && ppid == 1 && !has_config_env {
+        if let Some(exe) = exe {
+            return tinycloud::node_control::service::enclosing_app_bundle(exe).is_some();
+        }
+    }
+    false
+}
+
+fn current_parent_pid() -> u32 {
+    #[cfg(unix)]
+    {
+        unsafe { libc::getppid() as u32 }
+    }
+    #[cfg(not(unix))]
+    {
+        0
+    }
+}
+
 /// The server start path is only for the two invocations that exist outside
 /// the CLI: no arguments (the container entrypoint, `cargo run`) and exactly
 /// `--validate-config` (the deploy preflight). Every other argv goes to clap,
@@ -73,6 +115,17 @@ fn main() {
     }
     install_panic_hook();
     tinycloud::tls_provider::install_process_default();
+    let current_exe = std::env::current_exe().ok();
+    if is_finder_launch(
+        &args,
+        current_exe.as_deref(),
+        std::io::IsTerminal::is_terminal(&std::io::stdin()),
+        current_parent_pid(),
+        std::env::var_os("TINYCLOUD_CONFIG_FILE").is_some(),
+        cfg!(target_os = "macos"),
+    ) {
+        return;
+    }
     if !starts_server(&args) {
         if let Err(e) = tinycloud::cli::run() {
             eprintln!("\n✗ tinycloud-node failed:\n");
@@ -445,5 +498,60 @@ mod tests {
             .expect("config should parse");
 
         assert_eq!(cfg.share_email.readiness_max_age_seconds, 42);
+    }
+
+    #[test]
+    fn finder_launch_exits_cleanly_on_psn_or_macos_app_bundle_launch() {
+        let app_exe =
+            std::path::Path::new("/Applications/TinyCloud Node.app/Contents/MacOS/tinycloud-node");
+        let bare_exe = std::path::Path::new("/usr/local/bin/tinycloud-node");
+
+        // Legacy Finder `-psn_*` argument always triggers clean exit.
+        assert!(is_finder_launch(
+            &[std::ffi::OsString::from("-psn_0_123456")],
+            Some(app_exe),
+            false,
+            1,
+            false,
+            true,
+        ));
+        // Modern macOS LaunchServices double-click with no args inside `.app` bundle.
+        assert!(is_finder_launch(&[], Some(app_exe), false, 1, false, true));
+
+        // Container / CLI / Linux / explicit config env must still boot server normally.
+        assert!(!is_finder_launch(
+            &[],
+            Some(bare_exe),
+            false,
+            1,
+            false,
+            true
+        ));
+        assert!(!is_finder_launch(&[], Some(app_exe), true, 1, false, true));
+        assert!(!is_finder_launch(&[], Some(app_exe), false, 1, true, true));
+        assert!(!is_finder_launch(
+            &[],
+            Some(app_exe),
+            false,
+            500,
+            false,
+            true
+        ));
+        assert!(!is_finder_launch(
+            &[],
+            Some(app_exe),
+            false,
+            1,
+            false,
+            false
+        ));
+        assert!(!is_finder_launch(
+            &[std::ffi::OsString::from("-psn_0_123456")],
+            Some(app_exe),
+            false,
+            1,
+            false,
+            false
+        ));
     }
 }

@@ -12,7 +12,10 @@ use std::{
 
 use crate::{
     config::Config,
-    node_control::key_provider::{self, BackupResult, RestoreResult},
+    node_control::key_provider::{
+        self, AdoptIcloudResult, AdoptSelector, BackupResult, KeyCustodyStatus, ListIcloudResult,
+        MigrateKeychainResult, RestoreResult,
+    },
 };
 
 use super::paths::{
@@ -21,6 +24,11 @@ use super::paths::{
 };
 
 const NODE_BINARY_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Plain-English error when `service install` is run from a temporary macOS
+/// `.app` bundle location (mounted `.dmg`, Downloads, or translocated copy).
+pub const MSG_TEMP_BUNDLE_PATH: &str =
+    "TinyCloud Node.app is running from a temporary folder. Move it to /Applications (or ~/Applications), then run tinycloud node service install again.";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -71,6 +79,13 @@ pub struct ServiceStatus {
     pub key_backend: Option<KeyBackend>,
     pub identity_ready: bool,
     pub node_did: Option<String>,
+    /// Populated when `<data_root>/keys/custody.json` pins macOS Keychain
+    /// custody, surfacing unentitled/missing/mismatch states cleanly even when
+    /// the control API is unavailable.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub key_custody_status: Option<KeyCustodyStatus>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub key_custody_message: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub control_api: Option<ControlApiAnnotation>,
     // v1-link additions — see docs/specs/node-control-plane-v1.md §3.9.
@@ -278,8 +293,28 @@ fn identity_source_warnings(paths: &ProfilePaths, control_config: Option<&Value>
     warnings
 }
 
+fn inspect_key_custody_for_status(data_root: &Path) -> Option<key_provider::KeyCustodyCheck> {
+    match key_provider::inspect_key_custody(data_root) {
+        Ok(check) => check,
+        Err(err) => {
+            tracing::debug!(error = %err, "key custody inspection failed");
+            Some(key_provider::KeyCustodyCheck {
+                status: KeyCustodyStatus::Error,
+                message: Some(key_provider::plain_custody_error_message(&err)),
+                node_id: None,
+                expected_node_did: None,
+            })
+        }
+    }
+}
+
 pub fn default_service_status() -> ServiceStatus {
     let paths = current_profile_paths();
+    default_service_status_for_paths(&paths)
+}
+
+fn default_service_status_for_paths(paths: &ProfilePaths) -> ServiceStatus {
+    let custody = inspect_key_custody_for_status(&paths.data_root);
     ServiceStatus {
         contract_version: CONTROL_CONTRACT_VERSION.to_string(),
         profile: paths.profile,
@@ -296,6 +331,8 @@ pub fn default_service_status() -> ServiceStatus {
         key_backend: None,
         identity_ready: false,
         node_did: None,
+        key_custody_status: custody.as_ref().map(|c| c.status),
+        key_custody_message: custody.and_then(|c| c.message),
         control_api: None,
         link_name: None,
         local_url: None,
@@ -408,6 +445,28 @@ pub fn node_key_backup(passphrase: &[u8], output: Option<PathBuf>) -> Result<Bac
         passphrase,
         output,
     )
+}
+
+/// `node key migrate-keychain`: moves local encrypted node keys into a
+/// per-node macOS iCloud Keychain recovery slot.
+pub fn node_key_migrate_keychain() -> Result<MigrateKeychainResult> {
+    let paths = installed_or_current_paths()?;
+    let config = effective_config(&paths.config_path)?;
+    key_provider::migrate_to_macos_keychain(Some(&config.keys), &config.storage.datadir)
+}
+
+/// `node key list-icloud`: lists per-node recovery slots visible in macOS
+/// Keychain for this app.
+pub fn node_key_list_icloud() -> Result<ListIcloudResult> {
+    key_provider::list_icloud_slots()
+}
+
+/// `node key adopt-icloud`: adopts an existing iCloud Keychain per-node
+/// recovery slot into this Mac's clean data directory ("Move my node to this Mac").
+pub fn node_key_adopt_icloud(selector: &AdoptSelector) -> Result<AdoptIcloudResult> {
+    let paths = installed_or_current_paths()?;
+    let config = effective_config(&paths.config_path)?;
+    key_provider::adopt_icloud_slot(Some(&config.keys), &config.storage.datadir, selector)
 }
 
 /// Enable link for this installed or `--config`-targeted node — claim the
@@ -559,20 +618,27 @@ pub fn node_doctor() -> Result<DoctorReport> {
         Some(installed) => (installed.paths, Some(installed.manifest)),
         None => (current_paths, None),
     };
-    let session = discover_control_session_for_paths(&paths).ok();
+    node_doctor_for_paths(&paths, manifest.as_ref())
+}
+
+fn node_doctor_for_paths(
+    paths: &ProfilePaths,
+    manifest: Option<&ServiceManifest>,
+) -> Result<DoctorReport> {
+    let session = discover_control_session_for_paths(paths).ok();
     let control_config = session
         .as_ref()
         .map(|session| session.get_json("/v1/config"));
     let mut checks = Vec::new();
     let warnings = identity_source_warnings(
-        &paths,
+        paths,
         control_config
             .as_ref()
             .and_then(|result| result.as_ref().ok()),
     );
 
-    checks.push(check_service_install(&paths, manifest.as_ref()));
-    checks.push(check_local_files(&paths, manifest.as_ref()));
+    checks.push(check_service_install(paths, manifest));
+    checks.push(check_local_files(paths, manifest));
 
     let mut control_status = DoctorCheck {
         name: "control".into(),
@@ -598,7 +664,19 @@ pub fn node_doctor() -> Result<DoctorReport> {
         status: DoctorCheckStatus::Warn,
         details: None,
     };
-    if let Some(session) = session.as_ref() {
+    let custody_check = inspect_key_custody_for_status(&paths.data_root);
+    if let Some(custody) = custody_check
+        .as_ref()
+        .filter(|check| check.status != KeyCustodyStatus::Ok)
+    {
+        identity_status.status = DoctorCheckStatus::Fail;
+        identity_status.details = Some(json!({
+            "custodyStatus": custody.status,
+            "error": custody.message,
+            "nodeId": custody.node_id,
+            "expectedNodeDid": custody.expected_node_did,
+        }));
+    } else if let Some(session) = session.as_ref() {
         match session.get_json("/v1/identity") {
             Ok(value) => {
                 identity_status.status = DoctorCheckStatus::Pass;
@@ -674,6 +752,7 @@ pub fn node_doctor() -> Result<DoctorReport> {
 }
 
 pub fn install_for_paths(paths: &ProfilePaths, encryption_at_rest: EncryptionAtRest) -> Result<()> {
+    let executable = resolve_current_service_executable(paths.profile)?;
     ensure_systemd_system_group(paths.profile)?;
     ensure_parent_dir(&paths.service_manifest_path)?;
     ensure_parent_dir(&paths.service_unit_path)?;
@@ -682,6 +761,66 @@ pub fn install_for_paths(paths: &ProfilePaths, encryption_at_rest: EncryptionAtR
         ensure_dir(&paths.logs_root)?;
     }
 
+    let install_config = effective_config(&paths.config_path);
+    let effective_data_root = install_config
+        .as_ref()
+        .map(|config| config.storage.datadir.as_path())
+        .unwrap_or(paths.data_root.as_path());
+
+    // On macOS with an entitled TinyCloud Node.app binary, migrate existing
+    // local encrypted node keys into a per-node macOS Keychain slot cleanly
+    // while the LaunchAgent is unloaded. Keychain or custody errors keep local
+    // key files untouched and let the local node continue running.
+    if matches!(paths.profile, Profile::MacosUser)
+        && key_provider::is_macos_keychain_entitled()
+        && key_provider::EncryptedFileProvider::new(
+            effective_data_root,
+            key_provider::KeySlot::Identity,
+        )
+        .has_secret()
+    {
+        let _ = stop_for_paths(paths);
+        let migration = match &install_config {
+            Ok(config) => key_provider::migrate_to_macos_keychain_with_wait(
+                Some(&config.keys),
+                &config.storage.datadir,
+                Duration::from_secs(5),
+            ),
+            Err(err) => Err(anyhow!("{err:#}")),
+        };
+        match migration {
+            Ok(result) if result.migrated => {
+                eprintln!("{}", result.message);
+                eprintln!("{}", result.backup_tip);
+            }
+            Ok(_) => {}
+            Err(err) if key_provider::is_custody_conflict_error(&err) => {
+                tracing::info!(
+                    error = %err,
+                    "keeping local encrypted node keys after keychain custody conflict"
+                );
+                eprintln!(
+                    "Couldn't move your node keys into macOS Keychain because a different key already exists ({err:#}). Your local encrypted node keys were kept untouched and your node will continue running."
+                );
+            }
+            Err(err) => {
+                tracing::info!(
+                    error = %err,
+                    "keeping local encrypted node keys after transient keychain migration error"
+                );
+                eprintln!(
+                    "Keeping local encrypted node keys for now ({err:#}). Your node will continue running."
+                );
+            }
+        }
+    }
+
+    let key_backend = if paths.platform == super::paths::current_platform() {
+        key_provider::provider_backend(effective_data_root)
+            .unwrap_or_else(|_| paths.profile.key_backend())
+    } else {
+        paths.profile.key_backend()
+    };
     let manifest = ServiceManifest {
         contract_version: CONTROL_CONTRACT_VERSION.to_string(),
         profile: paths.profile,
@@ -691,11 +830,11 @@ pub fn install_for_paths(paths: &ProfilePaths, encryption_at_rest: EncryptionAtR
         config_path: paths.config_path_json(),
         data_path: paths.data_root_json(),
         log_mode: paths.profile.log_mode(),
-        key_backend: paths.profile.key_backend(),
+        key_backend,
     };
 
     write_service_manifest(&paths.service_manifest_path, &manifest)?;
-    write_service_unit(paths)?;
+    write_service_unit(paths, &executable)?;
     enable_service(paths)?;
     Ok(())
 }
@@ -831,7 +970,16 @@ pub fn service_status_for_installed(installed: DiscoveredService) -> ServiceStat
     } else {
         control.node_did.clone()
     };
-    let key_backend = control.key_backend.or(Some(manifest.key_backend));
+    let custody = inspect_key_custody_for_status(&paths.data_root);
+    let key_backend = control
+        .key_backend
+        .or_else(|| {
+            key_provider::read_custody_marker(&paths.data_root)
+                .ok()
+                .flatten()
+                .map(|m| m.backend)
+        })
+        .or(Some(manifest.key_backend));
     let (state, pid, control_api) = derive_state(&manifest, &paths, &control);
 
     // v1-link: surface the link name / URL / cert-notAfter and listener state
@@ -901,6 +1049,8 @@ pub fn service_status_for_installed(installed: DiscoveredService) -> ServiceStat
         key_backend,
         identity_ready,
         node_did,
+        key_custody_status: custody.as_ref().map(|c| c.status),
+        key_custody_message: custody.and_then(|c| c.message),
         control_api,
         link_name: link_from_disk.as_ref().map(|s| s.name.clone()),
         local_url: link_from_disk.as_ref().map(|s| s.local_url.clone()),
@@ -1535,12 +1685,148 @@ fn write_bootstrap_config_if_absent(
         .with_context(|| format!("failed to write {}", paths.config_path.display()))
 }
 
-fn write_service_unit(paths: &ProfilePaths) -> Result<()> {
-    let executable = std::env::current_exe().context("failed to resolve current executable")?;
+/// If `exe` is `<Something>.app/Contents/MacOS/<binary>`, returns the enclosing
+/// `.app` bundle directory.
+pub fn enclosing_app_bundle(exe: &Path) -> Option<PathBuf> {
+    let macos_dir = exe.parent()?;
+    if macos_dir.file_name()?.to_str()? != "MacOS" {
+        return None;
+    }
+    let contents_dir = macos_dir.parent()?;
+    if contents_dir.file_name()?.to_str()? != "Contents" {
+        return None;
+    }
+    let app_dir = contents_dir.parent()?;
+    let app_name = app_dir.file_name()?.to_str()?;
+    if app_name.ends_with(".app") {
+        Some(app_dir.to_path_buf())
+    } else {
+        None
+    }
+}
+
+/// Validates that a macOS `.app` bundle being installed into `launchd` lives
+/// inside `/Applications` or `~/Applications` (refusing mounted `.dmg`
+/// volumes, Downloads, temporary folders, or translocated paths).
+fn validate_macos_bundle_install_path(exe: &Path, home_dir: Option<&Path>) -> Result<()> {
+    let Some(app_dir) = enclosing_app_bundle(exe) else {
+        return Ok(());
+    };
+    let rendered = app_dir.to_string_lossy();
+    if rendered.contains("/AppTranslocation/")
+        || app_dir.starts_with("/Volumes")
+        || app_dir.starts_with("/private/var/folders")
+        || app_dir.starts_with("/var/folders")
+        || app_dir.starts_with("/tmp")
+        || app_dir.starts_with("/private/tmp")
+    {
+        bail!("{MSG_TEMP_BUNDLE_PATH}");
+    }
+    let canonical_sys_apps =
+        fs::canonicalize("/Applications").unwrap_or_else(|_| PathBuf::from("/Applications"));
+    let in_system_apps =
+        app_dir.starts_with("/Applications") || app_dir.starts_with(&canonical_sys_apps);
+    let in_user_apps = home_dir
+        .map(|home| {
+            let canonical_home = fs::canonicalize(home).unwrap_or_else(|_| home.to_path_buf());
+            let user_apps = canonical_home.join("Applications");
+            let canonical_user_apps = fs::canonicalize(&user_apps).unwrap_or(user_apps);
+            app_dir.starts_with(&canonical_user_apps)
+        })
+        .unwrap_or(false);
+    if !in_system_apps && !in_user_apps {
+        bail!("{MSG_TEMP_BUNDLE_PATH}");
+    }
+    Ok(())
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+const BUILD_APPLE_TEAM_ID: Option<&str> = option_env!("TINYCLOUD_APPLE_TEAM_ID");
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn app_bundle_codesign_requirement(expected_team_id: Option<&str>) -> Result<String> {
+    let Some(team_id) = expected_team_id.map(str::trim).filter(|s| !s.is_empty()) else {
+        bail!(
+            "TinyCloud Node.app could not be verified as an official TinyCloud Labs build. Download a fresh copy of TinyCloud Node.app and move it to /Applications."
+        );
+    };
+    if !key_provider::is_valid_apple_team_id(team_id) {
+        bail!(
+            "TinyCloud Node.app could not be verified as an official TinyCloud Labs build. Download a fresh copy of TinyCloud Node.app and move it to /Applications."
+        );
+    }
+    Ok(format!(
+        "anchor apple generic and identifier \"{SERVICE_LABEL}\" and certificate 1[field.1.2.840.113635.100.6.2.6] and certificate leaf[field.1.2.840.113635.100.6.1.13] and certificate leaf[subject.OU] = \"{team_id}\""
+    ))
+}
+
+#[cfg(target_os = "macos")]
+fn verify_app_bundle_signature(app_dir: &Path) -> Result<()> {
+    let requirement = app_bundle_codesign_requirement(BUILD_APPLE_TEAM_ID)?;
+    let output = Command::new("/usr/bin/codesign")
+        .args([
+            "--verify",
+            "--strict",
+            "--requirement",
+            &format!("={requirement}"),
+        ])
+        .arg(app_dir)
+        .output()
+        .context("failed to run macOS signature verification")?;
+    if !output.status.success() {
+        bail!(
+            "TinyCloud Node.app could not be verified as an official TinyCloud Labs build. Download a fresh copy of TinyCloud Node.app and move it to /Applications."
+        );
+    }
+    Ok(())
+}
+
+fn allow_test_config_root_bundle_override() -> bool {
+    #[cfg(any(test, debug_assertions))]
+    {
+        std::env::var_os("TINYCLOUD_NODE_CONFIG_ROOT").is_some()
+    }
+    #[cfg(not(any(test, debug_assertions)))]
+    {
+        false
+    }
+}
+
+fn resolve_service_executable(
+    exe: &Path,
+    profile: Profile,
+    home_dir: Option<&Path>,
+    config_root_override: bool,
+) -> Result<PathBuf> {
+    let resolved = fs::canonicalize(exe).unwrap_or_else(|_| exe.to_path_buf());
+    if matches!(profile, Profile::MacosUser) {
+        if !config_root_override {
+            validate_macos_bundle_install_path(&resolved, home_dir)?;
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(app_dir) = enclosing_app_bundle(&resolved) {
+            verify_app_bundle_signature(&app_dir)?;
+        }
+    }
+    Ok(resolved)
+}
+
+fn resolve_current_service_executable(profile: Profile) -> Result<PathBuf> {
+    let exe = std::env::current_exe().context("failed to resolve current executable")?;
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    resolve_service_executable(
+        &exe,
+        profile,
+        home.as_deref(),
+        allow_test_config_root_bundle_override(),
+    )
+}
+
+fn write_service_unit(paths: &ProfilePaths, executable: &Path) -> Result<()> {
     match paths.manager {
         Manager::LaunchdUser | Manager::HomebrewLaunchagent => {
             let xml = launchd_plist(
-                &executable,
+                executable,
                 &paths.config_path,
                 &paths.logs_file_path,
                 &paths.logs_error_path,
@@ -1550,7 +1836,7 @@ fn write_service_unit(paths: &ProfilePaths) -> Result<()> {
         }
         Manager::SystemdUser | Manager::SystemdSystem => {
             let unit = systemd_unit(
-                &executable,
+                executable,
                 &paths.config_path,
                 &paths.logs_file_path,
                 &paths.logs_error_path,
@@ -1570,6 +1856,10 @@ fn launchd_plist(executable: &Path, config_path: &Path, stdout: &Path, stderr: &
 <dict>
   <key>Label</key>
   <string>{label}</string>
+  <key>AssociatedBundleIdentifiers</key>
+  <array>
+    <string>{label}</string>
+  </array>
   <key>ProgramArguments</key>
   <array>
     <string>{exe}</string>
@@ -1955,7 +2245,9 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     fn is_no_keychain_error(rendered: &str) -> bool {
-        rendered.contains("-25291") || rendered.contains("-25307")
+        rendered.contains(key_provider::MSG_KEYCHAIN_UNENTITLED)
+            || rendered.contains(key_provider::MSG_KEYCHAIN_UNAVAILABLE)
+            || rendered.contains(key_provider::MSG_KEYCHAIN_LOCKED)
     }
 
     fn create_provider_identity(paths: &ProfilePaths) -> bool {
@@ -1979,15 +2271,12 @@ mod tests {
     }
 
     #[cfg(target_os = "macos")]
-    struct KeychainCleanup(key_provider::MacosKeychainProvider);
+    struct KeychainCleanup(PathBuf);
 
     #[cfg(target_os = "macos")]
     impl KeychainCleanup {
         fn for_paths(paths: &ProfilePaths) -> Self {
-            Self(key_provider::MacosKeychainProvider::new(
-                &paths.data_root,
-                key_provider::KeySlot::Identity,
-            ))
+            Self(paths.data_root.clone())
         }
     }
 
@@ -1996,7 +2285,18 @@ mod tests {
         fn drop(&mut self) {
             use key_provider::KeyProvider as _;
 
-            let _ = self.0.delete_secret();
+            if let Ok(Some(marker)) = key_provider::read_custody_marker(&self.0) {
+                let _ = key_provider::MacosKeychainProvider::for_node_id(
+                    &marker.node_id,
+                    key_provider::KeySlot::Identity,
+                )
+                .delete_secret();
+                let _ = key_provider::MacosKeychainProvider::for_node_id(
+                    &marker.node_id,
+                    key_provider::KeySlot::AtRestRoot,
+                )
+                .delete_secret();
+            }
         }
     }
 
@@ -2191,7 +2491,12 @@ esac
         assert_eq!(status.state, ServiceState::Stopped);
         assert_eq!(status.public_api.address, "127.0.0.1");
         assert_eq!(status.public_api.port, 8081);
-        assert_eq!(status.key_backend, Some(KeyBackend::MacosKeychain));
+        let expected_backend = if paths.platform == crate::node_control::paths::current_platform() {
+            key_provider::provider_backend(&paths.data_root).unwrap()
+        } else {
+            KeyBackend::MacosKeychain
+        };
+        assert_eq!(status.key_backend, Some(expected_backend));
         assert!(!status.identity_ready);
         assert!(status.node_did.is_none());
 
@@ -3052,6 +3357,8 @@ printf '%s\n' "31536000"
             key_backend: Some(KeyBackend::MacosKeychain),
             identity_ready: true,
             node_did: Some("did:key:z6Mk...".into()),
+            key_custody_status: None,
+            key_custody_message: None,
             control_api: Some(ControlApiAnnotation::Unavailable),
             link_name: Some("mynode".into()),
             local_url: Some("https://mynode.local.tinycloud.link:8443".into()),
@@ -3242,6 +3549,236 @@ disabled services = {
         assert_eq!(
             tunnel_running.remote_url.as_deref(),
             Some("https://tc-abcd23456789.tinycloud.link")
+        );
+    }
+
+    #[::core::prelude::v1::test]
+    fn launchd_plist_includes_associated_bundle_identifiers_and_preserves_app_bundle_path() {
+        let exe = Path::new("/Applications/TinyCloud Node.app/Contents/MacOS/tinycloud-node");
+        let cfg =
+            Path::new("/Users/alice/Library/Application Support/TinyCloud Node/tinycloud.toml");
+        let stdout = Path::new("/Users/alice/Library/Logs/TinyCloud Node/tinycloud.log");
+        let stderr = Path::new("/Users/alice/Library/Logs/TinyCloud Node/tinycloud.err.log");
+
+        let xml = launchd_plist(exe, cfg, stdout, stderr);
+        assert!(xml.contains("<key>AssociatedBundleIdentifiers</key>"));
+        assert!(xml.contains("<string>xyz.tinycloud.node</string>"));
+        assert!(xml.contains(
+            "<string>/Applications/TinyCloud Node.app/Contents/MacOS/tinycloud-node</string>"
+        ));
+    }
+
+    #[::core::prelude::v1::test]
+    fn macos_bundle_install_path_accepts_applications_and_refuses_temporary_folders() {
+        let home = Path::new("/Users/alice");
+
+        assert!(validate_macos_bundle_install_path(
+            Path::new("/Applications/TinyCloud Node.app/Contents/MacOS/tinycloud-node"),
+            Some(home),
+        )
+        .is_ok());
+        assert!(validate_macos_bundle_install_path(
+            Path::new("/Users/alice/Applications/TinyCloud Node.app/Contents/MacOS/tinycloud-node"),
+            Some(home),
+        )
+        .is_ok());
+        // Non-bundle bare binary paths stay unaffected.
+        assert!(validate_macos_bundle_install_path(
+            Path::new("/opt/homebrew/bin/tinycloud-node"),
+            Some(home),
+        )
+        .is_ok());
+
+        for bad in [
+            "/Volumes/TinyCloud Node/TinyCloud Node.app/Contents/MacOS/tinycloud-node",
+            "/private/var/folders/ab/cd/T/AppTranslocation/1234/d/TinyCloud Node.app/Contents/MacOS/tinycloud-node",
+            "/Users/alice/Downloads/TinyCloud Node.app/Contents/MacOS/tinycloud-node",
+            "/tmp/TinyCloud Node.app/Contents/MacOS/tinycloud-node",
+        ] {
+            let err = validate_macos_bundle_install_path(Path::new(bad), Some(home)).unwrap_err();
+            let rendered = format!("{err:#}");
+            assert_eq!(rendered, MSG_TEMP_BUNDLE_PATH);
+            assert!(!rendered.contains("Translocation"));
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn service_status_surfaces_custody_marker_failure_cleanly() {
+        let temp = tempdir().unwrap();
+        let data_root = temp.path().join("data");
+        let keys_dir = data_root.join("keys");
+        fs::create_dir_all(&keys_dir).unwrap();
+        let marker = key_provider::KeyCustodyMarker {
+            version: 1,
+            backend: KeyBackend::MacosKeychain,
+            node_id: key_provider::generate_node_id(),
+            node_did: "did:key:z6Mktestcustody".to_string(),
+            at_rest_root_stored: true,
+        };
+        crate::private_file::write_private_file_atomic(
+            &key_provider::custody_marker_path(&data_root),
+            &serde_json::to_vec_pretty(&marker).unwrap(),
+        )
+        .unwrap();
+
+        let paths = ProfilePaths {
+            profile: Profile::MacosUser,
+            platform: Platform::Macos,
+            manager: Manager::LaunchdUser,
+            config_root: temp.path().join("cfg"),
+            data_root: data_root.clone(),
+            logs_root: temp.path().join("logs"),
+            service_manifest_path: temp.path().join("cfg/service.json"),
+            service_unit_path: temp.path().join("LaunchAgents/xyz.tinycloud.node.plist"),
+            config_path: temp.path().join("cfg/tinycloud.toml"),
+            runtime_dir: data_root.join("runtime"),
+            overlay_path: data_root.join("runtime/config.override.toml"),
+            control_json_path: data_root.join("runtime/control.json"),
+            control_token_path: data_root.join("runtime/control.token"),
+            logs_file_path: temp.path().join("logs/tinycloud.log"),
+            logs_error_path: temp.path().join("logs/tinycloud.err.log"),
+        };
+        let manifest = ServiceManifest {
+            contract_version: CONTROL_CONTRACT_VERSION.to_string(),
+            profile: Profile::MacosUser,
+            platform: Platform::Macos,
+            manager: Manager::LaunchdUser,
+            version: "1.26.42".to_string(),
+            config_path: paths.config_path_json(),
+            data_path: paths.data_root_json(),
+            log_mode: LogMode::File,
+            key_backend: KeyBackend::MacosKeychain,
+        };
+
+        let status = service_status_for_installed(DiscoveredService { manifest, paths });
+        assert_eq!(status.key_backend, Some(KeyBackend::MacosKeychain));
+        assert_eq!(
+            status.key_custody_status,
+            Some(key_provider::KeyCustodyStatus::Unentitled)
+        );
+        assert_eq!(
+            status.key_custody_message.as_deref(),
+            Some(key_provider::MSG_KEYCHAIN_UNENTITLED)
+        );
+    }
+
+    #[::core::prelude::v1::test]
+    fn codesign_requirement_requires_valid_team_id_and_developer_id_oids() {
+        let req = app_bundle_codesign_requirement(Some("AB12CD34EF")).unwrap();
+        assert!(req.contains("identifier \"xyz.tinycloud.node\""), "{req}");
+        assert!(
+            req.contains("certificate 1[field.1.2.840.113635.100.6.2.6]"),
+            "{req}"
+        );
+        assert!(
+            req.contains("certificate leaf[field.1.2.840.113635.100.6.1.13]"),
+            "{req}"
+        );
+        assert!(
+            req.contains("certificate leaf[subject.OU] = \"AB12CD34EF\""),
+            "{req}"
+        );
+
+        assert!(app_bundle_codesign_requirement(None).is_err());
+        assert!(app_bundle_codesign_requirement(Some("")).is_err());
+        assert!(app_bundle_codesign_requirement(Some("   ")).is_err());
+        assert!(app_bundle_codesign_requirement(Some("not-valid")).is_err());
+    }
+
+    #[cfg(unix)]
+    #[::core::prelude::v1::test]
+    fn macos_bundle_install_path_canonicalizes_symlinked_home_applications() {
+        let exe_dir = std::env::current_exe()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let temp = tempfile::tempdir_in(&exe_dir).unwrap();
+        let real_home = temp.path().join("real-home");
+        let exe = real_home.join("Applications/TinyCloud Node.app/Contents/MacOS/tinycloud-node");
+        fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        fs::write(&exe, b"bin").unwrap();
+
+        let link_home = temp.path().join("link-home");
+        std::os::unix::fs::symlink(&real_home, &link_home).unwrap();
+
+        let canonical_exe = fs::canonicalize(&exe).unwrap();
+        assert!(validate_macos_bundle_install_path(&canonical_exe, Some(&link_home)).is_ok());
+    }
+
+    #[::core::prelude::v1::test]
+    fn service_status_and_doctor_surface_malformed_custody_marker_as_error() {
+        let _lock = env_lock();
+        let temp = tempdir().unwrap();
+        let _config_root = EnvGuard::set("TINYCLOUD_NODE_CONFIG_ROOT", temp.path());
+        let _keys_env = clear_keys_env();
+
+        let paths = ProfilePaths::resolve(Profile::MacosUser);
+        let keys_dir = paths.data_root.join("keys");
+        fs::create_dir_all(&keys_dir).unwrap();
+        fs::write(
+            key_provider::custody_marker_path(&paths.data_root),
+            b"{invalid-json",
+        )
+        .unwrap();
+
+        let default_status = default_service_status_for_paths(&paths);
+        assert_eq!(
+            default_status.key_custody_status,
+            Some(KeyCustodyStatus::Error)
+        );
+        assert_eq!(
+            default_status.key_custody_message.as_deref(),
+            Some(key_provider::MSG_CUSTODY_MARKER_UNREADABLE)
+        );
+
+        let installed = DiscoveredService {
+            manifest: ServiceManifest {
+                contract_version: CONTROL_CONTRACT_VERSION.to_string(),
+                profile: Profile::MacosUser,
+                platform: Platform::Macos,
+                manager: Manager::LaunchdUser,
+                version: "1.26.42".to_string(),
+                config_path: paths.config_path_json(),
+                data_path: paths.data_root_json(),
+                log_mode: LogMode::File,
+                key_backend: KeyBackend::MacosKeychain,
+            },
+            paths: paths.clone(),
+        };
+        let installed_status = service_status_for_installed(installed);
+        assert_eq!(
+            installed_status.key_custody_status,
+            Some(KeyCustodyStatus::Error)
+        );
+        assert_eq!(
+            installed_status.key_custody_message.as_deref(),
+            Some(key_provider::MSG_CUSTODY_MARKER_UNREADABLE)
+        );
+
+        let doctor = node_doctor_for_paths(&paths, None).unwrap();
+        assert!(!doctor.ok);
+        let identity_check = doctor
+            .checks
+            .iter()
+            .find(|check| check.name == "identity")
+            .unwrap();
+        assert!(matches!(identity_check.status, DoctorCheckStatus::Fail));
+        assert_eq!(
+            identity_check
+                .details
+                .as_ref()
+                .and_then(|d| d.get("custodyStatus"))
+                .and_then(|v| v.as_str()),
+            Some("error")
+        );
+        assert_eq!(
+            identity_check
+                .details
+                .as_ref()
+                .and_then(|d| d.get("error"))
+                .and_then(|v| v.as_str()),
+            Some(key_provider::MSG_CUSTODY_MARKER_UNREADABLE)
         );
     }
 }

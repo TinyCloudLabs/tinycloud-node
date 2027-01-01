@@ -1,0 +1,60 @@
+name: macOS node control
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'tinycloud-node-server/src/node_control/**'
+      - 'tinycloud-node-server/src/main.rs'
+      - 'tinycloud-node-server/Cargo.toml'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.github/workflows/macos-node-control.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'tinycloud-node-server/src/node_control/**'
+      - 'tinycloud-node-server/src/main.rs'
+      - 'tinycloud-node-server/Cargo.toml'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.github/workflows/macos-node-control.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  macos-node-control:
+    name: macOS node_control clippy & tests (macos-15)
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - name: Checkout TinyCloud repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Install reviewed Rust toolchain
+        uses: dtolnay/rust-toolchain@766a42937d994bd78bb4591385445c188ccb3f09 # 1.97.1
+        with:
+          components: clippy
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6
+        with:
+          shared-key: rust-1.97.1-macos-node-control
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Clippy (tinycloud-node node_control and binary)
+        run: cargo clippy --locked -p tinycloud-node --lib --bin tinycloud-node -- -D warnings
+
+      - name: Run node_control library unit tests
+        run: cargo test --locked -p tinycloud-node --lib node_control
+
+      - name: Run binary Finder launch unit tests
+        run: cargo test --locked -p tinycloud-node --bin tinycloud-node finder_launch
